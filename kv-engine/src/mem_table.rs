@@ -157,6 +157,16 @@ pub struct WriteProfile {
     pub wal_worker_eventfd_notifications: AtomicU64,
     /// Number of eventfd write syscalls used to signal queued worker commands.
     pub wal_worker_eventfd_writes: AtomicU64,
+    /// Nonempty worker CQE drain cycles.
+    pub wal_worker_completion_cycles: AtomicU64,
+    /// CQEs offered to completion processing in those cycles.
+    pub wal_worker_completion_cqes: AtomicU64,
+    /// Groups finished during CQE drain processing.
+    pub wal_worker_completion_finished_groups: AtomicU64,
+    /// Permits released during CQE drains, each taking the group slots lock once.
+    pub wal_worker_completion_permit_releases: AtomicU64,
+    /// Group submissions that encountered slot backpressure.
+    pub wal_worker_group_slot_waits: AtomicU64,
     /// Time spent extending WAL preallocation, kept separate from write time.
     pub wal_preallocation_ns: AtomicU64,
     /// Time from the previous group releasing `submitting` to the next leader
@@ -1302,6 +1312,11 @@ impl WriteProfile {
             self.wal_v8_follower_wait_dropped_samples.store(0, o);
             self.configure_commit_order_trace(commit_order_trace_limit);
         }
+        self.wal_worker_completion_cycles.store(0, o);
+        self.wal_worker_completion_cqes.store(0, o);
+        self.wal_worker_completion_finished_groups.store(0, o);
+        self.wal_worker_completion_permit_releases.store(0, o);
+        self.wal_worker_group_slot_waits.store(0, o);
         self.wal_worker_eventfd_notifications.store(0, o);
         self.wal_worker_eventfd_writes.store(0, o);
         self.wal_preallocation_ns.store(0, o);
@@ -1398,6 +1413,15 @@ impl WriteProfile {
             wal_outstanding_write_sqes_max: self.wal_outstanding_write_sqes_max.load(o),
             wal_sync_count: self.wal_sync_count.load(o),
             wal_sync_groups_total: self.wal_sync_groups_total.load(o),
+            wal_worker_completion_cycles: self.wal_worker_completion_cycles.load(o),
+            wal_worker_completion_cqes: self.wal_worker_completion_cqes.load(o),
+            wal_worker_completion_finished_groups: self
+                .wal_worker_completion_finished_groups
+                .load(o),
+            wal_worker_completion_permit_releases: self
+                .wal_worker_completion_permit_releases
+                .load(o),
+            wal_worker_group_slot_waits: self.wal_worker_group_slot_waits.load(o),
             wal_worker_eventfd_notifications: self.wal_worker_eventfd_notifications.load(o),
             wal_worker_eventfd_writes: self.wal_worker_eventfd_writes.load(o),
             wal_preallocation_ns: self.wal_preallocation_ns.load(o),
@@ -2164,6 +2188,22 @@ impl WriteProfile {
     }
 
     #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_worker_completion_cycle(
+        &self,
+        cqes: u64,
+        finished: u64,
+        released: u64,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.wal_worker_completion_cycles.fetch_add(1, Relaxed);
+        self.wal_worker_completion_cqes.fetch_add(cqes, Relaxed);
+        self.wal_worker_completion_finished_groups
+            .fetch_add(finished, Relaxed);
+        self.wal_worker_completion_permit_releases
+            .fetch_add(released, Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
     pub(crate) fn record_wal_worker_eventfd_notification(&self) {
         self.wal_worker_eventfd_notifications
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2415,6 +2455,11 @@ pub struct WriteProfileSnapshot {
     pub wal_outstanding_write_sqes_max: u64,
     pub wal_sync_count: u64,
     pub wal_sync_groups_total: u64,
+    pub wal_worker_completion_cycles: u64,
+    pub wal_worker_completion_cqes: u64,
+    pub wal_worker_completion_finished_groups: u64,
+    pub wal_worker_completion_permit_releases: u64,
+    pub wal_worker_group_slot_waits: u64,
     pub wal_worker_eventfd_notifications: u64,
     pub wal_worker_eventfd_writes: u64,
     pub wal_preallocation_ns: u64,
@@ -2527,6 +2572,21 @@ impl WriteProfileSnapshot {
             wal_sync_groups_total: self
                 .wal_sync_groups_total
                 .saturating_sub(before.wal_sync_groups_total),
+            wal_worker_completion_cycles: self
+                .wal_worker_completion_cycles
+                .saturating_sub(before.wal_worker_completion_cycles),
+            wal_worker_completion_cqes: self
+                .wal_worker_completion_cqes
+                .saturating_sub(before.wal_worker_completion_cqes),
+            wal_worker_completion_finished_groups: self
+                .wal_worker_completion_finished_groups
+                .saturating_sub(before.wal_worker_completion_finished_groups),
+            wal_worker_completion_permit_releases: self
+                .wal_worker_completion_permit_releases
+                .saturating_sub(before.wal_worker_completion_permit_releases),
+            wal_worker_group_slot_waits: self
+                .wal_worker_group_slot_waits
+                .saturating_sub(before.wal_worker_group_slot_waits),
             wal_worker_eventfd_notifications: self
                 .wal_worker_eventfd_notifications
                 .saturating_sub(before.wal_worker_eventfd_notifications),
