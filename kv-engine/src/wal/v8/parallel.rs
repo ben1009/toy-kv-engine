@@ -3288,6 +3288,51 @@ impl WalV8ParallelCoordinator {
             if let Some(observation) = observation {
                 profile.record_wal_v8_follower_wait(observation);
             }
+        };
+        #[cfg(feature = "bench")]
+        let durable_ticket_end_on_resume = state.durable_ticket_end;
+        drop(state);
+        #[cfg(feature = "bench")]
+        if let Some(profile) = diagnostics {
+            let entry_cpu_ns = if follower_sampling_decided {
+                entry_cpu_ns
+            } else {
+                lock_wait_cpu_started
+                    .map(|start| super::digest::thread_cpu_time_ns().saturating_sub(start))
+            };
+            let observation = make_follower_wait_observation(WalV8FollowerWaitSample {
+                sample_id: follower_sample_id,
+                requested_ticket_end: ticket_end,
+                durable_ticket_end_on_resume,
+                coordinator_lock_wait_ns,
+                coordinator_lock_wait_cpu_ns,
+                wait_started: follower_wait_started,
+                wait_cpu_started: follower_wait_cpu_started,
+                condvar_wait_count: follower_condvar_wait_count,
+                notify_to_resume_ns,
+                followers_woken_by_last_notify,
+            });
+            if let Some(cpu_ns) = entry_cpu_ns {
+                profile.record_wal_v8_acquire(Counter::EntrySamples, 1);
+                profile.record_wal_v8_acquire(Counter::EntryCpuNs, cpu_ns);
+            }
+            let outcome = match (follower_sampling_decided, driver.is_some()) {
+                (false, false) => Counter::AlreadyDurable,
+                (false, true) => Counter::ImmediateDriver,
+                (true, false) => Counter::Covered,
+                (true, true) => Counter::Handoffs,
+            };
+            profile.record_wal_v8_acquire(outcome, 1);
+            if follower_sampling_decided {
+                profile.record_wal_v8_acquire(Counter::FollowersEntered, 1);
+                profile.record_wal_v8_acquire(Counter::WaitReturns, wait_returns);
+                if rewaits != 0 {
+                    profile.record_wal_v8_acquire(Counter::Rewaits, rewaits);
+                }
+            }
+            if let Some(observation) = observation {
+                profile.record_wal_v8_follower_wait(observation);
+            }
         }
         Ok(driver)
     }

@@ -768,6 +768,52 @@ def _validate_record(record: dict[str, Any], row: dict[str, Any]) -> dict[str, A
     }
 
 
+DATA_SUBMIT_PHASES = {
+    "extent_request", "submission_lock_wait", "submission_lock_hold", "extent_ensure",
+    "credit_consume", "group_build", "group_slots_lock_wait", "channel_send",
+    "worker_signal", "cursor_update", "group_slots_capacity_wait", "submission_condvar_wait",
+}
+
+
+def _validate_data_submit_samples(samples: Any) -> None:
+    if not isinstance(samples, list) or not samples:
+        raise ValueError("DATA submission CPU samples are missing")
+    for sample in samples:
+        if not isinstance(sample, list) or len(sample) != 2:
+            raise ValueError("DATA submission CPU sample is malformed")
+        path, phases = sample
+        if (
+            path not in ("ordered_single_frame", "pending_fallback")
+            or not isinstance(phases, dict)
+            or phases.keys() != DATA_SUBMIT_PHASES
+            or any(not _valid_nonnegative_int(value) for value in phases.values())
+        ):
+            raise ValueError("DATA submission CPU sample is malformed")
+
+
+def _data_submit_cpu_summary(row: dict[str, Any]) -> dict[str, Any] | None:
+    attribution = row.get("wal_cpu_attribution") or {}
+    samples = attribution.get("data_submit_samples")
+    if not samples:
+        return None
+    # The workload reports one publish_data call per successful Point Put.
+    # Sum each class independently over all selected calls to obtain its
+    # contribution per Put, including zero contribution from the other class.
+    result = {}
+    calls_per_put = attribution.get("data_submit_calls_seen", row["ops"]) / row["ops"]
+    for path in ("ordered_single_frame", "pending_fallback"):
+        selected = [phases for kind, phases in samples if kind == path]
+        result[path] = {
+            "sample_count": len(selected),
+            "sample_share": len(selected) / len(samples),
+            "cpu_us_per_put": {
+                phase: sum(values[phase] for values in selected) / len(samples) * calls_per_put / 1000
+                for phase in samples[0][1]
+            },
+        }
+    return result
+
+
 def _distribution(values: list[float]) -> dict[str, float | int | None]:
     if not values:
         return {"count": 0, "p50": None, "p95": None, "p99": None, "mean": None}
@@ -930,7 +976,22 @@ def _run_one(
             values = _validate_record(record, row)
             if row["arm"] != "v7_parallel":
                 _validate_follower_outcomes(values["v8_durability_diagnostics"], required=True)
+                attribution = values["wal_cpu_attribution"]
+                samples = attribution.get("data_submit_samples")
+                _validate_data_submit_samples(samples)
+                seen, selected, recorded, dropped = (
+                    attribution.get(f"data_submit_{key}")
+                    for key in ("calls_seen", "selected_samples", "recorded_samples", "dropped_samples")
+                )
+                if (
+                    not all(_valid_nonnegative_int(n) for n in (seen, selected, recorded, dropped))
+                    or not 0 < recorded == len(samples) <= selected <= seen
+                    or selected != recorded + dropped
+                    or dropped != 0
+                ):
+                    raise ValueError("DATA submission sample counts are incomplete or inconsistent")
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+            values = {}
             exit_code = 65
             (run_dir / "validation-error.txt").write_text(f"invalid benchmark result: {error}\n", encoding="utf-8")
     metadata = {
@@ -975,6 +1036,7 @@ def _summarize(
                 "producer_cpu_ns_by_run": [
                     _producer_phase_summary([run]).get(arm) for run in arm_runs
                 ],
+                "data_submit_cpu_by_run": [_data_submit_cpu_summary(run) for run in arm_runs],
                 "thread_roles": _thread_role_summary(arm_runs),
                 "durability_advance_cpu_ns": _durability_summary(arm_runs),
                 "digest_cpu": _digest_summary(arm_runs),
