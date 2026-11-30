@@ -51,8 +51,9 @@ capacity waits after acquisition. Phase durations do not form disjoint totals.
 ## Status
 
 Follower outcomes and DATA submission have bench probes. Scheduler collection
-summary supports a system-wide perf script trace and filters successful
-wakeups by target TID and context switches by outgoing TID. Capture all
+summary supports a system-wide `perf script --show-lost-events -i perf.data` trace and filters successful
+wakeups by target TID and context switches by outgoing TID. Keep the recorder
+and decoder stderr with the trace and reject captures with lost records. Capture all
 benchmark TIDs across the workload lifetime, and restrict the trace window
 to measured work before dividing by successful Puts. The live capture,
 including validation of the workload TID inventory, and the 12 GCP captures

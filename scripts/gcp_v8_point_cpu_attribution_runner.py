@@ -971,6 +971,7 @@ def _run_one(
                 ):
                     raise ValueError("DATA submission sample counts are incomplete or inconsistent")
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+            values = {}
             exit_code = 65
             (run_dir / "validation-error.txt").write_text(f"invalid benchmark result: {error}\n", encoding="utf-8")
     metadata = {
