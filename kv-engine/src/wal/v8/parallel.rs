@@ -6,7 +6,7 @@
 //! driver and followers.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     ops::Range,
     sync::{
         Arc,
@@ -14,9 +14,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-
-#[cfg(feature = "bench")]
-use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender};
@@ -159,7 +156,6 @@ struct CoordinatorInner {
     durability_changed: Condvar,
     /// Followers need acknowledged durability or an available driver, not
     /// another producer's preparation or DATA-completion notification.
-    durable_published: Condvar,
     /// Published before releasing admission or returning a producer job. A
     /// DATA submitter can identify a lone admitted head without taking the
     /// coordinator lock under its submission lock.
@@ -522,7 +518,7 @@ struct CoordinatorState {
     durability_generation: u64,
     durability_driver_active: bool,
     durability_driver_waiters: u64,
-    min_waiting_ticket_end: u64,
+    follower_waiters: BTreeMap<(u64, usize), DurabilityFollowerWaiter>,
     closed: bool,
     poisoned: bool,
     #[cfg(test)]
@@ -533,6 +529,8 @@ struct CoordinatorState {
     durability_waiters: usize,
     #[cfg(test)]
     durable_followers: usize,
+    #[cfg(test)]
+    follower_wait_returns_for_test: u64,
     #[cfg(feature = "bench")]
     ordered_link_hash_cpu_ns: u64,
     #[cfg(feature = "bench")]
@@ -540,9 +538,7 @@ struct CoordinatorState {
     #[cfg(feature = "bench")]
     completion_timeline_samples: BTreeMap<u64, PendingCompletionTimeline>,
     #[cfg(feature = "bench")]
-    last_durability_notify_at: Option<Instant>,
-    #[cfg(feature = "bench")]
-    last_durability_notify_waiters: u64,
+    durability_notification_generation: u64,
     #[cfg(feature = "bench")]
     durable_publish_sample_timestamps: BTreeMap<u64, Instant>,
     #[cfg(test)]
@@ -553,6 +549,26 @@ struct CoordinatorState {
     driver_drop_notify_all_count: u64,
     #[cfg(test)]
     driver_drop_notify_one_count: u64,
+}
+
+struct DurabilityFollowerWaiter {
+    condvar: Arc<Condvar>,
+    #[cfg(feature = "bench")]
+    notification: Option<DurabilityFollowerNotification>,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DurabilityFollowerNotification {
+    generation: u64,
+    notified_at: Option<Instant>,
+    notified_waiters: u64,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy)]
+struct DurabilityFollowerNotificationBatch {
+    generation: u64,
 }
 
 #[cfg(feature = "bench")]
@@ -1273,7 +1289,7 @@ impl WalV8ParallelCoordinator {
                     durability_generation: 0,
                     durability_driver_active: false,
                     durability_driver_waiters: 0,
-                    min_waiting_ticket_end: u64::MAX,
+                    follower_waiters: BTreeMap::new(),
                     closed: false,
                     poisoned: false,
                     #[cfg(test)]
@@ -1284,6 +1300,8 @@ impl WalV8ParallelCoordinator {
                     durability_waiters: 0,
                     #[cfg(test)]
                     durable_followers: 0,
+                    #[cfg(test)]
+                    follower_wait_returns_for_test: 0,
                     #[cfg(feature = "bench")]
                     ordered_link_hash_cpu_ns: 0,
                     #[cfg(feature = "bench")]
@@ -1291,9 +1309,7 @@ impl WalV8ParallelCoordinator {
                     #[cfg(feature = "bench")]
                     completion_timeline_samples: BTreeMap::new(),
                     #[cfg(feature = "bench")]
-                    last_durability_notify_at: None,
-                    #[cfg(feature = "bench")]
-                    last_durability_notify_waiters: 0,
+                    durability_notification_generation: 0,
                     #[cfg(feature = "bench")]
                     durable_publish_sample_timestamps: BTreeMap::new(),
                     #[cfg(test)]
@@ -1307,7 +1323,6 @@ impl WalV8ParallelCoordinator {
                 }),
                 changed: Condvar::new(),
                 durability_changed: Condvar::new(),
-                durable_published: Condvar::new(),
                 lifecycle_flags: AtomicU8::new(0),
                 admitted_ticket_end: AtomicU64::new(config.next_ticket),
                 #[cfg(feature = "bench")]
@@ -2819,24 +2834,25 @@ impl WalV8ParallelCoordinator {
         let followers_waiting = state.durability_driver_waiters;
         #[cfg(feature = "bench")]
         let notify_started = sample.then(Instant::now);
-        if state.durability_driver_waiters > 0
-            && state.min_waiting_ticket_end <= state.durable_ticket_end
+        if state
+            .follower_waiters
+            .first_key_value()
+            .is_some_and(|(&(end, _), _)| end <= state.durable_ticket_end)
         {
             #[cfg(test)]
             {
                 state.publish_notify_all_count += 1;
             }
+            let _notified = notify_covered_followers(&self.inner, &mut state);
             #[cfg(feature = "bench")]
+            if _notified > 0
+                && let Some(profile) = self.inner.profile.load().as_ref()
+                && profile.wal_v8_durability_sample_every() > 0
             {
-                if let Some(profile) = self.inner.profile.load().as_ref()
-                    && profile.wal_v8_durability_sample_every() > 0
-                {
-                    profile.record_wal_v8_publish_notify_all();
-                }
-                record_durable_notification_for_waiters(&self.inner, &mut state, false);
+                use crate::mem_table::WalV8AcquireCounter as Counter;
+                profile.record_wal_v8_acquire(Counter::TargetedPublishCycles, 1);
+                profile.record_wal_v8_acquire(Counter::TargetedPublishWakeups, _notified);
             }
-            state.min_waiting_ticket_end = u64::MAX;
-            self.inner.durable_published.notify_all();
         } else if state.durability_driver_waiters > 0 {
             #[cfg(test)]
             {
@@ -2976,10 +2992,7 @@ impl WalV8ParallelCoordinator {
                 .fetch_or(COORDINATOR_FLAG_CLOSED, Ordering::Release);
             signal_change(&self.inner, &mut state);
             signal_durability_progress(&self.inner, &mut state);
-            #[cfg(feature = "bench")]
-            record_durable_notification_for_waiters(&self.inner, &mut state, false);
-            state.min_waiting_ticket_end = u64::MAX;
-            self.inner.durable_published.notify_all();
+            notify_terminal_followers(&self.inner, &mut state, false);
         }
         drop(state);
         self.signal_progress_token();
@@ -3170,6 +3183,7 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")]
         let mut rewaits = 0;
 
+        let mut waiter = None;
         let driver = loop {
             ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
             if state.durable_ticket_end >= ticket_end {
@@ -3189,8 +3203,6 @@ impl WalV8ParallelCoordinator {
                 };
                 break Some(driver);
             }
-            state.durability_driver_waiters += 1;
-            state.min_waiting_ticket_end = state.min_waiting_ticket_end.min(ticket_end);
             #[cfg(feature = "bench")]
             if diagnostics_enabled && follower_sampling_decided {
                 rewaits += 1;
@@ -3214,32 +3226,44 @@ impl WalV8ParallelCoordinator {
             // Close wakes followers as well, but admitted tickets may still
             // drain through the active driver. Poison or driver failure is
             // terminal; a normal handoff permits the next caller to drive.
-            #[cfg(feature = "bench")]
-            let observed_durability_generation = state.durability_generation;
-            self.inner.durable_published.wait(&mut state);
+            // The allocation address is unique while this call owns the Arc.
+            // Registration and Condvar wait share the predicate mutex.
+            let waiter = waiter.get_or_insert_with(|| Arc::new(Condvar::new()));
+            let key = (ticket_end, Arc::as_ptr(waiter) as usize);
+            state.follower_waiters.insert(
+                key,
+                DurabilityFollowerWaiter {
+                    condvar: Arc::clone(waiter),
+                    #[cfg(feature = "bench")]
+                    notification: None,
+                },
+            );
+            state.durability_driver_waiters += 1;
+            waiter.wait(&mut state);
+            let _registration = state.follower_waiters.remove(&key);
+
             #[cfg(feature = "bench")]
             if diagnostics_enabled {
                 wait_returns += 1;
             }
             state.durability_driver_waiters -= 1;
-            if state.durability_driver_waiters == 0 {
-                state.min_waiting_ticket_end = u64::MAX;
-            }
             #[cfg(feature = "bench")]
             if diagnostics_enabled && follower_sample_id.is_some() {
                 follower_condvar_wait_count = follower_condvar_wait_count.saturating_add(1);
-                if state.durability_generation != observed_durability_generation
-                    || !state.durability_driver_active
+                if let Some(notification) = _registration
+                    .as_ref()
+                    .and_then(|registration| registration.notification)
                 {
-                    notify_to_resume_ns = state
-                        .last_durability_notify_at
+                    notify_to_resume_ns = notification
+                        .notified_at
                         .map(|at| at.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-                    followers_woken_by_last_notify = state.last_durability_notify_waiters;
+                    followers_woken_by_last_notify = notification.notified_waiters;
                 }
             }
             #[cfg(test)]
             {
                 state.durable_followers -= 1;
+                state.follower_wait_returns_for_test += 1;
             }
         };
         #[cfg(feature = "bench")]
@@ -3286,7 +3310,7 @@ impl WalV8ParallelCoordinator {
             if let Some(observation) = observation {
                 profile.record_wal_v8_follower_wait(observation);
             }
-        }
+        };
         Ok(driver)
     }
 
@@ -3421,41 +3445,67 @@ impl Drop for WalV8DurabilityDriver {
             state.completion_batch = Some(batch);
         }
         state.durability_driver_active = false;
-        if state.poisoned
-            || (state.durability_driver_waiters > 0
-                && state.min_waiting_ticket_end <= state.durable_ticket_end)
-        {
-            #[cfg(test)]
-            if state.durability_driver_waiters > 0 {
-                state.driver_drop_notify_all_count += 1;
+        let inner = &self.coordinator.inner;
+        if !state.poisoned {
+            let _covered = notify_covered_followers(inner, &mut state);
+            #[cfg(feature = "bench")]
+            if _covered > 0
+                && let Some(profile) = inner.profile.load().as_ref()
+                && profile.wal_v8_durability_sample_every() > 0
+            {
+                profile.record_wal_v8_acquire(
+                    crate::mem_table::WalV8AcquireCounter::HandoffCoveredWakeups,
+                    _covered,
+                );
+            }
+            // Skip covered followers. They return without taking ownership,
+            // so one uncovered caller must also get a chance to drive.
+            let durable_ticket_end = state.durable_ticket_end;
+            #[cfg(feature = "bench")]
+            let handoff_notification_batch = if state
+                .follower_waiters
+                .last_key_value()
+                .is_some_and(|(&(ticket_end, _), _)| ticket_end > durable_ticket_end)
+            {
+                begin_durability_notification_batch(inner, &mut state)
+            } else {
+                None
+            };
+            let mut next = false;
+            for (_, waiter) in state.follower_waiters.range_mut((
+                std::ops::Bound::Excluded((durable_ticket_end, usize::MAX)),
+                std::ops::Bound::Unbounded,
+            )) {
+                if waiter.condvar.notify_one() {
+                    next = true;
+                    #[cfg(feature = "bench")]
+                    note_durability_follower_notification(waiter, handoff_notification_batch);
+                    break;
+                }
             }
             #[cfg(feature = "bench")]
-            {
-                if state.durability_driver_waiters > 0
-                    && let Some(profile) = self.coordinator.inner.profile.load().as_ref()
-                    && profile.wal_v8_durability_sample_every() > 0
+            finish_durability_notification_batch(
+                &mut state,
+                handoff_notification_batch,
+                if next { 1 } else { 0 },
+            );
+            if next {
+                #[cfg(test)]
                 {
-                    profile.record_wal_v8_driver_drop_notify_all();
+                    state.driver_drop_notify_one_count += 1;
                 }
-                record_durable_notification_for_waiters(&self.coordinator.inner, &mut state, false);
-            }
-            state.min_waiting_ticket_end = u64::MAX;
-            self.coordinator.inner.durable_published.notify_all();
-        } else if state.durability_driver_waiters > 0 {
-            #[cfg(test)]
-            {
-                state.driver_drop_notify_one_count += 1;
-            }
-            #[cfg(feature = "bench")]
-            {
-                if let Some(profile) = self.coordinator.inner.profile.load().as_ref()
-                    && profile.wal_v8_durability_sample_every() > 0
+                #[cfg(feature = "bench")]
                 {
-                    profile.record_wal_v8_driver_drop_notify_one();
+                    if let Some(profile) = self.coordinator.inner.profile.load().as_ref()
+                        && profile.wal_v8_durability_sample_every() > 0
+                    {
+                        profile.record_wal_v8_acquire(
+                            crate::mem_table::WalV8AcquireCounter::HandoffWakeups,
+                            1,
+                        );
+                    }
                 }
-                record_durable_notification_for_waiters(&self.coordinator.inner, &mut state, true);
             }
-            self.coordinator.inner.durable_published.notify_one();
         }
         drop(state);
         #[cfg(test)]
@@ -4242,25 +4292,127 @@ fn signal_durability_progress(inner: &CoordinatorInner, state: &mut CoordinatorS
     inner.durability_changed.notify_all();
 }
 
+fn notify_terminal_followers(
+    _inner: &CoordinatorInner,
+    state: &mut CoordinatorState,
+    _poison: bool,
+) {
+    #[cfg(feature = "bench")]
+    let notification_batch = if state.follower_waiters.is_empty() {
+        None
+    } else {
+        begin_durability_notification_batch(_inner, state)
+    };
+    #[cfg(feature = "bench")]
+    let mut notified = 0;
+    for waiter in state.follower_waiters.values_mut() {
+        if waiter.condvar.notify_one() {
+            #[cfg(feature = "bench")]
+            {
+                notified += 1;
+                note_durability_follower_notification(waiter, notification_batch);
+            }
+        }
+    }
+    #[cfg(feature = "bench")]
+    finish_durability_notification_batch(state, notification_batch, notified);
+    #[cfg(feature = "bench")]
+    if notified > 0
+        && let Some(profile) = _inner.profile.load().as_ref()
+        && profile.wal_v8_durability_sample_every() > 0
+    {
+        use crate::mem_table::WalV8AcquireCounter as Counter;
+        let counter = if _poison {
+            Counter::PoisonWakeups
+        } else {
+            Counter::CloseWakeups
+        };
+        profile.record_wal_v8_acquire(counter, notified);
+    }
+}
+
+fn notify_covered_followers(_inner: &CoordinatorInner, state: &mut CoordinatorState) -> u64 {
+    let durable_ticket_end = state.durable_ticket_end;
+    #[cfg(feature = "bench")]
+    let notification_batch = if state
+        .follower_waiters
+        .first_key_value()
+        .is_some_and(|(&(ticket_end, _), _)| ticket_end <= durable_ticket_end)
+    {
+        begin_durability_notification_batch(_inner, state)
+    } else {
+        None
+    };
+    let mut notified = 0;
+    for (_, waiter) in state
+        .follower_waiters
+        .range_mut(..=(durable_ticket_end, usize::MAX))
+    {
+        if waiter.condvar.notify_one() {
+            notified += 1;
+            #[cfg(feature = "bench")]
+            note_durability_follower_notification(waiter, notification_batch);
+        }
+    }
+    #[cfg(feature = "bench")]
+    finish_durability_notification_batch(state, notification_batch, notified);
+    notified
+}
+
 #[cfg(feature = "bench")]
-fn record_durable_notification_for_waiters(
+fn begin_durability_notification_batch(
     inner: &CoordinatorInner,
     state: &mut CoordinatorState,
-    notify_one: bool,
-) {
-    if state.durability_driver_waiters > 0
-        && inner
-            .profile
-            .load()
-            .as_ref()
-            .is_some_and(|profile| profile.wal_v8_durability_sample_every() > 0)
+) -> Option<DurabilityFollowerNotificationBatch> {
+    if !inner
+        .profile
+        .load()
+        .as_ref()
+        .is_some_and(|profile| profile.wal_v8_durability_sample_every() > 0)
     {
-        state.last_durability_notify_at = Some(Instant::now());
-        state.last_durability_notify_waiters = if notify_one {
-            1
-        } else {
-            state.durability_driver_waiters
-        };
+        return None;
+    }
+    state.durability_notification_generation =
+        state.durability_notification_generation.wrapping_add(1);
+    Some(DurabilityFollowerNotificationBatch {
+        generation: state.durability_notification_generation,
+    })
+}
+
+#[cfg(feature = "bench")]
+fn note_durability_follower_notification(
+    waiter: &mut DurabilityFollowerWaiter,
+    batch: Option<DurabilityFollowerNotificationBatch>,
+) {
+    if let Some(batch) = batch {
+        waiter.notification = Some(DurabilityFollowerNotification {
+            generation: batch.generation,
+            notified_at: Some(Instant::now()),
+            notified_waiters: 0,
+        });
+    }
+}
+
+#[cfg(feature = "bench")]
+fn finish_durability_notification_batch(
+    state: &mut CoordinatorState,
+    batch: Option<DurabilityFollowerNotificationBatch>,
+    notified_waiters: u64,
+) {
+    if notified_waiters == 0 {
+        return;
+    }
+    let Some(batch) = batch else {
+        return;
+    };
+    for waiter in state.follower_waiters.values_mut() {
+        if let Some(notification) = waiter
+            .notification
+            .as_mut()
+            .filter(|notification| notification.generation == batch.generation)
+        {
+            notification.notified_waiters = notified_waiters;
+        }
     }
 }
 
@@ -4306,10 +4458,7 @@ fn poison_locked(inner: &CoordinatorInner, state: &mut CoordinatorState) {
         signal_progress_token(inner);
         signal_change(inner, state);
         signal_durability_progress(inner, state);
-        #[cfg(feature = "bench")]
-        record_durable_notification_for_waiters(inner, state, false);
-        state.min_waiting_ticket_end = u64::MAX;
-        inner.durable_published.notify_all();
+        notify_terminal_followers(inner, state, true);
     }
 }
 
@@ -7019,7 +7168,7 @@ mod tests {
             std::thread::yield_now();
         }
 
-        // Publish only ticket 1 (min_waiting_ticket_end == 2 > 1), then drop driver1 (notify_one).
+        // Publish only ticket 1 (no waiting ticket is covered), then drop driver1 (notify_one).
         let frontier1 = coordinator.reserve_frontier(1)?;
         coordinator.publish_durable_frontier(frontier1)?;
         first_encoded.disarm_after_durable();
@@ -7035,10 +7184,82 @@ mod tests {
         third_encoded.disarm_after_durable();
         assert_eq!(coordinator.durable_ticket_end(), 3);
         assert_eq!(coordinator.inner.state.lock().durability_driver_waiters, 0);
-        assert_eq!(
-            coordinator.inner.state.lock().min_waiting_ticket_end,
-            u64::MAX
+        assert_eq!(coordinator.inner.state.lock().follower_waiters.len(), 0);
+
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn bench_wake_metadata_is_kept_per_registration() -> Result<()> {
+        let coordinator = coordinator(4)?;
+        let first_condvar = Arc::new(Condvar::new());
+        let second_condvar = Arc::new(Condvar::new());
+        let first_key = (1, Arc::as_ptr(&first_condvar) as usize);
+        let second_key = (2, Arc::as_ptr(&second_condvar) as usize);
+        let mut state = coordinator.inner.state.lock();
+        state.follower_waiters.insert(
+            first_key,
+            DurabilityFollowerWaiter {
+                condvar: first_condvar,
+                notification: None,
+            },
         );
+        state.follower_waiters.insert(
+            second_key,
+            DurabilityFollowerWaiter {
+                condvar: second_condvar,
+                notification: None,
+            },
+        );
+
+        let publish_batch = DurabilityFollowerNotificationBatch { generation: 1 };
+        note_durability_follower_notification(
+            state
+                .follower_waiters
+                .get_mut(&first_key)
+                .expect("first waiter exists"),
+            Some(publish_batch),
+        );
+        note_durability_follower_notification(
+            state
+                .follower_waiters
+                .get_mut(&second_key)
+                .expect("second waiter exists"),
+            Some(publish_batch),
+        );
+        finish_durability_notification_batch(&mut state, Some(publish_batch), 2);
+        let first_wake = state
+            .follower_waiters
+            .get(&first_key)
+            .and_then(|waiter| waiter.notification)
+            .expect("first waiter has publish metadata");
+
+        let handoff_batch = DurabilityFollowerNotificationBatch { generation: 2 };
+        note_durability_follower_notification(
+            state
+                .follower_waiters
+                .get_mut(&second_key)
+                .expect("second waiter exists"),
+            Some(handoff_batch),
+        );
+        finish_durability_notification_batch(&mut state, Some(handoff_batch), 1);
+
+        assert_eq!(
+            state
+                .follower_waiters
+                .get(&first_key)
+                .and_then(|waiter| waiter.notification),
+            Some(first_wake),
+        );
+        let second_wake = state
+            .follower_waiters
+            .get(&second_key)
+            .and_then(|waiter| waiter.notification)
+            .expect("second waiter has handoff metadata");
+        assert_eq!(first_wake.notified_waiters, 2);
+        assert_eq!(second_wake.generation, 2);
+        assert_eq!(second_wake.notified_waiters, 1);
 
         Ok(())
     }
@@ -7059,6 +7280,43 @@ mod tests {
             assert!(Instant::now() < deadline, "followers did not park in time");
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn publication_wakes_every_follower_at_the_same_ticket() -> Result<()> {
+        let coordinator = coordinator(8)?;
+        let mut encoded = admit(&batch(10), &coordinator)?.encode()?;
+        mark_producer_ready(&mut encoded, &coordinator, true)?;
+        let mut driver = coordinator
+            .acquire_durability_driver(1)?
+            .context("missing driver")?;
+
+        let (send, receive) = std::sync::mpsc::channel();
+        let followers: Vec<_> = (0..3)
+            .map(|_| {
+                let (coordinator, send) = (coordinator.clone(), send.clone());
+                std::thread::spawn(move || {
+                    let result = coordinator
+                        .acquire_durability_driver(1)
+                        .map(|driver| driver.is_none());
+                    let _ = send.send(result);
+                })
+            })
+            .collect();
+        wait_for_waiter_count(&coordinator, 3);
+        let frontier = coordinator.reserve_frontier(1)?;
+        coordinator.publish_durable_frontier(frontier)?;
+        encoded.disarm_after_durable();
+
+        for _ in 0..3 {
+            assert!(receive.recv_timeout(Duration::from_secs(2))??);
+        }
+        for follower in followers {
+            follower.join().expect("follower panicked");
+        }
+        assert!(coordinator.inner.state.lock().follower_waiters.is_empty());
+        driver.complete();
+        Ok(())
     }
 
     #[test]
@@ -7155,8 +7413,7 @@ mod tests {
 
         wait_for_waiter_count(&coordinator, 2);
 
-        // Round 1: publish ticket 1 while driver1 stays active -> wakes A (returns immediately) and
-        // B (re-parks and re-registers min_waiting_ticket_end = 3).
+        // Publishing ticket 1 wakes A while B remains registered at ticket 3.
         coordinator.publish_durable_frontier(f1)?;
         e1.disarm_after_durable();
         assert!(
@@ -7165,16 +7422,28 @@ mod tests {
         );
         fa.join().expect("follower A panicked");
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while coordinator.inner.state.lock().min_waiting_ticket_end != 3 {
-            assert!(
-                Instant::now() < deadline,
-                "follower B did not re-register min_waiting_ticket_end=3"
-            );
-            std::thread::yield_now();
-        }
+        assert_eq!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .follower_waiters
+                .first_key_value()
+                .map(|(&(end, _), _)| end),
+            Some(3),
+        );
 
-        // Round 2: publish ticket 2 -> min_waiting_ticket_end (3) > 2, so publish skips wakeup.
+        assert_eq!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .follower_wait_returns_for_test,
+            1
+        );
+
+        // Round 2: publish ticket 2 -> the remaining follower waits for ticket 3, so publish skips
+        // wakeup.
         let f2 = coordinator.reserve_frontier(2)?;
         coordinator.publish_durable_frontier(f2)?;
         e2.disarm_after_durable();
@@ -7294,7 +7563,7 @@ mod tests {
         for handle in handles {
             handle.join().expect("follower panicked");
         }
-        assert_eq!(wakeup_counts(&coordinator), (0, 0, 1, 0));
+        assert_eq!(wakeup_counts(&coordinator), (0, 0, 0, 0));
         assert!(coordinator.is_poisoned());
 
         Ok(())

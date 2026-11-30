@@ -15,6 +15,20 @@ RFC 027 retained this behavior for its progress-ring qualification. D3 tests a
 separate execution owner without changing the V8 on-disk format or durability
 protocol.
 
+## Default follower wakeups
+
+V8 Parallel uses ticket-targeted follower wakeups in the caller-driven path.
+Durable publication wakes followers whose ticket end is covered. Driver exit
+also offers ownership to one uncovered follower, which rechecks eligibility
+under the coordinator mutex. Close and poison notify all registered followers.
+This is the default behavior and requires no configuration flag.
+
+The GCP acceptance retains two performance exceptions. Point8 CPU/Put
+increased 2.75%, and Point16 throughput increased 0.96% against a 3% target.
+Point16 CPU/Put improved 12.26%, from 60.85 to 53.32 μs, in all five pairs.
+See the [benchmark report](../docs/wal/benchmarks/v8-ticket-targeted-follower-wakeup-gcp-20261130.md)
+for the full matrix and diagnostic results.
+
 ## Goals
 
 - Move durability-driver election and execution off writer threads in D3a.

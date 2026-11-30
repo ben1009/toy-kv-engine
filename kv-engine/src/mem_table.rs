@@ -380,7 +380,7 @@ pub struct WriteProfile {
     #[cfg(feature = "bench")]
     wal_v8_durability_completed_advance_sequence: AtomicU64,
     #[cfg(feature = "bench")]
-    wal_v8_acquire_stats: [AtomicU64; 10],
+    wal_v8_acquire_stats: [AtomicU64; 16],
     #[cfg(feature = "bench")]
     wal_v8_durability_phases: Mutex<Vec<WalV8DurabilityPhaseObservation>>,
     #[cfg(feature = "bench")]
@@ -720,6 +720,12 @@ pub(crate) enum WalV8AcquireCounter {
     Rewaits,
     EntrySamples,
     EntryCpuNs,
+    TargetedPublishCycles,
+    TargetedPublishWakeups,
+    HandoffWakeups,
+    HandoffCoveredWakeups,
+    PoisonWakeups,
+    CloseWakeups,
 }
 
 /// Sampled CPU attribution for one Point WAL ticket. Durations are captured
@@ -966,6 +972,12 @@ pub struct WalV8DurabilityDiagnosticCounts {
     pub dropped_samples: u64,
     /// `durable_published.notify_all()` calls from `publish_durable_frontier_with_metrics` while
     /// sampling was enabled.
+    pub targeted_publish_cycles: u64,
+    pub targeted_publish_wakeups: u64,
+    pub handoff_wakeups: u64,
+    pub handoff_covered_wakeups: u64,
+    pub poison_wakeups: u64,
+    pub close_wakeups: u64,
     pub publish_notify_all_count: u64,
     /// Skipped `publish_durable_frontier_with_metrics` wakeups when no parked follower was covered
     /// while sampling was enabled.
@@ -2087,6 +2099,22 @@ impl WriteProfile {
             completed_advances: self.wal_v8_durability_completed_advance_sequence(),
             sampled_advances: self.wal_v8_durability_phase_sample_count(),
             dropped_samples: self.wal_v8_durability_phase_dropped_samples(),
+            targeted_publish_cycles: self.wal_v8_acquire_stats
+                [WalV8AcquireCounter::TargetedPublishCycles as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            targeted_publish_wakeups: self.wal_v8_acquire_stats
+                [WalV8AcquireCounter::TargetedPublishWakeups as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            handoff_covered_wakeups: self.wal_v8_acquire_stats
+                [WalV8AcquireCounter::HandoffCoveredWakeups as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            handoff_wakeups: self.wal_v8_acquire_stats
+                [WalV8AcquireCounter::HandoffWakeups as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            poison_wakeups: self.wal_v8_acquire_stats[WalV8AcquireCounter::PoisonWakeups as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            close_wakeups: self.wal_v8_acquire_stats[WalV8AcquireCounter::CloseWakeups as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
             publish_notify_all_count: self
                 .wal_v8_publish_notify_all_count
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -2131,26 +2159,8 @@ impl WriteProfile {
     }
 
     #[cfg(feature = "bench")]
-    pub(crate) fn record_wal_v8_publish_notify_all(&self) {
-        self.wal_v8_publish_notify_all_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    #[cfg(feature = "bench")]
     pub(crate) fn record_wal_v8_publish_notify_skipped(&self) {
         self.wal_v8_publish_notify_skipped_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    #[cfg(feature = "bench")]
-    pub(crate) fn record_wal_v8_driver_drop_notify_all(&self) {
-        self.wal_v8_driver_drop_notify_all_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    #[cfg(feature = "bench")]
-    pub(crate) fn record_wal_v8_driver_drop_notify_one(&self) {
-        self.wal_v8_driver_drop_notify_one_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
