@@ -210,19 +210,40 @@ struct PublicationState {
     /// the common path pays no condvar wakeup.
     waiters: usize,
     /// Synchronous publishers whose spin budget exhausted, keyed by their
-    /// assigned `commit_ts` so frontier advancement / poison only unparks the
-    /// covered threads.
-    parked_publishers: BTreeMap<u64, std::thread::Thread>,
+    /// assigned `commit_ts` so frontier advancement / poison only notifies the
+    /// covered publishers.
+    parked_publishers: BTreeMap<u64, Arc<PublicationSignal>>,
 }
 
-enum WakeThreads {
+#[derive(Default)]
+struct PublicationSignal {
+    notified: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl PublicationSignal {
+    fn notify(&self) {
+        *self.notified.lock() = true;
+        self.changed.notify_one();
+    }
+
+    fn wait(&self) {
+        let mut notified = self.notified.lock();
+        if !*notified {
+            self.changed.wait_for(&mut notified, DRAIN_RECHECK);
+        }
+        *notified = false;
+    }
+}
+
+enum PublicationWakeups {
     None,
-    One(std::thread::Thread),
-    Many(Vec<std::thread::Thread>),
+    One(Arc<PublicationSignal>),
+    Many(Vec<Arc<PublicationSignal>>),
 }
 
-impl WakeThreads {
-    fn push(&mut self, thread: std::thread::Thread) {
+impl PublicationWakeups {
+    fn push(&mut self, thread: Arc<PublicationSignal>) {
         match std::mem::replace(self, Self::None) {
             Self::None => *self = Self::One(thread),
             Self::One(first) => *self = Self::Many(vec![first, thread]),
@@ -233,13 +254,13 @@ impl WakeThreads {
         }
     }
 
-    fn unpark_all(self) {
+    fn notify_all(self) {
         match self {
             Self::None => {}
-            Self::One(thread) => thread.unpark(),
+            Self::One(thread) => thread.notify(),
             Self::Many(list) => {
                 for thread in list {
-                    thread.unpark();
+                    thread.notify();
                 }
             }
         }
@@ -301,6 +322,7 @@ pub struct MvccPublicationObservation {
     pub spin_limit: u32,
     pub spin_iterations: u32,
     pub spin_exit: MvccPublicationSpinExit,
+    /// Counts waits on a publication-owned condition variable, independent of thread park tokens.
     pub condvar_wait_calls: u64,
     pub condvar_returns: u64,
     pub condvar_frontier_advanced_returns: u64,
@@ -782,6 +804,7 @@ impl LsmMvccInner {
                     );
             }
         }
+        let signal = Arc::new(PublicationSignal::default());
         while publication.next_to_publish <= commit_ts {
             if publication
                 .poisoned_at
@@ -793,7 +816,7 @@ impl LsmMvccInner {
             publication
                 .parked_publishers
                 .entry(commit_ts)
-                .or_insert_with(std::thread::current);
+                .or_insert_with(|| Arc::clone(&signal));
             #[cfg(feature = "bench")]
             let frontier_before_wait = publication.next_to_publish;
             #[cfg(feature = "bench")]
@@ -808,7 +831,7 @@ impl LsmMvccInner {
             }
             drop(publication);
             drop(publication_lock_timer);
-            std::thread::park_timeout(DRAIN_RECHECK);
+            signal.wait();
             #[cfg(feature = "bench")]
             if let Some(sample) = sample.as_deref_mut() {
                 if let Some(started) = condvar_wait_started {
@@ -900,7 +923,7 @@ impl LsmMvccInner {
 
     /// Advance visibility only across completed work, never across a missing
     /// timestamp or the poison boundary. Retired timestamps carry no data.
-    fn advance_ready_publications(&self, publication: &mut PublicationState) -> WakeThreads {
+    fn advance_ready_publications(&self, publication: &mut PublicationState) -> PublicationWakeups {
         let previous_frontier = self.frontier.load(Ordering::Relaxed);
         let mut published = None;
         loop {
@@ -921,7 +944,7 @@ impl LsmMvccInner {
             self.current_ts.store(timestamp, Ordering::Release);
         }
         self.publish_frontier(publication);
-        let mut wake_threads = WakeThreads::None;
+        let mut wake_threads = PublicationWakeups::None;
         if publication.next_to_publish != previous_frontier {
             while publication
                 .parked_publishers
@@ -1036,14 +1059,14 @@ impl LsmMvccInner {
         publication.retired.insert(commit_ts);
         let wake_threads = self.advance_ready_publications(&mut publication);
         drop(publication);
-        wake_threads.unpark_all();
+        wake_threads.notify_all();
     }
 
     fn poison_publication_locked(
         &self,
         publication: &mut PublicationState,
         commit_ts: u64,
-    ) -> WakeThreads {
+    ) -> PublicationWakeups {
         let poisoned = publication
             .poisoned_at
             .map_or(commit_ts, |existing| existing.min(commit_ts));
@@ -1051,7 +1074,7 @@ impl LsmMvccInner {
         // Writes must fail closed from here on, including the ones that would
         // otherwise take the lock-free reservation path.
         self.commit_gate.store(true, Ordering::SeqCst);
-        let mut wake_threads = WakeThreads::None;
+        let mut wake_threads = PublicationWakeups::None;
         while publication
             .parked_publishers
             .last_key_value()
@@ -1070,7 +1093,7 @@ impl LsmMvccInner {
         let mut publication = self.publication.lock();
         let wake_threads = self.poison_publication_locked(&mut publication, commit_ts);
         drop(publication);
-        wake_threads.unpark_all();
+        wake_threads.notify_all();
     }
 
     pub(crate) async fn publish_commit_ts_async(&self, commit_ts: u64) -> anyhow::Result<()> {
@@ -1095,7 +1118,7 @@ impl LsmMvccInner {
             }
             let wake_threads = self.advance_ready_publications(&mut publication);
             drop(publication);
-            wake_threads.unpark_all();
+            wake_threads.notify_all();
         }
         let notification = self.async_publication_changed.notified();
         tokio::pin!(notification);
@@ -1132,12 +1155,12 @@ impl LsmMvccInner {
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             self.publication_condvar.notify_all();
             self.async_publication_changed.notify_waiters();
-            WakeThreads::None
+            PublicationWakeups::None
         } else {
             self.poison_publication_locked(&mut publication, commit_ts)
         };
         drop(publication);
-        wake_threads.unpark_all();
+        wake_threads.notify_all();
     }
 
     pub(crate) fn ensure_publication_healthy(&self) -> anyhow::Result<()> {
@@ -1260,7 +1283,7 @@ impl LsmMvccInner {
             }
             drop(publication);
             drop(publication_lock_timer);
-            wake_threads.unpark_all();
+            wake_threads.notify_all();
             #[cfg(feature = "bench")]
             let outcome = self.await_publication(commit_ts, sample.as_deref_mut())?;
             #[cfg(not(feature = "bench"))]
@@ -1307,7 +1330,7 @@ impl LsmMvccInner {
         self.finish_publication_locked(&publication);
         drop(publication);
         drop(reacquired_publication_lock_timer);
-        wake_threads.unpark_all();
+        wake_threads.notify_all();
 
         Ok(())
     }
@@ -2960,6 +2983,20 @@ mod tests {
         waiter.join().unwrap().unwrap();
         assert_eq!(barrier.join().unwrap().unwrap(), Some(ts2));
         assert_eq!(mvcc.in_flight.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn publication_signal_preserves_caller_park_token() {
+        std::thread::spawn(|| {
+            let signal = PublicationSignal::default();
+            std::thread::current().unpark();
+            signal.wait();
+            let started = std::time::Instant::now();
+            std::thread::park_timeout(std::time::Duration::from_secs(2));
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
