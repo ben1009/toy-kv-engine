@@ -159,7 +159,6 @@ struct CoordinatorInner {
     durability_changed: Condvar,
     /// Followers need acknowledged durability or an available driver, not
     /// another producer's preparation or DATA-completion notification.
-    durable_published: Condvar,
     /// Published before releasing admission or returning a producer job. A
     /// DATA submitter can identify a lone admitted head without taking the
     /// coordinator lock under its submission lock.
@@ -522,7 +521,7 @@ struct CoordinatorState {
     durability_generation: u64,
     durability_driver_active: bool,
     durability_driver_waiters: u64,
-    min_waiting_ticket_end: u64,
+    follower_waiters: BTreeMap<(u64, usize), Arc<Condvar>>,
     closed: bool,
     poisoned: bool,
     #[cfg(test)]
@@ -1273,7 +1272,7 @@ impl WalV8ParallelCoordinator {
                     durability_generation: 0,
                     durability_driver_active: false,
                     durability_driver_waiters: 0,
-                    min_waiting_ticket_end: u64::MAX,
+                    follower_waiters: BTreeMap::new(),
                     closed: false,
                     poisoned: false,
                     #[cfg(test)]
@@ -1307,7 +1306,6 @@ impl WalV8ParallelCoordinator {
                 }),
                 changed: Condvar::new(),
                 durability_changed: Condvar::new(),
-                durable_published: Condvar::new(),
                 lifecycle_flags: AtomicU8::new(0),
                 admitted_ticket_end: AtomicU64::new(config.next_ticket),
                 #[cfg(feature = "bench")]
@@ -2819,8 +2817,10 @@ impl WalV8ParallelCoordinator {
         let followers_waiting = state.durability_driver_waiters;
         #[cfg(feature = "bench")]
         let notify_started = sample.then(Instant::now);
-        if state.durability_driver_waiters > 0
-            && state.min_waiting_ticket_end <= state.durable_ticket_end
+        if state
+            .follower_waiters
+            .first_key_value()
+            .is_some_and(|(&(end, _), _)| end <= state.durable_ticket_end)
         {
             #[cfg(test)]
             {
@@ -2833,10 +2833,8 @@ impl WalV8ParallelCoordinator {
                 {
                     profile.record_wal_v8_publish_notify_all();
                 }
-                record_durable_notification_for_waiters(&self.inner, &mut state, false);
             }
-            state.min_waiting_ticket_end = u64::MAX;
-            self.inner.durable_published.notify_all();
+            notify_covered_followers(&self.inner, &mut state);
         } else if state.durability_driver_waiters > 0 {
             #[cfg(test)]
             {
@@ -2977,9 +2975,13 @@ impl WalV8ParallelCoordinator {
             signal_change(&self.inner, &mut state);
             signal_durability_progress(&self.inner, &mut state);
             #[cfg(feature = "bench")]
-            record_durable_notification_for_waiters(&self.inner, &mut state, false);
-            state.min_waiting_ticket_end = u64::MAX;
-            self.inner.durable_published.notify_all();
+            {
+                let waiting = state.durability_driver_waiters;
+                record_durable_notification_for_waiters(&self.inner, &mut state, waiting);
+            }
+            for waiter in state.follower_waiters.values() {
+                waiter.notify_one();
+            }
         }
         drop(state);
         self.signal_progress_token();
@@ -3147,6 +3149,7 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")]
         let mut followers_woken_by_last_notify = 0_u64;
 
+        let mut waiter = None;
         loop {
             ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
             if state.durable_ticket_end >= ticket_end {
@@ -3212,8 +3215,6 @@ impl WalV8ParallelCoordinator {
 
                 return Ok(Some(driver));
             }
-            state.durability_driver_waiters += 1;
-            state.min_waiting_ticket_end = state.min_waiting_ticket_end.min(ticket_end);
             #[cfg(feature = "bench")]
             if diagnostics_enabled && !follower_sampling_decided {
                 follower_sampling_decided = true;
@@ -3234,11 +3235,16 @@ impl WalV8ParallelCoordinator {
             // terminal; a normal handoff permits the next caller to drive.
             #[cfg(feature = "bench")]
             let observed_durability_generation = state.durability_generation;
-            self.inner.durable_published.wait(&mut state);
+            // The allocation address is unique while this call owns the Arc.
+            // Registration and Condvar wait share the predicate mutex.
+            let waiter = waiter.get_or_insert_with(|| Arc::new(Condvar::new()));
+            let key = (ticket_end, Arc::as_ptr(waiter) as usize);
+            state.follower_waiters.insert(key, Arc::clone(waiter));
+            state.durability_driver_waiters += 1;
+            waiter.wait(&mut state);
+            state.follower_waiters.remove(&key);
+
             state.durability_driver_waiters -= 1;
-            if state.durability_driver_waiters == 0 {
-                state.min_waiting_ticket_end = u64::MAX;
-            }
             #[cfg(feature = "bench")]
             if diagnostics_enabled && follower_sample_id.is_some() {
                 follower_condvar_wait_count = follower_condvar_wait_count.saturating_add(1);
@@ -3389,41 +3395,47 @@ impl Drop for WalV8DurabilityDriver {
             state.completion_batch = Some(batch);
         }
         state.durability_driver_active = false;
-        if state.poisoned
-            || (state.durability_driver_waiters > 0
-                && state.min_waiting_ticket_end <= state.durable_ticket_end)
-        {
+        let inner = &self.coordinator.inner;
+        if state.poisoned {
+            // Poison already notified every registered follower.
             #[cfg(test)]
             if state.durability_driver_waiters > 0 {
                 state.driver_drop_notify_all_count += 1;
             }
             #[cfg(feature = "bench")]
+            if state.durability_driver_waiters > 0
+                && let Some(profile) = inner.profile.load().as_ref()
+                && profile.wal_v8_durability_sample_every() > 0
             {
-                if state.durability_driver_waiters > 0
-                    && let Some(profile) = self.coordinator.inner.profile.load().as_ref()
-                    && profile.wal_v8_durability_sample_every() > 0
+                profile.record_wal_v8_driver_drop_notify_all();
+            }
+        } else {
+            notify_covered_followers(inner, &mut state);
+            // Skip covered followers. They return without taking ownership,
+            // so one uncovered caller must also get a chance to drive.
+            let next = state
+                .follower_waiters
+                .range((
+                    std::ops::Bound::Excluded((state.durable_ticket_end, usize::MAX)),
+                    std::ops::Bound::Unbounded,
+                ))
+                .find(|(_, waiter)| waiter.notify_one())
+                .is_some();
+            if next {
+                #[cfg(test)]
                 {
-                    profile.record_wal_v8_driver_drop_notify_all();
+                    state.driver_drop_notify_one_count += 1;
                 }
-                record_durable_notification_for_waiters(&self.coordinator.inner, &mut state, false);
-            }
-            state.min_waiting_ticket_end = u64::MAX;
-            self.coordinator.inner.durable_published.notify_all();
-        } else if state.durability_driver_waiters > 0 {
-            #[cfg(test)]
-            {
-                state.driver_drop_notify_one_count += 1;
-            }
-            #[cfg(feature = "bench")]
-            {
-                if let Some(profile) = self.coordinator.inner.profile.load().as_ref()
-                    && profile.wal_v8_durability_sample_every() > 0
+                #[cfg(feature = "bench")]
                 {
-                    profile.record_wal_v8_driver_drop_notify_one();
+                    if let Some(profile) = self.coordinator.inner.profile.load().as_ref()
+                        && profile.wal_v8_durability_sample_every() > 0
+                    {
+                        profile.record_wal_v8_driver_drop_notify_one();
+                    }
+                    record_durable_notification_for_waiters(inner, &mut state, 1);
                 }
-                record_durable_notification_for_waiters(&self.coordinator.inner, &mut state, true);
             }
-            self.coordinator.inner.durable_published.notify_one();
         }
         drop(state);
         #[cfg(test)]
@@ -4210,13 +4222,25 @@ fn signal_durability_progress(inner: &CoordinatorInner, state: &mut CoordinatorS
     inner.durability_changed.notify_all();
 }
 
+fn notify_covered_followers(_inner: &CoordinatorInner, state: &mut CoordinatorState) {
+    let mut _notified = 0;
+    for (_, waiter) in state
+        .follower_waiters
+        .range(..=(state.durable_ticket_end, usize::MAX))
+    {
+        _notified += u64::from(waiter.notify_one());
+    }
+    #[cfg(feature = "bench")]
+    record_durable_notification_for_waiters(_inner, state, _notified);
+}
+
 #[cfg(feature = "bench")]
 fn record_durable_notification_for_waiters(
     inner: &CoordinatorInner,
     state: &mut CoordinatorState,
-    notify_one: bool,
+    notified: u64,
 ) {
-    if state.durability_driver_waiters > 0
+    if notified > 0
         && inner
             .profile
             .load()
@@ -4224,11 +4248,7 @@ fn record_durable_notification_for_waiters(
             .is_some_and(|profile| profile.wal_v8_durability_sample_every() > 0)
     {
         state.last_durability_notify_at = Some(Instant::now());
-        state.last_durability_notify_waiters = if notify_one {
-            1
-        } else {
-            state.durability_driver_waiters
-        };
+        state.last_durability_notify_waiters = notified;
     }
 }
 
@@ -4275,9 +4295,13 @@ fn poison_locked(inner: &CoordinatorInner, state: &mut CoordinatorState) {
         signal_change(inner, state);
         signal_durability_progress(inner, state);
         #[cfg(feature = "bench")]
-        record_durable_notification_for_waiters(inner, state, false);
-        state.min_waiting_ticket_end = u64::MAX;
-        inner.durable_published.notify_all();
+        {
+            let waiting = state.durability_driver_waiters;
+            record_durable_notification_for_waiters(inner, state, waiting);
+        }
+        for waiter in state.follower_waiters.values() {
+            waiter.notify_one();
+        }
     }
 }
 
@@ -6987,7 +7011,7 @@ mod tests {
             std::thread::yield_now();
         }
 
-        // Publish only ticket 1 (min_waiting_ticket_end == 2 > 1), then drop driver1 (notify_one).
+        // Publish only ticket 1 (no waiting ticket is covered), then drop driver1 (notify_one).
         let frontier1 = coordinator.reserve_frontier(1)?;
         coordinator.publish_durable_frontier(frontier1)?;
         first_encoded.disarm_after_durable();
@@ -7003,10 +7027,7 @@ mod tests {
         third_encoded.disarm_after_durable();
         assert_eq!(coordinator.durable_ticket_end(), 3);
         assert_eq!(coordinator.inner.state.lock().durability_driver_waiters, 0);
-        assert_eq!(
-            coordinator.inner.state.lock().min_waiting_ticket_end,
-            u64::MAX
-        );
+        assert_eq!(coordinator.inner.state.lock().follower_waiters.len(), 0);
 
         Ok(())
     }
@@ -7027,6 +7048,43 @@ mod tests {
             assert!(Instant::now() < deadline, "followers did not park in time");
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn publication_wakes_every_follower_at_the_same_ticket() -> Result<()> {
+        let coordinator = coordinator(8)?;
+        let mut encoded = admit(&batch(10), &coordinator)?.encode()?;
+        mark_producer_ready(&mut encoded, &coordinator, true)?;
+        let mut driver = coordinator
+            .acquire_durability_driver(1)?
+            .context("missing driver")?;
+
+        let (send, receive) = std::sync::mpsc::channel();
+        let followers: Vec<_> = (0..3)
+            .map(|_| {
+                let (coordinator, send) = (coordinator.clone(), send.clone());
+                std::thread::spawn(move || {
+                    let result = coordinator
+                        .acquire_durability_driver(1)
+                        .map(|driver| driver.is_none());
+                    let _ = send.send(result);
+                })
+            })
+            .collect();
+        wait_for_waiter_count(&coordinator, 3);
+        let frontier = coordinator.reserve_frontier(1)?;
+        coordinator.publish_durable_frontier(frontier)?;
+        encoded.disarm_after_durable();
+
+        for _ in 0..3 {
+            assert!(receive.recv_timeout(Duration::from_secs(2))??);
+        }
+        for follower in followers {
+            follower.join().expect("follower panicked");
+        }
+        assert!(coordinator.inner.state.lock().follower_waiters.is_empty());
+        driver.complete();
+        Ok(())
     }
 
     #[test]
@@ -7123,8 +7181,7 @@ mod tests {
 
         wait_for_waiter_count(&coordinator, 2);
 
-        // Round 1: publish ticket 1 while driver1 stays active -> wakes A (returns immediately) and
-        // B (re-parks and re-registers min_waiting_ticket_end = 3).
+        // Publishing ticket 1 wakes A while B remains registered at ticket 3.
         coordinator.publish_durable_frontier(f1)?;
         e1.disarm_after_durable();
         assert!(
@@ -7133,16 +7190,19 @@ mod tests {
         );
         fa.join().expect("follower A panicked");
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while coordinator.inner.state.lock().min_waiting_ticket_end != 3 {
-            assert!(
-                Instant::now() < deadline,
-                "follower B did not re-register min_waiting_ticket_end=3"
-            );
-            std::thread::yield_now();
-        }
+        assert_eq!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .follower_waiters
+                .first_key_value()
+                .map(|(&(end, _), _)| end),
+            Some(3),
+        );
 
-        // Round 2: publish ticket 2 -> min_waiting_ticket_end (3) > 2, so publish skips wakeup.
+        // Round 2: publish ticket 2 -> the remaining follower waits for ticket 3, so publish skips
+        // wakeup.
         let f2 = coordinator.reserve_frontier(2)?;
         coordinator.publish_durable_frontier(f2)?;
         e2.disarm_after_durable();
