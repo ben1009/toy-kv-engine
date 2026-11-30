@@ -10085,6 +10085,12 @@ impl KvEngine {
         self.inner.write_profile.snapshot()
     }
 
+    /// Snapshot of the benchmark-only WAL worker completion cycle counters.
+    #[cfg(feature = "bench")]
+    pub fn wal_worker_completion_profile(&self) -> crate::mem_table::WalWorkerCompletionSnapshot {
+        self.inner.write_profile.wal_worker_completion_snapshot()
+    }
+
     #[cfg(feature = "bench")]
     pub fn reset_write_profile(&self) {
         self.inner.write_profile.reset();

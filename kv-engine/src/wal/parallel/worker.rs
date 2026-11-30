@@ -1208,11 +1208,30 @@ impl WorkerCompletionSender {
     }
 
     fn send(&self, result: GroupWriteResult) -> Result<()> {
+        if self.enqueue(result)? {
+            self.notify_completion_queued()?;
+        }
+        Ok(())
+    }
+
+    fn notify_completion_queued(&self) -> Result<()> {
+        match self {
+            Self::Relay(_) => Ok(()),
+            Self::CursorDirect { handle, .. } => handle.notify_completion_queued(),
+        }
+    }
+
+    /// Enqueue a completion and return whether the direct queue needs a progress notification.
+    fn enqueue(&self, result: GroupWriteResult) -> Result<bool> {
         match self {
             Self::Relay(sender) => sender
                 .send(result)
+                .map(|()| false)
                 .map_err(|error| anyhow!("WAL worker completion receiver stopped: {error}")),
-            Self::CursorDirect { sender, handle } => {
+            Self::CursorDirect {
+                sender,
+                handle: _handle,
+            } => {
                 if let Some(error) = &result.error {
                     bail!("WAL DATA worker reported terminal failure: {error}");
                 }
@@ -1222,13 +1241,12 @@ impl WorkerCompletionSender {
                 let event = DirectGroupWriteCompletion {
                     result,
                     #[cfg(feature = "bench")]
-                    completion_observed_at: handle.capture_data_completion_time(),
+                    completion_observed_at: _handle.capture_data_completion_time(),
                 };
                 sender.try_send(event).map_err(|error| {
                     anyhow!("Cursor direct completion queue overflow or disconnect: {error}")
                 })?;
-                handle.notify_completion_queued()?;
-                Ok(())
+                Ok(true)
             }
         }
     }
@@ -2724,6 +2742,16 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
             );
         }
         let mut state = self.slots.state.lock();
+        #[cfg(feature = "bench")]
+        if state.active_groups >= self.slots.limit()
+            && !state.closed
+            && completion_cycle_diagnostics_enabled()
+            && let Some(profile) = self.sync_progress.profile()
+        {
+            profile
+                .wal_worker_group_slot_waits
+                .fetch_add(1, Ordering::Relaxed);
+        }
         while state.active_groups >= self.slots.limit() && !state.closed {
             self.slots.available.wait(&mut state);
         }
@@ -2823,13 +2851,16 @@ fn run_worker<B: WorkerBuffer>(
             let staged = ring_staged.iter().copied().collect::<Vec<_>>();
             if let Ok(events) = core.mark_ambiguous(&staged) {
                 let io_event = sync_progress.begin_io_event();
+                let mut batch = CompletionBatch::default();
                 let _ = process_worker_events(
                     events,
                     &buffer_pool,
                     &mut group_permits,
                     &completions,
                     &io_event,
+                    &mut batch,
                 );
+                let _ = batch.flush(&completions);
             }
         }
         let reason = format!("WAL I/O worker stopped: {error:#}");
@@ -3266,35 +3297,93 @@ fn process_completions<B: WorkerBuffer>(
     slots: &GroupSlots,
     io_event: &WalIoEvent<'_>,
 ) -> Result<()> {
-    for (user_data, cqe_result) in completed {
-        let request_id = RequestId(user_data);
-        #[cfg(all(test, feature = "chaos-testing"))]
-        let cqe_result = if cqe_result >= 0 {
-            core.request_ticket_start(request_id)
-                .and_then(|ticket_start| {
-                    crate::chaos::failpoint::parallel_wal_negative_cqe_result(ticket_start).or_else(
-                        || crate::chaos::failpoint::parallel_wal_short_cqe_result(ticket_start),
-                    )
-                })
-                .unwrap_or(cqe_result)
-        } else {
-            cqe_result
-        };
-        let events = match core.complete_write(request_id, cqe_result) {
-            Ok(events) => events,
-            Err(error) => {
-                return Err(anyhow!(
-                    "invalid or stale WAL io_uring completion: {error:?}"
-                ));
+    #[cfg(feature = "bench")]
+    let cqe_count = completed.len() as u64;
+    let mut batch = CompletionBatch {
+        #[cfg(feature = "bench")]
+        diagnostics: cqe_count != 0 && completion_cycle_diagnostics_enabled(),
+        ..CompletionBatch::default()
+    };
+    let result = (|| {
+        for (user_data, cqe_result) in completed {
+            let request_id = RequestId(user_data);
+            #[cfg(all(test, feature = "chaos-testing"))]
+            let cqe_result = if cqe_result >= 0 {
+                core.request_ticket_start(request_id)
+                    .and_then(|ticket_start| {
+                        crate::chaos::failpoint::parallel_wal_negative_cqe_result(ticket_start)
+                            .or_else(|| {
+                                crate::chaos::failpoint::parallel_wal_short_cqe_result(ticket_start)
+                            })
+                    })
+                    .unwrap_or(cqe_result)
+            } else {
+                cqe_result
+            };
+            let events = match core.complete_write(request_id, cqe_result) {
+                Ok(events) => events,
+                Err(error) => {
+                    return Err(anyhow!(
+                        "invalid or stale WAL io_uring completion: {error:?}"
+                    ));
+                }
+            };
+            if core.poison_ticket.is_some() {
+                close_group_admission(slots);
             }
-        };
-        if core.poison_ticket.is_some() {
-            close_group_admission(slots);
+            process_worker_events(
+                events,
+                buffer_pool,
+                group_permits,
+                completion_tx,
+                io_event,
+                &mut batch,
+            )?;
         }
-        process_worker_events(events, buffer_pool, group_permits, completion_tx, io_event)?;
-    }
 
-    Ok(())
+        Ok(())
+    })();
+    #[cfg(feature = "bench")]
+    if batch.diagnostics
+        && let Some(profile) = io_event.progress.profile()
+    {
+        profile.record_wal_worker_completion_cycle(
+            cqe_count,
+            batch.finished,
+            batch.released,
+            batch.needs_notification,
+        );
+    }
+    // A delivery error must not strand completions already published to the direct queue.
+    result.and(batch.flush(completion_tx))
+}
+
+#[cfg(feature = "bench")]
+fn completion_cycle_diagnostics_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TOYKV_BENCH_WAL_COMPLETION_CYCLES").is_some_and(|value| value == "1")
+    })
+}
+
+#[derive(Default)]
+struct CompletionBatch {
+    needs_notification: bool,
+    #[cfg(feature = "bench")]
+    diagnostics: bool,
+    #[cfg(feature = "bench")]
+    finished: u64,
+    #[cfg(feature = "bench")]
+    released: u64,
+}
+
+impl CompletionBatch {
+    fn flush(self, sender: &WorkerCompletionSender) -> Result<()> {
+        if self.needs_notification {
+            sender.notify_completion_queued()?;
+        }
+        Ok(())
+    }
 }
 
 fn process_worker_events<B: WorkerBuffer>(
@@ -3303,6 +3392,7 @@ fn process_worker_events<B: WorkerBuffer>(
     group_permits: &mut HashMap<GroupId, GroupPermit>,
     completion_tx: &WorkerCompletionSender,
     io_event: &WalIoEvent<'_>,
+    batch: &mut CompletionBatch,
 ) -> Result<()> {
     #[cfg(feature = "bench")]
     let mut pending_timeline = None;
@@ -3321,7 +3411,13 @@ fn process_worker_events<B: WorkerBuffer>(
                 let (result, injected_failure) = inject_parallel_wal_group_failure(result);
 
                 io_event.record_group_completion(&result);
-                group_permits.remove(&GroupId(result.group_id));
+                let permit = group_permits.remove(&GroupId(result.group_id));
+                #[cfg(feature = "bench")]
+                if batch.diagnostics {
+                    batch.finished += 1;
+                    batch.released += u64::from(permit.is_some());
+                }
+                drop(permit);
                 #[cfg(feature = "bench")]
                 if let Some(timeline) = pending_timeline.take() {
                     debug_assert_eq!(timeline.group_id, result.group_id);
@@ -3333,7 +3429,9 @@ fn process_worker_events<B: WorkerBuffer>(
                 if !deliver {
                     continue;
                 }
-                let delivery_result = completion_tx.send(result);
+                let delivery_result = completion_tx.enqueue(result).map(|needs_notification| {
+                    batch.needs_notification |= needs_notification;
+                });
                 #[cfg(all(test, feature = "chaos-testing"))]
                 if delivery_result.is_ok() && injected_failure {
                     crate::chaos::failpoint::note_parallel_wal_injected_group_failure();
@@ -3484,13 +3582,16 @@ mod tests {
         ];
         let sync_progress = WalSyncProgress::default();
         let io_event = sync_progress.begin_io_event();
-        process_worker_events(
+        let mut batch = super::CompletionBatch::default();
+        let result = process_worker_events(
             events,
             &ArrayQueue::new(1),
             &mut group_permits,
             completion_sender,
             &io_event,
-        )
+            &mut batch,
+        );
+        result.and(batch.flush(completion_sender))
     }
 
     fn finish_failed_direct_worker(
@@ -5032,6 +5133,87 @@ mod tests {
             coordinator.is_poisoned(),
             "worker failure did not poison the coordinator"
         );
+    }
+
+    #[test]
+    fn cursor_direct_cycle_notifies_after_partial_enqueue_failure() -> anyhow::Result<()> {
+        check_cursor_direct_completion_cycle(1)
+    }
+
+    #[test]
+    fn cursor_direct_cycle_delivers_all_groups_with_one_token_attempt() -> anyhow::Result<()> {
+        check_cursor_direct_completion_cycle(2)
+    }
+
+    fn check_cursor_direct_completion_cycle(capacity: usize) -> anyhow::Result<()> {
+        let (coordinator, progress_tokens) = cursor_completion_coordinator()?;
+        #[cfg(feature = "bench")]
+        coordinator.set_progress_counters_enabled(true)?;
+        let (sender, receiver) = bounded(capacity);
+        let completion_sender = WorkerCompletionSender::CursorDirect {
+            sender,
+            handle: coordinator.worker_completion_handle(),
+        };
+        let drops = Arc::new(AtomicUsize::new(0));
+        let slots = direct_completion_slots();
+        slots.state.lock().active_groups = 2;
+        let mut core = WorkerCore::new();
+        let mut permits = std::collections::HashMap::new();
+        for ticket in 0..2 {
+            let group = core
+                .enqueue(make_group(
+                    ticket..ticket + 1,
+                    (ticket + 1) * 4096,
+                    1,
+                    4096,
+                    &drops,
+                ))
+                .unwrap();
+            permits.insert(
+                group,
+                GroupPermit {
+                    slots: Arc::clone(&slots),
+                },
+            );
+        }
+        let cqes = submitted_ids(&mut core, 2)
+            .into_iter()
+            .map(|id| (id.0, 4096))
+            .collect();
+        let progress = WalSyncProgress::default();
+        let result = process_completions(
+            cqes,
+            &mut core,
+            &ArrayQueue::new(1),
+            &mut permits,
+            &completion_sender,
+            &slots,
+            &progress.begin_io_event(),
+        );
+        if capacity == 1 {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("queue overflow or disconnect")
+            );
+        } else {
+            result?;
+        }
+        assert_eq!(progress_tokens.try_recv(), Ok(()));
+        for ticket in 0..capacity as u64 {
+            assert_eq!(receiver.try_recv()?.result.tickets, ticket..ticket + 1);
+        }
+        assert!(receiver.try_recv().is_err());
+        #[cfg(feature = "bench")]
+        {
+            let diagnostics = coordinator.progress_diagnostics().unwrap();
+            assert_eq!(diagnostics.token_attempts, 1);
+            assert_eq!(diagnostics.token_accepts, 1);
+        }
+        assert!(progress_tokens.try_recv().is_err());
+        assert_eq!(slots.state.lock().active_groups, 0);
+        Ok(())
     }
 
     #[test]
