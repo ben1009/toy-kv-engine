@@ -18,6 +18,13 @@ Five pairs per workload, with detailed diagnostics disabled. Changes are medians
 
 Point16 arm medians were 60.85 → 53.32 μs/Put and 52,697 → 53,347 Put/s. CPU beat the 5% reduction target. Throughput missed the +3% target. Point8 CPU increased in all five pairs, and Point1 and Point8 throughput improved in only one pair each. Batch P99 was not collected.
 
+## Acceptance decision
+
+Retain ticket-targeted wakeups as the default. The accepted performance
+exceptions are the Point8 CPU/Put regression (+2.75%) and the missed Point16
+throughput target (+0.96% measured against +3%). These two checks remain failed
+in the acceptance record.
+
 ## Paired diagnostic attribution
 
 Three pairs per workload. Both arms used producer and durability sampling every 64 operations. CPU and rewait values are arm medians.
