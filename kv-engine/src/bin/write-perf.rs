@@ -1483,6 +1483,16 @@ struct WalV8DurabilityDiagnosticsRunRecord {
     publish_notify_skipped_count: u64,
     driver_drop_notify_all_count: u64,
     driver_drop_notify_one_count: u64,
+    durability_acquire_calls: u64,
+    already_durable_returns: u64,
+    immediate_driver_elections: u64,
+    followers_entered: u64,
+    follower_wait_returns: u64,
+    follower_covered_returns: u64,
+    follower_driver_handoffs: u64,
+    follower_rewaits: u64,
+    entry_cpu_samples: u64,
+    entry_cpu_ns: u64,
     phases: Vec<WalV8DurabilityPhaseRecord>,
     follower_wait_dropped_samples: u64,
     follower_waits: Vec<WalV8FollowerWaitRecord>,
@@ -1500,6 +1510,11 @@ struct WalCpuAttributionRunRecord {
     thread_cpu_time_supported: bool,
     producer_samples: Vec<kv_engine_wrapper::mem_table::WalCpuAttributionObservation>,
     thread_samples: Vec<kv_engine_wrapper::mem_table::WalCpuThreadObservation>,
+    data_submit_calls_seen: u64,
+    data_submit_selected_samples: u64,
+    data_submit_recorded_samples: usize,
+    data_submit_dropped_samples: u64,
+    data_submit_samples: Vec<(&'static str, std::collections::BTreeMap<&'static str, u64>)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -2435,6 +2450,16 @@ fn wal_pipeline_record(
             publish_notify_skipped_count: counts.publish_notify_skipped_count,
             driver_drop_notify_all_count: counts.driver_drop_notify_all_count,
             driver_drop_notify_one_count: counts.driver_drop_notify_one_count,
+            durability_acquire_calls: counts.durability_acquire_calls,
+            already_durable_returns: counts.already_durable_returns,
+            immediate_driver_elections: counts.immediate_driver_elections,
+            followers_entered: counts.followers_entered,
+            follower_wait_returns: counts.follower_wait_returns,
+            follower_covered_returns: counts.follower_covered_returns,
+            follower_driver_handoffs: counts.follower_driver_handoffs,
+            follower_rewaits: counts.follower_rewaits,
+            entry_cpu_samples: counts.entry_cpu_samples,
+            entry_cpu_ns: counts.entry_cpu_ns,
             phases: engine
                 .wal_v8_durability_phase_observations()
                 .into_iter()
@@ -2457,6 +2482,9 @@ fn wal_pipeline_record(
     let wal_cpu_attribution = wal_cpu_attribution_sample_every.map(|sample_every| {
         let (operations_seen, selected_producer_samples, dropped_producer_samples) =
             engine.wal_cpu_attribution_counts();
+        let (data_submit_calls_seen, data_submit_selected_samples, data_submit_dropped_samples) =
+            engine.wal_data_submit_sample_counts();
+        let data_submit_samples = engine.wal_data_submit_cpu_samples();
         WalCpuAttributionRunRecord {
             sample_every,
             operations_seen,
@@ -2465,6 +2493,11 @@ fn wal_pipeline_record(
             dropped_thread_samples: engine.wal_cpu_thread_dropped_samples(),
             thread_cpu_time_supported: cfg!(target_os = "linux"),
             producer_samples: engine.wal_cpu_attribution_observations(),
+            data_submit_calls_seen,
+            data_submit_selected_samples,
+            data_submit_recorded_samples: data_submit_samples.len(),
+            data_submit_dropped_samples,
+            data_submit_samples,
             thread_samples: engine.wal_cpu_thread_observations(),
         }
     });
