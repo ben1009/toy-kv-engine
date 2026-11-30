@@ -227,12 +227,12 @@ impl PublicationSignal {
         self.changed.notify_one();
     }
 
-    fn wait(&self) {
+    fn wait(&self) -> bool {
         let mut notified = self.notified.lock();
         if !*notified {
             self.changed.wait_for(&mut notified, DRAIN_RECHECK);
         }
-        *notified = false;
+        std::mem::take(&mut *notified)
     }
 }
 
@@ -804,7 +804,7 @@ impl LsmMvccInner {
                     );
             }
         }
-        let signal = Arc::new(PublicationSignal::default());
+        let mut signal = None;
         while publication.next_to_publish <= commit_ts {
             if publication
                 .poisoned_at
@@ -813,10 +813,11 @@ impl LsmMvccInner {
                 publication.parked_publishers.remove(&commit_ts);
                 anyhow::bail!("commit sequencer requires recovery after unknown WAL durability");
             }
+            let signal = signal.get_or_insert_with(|| Arc::new(PublicationSignal::default()));
             publication
                 .parked_publishers
                 .entry(commit_ts)
-                .or_insert_with(|| Arc::clone(&signal));
+                .or_insert_with(|| Arc::clone(signal));
             #[cfg(feature = "bench")]
             let frontier_before_wait = publication.next_to_publish;
             #[cfg(feature = "bench")]
@@ -2986,6 +2987,14 @@ mod tests {
     }
 
     #[test]
+    fn publication_signal_retains_notification_sent_before_wait() {
+        let signal = PublicationSignal::default();
+        signal.notify();
+        assert!(signal.wait());
+        assert!(!signal.wait());
+    }
+
+    #[test]
     fn publication_signal_preserves_caller_park_token() {
         std::thread::spawn(|| {
             let signal = PublicationSignal::default();
@@ -3035,6 +3044,9 @@ mod tests {
                 // Pre-arm this thread's park token before entering await_publication.
                 std::thread::current().unpark();
                 let res = mvcc_a.publish_commit_ts(ts2);
+                let started = std::time::Instant::now();
+                std::thread::park_timeout(std::time::Duration::from_secs(2));
+                assert!(started.elapsed() < std::time::Duration::from_secs(1));
                 let _ = done_tx.send(res);
             })
         };
@@ -3051,9 +3063,8 @@ mod tests {
             std::thread::yield_now();
         }
 
-        // Spurious unpark on waiter thread + activity on independent mvcc_b must not
+        // A prearmed caller token and activity on independent mvcc_b must not
         // prematurely complete ts2 on mvcc_a.
-        waiter.thread().unpark();
         let b1 = mvcc_b.reserve_commit_ts().unwrap();
         mvcc_b.publish_commit_ts(b1).unwrap();
         assert!(
