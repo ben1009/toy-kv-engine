@@ -1761,8 +1761,15 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             .remaining_writes
             .checked_sub(1)
             .expect("outstanding write contributes to group count");
-        self.cancel_poisoned_ready_writes(&mut scratch.events);
-        self.finish_completed_groups(scratch);
+        if self.poison_ticket.is_none() {
+            if group.remaining_writes == 0 {
+                self.finish_group(group_id, &mut scratch.events);
+            }
+            self.normalize_stage_cursor();
+        } else {
+            self.cancel_poisoned_ready_writes(&mut scratch.events);
+            self.finish_completed_groups(scratch);
+        }
         self.assert_invariants();
 
         Ok(())
@@ -1830,75 +1837,81 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     .get(group_id)
                     .is_some_and(|group| group.remaining_writes == 0)
             }));
-        let events = &mut scratch.events;
         for group_id in scratch.completed_groups.drain(..) {
-            let group = self
-                .groups
-                .remove(&group_id)
-                .expect("completed group exists");
-            let write_count = group.request_ids.end - group.request_ids.start;
-            let write_bytes = group.write_bytes;
-            self.group_order.retain(|queued_id| *queued_id != group_id);
-            for request_id in group.request_ids.clone().map(RequestId) {
-                let write = self.writes.remove(&request_id);
-                debug_assert!(write.is_some_and(|write| write.state.is_terminal()));
-            }
-            let poison_blocks_group = self
-                .poison_ticket
-                .is_some_and(|poison| group.tickets.start >= poison);
-            let error = if poison_blocks_group {
-                group.error.or_else(|| {
-                    self.poison_ticket
-                        .map(|ticket| format!("WAL poisoned at ticket {ticket}"))
-                })
-            } else {
-                group.error
-            };
-            #[cfg(feature = "bench")]
-            if error.is_none()
-                && let Some(timeline) = group.completion_timeline
-            {
-                events.push(WorkerEvent::CompletionTimeline(Box::new(
-                    WalWorkerGroupCompletionTimeline {
-                        group_id: group_id.0,
-                        ticket_start: group.tickets.start,
-                        ticket_end: group.tickets.end,
-                        worker_tid: current_kernel_tid(),
-                        request_start: group.request_ids.start,
-                        request_end: group.request_ids.end,
-                        request_id: timeline.request_id,
-                        sampled_ticket: timeline.sampled_ticket,
-                        frame_ready_at: timeline.frame_ready_at,
-                        frame_ready_monotonic_ns: timeline.frame_ready_monotonic_ns,
-                        submit_requested_at: timeline.submit_requested_at,
-                        worker_queue_enqueued_at: timeline.worker_queue_enqueued_at,
-                        worker_accepted_at: timeline.worker_accepted_at,
-                        sqe_submitted_at: timeline.sqe_submitted_at,
-                        sqe_submitted_monotonic_ns: timeline.sqe_submitted_monotonic_ns,
-                        cqe_observed_at: timeline.cqe_observed_at,
-                        cqe_observed_monotonic_ns: timeline.cqe_observed_monotonic_ns,
-                        group_finished_at: Some(Instant::now()),
-                        group_finished_monotonic_ns: monotonic_now_ns(),
-                        result_send_started_at: None,
-                        reaper_recv_at: None,
-                        data_complete_published_at: None,
-                        data_complete_published_monotonic_ns: None,
-                        data_complete_prefix_end_before: None,
-                        data_complete_prefix_end_after: None,
-                        hol_blocker_ticket: None,
-                        publication_phases: None,
-                    },
-                )));
-            }
-            events.push(WorkerEvent::GroupFinished(GroupWriteResult {
-                group_id: group_id.0,
-                tickets: group.tickets,
-                write_count,
-                write_bytes,
-                error,
-            }));
+            self.finish_group(group_id, &mut scratch.events);
         }
+        self.normalize_stage_cursor();
+    }
 
+    fn finish_group(&mut self, group_id: GroupId, events: &mut Vec<WorkerEvent<B>>) {
+        let group = self
+            .groups
+            .remove(&group_id)
+            .expect("completed group exists");
+        let write_count = group.request_ids.end - group.request_ids.start;
+        let write_bytes = group.write_bytes;
+        self.group_order.retain(|queued_id| *queued_id != group_id);
+        for request_id in group.request_ids.clone().map(RequestId) {
+            let write = self.writes.remove(&request_id);
+            debug_assert!(write.is_some_and(|write| write.state.is_terminal()));
+        }
+        let poison_blocks_group = self
+            .poison_ticket
+            .is_some_and(|poison| group.tickets.start >= poison);
+        let error = if poison_blocks_group {
+            group.error.or_else(|| {
+                self.poison_ticket
+                    .map(|ticket| format!("WAL poisoned at ticket {ticket}"))
+            })
+        } else {
+            group.error
+        };
+        #[cfg(feature = "bench")]
+        if error.is_none()
+            && let Some(timeline) = group.completion_timeline
+        {
+            events.push(WorkerEvent::CompletionTimeline(Box::new(
+                WalWorkerGroupCompletionTimeline {
+                    group_id: group_id.0,
+                    ticket_start: group.tickets.start,
+                    ticket_end: group.tickets.end,
+                    worker_tid: current_kernel_tid(),
+                    request_start: group.request_ids.start,
+                    request_end: group.request_ids.end,
+                    request_id: timeline.request_id,
+                    sampled_ticket: timeline.sampled_ticket,
+                    frame_ready_at: timeline.frame_ready_at,
+                    frame_ready_monotonic_ns: timeline.frame_ready_monotonic_ns,
+                    submit_requested_at: timeline.submit_requested_at,
+                    worker_queue_enqueued_at: timeline.worker_queue_enqueued_at,
+                    worker_accepted_at: timeline.worker_accepted_at,
+                    sqe_submitted_at: timeline.sqe_submitted_at,
+                    sqe_submitted_monotonic_ns: timeline.sqe_submitted_monotonic_ns,
+                    cqe_observed_at: timeline.cqe_observed_at,
+                    cqe_observed_monotonic_ns: timeline.cqe_observed_monotonic_ns,
+                    group_finished_at: Some(Instant::now()),
+                    group_finished_monotonic_ns: monotonic_now_ns(),
+                    result_send_started_at: None,
+                    reaper_recv_at: None,
+                    data_complete_published_at: None,
+                    data_complete_published_monotonic_ns: None,
+                    data_complete_prefix_end_before: None,
+                    data_complete_prefix_end_after: None,
+                    hol_blocker_ticket: None,
+                    publication_phases: None,
+                },
+            )));
+        }
+        events.push(WorkerEvent::GroupFinished(GroupWriteResult {
+            group_id: group_id.0,
+            tickets: group.tickets,
+            write_count,
+            write_bytes,
+            error,
+        }));
+    }
+
+    fn normalize_stage_cursor(&mut self) {
         self.stage_cursor = if self.group_order.is_empty() {
             0
         } else {
