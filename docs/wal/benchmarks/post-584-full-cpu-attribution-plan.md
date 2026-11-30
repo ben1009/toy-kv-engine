@@ -39,7 +39,16 @@ work the change can remove. Use 3–5 μs/Put as a screening target for the next
 experiment. Blocked time and profiler percentages alone do not establish
 achievable savings.
 
+## DATA submission attribution
+
+Sampled publish calls report ordered single frame and pending fallback
+contributions separately. A fallback sample includes work performed by that
+caller for any groups it drains. The denominator includes all publish samples,
+so the two path contributions can be summed per phase for this Point workload.
+Submission mutex hold CPU includes nested work. GroupSlots acquisition excludes
+capacity waits after acquisition. Phase durations do not form disjoint totals.
+
 ## Status
 
-This PR defines the diagnostic matrix. The 12 captures and the resulting
-optimization decision are pending.
+Follower outcomes and DATA submission have bench probes. Scheduler collection
+and the 12 GCP captures are pending.

@@ -1510,6 +1510,7 @@ struct WalCpuAttributionRunRecord {
     thread_cpu_time_supported: bool,
     producer_samples: Vec<kv_engine_wrapper::mem_table::WalCpuAttributionObservation>,
     thread_samples: Vec<kv_engine_wrapper::mem_table::WalCpuThreadObservation>,
+    data_submit_samples: Vec<(&'static str, std::collections::BTreeMap<&'static str, u64>)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -2485,6 +2486,7 @@ fn wal_pipeline_record(
             dropped_thread_samples: engine.wal_cpu_thread_dropped_samples(),
             thread_cpu_time_supported: cfg!(target_os = "linux"),
             producer_samples: engine.wal_cpu_attribution_observations(),
+            data_submit_samples: engine.wal_data_submit_cpu_samples(),
             thread_samples: engine.wal_cpu_thread_observations(),
         }
     });

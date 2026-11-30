@@ -122,21 +122,25 @@ def _extract_v8_digest(result: dict[str, Any], wal_version: int) -> dict[str, An
     return _validate_v8_digest(digest)
 
 
-def _validate_follower_outcomes(durability: dict[str, Any]) -> None:
+def _validate_follower_outcomes(durability: dict[str, Any], *, required: bool = False) -> None:
     identities = {
         "durability_acquire_calls": (
             "already_durable_returns", "immediate_driver_elections", "followers_entered",
         ),
+        "followers_entered": ("follower_covered_returns", "follower_driver_handoffs"),
         "follower_wait_returns": (
             "follower_covered_returns", "follower_driver_handoffs", "follower_rewaits",
         ),
     }
     # Historical captures predate these counters.
     fields = {*identities, *(field for terms in identities.values() for field in terms)}
-    if not fields.intersection(durability):
+    fields.update(("entry_cpu_samples", "entry_cpu_ns"))
+    if not required and not fields.intersection(durability):
         return
     if any(not _valid_nonnegative_int(durability.get(field)) for field in fields):
         raise ValueError("Follower outcome counters are missing or invalid")
+    if not 0 < durability["entry_cpu_samples"] <= durability["durability_acquire_calls"] or durability["entry_cpu_ns"] == 0:
+        raise ValueError("Follower entry CPU samples are missing or invalid")
     for total, terms in identities.items():
         if durability[total] != sum(durability[term] for term in terms):
             raise ValueError(f"Follower outcome counters do not balance for {total}")
@@ -744,6 +748,51 @@ def _validate_record(record: dict[str, Any], row: dict[str, Any]) -> dict[str, A
     }
 
 
+DATA_SUBMIT_PHASES = {
+    "extent_request", "submission_lock_wait", "submission_lock_hold", "extent_ensure",
+    "credit_consume", "group_build", "group_slots_lock_wait", "channel_send",
+    "worker_signal", "cursor_update",
+}
+
+
+def _validate_data_submit_samples(samples: Any) -> None:
+    if not isinstance(samples, list) or not samples:
+        raise ValueError("DATA submission CPU samples are missing")
+    for sample in samples:
+        if not isinstance(sample, list) or len(sample) != 2:
+            raise ValueError("DATA submission CPU sample is malformed")
+        path, phases = sample
+        if (
+            path not in ("ordered_single_frame", "pending_fallback")
+            or not isinstance(phases, dict)
+            or phases.keys() != DATA_SUBMIT_PHASES
+            or any(not _valid_nonnegative_int(value) for value in phases.values())
+        ):
+            raise ValueError("DATA submission CPU sample is malformed")
+
+
+def _data_submit_cpu_summary(row: dict[str, Any]) -> dict[str, Any] | None:
+    attribution = row.get("wal_cpu_attribution") or {}
+    samples = attribution.get("data_submit_samples")
+    if not samples:
+        return None
+    # The workload reports one publish_data call per successful Point Put.
+    # Sum each class independently over all selected calls to obtain its
+    # contribution per Put, including zero contribution from the other class.
+    result = {}
+    for path in ("ordered_single_frame", "pending_fallback"):
+        selected = [phases for kind, phases in samples if kind == path]
+        result[path] = {
+            "sample_count": len(selected),
+            "sample_share": len(selected) / len(samples),
+            "cpu_us_per_put": {
+                phase: sum(values[phase] for values in selected) / len(samples) / 1000
+                for phase in samples[0][1]
+            },
+        }
+    return result
+
+
 def _distribution(values: list[float]) -> dict[str, float | int | None]:
     if not values:
         return {"count": 0, "p50": None, "p95": None, "p99": None, "mean": None}
@@ -904,6 +953,9 @@ def _run_one(
                     json.dumps(completion_handoff_timeline, indent=2) + "\n", encoding="utf-8",
                 )
             values = _validate_record(record, row)
+            if row["arm"] != "v7_parallel":
+                _validate_follower_outcomes(record["result"]["wal_pipeline"]["v8_durability_diagnostics"], required=True)
+                _validate_data_submit_samples(values["wal_cpu_attribution"].get("data_submit_samples"))
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
             exit_code = 65
             (run_dir / "validation-error.txt").write_text(f"invalid benchmark result: {error}\n", encoding="utf-8")
@@ -949,6 +1001,7 @@ def _summarize(
                 "producer_cpu_ns_by_run": [
                     _producer_phase_summary([run]).get(arm) for run in arm_runs
                 ],
+                "data_submit_cpu_by_run": [_data_submit_cpu_summary(run) for run in arm_runs],
                 "thread_roles": _thread_role_summary(arm_runs),
                 "durability_advance_cpu_ns": _durability_summary(arm_runs),
                 "digest_cpu": _digest_summary(arm_runs),

@@ -10333,6 +10333,13 @@ impl KvEngine {
     }
 
     #[cfg(feature = "bench")]
+    pub fn wal_data_submit_cpu_samples(
+        &self,
+    ) -> Vec<(&'static str, std::collections::BTreeMap<&'static str, u64>)> {
+        self.inner.write_profile.wal_data_submit_cpu_samples()
+    }
+
+    #[cfg(feature = "bench")]
     /// Sampled per-ticket producer CPU attribution records.
     pub fn wal_cpu_attribution_observations(
         &self,

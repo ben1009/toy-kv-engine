@@ -349,6 +349,11 @@ pub struct WriteProfile {
     #[cfg(feature = "bench")]
     wal_cpu_attribution_sample_every: AtomicU64,
     #[cfg(feature = "bench")]
+    wal_data_submit_sequence: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_data_submit_samples: Mutex<Vec<(bool, [u64; crate::wal::data_submit_cpu::PHASES])>>,
+
+    #[cfg(feature = "bench")]
     wal_cpu_attribution_sequence: AtomicU64,
     #[cfg(feature = "bench")]
     wal_cpu_attribution_selected_samples: AtomicU64,
@@ -1277,6 +1282,8 @@ impl WriteProfile {
         self.wal_hol_diagnostics_enabled.store(false, o);
         self.wal_v8_completion_timeline_sample_every.store(0, o);
         self.wal_v8_durability_sample_every.store(0, o);
+        self.wal_data_submit_sequence.store(0, o);
+        self.wal_data_submit_samples.lock().clear();
         self.wal_cpu_attribution_sample_every.store(0, o);
         self.clear_measurements(0);
     }
@@ -1705,6 +1712,49 @@ impl WriteProfile {
     pub(crate) fn set_wal_v8_durability_sample_every(&self, every: u64) {
         self.wal_v8_durability_sample_every
             .store(every, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn select_wal_data_submit_sample(&self) -> bool {
+        let every = self.wal_cpu_attribution_sample_every();
+        every != 0
+            && self
+                .wal_data_submit_sequence
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .wrapping_add(1)
+                .is_multiple_of(every)
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_data_submit_sample(
+        &self,
+        ordered: bool,
+        cpu_ns: [u64; crate::wal::data_submit_cpu::PHASES],
+    ) {
+        self.wal_data_submit_samples.lock().push((ordered, cpu_ns));
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn wal_data_submit_cpu_samples(
+        &self,
+    ) -> Vec<(&'static str, std::collections::BTreeMap<&'static str, u64>)> {
+        self.wal_data_submit_samples
+            .lock()
+            .iter()
+            .map(|(ordered, values)| {
+                (
+                    if *ordered {
+                        "ordered_single_frame"
+                    } else {
+                        "pending_fallback"
+                    },
+                    crate::wal::data_submit_cpu::NAMES
+                        .into_iter()
+                        .zip(*values)
+                        .collect(),
+                )
+            })
+            .collect()
     }
 
     #[cfg(feature = "bench")]

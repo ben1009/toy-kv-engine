@@ -4506,14 +4506,28 @@ impl WalV8ParallelIo {
         buffer: WalV8DataBuffer,
         frame_ready_at: Option<Instant>,
     ) -> Result<()> {
+        #[cfg(feature = "bench")]
+        let profile = self.profile.load();
+        #[cfg(feature = "bench")]
+        let mut cpu_sample = profile
+            .as_ref()
+            .and_then(|profile| crate::wal::data_submit_cpu::Sample::begin(profile));
         let allocation_end = file_offset
             .checked_add(u64::try_from(buffer.len())?)
             .context("v8 worker DATA allocation end overflows")?;
-        self.request_extent_preparation_through(allocation_end)?;
+        crate::wal::data_submit_cpu::measure!(
+            ExtentRequest,
+            self.request_extent_preparation_through(allocation_end)
+        )?;
         #[cfg(not(feature = "bench"))]
         let _ = frame_ready_at;
 
-        let mut submission = self.submission.lock();
+        let mut submission =
+            crate::wal::data_submit_cpu::measure!(SubmissionWait, self.submission.lock());
+        #[cfg(feature = "bench")]
+        let hold = crate::wal::data_submit_cpu::Timer::new(
+            crate::wal::data_submit_cpu::Phase::SubmissionHold,
+        );
         ensure!(
             ticket >= submission.next_ticket,
             "v8 DATA ticket was already submitted"
@@ -4549,6 +4563,10 @@ impl WalV8ParallelIo {
                     profile.record_wal_v8_ordered_fast_path_fallback_frontier_gap();
                 }
             } else {
+                #[cfg(feature = "bench")]
+                if let Some(sample) = &mut cpu_sample {
+                    sample.ordered = true;
+                }
                 return self.submit_ordered_single_frame_locked(
                     &mut submission,
                     ticket,
@@ -4598,6 +4616,8 @@ impl WalV8ParallelIo {
         let join_budget = self.default_group_join_budget();
         let first_ticket = submission.next_ticket;
         submission.packing = true;
+        #[cfg(feature = "bench")]
+        drop(hold);
         drop(submission);
 
         self.pack_admitted_group(first_ticket, join_budget)
@@ -4680,8 +4700,17 @@ impl WalV8ParallelIo {
         let allocation_end = file_offset
             .checked_add(u64::try_from(WAL_V8_FRAME_LEN)?)
             .context("v8 worker DATA end overflows")?;
-        self.ensure_extent_prepared_through(allocation_end)?;
-        self.consume_extent_source_credit(file_offset, allocation_end)?;
+        crate::wal::data_submit_cpu::measure!(
+            ExtentEnsure,
+            self.ensure_extent_prepared_through(allocation_end)
+        )?;
+        crate::wal::data_submit_cpu::measure!(
+            CreditConsume,
+            self.consume_extent_source_credit(file_offset, allocation_end)
+        )?;
+        #[cfg(feature = "bench")]
+        let build_buffers =
+            crate::wal::data_submit_cpu::Timer::new(crate::wal::data_submit_cpu::Phase::GroupBuild);
         let write = WriteBuffer::new(buffer, file_offset, WAL_V8_FRAME_LEN);
         #[cfg(feature = "bench")]
         let write = match frame_ready_at {
@@ -4690,8 +4719,13 @@ impl WalV8ParallelIo {
         };
         let mut writes = WriteGroupBuffers::with_capacity(1);
         writes.push(write);
-        let group = WriteGroup::new(ticket..ticket_end, writes)
-            .map_err(|error| anyhow::anyhow!("build v8 DATA worker group: {error:?}"))?;
+        #[cfg(feature = "bench")]
+        drop(build_buffers);
+        let group = crate::wal::data_submit_cpu::measure!(
+            GroupBuild,
+            WriteGroup::new(ticket..ticket_end, writes)
+        )
+        .map_err(|error| anyhow::anyhow!("build v8 DATA worker group: {error:?}"))?;
         #[cfg(test)]
         state
             .submitted_group_snapshots
@@ -4705,8 +4739,10 @@ impl WalV8ParallelIo {
         self.client
             .submit_group(group)
             .context("submit v8 DATA worker group")?;
-        state.next_ticket = ticket_end;
-        state.next_file_offset = Some(allocation_end);
+        crate::wal::data_submit_cpu::measure!(CursorUpdate, {
+            state.next_ticket = ticket_end;
+            state.next_file_offset = Some(allocation_end);
+        });
         #[cfg(test)]
         {
             state.ordered_single_frame_submit_count += 1;
@@ -4744,13 +4780,28 @@ impl WalV8ParallelIo {
             let ticket_end = ticket
                 .checked_add(1)
                 .context("v8 out-of-order DATA ticket overflows")?;
-            self.ensure_extent_prepared_through(allocation_end)?;
-            self.consume_extent_source_credit(pending.file_offset, allocation_end)?;
+            crate::wal::data_submit_cpu::measure!(
+                ExtentEnsure,
+                self.ensure_extent_prepared_through(allocation_end)
+            )?;
+            crate::wal::data_submit_cpu::measure!(
+                CreditConsume,
+                self.consume_extent_source_credit(pending.file_offset, allocation_end)
+            )?;
+            #[cfg(feature = "bench")]
+            let build_buffers = crate::wal::data_submit_cpu::Timer::new(
+                crate::wal::data_submit_cpu::Phase::GroupBuild,
+            );
             let write = WriteBuffer::new(pending.buffer, pending.file_offset, write_len);
             let mut writes = WriteGroupBuffers::with_capacity(1);
             writes.push(write);
-            let group = WriteGroup::new(ticket..ticket_end, writes)
-                .map_err(|error| anyhow::anyhow!("build v8 out-of-order DATA group: {error:?}"))?;
+            #[cfg(feature = "bench")]
+            drop(build_buffers);
+            let group = crate::wal::data_submit_cpu::measure!(
+                GroupBuild,
+                WriteGroup::new(ticket..ticket_end, writes)
+            )
+            .map_err(|error| anyhow::anyhow!("build v8 out-of-order DATA group: {error:?}"))?;
             self.client
                 .submit_group(group)
                 .context("submit out-of-order v8 DATA ticket")?;
@@ -4783,7 +4834,12 @@ impl WalV8ParallelIo {
                 window.ticket_end > first_ticket,
                 "v8 DATA packer has no admitted head"
             );
-            let mut submission = self.submission.lock();
+            let mut submission =
+                crate::wal::data_submit_cpu::measure!(SubmissionWait, self.submission.lock());
+            #[cfg(feature = "bench")]
+            let hold = crate::wal::data_submit_cpu::Timer::new(
+                crate::wal::data_submit_cpu::Phase::SubmissionHold,
+            );
             ensure!(
                 submission.packing && submission.next_ticket == first_ticket,
                 "v8 DATA packer lost its submission cursor"
@@ -4799,7 +4855,13 @@ impl WalV8ParallelIo {
                     {
                         submission.group_wait_cutoff = Some(window.ticket_end);
                     }
+                    #[cfg(feature = "bench")]
+                    drop(hold);
                     self.frames_ready.wait_for(&mut submission, remaining);
+                    #[cfg(feature = "bench")]
+                    let _hold = crate::wal::data_submit_cpu::Timer::new(
+                        crate::wal::data_submit_cpu::Phase::SubmissionHold,
+                    );
                     #[cfg(test)]
                     {
                         submission.group_wait_cutoff = None;
@@ -4898,18 +4960,24 @@ impl WalV8ParallelIo {
                 return Ok(0);
             }
 
-            self.ensure_extent_prepared_through(cursor)?;
+            crate::wal::data_submit_cpu::measure!(
+                ExtentEnsure,
+                self.ensure_extent_prepared_through(cursor)
+            )?;
             let mut writes = Vec::with_capacity(selected.len());
             for ticket in selected {
                 writes.push(self.take_pending_write(state, ticket)?);
             }
             let writes: WriteGroupBuffers<WalV8DataBuffer> = writes.into();
 
-            let group = WriteGroup::new_with_frontiers(
-                state.next_ticket..next_ticket,
-                writes,
-                allocation_start..cursor,
-                &frontier_offsets,
+            let group = crate::wal::data_submit_cpu::measure!(
+                GroupBuild,
+                WriteGroup::new_with_frontiers(
+                    state.next_ticket..next_ticket,
+                    writes,
+                    allocation_start..cursor,
+                    &frontier_offsets,
+                )
             )
             .map_err(|error| anyhow::anyhow!("build v8 DATA worker group: {error:?}"))?;
             #[cfg(test)]
@@ -4929,8 +4997,10 @@ impl WalV8ParallelIo {
                 let removed = state.frontier_offsets.remove(&offset);
                 ensure!(removed, "v8 worker FRONTIER offset disappeared");
             }
-            state.next_ticket = next_ticket;
-            state.next_file_offset = Some(cursor);
+            crate::wal::data_submit_cpu::measure!(CursorUpdate, {
+                state.next_ticket = next_ticket;
+                state.next_file_offset = Some(cursor);
+            });
             #[cfg(feature = "bench")]
             if let Some(profile) = self.profile.load_full() {
                 profile.record_wal_v8_data_group_size(selected_count);
@@ -4961,7 +5031,10 @@ impl WalV8ParallelIo {
             .checked_add(u64::try_from(write_len)?)
             .context("v8 DATA source-credit range overflows")?;
         // The driver transfers credit for FRONTIER gaps separately.
-        self.consume_extent_source_credit(pending.file_offset, write_end)?;
+        crate::wal::data_submit_cpu::measure!(
+            CreditConsume,
+            self.consume_extent_source_credit(pending.file_offset, write_end)
+        )?;
         let write = WriteBuffer::new(pending.buffer, pending.file_offset, write_len);
         #[cfg(feature = "bench")]
         let write = match pending.frame_ready_at {

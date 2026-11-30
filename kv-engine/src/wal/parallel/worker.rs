@@ -2741,7 +2741,8 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
                 "WAL write length exceeds its owned DirectBuf"
             );
         }
-        let mut state = self.slots.state.lock();
+        let mut state =
+            crate::wal::data_submit_cpu::measure!(GroupSlotsWait, self.slots.state.lock());
         #[cfg(feature = "bench")]
         if state.active_groups >= self.slots.limit()
             && !state.closed
@@ -2768,18 +2769,24 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
             if has_ticket_sample {
                 group.worker_queue_enqueued_at = Some(Instant::now());
             }
-            let send_result = self.commands.send(WorkerCommand::Group {
-                id: group_id,
-                group,
-                permit,
-            });
+            let send_result = crate::wal::data_submit_cpu::measure!(
+                ChannelSend,
+                self.commands.send(WorkerCommand::Group {
+                    id: group_id,
+                    group,
+                    permit,
+                })
+            );
             drop(state);
             match send_result {
                 Ok(()) => {
                     // The channel wakes the idle receive path. Signal the
                     // eventfd only when the worker is about to wait on ring
                     // progress; a wakeup failure cannot undo group admission.
-                    match self.wake.signal_if_waiting() {
+                    match crate::wal::data_submit_cpu::measure!(
+                        WorkerSignal,
+                        self.wake.signal_if_waiting()
+                    ) {
                         Ok(wrote_eventfd) => {
                             self.sync_progress.record_worker_eventfd_notification();
                             if wrote_eventfd {
