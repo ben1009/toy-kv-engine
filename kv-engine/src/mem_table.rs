@@ -172,9 +172,15 @@ pub struct WriteProfile {
     /// Groups finished during CQE drain processing.
     #[cfg(feature = "bench")]
     wal_worker_completion_finished_groups: AtomicU64,
-    /// Permits released during CQE drains, each taking the group slots lock once.
+    /// Permits released during CQE drains.
     #[cfg(feature = "bench")]
     wal_worker_completion_permit_releases: AtomicU64,
+    /// Group-slot mutex acquisitions used to retire completed permits.
+    #[cfg(feature = "bench")]
+    wal_worker_completion_permit_release_lock_acquisitions: AtomicU64,
+    /// Calls that retired more than one permit under a single group-slot lock.
+    #[cfg(feature = "bench")]
+    wal_worker_completion_permit_release_batches: AtomicU64,
     /// Group submissions that encountered slot backpressure.
     #[cfg(feature = "bench")]
     pub(crate) wal_worker_group_slot_waits: AtomicU64,
@@ -1331,6 +1337,10 @@ impl WriteProfile {
         self.wal_worker_completion_cqes.store(0, o);
         self.wal_worker_completion_finished_groups.store(0, o);
         self.wal_worker_completion_permit_releases.store(0, o);
+        self.wal_worker_completion_permit_release_lock_acquisitions
+            .store(0, o);
+        self.wal_worker_completion_permit_release_batches
+            .store(0, o);
         self.wal_worker_group_slot_waits.store(0, o);
         self.wal_worker_eventfd_notifications.store(0, o);
         self.wal_worker_eventfd_writes.store(0, o);
@@ -2211,6 +2221,12 @@ impl WriteProfile {
             wal_worker_completion_permit_releases: self
                 .wal_worker_completion_permit_releases
                 .load(o),
+            wal_worker_completion_permit_release_lock_acquisitions: self
+                .wal_worker_completion_permit_release_lock_acquisitions
+                .load(o),
+            wal_worker_completion_permit_release_batches: self
+                .wal_worker_completion_permit_release_batches
+                .load(o),
             wal_worker_group_slot_waits: self.wal_worker_group_slot_waits.load(o),
         }
     }
@@ -2221,6 +2237,8 @@ impl WriteProfile {
         cqes: u64,
         finished: u64,
         released: u64,
+        permit_release_lock_acquisitions: u64,
+        permit_release_batches: u64,
         needs_notification: bool,
     ) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2241,6 +2259,10 @@ impl WriteProfile {
             .fetch_add(finished, Relaxed);
         self.wal_worker_completion_permit_releases
             .fetch_add(released, Relaxed);
+        self.wal_worker_completion_permit_release_lock_acquisitions
+            .fetch_add(permit_release_lock_acquisitions, Relaxed);
+        self.wal_worker_completion_permit_release_batches
+            .fetch_add(permit_release_batches, Relaxed);
     }
 
     #[cfg(feature = "bench")]
@@ -2483,6 +2505,8 @@ pub struct WalWorkerCompletionSnapshot {
     pub wal_worker_completion_cqes: u64,
     pub wal_worker_completion_finished_groups: u64,
     pub wal_worker_completion_permit_releases: u64,
+    pub wal_worker_completion_permit_release_lock_acquisitions: u64,
+    pub wal_worker_completion_permit_release_batches: u64,
     pub wal_worker_group_slot_waits: u64,
 }
 

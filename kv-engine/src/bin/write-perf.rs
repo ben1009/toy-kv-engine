@@ -1246,6 +1246,8 @@ struct WalPipelineRecord {
     worker_completion_cqes: u64,
     worker_completion_finished_groups: u64,
     worker_completion_permit_releases: u64,
+    worker_completion_permit_release_lock_acquisitions: u64,
+    worker_completion_permit_release_batches: u64,
     worker_group_slot_waits: u64,
     worker_eventfd_notifications: u64,
     worker_eventfd_writes: u64,
@@ -2569,6 +2571,10 @@ fn wal_pipeline_record(
         worker_completion_cqes: worker_completion.wal_worker_completion_cqes,
         worker_completion_finished_groups: worker_completion.wal_worker_completion_finished_groups,
         worker_completion_permit_releases: worker_completion.wal_worker_completion_permit_releases,
+        worker_completion_permit_release_lock_acquisitions: worker_completion
+            .wal_worker_completion_permit_release_lock_acquisitions,
+        worker_completion_permit_release_batches: worker_completion
+            .wal_worker_completion_permit_release_batches,
         worker_group_slot_waits: worker_completion.wal_worker_group_slot_waits,
         worker_eventfd_notifications: profile.wal_worker_eventfd_notifications,
         worker_eventfd_writes: profile.wal_worker_eventfd_writes,
