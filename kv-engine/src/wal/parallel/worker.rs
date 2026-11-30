@@ -4846,6 +4846,83 @@ mod tests {
     }
 
     #[test]
+    fn completion_scratch_is_reused_across_cycles_and_errors() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::new();
+        let slots = GroupSlots::new();
+        let pool = ArrayQueue::new(1);
+        let mut permits = std::collections::HashMap::new();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let sender = WorkerCompletionSender::Relay(tx);
+        let progress = WalSyncProgress::default();
+        let mut scratch = super::WorkerScratch::new();
+        let mut cycle = |core: &mut WorkerCore<DropProbe>, cqes| {
+            let result = process_completions(
+                cqes,
+                core,
+                &pool,
+                &mut permits,
+                &sender,
+                &slots,
+                &progress.begin_io_event(),
+                &mut scratch,
+            );
+            assert!(scratch.events.is_empty());
+            assert!(scratch.completed_groups.is_empty());
+            (result, scratch.events.capacity())
+        };
+
+        for tick in 0..2 {
+            core.enqueue(make_group(
+                tick..tick + 1,
+                (tick + 1) * 4096,
+                1,
+                4096,
+                &drops,
+            ))
+            .unwrap();
+        }
+        let requests = submitted_ids(&mut core, 2);
+        let (result, warmed) = cycle(&mut core, vec![(requests[0].0, 4096), (u64::MAX, 4096)]);
+        assert!(result.is_err());
+        assert_eq!(rx.try_recv().unwrap().tickets, 0..1);
+        let (result, capacity) = cycle(&mut core, vec![(requests[1].0, 4096)]);
+        result.unwrap();
+        assert_eq!(capacity, warmed);
+        assert_eq!(rx.try_recv().unwrap().tickets, 1..2);
+
+        core.enqueue(make_group(2..3, 3 * 4096, 2, 4096, &drops))
+            .unwrap();
+        let requests = submitted_ids(&mut core, 2);
+        cycle(&mut core, vec![(requests[1].0, 4096)]).0.unwrap();
+        assert!(rx.is_empty());
+        cycle(&mut core, vec![(requests[0].0, 4096)]).0.unwrap();
+        assert_eq!(rx.try_recv().unwrap().tickets, 2..3);
+
+        for tick in 3..6 {
+            core.enqueue(make_group(
+                tick..tick + 1,
+                (tick + 2) * 4096,
+                1,
+                4096,
+                &drops,
+            ))
+            .unwrap();
+        }
+        let requests = submitted_ids(&mut core, 1);
+        cycle(&mut core, vec![(requests[0].0, -libc::EIO)])
+            .0
+            .unwrap();
+        for tick in 3..6 {
+            let result = rx.try_recv().unwrap();
+            assert_eq!(result.tickets, tick..tick + 1);
+            assert!(result.error.is_some());
+        }
+        assert!(core.is_idle());
+        assert_eq!(drops.load(Ordering::Acquire), 7);
+    }
+
+    #[test]
     fn stale_completion_is_rejected_without_releasing_any_owned_buffer() {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut core = WorkerCore::new();
