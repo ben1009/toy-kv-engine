@@ -157,6 +157,10 @@ pub struct WriteProfile {
     pub wal_worker_eventfd_notifications: AtomicU64,
     /// Number of eventfd write syscalls used to signal queued worker commands.
     pub wal_worker_eventfd_writes: AtomicU64,
+    /// CQE drain cycles that queued at least one direct completion.
+    pub wal_worker_completion_notification_cycles: AtomicU64,
+    /// Finished groups per cycle in buckets 0, 1, 2, 3–4, 5–8, and 9+.
+    pub wal_worker_finished_groups_per_cycle_histogram: [AtomicU64; 6],
     /// Nonempty worker CQE drain cycles.
     pub wal_worker_completion_cycles: AtomicU64,
     /// CQEs offered to completion processing in those cycles.
@@ -1312,6 +1316,10 @@ impl WriteProfile {
             self.wal_v8_follower_wait_dropped_samples.store(0, o);
             self.configure_commit_order_trace(commit_order_trace_limit);
         }
+        self.wal_worker_completion_notification_cycles.store(0, o);
+        for bucket in &self.wal_worker_finished_groups_per_cycle_histogram {
+            bucket.store(0, o);
+        }
         self.wal_worker_completion_cycles.store(0, o);
         self.wal_worker_completion_cqes.store(0, o);
         self.wal_worker_completion_finished_groups.store(0, o);
@@ -1413,6 +1421,12 @@ impl WriteProfile {
             wal_outstanding_write_sqes_max: self.wal_outstanding_write_sqes_max.load(o),
             wal_sync_count: self.wal_sync_count.load(o),
             wal_sync_groups_total: self.wal_sync_groups_total.load(o),
+            wal_worker_completion_notification_cycles: self
+                .wal_worker_completion_notification_cycles
+                .load(o),
+            wal_worker_finished_groups_per_cycle_histogram: std::array::from_fn(|i| {
+                self.wal_worker_finished_groups_per_cycle_histogram[i].load(o)
+            }),
             wal_worker_completion_cycles: self.wal_worker_completion_cycles.load(o),
             wal_worker_completion_cqes: self.wal_worker_completion_cqes.load(o),
             wal_worker_completion_finished_groups: self
@@ -2193,8 +2207,20 @@ impl WriteProfile {
         cqes: u64,
         finished: u64,
         released: u64,
+        needs_notification: bool,
     ) {
         use std::sync::atomic::Ordering::Relaxed;
+        let bucket = match finished {
+            0..=2 => finished as usize,
+            3..=4 => 3,
+            5..=8 => 4,
+            _ => 5,
+        };
+        self.wal_worker_finished_groups_per_cycle_histogram[bucket].fetch_add(1, Relaxed);
+        if needs_notification {
+            self.wal_worker_completion_notification_cycles
+                .fetch_add(1, Relaxed);
+        }
         self.wal_worker_completion_cycles.fetch_add(1, Relaxed);
         self.wal_worker_completion_cqes.fetch_add(cqes, Relaxed);
         self.wal_worker_completion_finished_groups
@@ -2455,6 +2481,8 @@ pub struct WriteProfileSnapshot {
     pub wal_outstanding_write_sqes_max: u64,
     pub wal_sync_count: u64,
     pub wal_sync_groups_total: u64,
+    pub wal_worker_completion_notification_cycles: u64,
+    pub wal_worker_finished_groups_per_cycle_histogram: [u64; 6],
     pub wal_worker_completion_cycles: u64,
     pub wal_worker_completion_cqes: u64,
     pub wal_worker_completion_finished_groups: u64,
@@ -2572,6 +2600,13 @@ impl WriteProfileSnapshot {
             wal_sync_groups_total: self
                 .wal_sync_groups_total
                 .saturating_sub(before.wal_sync_groups_total),
+            wal_worker_completion_notification_cycles: self
+                .wal_worker_completion_notification_cycles
+                .saturating_sub(before.wal_worker_completion_notification_cycles),
+            wal_worker_finished_groups_per_cycle_histogram: std::array::from_fn(|i| {
+                self.wal_worker_finished_groups_per_cycle_histogram[i]
+                    .saturating_sub(before.wal_worker_finished_groups_per_cycle_histogram[i])
+            }),
             wal_worker_completion_cycles: self
                 .wal_worker_completion_cycles
                 .saturating_sub(before.wal_worker_completion_cycles),

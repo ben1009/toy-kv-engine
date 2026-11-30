@@ -1240,6 +1240,8 @@ struct WalPipelineRecord {
     sync_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     sync_groups_total: Option<u64>,
+    worker_completion_notification_cycles: u64,
+    worker_finished_groups_per_cycle_histogram: [u64; 6],
     worker_completion_cycles: u64,
     worker_completion_cqes: u64,
     worker_completion_finished_groups: u64,
@@ -2558,6 +2560,9 @@ fn wal_pipeline_record(
         outstanding_write_sqes_max: profile.wal_outstanding_write_sqes_max,
         sync_count: profile.wal_sync_count,
         sync_groups_total: detailed.then_some(profile.wal_sync_groups_total),
+        worker_completion_notification_cycles: profile.wal_worker_completion_notification_cycles,
+        worker_finished_groups_per_cycle_histogram: profile
+            .wal_worker_finished_groups_per_cycle_histogram,
         worker_completion_cycles: profile.wal_worker_completion_cycles,
         worker_completion_cqes: profile.wal_worker_completion_cqes,
         worker_completion_finished_groups: profile.wal_worker_completion_finished_groups,

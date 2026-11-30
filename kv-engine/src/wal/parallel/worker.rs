@@ -2745,6 +2745,7 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
         #[cfg(feature = "bench")]
         if state.active_groups >= self.slots.limit()
             && !state.closed
+            && completion_cycle_diagnostics_enabled()
             && let Some(profile) = self.sync_progress.profile()
         {
             profile
@@ -3298,7 +3299,11 @@ fn process_completions<B: WorkerBuffer>(
 ) -> Result<()> {
     #[cfg(feature = "bench")]
     let cqe_count = completed.len() as u64;
-    let mut batch = CompletionBatch::default();
+    let mut batch = CompletionBatch {
+        #[cfg(feature = "bench")]
+        diagnostics: cqe_count != 0 && completion_cycle_diagnostics_enabled(),
+        ..CompletionBatch::default()
+    };
     let result = (|| {
         for (user_data, cqe_result) in completed {
             let request_id = RequestId(user_data);
@@ -3339,18 +3344,33 @@ fn process_completions<B: WorkerBuffer>(
         Ok(())
     })();
     #[cfg(feature = "bench")]
-    if cqe_count != 0
+    if batch.diagnostics
         && let Some(profile) = io_event.progress.profile()
     {
-        profile.record_wal_worker_completion_cycle(cqe_count, batch.finished, batch.released);
+        profile.record_wal_worker_completion_cycle(
+            cqe_count,
+            batch.finished,
+            batch.released,
+            batch.needs_notification,
+        );
     }
     // A delivery error must not strand completions already published to the direct queue.
     result.and(batch.flush(completion_tx))
 }
 
+#[cfg(feature = "bench")]
+fn completion_cycle_diagnostics_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TOYKV_BENCH_WAL_COMPLETION_CYCLES").is_some_and(|value| value == "1")
+    })
+}
+
 #[derive(Default)]
 struct CompletionBatch {
     needs_notification: bool,
+    #[cfg(feature = "bench")]
+    diagnostics: bool,
     #[cfg(feature = "bench")]
     finished: u64,
     #[cfg(feature = "bench")]
@@ -3393,7 +3413,7 @@ fn process_worker_events<B: WorkerBuffer>(
                 io_event.record_group_completion(&result);
                 let permit = group_permits.remove(&GroupId(result.group_id));
                 #[cfg(feature = "bench")]
-                {
+                if batch.diagnostics {
                     batch.finished += 1;
                     batch.released += u64::from(permit.is_some());
                 }
@@ -5117,8 +5137,19 @@ mod tests {
 
     #[test]
     fn cursor_direct_cycle_notifies_after_partial_enqueue_failure() -> anyhow::Result<()> {
+        check_cursor_direct_completion_cycle(1)
+    }
+
+    #[test]
+    fn cursor_direct_cycle_delivers_all_groups_with_one_token_attempt() -> anyhow::Result<()> {
+        check_cursor_direct_completion_cycle(2)
+    }
+
+    fn check_cursor_direct_completion_cycle(capacity: usize) -> anyhow::Result<()> {
         let (coordinator, progress_tokens) = cursor_completion_coordinator()?;
-        let (sender, receiver) = bounded(1);
+        #[cfg(feature = "bench")]
+        coordinator.set_progress_counters_enabled(true)?;
+        let (sender, receiver) = bounded(capacity);
         let completion_sender = WorkerCompletionSender::CursorDirect {
             sender,
             handle: coordinator.worker_completion_handle(),
@@ -5150,7 +5181,7 @@ mod tests {
             .map(|id| (id.0, 4096))
             .collect();
         let progress = WalSyncProgress::default();
-        let error = process_completions(
+        let result = process_completions(
             cqes,
             &mut core,
             &ArrayQueue::new(1),
@@ -5158,11 +5189,28 @@ mod tests {
             &completion_sender,
             &slots,
             &progress.begin_io_event(),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("queue overflow or disconnect"));
-        assert_eq!(receiver.try_recv()?.result.tickets, 0..1);
+        );
+        if capacity == 1 {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("queue overflow or disconnect")
+            );
+        } else {
+            result?;
+        }
         assert_eq!(progress_tokens.try_recv(), Ok(()));
+        for ticket in 0..capacity as u64 {
+            assert_eq!(receiver.try_recv()?.result.tickets, ticket..ticket + 1);
+        }
+        assert!(receiver.try_recv().is_err());
+        #[cfg(feature = "bench")]
+        {
+            let diagnostics = coordinator.progress_diagnostics().unwrap();
+            assert_eq!(diagnostics.token_attempts, 1);
+            assert_eq!(diagnostics.token_accepts, 1);
+        }
         assert!(progress_tokens.try_recv().is_err());
         assert_eq!(slots.state.lock().active_groups, 0);
         Ok(())

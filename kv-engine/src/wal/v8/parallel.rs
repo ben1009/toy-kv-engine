@@ -1064,7 +1064,7 @@ impl WalV8ParallelCoordinator {
     }
 
     #[cfg(feature = "bench")]
-    pub(super) fn progress_diagnostics(&self) -> Option<WalV8ProgressDiagnostics> {
+    pub(in crate::wal) fn progress_diagnostics(&self) -> Option<WalV8ProgressDiagnostics> {
         let enabled = self
             .inner
             .data_completion_timestamps_enabled
