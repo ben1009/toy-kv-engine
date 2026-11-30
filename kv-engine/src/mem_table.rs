@@ -371,7 +371,7 @@ pub struct WriteProfile {
     #[cfg(feature = "bench")]
     wal_v8_durability_completed_advance_sequence: AtomicU64,
     #[cfg(feature = "bench")]
-    wal_v8_acquire_stats: [AtomicU64; 15],
+    wal_v8_acquire_stats: [AtomicU64; 16],
     #[cfg(feature = "bench")]
     wal_v8_durability_phases: Mutex<Vec<WalV8DurabilityPhaseObservation>>,
     #[cfg(feature = "bench")]
@@ -714,6 +714,7 @@ pub(crate) enum WalV8AcquireCounter {
     TargetedPublishCycles,
     TargetedPublishWakeups,
     HandoffWakeups,
+    HandoffCoveredWakeups,
     PoisonWakeups,
     CloseWakeups,
 }
@@ -965,6 +966,7 @@ pub struct WalV8DurabilityDiagnosticCounts {
     pub targeted_publish_cycles: u64,
     pub targeted_publish_wakeups: u64,
     pub handoff_wakeups: u64,
+    pub handoff_covered_wakeups: u64,
     pub poison_wakeups: u64,
     pub close_wakeups: u64,
     pub publish_notify_all_count: u64,
@@ -2022,6 +2024,9 @@ impl WriteProfile {
                 .load(std::sync::atomic::Ordering::Relaxed),
             targeted_publish_wakeups: self.wal_v8_acquire_stats
                 [WalV8AcquireCounter::TargetedPublishWakeups as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            handoff_covered_wakeups: self.wal_v8_acquire_stats
+                [WalV8AcquireCounter::HandoffCoveredWakeups as usize]
                 .load(std::sync::atomic::Ordering::Relaxed),
             handoff_wakeups: self.wal_v8_acquire_stats
                 [WalV8AcquireCounter::HandoffWakeups as usize]

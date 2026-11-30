@@ -6,7 +6,7 @@
 //! driver and followers.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     ops::Range,
     sync::{
         Arc,
@@ -14,9 +14,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-
-#[cfg(feature = "bench")]
-use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender};
@@ -3428,7 +3425,17 @@ impl Drop for WalV8DurabilityDriver {
         state.durability_driver_active = false;
         let inner = &self.coordinator.inner;
         if !state.poisoned {
-            notify_covered_followers(inner, &mut state);
+            let _covered = notify_covered_followers(inner, &mut state);
+            #[cfg(feature = "bench")]
+            if _covered > 0
+                && let Some(profile) = inner.profile.load().as_ref()
+                && profile.wal_v8_durability_sample_every() > 0
+            {
+                profile.record_wal_v8_acquire(
+                    crate::mem_table::WalV8AcquireCounter::HandoffCoveredWakeups,
+                    _covered,
+                );
+            }
             // Skip covered followers. They return without taking ownership,
             // so one uncovered caller must also get a chance to drive.
             let next = state

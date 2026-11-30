@@ -122,21 +122,25 @@ def _extract_v8_digest(result: dict[str, Any], wal_version: int) -> dict[str, An
     return _validate_v8_digest(digest)
 
 
-def _validate_follower_outcomes(durability: dict[str, Any]) -> None:
+def _validate_follower_outcomes(durability: dict[str, Any], *, required: bool = False) -> None:
     identities = {
         "durability_acquire_calls": (
             "already_durable_returns", "immediate_driver_elections", "followers_entered",
         ),
+        "followers_entered": ("follower_covered_returns", "follower_driver_handoffs"),
         "follower_wait_returns": (
             "follower_covered_returns", "follower_driver_handoffs", "follower_rewaits",
         ),
     }
     # Historical captures predate these counters.
     fields = {*identities, *(field for terms in identities.values() for field in terms)}
-    if not fields.intersection(durability):
+    fields.update(("entry_cpu_samples", "entry_cpu_ns"))
+    if not required and not fields.intersection(durability):
         return
     if any(not _valid_nonnegative_int(durability.get(field)) for field in fields):
         raise ValueError("Follower outcome counters are missing or invalid")
+    if not 0 < durability["entry_cpu_samples"] <= durability["durability_acquire_calls"] or durability["entry_cpu_ns"] == 0:
+        raise ValueError("Follower entry CPU samples are missing or invalid")
     for total, terms in identities.items():
         if durability[total] != sum(durability[term] for term in terms):
             raise ValueError(f"Follower outcome counters do not balance for {total}")
@@ -904,6 +908,8 @@ def _run_one(
                     json.dumps(completion_handoff_timeline, indent=2) + "\n", encoding="utf-8",
                 )
             values = _validate_record(record, row)
+            if row["arm"] != "v7_parallel":
+                _validate_follower_outcomes(values["v8_durability_diagnostics"], required=True)
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
             exit_code = 65
             (run_dir / "validation-error.txt").write_text(f"invalid benchmark result: {error}\n", encoding="utf-8")

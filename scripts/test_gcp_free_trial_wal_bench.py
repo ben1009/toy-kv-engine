@@ -225,10 +225,19 @@ class FollowerOutcomeValidationTests(unittest.TestCase):
             "follower_covered_returns": 1,
             "follower_driver_handoffs": 1,
             "follower_rewaits": 3,
+            "entry_cpu_samples": 2,
+            "entry_cpu_ns": 100,
         }
         validate = cpu_attribution_runner._validate_follower_outcomes
         validate(counters)
         validate({})
+        with self.assertRaisesRegex(ValueError, "missing or invalid"):
+            validate({}, required=True)
+        for field in ("entry_cpu_samples", "entry_cpu_ns"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "entry CPU"):
+                validate({**counters, field: 0}, required=True)
+        with self.assertRaisesRegex(ValueError, "followers_entered"):
+            validate({**counters, "followers_entered": 3, "durability_acquire_calls": 8})
         for field in ("durability_acquire_calls", "follower_wait_returns"):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
                 validate({**counters, field: counters[field] + 1})
