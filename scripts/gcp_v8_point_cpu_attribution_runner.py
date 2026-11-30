@@ -63,6 +63,10 @@ def _run_id(row: dict[str, Any]) -> str:
     return f"r{row['repetition']}-w{row['writer']}-point-{row['arm']}"
 
 
+def _cursor_direct(row: dict[str, Any]) -> bool:
+    return row["arm"] != "v7_parallel" and row.get("cursor_direct") is True
+
+
 def _build_command(binary: Path, row: dict[str, Any], db_root: Path) -> list[str]:
     version = 7 if row["arm"] == "v7_parallel" else 8
     command = [
@@ -74,8 +78,11 @@ def _build_command(binary: Path, row: dict[str, Any], db_root: Path) -> list[str
         "--wal-sync-diagnostics",
         "--path", str(db_root / _run_id(row)),
     ]
-    command.append("--wal-completion-timeline")
-    command.extend(("--wal-completion-timeline-sample-every", str(V8_COMPLETION_TIMELINE_SAMPLE_EVERY)))
+    if _cursor_direct(row):
+        command.extend(("--wal-v8-durability-sample-every", str(V8_POINT_CPU_ATTRIBUTION_SAMPLE_EVERY)))
+    else:
+        command.extend(("--wal-completion-timeline", "--wal-completion-timeline-sample-every",
+                        str(V8_COMPLETION_TIMELINE_SAMPLE_EVERY)))
     return command
 
 
@@ -685,9 +692,12 @@ def _validate_record(record: dict[str, Any], row: dict[str, Any]) -> dict[str, A
         ):
             raise ValueError("thread-role attribution sample is malformed or incomplete")
         roles.add(sample["role"])
-    required_roles = {"io_worker_completion_processing", "v7_durability_coordinator"} if version == 7 else {
-        "io_worker_completion_processing", "v8_completion_reaper",
-    }
+    cursor_direct = _cursor_direct(row)
+    required_roles = {"io_worker_completion_processing"}
+    if version == 7:
+        required_roles.add("v7_durability_coordinator")
+    elif not cursor_direct:
+        required_roles.add("v8_completion_reaper")
     if not required_roles.issubset(roles):
         raise ValueError(f"required WAL thread roles are missing: {sorted(required_roles - roles)}")
 
@@ -696,7 +706,7 @@ def _validate_record(record: dict[str, Any], row: dict[str, Any]) -> dict[str, A
         if not isinstance(durability, dict):
             raise ValueError("V8 durability-driver samples are missing or incomplete")
         _validate_v8_durability_phase_samples(durability)
-        _validate_follower_outcomes(durability)
+        _validate_follower_outcomes(durability, required=cursor_direct)
         if pipeline.get("wal_io_stable") is not True:
             raise ValueError("WAL I/O metadata changed during the run")
         _validate_wal_io_metadata(pipeline, 8, expected_frontier_mode="direct")
@@ -704,7 +714,12 @@ def _validate_record(record: dict[str, Any], row: dict[str, Any]) -> dict[str, A
             prep = pipeline[boundary]["sliding_extent_preparation"]
             if prep.get("mode") != "sliding-point-lookahead" or prep.get("window_bytes") != 1 << 20:
                 raise ValueError(f"{boundary} does not report the planned 1 MiB Point lookahead")
-        completion_timeline = _completion_timeline_summary(pipeline.get("v8_completion_timeline"))
+            if cursor_direct and pipeline[boundary].get("cursor_direct_completion_enabled") is not True:
+                raise ValueError(f"{boundary} does not report Cursor Direct completion")
+        timeline = pipeline.get("v8_completion_timeline")
+        if cursor_direct and timeline is not None:
+            raise ValueError("Cursor Direct unexpectedly reports a V8 completion timeline")
+        completion_timeline = None if cursor_direct else _completion_timeline_summary(timeline)
     elif durability is not None:
         raise ValueError("V7 run unexpectedly reports V8 durability-driver diagnostics")
     elif pipeline.get("v8_completion_timeline") is not None:
@@ -712,16 +727,21 @@ def _validate_record(record: dict[str, Any], row: dict[str, Any]) -> dict[str, A
     else:
         completion_timeline = None
 
-    completion_handoff_timeline = _completion_handoff_timeline_summary(
-        pipeline.get("completion_handoff_timeline"),
-        int(result["ops"]),
-        wal_version=version,
-        require_publication_phases=True,
-    )
-    same_ticket_hol = _same_ticket_hol_summary(
-        pipeline.get("sync_observations"),
-        pipeline.get("completion_handoff_timeline"),
-    )
+    if cursor_direct:
+        if pipeline.get("completion_handoff_timeline") is not None:
+            raise ValueError("Cursor Direct unexpectedly reports a completion handoff timeline")
+        completion_handoff_timeline = same_ticket_hol = None
+    else:
+        completion_handoff_timeline = _completion_handoff_timeline_summary(
+            pipeline.get("completion_handoff_timeline"),
+            int(result["ops"]),
+            wal_version=version,
+            require_publication_phases=True,
+        )
+        same_ticket_hol = _same_ticket_hol_summary(
+            pipeline.get("sync_observations"),
+            pipeline.get("completion_handoff_timeline"),
+        )
 
     throughput = float(result["ops_per_sec"])
     cpu_seconds = (float(result["process_cpu_user_ms"]) + float(result["process_cpu_system_ms"])) / 1000
@@ -1007,6 +1027,9 @@ def run_suite(args: Any) -> int:
     (args.results_dir / "write-perf.sha256").write_text(args.binary_sha256 + "\n", encoding="utf-8")
     writers = tuple(args.writers)
     schedule = build_v8_point_cpu_attribution_schedule(writers, repetitions)
+    cursor_direct = getattr(args, "cursor_direct", False)
+    if cursor_direct:
+        schedule = [dict(row, cursor_direct=row["arm"] != "v7_parallel") for row in schedule]
     machine_spec = {
         "vcpus": int(args.machine_type.split("-")[2]), "ssd_count": args.ssd_count, "ssd_gib": args.ssd_gib,
     }
@@ -1015,6 +1038,8 @@ def run_suite(args: Any) -> int:
         commit=args.commit, binary_sha256=args.binary_sha256, writers=writers,
         repetitions=repetitions,
     )
+    if cursor_direct:
+        plan["cursor_direct"] = True
     (args.results_dir / "benchmark-plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     with (args.results_dir / "v8-point-cpu-attribution-schedule.tsv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=schedule[0].keys(), delimiter="\t", lineterminator="\n")
@@ -1076,6 +1101,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ssd-gib", type=int, required=True)
     parser.add_argument("--writers", required=True, help="Comma-separated writer counts from 1,4,8,16")
     parser.add_argument("--repetitions", type=int, default=1)
+    parser.add_argument("--cursor-direct", action="store_true", help="Use Cursor Direct probes for V8 runs")
     args = parser.parse_args(argv)
     if args.repetitions <= 0:
         parser.error("--repetitions must be a positive integer")
