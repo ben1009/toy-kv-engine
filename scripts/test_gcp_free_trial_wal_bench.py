@@ -214,6 +214,29 @@ BENCH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(BENCH)
 
 
+class FollowerOutcomeValidationTests(unittest.TestCase):
+    def test_follower_outcome_identities(self):
+        counters = {
+            "durability_acquire_calls": 7,
+            "already_durable_returns": 2,
+            "immediate_driver_elections": 3,
+            "followers_entered": 2,
+            "follower_wait_returns": 5,
+            "follower_covered_returns": 1,
+            "follower_driver_handoffs": 1,
+            "follower_rewaits": 3,
+        }
+        validate = cpu_attribution_runner._validate_follower_outcomes
+        validate(counters)
+        validate({})
+        for field in ("durability_acquire_calls", "follower_wait_returns"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                validate({**counters, field: counters[field] + 1})
+        del counters["followers_entered"]
+        with self.assertRaisesRegex(ValueError, "missing or invalid"):
+            validate(counters)
+
+
 class SshStreamTransferTests(unittest.TestCase):
     def test_upload_streams_bytes_over_strict_ssh(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

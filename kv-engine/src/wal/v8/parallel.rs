@@ -532,6 +532,8 @@ struct CoordinatorState {
     durability_waiters: usize,
     #[cfg(test)]
     durable_followers: usize,
+    #[cfg(test)]
+    follower_wait_returns_for_test: u64,
     #[cfg(feature = "bench")]
     ordered_link_hash_cpu_ns: u64,
     #[cfg(feature = "bench")]
@@ -1283,6 +1285,8 @@ impl WalV8ParallelCoordinator {
                     durability_waiters: 0,
                     #[cfg(test)]
                     durable_followers: 0,
+                    #[cfg(test)]
+                    follower_wait_returns_for_test: 0,
                     #[cfg(feature = "bench")]
                     ordered_link_hash_cpu_ns: 0,
                     #[cfg(feature = "bench")]
@@ -2826,15 +2830,16 @@ impl WalV8ParallelCoordinator {
             {
                 state.publish_notify_all_count += 1;
             }
+            let _notified = notify_covered_followers(&self.inner, &mut state);
             #[cfg(feature = "bench")]
+            if _notified > 0
+                && let Some(profile) = self.inner.profile.load().as_ref()
+                && profile.wal_v8_durability_sample_every() > 0
             {
-                if let Some(profile) = self.inner.profile.load().as_ref()
-                    && profile.wal_v8_durability_sample_every() > 0
-                {
-                    profile.record_wal_v8_publish_notify_all();
-                }
+                use crate::mem_table::WalV8AcquireCounter as Counter;
+                profile.record_wal_v8_acquire(Counter::TargetedPublishCycles, 1);
+                profile.record_wal_v8_acquire(Counter::TargetedPublishWakeups, _notified);
             }
-            notify_covered_followers(&self.inner, &mut state);
         } else if state.durability_driver_waiters > 0 {
             #[cfg(test)]
             {
@@ -2974,14 +2979,7 @@ impl WalV8ParallelCoordinator {
                 .fetch_or(COORDINATOR_FLAG_CLOSED, Ordering::Release);
             signal_change(&self.inner, &mut state);
             signal_durability_progress(&self.inner, &mut state);
-            #[cfg(feature = "bench")]
-            {
-                let waiting = state.durability_driver_waiters;
-                record_durable_notification_for_waiters(&self.inner, &mut state, waiting);
-            }
-            for waiter in state.follower_waiters.values() {
-                waiter.notify_one();
-            }
+            notify_terminal_followers(&self.inner, &mut state, false);
         }
         drop(state);
         self.signal_progress_token();
@@ -3110,15 +3108,31 @@ impl WalV8ParallelCoordinator {
         ticket_end: u64,
     ) -> Result<Option<WalV8DurabilityDriver>> {
         #[cfg(feature = "bench")]
+        use crate::mem_table::WalV8AcquireCounter as Counter;
+        #[cfg(feature = "bench")]
         let profile = self.inner.profile.load();
         #[cfg(feature = "bench")]
         let diagnostics_enabled = profile
             .as_ref()
             .is_some_and(|profile| profile.wal_v8_durability_sample_every() > 0);
         #[cfg(feature = "bench")]
-        let lock_wait_started = diagnostics_enabled.then(Instant::now);
+        let diagnostics = profile.as_ref().filter(|_| diagnostics_enabled);
         #[cfg(feature = "bench")]
-        let lock_wait_cpu_started = diagnostics_enabled.then(super::digest::thread_cpu_time_ns);
+        let entry_sample_id = diagnostics.and_then(|profile| {
+            let sequence = profile
+                .record_wal_v8_acquire(Counter::Calls, 1)
+                .wrapping_add(1);
+            sequence
+                .is_multiple_of(profile.wal_v8_durability_sample_every())
+                .then_some(sequence)
+        });
+        #[cfg(feature = "bench")]
+        #[cfg(feature = "bench")]
+        let lock_wait_started = entry_sample_id.is_some().then(Instant::now);
+        #[cfg(feature = "bench")]
+        let lock_wait_cpu_started = entry_sample_id
+            .is_some()
+            .then(super::digest::thread_cpu_time_ns);
         let mut state = self.inner.state.lock();
         #[cfg(feature = "bench")]
         let coordinator_lock_wait_ns = lock_wait_started
@@ -3149,34 +3163,18 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")]
         let mut followers_woken_by_last_notify = 0_u64;
 
+        #[cfg(feature = "bench")]
+        let mut entry_cpu_ns = None;
+        #[cfg(feature = "bench")]
+        let mut wait_returns = 0;
+        #[cfg(feature = "bench")]
+        let mut rewaits = 0;
+
         let mut waiter = None;
-        loop {
+        let driver = loop {
             ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
             if state.durable_ticket_end >= ticket_end {
-                #[cfg(feature = "bench")]
-                let observation = if diagnostics_enabled {
-                    make_follower_wait_observation(WalV8FollowerWaitSample {
-                        sample_id: follower_sample_id,
-                        requested_ticket_end: ticket_end,
-                        durable_ticket_end_on_resume: state.durable_ticket_end,
-                        coordinator_lock_wait_ns,
-                        coordinator_lock_wait_cpu_ns,
-                        wait_started: follower_wait_started,
-                        wait_cpu_started: follower_wait_cpu_started,
-                        condvar_wait_count: follower_condvar_wait_count,
-                        notify_to_resume_ns,
-                        followers_woken_by_last_notify,
-                    })
-                } else {
-                    None
-                };
-                drop(state);
-                #[cfg(feature = "bench")]
-                if let (Some(profile), Some(observation)) = (profile.as_ref(), observation) {
-                    profile.record_wal_v8_follower_wait(observation);
-                }
-
-                return Ok(None);
+                break None;
             }
             if !state.durability_driver_active {
                 let completion_batch = state.completion_batch.take();
@@ -3190,40 +3188,22 @@ impl WalV8ParallelCoordinator {
                     completed: false,
                     completion_batch,
                 };
-                #[cfg(feature = "bench")]
-                let observation = if diagnostics_enabled {
-                    make_follower_wait_observation(WalV8FollowerWaitSample {
-                        sample_id: follower_sample_id,
-                        requested_ticket_end: ticket_end,
-                        durable_ticket_end_on_resume: state.durable_ticket_end,
-                        coordinator_lock_wait_ns,
-                        coordinator_lock_wait_cpu_ns,
-                        wait_started: follower_wait_started,
-                        wait_cpu_started: follower_wait_cpu_started,
-                        condvar_wait_count: follower_condvar_wait_count,
-                        notify_to_resume_ns,
-                        followers_woken_by_last_notify,
-                    })
-                } else {
-                    None
-                };
-                drop(state);
-                #[cfg(feature = "bench")]
-                if let (Some(profile), Some(observation)) = (profile.as_ref(), observation) {
-                    profile.record_wal_v8_follower_wait(observation);
-                }
-
-                return Ok(Some(driver));
+                break Some(driver);
+            }
+            #[cfg(feature = "bench")]
+            if diagnostics_enabled && follower_sampling_decided {
+                rewaits += 1;
             }
             #[cfg(feature = "bench")]
             if diagnostics_enabled && !follower_sampling_decided {
                 follower_sampling_decided = true;
-                follower_sample_id = profile
-                    .as_ref()
-                    .and_then(|profile| profile.next_wal_v8_follower_sample());
+                follower_sample_id = entry_sample_id;
                 if follower_sample_id.is_some() {
                     follower_wait_started = Some(Instant::now());
-                    follower_wait_cpu_started = Some(super::digest::thread_cpu_time_ns());
+                    let boundary = super::digest::thread_cpu_time_ns();
+                    follower_wait_cpu_started = Some(boundary);
+                    entry_cpu_ns =
+                        lock_wait_cpu_started.map(|start| boundary.saturating_sub(start));
                 }
             }
             #[cfg(test)]
@@ -3244,6 +3224,10 @@ impl WalV8ParallelCoordinator {
             waiter.wait(&mut state);
             state.follower_waiters.remove(&key);
 
+            #[cfg(feature = "bench")]
+            if diagnostics_enabled {
+                wait_returns += 1;
+            }
             state.durability_driver_waiters -= 1;
             #[cfg(feature = "bench")]
             if diagnostics_enabled && follower_sample_id.is_some() {
@@ -3260,8 +3244,55 @@ impl WalV8ParallelCoordinator {
             #[cfg(test)]
             {
                 state.durable_followers -= 1;
+                state.follower_wait_returns_for_test += 1;
+            }
+        };
+        #[cfg(feature = "bench")]
+        let durable_ticket_end_on_resume = state.durable_ticket_end;
+        drop(state);
+        #[cfg(feature = "bench")]
+        if let Some(profile) = diagnostics {
+            let entry_cpu_ns = if follower_sampling_decided {
+                entry_cpu_ns
+            } else {
+                lock_wait_cpu_started
+                    .map(|start| super::digest::thread_cpu_time_ns().saturating_sub(start))
+            };
+            let observation = make_follower_wait_observation(WalV8FollowerWaitSample {
+                sample_id: follower_sample_id,
+                requested_ticket_end: ticket_end,
+                durable_ticket_end_on_resume,
+                coordinator_lock_wait_ns,
+                coordinator_lock_wait_cpu_ns,
+                wait_started: follower_wait_started,
+                wait_cpu_started: follower_wait_cpu_started,
+                condvar_wait_count: follower_condvar_wait_count,
+                notify_to_resume_ns,
+                followers_woken_by_last_notify,
+            });
+            if let Some(cpu_ns) = entry_cpu_ns {
+                profile.record_wal_v8_acquire(Counter::EntrySamples, 1);
+                profile.record_wal_v8_acquire(Counter::EntryCpuNs, cpu_ns);
+            }
+            let outcome = match (follower_sampling_decided, driver.is_some()) {
+                (false, false) => Counter::AlreadyDurable,
+                (false, true) => Counter::ImmediateDriver,
+                (true, false) => Counter::Covered,
+                (true, true) => Counter::Handoffs,
+            };
+            profile.record_wal_v8_acquire(outcome, 1);
+            if follower_sampling_decided {
+                profile.record_wal_v8_acquire(Counter::FollowersEntered, 1);
+                profile.record_wal_v8_acquire(Counter::WaitReturns, wait_returns);
+                if rewaits != 0 {
+                    profile.record_wal_v8_acquire(Counter::Rewaits, rewaits);
+                }
+            }
+            if let Some(observation) = observation {
+                profile.record_wal_v8_follower_wait(observation);
             }
         }
+        Ok(driver)
     }
 
     /// Wait for durability progress without subscribing to producer
@@ -3396,20 +3427,7 @@ impl Drop for WalV8DurabilityDriver {
         }
         state.durability_driver_active = false;
         let inner = &self.coordinator.inner;
-        if state.poisoned {
-            // Poison already notified every registered follower.
-            #[cfg(test)]
-            if state.durability_driver_waiters > 0 {
-                state.driver_drop_notify_all_count += 1;
-            }
-            #[cfg(feature = "bench")]
-            if state.durability_driver_waiters > 0
-                && let Some(profile) = inner.profile.load().as_ref()
-                && profile.wal_v8_durability_sample_every() > 0
-            {
-                profile.record_wal_v8_driver_drop_notify_all();
-            }
-        } else {
+        if !state.poisoned {
             notify_covered_followers(inner, &mut state);
             // Skip covered followers. They return without taking ownership,
             // so one uncovered caller must also get a chance to drive.
@@ -3431,7 +3449,10 @@ impl Drop for WalV8DurabilityDriver {
                     if let Some(profile) = self.coordinator.inner.profile.load().as_ref()
                         && profile.wal_v8_durability_sample_every() > 0
                     {
-                        profile.record_wal_v8_driver_drop_notify_one();
+                        profile.record_wal_v8_acquire(
+                            crate::mem_table::WalV8AcquireCounter::HandoffWakeups,
+                            1,
+                        );
                     }
                     record_durable_notification_for_waiters(inner, &mut state, 1);
                 }
@@ -4222,7 +4243,34 @@ fn signal_durability_progress(inner: &CoordinatorInner, state: &mut CoordinatorS
     inner.durability_changed.notify_all();
 }
 
-fn notify_covered_followers(_inner: &CoordinatorInner, state: &mut CoordinatorState) {
+fn notify_terminal_followers(
+    _inner: &CoordinatorInner,
+    state: &mut CoordinatorState,
+    _poison: bool,
+) {
+    let mut _notified = 0;
+    for waiter in state.follower_waiters.values() {
+        _notified += u64::from(waiter.notify_one());
+    }
+    #[cfg(feature = "bench")]
+    {
+        use crate::mem_table::WalV8AcquireCounter as Counter;
+        record_durable_notification_for_waiters(_inner, state, _notified);
+        if _notified > 0
+            && let Some(profile) = _inner.profile.load().as_ref()
+            && profile.wal_v8_durability_sample_every() > 0
+        {
+            let counter = if _poison {
+                Counter::PoisonWakeups
+            } else {
+                Counter::CloseWakeups
+            };
+            profile.record_wal_v8_acquire(counter, _notified);
+        }
+    }
+}
+
+fn notify_covered_followers(_inner: &CoordinatorInner, state: &mut CoordinatorState) -> u64 {
     let mut _notified = 0;
     for (_, waiter) in state
         .follower_waiters
@@ -4232,6 +4280,7 @@ fn notify_covered_followers(_inner: &CoordinatorInner, state: &mut CoordinatorSt
     }
     #[cfg(feature = "bench")]
     record_durable_notification_for_waiters(_inner, state, _notified);
+    _notified
 }
 
 #[cfg(feature = "bench")]
@@ -4294,14 +4343,7 @@ fn poison_locked(inner: &CoordinatorInner, state: &mut CoordinatorState) {
         signal_progress_token(inner);
         signal_change(inner, state);
         signal_durability_progress(inner, state);
-        #[cfg(feature = "bench")]
-        {
-            let waiting = state.durability_driver_waiters;
-            record_durable_notification_for_waiters(inner, state, waiting);
-        }
-        for waiter in state.follower_waiters.values() {
-            waiter.notify_one();
-        }
+        notify_terminal_followers(inner, state, true);
     }
 }
 
@@ -7201,6 +7243,15 @@ mod tests {
             Some(3),
         );
 
+        assert_eq!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .follower_wait_returns_for_test,
+            1
+        );
+
         // Round 2: publish ticket 2 -> the remaining follower waits for ticket 3, so publish skips
         // wakeup.
         let f2 = coordinator.reserve_frontier(2)?;
@@ -7322,7 +7373,7 @@ mod tests {
         for handle in handles {
             handle.join().expect("follower panicked");
         }
-        assert_eq!(wakeup_counts(&coordinator), (0, 0, 1, 0));
+        assert_eq!(wakeup_counts(&coordinator), (0, 0, 0, 0));
         assert!(coordinator.is_poisoned());
 
         Ok(())

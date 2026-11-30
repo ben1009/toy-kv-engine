@@ -122,6 +122,26 @@ def _extract_v8_digest(result: dict[str, Any], wal_version: int) -> dict[str, An
     return _validate_v8_digest(digest)
 
 
+def _validate_follower_outcomes(durability: dict[str, Any]) -> None:
+    identities = {
+        "durability_acquire_calls": (
+            "already_durable_returns", "immediate_driver_elections", "followers_entered",
+        ),
+        "follower_wait_returns": (
+            "follower_covered_returns", "follower_driver_handoffs", "follower_rewaits",
+        ),
+    }
+    # Historical captures predate these counters.
+    fields = {*identities, *(field for terms in identities.values() for field in terms)}
+    if not fields.intersection(durability):
+        return
+    if any(not _valid_nonnegative_int(durability.get(field)) for field in fields):
+        raise ValueError("Follower outcome counters are missing or invalid")
+    for total, terms in identities.items():
+        if durability[total] != sum(durability[term] for term in terms):
+            raise ValueError(f"Follower outcome counters do not balance for {total}")
+
+
 def _validate_v8_durability_phase_samples(durability: dict[str, Any]) -> None:
     phases = durability.get("phases")
     if (
@@ -672,6 +692,7 @@ def _validate_record(record: dict[str, Any], row: dict[str, Any]) -> dict[str, A
         if not isinstance(durability, dict):
             raise ValueError("V8 durability-driver samples are missing or incomplete")
         _validate_v8_durability_phase_samples(durability)
+        _validate_follower_outcomes(durability)
         if pipeline.get("wal_io_stable") is not True:
             raise ValueError("WAL I/O metadata changed during the run")
         _validate_wal_io_metadata(pipeline, 8, expected_frontier_mode="direct")
