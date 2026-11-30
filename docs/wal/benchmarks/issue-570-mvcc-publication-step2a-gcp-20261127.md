@@ -65,7 +65,7 @@
 | **C (`256 + 2A + Bcast`)** | 52,630 | 61.05 μs | 166,133 | 39,078 | 468.28 ms | 11,530 / 15,303 ns |
 | **D (`256 + 2A + Targeted`)** | 52,905 | **61.08 μs** | 220,286 | **36,340** | **96.18 ms (-79.5% vs C)** | **9,373 / 12,158 ns** |
 
-- **Key result**: Targeted wakeup (`D`) recovered **+2.71% (`5/5` wins)** Point16 throughput over `256 + 2A + Broadcast` (`C`, `51,573 → 53,205/s`), slashed `mvcc_publication` lock wait from **468.28 ms → 96.18 ms (-79.5%)**, cut `mvcc_cpu` from **13,166 ns → 9,373 ns (-28.8%)**, and kept Point16 process CPU/Put at **60.58 μs (-7.43% vs A, `5/5` wins)**.
+- **Key result**: Targeted wakeup (`D`) recovered **+2.71% (`5/5` wins)** Point16 throughput over `256 + 2A + Broadcast` (`C`, `51,573 → 53,205/s`), slashed `mvcc_publication` lock wait from **468.28 ms → 96.18 ms (-79.5%)**, cut `mvcc_cpu` from **11,530 ns → 9,373 ns (-18.7% vs C)**, and kept Point16 process CPU/Put at **60.58 μs (-7.43% vs A, `5/5` wins)**.
 
 ## 4. Cleanup Verification
 

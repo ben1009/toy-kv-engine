@@ -227,12 +227,16 @@ impl PublicationSignal {
         self.changed.notify_one();
     }
 
-    fn wait(&self) -> bool {
+    /// Returns whether the condition variable wait timed out.
+    fn wait_timed_out(&self) -> bool {
         let mut notified = self.notified.lock();
-        if !*notified {
-            self.changed.wait_for(&mut notified, DRAIN_RECHECK);
-        }
-        std::mem::take(&mut *notified)
+        let timed_out = !*notified
+            && self
+                .changed
+                .wait_for(&mut notified, DRAIN_RECHECK)
+                .timed_out();
+        *notified = false;
+        timed_out
     }
 }
 
@@ -832,7 +836,7 @@ impl LsmMvccInner {
             }
             drop(publication);
             drop(publication_lock_timer);
-            signal.wait();
+            let _timed_out = signal.wait_timed_out();
             #[cfg(feature = "bench")]
             if let Some(sample) = sample.as_deref_mut() {
                 if let Some(started) = condvar_wait_started {
@@ -878,6 +882,7 @@ impl LsmMvccInner {
                         );
                 }
                 sample.observation.condvar_returns += 1;
+                sample.observation.condvar_timeout_returns += u64::from(_timed_out);
                 if publication.next_to_publish > frontier_before_wait {
                     sample.observation.condvar_frontier_advanced_returns += 1;
                 }
@@ -2990,8 +2995,8 @@ mod tests {
     fn publication_signal_retains_notification_sent_before_wait() {
         let signal = PublicationSignal::default();
         signal.notify();
-        assert!(signal.wait());
-        assert!(!signal.wait());
+        assert!(!signal.wait_timed_out());
+        assert!(signal.wait_timed_out());
     }
 
     #[test]
@@ -2999,7 +3004,7 @@ mod tests {
         std::thread::spawn(|| {
             let signal = PublicationSignal::default();
             std::thread::current().unpark();
-            signal.wait();
+            signal.wait_timed_out();
             let started = std::time::Instant::now();
             std::thread::park_timeout(std::time::Duration::from_secs(2));
             assert!(started.elapsed() < std::time::Duration::from_secs(1));
