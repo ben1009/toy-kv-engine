@@ -52,6 +52,7 @@ their measured revisions and do not define the current writer selection.
 - [GCP Free Trial WAL benchmark runner](wal/benchmarks/gcp-free-trial-wal-bench.md)
 - [RFC 028 V8 D2 Candidate Target8 80-run qualification on GCP, 2026-11-26](wal/benchmarks/rfc-028-v8-d2-qualification-gcp-20261126.md)
 - [RFC 028 V8 equal-throughput paced latency verification on GCP, 2026-11-26](wal/benchmarks/rfc-028-v8-equal-throughput-gcp-20261126.md)
+- [V8 Worker Completion Cycle GCP diagnostic and A/B, 2026-11-30](wal/benchmarks/v8-worker-completion-cycle-gcp-20261130.md)
 - [RFC 028 V8 Cursor coalescing GCP diagnostic, 2026-11-23](wal/benchmarks/rfc-028-v8-cursor-coalescing-gcp-20261123.md)
 - [RFC 028 V7/V8 final same-host Ready Target4/8 comparison, 2026-11-25](wal/benchmarks/rfc-028-v7-v8-ready-target-final-gcp-20261125.md)
 - [GCP V8 point sync diagnostic, 2026-11-10](wal/benchmarks/rfc-026-v8-point-sync-gcp-20261110.md)

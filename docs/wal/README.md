@@ -80,6 +80,15 @@ the adoption notes above define current selection. The
 [benchmark overview](benchmarks/rfc-024-parallel-wal-benchmark.md) connects
 the retained and rejected experiments.
 
+## Worker completion cycle follow-up
+
+The [V8 Worker Completion Cycle GCP A/B](benchmarks/v8-worker-completion-cycle-gcp-20261130.md)
+found about three finished groups per Point8 completion cycle and 2.3 per
+Point16 cycle. The modeled reduction in GroupSlots mutex acquisitions exceeds
+30% for both workloads, so a separate Batch GroupPermit Retirement experiment
+is justified. The current A/B shows only small CPU/Put and throughput changes;
+the modeled lock reduction is not an observed performance gain.
+
 ## RFC 027 qualification result
 
 The [V8 Point Progress Ring](../../rfcs/027-v8-point-progress-ring.md) proposed
