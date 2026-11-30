@@ -371,7 +371,7 @@ pub struct WriteProfile {
     #[cfg(feature = "bench")]
     wal_v8_durability_completed_advance_sequence: AtomicU64,
     #[cfg(feature = "bench")]
-    wal_v8_durability_follower_sample_sequence: AtomicU64,
+    wal_v8_acquire_stats: [AtomicU64; 10],
     #[cfg(feature = "bench")]
     wal_v8_durability_phases: Mutex<Vec<WalV8DurabilityPhaseObservation>>,
     #[cfg(feature = "bench")]
@@ -698,6 +698,21 @@ pub struct WalV8AckObservation {
     pub wal_return_to_put_return_ns: u64,
 }
 
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy)]
+pub(crate) enum WalV8AcquireCounter {
+    Calls,
+    AlreadyDurable,
+    ImmediateDriver,
+    FollowersEntered,
+    WaitReturns,
+    Covered,
+    Handoffs,
+    Rewaits,
+    EntrySamples,
+    EntryCpuNs,
+}
+
 /// Sampled CPU attribution for one Point WAL ticket. Durations are captured
 /// on the producer thread and do not include time spent by other threads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -952,6 +967,16 @@ pub struct WalV8DurabilityDiagnosticCounts {
     /// `durable_published.notify_one()` handoffs from `WalV8DurabilityDriver::drop` while sampling
     /// was enabled.
     pub driver_drop_notify_one_count: u64,
+    pub durability_acquire_calls: u64,
+    pub already_durable_returns: u64,
+    pub immediate_driver_elections: u64,
+    pub followers_entered: u64,
+    pub follower_wait_returns: u64,
+    pub follower_covered_returns: u64,
+    pub follower_driver_handoffs: u64,
+    pub follower_rewaits: u64,
+    pub entry_cpu_samples: u64,
+    pub entry_cpu_ns: u64,
 }
 
 /// One sampled caller that waited for the current V8 durability driver.
@@ -1314,7 +1339,9 @@ impl WriteProfile {
             self.wal_v8_durability_advance_attempt_count.store(0, o);
             self.wal_v8_durability_completed_advance_sequence
                 .store(0, o);
-            self.wal_v8_durability_follower_sample_sequence.store(0, o);
+            for counter in &self.wal_v8_acquire_stats {
+                counter.store(0, o);
+            }
             self.wal_v8_durability_phases.lock().clear();
             self.wal_v8_durability_phase_dropped_samples.store(0, o);
             self.wal_v8_ack_observations.lock().clear();
@@ -1899,16 +1926,9 @@ impl WriteProfile {
     }
 
     #[cfg(feature = "bench")]
-    pub(crate) fn next_wal_v8_follower_sample(&self) -> Option<u64> {
-        let every = self.wal_v8_durability_sample_every();
-        if every == 0 {
-            return None;
-        }
-        let sample_id = self
-            .wal_v8_durability_follower_sample_sequence
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .saturating_add(1);
-        sample_id.is_multiple_of(every).then_some(sample_id)
+    pub(crate) fn record_wal_v8_acquire(&self, counter: WalV8AcquireCounter, value: u64) -> u64 {
+        self.wal_v8_acquire_stats[counter as usize]
+            .fetch_add(value, std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(feature = "bench")]
@@ -1995,6 +2015,34 @@ impl WriteProfile {
                 .load(std::sync::atomic::Ordering::Relaxed),
             driver_drop_notify_all_count: self
                 .wal_v8_driver_drop_notify_all_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            durability_acquire_calls: self.wal_v8_acquire_stats
+                [WalV8AcquireCounter::Calls as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            already_durable_returns: self.wal_v8_acquire_stats
+                [WalV8AcquireCounter::AlreadyDurable as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            immediate_driver_elections: self.wal_v8_acquire_stats
+                [WalV8AcquireCounter::ImmediateDriver as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            followers_entered: self.wal_v8_acquire_stats
+                [WalV8AcquireCounter::FollowersEntered as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            follower_wait_returns: self.wal_v8_acquire_stats
+                [WalV8AcquireCounter::WaitReturns as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            follower_covered_returns: self.wal_v8_acquire_stats
+                [WalV8AcquireCounter::Covered as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            follower_driver_handoffs: self.wal_v8_acquire_stats
+                [WalV8AcquireCounter::Handoffs as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            follower_rewaits: self.wal_v8_acquire_stats[WalV8AcquireCounter::Rewaits as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            entry_cpu_samples: self.wal_v8_acquire_stats
+                [WalV8AcquireCounter::EntrySamples as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            entry_cpu_ns: self.wal_v8_acquire_stats[WalV8AcquireCounter::EntryCpuNs as usize]
                 .load(std::sync::atomic::Ordering::Relaxed),
             driver_drop_notify_one_count: self
                 .wal_v8_driver_drop_notify_one_count
