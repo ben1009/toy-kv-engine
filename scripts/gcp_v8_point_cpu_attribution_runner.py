@@ -751,7 +751,7 @@ def _validate_record(record: dict[str, Any], row: dict[str, Any]) -> dict[str, A
 DATA_SUBMIT_PHASES = {
     "extent_request", "submission_lock_wait", "submission_lock_hold", "extent_ensure",
     "credit_consume", "group_build", "group_slots_lock_wait", "channel_send",
-    "worker_signal", "cursor_update",
+    "worker_signal", "cursor_update", "group_slots_capacity_wait", "submission_condvar_wait",
 }
 
 
@@ -780,13 +780,14 @@ def _data_submit_cpu_summary(row: dict[str, Any]) -> dict[str, Any] | None:
     # Sum each class independently over all selected calls to obtain its
     # contribution per Put, including zero contribution from the other class.
     result = {}
+    calls_per_put = attribution.get("data_submit_calls_seen", row["ops"]) / row["ops"]
     for path in ("ordered_single_frame", "pending_fallback"):
         selected = [phases for kind, phases in samples if kind == path]
         result[path] = {
             "sample_count": len(selected),
             "sample_share": len(selected) / len(samples),
             "cpu_us_per_put": {
-                phase: sum(values[phase] for values in selected) / len(samples) / 1000
+                phase: sum(values[phase] for values in selected) / len(samples) * calls_per_put / 1000
                 for phase in samples[0][1]
             },
         }
@@ -955,7 +956,20 @@ def _run_one(
             values = _validate_record(record, row)
             if row["arm"] != "v7_parallel":
                 _validate_follower_outcomes(record["result"]["wal_pipeline"]["v8_durability_diagnostics"], required=True)
-                _validate_data_submit_samples(values["wal_cpu_attribution"].get("data_submit_samples"))
+                attribution = values["wal_cpu_attribution"]
+                samples = attribution.get("data_submit_samples")
+                _validate_data_submit_samples(samples)
+                seen, selected, recorded, dropped = (
+                    attribution.get(f"data_submit_{key}")
+                    for key in ("calls_seen", "selected_samples", "recorded_samples", "dropped_samples")
+                )
+                if (
+                    not all(_valid_nonnegative_int(n) for n in (seen, selected, recorded, dropped))
+                    or not 0 < recorded == len(samples) <= selected <= seen
+                    or selected != recorded + dropped
+                    or dropped != 0
+                ):
+                    raise ValueError("DATA submission sample counts are incomplete or inconsistent")
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
             exit_code = 65
             (run_dir / "validation-error.txt").write_text(f"invalid benchmark result: {error}\n", encoding="utf-8")

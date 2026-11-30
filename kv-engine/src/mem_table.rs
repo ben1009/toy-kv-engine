@@ -351,6 +351,10 @@ pub struct WriteProfile {
     #[cfg(feature = "bench")]
     wal_data_submit_sequence: AtomicU64,
     #[cfg(feature = "bench")]
+    wal_data_submit_selected: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_data_submit_dropped: AtomicU64,
+    #[cfg(feature = "bench")]
     wal_data_submit_samples: Mutex<Vec<(bool, [u64; crate::wal::data_submit_cpu::PHASES])>>,
 
     #[cfg(feature = "bench")]
@@ -1282,8 +1286,6 @@ impl WriteProfile {
         self.wal_hol_diagnostics_enabled.store(false, o);
         self.wal_v8_completion_timeline_sample_every.store(0, o);
         self.wal_v8_durability_sample_every.store(0, o);
-        self.wal_data_submit_sequence.store(0, o);
-        self.wal_data_submit_samples.lock().clear();
         self.wal_cpu_attribution_sample_every.store(0, o);
         self.clear_measurements(0);
     }
@@ -1299,6 +1301,10 @@ impl WriteProfile {
     #[cfg(feature = "bench")]
     fn clear_measurements(&self, commit_order_trace_limit: u64) {
         let o = std::sync::atomic::Ordering::Relaxed;
+        self.wal_data_submit_sequence.store(0, o);
+        self.wal_data_submit_samples.lock().clear();
+        self.wal_data_submit_selected.store(0, o);
+        self.wal_data_submit_dropped.store(0, o);
         self.batch_build_ns.store(0, o);
         self.mvcc_wal_only_ns.store(0, o);
         self.wal_write_ns.store(0, o);
@@ -1716,13 +1722,20 @@ impl WriteProfile {
 
     #[cfg(feature = "bench")]
     pub(crate) fn select_wal_data_submit_sample(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
         let every = self.wal_cpu_attribution_sample_every();
-        every != 0
-            && self
-                .wal_data_submit_sequence
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                .wrapping_add(1)
-                .is_multiple_of(every)
+        if every == 0 {
+            return false;
+        }
+        let selected = self
+            .wal_data_submit_sequence
+            .fetch_add(1, Relaxed)
+            .wrapping_add(1)
+            .is_multiple_of(every);
+        if selected {
+            self.wal_data_submit_selected.fetch_add(1, Relaxed);
+        }
+        selected
     }
 
     #[cfg(feature = "bench")]
@@ -1731,7 +1744,24 @@ impl WriteProfile {
         ordered: bool,
         cpu_ns: [u64; crate::wal::data_submit_cpu::PHASES],
     ) {
-        self.wal_data_submit_samples.lock().push((ordered, cpu_ns));
+        const MAX_SAMPLES: usize = 4096;
+        let mut samples = self.wal_data_submit_samples.lock();
+        if samples.len() < MAX_SAMPLES {
+            samples.push((ordered, cpu_ns));
+        } else {
+            self.wal_data_submit_dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn wal_data_submit_sample_counts(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.wal_data_submit_sequence.load(Relaxed),
+            self.wal_data_submit_selected.load(Relaxed),
+            self.wal_data_submit_dropped.load(Relaxed),
+        )
     }
 
     #[cfg(feature = "bench")]

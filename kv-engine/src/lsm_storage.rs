@@ -10333,6 +10333,11 @@ impl KvEngine {
     }
 
     #[cfg(feature = "bench")]
+    pub fn wal_data_submit_sample_counts(&self) -> (u64, u64, u64) {
+        self.inner.write_profile.wal_data_submit_sample_counts()
+    }
+
+    #[cfg(feature = "bench")]
     pub fn wal_data_submit_cpu_samples(
         &self,
     ) -> Vec<(&'static str, std::collections::BTreeMap<&'static str, u64>)> {

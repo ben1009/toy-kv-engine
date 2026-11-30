@@ -4805,13 +4805,15 @@ impl WalV8ParallelIo {
             self.client
                 .submit_group(group)
                 .context("submit out-of-order v8 DATA ticket")?;
-            state.next_file_offset = Some(
-                state
-                    .next_file_offset
-                    .map_or(allocation_end, |next_offset| {
-                        next_offset.max(allocation_end)
-                    }),
-            );
+            crate::wal::data_submit_cpu::measure!(CursorUpdate, {
+                state.next_file_offset = Some(
+                    state
+                        .next_file_offset
+                        .map_or(allocation_end, |next_offset| {
+                            next_offset.max(allocation_end)
+                        }),
+                );
+            });
         }
 
         Ok(())
@@ -4857,7 +4859,10 @@ impl WalV8ParallelIo {
                     }
                     #[cfg(feature = "bench")]
                     drop(hold);
-                    self.frames_ready.wait_for(&mut submission, remaining);
+                    crate::wal::data_submit_cpu::measure!(
+                        SubmissionCondvarWait,
+                        self.frames_ready.wait_for(&mut submission, remaining)
+                    );
                     #[cfg(feature = "bench")]
                     let _hold = crate::wal::data_submit_cpu::Timer::new(
                         crate::wal::data_submit_cpu::Phase::SubmissionHold,
@@ -4964,11 +4969,16 @@ impl WalV8ParallelIo {
                 ExtentEnsure,
                 self.ensure_extent_prepared_through(cursor)
             )?;
-            let mut writes = Vec::with_capacity(selected.len());
+            let mut writes = crate::wal::data_submit_cpu::measure!(
+                GroupBuild,
+                Vec::with_capacity(selected.len())
+            );
             for ticket in selected {
-                writes.push(self.take_pending_write(state, ticket)?);
+                let write = self.take_pending_write(state, ticket)?;
+                crate::wal::data_submit_cpu::measure!(GroupBuild, writes.push(write));
             }
-            let writes: WriteGroupBuffers<WalV8DataBuffer> = writes.into();
+            let writes: WriteGroupBuffers<WalV8DataBuffer> =
+                crate::wal::data_submit_cpu::measure!(GroupBuild, writes.into());
 
             let group = crate::wal::data_submit_cpu::measure!(
                 GroupBuild,
@@ -5035,6 +5045,9 @@ impl WalV8ParallelIo {
             CreditConsume,
             self.consume_extent_source_credit(pending.file_offset, write_end)
         )?;
+        #[cfg(feature = "bench")]
+        let _build =
+            crate::wal::data_submit_cpu::Timer::new(crate::wal::data_submit_cpu::Phase::GroupBuild);
         let write = WriteBuffer::new(pending.buffer, pending.file_offset, write_len);
         #[cfg(feature = "bench")]
         let write = match pending.frame_ready_at {

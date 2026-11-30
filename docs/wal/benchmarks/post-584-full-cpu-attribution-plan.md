@@ -51,4 +51,9 @@ capacity waits after acquisition. Phase durations do not form disjoint totals.
 ## Status
 
 Follower outcomes and DATA submission have bench probes. Scheduler collection
-and the 12 GCP captures are pending.
+summary supports a system-wide perf script trace and filters successful
+wakeups by target TID and context switches by outgoing TID. Capture all
+benchmark TIDs across the workload lifetime, and restrict the trace window
+to measured work before dividing by successful Puts. The live capture,
+including validation of the workload TID inventory, and the 12 GCP captures
+are pending review.

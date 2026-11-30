@@ -2754,7 +2754,10 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
                 .fetch_add(1, Ordering::Relaxed);
         }
         while state.active_groups >= self.slots.limit() && !state.closed {
-            self.slots.available.wait(&mut state);
+            crate::wal::data_submit_cpu::measure!(
+                GroupSlotsCapacityWait,
+                self.slots.available.wait(&mut state)
+            );
         }
         ensure!(!state.closed, "WAL I/O worker is closed");
 

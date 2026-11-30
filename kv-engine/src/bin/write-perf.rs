@@ -1510,6 +1510,10 @@ struct WalCpuAttributionRunRecord {
     thread_cpu_time_supported: bool,
     producer_samples: Vec<kv_engine_wrapper::mem_table::WalCpuAttributionObservation>,
     thread_samples: Vec<kv_engine_wrapper::mem_table::WalCpuThreadObservation>,
+    data_submit_calls_seen: u64,
+    data_submit_selected_samples: u64,
+    data_submit_recorded_samples: usize,
+    data_submit_dropped_samples: u64,
     data_submit_samples: Vec<(&'static str, std::collections::BTreeMap<&'static str, u64>)>,
 }
 
@@ -2478,6 +2482,9 @@ fn wal_pipeline_record(
     let wal_cpu_attribution = wal_cpu_attribution_sample_every.map(|sample_every| {
         let (operations_seen, selected_producer_samples, dropped_producer_samples) =
             engine.wal_cpu_attribution_counts();
+        let (data_submit_calls_seen, data_submit_selected_samples, data_submit_dropped_samples) =
+            engine.wal_data_submit_sample_counts();
+        let data_submit_samples = engine.wal_data_submit_cpu_samples();
         WalCpuAttributionRunRecord {
             sample_every,
             operations_seen,
@@ -2486,7 +2493,11 @@ fn wal_pipeline_record(
             dropped_thread_samples: engine.wal_cpu_thread_dropped_samples(),
             thread_cpu_time_supported: cfg!(target_os = "linux"),
             producer_samples: engine.wal_cpu_attribution_observations(),
-            data_submit_samples: engine.wal_data_submit_cpu_samples(),
+            data_submit_calls_seen,
+            data_submit_selected_samples,
+            data_submit_recorded_samples: data_submit_samples.len(),
+            data_submit_dropped_samples,
+            data_submit_samples,
             thread_samples: engine.wal_cpu_thread_observations(),
         }
     });

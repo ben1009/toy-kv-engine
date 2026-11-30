@@ -15,6 +15,8 @@ mod bench {
         CreditConsume,
         GroupBuild,
         GroupSlotsWait,
+        GroupSlotsCapacityWait,
+        SubmissionCondvarWait,
         ChannelSend,
         WorkerSignal,
         CursorUpdate,
@@ -29,6 +31,8 @@ mod bench {
         "credit_consume",
         "group_build",
         "group_slots_lock_wait",
+        "group_slots_capacity_wait",
+        "submission_condvar_wait",
         "channel_send",
         "worker_signal",
         "cursor_update",
@@ -45,11 +49,8 @@ mod bench {
 
     impl<'a> Sample<'a> {
         pub fn begin(profile: &'a WriteProfile) -> Option<Self> {
-            if !profile.select_wal_data_submit_sample() {
-                return None;
-            }
             ACTIVE.with(|active| {
-                if active.get().is_some() {
+                if active.get().is_some() || !profile.select_wal_data_submit_sample() {
                     return None;
                 }
                 active.set(Some([0; PHASES]));
