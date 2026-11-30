@@ -2130,6 +2130,14 @@ impl GroupSlots {
         }
     }
 
+    fn wait_for_slot(&self, state: &mut parking_lot::MutexGuard<'_, SlotState>) {
+        while state.active_groups >= self.limit() && !state.closed {
+            state.waiting_submitters += 1;
+            self.available.wait(state);
+            state.waiting_submitters -= 1;
+        }
+    }
+
     fn release_completed_groups(&self, count: usize) -> PermitReleaseStats {
         if count == 0 {
             return PermitReleaseStats::default();
@@ -2215,8 +2223,9 @@ struct PendingGroupPermits {
 
 impl PendingGroupPermits {
     fn push(&mut self, mut permit: GroupPermit) {
+        assert!(permit.active);
         if let Some(slots) = &self.slots {
-            debug_assert!(Arc::ptr_eq(slots, &permit.slots));
+            assert!(Arc::ptr_eq(slots, &permit.slots));
         } else {
             self.slots = Some(Arc::clone(&permit.slots));
         }
@@ -2873,11 +2882,7 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
                 .wal_worker_group_slot_waits
                 .fetch_add(1, Ordering::Relaxed);
         }
-        while state.active_groups >= self.slots.limit() && !state.closed {
-            state.waiting_submitters += 1;
-            self.slots.available.wait(&mut state);
-            state.waiting_submitters -= 1;
-        }
+        self.slots.wait_for_slot(&mut state);
         ensure!(!state.closed, "WAL I/O worker is closed");
 
         if let Some(id) = state.next_group_id.checked_add(1) {
@@ -2985,7 +2990,7 @@ fn run_worker<B: WorkerBuffer>(
                     &mut batch,
                 );
                 batch.release_permits();
-                let _ = batch.flush(&completions, &io_event);
+                let _ = batch.flush(&completions);
             }
         }
         let reason = format!("WAL I/O worker stopped: {error:#}");
@@ -3422,11 +3427,14 @@ fn process_completions<B: WorkerBuffer>(
     slots: &GroupSlots,
     io_event: &WalIoEvent<'_>,
 ) -> Result<()> {
+    if completed.is_empty() {
+        return Ok(());
+    }
     #[cfg(feature = "bench")]
     let cqe_count = completed.len() as u64;
     let mut batch = CompletionBatch {
         #[cfg(feature = "bench")]
-        diagnostics: cqe_count != 0 && completion_cycle_diagnostics_enabled(),
+        diagnostics: completion_cycle_diagnostics_enabled(),
         ..CompletionBatch::default()
     };
     let result = (|| {
@@ -3473,7 +3481,7 @@ fn process_completions<B: WorkerBuffer>(
     // strand their admission slots.
     batch.release_permits();
     // A delivery error must not strand completions already published to the direct queue.
-    let delivery_result = batch.flush(completion_tx, io_event);
+    let delivery_result = batch.flush(completion_tx);
     #[cfg(feature = "bench")]
     if batch.diagnostics
         && let Some(profile) = io_event.progress.profile()
@@ -3501,13 +3509,9 @@ fn completion_cycle_diagnostics_enabled() -> bool {
 struct PendingCompletion {
     result: GroupWriteResult,
     deliver: bool,
-    #[cfg(feature = "bench")]
-    timeline: Option<WalWorkerGroupCompletionTimeline>,
-    #[cfg(all(test, feature = "chaos-testing"))]
-    injected_failure: bool,
 }
 
-const INLINE_COMPLETION_CAPACITY: usize = 4;
+const INLINE_COMPLETION_CAPACITY: usize = 8;
 
 #[derive(Default)]
 struct CompletionBatch {
@@ -3563,7 +3567,7 @@ impl CompletionBatch {
         self.record_permit_release(stats);
     }
 
-    fn flush(&mut self, sender: &WorkerCompletionSender, io_event: &WalIoEvent<'_>) -> Result<()> {
+    fn flush(&mut self, sender: &WorkerCompletionSender) -> Result<()> {
         let mut first_delivery_error = None;
         let inline_count = self
             .pending_completion_count
@@ -3572,10 +3576,10 @@ impl CompletionBatch {
             let Some(pending) = self.pending_completions[index].take() else {
                 continue;
             };
-            self.enqueue_pending_completion(pending, sender, io_event, &mut first_delivery_error);
+            self.enqueue_pending_completion(pending, sender, &mut first_delivery_error);
         }
         for pending in std::mem::take(&mut self.overflow_completions) {
-            self.enqueue_pending_completion(pending, sender, io_event, &mut first_delivery_error);
+            self.enqueue_pending_completion(pending, sender, &mut first_delivery_error);
         }
         self.pending_completion_count = 0;
 
@@ -3595,16 +3599,8 @@ impl CompletionBatch {
         &mut self,
         pending: PendingCompletion,
         sender: &WorkerCompletionSender,
-        _io_event: &WalIoEvent<'_>,
         first_delivery_error: &mut Option<anyhow::Error>,
     ) {
-        #[cfg(feature = "bench")]
-        if let Some(timeline) = pending.timeline {
-            debug_assert_eq!(timeline.group_id, pending.result.group_id);
-            _io_event.record_completion_timeline(timeline);
-            _io_event.mark_completion_timeline_send_started(pending.result.group_id);
-        }
-
         let deliver = first_delivery_error.is_none() || !sender.fail_stop_after_delivery_error();
         if !pending.deliver || !deliver {
             return;
@@ -3612,10 +3608,6 @@ impl CompletionBatch {
         let delivery_result = sender.enqueue(pending.result).map(|needs_notification| {
             self.needs_notification |= needs_notification;
         });
-        #[cfg(all(test, feature = "chaos-testing"))]
-        if delivery_result.is_ok() && pending.injected_failure {
-            crate::chaos::failpoint::note_parallel_wal_injected_group_failure();
-        }
         if let Err(error) = delivery_result {
             first_delivery_error.get_or_insert(error);
         }
@@ -3668,14 +3660,7 @@ fn process_worker_events<B: WorkerBuffer>(
                         });
                     }
                     let deliver = first_delivery_error.is_none() && result.error.is_none();
-                    batch.push_completion(PendingCompletion {
-                        deliver,
-                        result,
-                        #[cfg(feature = "bench")]
-                        timeline,
-                        #[cfg(all(test, feature = "chaos-testing"))]
-                        injected_failure,
-                    })?;
+                    batch.push_completion(PendingCompletion { deliver, result })?;
                     continue;
                 }
 
@@ -3856,7 +3841,7 @@ mod tests {
             &mut batch,
         );
         batch.release_permits();
-        result.and(batch.flush(completion_sender, &io_event))
+        result.and(batch.flush(completion_sender))
     }
 
     fn finish_failed_direct_worker(
@@ -5401,29 +5386,58 @@ mod tests {
 
     #[test]
     fn cursor_direct_cycle_notifies_after_partial_enqueue_failure() -> anyhow::Result<()> {
-        check_cursor_direct_completion_cycle(1)
+        check_cursor_direct_completion_cycle(1, false)
     }
 
     #[test]
     fn cursor_direct_cycle_delivers_all_groups_with_one_token_attempt() -> anyhow::Result<()> {
-        check_cursor_direct_completion_cycle(5)
+        check_cursor_direct_completion_cycle(9, false)
     }
 
     #[test]
     fn batch_permit_retirement_wakes_only_waiting_submitters() {
-        let slots = GroupSlots::with_limit(4);
-        {
-            let mut state = slots.state.lock();
-            state.active_groups = 3;
-            state.waiting_submitters = 2;
+        let slots = Arc::new(GroupSlots::with_limit(2));
+        slots.state.lock().active_groups = 2;
+        let mut pending = super::PendingGroupPermits::default();
+        for _ in 0..2 {
+            pending.push(GroupPermit {
+                slots: Arc::clone(&slots),
+                active: true,
+            });
         }
-
-        let stats = slots.release_completed_groups(3);
-
-        assert_eq!(stats.permit_releases, 3);
-        assert_eq!(stats.lock_acquisitions, 1);
-        assert_eq!(stats.batches, 1);
-        assert_eq!(slots.state.lock().active_groups, 0);
+        let (tx, rx) = bounded(3);
+        thread::scope(|scope| {
+            for _ in 0..3 {
+                let slots = &slots;
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let mut state = slots.state.lock();
+                    slots.wait_for_slot(&mut state);
+                    let admitted = !state.closed;
+                    if admitted {
+                        state.active_groups += 1;
+                    }
+                    tx.send(admitted).unwrap();
+                });
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while slots.state.lock().waiting_submitters != 3 {
+                if std::time::Instant::now() >= deadline {
+                    close_group_admission(&slots);
+                    panic!("submitters did not enter the slot wait");
+                }
+                thread::yield_now();
+            }
+            drop(pending);
+            let first = rx.recv_timeout(Duration::from_secs(5));
+            let second = rx.recv_timeout(Duration::from_secs(5));
+            let active = slots.state.lock().active_groups;
+            close_group_admission(&slots);
+            assert_eq!(first, Ok(true));
+            assert_eq!(second, Ok(true));
+            assert_eq!(active, 2);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(false));
+        });
         assert_eq!(
             slots.retirement_lock_acquisitions.load(Ordering::Relaxed),
             1
@@ -5432,8 +5446,16 @@ mod tests {
         assert_eq!(slots.slot_wake_notifications.load(Ordering::Relaxed), 2);
     }
 
-    fn check_cursor_direct_completion_cycle(capacity: usize) -> anyhow::Result<()> {
-        const GROUP_COUNT: usize = 5;
+    #[test]
+    fn cursor_direct_cycle_retires_collected_permits_after_stale_cqe() -> anyhow::Result<()> {
+        check_cursor_direct_completion_cycle(9, true)
+    }
+
+    fn check_cursor_direct_completion_cycle(
+        capacity: usize,
+        stale_cqe: bool,
+    ) -> anyhow::Result<()> {
+        const GROUP_COUNT: usize = 9;
 
         let (coordinator, progress_tokens) = cursor_completion_coordinator()?;
         #[cfg(feature = "bench")]
@@ -5466,10 +5488,13 @@ mod tests {
                 },
             );
         }
-        let cqes = submitted_ids(&mut core, GROUP_COUNT)
+        let mut cqes: Vec<_> = submitted_ids(&mut core, GROUP_COUNT)
             .into_iter()
             .map(|id| (id.0, 4096))
             .collect();
+        if stale_cqe {
+            cqes.insert(2, (u64::MAX, 4096));
+        }
         let progress = WalSyncProgress::default();
         let result = process_completions(
             cqes,
@@ -5480,7 +5505,12 @@ mod tests {
             &slots,
             &progress.begin_io_event(),
         );
-        if capacity == 1 {
+        if stale_cqe {
+            assert!(result.unwrap_err().to_string().contains("invalid or stale"));
+            assert_eq!(slots.state.lock().active_groups, GROUP_COUNT - 2);
+            assert_eq!(permits.len(), GROUP_COUNT - 2);
+            permits.clear();
+        } else if capacity == 1 {
             assert!(
                 result
                     .unwrap_err()
@@ -5491,7 +5521,7 @@ mod tests {
             result?;
         }
         assert_eq!(progress_tokens.try_recv(), Ok(()));
-        for ticket in 0..capacity as u64 {
+        for ticket in 0..if stale_cqe { 2 } else { capacity as u64 } {
             assert_eq!(receiver.try_recv()?.result.tickets, ticket..ticket + 1);
         }
         assert!(receiver.try_recv().is_err());
