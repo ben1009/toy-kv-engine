@@ -1670,18 +1670,32 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         if let Some(first_ambiguous_ticket) = failed_starts.into_iter().min() {
             self.poison_at(first_ambiguous_ticket);
         }
-        let mut events = self.cancel_poisoned_ready_writes();
-        events.extend(self.finish_completed_groups());
+        let mut scratch = WorkerScratch::new();
+        self.cancel_poisoned_ready_writes(&mut scratch.events);
+        self.finish_completed_groups(&mut scratch);
         self.assert_invariants();
 
-        Ok(events)
+        Ok(scratch.events)
     }
 
+    #[cfg(test)]
     fn complete_write(
         &mut self,
         request_id: RequestId,
         cqe_result: i32,
     ) -> Result<Vec<WorkerEvent<B>>, WorkerError> {
+        let mut scratch = WorkerScratch::new();
+        self.complete_write_into(request_id, cqe_result, &mut scratch)?;
+        Ok(scratch.events)
+    }
+
+    fn complete_write_into(
+        &mut self,
+        request_id: RequestId,
+        cqe_result: i32,
+        scratch: &mut WorkerScratch<B>,
+    ) -> Result<(), WorkerError> {
+        debug_assert!(scratch.events.is_empty());
         let (group_id, write_len, state) = self
             .writes
             .get(&request_id)
@@ -1736,7 +1750,9 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             self.poison_at(failed_ticket);
         }
 
-        let mut events = vec![WorkerEvent::BufferRetired(retired_buffer)];
+        scratch
+            .events
+            .push(WorkerEvent::BufferRetired(retired_buffer));
         let group = self
             .groups
             .get_mut(&group_id)
@@ -1745,16 +1761,16 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             .remaining_writes
             .checked_sub(1)
             .expect("outstanding write contributes to group count");
-        events.extend(self.cancel_poisoned_ready_writes());
-        events.extend(self.finish_completed_groups());
+        self.cancel_poisoned_ready_writes(&mut scratch.events);
+        self.finish_completed_groups(scratch);
         self.assert_invariants();
 
-        Ok(events)
+        Ok(())
     }
 
-    fn cancel_poisoned_ready_writes(&mut self) -> Vec<WorkerEvent<B>> {
+    fn cancel_poisoned_ready_writes(&mut self, events: &mut Vec<WorkerEvent<B>>) {
         let Some(poison_ticket) = self.poison_ticket else {
-            return Vec::new();
+            return;
         };
 
         let poisoned_groups = self
@@ -1767,7 +1783,6 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     .is_some_and(|group| group.tickets.start >= poison_ticket)
             })
             .collect::<Vec<_>>();
-        let mut events = Vec::new();
 
         for group_id in poisoned_groups {
             let request_ids = self
@@ -1805,24 +1820,18 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 .checked_sub(cancelled_writes)
                 .expect("cancelled writes contribute to group count");
         }
-
-        events
     }
 
-    fn finish_completed_groups(&mut self) -> Vec<WorkerEvent<B>> {
-        let completed = self
-            .group_order
-            .iter()
-            .copied()
-            .filter(|group_id| {
+    fn finish_completed_groups(&mut self, scratch: &mut WorkerScratch<B>) {
+        scratch
+            .completed_groups
+            .extend(self.group_order.iter().copied().filter(|group_id| {
                 self.groups
                     .get(group_id)
                     .is_some_and(|group| group.remaining_writes == 0)
-            })
-            .collect::<Vec<_>>();
-        let mut events = Vec::with_capacity(completed.len());
-
-        for group_id in completed {
+            }));
+        let events = &mut scratch.events;
+        for group_id in scratch.completed_groups.drain(..) {
             let group = self
                 .groups
                 .remove(&group_id)
@@ -1895,8 +1904,6 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         } else {
             self.stage_cursor % self.group_order.len()
         };
-
-        events
     }
 
     fn close(&mut self) -> Result<Vec<WorkerEvent<B>>, WorkerError> {
@@ -1926,10 +1933,11 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 .checked_sub(cancelled_writes)
                 .expect("cancelled writes contribute to group count");
         }
-        let events = self.finish_completed_groups();
+        let mut scratch = WorkerScratch::new();
+        self.finish_completed_groups(&mut scratch);
         self.assert_invariants();
 
-        Ok(events)
+        Ok(scratch.events)
     }
 
     fn has_ready_writes(&self) -> bool {
@@ -2908,6 +2916,7 @@ fn run_worker_loop<B: WorkerBuffer>(
     shutdown_reply: &mut Option<Sender<Result<(), String>>>,
     stopping: &mut bool,
 ) -> Result<()> {
+    let mut scratch = WorkerScratch::new();
     #[cfg(feature = "chaos-testing")]
     let mut deferred_lowest_group_completions = Vec::new();
 
@@ -3040,6 +3049,7 @@ fn run_worker_loop<B: WorkerBuffer>(
                 completions,
                 slots,
                 &completion_event,
+                &mut scratch,
             );
             #[cfg(feature = "bench")]
             if let Some(sample) = cpu_sample.as_mut()
@@ -3288,6 +3298,21 @@ fn drain_completions(ring: &mut io_uring::IoUring) -> Vec<(u64, i32)> {
         .collect()
 }
 
+struct WorkerScratch<B> {
+    events: Vec<WorkerEvent<B>>,
+    completed_groups: Vec<GroupId>,
+}
+
+impl<B> WorkerScratch<B> {
+    fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            completed_groups: Vec::new(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_completions<B: WorkerBuffer>(
     completed: Vec<(u64, i32)>,
     core: &mut WorkerCore<B>,
@@ -3296,6 +3321,7 @@ fn process_completions<B: WorkerBuffer>(
     completion_tx: &WorkerCompletionSender,
     slots: &GroupSlots,
     io_event: &WalIoEvent<'_>,
+    scratch: &mut WorkerScratch<B>,
 ) -> Result<()> {
     #[cfg(feature = "bench")]
     let cqe_count = completed.len() as u64;
@@ -3320,19 +3346,13 @@ fn process_completions<B: WorkerBuffer>(
             } else {
                 cqe_result
             };
-            let events = match core.complete_write(request_id, cqe_result) {
-                Ok(events) => events,
-                Err(error) => {
-                    return Err(anyhow!(
-                        "invalid or stale WAL io_uring completion: {error:?}"
-                    ));
-                }
-            };
+            core.complete_write_into(request_id, cqe_result, scratch)
+                .map_err(|error| anyhow!("invalid or stale WAL io_uring completion: {error:?}"))?;
             if core.poison_ticket.is_some() {
                 close_group_admission(slots);
             }
             process_worker_events(
-                events,
+                scratch.events.drain(..),
                 buffer_pool,
                 group_permits,
                 completion_tx,
@@ -3387,7 +3407,7 @@ impl CompletionBatch {
 }
 
 fn process_worker_events<B: WorkerBuffer>(
-    events: Vec<WorkerEvent<B>>,
+    events: impl IntoIterator<Item = WorkerEvent<B>>,
     buffer_pool: &ArrayQueue<B>,
     group_permits: &mut HashMap<GroupId, GroupPermit>,
     completion_tx: &WorkerCompletionSender,
@@ -4857,6 +4877,7 @@ mod tests {
             &completion_sender,
             &slots,
             &io_event,
+            &mut super::WorkerScratch::new(),
         )
         .expect_err("unknown completion IDs must fail the live completion path");
 
@@ -5189,6 +5210,7 @@ mod tests {
             &completion_sender,
             &slots,
             &progress.begin_io_event(),
+            &mut super::WorkerScratch::new(),
         );
         if capacity == 1 {
             assert!(
