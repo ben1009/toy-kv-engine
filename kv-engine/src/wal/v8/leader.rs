@@ -3739,6 +3739,10 @@ impl WalV8ParallelIo {
         let buffer_pool = Arc::new(ArrayQueue::<WalV8DataBuffer>::new(1));
         let direct_completion_handle = coordinator.worker_completion_handle();
         let (mut worker, direct_completions) = if direct_completion_enabled {
+            // Each queued group covers at least one distinct admitted ticket.
+            // A ticket stays in flight until durability, which requires consuming
+            // its DATA completion. Thus a drain cannot enqueue more groups than
+            // this ticket-sized queue can hold, even before notifying the consumer.
             let capacity = coordinator.completion_queue_capacity();
             ensure!(capacity > 0, "v8 direct completion queue capacity is empty");
             let (sender, receiver) = crossbeam_channel::bounded(capacity);

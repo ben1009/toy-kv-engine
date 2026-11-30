@@ -2381,6 +2381,7 @@ fn wal_pipeline_record(
     }
 
     let profile = engine.write_profile();
+    let worker_completion = engine.wal_worker_completion_profile();
     let (wal_file_length_bytes, wal_allocated_bytes) = engine.benchmark_wal_file_usage()?;
     let wal_io_end = engine
         .benchmark_wal_io_diagnostics()
@@ -2560,14 +2561,15 @@ fn wal_pipeline_record(
         outstanding_write_sqes_max: profile.wal_outstanding_write_sqes_max,
         sync_count: profile.wal_sync_count,
         sync_groups_total: detailed.then_some(profile.wal_sync_groups_total),
-        worker_completion_notification_cycles: profile.wal_worker_completion_notification_cycles,
-        worker_finished_groups_per_cycle_histogram: profile
+        worker_completion_notification_cycles: worker_completion
+            .wal_worker_completion_notification_cycles,
+        worker_finished_groups_per_cycle_histogram: worker_completion
             .wal_worker_finished_groups_per_cycle_histogram,
-        worker_completion_cycles: profile.wal_worker_completion_cycles,
-        worker_completion_cqes: profile.wal_worker_completion_cqes,
-        worker_completion_finished_groups: profile.wal_worker_completion_finished_groups,
-        worker_completion_permit_releases: profile.wal_worker_completion_permit_releases,
-        worker_group_slot_waits: profile.wal_worker_group_slot_waits,
+        worker_completion_cycles: worker_completion.wal_worker_completion_cycles,
+        worker_completion_cqes: worker_completion.wal_worker_completion_cqes,
+        worker_completion_finished_groups: worker_completion.wal_worker_completion_finished_groups,
+        worker_completion_permit_releases: worker_completion.wal_worker_completion_permit_releases,
+        worker_group_slot_waits: worker_completion.wal_worker_group_slot_waits,
         worker_eventfd_notifications: profile.wal_worker_eventfd_notifications,
         worker_eventfd_writes: profile.wal_worker_eventfd_writes,
         preallocation_ns: profile.wal_preallocation_ns,

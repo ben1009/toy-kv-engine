@@ -158,19 +158,26 @@ pub struct WriteProfile {
     /// Number of eventfd write syscalls used to signal queued worker commands.
     pub wal_worker_eventfd_writes: AtomicU64,
     /// CQE drain cycles that queued at least one direct completion.
-    pub wal_worker_completion_notification_cycles: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_worker_completion_notification_cycles: AtomicU64,
     /// Finished groups per cycle in buckets 0, 1, 2, 3–4, 5–8, and 9+.
-    pub wal_worker_finished_groups_per_cycle_histogram: [AtomicU64; 6],
+    #[cfg(feature = "bench")]
+    wal_worker_finished_groups_per_cycle_histogram: [AtomicU64; 6],
     /// Nonempty worker CQE drain cycles.
-    pub wal_worker_completion_cycles: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_worker_completion_cycles: AtomicU64,
     /// CQEs offered to completion processing in those cycles.
-    pub wal_worker_completion_cqes: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_worker_completion_cqes: AtomicU64,
     /// Groups finished during CQE drain processing.
-    pub wal_worker_completion_finished_groups: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_worker_completion_finished_groups: AtomicU64,
     /// Permits released during CQE drains, each taking the group slots lock once.
-    pub wal_worker_completion_permit_releases: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_worker_completion_permit_releases: AtomicU64,
     /// Group submissions that encountered slot backpressure.
-    pub wal_worker_group_slot_waits: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub(crate) wal_worker_group_slot_waits: AtomicU64,
     /// Time spent extending WAL preallocation, kept separate from write time.
     pub wal_preallocation_ns: AtomicU64,
     /// Time from the previous group releasing `submitting` to the next leader
@@ -1421,21 +1428,6 @@ impl WriteProfile {
             wal_outstanding_write_sqes_max: self.wal_outstanding_write_sqes_max.load(o),
             wal_sync_count: self.wal_sync_count.load(o),
             wal_sync_groups_total: self.wal_sync_groups_total.load(o),
-            wal_worker_completion_notification_cycles: self
-                .wal_worker_completion_notification_cycles
-                .load(o),
-            wal_worker_finished_groups_per_cycle_histogram: std::array::from_fn(|i| {
-                self.wal_worker_finished_groups_per_cycle_histogram[i].load(o)
-            }),
-            wal_worker_completion_cycles: self.wal_worker_completion_cycles.load(o),
-            wal_worker_completion_cqes: self.wal_worker_completion_cqes.load(o),
-            wal_worker_completion_finished_groups: self
-                .wal_worker_completion_finished_groups
-                .load(o),
-            wal_worker_completion_permit_releases: self
-                .wal_worker_completion_permit_releases
-                .load(o),
-            wal_worker_group_slot_waits: self.wal_worker_group_slot_waits.load(o),
             wal_worker_eventfd_notifications: self.wal_worker_eventfd_notifications.load(o),
             wal_worker_eventfd_writes: self.wal_worker_eventfd_writes.load(o),
             wal_preallocation_ns: self.wal_preallocation_ns.load(o),
@@ -2202,6 +2194,28 @@ impl WriteProfile {
     }
 
     #[cfg(feature = "bench")]
+    pub(crate) fn wal_worker_completion_snapshot(&self) -> WalWorkerCompletionSnapshot {
+        let o = std::sync::atomic::Ordering::Relaxed;
+        WalWorkerCompletionSnapshot {
+            wal_worker_completion_notification_cycles: self
+                .wal_worker_completion_notification_cycles
+                .load(o),
+            wal_worker_finished_groups_per_cycle_histogram: std::array::from_fn(|i| {
+                self.wal_worker_finished_groups_per_cycle_histogram[i].load(o)
+            }),
+            wal_worker_completion_cycles: self.wal_worker_completion_cycles.load(o),
+            wal_worker_completion_cqes: self.wal_worker_completion_cqes.load(o),
+            wal_worker_completion_finished_groups: self
+                .wal_worker_completion_finished_groups
+                .load(o),
+            wal_worker_completion_permit_releases: self
+                .wal_worker_completion_permit_releases
+                .load(o),
+            wal_worker_group_slot_waits: self.wal_worker_group_slot_waits.load(o),
+        }
+    }
+
+    #[cfg(feature = "bench")]
     pub(crate) fn record_wal_worker_completion_cycle(
         &self,
         cqes: u64,
@@ -2458,6 +2472,20 @@ pub(crate) struct MemtablePublishProfileParts {
     pub(crate) accounting_ns: u64,
 }
 
+/// Worker completion measurements collected when completion cycle diagnostics are enabled.
+#[cfg(feature = "bench")]
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct WalWorkerCompletionSnapshot {
+    pub wal_worker_completion_notification_cycles: u64,
+    pub wal_worker_finished_groups_per_cycle_histogram: [u64; 6],
+    pub wal_worker_completion_cycles: u64,
+    pub wal_worker_completion_cqes: u64,
+    pub wal_worker_completion_finished_groups: u64,
+    pub wal_worker_completion_permit_releases: u64,
+    pub wal_worker_group_slot_waits: u64,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WriteProfileSnapshot {
     pub batch_build_ns: u64,
@@ -2481,13 +2509,6 @@ pub struct WriteProfileSnapshot {
     pub wal_outstanding_write_sqes_max: u64,
     pub wal_sync_count: u64,
     pub wal_sync_groups_total: u64,
-    pub wal_worker_completion_notification_cycles: u64,
-    pub wal_worker_finished_groups_per_cycle_histogram: [u64; 6],
-    pub wal_worker_completion_cycles: u64,
-    pub wal_worker_completion_cqes: u64,
-    pub wal_worker_completion_finished_groups: u64,
-    pub wal_worker_completion_permit_releases: u64,
-    pub wal_worker_group_slot_waits: u64,
     pub wal_worker_eventfd_notifications: u64,
     pub wal_worker_eventfd_writes: u64,
     pub wal_preallocation_ns: u64,
@@ -2600,28 +2621,6 @@ impl WriteProfileSnapshot {
             wal_sync_groups_total: self
                 .wal_sync_groups_total
                 .saturating_sub(before.wal_sync_groups_total),
-            wal_worker_completion_notification_cycles: self
-                .wal_worker_completion_notification_cycles
-                .saturating_sub(before.wal_worker_completion_notification_cycles),
-            wal_worker_finished_groups_per_cycle_histogram: std::array::from_fn(|i| {
-                self.wal_worker_finished_groups_per_cycle_histogram[i]
-                    .saturating_sub(before.wal_worker_finished_groups_per_cycle_histogram[i])
-            }),
-            wal_worker_completion_cycles: self
-                .wal_worker_completion_cycles
-                .saturating_sub(before.wal_worker_completion_cycles),
-            wal_worker_completion_cqes: self
-                .wal_worker_completion_cqes
-                .saturating_sub(before.wal_worker_completion_cqes),
-            wal_worker_completion_finished_groups: self
-                .wal_worker_completion_finished_groups
-                .saturating_sub(before.wal_worker_completion_finished_groups),
-            wal_worker_completion_permit_releases: self
-                .wal_worker_completion_permit_releases
-                .saturating_sub(before.wal_worker_completion_permit_releases),
-            wal_worker_group_slot_waits: self
-                .wal_worker_group_slot_waits
-                .saturating_sub(before.wal_worker_group_slot_waits),
             wal_worker_eventfd_notifications: self
                 .wal_worker_eventfd_notifications
                 .saturating_sub(before.wal_worker_eventfd_notifications),
