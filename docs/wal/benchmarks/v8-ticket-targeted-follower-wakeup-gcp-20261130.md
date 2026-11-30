@@ -27,13 +27,13 @@ in the acceptance record.
 
 ## Paired diagnostic attribution
 
-Three pairs per workload. Both arms used producer and durability sampling every 64 operations. CPU and rewait values are arm medians.
+Three pairs per workload. Both arms used producer and durability sampling every 64 operations. CPU and rewait values are arm medians. Entry CPU is normalized per successful Put for each run using `(entry_cpu_ns / entry_cpu_samples) × (durability_acquire_calls / successful_puts)`, then summarized by arm median. Each capture recorded 1,562 entry samples over 100,000 successful Puts.
 
-| Workload | Follower CPU, μs/Put | Rewait / wait return | Driver CPU, μs/covered ticket |
-| --- | ---: | ---: | ---: |
-| Point1 | 0.00 → 0.00 | No wait returns | 20.86 → 20.77 |
-| Point8 | 4.78 → 4.90 | 1.98% → 0.23% | 8.75 → 8.87 |
-| Point16 | 13.98 → 9.01 | 39.00% → 3.87% | 9.93 → 9.46 |
+| Workload | Entry CPU, μs/Put | Follower CPU, μs/Put | Rewait / wait return | Driver CPU, μs/covered ticket |
+| --- | ---: | ---: | ---: | ---: |
+| Point1 | 0.42 → 0.43 | 0.00 → 0.00 | No wait returns | 20.86 → 20.77 |
+| Point8 | 0.86 → 0.81 | 4.78 → 4.90 | 1.98% → 0.23% | 8.75 → 8.87 |
+| Point16 | 1.45 → 1.47 | 13.98 → 9.01 | 39.00% → 3.87% | 9.93 → 9.46 |
 
 Point16 Follower CPU fell 35.76% by paired median and rewaits met the ≤10% target. Driver CPU per covered ticket fell 5.52% by paired median. Point8 rewaits also fell, while Follower CPU per Put increased 1.69% by paired median.
 
