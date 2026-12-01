@@ -4069,6 +4069,8 @@ struct WalV8ParallelIo {
     extent_preparation: Option<Arc<WalV8SlidingExtentPreparation>>,
     completion_events: Option<Receiver<WalV8CompletedGroupEvent>>,
     direct_completions: Option<Receiver<DirectGroupWriteCompletion>>,
+    #[cfg(feature = "bench")]
+    solo_local_completion: Mutex<Option<DirectGroupWriteCompletion>>,
     coalesce_ready_target: WalV8CoalesceTargetPolicy,
     #[cfg(feature = "bench")]
     coalesce_ready_target_hits: AtomicU64,
@@ -4392,6 +4394,8 @@ impl WalV8ParallelIo {
             extent_preparation,
             completion_events,
             direct_completions,
+            #[cfg(feature = "bench")]
+            solo_local_completion: Mutex::new(None),
             coalesce_ready_target,
             #[cfg(feature = "bench")]
             coalesce_ready_target_hits: AtomicU64::new(0),
@@ -4465,7 +4469,11 @@ impl WalV8ParallelIo {
             "v8 progress scan is not owned by the active durability driver"
         );
         let has_direct_completion_queue = self.direct_completions.is_some();
-        if self.completion_events.is_none() && !has_direct_completion_queue {
+        #[cfg(feature = "bench")]
+        let is_solo_direct = self.data_backend.is_solo_direct();
+        #[cfg(not(feature = "bench"))]
+        let is_solo_direct = false;
+        if self.completion_events.is_none() && !has_direct_completion_queue && !is_solo_direct {
             return Ok(if capture_monotonic_ns {
                 #[cfg(feature = "bench")]
                 {
@@ -4482,8 +4490,9 @@ impl WalV8ParallelIo {
 
         // The capacity-one token is persistent: consuming it before scanning
         // means a publisher racing after the scan leaves another token for the
-        // subsequent park.
-        if let Some(tokens) = &self.progress_tokens {
+        // subsequent park. Solo Direct consumes its local completion directly
+        // without using worker progress tokens.
+        if !is_solo_direct && let Some(tokens) = &self.progress_tokens {
             consume_progress_token_before_scan(tokens);
         }
 
@@ -4502,6 +4511,17 @@ impl WalV8ParallelIo {
                 "cursor completion seed exceeds the reusable batch capacity"
             );
             let remaining_capacity = capacity - batch.len();
+            #[cfg(feature = "bench")]
+            if is_solo_direct {
+                ensure!(
+                    remaining_capacity >= 1,
+                    "Solo DATA local completion exceeds batch capacity"
+                );
+                if let Some(completion) = self.solo_local_completion.lock().take() {
+                    self.push_direct_completion_event(completion, &mut batch)?;
+                }
+                return Ok(());
+            }
             if let Some(receiver) = &self.completion_events {
                 self.drain_completion_events(receiver, &mut batch, remaining_capacity)
             } else {
@@ -4968,6 +4988,10 @@ impl WalV8ParallelIo {
         frame_ready_at: Option<Instant>,
     ) -> Result<()> {
         #[cfg(feature = "bench")]
+        if let WalV8DataBackend::SoloDirect { data_file, .. } = &self.data_backend {
+            return self.publish_solo_data(ticket, file_offset, buffer, data_file);
+        }
+        #[cfg(feature = "bench")]
         let profile = self.profile.load();
         #[cfg(feature = "bench")]
         let mut cpu_sample = profile
@@ -5150,6 +5174,100 @@ impl WalV8ParallelIo {
         hol.blocked_successors = blocked_successors;
         hol.max_successors = hol.max_successors.max(blocked_successors);
         state.data_submit_hol = Some(hol);
+    }
+
+    #[cfg(feature = "bench")]
+    fn publish_solo_data(
+        &self,
+        ticket: u64,
+        file_offset: u64,
+        mut buffer: WalV8DataBuffer,
+        data_file: &File,
+    ) -> Result<()> {
+        let write_len = buffer.len();
+        ensure!(
+            write_len > 0
+                && write_len.is_multiple_of(WAL_V8_FRAME_LEN)
+                && file_offset.is_multiple_of(FRAME_LEN_U64),
+            "v8 Solo DATA write ({write_len} bytes at {file_offset}) is not 4 KiB aligned"
+        );
+        let ticket_end = ticket.checked_add(1).context("v8 Solo ticket overflows")?;
+        let allocation_end = file_offset
+            .checked_add(u64::try_from(write_len)?)
+            .context("v8 Solo DATA allocation end overflows")?;
+        self.request_extent_preparation_through(allocation_end)?;
+
+        let (frontier_offsets, next_file_offset_before) = {
+            let submission = self.submission.lock();
+            ensure!(
+                ticket == submission.next_ticket,
+                "v8 Solo DATA ticket {ticket} does not match expected {}",
+                submission.next_ticket
+            );
+            ensure!(
+                submission.pending.is_empty() && !submission.packing,
+                "v8 Solo DATA has unexpected pending worker state"
+            );
+            ensure!(
+                ticket < self.coordinator.admitted_ticket_end(),
+                "v8 Solo DATA ticket has not been admitted"
+            );
+            let allocation_start = submission.next_file_offset.unwrap_or(file_offset);
+            let mut frontier_offsets = smallvec::SmallVec::<[u64; 1]>::new();
+            let mut cursor = allocation_start;
+            while cursor < file_offset {
+                let Some(next) = submission.registered_frontier_end(cursor)? else {
+                    break;
+                };
+                frontier_offsets.push(cursor);
+                cursor = next;
+            }
+            ensure!(
+                cursor == file_offset,
+                "v8 Solo DATA has unregistered FRONTIER gap between {cursor} and {file_offset}"
+            );
+            self.ensure_extent_prepared_through(allocation_end)?;
+            self.consume_extent_source_credit(file_offset, allocation_end)?;
+            (frontier_offsets, submission.next_file_offset)
+        };
+
+        // Issue the aligned positional write outside both coordinator and submission locks,
+        // keeping `buffer` alive across the syscall.
+        write_aligned_once(data_file, buffer.as_mut_slice(), file_offset)
+            .context("Solo DATA pwrite failed")?;
+
+        {
+            let mut submission = self.submission.lock();
+            ensure!(
+                submission.next_ticket == ticket
+                    && submission.next_file_offset == next_file_offset_before,
+                "v8 Solo submission cursor changed concurrently during pwrite"
+            );
+            for offset in &frontier_offsets {
+                let removed = submission.frontier_offsets.remove(offset);
+                ensure!(removed, "v8 Solo FRONTIER offset disappeared");
+            }
+            submission.next_ticket = ticket_end;
+            submission.next_file_offset = Some(allocation_end);
+        }
+
+        let mut local_completion = self.solo_local_completion.lock();
+        ensure!(
+            local_completion.is_none(),
+            "v8 Solo local completion was not consumed before next write"
+        );
+        *local_completion = Some(DirectGroupWriteCompletion {
+            result: crate::wal::parallel_worker::GroupWriteResult {
+                group_id: ticket,
+                tickets: ticket..ticket_end,
+                write_count: 1,
+                write_bytes: u64::try_from(write_len)?,
+                error: None,
+            },
+            completion_observed_at: self.coordinator.capture_data_completion_time(),
+        });
+
+        Ok(())
     }
 
     fn submit_ordered_single_frame_locked(
@@ -7873,7 +7991,12 @@ impl WalV8ParallelWriter {
             let phase_sample_guard = phase_sample_id
                 .and_then(|_| profile.as_ref().cloned())
                 .map(WalV8DurabilityPhaseSampleGuard::new);
-            if !snapshot.ready_prefix.is_empty()
+            #[cfg(feature = "bench")]
+            let is_solo = self.is_solo_direct();
+            #[cfg(not(feature = "bench"))]
+            let is_solo = false;
+            if !is_solo
+                && !snapshot.ready_prefix.is_empty()
                 && snapshot.ready_prefix.len() < snapshot.admitted_ticket_count
                 && let Some(latency) = previous.last_sync_latency
             {
@@ -7989,6 +8112,10 @@ impl WalV8ParallelWriter {
             let ready = snapshot.ready_prefix;
 
             if ready.is_empty() {
+                if is_solo {
+                    self.coordinator.poison();
+                    anyhow::bail!("Solo DATA ticket could not advance ready cursor");
+                }
                 #[cfg(feature = "bench")]
                 if driver_attempt_sequence.is_some() {
                     profile
@@ -13782,6 +13909,73 @@ mod tests {
             join_result
         })?;
         assert_eq!(ownership.state_for_test(), SoloWriterState::Closing);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn solo_direct_point_writes_advance_durability_close_and_recover() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("solo-e2e.wal");
+        let hdr = header();
+        let installed = install_empty(&path, hdr)?;
+        let solo_requested = WalV8RequestedConfig {
+            data_backend: WalV8DataBackendKind::SoloDirect,
+            solo_direct_serial_point: true,
+            ..WalV8RequestedConfig::candidate()
+        };
+        let direct_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)?;
+        let writer = open_writer(&path, &installed)?
+            .into_parallel_with_worker_file_and_config(direct_file, solo_requested)?;
+        assert!(writer.is_solo_direct());
+
+        let batches = [batch(10), batch(20), batch(30)];
+        for (expected_ticket, input) in batches.iter().enumerate() {
+            let expected_ticket = u64::try_from(expected_ticket)?;
+            let mut lease = writer
+                .acquire_solo_writer_lease()?
+                .context("expected SoloWriterLease")?;
+            let prepared = writer.preflight_batch_with_write_class(
+                input,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = writer.admit_prepared_point_batch_with_solo_lease(
+                WalV8PointAdmissionScratch::new(prepared),
+                input.commit_ts,
+                input.recorded_at,
+                Some(&mut lease),
+            )?;
+            let ticket = job.assignment().segment_ticket;
+            assert_eq!(ticket, expected_ticket);
+            job.finish()?;
+            writer.wait_durable(ticket)?;
+            lease.mark_durable()?;
+            drop(lease);
+            assert!(writer.io.solo_local_completion.lock().is_none());
+        }
+
+        assert_eq!(writer.io.submission.lock().next_ticket, 3);
+        assert_eq!(writer.coordinator.durable_ticket_end(), 3);
+        writer.close_solo_writer();
+        let (_, boundary) = writer.active_boundaries()?;
+        drop(writer);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary],
+            hdr.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(recovered.active_boundary.ticket_end, 3);
+        assert_eq!(replayed_batches(&path, &recovered)?, batches);
         Ok(())
     }
 
