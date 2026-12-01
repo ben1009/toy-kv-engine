@@ -3516,6 +3516,18 @@ struct WalV8SubmissionState {
     data_submit_hol: Option<WalV8DataSubmitHol>,
 }
 
+impl WalV8SubmissionState {
+    fn registered_frontier_end(&self, offset: u64) -> Result<Option<u64>> {
+        if !self.frontier_offsets.contains(&offset) {
+            return Ok(None);
+        }
+        offset
+            .checked_add(FRAME_LEN_U64)
+            .map(Some)
+            .context("v8 worker FRONTIER offset overflows")
+    }
+}
+
 enum WalV8ProgressWake {
     Control,
     TimedOut,
@@ -4554,27 +4566,36 @@ impl WalV8ParallelIo {
                 if let Some(profile) = self.profile.load_full() {
                     profile.record_wal_v8_ordered_fast_path_fallback_multi_frame();
                 }
-            } else if submission
-                .next_file_offset
-                .is_some_and(|next_offset| next_offset != file_offset)
-            {
+            } else {
+                let allocation_start = submission.next_file_offset.unwrap_or(file_offset);
+                let mut frontier_offsets = smallvec::SmallVec::<[u64; 1]>::new();
+                let mut cursor = allocation_start;
+                while cursor < file_offset {
+                    let Some(next) = submission.registered_frontier_end(cursor)? else {
+                        break;
+                    };
+                    frontier_offsets.push(cursor);
+                    cursor = next;
+                }
+                if cursor == file_offset {
+                    #[cfg(feature = "bench")]
+                    if let Some(sample) = &mut cpu_sample {
+                        sample.ordered = true;
+                    }
+                    return self.submit_ordered_single_frame_locked(
+                        &mut submission,
+                        ticket,
+                        file_offset,
+                        buffer,
+                        &frontier_offsets,
+                        #[cfg(feature = "bench")]
+                        frame_ready_at,
+                    );
+                }
                 #[cfg(feature = "bench")]
                 if let Some(profile) = self.profile.load_full() {
                     profile.record_wal_v8_ordered_fast_path_fallback_frontier_gap();
                 }
-            } else {
-                #[cfg(feature = "bench")]
-                if let Some(sample) = &mut cpu_sample {
-                    sample.ordered = true;
-                }
-                return self.submit_ordered_single_frame_locked(
-                    &mut submission,
-                    ticket,
-                    file_offset,
-                    buffer,
-                    #[cfg(feature = "bench")]
-                    frame_ready_at,
-                );
             }
         }
         ensure!(
@@ -4688,6 +4709,7 @@ impl WalV8ParallelIo {
         ticket: u64,
         file_offset: u64,
         buffer: WalV8DataBuffer,
+        frontier_offsets: &[u64],
         #[cfg(feature = "bench")] frame_ready_at: Option<Instant>,
     ) -> Result<()> {
         ensure!(
@@ -4721,9 +4743,19 @@ impl WalV8ParallelIo {
         writes.push(write);
         #[cfg(feature = "bench")]
         drop(build_buffers);
+        let allocation_start = state.next_file_offset.unwrap_or(file_offset);
         let group = crate::wal::data_submit_cpu::measure!(
             GroupBuild,
-            WriteGroup::new(ticket..ticket_end, writes)
+            if frontier_offsets.is_empty() {
+                WriteGroup::new(ticket..ticket_end, writes)
+            } else {
+                WriteGroup::new_with_frontiers(
+                    ticket..ticket_end,
+                    writes,
+                    allocation_start..allocation_end,
+                    frontier_offsets,
+                )
+            }
         )
         .map_err(|error| anyhow::anyhow!("build v8 DATA worker group: {error:?}"))?;
         #[cfg(test)]
@@ -4731,15 +4763,19 @@ impl WalV8ParallelIo {
             .submitted_group_snapshots
             .push(WalV8SubmittedGroupSnapshot {
                 tickets: ticket..ticket_end,
-                allocation_range: file_offset..allocation_end,
+                allocation_range: allocation_start..allocation_end,
                 #[allow(clippy::single_range_in_vec_init)]
                 data_ranges: vec![file_offset..allocation_end],
-                frontier_offsets: Vec::new(),
+                frontier_offsets: frontier_offsets.to_vec(),
             });
         self.client
             .submit_group(group)
             .context("submit v8 DATA worker group")?;
         crate::wal::data_submit_cpu::measure!(CursorUpdate, {
+            for offset in frontier_offsets {
+                let removed = state.frontier_offsets.remove(offset);
+                debug_assert!(removed);
+            }
             state.next_ticket = ticket_end;
             state.next_file_offset = Some(allocation_end);
         });
@@ -4928,13 +4964,11 @@ impl WalV8ParallelIo {
                     break;
                 };
                 while cursor < pending.file_offset {
-                    if !state.frontier_offsets.contains(&cursor) {
+                    let Some(next) = state.registered_frontier_end(cursor)? else {
                         break 'collect;
-                    }
+                    };
                     frontier_offsets.push(cursor);
-                    cursor = cursor
-                        .checked_add(FRAME_LEN_U64)
-                        .context("v8 worker FRONTIER offset overflows")?;
+                    cursor = next;
                 }
                 ensure!(
                     cursor == pending.file_offset,
