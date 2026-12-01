@@ -42512,12 +42512,12 @@ mod tests {
 
             // Occurrence 1: durable SoloDirect write before escalation.
             engine.put(b"solo-durable", b"v-solo")?;
-            // Occurrence 2: WriteBatch escalates to Parallel and pauses after Parallel DATA write
-            // before FRONTIER/fdatasync durability advance.
-            let _ = engine.write_batch(&[WriteBatchRecord::Put(
-                b"uncommitted-parallel".to_vec(),
-                b"v-lost".to_vec(),
-            )]);
+            // Occurrence 2: 2-entry WriteBatch escalates to Parallel and pauses after Parallel
+            // DATA write before FRONTIER/fdatasync durability advance.
+            let _ = engine.write_batch(&[
+                WriteBatchRecord::Put(b"uncommitted-parallel-0".to_vec(), b"v-lost-0".to_vec()),
+                WriteBatchRecord::Put(b"uncommitted-parallel-1".to_vec(), b"v-lost-1".to_vec()),
+            ]);
             return Ok(());
         }
 
@@ -42579,7 +42579,8 @@ mod tests {
             reopened.get(b"solo-durable")?.as_deref(),
             Some(b"v-solo".as_slice())
         );
-        assert!(reopened.get(b"uncommitted-parallel")?.is_none());
+        assert!(reopened.get(b"uncommitted-parallel-0")?.is_none());
+        assert!(reopened.get(b"uncommitted-parallel-1")?.is_none());
         reopened.close()?;
         Ok(())
     }
