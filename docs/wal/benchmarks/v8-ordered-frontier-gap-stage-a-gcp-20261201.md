@@ -1,0 +1,40 @@
+# V8 ordered DATA submission across FRONTIER gaps
+
+Same-host GCP A/B of fbe1d363 and 3f8d75fa on c4-standard-16-lssd, with ext4 over two Local SSDs in RAID0. Both arms used 100,000 successful 1 KiB puts per run, full latency sampling, fresh databases, no compaction, direct FRONTIER, Cursor Direct and 1 MiB Point extent lookahead. Each workload used five counterbalanced score pairs and three independent diagnostic pairs sampled every 64 calls.
+
+CPU figures are in microseconds per Put, throughput is in Put/s, and P99 is in milliseconds. DATA submission CPU estimates sum the extent request, submission mutex wait and hold, and condition variable wait phases. Group build is included in lock hold. CPU estimates scale the mean sampled phase costs by submission calls per successful Put. Hit rate divides ordered single-frame submits by DATA submission calls.
+
+
+### Score
+
+| Writers | Metric | Baseline median | Candidate median | Paired median change | Individual changes |
+|---|---|---:|---:|---:|---|
+| 1 | CPU/Put | 53.078 | 51.369 | -3.54% | -16.07%, -4.33%, -3.22%, -1.74%, -3.54% |
+| 1 | Throughput | 8596.153 | 8702.341 | +1.13% | +8.51%, +5.54%, +1.05%, +1.13%, -0.06% |
+| 1 | P99 | 0.395 | 0.420 | +3.61% | +9.67%, -31.07%, +3.61%, +3.60%, +25.86% |
+| 8 | CPU/Put | 43.036 | 42.661 | -0.26% | +1.90%, -2.26%, -0.26%, -1.41%, +0.94% |
+| 8 | Throughput | 36445.536 | 36489.345 | +0.20% | +1.02%, +0.12%, +0.20%, +0.61%, -0.45% |
+| 8 | P99 | 0.686 | 0.696 | +1.90% | +2.79%, +1.90%, -6.87%, +3.06%, +1.60% |
+| 16 | CPU/Put | 52.911 | 52.801 | +0.04% | +0.40%, +0.03%, +0.04%, -1.03%, +0.05% |
+| 16 | Throughput | 53532.472 | 53758.438 | +0.42% | +0.05%, +0.42%, -1.23%, +0.73%, +3.45% |
+| 16 | P99 | 0.785 | 0.780 | -0.40% | -0.40%, -1.57%, +4.70%, +0.48%, -0.72% |
+
+### Diagnostic
+
+| Writers | Metric | Baseline median | Candidate median | Paired median change | Individual changes |
+|---|---|---:|---:|---:|---|
+| 1 | Ordered hit rate | 0.001 | 100.000 | +100.00 pp | +100.00 pp, +100.00 pp, +100.00 pp |
+| 1 | DATA submission CPU/Put | 7.850 | 6.627 | -15.58% | -13.87%, -15.58%, -16.94% |
+| 1 | Group build CPU/Put | 0.992 | 0.371 | -62.42% | -62.42%, -62.21%, -63.31% |
+| 8 | Ordered hit rate | 73.115 | 86.552 | +13.84 pp | +13.41 pp, +14.06 pp, +13.84 pp |
+| 8 | DATA submission CPU/Put | 7.572 | 7.535 | -1.29% | -1.93%, -1.29%, -0.20% |
+| 8 | Group build CPU/Put | 0.619 | 0.541 | -14.63% | -14.63%, -11.39%, -16.15% |
+| 16 | Ordered hit rate | 69.806 | 80.280 | +10.56 pp | +10.56 pp, +10.60 pp, +9.98 pp |
+| 16 | DATA submission CPU/Put | 8.302 | 8.072 | -2.41% | -0.18%, -2.41%, -4.47% |
+| 16 | Group build CPU/Put | 0.699 | 0.637 | -8.78% | -1.63%, -8.78%, -20.34% |
+
+Point1 met the ordered hit rate (99% minimum), DATA submission CPU (15% reduction) and process CPU (3% reduction) targets. CPU/Put improved in all five score pairs. Throughput improved 1.13%, below its 3% target. Point1 P99 rose 3.61% at the paired median and 25.86% in pair 5. Point8 and Point16 showed small median changes.
+
+All 48 captures passed archive, source, binary, and run metadata verification. Archive SHA-256 `574f53cd3835b4f6dae4577df69703dda3c87c1d4774441fb1c43135e720734c`.
+
+Inventory checks confirmed removal of the VM, boot disk, VPC, subnet, route, and firewall rule.
