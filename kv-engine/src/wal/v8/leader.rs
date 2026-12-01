@@ -3516,6 +3516,18 @@ struct WalV8SubmissionState {
     data_submit_hol: Option<WalV8DataSubmitHol>,
 }
 
+impl WalV8SubmissionState {
+    fn registered_frontier_end(&self, offset: u64) -> Result<Option<u64>> {
+        if !self.frontier_offsets.contains(&offset) {
+            return Ok(None);
+        }
+        offset
+            .checked_add(FRAME_LEN_U64)
+            .map(Some)
+            .context("v8 worker FRONTIER offset overflows")
+    }
+}
+
 enum WalV8ProgressWake {
     Control,
     TimedOut,
@@ -4554,27 +4566,36 @@ impl WalV8ParallelIo {
                 if let Some(profile) = self.profile.load_full() {
                     profile.record_wal_v8_ordered_fast_path_fallback_multi_frame();
                 }
-            } else if submission
-                .next_file_offset
-                .is_some_and(|next_offset| next_offset != file_offset)
-            {
+            } else {
+                let allocation_start = submission.next_file_offset.unwrap_or(file_offset);
+                let mut frontier_offsets = smallvec::SmallVec::<[u64; 1]>::new();
+                let mut cursor = allocation_start;
+                while cursor < file_offset {
+                    let Some(next) = submission.registered_frontier_end(cursor)? else {
+                        break;
+                    };
+                    frontier_offsets.push(cursor);
+                    cursor = next;
+                }
+                if cursor == file_offset {
+                    #[cfg(feature = "bench")]
+                    if let Some(sample) = &mut cpu_sample {
+                        sample.ordered = true;
+                    }
+                    return self.submit_ordered_single_frame_locked(
+                        &mut submission,
+                        ticket,
+                        file_offset,
+                        buffer,
+                        &frontier_offsets,
+                        #[cfg(feature = "bench")]
+                        frame_ready_at,
+                    );
+                }
                 #[cfg(feature = "bench")]
                 if let Some(profile) = self.profile.load_full() {
                     profile.record_wal_v8_ordered_fast_path_fallback_frontier_gap();
                 }
-            } else {
-                #[cfg(feature = "bench")]
-                if let Some(sample) = &mut cpu_sample {
-                    sample.ordered = true;
-                }
-                return self.submit_ordered_single_frame_locked(
-                    &mut submission,
-                    ticket,
-                    file_offset,
-                    buffer,
-                    #[cfg(feature = "bench")]
-                    frame_ready_at,
-                );
             }
         }
         ensure!(
@@ -4688,6 +4709,7 @@ impl WalV8ParallelIo {
         ticket: u64,
         file_offset: u64,
         buffer: WalV8DataBuffer,
+        frontier_offsets: &[u64],
         #[cfg(feature = "bench")] frame_ready_at: Option<Instant>,
     ) -> Result<()> {
         ensure!(
@@ -4721,9 +4743,19 @@ impl WalV8ParallelIo {
         writes.push(write);
         #[cfg(feature = "bench")]
         drop(build_buffers);
+        let allocation_start = state.next_file_offset.unwrap_or(file_offset);
         let group = crate::wal::data_submit_cpu::measure!(
             GroupBuild,
-            WriteGroup::new(ticket..ticket_end, writes)
+            if frontier_offsets.is_empty() {
+                WriteGroup::new(ticket..ticket_end, writes)
+            } else {
+                WriteGroup::new_with_frontiers(
+                    ticket..ticket_end,
+                    writes,
+                    allocation_start..allocation_end,
+                    frontier_offsets,
+                )
+            }
         )
         .map_err(|error| anyhow::anyhow!("build v8 DATA worker group: {error:?}"))?;
         #[cfg(test)]
@@ -4731,15 +4763,19 @@ impl WalV8ParallelIo {
             .submitted_group_snapshots
             .push(WalV8SubmittedGroupSnapshot {
                 tickets: ticket..ticket_end,
-                allocation_range: file_offset..allocation_end,
+                allocation_range: allocation_start..allocation_end,
                 #[allow(clippy::single_range_in_vec_init)]
                 data_ranges: vec![file_offset..allocation_end],
-                frontier_offsets: Vec::new(),
+                frontier_offsets: frontier_offsets.to_vec(),
             });
         self.client
             .submit_group(group)
             .context("submit v8 DATA worker group")?;
         crate::wal::data_submit_cpu::measure!(CursorUpdate, {
+            for offset in frontier_offsets {
+                let removed = state.frontier_offsets.remove(offset);
+                ensure!(removed, "v8 worker FRONTIER offset disappeared");
+            }
             state.next_ticket = ticket_end;
             state.next_file_offset = Some(allocation_end);
         });
@@ -12508,12 +12544,12 @@ mod tests {
         let path = directory.path().join("active-v8.wal");
         let header = header();
         let installed = install_empty(&path, header)?;
-        let worker_file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_DIRECT)
-            .open(&path)?;
-        let writer = open_writer(&path, &installed)?.into_parallel_with_worker_file(worker_file)?;
+        let writer = open_parallel_with_direct_completion(
+            &path,
+            &installed,
+            WalV8ProgressMode::Cursor,
+            None,
+        )?;
 
         let first_batch = batch(10);
         let first = writer
@@ -12537,6 +12573,15 @@ mod tests {
             first.frontier_offset + FRAME_LEN_U64,
             "the second ticket follows the first embedded FRONTIER"
         );
+        {
+            let submission = writer.io.submission.lock();
+            assert_eq!(submission.ordered_single_frame_submit_count, 2);
+            assert_eq!(
+                submission.submitted_group_snapshots[1].frontier_offsets,
+                [first.frontier_offset]
+            );
+            assert!(!submission.frontier_offsets.contains(&first.frontier_offset));
+        }
         assert_eq!(second.frontier.ticket_end, 2);
         assert_eq!(second.frontier.generation, 2);
         assert_eq!(writer.image_len()?, second.frontier_offset + FRAME_LEN_U64);
@@ -12556,6 +12601,106 @@ mod tests {
             [first_batch, second_batch]
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_single_frame_validates_entire_frontier_gap_before_submit() -> Result<()> {
+        for (missing_offset, close_worker) in [(false, false), (true, false), (false, true)] {
+            let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+            std::fs::create_dir_all(&parent)?;
+            let dir = tempfile::tempdir_in(parent)?;
+            let path = dir.path().join("gap.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = open_parallel_with_direct_completion(
+                &path,
+                &installed,
+                WalV8ProgressMode::Cursor,
+                None,
+            )?;
+            let first = batch(10);
+            writer.append_prepared_batch(
+                writer.preflight_batch(&first, LIVE_WAL_V5_LIMITS)?,
+                first.commit_ts,
+                first.recorded_at,
+            )?;
+            let second = batch(20);
+            let job = writer.admit_prepared_batch(
+                writer.preflight_batch(&second, LIVE_WAL_V5_LIMITS)?,
+                second.commit_ts,
+                second.recorded_at,
+            )?;
+            let ticket = job.assignment().segment_ticket;
+            let assigned_offset = job.assignment().first_data_offset;
+            let (gap_start, offset, registered) = {
+                let mut state = writer.io.submission.lock();
+                let gap_start = state
+                    .next_file_offset
+                    .context("missing submission cursor")?;
+                assert_eq!(gap_start + FRAME_LEN_U64, assigned_offset);
+                assert!(state.frontier_offsets.contains(&gap_start));
+
+                // Extend the real gap by one frame for submission-only cases.
+                // Keep the admitted offset for the producer failure case.
+                let offset = if close_worker {
+                    assigned_offset
+                } else {
+                    if !missing_offset {
+                        assert!(state.frontier_offsets.insert(assigned_offset));
+                    }
+                    assigned_offset + FRAME_LEN_U64
+                };
+                (gap_start, offset, state.frontier_offsets.clone())
+            };
+            let worker = if close_worker {
+                writer.io.worker.lock().take()
+            } else {
+                None
+            };
+            if close_worker {
+                worker.context("missing DATA worker")?.close()?;
+            }
+            if close_worker {
+                assert!(job.finish().is_err());
+                assert!(writer.is_poisoned());
+                assert_eq!(writer.coordinator.durable_ticket_end(), ticket);
+            } else {
+                // Exercise the submission boundary without using the synthetic
+                // offset for durability or recovery.
+                let mut data = WalV8DataBuffer(DirectBuf::new(WAL_V8_FRAME_LEN));
+                data.0.as_mut_slice().fill(0);
+                data.set_len(WAL_V8_FRAME_LEN);
+                writer.io.publish_data(ticket, offset, data, None)?;
+                if !missing_offset {
+                    let completion = writer
+                        .io
+                        .direct_completions
+                        .as_ref()
+                        .context("missing Cursor Direct completion queue")?
+                        .recv_timeout(Duration::from_secs(5))
+                        .context("worker did not complete the two-frame gap group")?;
+                    assert_eq!(completion.result.tickets, ticket..ticket + 1);
+                    assert_eq!(completion.result.error, None);
+                }
+            }
+            let state = writer.io.submission.lock();
+            if missing_offset || close_worker {
+                assert_eq!(state.ordered_single_frame_submit_count, 1);
+                assert_eq!(state.next_ticket, ticket);
+                assert_eq!(state.next_file_offset, Some(gap_start));
+                assert_eq!(state.frontier_offsets, registered);
+                assert_eq!(state.pending.contains_key(&ticket), missing_offset);
+            } else {
+                assert_eq!(state.ordered_single_frame_submit_count, 2);
+                assert_eq!(state.next_ticket, ticket + 1);
+                assert_eq!(state.next_file_offset, Some(offset + FRAME_LEN_U64));
+                assert!(state.frontier_offsets.is_empty());
+                assert_eq!(
+                    state.submitted_group_snapshots[1].frontier_offsets,
+                    [gap_start, gap_start + FRAME_LEN_U64],
+                );
+            }
+        }
         Ok(())
     }
 
