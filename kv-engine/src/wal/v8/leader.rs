@@ -12631,18 +12631,26 @@ mod tests {
                 second.recorded_at,
             )?;
             let ticket = job.assignment().segment_ticket;
-            let offset = job.assignment().first_data_offset;
-            let gap_start = offset - 2 * FRAME_LEN_U64;
-            // Model a two-frame gap at the submission boundary. The recovery test above
-            // exercises a real FRONTIER layout.
-            let registered = {
+            let assigned_offset = job.assignment().first_data_offset;
+            let (gap_start, offset, registered) = {
                 let mut state = writer.io.submission.lock();
-                state.next_file_offset = Some(gap_start);
-                state.frontier_offsets.insert(gap_start);
-                if missing_offset {
-                    state.frontier_offsets.remove(&(offset - FRAME_LEN_U64));
-                }
-                state.frontier_offsets.clone()
+                let gap_start = state
+                    .next_file_offset
+                    .context("missing submission cursor")?;
+                assert_eq!(gap_start + FRAME_LEN_U64, assigned_offset);
+                assert!(state.frontier_offsets.contains(&gap_start));
+
+                // Extend the real gap by one frame for submission-only cases.
+                // Keep the admitted offset for the producer failure case.
+                let offset = if close_worker {
+                    assigned_offset
+                } else {
+                    if !missing_offset {
+                        assert!(state.frontier_offsets.insert(assigned_offset));
+                    }
+                    assigned_offset + FRAME_LEN_U64
+                };
+                (gap_start, offset, state.frontier_offsets.clone())
             };
             let worker = if close_worker {
                 writer.io.worker.lock().take()
@@ -12652,13 +12660,28 @@ mod tests {
             if close_worker {
                 worker.context("missing DATA worker")?.close()?;
             }
-            let result = job.finish();
             if close_worker {
-                assert!(result.is_err());
+                assert!(job.finish().is_err());
                 assert!(writer.is_poisoned());
                 assert_eq!(writer.coordinator.durable_ticket_end(), ticket);
             } else {
-                result?;
+                // Exercise the submission boundary without using the synthetic
+                // offset for durability or recovery.
+                let mut data = WalV8DataBuffer(DirectBuf::new(WAL_V8_FRAME_LEN));
+                data.0.as_mut_slice().fill(0);
+                data.set_len(WAL_V8_FRAME_LEN);
+                writer.io.publish_data(ticket, offset, data, None)?;
+                if !missing_offset {
+                    let completion = writer
+                        .io
+                        .direct_completions
+                        .as_ref()
+                        .context("missing Cursor Direct completion queue")?
+                        .recv_timeout(Duration::from_secs(5))
+                        .context("worker did not complete the two-frame gap group")?;
+                    assert_eq!(completion.result.tickets, ticket..ticket + 1);
+                    assert_eq!(completion.result.error, None);
+                }
             }
             let state = writer.io.submission.lock();
             if missing_offset || close_worker {
