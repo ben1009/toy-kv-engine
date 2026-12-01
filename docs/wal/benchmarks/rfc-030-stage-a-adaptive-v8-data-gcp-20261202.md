@@ -52,3 +52,34 @@ Release-mode `v8_adaptive` tests (`cargo test --locked --release --package kv-en
 ## 4. Cloud Cleanup
 
 After transferring and verifying `a5-adaptive-results.tar.gz`, `terraform destroy` destroyed all 5 temporary GCP resources (VM, boot disk, SSH firewall rule, subnet, isolated VPC), and `gcloud compute` inventory checks confirmed 0 remaining resources.
+
+## 5. Final Head (`0d62852c`) Targeted Re-Test
+
+- **Commits**: Arm A `main` (`b852ca6906f84898892fd667d83424e25d744121`) vs Arms B/C/D `#597` (`0d62852cf121...`)
+- **Host Shape**: `c4-standard-16-lssd`, `us-central1-c`, 2x NVMe Local SSD RAID0 (`/dev/md/test-ssd`), `--latency-sample-every 1`, 5 counterbalanced blocks per workload (40 scored runs, `summary.json`: `complete: true`, `40/40` valid; `remote-exit.json`: `failed: false`).
+- **Local Artifact Archive**: `bench-results/a5-retest-20261202/a5-retest-results.tar.gz` (SHA-256 `40c2f5c75934e072...`, verified locally before VM teardown).
+
+### Point1 (`0d62852c` vs `main`, 5 blocks)
+
+| Arm | Throughput (ops/s) | CPU / Put (us) | P50 (us) | P99 (us) | Context Switches |
+|---|---:|---:|---:|---:|---:|
+| A (`main` Worker) | 8,818.1 | 51.88 | 105.1 | 355.7 | 412,665 |
+| C (`0d62852c` SoloDirect) | 12,364.9 | 22.64 | 74.3 | 277.7 | 212,551 |
+| **D (`0d62852c` Adaptive)** | **12,454.2** | **22.54** | **74.1** | **255.3** | **212,452** |
+
+- **D vs A**: **+41.23%** throughput, **-56.55%** CPU/put, **-28.22%** P99 latency.
+- **D vs C**: **+0.72%** throughput, **-0.44%** CPU/put, **-8.05%** P99 latency.
+
+### Point16 (A vs B vs D, 5 blocks) & Batch64 (A vs B, 5 pairs)
+
+| Workload | Arm A (`main` Worker) | Arm B (`0d62852c` Worker) | Arm D (`0d62852c` Adaptive) | Key Delta |
+|---|---:|---:|---:|---|
+| **Point16** | 54,178.9 ops/s / 53.14 us / P99 788.5 us | 53,903.5 ops/s / 53.40 us / P99 814.5 us | 53,624.9 ops/s / 53.28 us / P99 804.2 us | **D vs B**: -0.52% tput, -0.22% CPU, -1.27% P99; **B vs A**: -0.51% tput, +0.49% CPU |
+| **Batch64** | 604,209.1 ops/s / 4.54 us / P99 2021.7 us | 609,598.6 ops/s / 4.55 us / P99 1396.8 us | — | **B vs A**: +0.89% tput, +0.18% CPU, -30.91% P99 |
+
+### Diagnostics & Phase Change (`0d62852c`)
+
+- `point1-D` diagnostic: `12,369.4 ops/s`, `sync_count=100,000` (100% SoloDirect), `data.o_direct=true`, `frontier.o_direct=true`, `wal_io_stable=true`.
+- `point16-D` diagnostic: `48,832.6 ops/s`, `sync_count=11,342` (escalated to Parallel Worker group commit), `data.o_direct=true`, `frontier.o_direct=true`, `wal_io_stable=true`.
+- Release-mode `v8_adaptive` tests (`cargo test --locked --release --package kv-engine --lib v8_adaptive`): 4 passed, 0 failed (`0.08s`), verifying contention escalation, batch escalation, rotation retry, and async escalation on `c4-standard-16-lssd`.
+- Cloud cleanup verified: `terraform destroy` destroyed all 5 resources and `gcloud compute` inventory checks confirmed 0 remaining resources.
