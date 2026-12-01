@@ -5262,6 +5262,14 @@ impl MemTable {
     }
 
     #[cfg(test)]
+    pub(crate) fn close_wal_for_test(&self) -> Result<()> {
+        if let Some(wal) = &self.wal {
+            wal.close()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn parallel_wal_is_closed(&self) -> Option<bool> {
         self.wal.as_ref().and_then(Wal::parallel_runtime_is_closed)
     }

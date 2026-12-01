@@ -3986,20 +3986,34 @@ impl<'a> WriteExecutionGuard<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WalV8ExecutionGuardWaitOutcome {
+    Activated,
+    SegmentClosing,
+}
+
 pub(crate) struct WalV8ExecutionGuardWaiter<'a> {
     adaptive: &'a AdaptiveDataBackend,
     activation: ParallelActivation,
 }
 
 impl WalV8ExecutionGuardWaiter<'_> {
-    pub(crate) fn wait(self) -> Result<()> {
-        if !self.activation.worker_ready {
-            self.adaptive
-                .ensure_worker_initialized(self.activation.generation)?;
+    pub(crate) fn wait(self) -> Result<WalV8ExecutionGuardWaitOutcome> {
+        if !self.activation.worker_ready
+            && matches!(
+                self.adaptive
+                    .ensure_worker_initialized_for_waiter(self.activation.generation)?,
+                WalV8ExecutionGuardWaitOutcome::SegmentClosing
+            )
+        {
+            return Ok(WalV8ExecutionGuardWaitOutcome::SegmentClosing);
         }
         self.adaptive
-            .wait_for_parallel_activation(self.activation.generation)?;
-        Ok(())
+            .wait_for_parallel_activation_outcome(self.activation.generation)
+            .map(|outcome| match outcome {
+                Ok(_) => WalV8ExecutionGuardWaitOutcome::Activated,
+                Err(()) => WalV8ExecutionGuardWaitOutcome::SegmentClosing,
+            })
     }
 }
 
@@ -4689,6 +4703,18 @@ impl AdaptiveDataBackend {
     }
 
     fn ensure_worker_initialized(&self, target_generation: u64) -> Result<()> {
+        match self.ensure_worker_initialized_for_waiter(target_generation)? {
+            WalV8ExecutionGuardWaitOutcome::Activated => Ok(()),
+            WalV8ExecutionGuardWaitOutcome::SegmentClosing => {
+                anyhow::bail!("Adaptive DATA WAL is closing")
+            }
+        }
+    }
+
+    fn ensure_worker_initialized_for_waiter(
+        &self,
+        target_generation: u64,
+    ) -> Result<WalV8ExecutionGuardWaitOutcome> {
         let _init_guard = self.worker_init.lock();
         if self.client.get().is_some() {
             let mut state = self.state.lock();
@@ -4698,21 +4724,28 @@ impl AdaptiveDataBackend {
                 activation.worker_ready = true;
                 self.try_finish_activation_locked(&mut state);
             }
-            return self.check_terminal_or_ok(&state.lifecycle);
+            return self.check_terminal_or_activated(&state.lifecycle);
         }
 
         {
             let state = self.state.lock();
             if Self::is_terminal_lifecycle(&state.lifecycle) {
-                return self.check_terminal_or_ok(&state.lifecycle);
+                return self.check_terminal_or_activated(&state.lifecycle);
             }
             match &state.lifecycle {
+                AdaptiveLifecycle::DrainingToParallel {
+                    activation,
+                    init_error: Some(err),
+                    ..
+                } if activation.generation == target_generation => {
+                    anyhow::bail!("{err}");
+                }
                 AdaptiveLifecycle::DrainingToParallel { activation, .. }
                     if activation.generation == target_generation => {}
                 AdaptiveLifecycle::Parallel { generation } if *generation >= target_generation => {
-                    return Ok(());
+                    return Ok(WalV8ExecutionGuardWaitOutcome::Activated);
                 }
-                _ => return Ok(()),
+                _ => return Ok(WalV8ExecutionGuardWaitOutcome::Activated),
             }
         }
 
@@ -4736,13 +4769,13 @@ impl AdaptiveDataBackend {
                 if activation.generation == target_generation
         );
         if !still_targeted {
-            let terminal_result = self.check_terminal_or_ok(&state.lifecycle);
+            let outcome = self.check_terminal_or_activated(&state.lifecycle);
             drop(state);
             if let Ok((worker, _)) = spawn_result {
                 let _ = worker.close();
             }
             self.cv.notify_all();
-            return terminal_result;
+            return outcome;
         }
 
         match spawn_result {
@@ -4771,7 +4804,7 @@ impl AdaptiveDataBackend {
                 }
                 self.try_finish_activation_locked(&mut state);
                 self.cv.notify_all();
-                Ok(())
+                Ok(WalV8ExecutionGuardWaitOutcome::Activated)
             }
             Err(err) => {
                 let msg = format!("{err:#}");
@@ -4786,31 +4819,37 @@ impl AdaptiveDataBackend {
         }
     }
 
-    fn check_terminal_or_ok(&self, lifecycle: &AdaptiveLifecycle) -> Result<()> {
+    fn check_terminal_or_activated(
+        &self,
+        lifecycle: &AdaptiveLifecycle,
+    ) -> Result<WalV8ExecutionGuardWaitOutcome> {
         match lifecycle {
             AdaptiveLifecycle::Closing | AdaptiveLifecycle::ClosingSolo { .. } => {
-                anyhow::bail!("Adaptive DATA WAL is closing")
+                Ok(WalV8ExecutionGuardWaitOutcome::SegmentClosing)
             }
             AdaptiveLifecycle::Poisoned | AdaptiveLifecycle::PoisonedSolo { .. } => {
                 anyhow::bail!("Adaptive DATA WAL is poisoned")
             }
-            _ => Ok(()),
+            _ => Ok(WalV8ExecutionGuardWaitOutcome::Activated),
         }
     }
 
-    fn wait_for_parallel_activation(&self, target_generation: u64) -> Result<u64> {
+    fn wait_for_parallel_activation_outcome(
+        &self,
+        target_generation: u64,
+    ) -> Result<std::result::Result<u64, ()>> {
         let mut state = self.state.lock();
         loop {
             match &state.lifecycle {
                 AdaptiveLifecycle::Parallel { generation } if *generation >= target_generation => {
-                    return Ok(*generation);
+                    return Ok(Ok(*generation));
                 }
                 AdaptiveLifecycle::DrainingToParallel {
                     init_error: Some(err),
                     ..
                 } => anyhow::bail!("{err}"),
                 AdaptiveLifecycle::Closing | AdaptiveLifecycle::ClosingSolo { .. } => {
-                    anyhow::bail!("Adaptive DATA WAL is closing")
+                    return Ok(Err(()));
                 }
                 AdaptiveLifecycle::Poisoned | AdaptiveLifecycle::PoisonedSolo { .. } => {
                     anyhow::bail!("Adaptive DATA WAL is poisoned")
@@ -4822,6 +4861,13 @@ impl AdaptiveDataBackend {
                     anyhow::bail!("Adaptive DATA WAL exited activation unexpectedly: {other:?}");
                 }
             }
+        }
+    }
+
+    fn wait_for_parallel_activation(&self, target_generation: u64) -> Result<u64> {
+        match self.wait_for_parallel_activation_outcome(target_generation)? {
+            Ok(generation) => Ok(generation),
+            Err(()) => anyhow::bail!("Adaptive DATA WAL is closing"),
         }
     }
 
@@ -16644,6 +16690,65 @@ mod tests {
             assert_eq!(writer.coordinator.durable_ticket_end(), 2);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn a4_concurrent_initializers_observe_single_spawn_and_same_failure() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("a4-multi-init-fail.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = Arc::new(open_adaptive_test_writer(&path, &installed)?);
+        let WalV8DataBackend::Adaptive(adaptive) = &writer.io.data_backend else {
+            anyhow::bail!("expected Adaptive backend");
+        };
+
+        let spawn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_count_hook = Arc::clone(&spawn_count);
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        *adaptive.worker_spec.spawn_hook.lock() = Some(Arc::new(move || {
+            spawn_count_hook.fetch_add(1, Ordering::Relaxed);
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            anyhow::bail!("injected single-spawn init failure")
+        }));
+
+        let activation = adaptive.begin_parallel_activation()?;
+        let target_gen = activation.generation;
+
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let w = Arc::clone(&writer);
+            handles.push(thread::spawn(move || -> Result<()> {
+                let WalV8DataBackend::Adaptive(adaptive) = &w.io.data_backend else {
+                    anyhow::bail!("expected Adaptive backend");
+                };
+                adaptive.ensure_worker_initialized(target_gen)
+            }));
+        }
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("timed out waiting for first initializer")?;
+        // Give the other 2 threads time to queue on worker_init before releasing.
+        thread::sleep(Duration::from_millis(20));
+        let _ = release_tx.send(());
+
+        for handle in handles {
+            let err = handle
+                .join()
+                .expect("initializer thread panicked")
+                .expect_err("all concurrent initializers must fail");
+            assert!(
+                format!("{err:#}").contains("injected single-spawn init failure"),
+                "unexpected error: {err:#}"
+            );
+        }
+        assert_eq!(spawn_count.load(Ordering::Relaxed), 1);
+        assert!(adaptive.worker.lock().is_none());
         Ok(())
     }
 

@@ -17206,8 +17206,19 @@ impl LsmStorageInner {
                     return f(&state, Some(&mut guard));
                 }
                 Some(crate::wal::v8::leader::WalV8ExecutionGuardAcquisition::MustWait(waiter)) => {
+                    let waited_memtable = Arc::clone(&state.memtable);
                     drop(_active_guard);
-                    waiter.wait()?;
+                    match waiter.wait()? {
+                        crate::wal::v8::leader::WalV8ExecutionGuardWaitOutcome::Activated => {}
+                        crate::wal::v8::leader::WalV8ExecutionGuardWaitOutcome::SegmentClosing => {
+                            let _active_guard = self.active_memtable_lock.read();
+                            let current = self.state.load();
+                            anyhow::ensure!(
+                                !Arc::ptr_eq(&current.memtable, &waited_memtable),
+                                "Adaptive DATA WAL is closing"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -41933,6 +41944,471 @@ mod tests {
         }
         reopened.close()?;
 
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_adaptive_engine_second_point_writer_escalates_cleanly() -> anyhow::Result<()> {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::{
+            WalV8DataBackendKind, WalV8ExecutionGuardAcquisition, with_v8_adaptive_for_test,
+        };
+        use crate::wal::v8::prepare::WalV8WriteClass;
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(PitrOptions {
+                    repository: repository.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+
+        let memtable = engine.inner.state.load().memtable.clone();
+        assert_eq!(
+            memtable
+                .v8_effective_config_for_test()
+                .expect("V8 config")
+                .data_backend,
+            WalV8DataBackendKind::Adaptive
+        );
+
+        // Hold an unadmitted Solo guard to simulate Writer 1 in SoloActive, then have
+        // Writer 2 call engine.put() (2nd Point writer) -> Writer 2 hits MustWait and
+        // escalates to Parallel as soon as Writer 1 releases.
+        let solo_guard = match memtable.try_acquire_v8_execution_guard(WalV8WriteClass::Point)? {
+            Some(WalV8ExecutionGuardAcquisition::Acquired(guard)) => guard,
+            _ => anyhow::bail!("expected Solo guard"),
+        };
+
+        let eng2 = Arc::clone(&engine);
+        let writer2 = std::thread::spawn(move || eng2.put(b"point2-key", b"point2-val"));
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(
+            !writer2.is_finished(),
+            "Writer 2 must wait while SoloActive is held"
+        );
+        drop(solo_guard);
+
+        writer2.join().expect("writer2 panicked")?;
+        assert_eq!(
+            engine.get(b"point2-key")?.as_deref(),
+            Some(b"point2-val".as_slice())
+        );
+        engine.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_adaptive_engine_rotation_during_activation_retries_on_new_segment() -> anyhow::Result<()>
+    {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::{WalV8ExecutionGuardAcquisition, with_v8_adaptive_for_test};
+        use crate::wal::v8::prepare::WalV8WriteClass;
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(PitrOptions {
+                    repository: repository.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+
+        engine.put(b"rot-before", b"v0")?;
+        let old_memtable = engine.inner.state.load().memtable.clone();
+        // Hold Solo guard on old_memtable so a contending put enters MustWait (without holding
+        // active_memtable_lock.read()), allowing PITR rotation to acquire
+        // active_memtable_lock.write().
+        let old_guard = match old_memtable.try_acquire_v8_execution_guard(WalV8WriteClass::Point)? {
+            Some(WalV8ExecutionGuardAcquisition::Acquired(guard)) => guard,
+            _ => anyhow::bail!("expected Solo guard on old_memtable"),
+        };
+
+        let eng_bg = Arc::clone(&engine);
+        let writer_bg = std::thread::spawn(move || eng_bg.put(b"rot-during", b"v1"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Trigger PITR rotation on another thread while writer_bg waits outside
+        // active_memtable_lock.write(). create_recovery_point() acquires
+        // active_memtable_lock.write(), seals old_memtable (waking writer_bg with
+        // SegmentClosing while rot_thread holds active_memtable_lock.write()), waits for
+        // old_guard to drop, and installs the successor memtable.
+        let eng_rot = Arc::clone(&engine);
+        let rot_thread = std::thread::spawn(move || {
+            with_v8_adaptive_for_test(|| eng_rot.create_recovery_point())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        drop(old_guard);
+
+        let _ = rot_thread.join().expect("rotation thread panicked")?;
+        assert!(
+            !Arc::ptr_eq(&engine.inner.state.load().memtable, &old_memtable),
+            "expected PITR rotation to install a successor memtable"
+        );
+        writer_bg.join().expect("rotated writer thread panicked")?;
+        assert_eq!(
+            engine.get(b"rot-during")?.as_deref(),
+            Some(b"v1".as_slice())
+        );
+
+        // Non-rotated SegmentClosing (closing active WAL directly on a clean engine) must return
+        // Err, not loop.
+        let db2 = directory.path().join("db2");
+        let repo2 = directory.path().join("repo2");
+        let engine2 =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let eng = match KvEngine::open_with_wal_io_mode(
+                    &db2,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(eng) => eng,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                eng.enable_pitr(PitrOptions {
+                    repository: repo2.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(eng))
+            })? {
+                Some(eng) => eng,
+                None => {
+                    engine.close()?;
+                    return Ok(());
+                }
+            };
+        let current_memtable = engine2.inner.state.load().memtable.clone();
+        assert_eq!(
+            current_memtable
+                .v8_effective_config_for_test()
+                .expect("V8 config")
+                .data_backend,
+            crate::wal::v8::leader::WalV8DataBackendKind::Adaptive
+        );
+        let cur_guard =
+            match current_memtable.try_acquire_v8_execution_guard(WalV8WriteClass::Point)? {
+                Some(WalV8ExecutionGuardAcquisition::Acquired(guard)) => guard,
+                _ => anyhow::bail!("expected guard on current_memtable"),
+            };
+        let eng_close_writer = Arc::clone(&engine2);
+        let waiter_close = std::thread::spawn(move || eng_close_writer.put(b"after-close", b"v2"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !waiter_close.is_finished(),
+            "waiter_close must block while SoloActive cur_guard is held"
+        );
+        let mem_for_close = current_memtable.clone();
+        let close_thread = std::thread::spawn(move || mem_for_close.close_wal_for_test());
+        let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !waiter_close.is_finished() && std::time::Instant::now() < close_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(cur_guard);
+        close_thread.join().expect("close_thread panicked")?;
+        let close_err = waiter_close
+            .join()
+            .expect("waiter_close panicked")
+            .expect_err("non-rotated SegmentClosing must fail instead of retrying");
+        assert!(
+            close_err.to_string().contains("closing") || close_err.to_string().contains("closed"),
+            "unexpected error: {close_err:#}"
+        );
+
+        engine.close()?;
+        engine2.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_adaptive_async_put_escalates_and_recovers() -> anyhow::Result<()> {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::with_v8_adaptive_for_test;
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(PitrOptions {
+                    repository: repository.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            engine.put_async(b"async-solo-0", b"v0").await?;
+            let mut tasks = Vec::new();
+            for i in 0..8u32 {
+                let eng = Arc::clone(&engine);
+                tasks.push(tokio::spawn(async move {
+                    let k = format!("async-par-{i}");
+                    let v = format!("val-{i}");
+                    eng.put_async(k.as_bytes(), v.as_bytes()).await
+                }));
+            }
+            for t in tasks {
+                t.await.expect("async task panicked")?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+
+        engine.close()?;
+        drop(engine);
+
+        let reopened =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(error) if is_io_uring_unavailable_error(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+        assert_eq!(
+            reopened.get(b"async-solo-0")?.as_deref(),
+            Some(b"v0".as_slice())
+        );
+        for i in 0..8u32 {
+            let k = format!("async-par-{i}");
+            let v = format!("val-{i}");
+            assert_eq!(reopened.get(k.as_bytes())?.as_deref(), Some(v.as_bytes()));
+        }
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_v8_adaptive_crash_after_data_write_recovers() -> anyhow::Result<()> {
+        use crate::chaos::failpoint::{
+            PARALLEL_WAL_CRASH_MARKER_ENV, PARALLEL_WAL_CRASH_OCCURRENCE_ENV,
+            PARALLEL_WAL_CRASH_POINT_ENV,
+        };
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::with_v8_adaptive_for_test;
+
+        const CHILD_DIR_ENV: &str = "TOY_KV_V8_ADAPTIVE_CRASH_CHILD_DIR";
+        const TEST_NAME: &str =
+            "lsm_storage::tests::failpoint_v8_adaptive_crash_after_data_write_recovers";
+
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        if let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) {
+            let child_dir = std::path::PathBuf::from(child_dir);
+            let database = child_dir.join("db");
+            let repository = child_dir.join("repository");
+            let engine =
+                match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                    let engine = match KvEngine::open_with_wal_io_mode(
+                        &database,
+                        options.clone(),
+                        WalIoMode::Parallel,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                    engine.enable_pitr(PitrOptions {
+                        repository: repository.clone(),
+                        config: PersistedPitrConfig {
+                            archive_interval: std::time::Duration::from_secs(3600),
+                            max_segment_bytes: 4 * 1024 * 1024,
+                            max_unarchived_bytes: 16 * 1024 * 1024,
+                            max_source_spool_bytes: 64 * 1024 * 1024,
+                        },
+                        runtime: PitrRuntimeOptions::default(),
+                    })?;
+                    Ok(Some(engine))
+                })? {
+                    Some(engine) => engine,
+                    None => return Ok(()),
+                };
+
+            engine.put(b"durable-before-crash", b"v-durable")?;
+            let _ = engine.put(b"uncommitted-after-data", b"v-lost");
+            return Ok(());
+        }
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let marker_path = directory.path().join("crash.marker");
+
+        let exe = std::env::current_exe()?;
+        let mut child = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .arg("--nocapture")
+            .env(CHILD_DIR_ENV, directory.path())
+            .env(
+                PARALLEL_WAL_CRASH_POINT_ENV,
+                "wal_v8.parallel.after_data_write",
+            )
+            .env(PARALLEL_WAL_CRASH_OCCURRENCE_ENV, "2")
+            .env(PARALLEL_WAL_CRASH_MARKER_ENV, &marker_path)
+            .spawn()?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if marker_path.exists() {
+                break;
+            }
+            if let Some(status) = child.try_wait()? {
+                if status.success() && !database.exists() {
+                    return Ok(());
+                }
+                anyhow::bail!("crash child exited unexpectedly before marker: {status}");
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("timed out waiting for adaptive V8 crash marker");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let reopened =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(error) if is_io_uring_unavailable_error(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+        assert_eq!(
+            reopened.get(b"durable-before-crash")?.as_deref(),
+            Some(b"v-durable".as_slice())
+        );
+        assert!(reopened.get(b"uncommitted-after-data")?.is_none());
+        reopened.close()?;
         Ok(())
     }
 
