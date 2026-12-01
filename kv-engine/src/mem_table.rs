@@ -380,7 +380,7 @@ pub struct WriteProfile {
     #[cfg(feature = "bench")]
     wal_v8_durability_completed_advance_sequence: AtomicU64,
     #[cfg(feature = "bench")]
-    wal_v8_acquire_stats: [AtomicU64; 16],
+    wal_v8_acquire_stats: [AtomicU64; 19],
     #[cfg(feature = "bench")]
     wal_v8_durability_phases: Mutex<Vec<WalV8DurabilityPhaseObservation>>,
     #[cfg(feature = "bench")]
@@ -726,6 +726,9 @@ pub(crate) enum WalV8AcquireCounter {
     HandoffCoveredWakeups,
     PoisonWakeups,
     CloseWakeups,
+    WaiterAllocations,
+    WaiterReuses,
+    RegistryOccupancySum,
 }
 
 /// Sampled CPU attribution for one Point WAL ticket. Durations are captured
@@ -972,6 +975,9 @@ pub struct WalV8DurabilityDiagnosticCounts {
     pub dropped_samples: u64,
     /// `durable_published.notify_all()` calls from `publish_durable_frontier_with_metrics` while
     /// sampling was enabled.
+    pub waiter_allocations: u64,
+    pub waiter_reuses: u64,
+    pub registry_occupancy_sum: u64,
     pub targeted_publish_cycles: u64,
     pub targeted_publish_wakeups: u64,
     pub handoff_wakeups: u64,
@@ -2099,6 +2105,14 @@ impl WriteProfile {
             completed_advances: self.wal_v8_durability_completed_advance_sequence(),
             sampled_advances: self.wal_v8_durability_phase_sample_count(),
             dropped_samples: self.wal_v8_durability_phase_dropped_samples(),
+            waiter_allocations: self.wal_v8_acquire_stats
+                [WalV8AcquireCounter::WaiterAllocations as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            waiter_reuses: self.wal_v8_acquire_stats[WalV8AcquireCounter::WaiterReuses as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            registry_occupancy_sum: self.wal_v8_acquire_stats
+                [WalV8AcquireCounter::RegistryOccupancySum as usize]
+                .load(std::sync::atomic::Ordering::Relaxed),
             targeted_publish_cycles: self.wal_v8_acquire_stats
                 [WalV8AcquireCounter::TargetedPublishCycles as usize]
                 .load(std::sync::atomic::Ordering::Relaxed),

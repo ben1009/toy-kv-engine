@@ -559,12 +559,15 @@ thread_local! {
 struct FollowerWaiterLease(Option<Arc<Condvar>>);
 
 impl FollowerWaiterLease {
-    fn acquire() -> Self {
+    fn acquire(on_allocate: impl FnOnce()) -> Self {
         let condvar = CACHED_FOLLOWER_CONDVAR
             .try_with(std::cell::Cell::take)
             .ok()
             .flatten()
-            .unwrap_or_else(|| Arc::new(Condvar::new()));
+            .unwrap_or_else(|| {
+                on_allocate();
+                Arc::new(Condvar::new())
+            });
         Self(Some(condvar))
     }
 
@@ -3216,6 +3219,10 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")]
         let mut wait_returns = 0;
         #[cfg(feature = "bench")]
+        let mut waiter_allocated = false;
+        #[cfg(feature = "bench")]
+        let mut registry_occupancy_sum = 0;
+        #[cfg(feature = "bench")]
         let mut rewaits = 0;
 
         let driver = loop {
@@ -3263,7 +3270,14 @@ impl WalV8ParallelCoordinator {
             // The allocation address is unique while this call owns the Arc.
             // Registration and Condvar wait share the predicate mutex.
             let waiter = waiter
-                .get_or_insert_with(FollowerWaiterLease::acquire)
+                .get_or_insert_with(|| {
+                    FollowerWaiterLease::acquire(|| {
+                        #[cfg(feature = "bench")]
+                        {
+                            waiter_allocated = true;
+                        }
+                    })
+                })
                 .condvar();
             let key = (ticket_end, Arc::as_ptr(waiter) as usize);
             state.follower_waiters.insert(
@@ -3275,6 +3289,10 @@ impl WalV8ParallelCoordinator {
                 },
             );
             state.durability_driver_waiters += 1;
+            #[cfg(feature = "bench")]
+            if diagnostics_enabled {
+                registry_occupancy_sum += state.durability_driver_waiters;
+            }
             waiter.wait(&mut state);
             let _registration = state.follower_waiters.remove(&key);
 
@@ -3339,6 +3357,11 @@ impl WalV8ParallelCoordinator {
             profile.record_wal_v8_acquire(outcome, 1);
             if follower_sampling_decided {
                 profile.record_wal_v8_acquire(Counter::FollowersEntered, 1);
+                profile
+                    .record_wal_v8_acquire(Counter::WaiterAllocations, u64::from(waiter_allocated));
+                profile.record_wal_v8_acquire(Counter::WaiterReuses, u64::from(!waiter_allocated));
+                profile
+                    .record_wal_v8_acquire(Counter::RegistryOccupancySum, registry_occupancy_sum);
                 profile.record_wal_v8_acquire(Counter::WaitReturns, wait_returns);
                 if rewaits != 0 {
                     profile.record_wal_v8_acquire(Counter::Rewaits, rewaits);
@@ -7228,20 +7251,20 @@ mod tests {
 
     #[test]
     fn follower_waiter_lease_reuses_only_unregistered_condvars() {
-        let first = FollowerWaiterLease::acquire();
+        let first = FollowerWaiterLease::acquire(|| {});
         let registered = Arc::clone(first.condvar());
         drop(first);
 
-        let second = FollowerWaiterLease::acquire();
+        let second = FollowerWaiterLease::acquire(|| {});
         assert!(!Arc::ptr_eq(&registered, second.condvar()));
         let second_address = Arc::as_ptr(second.condvar());
 
-        let overlapping = FollowerWaiterLease::acquire();
+        let overlapping = FollowerWaiterLease::acquire(|| {});
         assert_ne!(second_address, Arc::as_ptr(overlapping.condvar()));
         drop(overlapping);
         drop(second);
 
-        let reused = FollowerWaiterLease::acquire();
+        let reused = FollowerWaiterLease::acquire(|| {});
         assert_eq!(second_address, Arc::as_ptr(reused.condvar()));
     }
 
