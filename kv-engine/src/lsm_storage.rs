@@ -41435,7 +41435,7 @@ mod tests {
                 engine.enable_pitr(PitrOptions {
                     repository: repository.clone(),
                     config: PersistedPitrConfig {
-                        archive_interval: std::time::Duration::from_millis(50),
+                        archive_interval: std::time::Duration::from_secs(3600),
                         max_segment_bytes: MAX_SEGMENT_BYTES,
                         max_unarchived_bytes: 16 * 1024 * 1024,
                         max_source_spool_bytes: 64 * 1024 * 1024,
