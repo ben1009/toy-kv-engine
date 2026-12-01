@@ -79,3 +79,55 @@ The archive matched SHA-256
 All 30 planned results matched their source and binary metadata and the
 remote exit record reported success. The VM, boot disk, SSH rule, VPC,
 subnet, and route were confirmed absent after cleanup.
+
+## Initial million-put attempt blocked during setup
+
+The planned five AB/BA pairs used one million puts per arm, 16 writers, 1 KiB values, and full latency sampling. Both binaries built. The first baseline exited during PITR setup because the harness budgets 8,192,016,384 bytes for one WAL segment, above the 1 GiB engine limit. The previous run kept each workload within one segment to exclude rotation and archival from scoring.
+
+The archive checksum passed. The run manifest reported zero of ten completed runs, so this attempt did not evaluate the CPU and latency gates. The follow-up below uses 130,000 puts per run to stay within the single-segment limit.
+
+## Final Stage B Point16 qualification
+
+Five same-host pairs in AB, BA, AB, BA, AB order compared A (`f7344289`) and B (`93ba190a`). Each arm ran 130,000 successful puts with 16 writers, 1 KiB values, its own fresh database, and full latency sampling. The C4 host used ext4 on RAID0 across two bundled NVMe Local SSDs. WAL settings matched the three-way run. Profiling and detailed diagnostics were disabled. Both benchmark binaries applied the same output-only change to compute P99.9 and P99.99 from the existing sorted latency samples.
+
+### Per-run measurements
+
+| Pair | Arm | Put/s | CPU μs/Put | User μs/Put | System μs/Put | P50 ms | P95 ms | P99 ms | P99.9 ms | P99.99 ms | Max ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | A | 52,660.1021 | 54.6132 | 34.5420 | 20.0712 | 0.2582 | 0.5881 | 0.7987 | 1.2695 | 7.8642 | 13.1428 |
+| 1 | B | 53,535.9538 | 53.2814 | 33.6760 | 19.6055 | 0.2547 | 0.5770 | 0.7965 | 1.1775 | 7.5493 | 7.6922 |
+| 2 | B | 53,450.2172 | 53.1345 | 34.5078 | 18.6266 | 0.2554 | 0.5755 | 0.7867 | 1.1756 | 12.5660 | 12.8423 |
+| 2 | A | 52,651.7419 | 54.2362 | 34.8229 | 19.4132 | 0.2603 | 0.5739 | 0.7724 | 1.1666 | 7.5567 | 12.5053 |
+| 3 | A | 52,684.3704 | 54.0400 | 33.7932 | 20.2469 | 0.2595 | 0.5794 | 0.7919 | 1.1326 | 12.7342 | 12.7463 |
+| 3 | B | 53,292.9513 | 53.9226 | 33.6596 | 20.2630 | 0.2564 | 0.5745 | 0.7786 | 1.1449 | 7.7200 | 12.9131 |
+| 4 | B | 53,199.6784 | 53.2569 | 33.6120 | 19.6449 | 0.2579 | 0.5695 | 0.7863 | 1.1614 | 7.5675 | 12.7440 |
+| 4 | A | 52,960.4025 | 54.7891 | 34.3117 | 20.4774 | 0.2575 | 0.5892 | 0.7983 | 1.1554 | 12.8949 | 13.1017 |
+| 5 | A | 52,967.7311 | 54.2676 | 34.8828 | 19.3848 | 0.2583 | 0.5795 | 0.7876 | 1.1100 | 8.1589 | 13.4365 |
+| 5 | B | 45,193.8567 | 53.0479 | 33.0130 | 20.0350 | 0.2599 | 0.7018 | 2.3816 | 4.8268 | 7.7854 | 12.8258 |
+
+### Paired changes
+
+Each cell is the percentage change from A to B within the pair. The median column uses those five changes. Higher throughput and lower CPU and latency count as wins.
+
+| Metric | Pair 1 | Pair 2 | Pair 3 | Pair 4 | Pair 5 | Median | B wins | Gate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Put/s | +1.66% | +1.52% | +1.16% | +0.45% | -14.68% | +1.16% | 4/5 | ≥ −1%: Pass |
+| CPU μs/Put | -2.44% | -2.03% | -0.22% | -2.80% | -2.25% | -2.25% | 5/5 | ≤ −2% and ≥ 4/5 wins: Pass |
+| User μs/Put | -2.51% | -0.90% | -0.40% | -2.04% | -5.36% | -2.04% | 5/5 | — |
+| System μs/Put | -2.32% | -4.05% | +0.08% | -4.07% | +3.35% | -2.32% | 3/5 | — |
+| P50 ms | -1.35% | -1.90% | -1.16% | +0.13% | +0.61% | -1.16% | 3/5 | — |
+| P95 ms | -1.88% | +0.28% | -0.85% | -3.34% | +21.11% | -0.85% | 3/5 | — |
+| P99 ms | -0.28% | +1.85% | -1.68% | -1.50% | +202.37% | -0.28% | 3/5 | ≤ +5%: Pass |
+| P99.9 ms | -7.25% | +0.77% | +1.09% | +0.53% | +334.86% | +0.77% | 1/5 | ≤ +10%: Pass |
+| P99.99 ms | -4.00% | +66.29% | -39.38% | -41.31% | -4.58% | -4.58% | 4/5 | — |
+| Max ms | -41.47% | +2.69% | +1.31% | -2.73% | -4.54% | -2.73% | 3/5 | — |
+
+All four median gates passed. Pair 5 still showed a 202.37% P99 increase and a 14.68% throughput drop. Under the latency variability rule, hold acceptance pending an equal-throughput comparison.
+
+### Provenance and cleanup
+
+All 10 runs had matching source and binary metadata, stable WAL I/O, Cursor Direct at both run boundaries, and exactly 130,000 successful puts and latency samples each. Archive SHA-256 is `98a9b3cb85685093bfa4fa1528c312a238c6d7f0c52b8ce82f8ecee4289f6674`. The archive and checksum remain local.
+- `baseline` binary SHA-256 `938a07591b69a6fcbadfec8c178a93d1065a58ecdd5c84a256eb65c416d1201e`. Benchmark patch SHA-256 `cd9332011f56fc5c7bcbf036ce76b67ef3348c9a38529fe38ecde47f0e1af6c3`.
+- `stage_b` binary SHA-256 `2bc62cc5ef8d3ace276a324b8bf6e917e23704841112f721ab828f3c4bee0469`. Benchmark patch SHA-256 `6999728b23bc6be5916cc4ec4139a32a3c8e4b205195055df3cff56fc9d49df7`.
+
+The VM, boot disk, firewall rule, VPC, subnet, and route were confirmed absent after cleanup.
