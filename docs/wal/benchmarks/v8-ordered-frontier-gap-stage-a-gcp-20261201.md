@@ -93,3 +93,46 @@ B reproduced the Batch64 P99 regression. C passed the +5% gate relative to A, bu
 All 18 planned records passed verification. Archive SHA-256 `c01ae020ad44c815877a97a86c96e1c50b065ee8067c528969445e2ae34fa430`.
 
 Inventory checks confirmed removal of the VM, boot disk, VPC, subnet, route, and firewall rule.
+
+## Final C qualification
+
+Compared fbe1d363 with 2d92d781 in five counterbalanced pairs per workload on one c4-standard-16-lssd VM. Each run used a fresh database, 100,000 successful 1 KiB puts, full latency sampling, Cursor Direct, direct FRONTIER and the previous extent lookahead settings. Batch P99 is per batch call. The median guardrails were CPU/Put +2%, throughput −2% and P99 +5%. Point1 additionally required CPU/Put to decrease by at least 3%.
+
+| Workload | Pair | CPU/Put | Throughput | P99 |
+|---|---|---:|---:|---:|
+| Point1 | 1 | -3.75% | +4.03% | -15.16% |
+| Point1 | 2 | +0.15% | -1.34% | +4.29% |
+| Point1 | 3 | -0.68% | +1.29% | -16.65% |
+| Point1 | 4 | -1.81% | +1.49% | -11.03% |
+| Point1 | 5 | -0.51% | +0.75% | +7.63% |
+| Point1 | Median (fail) | -0.68% | +1.29% | -11.03% |
+| Point8 | 1 | +1.55% | -5.46% | +21.27% |
+| Point8 | 2 | +0.43% | +0.54% | -1.46% |
+| Point8 | 3 | +0.58% | +2.84% | -3.04% |
+| Point8 | 4 | -0.19% | +0.78% | -2.71% |
+| Point8 | 5 | +0.78% | +0.83% | -1.93% |
+| Point8 | Median (pass) | +0.58% | +0.78% | -1.93% |
+| Point16 | 1 | -1.95% | +1.42% | -1.91% |
+| Point16 | 2 | -0.69% | +1.19% | +0.45% |
+| Point16 | 3 | +1.59% | -0.30% | +0.48% |
+| Point16 | 4 | -0.09% | -1.19% | +0.93% |
+| Point16 | 5 | -2.52% | +0.51% | -1.41% |
+| Point16 | Median (pass) | -0.69% | +0.51% | +0.45% |
+| Batch16/w16 | 1 | +1.45% | +0.92% | -9.03% |
+| Batch16/w16 | 2 | +0.60% | +1.00% | -9.12% |
+| Batch16/w16 | 3 | -2.91% | -0.11% | -0.19% |
+| Batch16/w16 | 4 | -0.02% | +2.70% | -4.34% |
+| Batch16/w16 | 5 | -0.75% | -1.95% | +31.97% |
+| Batch16/w16 | Median (pass) | -0.02% | +0.92% | -4.34% |
+| Batch64/w16 | 1 | -1.04% | -0.21% | +22.41% |
+| Batch64/w16 | 2 | -1.20% | -0.53% | -6.26% |
+| Batch64/w16 | 3 | -1.49% | -0.48% | -7.72% |
+| Batch64/w16 | 4 | +3.89% | +0.02% | +10.44% |
+| Batch64/w16 | 5 | -1.01% | +0.76% | -3.41% |
+| Batch64/w16 | Median (pass) | -1.04% | -0.21% | -3.41% |
+
+Batch64 passed at −3.41% median P99, with increases of +22.41% and +10.44% in two pairs. Point1 CPU/Put fell 0.68% at the paired median and improved in four of five pairs. The earlier Stage A result of −3.54% did not reproduce with C in this capture. Point1 missed its CPU gate, so this qualification does not meet the conditions for merging.
+
+All 50 runs passed archive and run metadata validation. Archive SHA-256 `23c12b4c18700ac6f128daec370db808c85b4fd0d6fb65f9a87b8461c1eae127`.
+
+Inventory checks confirmed removal of the VM, boot disk, VPC, subnet, route, and firewall rule.
