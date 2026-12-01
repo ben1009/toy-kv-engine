@@ -2783,6 +2783,11 @@ impl Wal {
                 solo_lease.is_some(),
                 "Solo DATA admission requires an active SoloWriterLease"
             );
+        } else {
+            ensure!(
+                solo_lease.is_none(),
+                "Worker DATA backend rejects SoloWriterLease"
+            );
         }
         #[cfg(feature = "bench")]
         let job_result = writer.admit_prepared_batch_with_solo_lease(
@@ -2910,6 +2915,11 @@ impl Wal {
             ensure!(
                 solo_lease.is_some(),
                 "Solo DATA admission requires an active SoloWriterLease"
+            );
+        } else {
+            ensure!(
+                solo_lease.is_none(),
+                "Worker DATA backend rejects SoloWriterLease"
             );
         }
         #[cfg(feature = "bench")]

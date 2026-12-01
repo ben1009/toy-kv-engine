@@ -3691,7 +3691,7 @@ pub(crate) struct SoloWriterLease<'a> {
 
 #[cfg(feature = "bench")]
 impl SoloWriterLease<'_> {
-    pub(crate) fn mark_admitted(&mut self, ticket: u64) -> Result<()> {
+    fn mark_admitted(&mut self, ticket: u64) -> Result<()> {
         ensure!(
             self.phase == SoloLeasePhase::Unadmitted,
             "Solo DATA lease was already admitted"
@@ -3790,9 +3790,7 @@ impl SoloWriterOwnership {
         ensure!(
             matches!(
                 inner.state,
-                SoloWriterState::Writing
-                    | SoloWriterState::ClosingWriter
-                    | SoloWriterState::PoisonedWriter
+                SoloWriterState::Writing | SoloWriterState::ClosingWriter
             ) && inner.active_token == Some(lease.token),
             "Solo DATA lease token is not active"
         );
@@ -7417,6 +7415,10 @@ impl WalV8ParallelWriter {
         solo_lease: Option<&SoloWriterLease<'_>>,
     ) -> Result<()> {
         if !self.is_solo_direct() {
+            ensure!(
+                solo_lease.is_none(),
+                "Worker DATA backend rejects SoloWriterLease"
+            );
             return Ok(());
         }
         ensure!(
@@ -13435,6 +13437,85 @@ mod tests {
         drop(lease);
         assert!(writer.is_poisoned());
         assert!(writer.acquire_solo_writer_lease().is_err());
+
+        // PoisonedWriter must reject new admission even with an Unadmitted lease.
+        let (poison_coord, _tokens) = cursor_completion_coordinator()?;
+        let poison_ownership = SoloWriterOwnership::default();
+        let poisoned_lease = poison_ownership.acquire_lease(&poison_coord)?;
+        poison_ownership.poison();
+        assert_eq!(
+            poison_ownership.state_for_test(),
+            SoloWriterState::PoisonedWriter
+        );
+        assert!(
+            poison_ownership
+                .validate_lease_for_admission(&poisoned_lease)
+                .is_err()
+        );
+        drop(poisoned_lease);
+        assert_eq!(poison_ownership.state_for_test(), SoloWriterState::Poisoned);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_backend_rejects_foreign_solo_lease_before_admission() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("worker-foreign-lease.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = open_parallel_with_direct_completion(
+            &path,
+            &installed,
+            WalV8ProgressMode::Cursor,
+            None,
+        )?;
+        assert!(!writer.is_solo_direct());
+
+        let (foreign_coord, _tokens) = cursor_completion_coordinator()?;
+        let foreign_ownership = SoloWriterOwnership::default();
+        let mut foreign_lease = foreign_ownership.acquire_lease(&foreign_coord)?;
+
+        let batch_input = batch(10);
+        let point_prepared = writer.preflight_batch_with_write_class(
+            &batch_input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        assert!(
+            writer
+                .admit_prepared_point_batch_with_solo_lease(
+                    WalV8PointAdmissionScratch::new(point_prepared),
+                    10,
+                    batch_input.recorded_at,
+                    Some(&mut foreign_lease),
+                )
+                .is_err()
+        );
+        assert_eq!(writer.admitted_ticket_end(), 0);
+        assert!(!writer.is_poisoned());
+
+        let batch_prepared = writer.preflight_batch_with_write_class(
+            &batch_input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Batch,
+        )?;
+        assert!(
+            writer
+                .admit_prepared_batch_with_solo_lease(
+                    batch_prepared,
+                    11,
+                    batch_input.recorded_at,
+                    Some(&mut foreign_lease),
+                )
+                .is_err()
+        );
+        assert_eq!(writer.admitted_ticket_end(), 0);
+        assert!(!writer.is_poisoned());
+
+        drop(foreign_lease);
+        assert!(!foreign_coord.is_poisoned());
         Ok(())
     }
 
