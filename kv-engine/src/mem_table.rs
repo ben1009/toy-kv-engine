@@ -5036,6 +5036,15 @@ impl MemTable {
             .and_then(Wal::v8_effective_config_for_test)
     }
 
+    #[cfg(test)]
+    pub(crate) fn v8_adaptive_lifecycle_for_test(
+        &self,
+    ) -> Option<crate::wal::v8::leader::WalV8AdaptiveLifecycleKind> {
+        self.wal
+            .as_ref()
+            .and_then(Wal::v8_adaptive_lifecycle_for_test)
+    }
+
     pub(crate) fn uses_pitr_batch_wal(&self) -> bool {
         self.wal_v7_source || self.wal_v8_source || self.wal.as_ref().is_some_and(Wal::is_pitr)
     }

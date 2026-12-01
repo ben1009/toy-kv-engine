@@ -1278,6 +1278,19 @@ impl WalV8RequestedConfig {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WalV8AdaptiveLifecycleKind {
+    SoloIdle,
+    SoloActive,
+    DrainingToParallel,
+    Parallel,
+    Closing,
+    ClosingSolo,
+    Poisoned,
+    PoisonedSolo,
+}
+
 /// Per-WAL effective V8 configuration resolved from [`WalV8RequestedConfig`]
 /// and the actual worker file, filesystem, and quota owner of one WAL segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4919,6 +4932,22 @@ impl AdaptiveDataBackend {
         self.cv.notify_all();
     }
 
+    #[cfg(test)]
+    fn lifecycle_kind_for_test(&self) -> WalV8AdaptiveLifecycleKind {
+        match self.state.lock().lifecycle {
+            AdaptiveLifecycle::SoloIdle => WalV8AdaptiveLifecycleKind::SoloIdle,
+            AdaptiveLifecycle::SoloActive { .. } => WalV8AdaptiveLifecycleKind::SoloActive,
+            AdaptiveLifecycle::DrainingToParallel { .. } => {
+                WalV8AdaptiveLifecycleKind::DrainingToParallel
+            }
+            AdaptiveLifecycle::Parallel { .. } => WalV8AdaptiveLifecycleKind::Parallel,
+            AdaptiveLifecycle::Closing => WalV8AdaptiveLifecycleKind::Closing,
+            AdaptiveLifecycle::ClosingSolo { .. } => WalV8AdaptiveLifecycleKind::ClosingSolo,
+            AdaptiveLifecycle::Poisoned => WalV8AdaptiveLifecycleKind::Poisoned,
+            AdaptiveLifecycle::PoisonedSolo { .. } => WalV8AdaptiveLifecycleKind::PoisonedSolo,
+        }
+    }
+
     fn close_and_wait(&self) {
         let mut state = self.state.lock();
         Self::begin_close_locked(&mut state.lifecycle);
@@ -5204,6 +5233,14 @@ impl WalV8DataBackend {
                 adaptive.begin_close();
                 adaptive.worker.get_mut().take()
             }
+        }
+    }
+
+    #[cfg(test)]
+    fn adaptive_lifecycle_kind_for_test(&self) -> Option<WalV8AdaptiveLifecycleKind> {
+        match self {
+            Self::Adaptive(adaptive) => Some(adaptive.lifecycle_kind_for_test()),
+            Self::Worker { .. } | Self::SoloDirect { .. } => None,
         }
     }
 
@@ -8634,6 +8671,11 @@ impl WalV8ParallelWriter {
     #[cfg(test)]
     pub(crate) fn effective_config(&self) -> WalV8EffectiveConfig {
         self.effective_config
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adaptive_lifecycle_kind_for_test(&self) -> Option<WalV8AdaptiveLifecycleKind> {
+        self.io.data_backend.adaptive_lifecycle_kind_for_test()
     }
 
     #[cfg(feature = "bench")]
