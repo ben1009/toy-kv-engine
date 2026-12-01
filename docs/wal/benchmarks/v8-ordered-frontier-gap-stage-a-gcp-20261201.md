@@ -63,3 +63,33 @@ Batch16 passed all three median gates. Batch64 missed the P99 gate at +7.79%, wi
 All 20 runs passed archive and run metadata validation. Archive SHA-256 `a9be0cb3a305106fce8c4d79e886e962cfa8020e97e21520af14b8776e2accb6`.
 
 Inventory checks confirmed removal of the VM, boot disk, VPC, subnet, route, and firewall rule.
+
+## Batch64 three-way isolation
+
+Same-host Batch64/w16, 100,000 successful puts per run, full batch latency sampling, with the same WAL configuration as the guardrail capture. A was fbe1d363. B was 3f8d75fa. C applied only the original inline gap check in submit_group_locked to B. The C patch SHA-256 was a86a62c4769c96b0fb32975db229c8928b49721ffb1aa6c4ec40e197c2a0fb14. The five scored orders were ABC, BCA, CAB, ACB and CBA.
+
+The three diagnostic runs used builds with the same benchmark-only change enabling the existing DATA CPU probe for Batch. The first diagnostic attempt was rejected by the Point-only CLI guard. The second was rejected because the HOL probe cannot run with the progress ring. The scored runs were retained. The final diagnostics used the existing durability progress wait probe, which also covers other sources of progress and cannot isolate DATA completion wait. Group sizes and cycle coverage count WAL tickets, not logical puts.
+
+| Comparison | Metric | Pair 1 | Pair 2 | Pair 3 | Pair 4 | Pair 5 | Median |
+|---|---|---:|---:|---:|---:|---:|---:|
+| B/A | CPU/Put | -1.27% | -1.83% | -4.45% | -0.62% | -4.72% | -1.83% |
+| B/A | Throughput | +0.07% | -0.32% | -0.00% | -0.72% | -0.16% | -0.16% |
+| B/A | P99 | +8.85% | +10.09% | -3.57% | +4.18% | +10.77% | +8.85% |
+| C/A | CPU/Put | -1.09% | -3.06% | -3.48% | -0.80% | -2.83% | -2.83% |
+| C/A | Throughput | +0.46% | +0.74% | +0.22% | -0.52% | -0.03% | +0.22% |
+| C/A | P99 | +14.19% | +1.00% | -2.24% | +2.45% | +5.15% | +2.45% |
+| C/B | CPU/Put | +0.19% | -1.25% | +1.02% | -0.18% | +1.99% | +0.19% |
+| C/B | Throughput | +0.40% | +1.06% | +0.23% | +0.20% | +0.13% | +0.23% |
+| C/B | P99 | +4.91% | -8.26% | +1.38% | -1.66% | -5.08% | -1.66% |
+
+| Arm | Ordered hits | Group histogram (1/2/3–4/5–8/9–16/17+) | Submission lock hold CPU μs/sample | Progress wait samples | Mean progress wait μs | Mean tickets/sync | Sync samples | fdatasync P99 μs |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| A | 0 | [100, 332, 203, 25, 0, 0] | 4.471 | 2 | 420.934 | 8.909 | 176 | 982.167 |
+| B | 0 | [116, 341, 180, 32, 0, 0] | 17.014 | 2 | 0.000 | 9.561 | 164 | 865.517 |
+| C | 0 | [107, 344, 197, 23, 0, 0] | 6.476 | 2 | 163.103 | 8.385 | 187 | 1022.324 |
+
+B reproduced the Batch64 P99 regression. C passed the +5% gate relative to A, but improved over B in only three of five blocks with a −1.66% paired median. This capture does not establish the helper as the cause. All three arms reported zero ordered fast-path hits. B had the largest measured submission lock hold CPU and the lowest fdatasync P99 in the single diagnostic block. Progress wait had only two observations per arm. No production change was made based on these results.
+
+All 18 planned records passed verification. Archive SHA-256 `c01ae020ad44c815877a97a86c96e1c50b065ee8067c528969445e2ae34fa430`.
+
+Inventory checks confirmed removal of the VM, boot disk, VPC, subnet, route, and firewall rule.
