@@ -3106,15 +3106,20 @@ impl Wal {
         ticket: Option<u64>,
         guard: Option<&v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<()> {
-        if let (Some(ticket), Some(guard)) = (ticket, guard) {
-            writer.validate_guard_for_durability(ticket, guard)?;
-        }
+        let mut validated_ctx = match (ticket, guard) {
+            (Some(ticket), Some(guard)) => {
+                Some(writer.validate_guard_for_durability(ticket, guard)?)
+            }
+            _ => None,
+        };
         let waited = match wait_for_v8_parallel_if_needed(
             &self.completion_state.durable_ticket,
             &self.poisoned,
             ticket,
-            || match (ticket, guard) {
-                (Some(ticket), Some(guard)) => writer.wait_durable_with_guard(ticket, guard),
+            || match (ticket, validated_ctx.take()) {
+                (Some(ticket), Some(ctx)) => {
+                    writer.wait_durable_with_validated_context(ticket, ctx)
+                }
                 (Some(ticket), None) => writer.wait_durable(ticket),
                 (None, _) => writer.sync(),
             },
@@ -4330,9 +4335,6 @@ impl Wal {
         if let Some(writer) = &self.v8_parallel {
             #[cfg(not(feature = "bench"))]
             let _ = profile;
-            if self.completion_state.durable_ticket.load(Ordering::Acquire) > ticket {
-                return Ok(());
-            }
             return self.wait_for_v8_parallel_with_guard(writer, Some(ticket), guard);
         }
         self.submit_and_commit_inner(ticket, profile)

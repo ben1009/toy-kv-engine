@@ -4005,6 +4005,8 @@ pub(crate) enum WalV8ExecutionGuardWaitOutcome {
     SegmentClosing,
 }
 
+pub(crate) struct ValidatedDurabilityContext(WalV8DurabilityContext);
+
 pub(crate) struct WalV8ExecutionGuardWaiter<'a> {
     adaptive: &'a AdaptiveDataBackend,
     activation: ParallelActivation,
@@ -10381,10 +10383,19 @@ impl WalV8ParallelWriter {
         &self,
         ticket: u64,
         guard: &WriteExecutionGuard<'_>,
-    ) -> Result<()> {
+    ) -> Result<ValidatedDurabilityContext> {
         self.io
             .data_backend
-            .validate_guard_for_durability(ticket, guard)
+            .validate_guard_for_durability(ticket, guard)?;
+        Ok(ValidatedDurabilityContext(guard.durability_context()))
+    }
+
+    pub(crate) fn wait_durable_with_validated_context(
+        &self,
+        ticket: u64,
+        ctx: ValidatedDurabilityContext,
+    ) -> Result<()> {
+        self.advance_frontier_through_with_context(ticket, ctx.0)
     }
 
     pub(crate) fn wait_durable_with_guard(
@@ -10392,10 +10403,8 @@ impl WalV8ParallelWriter {
         ticket: u64,
         guard: &WriteExecutionGuard<'_>,
     ) -> Result<()> {
-        self.io
-            .data_backend
-            .validate_guard_for_durability(ticket, guard)?;
-        self.advance_frontier_through_with_context(ticket, guard.durability_context())
+        let ctx = self.validate_guard_for_durability(ticket, guard)?;
+        self.wait_durable_with_validated_context(ticket, ctx)
     }
 
     #[cfg(feature = "bench")]
