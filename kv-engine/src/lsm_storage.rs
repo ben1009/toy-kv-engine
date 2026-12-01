@@ -17205,14 +17205,35 @@ impl LsmStorageInner {
         Ok(())
     }
 
+    #[cfg(not(feature = "bench"))]
+    fn commit_wal_ticket_or_poison_with_guard(
+        memtable: &MemTable,
+        ticket: Option<u64>,
+        mvcc: Option<&crate::mvcc::LsmMvccInner>,
+        commit_ts: u64,
+        guard: Option<&crate::wal::v8::leader::WriteExecutionGuard<'_>>,
+    ) -> Result<()> {
+        if let Err(error) = memtable.commit_wal_ticket_with_guard(ticket, guard) {
+            if commit_ts > 0
+                && let Some(mvcc) = mvcc
+            {
+                mvcc.poison_commit_ts(commit_ts);
+            }
+            return Err(error);
+        }
+
+        Ok(())
+    }
+
     #[cfg(feature = "bench")]
     fn commit_wal_ticket_or_poison_with_publish_timestamp(
         memtable: &MemTable,
         ticket: Option<u64>,
         mvcc: Option<&crate::mvcc::LsmMvccInner>,
         commit_ts: u64,
+        guard: Option<&crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<Option<std::time::Instant>> {
-        match memtable.commit_wal_ticket_with_publish_timestamp(ticket) {
+        match memtable.commit_wal_ticket_with_publish_timestamp(ticket, guard) {
             Ok(published_at) => Ok(published_at),
             Err(error) => {
                 if commit_ts > 0
@@ -19583,20 +19604,22 @@ impl LsmStorageInner {
             let _guard = self.active_memtable_lock.read();
             before_wal_admission();
             let state = self.state.load_full();
-            #[cfg(feature = "bench")]
-            let mut solo_lease = state.memtable.acquire_v8_solo_writer_lease()?;
+            let mut execution_guard = state
+                .memtable
+                .try_acquire_v8_execution_guard(crate::wal::v8::prepare::WalV8WriteClass::Point)?
+                .map(|acquisition| match acquisition {
+                    crate::wal::v8::leader::WalV8ExecutionGuardAcquisition::Acquired(guard) => {
+                        guard
+                    }
+                });
             let (memtable, publish_data, ticket) = if let Some(ref mvcc) = self.mvcc {
-                #[cfg(feature = "bench")]
                 let (commit_ts, encoded_key, prefixed_val, ticket) = mvcc
-                    .write_wal_only_with_solo_lease(
+                    .write_wal_only_with_guard(
                         key,
                         value,
                         &state.memtable,
-                        solo_lease.as_mut(),
+                        execution_guard.as_mut(),
                     )?;
-                #[cfg(not(feature = "bench"))]
-                let (commit_ts, encoded_key, prefixed_val, ticket) =
-                    mvcc.write_wal_only(key, value, &state.memtable)?;
                 (
                     state.memtable.clone(),
                     Some((commit_ts, encoded_key, prefixed_val)),
@@ -19631,20 +19654,21 @@ impl LsmStorageInner {
                 publish_data
                     .as_ref()
                     .map_or(0, |(commit_ts, _, _)| *commit_ts),
+                execution_guard.as_ref(),
             )?;
-            #[cfg(feature = "bench")]
-            if let Some(lease) = solo_lease.as_mut() {
-                lease.mark_durable()?;
-            }
             #[cfg(not(feature = "bench"))]
-            Self::commit_wal_ticket_or_poison(
+            Self::commit_wal_ticket_or_poison_with_guard(
                 &memtable,
                 ticket,
                 self.mvcc.as_deref(),
                 publish_data
                     .as_ref()
                     .map_or(0, |(commit_ts, _, _)| *commit_ts),
+                execution_guard.as_ref(),
             )?;
+            if let Some(guard) = execution_guard.as_mut() {
+                guard.mark_durable()?;
+            }
             #[cfg(feature = "bench")]
             if let (Some(ticket), Some((commit_ts, _, _))) = (ticket, publish_data.as_ref()) {
                 memtable

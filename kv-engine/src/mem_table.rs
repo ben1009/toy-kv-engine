@@ -4650,14 +4650,14 @@ impl MemTable {
     /// Admit a preflighted v8 batch with sequencer-allocated metadata. The
     /// returned producer job must be finished after releasing the MVCC
     /// sequencer, before waiting for the ticket's durability.
-    #[cfg(feature = "bench")]
-    pub(crate) fn acquire_v8_solo_writer_lease(
+    pub(crate) fn try_acquire_v8_execution_guard(
         &self,
-    ) -> Result<Option<crate::wal::v8::leader::SoloWriterLease<'_>>> {
+        write_class: crate::wal::v8::prepare::WalV8WriteClass,
+    ) -> Result<Option<crate::wal::v8::leader::WalV8ExecutionGuardAcquisition<'_>>> {
         let Some(wal) = &self.wal else {
             return Ok(None);
         };
-        wal.acquire_v8_solo_writer_lease()
+        wal.try_acquire_v8_execution_guard(write_class)
     }
 
     pub(crate) fn admit_prepared_v8_pitr_wal_batch_only<'a>(
@@ -4669,32 +4669,21 @@ impl MemTable {
         Option<u64>,
         Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
     )> {
-        self.admit_prepared_v8_pitr_wal_batch_only_inner(
-            prepared,
-            commit_ts,
-            recorded_at,
-            #[cfg(feature = "bench")]
-            None,
-        )
+        self.admit_prepared_v8_pitr_wal_batch_only_inner(prepared, commit_ts, recorded_at, None)
     }
 
-    #[cfg(feature = "bench")]
-    pub(crate) fn admit_prepared_v8_pitr_wal_batch_only_with_solo_lease<'a>(
+    #[allow(dead_code)]
+    pub(crate) fn admit_prepared_v8_pitr_wal_batch_only_with_guard<'a>(
         &self,
         prepared: crate::wal::v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
-        solo_lease: Option<&mut crate::wal::v8::leader::SoloWriterLease<'_>>,
+        guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(
         Option<u64>,
         Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
     )> {
-        self.admit_prepared_v8_pitr_wal_batch_only_inner(
-            prepared,
-            commit_ts,
-            recorded_at,
-            solo_lease,
-        )
+        self.admit_prepared_v8_pitr_wal_batch_only_inner(prepared, commit_ts, recorded_at, guard)
     }
 
     fn admit_prepared_v8_pitr_wal_batch_only_inner<'a>(
@@ -4702,9 +4691,7 @@ impl MemTable {
         prepared: crate::wal::v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
-        #[cfg(feature = "bench")] solo_lease: Option<
-            &mut crate::wal::v8::leader::SoloWriterLease<'_>,
-        >,
+        guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(
         Option<u64>,
         Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
@@ -4717,16 +4704,12 @@ impl MemTable {
             wal.is_v8() && wal.is_parallel(),
             "prepared v8 batch requires a Parallel v8 WAL"
         );
-        #[cfg(feature = "bench")]
-        let (ticket, frame_job) = wal.admit_v8_prepared_parallel_batch_with_solo_lease(
+        let (ticket, frame_job) = wal.admit_v8_prepared_parallel_batch_with_guard(
             prepared,
             commit_ts,
             recorded_at,
-            solo_lease,
+            guard,
         )?;
-        #[cfg(not(feature = "bench"))]
-        let (ticket, frame_job) =
-            wal.admit_v8_prepared_parallel_batch(prepared, commit_ts, recorded_at)?;
         self.last_ticket
             .fetch_max(ticket + 1, std::sync::atomic::Ordering::Release);
 
@@ -4744,26 +4727,12 @@ impl MemTable {
         false
     }
 
-    #[cfg(not(feature = "bench"))]
-    pub(crate) fn admit_prepared_v8_point_pitr_wal_batch_only<'a>(
+    pub(crate) fn admit_prepared_v8_point_pitr_wal_batch_only_with_guard<'a>(
         &self,
         scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
-    ) -> Result<(
-        Option<u64>,
-        Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
-    )> {
-        self.admit_prepared_v8_point_pitr_wal_batch_only_inner(scratch, commit_ts, recorded_at)
-    }
-
-    #[cfg(feature = "bench")]
-    pub(crate) fn admit_prepared_v8_point_pitr_wal_batch_only_with_solo_lease<'a>(
-        &self,
-        scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,
-        commit_ts: u64,
-        recorded_at: crate::pitr::RecordedAt,
-        solo_lease: Option<&mut crate::wal::v8::leader::SoloWriterLease<'_>>,
+        guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(
         Option<u64>,
         Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
@@ -4772,7 +4741,7 @@ impl MemTable {
             scratch,
             commit_ts,
             recorded_at,
-            solo_lease,
+            guard,
         )
     }
 
@@ -4781,9 +4750,7 @@ impl MemTable {
         scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
-        #[cfg(feature = "bench")] solo_lease: Option<
-            &mut crate::wal::v8::leader::SoloWriterLease<'_>,
-        >,
+        guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(
         Option<u64>,
         Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
@@ -4796,16 +4763,12 @@ impl MemTable {
             wal.is_v8() && wal.is_parallel(),
             "prepared v8 batch requires a Parallel v8 WAL"
         );
-        #[cfg(feature = "bench")]
-        let (ticket, frame_job) = wal.admit_v8_prepared_parallel_point_batch_with_solo_lease(
+        let (ticket, frame_job) = wal.admit_v8_prepared_parallel_point_batch_with_guard(
             scratch,
             commit_ts,
             recorded_at,
-            solo_lease,
+            guard,
         )?;
-        #[cfg(not(feature = "bench"))]
-        let (ticket, frame_job) =
-            wal.admit_v8_prepared_parallel_point_batch(scratch, commit_ts, recorded_at)?;
         self.last_ticket
             .fetch_max(ticket + 1, std::sync::atomic::Ordering::Release);
 
@@ -5863,6 +5826,31 @@ impl MemTable {
 
     /// Sync the caller's own WAL ticket. This avoids waiting for later tickets
     /// that were enqueued by other writers after this write.
+    #[cfg_attr(feature = "bench", allow(dead_code))]
+    pub(crate) fn commit_wal_ticket_with_guard(
+        &self,
+        ticket: Option<u64>,
+        guard: Option<&crate::wal::v8::leader::WriteExecutionGuard<'_>>,
+    ) -> Result<()> {
+        let Some(ticket) = ticket else {
+            return Ok(());
+        };
+        if let Some(wal) = &self.wal {
+            let t = Instant::now();
+            let write_profile = self.write_profile.load();
+            crate::profile_scope!(
+                "wal.submit_and_commit",
+                wal.commit_ticket_with_v8_guard(ticket, guard, Some(&write_profile))
+            )?;
+            write_profile.wal_sync_ns.fetch_add(
+                t.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+
+        Ok(())
+    }
+
     pub fn commit_wal_ticket(&self, ticket: Option<u64>) -> Result<()> {
         let Some(ticket) = ticket else {
             return Ok(());
@@ -5903,6 +5891,7 @@ impl MemTable {
     pub(crate) fn commit_wal_ticket_with_publish_timestamp(
         &self,
         ticket: Option<u64>,
+        guard: Option<&crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<Option<Instant>> {
         let Some(ticket) = ticket else {
             return Ok(None);
@@ -5914,7 +5903,7 @@ impl MemTable {
         let started = Instant::now();
         let profile = self.write_profile.load();
         let published_at =
-            wal.submit_and_commit_profiled_with_publish_timestamp(ticket, &profile)?;
+            wal.submit_and_commit_profiled_with_publish_timestamp(ticket, &profile, guard)?;
         profile.wal_sync_ns.fetch_add(
             started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
             std::sync::atomic::Ordering::Relaxed,
