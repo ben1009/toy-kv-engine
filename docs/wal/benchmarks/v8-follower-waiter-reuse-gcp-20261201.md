@@ -131,3 +131,39 @@ All 10 runs had matching source and binary metadata, stable WAL I/O, Cursor Dire
 - `stage_b` binary SHA-256 `2bc62cc5ef8d3ace276a324b8bf6e917e23704841112f721ab828f3c4bee0469`. Benchmark patch SHA-256 `6999728b23bc6be5916cc4ec4139a32a3c8e4b205195055df3cff56fc9d49df7`.
 
 The VM, boot disk, firewall rule, VPC, subnet, and route were confirmed absent after cleanup.
+
+## Point16 at 48,000 scheduled puts/s
+
+Five same-host pairs in AB, BA, AB, BA, AB order compared `f7344289` (A) and `93ba190a` (B). Each run used 130,000 puts, 16 writers, 1 KiB values, a fresh database, and full latency sampling. The WAL used direct FRONTIER and Cursor Direct on the same C4 ext4 RAID0 configuration. Both binaries used the existing pacer plus identical benchmark instrumentation for the last dispatch timestamp and higher percentiles.
+
+Dispatch rate is successful puts divided by elapsed time from the pacing origin to the last observed Put start. Achieved rate uses elapsed time through completion. End-to-end latency starts at the scheduled arrival. Service latency starts at actual dispatch. Lag measures the difference between those starts. The existing pacer busy-spins near scheduled arrivals, so the paced test is treated as a latency comparison.
+
+| Pair | Arm | Dispatch Put/s | Achieved Put/s | E2E P99 ms | E2E P99.9 ms | Service P99 ms | Service P99.9 ms | Lag P99 ms | Lag P99.9 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | A | 48000.368 | 47962.568 | 11.909 | 14.703 | 0.724 | 1.058 | 11.576 | 14.370 |
+| 1 | B | 48000.368 | 47959.275 | 23.554 | 26.090 | 0.751 | 1.819 | 23.222 | 25.757 |
+| 2 | B | 47985.508 | 47948.145 | 9.035 | 12.903 | 0.787 | 1.174 | 8.702 | 12.570 |
+| 2 | A | 47999.298 | 47961.052 | 12.482 | 14.644 | 0.731 | 1.100 | 12.149 | 14.311 |
+| 3 | A | 47999.885 | 47961.965 | 13.896 | 15.245 | 0.759 | 1.580 | 13.562 | 14.912 |
+| 3 | B | 47982.535 | 47946.336 | 10.064 | 13.341 | 0.734 | 1.109 | 9.731 | 13.008 |
+| 4 | B | 48000.367 | 47963.656 | 11.782 | 13.550 | 0.713 | 1.086 | 11.449 | 13.217 |
+| 4 | A | 47989.571 | 47958.559 | 10.856 | 14.133 | 0.731 | 1.078 | 10.523 | 13.800 |
+| 5 | A | 48000.368 | 47963.967 | 9.405 | 12.595 | 0.730 | 1.067 | 9.072 | 12.261 |
+| 5 | B | 48000.368 | 47963.538 | 9.039 | 12.995 | 0.739 | 1.181 | 8.706 | 12.662 |
+
+Load validation requires dispatch and achieved rates within 1% of target in each run and the achieved rates within 1% between arms in each pair. All runs met the rate criteria.
+
+| Metric | Pair 1 | Pair 2 | Pair 3 | Pair 4 | Pair 5 | Paired median | B improves |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dispatch rate | +0.00% | -0.03% | -0.04% | +0.02% | -0.00% | -0.00% | — |
+| Achieved rate | -0.01% | -0.03% | -0.03% | +0.01% | -0.00% | -0.01% | — |
+| E2E P99 | +97.78% | -27.62% | -27.57% | +8.53% | -3.89% | -3.89% | 3/5 |
+| E2E P99.9 | +77.45% | -11.89% | -12.49% | -4.13% | +3.18% | -4.13% | 3/5 |
+| Service P99 | +3.72% | +7.72% | -3.33% | -2.44% | +1.17% | +1.17% | 2/5 |
+| Service P99.9 | +71.98% | +6.72% | -29.82% | +0.78% | +10.68% | +6.72% | 1/5 |
+| Lag P99 | +100.60% | -28.37% | -28.25% | +8.80% | -4.03% | -4.03% | 3/5 |
+| Lag P99.9 | +79.25% | -12.17% | -12.77% | -4.23% | +3.27% | -4.23% | 3/5 |
+
+Both end-to-end median latency limits passed. Pair 1 still showed a 97.78% increase in end-to-end P99 and a 71.98% increase in service P99.9. The absolute P99 gap coincided mostly with increased dispatch lag. The existing pacer competes for CPU and this comparison cannot attribute the spike to the registry or to host scheduling alone. The earlier unpaced pair 5 remains in the record.
+
+Archive SHA-256 `de86f29d164b91b70de0afafd3ed25f9662c7b47a9b78bea6ec7d2311aa4abcb`. The archive contains the harness patches, their checksums, binary identities, and all ten raw results. The VM, boot disk, VPC, subnet, firewall rule, and route were confirmed absent after cleanup.
