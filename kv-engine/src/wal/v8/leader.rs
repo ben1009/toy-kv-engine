@@ -3645,12 +3645,37 @@ fn benchmark_submits_any_ready_ticket() -> Result<bool> {
     }
 }
 
-/// DATA submission over the repository's bounded io_uring worker. Production
-/// submits only contiguous ticket ranges. A benchmark-only mode can submit
-/// each ready ticket independently at its preassigned file offset.
+enum WalV8DataBackend {
+    Worker {
+        client: IoWorkerClient<WalV8DataBuffer>,
+        worker: Mutex<Option<IoWorker<WalV8DataBuffer>>>,
+    },
+}
+
+impl WalV8DataBackend {
+    fn submit_group(&self, group: WriteGroup<WalV8DataBuffer>) -> Result<u64> {
+        match self {
+            Self::Worker { client, .. } => client.submit_group(group),
+        }
+    }
+
+    fn take_worker_for_shutdown(&mut self) -> Option<IoWorker<WalV8DataBuffer>> {
+        match self {
+            Self::Worker { worker, .. } => worker.get_mut().take(),
+        }
+    }
+
+    #[cfg(test)]
+    fn take_worker_for_test(&self) -> Option<IoWorker<WalV8DataBuffer>> {
+        match self {
+            Self::Worker { worker, .. } => worker.lock().take(),
+        }
+    }
+}
+
+/// Owns the DATA backend and the coordinator resources shared with durability.
 struct WalV8ParallelIo {
-    client: IoWorkerClient<WalV8DataBuffer>,
-    worker: Mutex<Option<IoWorker<WalV8DataBuffer>>>,
+    data_backend: WalV8DataBackend,
     submission: Mutex<WalV8SubmissionState>,
     frames_ready: Condvar,
     #[cfg(test)]
@@ -3907,8 +3932,10 @@ impl WalV8ParallelIo {
         };
 
         Ok(Arc::new(Self {
-            client,
-            worker: Mutex::new(Some(worker)),
+            data_backend: WalV8DataBackend::Worker {
+                client,
+                worker: Mutex::new(Some(worker)),
+            },
             submission: Mutex::new(WalV8SubmissionState {
                 next_ticket: first_ticket,
                 next_file_offset: None,
@@ -4768,7 +4795,7 @@ impl WalV8ParallelIo {
                 data_ranges: vec![file_offset..allocation_end],
                 frontier_offsets: frontier_offsets.to_vec(),
             });
-        self.client
+        self.data_backend
             .submit_group(group)
             .context("submit v8 DATA worker group")?;
         crate::wal::data_submit_cpu::measure!(CursorUpdate, {
@@ -4838,7 +4865,7 @@ impl WalV8ParallelIo {
                 WriteGroup::new(ticket..ticket_end, writes)
             )
             .map_err(|error| anyhow::anyhow!("build v8 out-of-order DATA group: {error:?}"))?;
-            self.client
+            self.data_backend
                 .submit_group(group)
                 .context("submit out-of-order v8 DATA ticket")?;
             crate::wal::data_submit_cpu::measure!(CursorUpdate, {
@@ -5035,7 +5062,7 @@ impl WalV8ParallelIo {
                     data_ranges,
                     frontier_offsets: frontier_offsets.clone(),
                 });
-            self.client
+            self.data_backend
                 .submit_group(group)
                 .context("submit v8 DATA worker group")?;
 
@@ -5178,7 +5205,7 @@ impl Drop for WalV8CompletionReaperExitGuard {
 impl Drop for WalV8ParallelIo {
     fn drop(&mut self) {
         self.shutdown_started.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.get_mut().take()
+        if let Some(worker) = self.data_backend.take_worker_for_shutdown()
             && let Err(error) = worker.close()
         {
             log::error!("failed to close v8 WAL I/O worker: {error:#}");
@@ -12653,7 +12680,7 @@ mod tests {
                 (gap_start, offset, state.frontier_offsets.clone())
             };
             let worker = if close_worker {
-                writer.io.worker.lock().take()
+                writer.io.data_backend.take_worker_for_test()
             } else {
                 None
             };
@@ -13339,9 +13366,8 @@ mod tests {
 
             let worker = writer
                 .io
-                .worker
-                .lock()
-                .take()
+                .data_backend
+                .take_worker_for_test()
                 .context("direct completion worker was already removed")?;
             // Joining a failed or stopped worker must complete after it has
             // closed GroupSlots and released permits for queued commands.
