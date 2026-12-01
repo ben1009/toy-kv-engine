@@ -3106,6 +3106,9 @@ impl Wal {
         ticket: Option<u64>,
         guard: Option<&v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<()> {
+        if let (Some(ticket), Some(guard)) = (ticket, guard) {
+            writer.validate_guard_for_durability(ticket, guard)?;
+        }
         let waited = match wait_for_v8_parallel_if_needed(
             &self.completion_state.durable_ticket,
             &self.poisoned,

@@ -4400,6 +4400,10 @@ impl AdaptiveDataBackend {
                 | (generation & ADAPTIVE_GENERATION_MASK),
             Ordering::Release,
         );
+        if self.worker_spec.coordinator.is_poisoned() {
+            Self::poison_locked(&mut state.lifecycle);
+            self.close_atomic_admission_gate();
+        }
         self.cv.notify_all();
     }
 
@@ -4855,6 +4859,9 @@ impl AdaptiveDataBackend {
         loop {
             match &state.lifecycle {
                 AdaptiveLifecycle::Parallel { generation } if *generation >= target_generation => {
+                    if self.worker_spec.coordinator.is_poisoned() {
+                        anyhow::bail!("Adaptive DATA WAL is poisoned");
+                    }
                     return Ok(Ok(*generation));
                 }
                 AdaptiveLifecycle::DrainingToParallel {
@@ -6197,7 +6204,14 @@ impl WalV8ParallelIo {
                 .is_none_or(|next_offset| offset >= next_offset),
             "v8 FRONTIER worker offset precedes submitted DATA"
         );
-        if !submission.submit_any_ready_ticket {
+        if !submission.submit_any_ready_ticket
+            || matches!(self.data_backend, WalV8DataBackend::SoloDirect { .. })
+            || matches!(
+                &self.data_backend,
+                WalV8DataBackend::Adaptive(adaptive)
+                    if adaptive.atomic_parallel_active_generation().is_none()
+            )
+        {
             ensure!(
                 submission.frontier_offsets.insert(offset),
                 "v8 FRONTIER worker offset was registered twice"
@@ -10361,6 +10375,16 @@ impl WalV8ParallelWriter {
 
     pub(crate) fn wait_durable(&self, ticket: u64) -> Result<()> {
         self.advance_frontier_through(ticket)
+    }
+
+    pub(crate) fn validate_guard_for_durability(
+        &self,
+        ticket: u64,
+        guard: &WriteExecutionGuard<'_>,
+    ) -> Result<()> {
+        self.io
+            .data_backend
+            .validate_guard_for_durability(ticket, guard)
     }
 
     pub(crate) fn wait_durable_with_guard(

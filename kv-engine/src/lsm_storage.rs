@@ -18910,6 +18910,10 @@ impl LsmStorageInner {
         batch: &[WriteBatchRecord<T>],
         delete_only: bool,
     ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+
         // Defer serializable txn recording until after commit_wal_ticket succeeds.
         let mut txn_info: Option<(u64, std::collections::HashSet<bytes::Bytes>)> = None;
         // Track commit_ts for advancing current_ts after publish.
@@ -42362,6 +42366,7 @@ mod tests {
             let child_dir = std::path::PathBuf::from(child_dir);
             let database = child_dir.join("db");
             let repository = child_dir.join("repository");
+            let skip_marker = child_dir.join("skip.marker");
             let engine =
                 match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
                     let engine = match KvEngine::open_with_wal_io_mode(
@@ -42370,7 +42375,10 @@ mod tests {
                         WalIoMode::Parallel,
                     ) {
                         Ok(engine) => engine,
-                        Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                        Err(error) if is_io_uring_unavailable_error(&error) => {
+                            std::fs::write(&skip_marker, b"skip")?;
+                            return Ok(None);
+                        }
                         Err(error) => return Err(error),
                     };
                     engine.enable_pitr(PitrOptions {
@@ -42401,6 +42409,7 @@ mod tests {
         let directory = tempfile::tempdir_in(parent)?;
         let database = directory.path().join("db");
         let marker_path = directory.path().join("crash.marker");
+        let skip_marker = directory.path().join("skip.marker");
 
         let exe = std::env::current_exe()?;
         let mut child = std::process::Command::new(exe)
@@ -42422,7 +42431,7 @@ mod tests {
                 break;
             }
             if let Some(status) = child.try_wait()? {
-                if status.success() && !database.exists() {
+                if status.success() && skip_marker.exists() {
                     return Ok(());
                 }
                 anyhow::bail!("crash child exited unexpectedly before marker: {status}");
@@ -42483,6 +42492,7 @@ mod tests {
             let child_dir = std::path::PathBuf::from(child_dir);
             let database = child_dir.join("db");
             let repository = child_dir.join("repository");
+            let skip_marker = child_dir.join("skip.marker");
             let engine =
                 match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
                     let engine = match KvEngine::open_with_wal_io_mode(
@@ -42491,7 +42501,10 @@ mod tests {
                         WalIoMode::Parallel,
                     ) {
                         Ok(engine) => engine,
-                        Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                        Err(error) if is_io_uring_unavailable_error(&error) => {
+                            std::fs::write(&skip_marker, b"skip")?;
+                            return Ok(None);
+                        }
                         Err(error) => return Err(error),
                     };
                     engine.enable_pitr(PitrOptions {
@@ -42528,6 +42541,7 @@ mod tests {
         let directory = tempfile::tempdir_in(parent)?;
         let database = directory.path().join("db");
         let marker_path = directory.path().join("crash.marker");
+        let skip_marker = directory.path().join("skip.marker");
 
         let exe = std::env::current_exe()?;
         let mut child = std::process::Command::new(exe)
@@ -42549,7 +42563,7 @@ mod tests {
                 break;
             }
             if let Some(status) = child.try_wait()? {
-                if status.success() && !database.exists() {
+                if status.success() && skip_marker.exists() {
                     return Ok(());
                 }
                 anyhow::bail!("crash child exited unexpectedly before marker: {status}");
