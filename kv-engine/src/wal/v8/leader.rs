@@ -3666,9 +3666,9 @@ impl WalV8DataBackend {
     }
 
     #[cfg(test)]
-    fn take_worker_for_test(&self) -> Option<IoWorker<WalV8DataBuffer>> {
+    fn worker_for_test(&self) -> &Mutex<Option<IoWorker<WalV8DataBuffer>>> {
         match self {
-            Self::Worker { worker, .. } => worker.lock().take(),
+            Self::Worker { worker, .. } => worker,
         }
     }
 }
@@ -12680,7 +12680,7 @@ mod tests {
                 (gap_start, offset, state.frontier_offsets.clone())
             };
             let worker = if close_worker {
-                writer.io.data_backend.take_worker_for_test()
+                writer.io.data_backend.worker_for_test().lock().take()
             } else {
                 None
             };
@@ -13246,7 +13246,8 @@ mod tests {
 
             let active_groups = writer
                 .io
-                .worker
+                .data_backend
+                .worker_for_test()
                 .lock()
                 .as_ref()
                 .context("direct completion worker was already removed")?
@@ -13367,7 +13368,9 @@ mod tests {
             let worker = writer
                 .io
                 .data_backend
-                .take_worker_for_test()
+                .worker_for_test()
+                .lock()
+                .take()
                 .context("direct completion worker was already removed")?;
             // Joining a failed or stopped worker must complete after it has
             // closed GroupSlots and released permits for queued commands.
