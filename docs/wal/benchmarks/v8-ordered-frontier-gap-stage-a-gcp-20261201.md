@@ -38,3 +38,28 @@ Point1 met the ordered hit rate (99% minimum), DATA submission CPU (15% reductio
 All 48 captures passed archive, source, binary, and run metadata verification. Archive SHA-256 `574f53cd3835b4f6dae4577df69703dda3c87c1d4774441fb1c43135e720734c`.
 
 Inventory checks confirmed removal of the VM, boot disk, VPC, subnet, route, and firewall rule.
+
+## Batch guardrails
+
+A separate same-host C4 capture compared the same commits and WAL settings. Batch16 and Batch64 each ran five counterbalanced pairs with 16 writers and 100,000 successful puts per run. P99 is measured per batch call with full latency sampling. The paired median limits were CPU/Put +2%, throughput −2%, and P99 +5%.
+
+| Workload | Pair | CPU/Put | Throughput | P99 |
+|---|---|---:|---:|---:|
+| Batch16/w16 | 1 | +0.78% | +5.67% | -12.37% |
+| Batch16/w16 | 2 | +0.69% | +0.88% | +3.97% |
+| Batch16/w16 | 3 | +0.75% | -1.21% | +4.89% |
+| Batch16/w16 | 4 | -0.80% | -1.84% | +13.35% |
+| Batch16/w16 | 5 | +0.64% | +1.61% | -14.62% |
+| Batch16/w16 | Median (pass) | +0.69% | +0.88% | +3.97% |
+| Batch64/w16 | 1 | +1.92% | +0.21% | +9.11% |
+| Batch64/w16 | 2 | -1.51% | +0.00% | +2.64% |
+| Batch64/w16 | 3 | +1.47% | +0.35% | +3.85% |
+| Batch64/w16 | 4 | -0.66% | +0.34% | +7.79% |
+| Batch64/w16 | 5 | -4.15% | +0.35% | +8.96% |
+| Batch64/w16 | Median (fail) | -0.66% | +0.34% | +7.79% |
+
+Batch16 passed all three median gates. Batch64 missed the P99 gate at +7.79%, with higher P99 in all five pairs. The capture does not isolate the cause of the latency difference.
+
+All 20 runs passed archive and run metadata validation. Archive SHA-256 `a9be0cb3a305106fce8c4d79e886e962cfa8020e97e21520af14b8776e2accb6`.
+
+Inventory checks confirmed removal of the VM, boot disk, VPC, subnet, route, and firewall rule.
