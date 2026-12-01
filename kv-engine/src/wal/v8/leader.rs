@@ -4005,7 +4005,19 @@ pub(crate) enum WalV8ExecutionGuardWaitOutcome {
     SegmentClosing,
 }
 
-pub(crate) struct ValidatedDurabilityContext(WalV8DurabilityContext);
+pub(crate) struct ValidatedDurabilityContext<'a> {
+    writer: &'a WalV8ParallelWriter,
+    ticket: u64,
+    context: WalV8DurabilityContext,
+    _guard_lifetime: std::marker::PhantomData<&'a ()>,
+}
+
+impl ValidatedDurabilityContext<'_> {
+    pub(crate) fn wait(self) -> Result<()> {
+        self.writer
+            .advance_frontier_through_with_context(self.ticket, self.context)
+    }
+}
 
 pub(crate) struct WalV8ExecutionGuardWaiter<'a> {
     adaptive: &'a AdaptiveDataBackend,
@@ -10379,23 +10391,20 @@ impl WalV8ParallelWriter {
         self.advance_frontier_through(ticket)
     }
 
-    pub(crate) fn validate_guard_for_durability(
-        &self,
+    pub(crate) fn validate_guard_for_durability<'a>(
+        &'a self,
         ticket: u64,
-        guard: &WriteExecutionGuard<'_>,
-    ) -> Result<ValidatedDurabilityContext> {
+        guard: &'a WriteExecutionGuard<'_>,
+    ) -> Result<ValidatedDurabilityContext<'a>> {
         self.io
             .data_backend
             .validate_guard_for_durability(ticket, guard)?;
-        Ok(ValidatedDurabilityContext(guard.durability_context()))
-    }
-
-    pub(crate) fn wait_durable_with_validated_context(
-        &self,
-        ticket: u64,
-        ctx: ValidatedDurabilityContext,
-    ) -> Result<()> {
-        self.advance_frontier_through_with_context(ticket, ctx.0)
+        Ok(ValidatedDurabilityContext {
+            writer: self,
+            ticket,
+            context: guard.durability_context(),
+            _guard_lifetime: std::marker::PhantomData,
+        })
     }
 
     pub(crate) fn wait_durable_with_guard(
@@ -10403,8 +10412,7 @@ impl WalV8ParallelWriter {
         ticket: u64,
         guard: &WriteExecutionGuard<'_>,
     ) -> Result<()> {
-        let ctx = self.validate_guard_for_durability(ticket, guard)?;
-        self.wait_durable_with_validated_context(ticket, ctx)
+        self.validate_guard_for_durability(ticket, guard)?.wait()
     }
 
     #[cfg(feature = "bench")]

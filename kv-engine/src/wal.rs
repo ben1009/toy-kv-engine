@@ -3117,9 +3117,7 @@ impl Wal {
             &self.poisoned,
             ticket,
             || match (ticket, validated_ctx.take()) {
-                (Some(ticket), Some(ctx)) => {
-                    writer.wait_durable_with_validated_context(ticket, ctx)
-                }
+                (Some(_), Some(ctx)) => ctx.wait(),
                 (Some(ticket), None) => writer.wait_durable(ticket),
                 (None, _) => writer.sync(),
             },
