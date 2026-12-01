@@ -4964,11 +4964,13 @@ impl WalV8ParallelIo {
                     break;
                 };
                 while cursor < pending.file_offset {
-                    let Some(next) = state.registered_frontier_end(cursor)? else {
+                    if !state.frontier_offsets.contains(&cursor) {
                         break 'collect;
-                    };
+                    }
                     frontier_offsets.push(cursor);
-                    cursor = next;
+                    cursor = cursor
+                        .checked_add(FRAME_LEN_U64)
+                        .context("v8 worker FRONTIER offset overflows")?;
                 }
                 ensure!(
                     cursor == pending.file_offset,
