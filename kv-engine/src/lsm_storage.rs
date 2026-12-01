@@ -19583,7 +19583,18 @@ impl LsmStorageInner {
             let _guard = self.active_memtable_lock.read();
             before_wal_admission();
             let state = self.state.load_full();
+            #[cfg(feature = "bench")]
+            let mut solo_lease = state.memtable.acquire_v8_solo_writer_lease()?;
             let (memtable, publish_data, ticket) = if let Some(ref mvcc) = self.mvcc {
+                #[cfg(feature = "bench")]
+                let (commit_ts, encoded_key, prefixed_val, ticket) = mvcc
+                    .write_wal_only_with_solo_lease(
+                        key,
+                        value,
+                        &state.memtable,
+                        solo_lease.as_mut(),
+                    )?;
+                #[cfg(not(feature = "bench"))]
                 let (commit_ts, encoded_key, prefixed_val, ticket) =
                     mvcc.write_wal_only(key, value, &state.memtable)?;
                 (
@@ -19621,6 +19632,10 @@ impl LsmStorageInner {
                     .as_ref()
                     .map_or(0, |(commit_ts, _, _)| *commit_ts),
             )?;
+            #[cfg(feature = "bench")]
+            if let Some(lease) = solo_lease.as_mut() {
+                lease.mark_durable();
+            }
             #[cfg(not(feature = "bench"))]
             Self::commit_wal_ticket_or_poison(
                 &memtable,

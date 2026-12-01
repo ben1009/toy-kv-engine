@@ -2716,6 +2716,16 @@ impl Wal {
             .preflight_batch_with_write_class(batch, limits, write_class)
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) fn acquire_v8_solo_writer_lease(
+        &self,
+    ) -> Result<Option<v8::leader::SoloWriterLease<'_>>> {
+        let Some(writer) = &self.v8_parallel else {
+            return Ok(None);
+        };
+        writer.acquire_solo_writer_lease()
+    }
+
     pub(crate) fn admit_v8_prepared_parallel_batch<'a>(
         &self,
         prepared: v8::leader::WalV8PreparedBatch<'a>,
@@ -2735,6 +2745,12 @@ impl Wal {
             .v8_parallel
             .as_ref()
             .context("v8 WAL has no Parallel writer")?;
+        #[cfg(feature = "bench")]
+        ensure!(
+            !writer.is_solo_direct()
+                || prepared.write_class() == v8::prepare::WalV8WriteClass::Point,
+            "Solo DATA rejects non-Point writes before admission"
+        );
         let job = match writer.admit_prepared_batch(prepared, commit_ts, recorded_at) {
             Ok(job) => job,
             Err(error) => {
@@ -4159,6 +4175,8 @@ impl Wal {
             return self.wait_for_v7_leader(writer, None);
         }
         if let Some(writer) = &self.v8_parallel {
+            #[cfg(feature = "bench")]
+            writer.close_solo_writer();
             return self.wait_for_v8_parallel(writer, None);
         }
         if let Some(writer) = &self.v8_leader {

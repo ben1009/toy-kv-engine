@@ -4650,6 +4650,16 @@ impl MemTable {
     /// Admit a preflighted v8 batch with sequencer-allocated metadata. The
     /// returned producer job must be finished after releasing the MVCC
     /// sequencer, before waiting for the ticket's durability.
+    #[cfg(feature = "bench")]
+    pub(crate) fn acquire_v8_solo_writer_lease(
+        &self,
+    ) -> Result<Option<crate::wal::v8::leader::SoloWriterLease<'_>>> {
+        let Some(wal) = &self.wal else {
+            return Ok(None);
+        };
+        wal.acquire_v8_solo_writer_lease()
+    }
+
     pub(crate) fn admit_prepared_v8_pitr_wal_batch_only<'a>(
         &self,
         prepared: crate::wal::v8::leader::WalV8PreparedBatch<'a>,
