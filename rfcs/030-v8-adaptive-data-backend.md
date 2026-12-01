@@ -51,7 +51,15 @@ enum WriteExecutionGuard<'a> {
 
 - The guard is acquired **before** WAL admission and MVCC allocation, and is held through DATA submission, `wait_durable()`, and ticket resource retirement.
 - DATA submission, completion drain, and `advance_and_snapshot_inner()` dispatch strictly on the caller's `WriteExecutionGuard` variant (and verify `generation`), never by re-polling current backend mode.
-- **External `Wal::sync()` / `flush()` callers**: Callers that advance durability without a `WriteExecutionGuard` (such as `LsmStorageInner::close()`, `try_freeze_memtable()`, or PITR boundary capture) must not read `is_solo_direct()` or consume `solo_local_completion`. If a `SoloActive` writer holds an admitted ticket `<= target_ticket`, `Wal::sync()` waits on the backend/coordinator state until that `SoloActive` owner finishes its own `wait_durable()` (or poisons), and then runs `Parallel` / `frontier_ready_snapshot()` without touching `solo_local_completion`.
+- **External `Wal::sync()` / `flush()` protocol**: Callers that advance durability without a `WriteExecutionGuard` (such as `LsmStorageInner::close()`, `try_freeze_memtable()`, or PITR boundary capture) first check whether the target ticket is already covered by `durable_ticket_end`; if so, they return immediately. Otherwise, they dispatch strictly by backend state without consuming `solo_local_completion` or entering the durability driver with an unpinned generation:
+
+| Backend state | External `Wal::sync()` / `flush()` behavior |
+| --- | --- |
+| `SoloIdle` | Check target `durable_ticket_end` (or `frontier_ready_snapshot()` if already durable); never consume `solo_local_completion`. |
+| `SoloActive` | Wait on backend/coordinator notification for the active `SoloDirect` owner to complete the target ticket. |
+| `DrainingToParallel` | Wait for the remaining `SoloDirect` owner to exit `SoloActive` (and complete its admitted ticket) before proceeding. |
+| `Parallel` | Acquire a durability guard pinned to the current `generation` and advance durability on `Parallel`. |
+| `Poisoned` | Return the poison error immediately. |
 
 ## Ownership State Machine and Activation Barrier
 
@@ -109,6 +117,7 @@ Triggered when a **Batch** operation arrives (in `SoloIdle` or `SoloActive`) or 
 3. When `SoloActive` finishes `wait_durable()` (or unwinds/poisons on error), `SoloLease::drop` sets `solo_drained = true`.
 4. Whichever side satisfies the final `ParallelActivation` flag (`solo_drained && worker_ready && cursor_rebased`) transitions state to `Parallel`, increments `generation`, and broadcasts to all waiters.
 5. Waiting callers wake, acquire `WriteExecutionGuard::Parallel(ParallelLease)`, and submit via `IoWorkerClient`.
+6. **Stage A lock-free `Parallel` fast path**: Because Stage A is one-way (`SoloDirect -> Parallel` never demotes back to `SoloDirect`), once `Parallel` is published (via an atomic mode/generation word), subsequent `Parallel` writers acquire and release `WriteExecutionGuard::Parallel` via an atomic load/check without taking the `AdaptiveBackendState` mutex twice per write, while preserving close/poison/admission checks. Per-writer `active_writers` / hysteresis counters are deferred to Stage B.
 
 ### 3. Worker Cursor Rebase and Quiescent Demotion (`Parallel -> SoloIdle`, Stage B)
 
@@ -137,21 +146,32 @@ Demotion never triggers on a momentary `in_flight == 1`. It requires:
 
 ## Lock Order with Rotation and Admission
 
-Waiting writers in `DrainingToParallel` **must not** hold `active_memtable_lock` (which memtable freeze / rotation requires in write mode) or any MVCC sequencer lock. The required acquisition order is:
+Waiting writers in `DrainingToParallel` **must not** hold `active_memtable_lock` (which memtable freeze / rotation requires in write mode) or any MVCC sequencer lock, and callers **must not** hold an unadmitted `WriteExecutionGuard` while blocking on `active_memtable_lock`. Guard acquisition is split into a non-blocking attempt under `active_memtable_lock.read()` and an external wait outside the lock:
 
-```text
-Load Segment (Arc<MemTable> via state.load_full())
-    → Acquire WriteExecutionGuard (before active_memtable_lock and MVCC)
-    → Acquire active_memtable_lock.read()
-    → Revalidate Active Segment (Arc::ptr_eq(&state.load().memtable, &segment))
-    → MVCC / WAL Admission
-    → DATA Submission
-    → Durability (wait_durable)
-    → Release WriteExecutionGuard (and active_memtable_lock.read())
+```rust
+loop {
+    let lock = self.active_memtable_lock.read();
+    let segment = self.state.load_full().memtable.clone();
+    match segment.try_acquire_execution_guard(class)? {
+        Acquired(guard) => {
+            // Segment is pinned by `lock`; proceed with MVCC / WAL admission,
+            // DATA submission, durability, and guard release.
+            break;
+        }
+        MustWait(waiter) => {
+            drop(lock);
+            waiter.wait()?;
+        }
+    }
+}
 ```
 
-- If `Revalidate Active Segment` fails (a rotation occurred while waiting in `DrainingToParallel`), the caller drops `active_memtable_lock.read()`, drops its **unadmitted** `WriteExecutionGuard` without poisoning the old segment, reloads the new active `MemTable`, and retries.
-- Async write paths must not block Tokio executor threads on `parking_lot::Condvar`; async callers use `tokio::sync::Notify` during `DrainingToParallel` (or, in Stage A, route async writes through `Parallel` with async-safe notification).
+Core lock-order invariants:
+- Only **non-blocking** guard acquisition is allowed while holding `active_memtable_lock`.
+- `IoWorker` initialization and `ParallelActivation` waiting (`waiter.wait()`) always run **outside** `active_memtable_lock`.
+- After waking from `waiter.wait()`, the caller reloads the current active segment under a fresh `active_memtable_lock.read()`.
+- No caller may hold an unadmitted `WriteExecutionGuard` while blocking on any lock required by rotation.
+- Async write paths must not block Tokio executor threads on `parking_lot::Condvar`; async callers use `tokio::sync::Notify` during `waiter.wait()` (or, in Stage A, route async writes through `Parallel` with async-safe notification).
 
 ## Phased Implementation Order
 
@@ -178,6 +198,8 @@ Benchmark on `c4-standard-16-lssd` (`us-central1-a`, ext4 over 2× NVMe Local SS
 
 | Workload | Metric | Target |
 | --- | --- | --- |
-| Steady `Point1` | Throughput & CPU/Put | Within ±2% of RFC 029 `SoloDirect` (≥12K Put/s, ≤25 μs CPU/Put) |
-| Steady `Point2`, `Point4`, `Point8`, `Point16`, `Batch64` | Throughput, CPU/Put, P99 | No regression vs `Worker` baseline (CPU ≤ +2%, Tput ≥ −2%, P99 ≤ +5%); verify `AdaptiveBackendState` mutex adds no global contention on `Point8`/`Point16` |
+| Steady `Point1` | Throughput | ≥12,000 Put/s, and ≤2% regression vs same-run `SoloDirect` control |
+| Steady `Point1` | Process CPU / Put | ≤25 μs, and ≤2% regression vs same-run `SoloDirect` control |
+| Steady `Point1` | P99 Latency | ≤5% regression vs same-run `SoloDirect` control |
+| Steady `Point2`, `Point4`, `Point8`, `Point16`, `Batch64` | Throughput, CPU/Put, P99 | No regression vs same-run `Worker` control (CPU ≤ +2%, Tput ≥ −2%, P99 ≤ +5%); verify Stage A atomic `Parallel` fast path adds no global contention on `Point8`/`Point16` |
 | Mixed Point/Batch & Phase-change (`Point1 → Point8 → Point1`, `Point1 → Batch64 → Point1`) | Transition & recovery | Clean escalation within 1× `fdatasync` + worker init; Stage B recovers `SoloDirect` `Point1` speed after hysteresis without `TicketHole` or thrashing |
