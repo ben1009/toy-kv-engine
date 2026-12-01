@@ -167,3 +167,50 @@ Load validation requires dispatch and achieved rates within 1% of target in each
 Both end-to-end median latency limits passed. Pair 1 still showed a 97.78% increase in end-to-end P99 and a 71.98% increase in service P99.9. The absolute P99 gap coincided mostly with increased dispatch lag. The existing pacer competes for CPU and this comparison cannot attribute the spike to the registry or to host scheduling alone. The earlier unpaced pair 5 remains in the record.
 
 Archive SHA-256 `de86f29d164b91b70de0afafd3ed25f9662c7b47a9b78bea6ec7d2311aa4abcb`. The archive contains the harness patches, their checksums, binary identities, and all ten raw results. The VM, boot disk, VPC, subnet, firewall rule, and route were confirmed absent after cleanup.
+
+## Final workload guardrails
+
+Five counterbalanced pairs per workload compared f7344289 and 93ba190a on the same C4 Local SSD host using fresh databases, 100,000 successful puts per run, 1 KiB values, direct FRONTIER, and Cursor Direct. Latency sampling covered every Put or write_batch call. The Point32 spill capture ran separately with diagnostics enabled. The acceptance limits on paired medians were CPU/Put +2%, throughput −2%, and P99 +5%.
+
+Archive SHA-256 `e343e7fad82191895aa8a122f5161d096a2580d05edc43da5bb2f1d4c504cb32`. The archive contains 51 verified result and metadata pairs.
+
+Point32 spill: 99919/99935 registrations (99.98%).
+
+| Workload | Pair | CPU/Put | Throughput | P99 |
+|---|---|---:|---:|---:|
+| Point1 | 1 | +0.65% | +0.61% | -8.46% |
+| Point1 | 2 | +1.71% | +0.20% | -22.86% |
+| Point1 | 3 | +2.26% | -2.39% | -2.99% |
+| Point1 | 4 | +1.94% | -3.82% | -13.68% |
+| Point1 | 5 | +1.44% | -0.87% | +28.48% |
+| Point1 | Median (pass) | +1.71% | -0.87% | -8.46% |
+| Point8 | 1 | -3.45% | +0.47% | -2.13% |
+| Point8 | 2 | +1.34% | -0.03% | +2.50% |
+| Point8 | 3 | -0.48% | -1.82% | -3.29% |
+| Point8 | 4 | +0.17% | -1.66% | -1.50% |
+| Point8 | 5 | +0.35% | -1.57% | -0.63% |
+| Point8 | Median (pass) | +0.17% | -1.57% | -1.50% |
+| Point32 | 1 | +0.10% | -2.23% | +3.29% |
+| Point32 | 2 | -0.19% | -1.89% | +3.09% |
+| Point32 | 3 | -0.64% | -0.72% | +1.69% |
+| Point32 | 4 | -0.04% | -0.26% | -2.00% |
+| Point32 | 5 | +0.25% | -0.97% | +3.78% |
+| Point32 | Median (pass) | -0.04% | -0.97% | +3.09% |
+| Batch16/w16 | 1 | +0.47% | -0.59% | -3.98% |
+| Batch16/w16 | 2 | -0.58% | -0.19% | -0.95% |
+| Batch16/w16 | 3 | -1.86% | +1.93% | -9.10% |
+| Batch16/w16 | 4 | +0.10% | +2.83% | -9.87% |
+| Batch16/w16 | 5 | +0.85% | +2.69% | -9.32% |
+| Batch16/w16 | Median (pass) | +0.10% | +1.93% | -9.10% |
+| Batch64/w16 | 1 | -1.59% | +0.02% | +9.13% |
+| Batch64/w16 | 2 | -2.38% | +0.27% | -16.20% |
+| Batch64/w16 | 3 | +1.56% | -0.18% | -0.29% |
+| Batch64/w16 | 4 | -0.34% | -0.31% | -6.26% |
+| Batch64/w16 | 5 | +0.78% | +0.25% | -11.77% |
+| Batch64/w16 | Median (pass) | -0.34% | +0.02% | -6.26% |
+
+Median gates passed: True
+
+All median gates passed. Point1 CPU/Put rose in all five pairs, throughput fell more than 2% in two pairs, and P99 rose 28.48% in pair 5. Point32 throughput fell 2.23% in pair 1. Batch64 P99 rose 9.13% in pair 1. These pairs remain in the table. The Point1 results warrant review before merging.
+
+After archive verification, inventory checks confirmed the VM, boot disk, VPC, subnet, route, and firewall rule were absent.
