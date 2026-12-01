@@ -47,3 +47,35 @@ Each diagnostic run sampled every 64 acquisitions. All 12 diagnostic runs passed
 The transferred archive was 13,476,594 bytes and matched SHA-256 `3cab1d37af81b81e2c1aff17355aa2bfdd7c6601f40fd4bddcb3f299a6c5c043`. `summary.json` reported `complete=true` with 32/32 runs; `remote-exit.json` reported `failed=false` and 32 started runs. All planned run IDs had successful 100,000-put results and metadata matching the plan, source commit, and binary SHA-256. The raw archive and checksum are retained locally and are not committed.
 
 After verification, the VM, auto-delete boot disk, temporary SSH firewall rule, isolated VPC, subnet, and route were confirmed absent. The temporary SSH rule had been refreshed from the stale source `/32` to the current source `/32` before download; the firewall audit passed and the rule was removed during teardown.
+
+## Stage B three-way comparison
+
+A separate same-host GCP run compared A (`f7344289`, original BTreeMap),
+B (`059ea415`, TLS waiter reuse), and C (`93ba190a`, TLS reuse with sorted
+SmallVec). Point8 and Point16 each ran five matched triplets with rotated arm
+order. Each of the 30 scored runs used 100,000 puts, 1 KiB values, direct
+FRONTIER, 1 MiB extent lookahead, and disabled compaction and diagnostics.
+WAL I/O was stable and Cursor Direct was enabled at both boundaries of every run.
+
+Changes are medians of the five matched ratios for each comparison.
+
+| Workload | Comparison | CPU/Put | Throughput | P99 |
+| --- | --- | ---: | ---: | ---: |
+| Point8 | B/A | −0.99% | −0.32% | −0.87% |
+| Point8 | C/B | +0.35% | −1.10% | +1.65% |
+| Point8 | C/A | −0.22% | +0.19% | +0.74% |
+| Point16 | B/A | +0.07% | +0.03% | −0.50% |
+| Point16 | C/B | −2.36% | +0.66% | +19.06% |
+| Point16 | C/A | −2.03% | +1.10% | +20.51% |
+
+Point16 CPU/Put medians were 53.45, 53.57, and 52.21 μs for A, B, and C.
+C lowered CPU in all five Point16 pairs against both baselines. Its P99
+improved in only two pairs against each baseline. Point8 showed little
+CPU movement and no consistent gain. This scoring matrix did not measure
+the registry spill rate.
+
+The archive matched SHA-256
+`50b6f21da749dae12c5451d70577e62d2092cdfa9b42cda437dcfa469c172d00`.
+All 30 planned results matched their source and binary metadata and the
+remote exit record reported success. The VM, boot disk, SSH rule, VPC,
+subnet, and route were confirmed absent after cleanup.
