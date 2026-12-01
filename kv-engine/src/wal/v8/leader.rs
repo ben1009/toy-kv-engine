@@ -3645,30 +3645,145 @@ fn benchmark_submits_any_ready_ticket() -> Result<bool> {
     }
 }
 
+// Constructed only by tests until the lease can guard the write entry point.
+#[cfg(all(test, feature = "bench"))]
+#[derive(Default)]
+struct SoloWriterOwnership {
+    state: Mutex<SoloWriterState>,
+}
+
+#[cfg(all(test, feature = "bench"))]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum SoloWriterState {
+    #[default]
+    Idle,
+    Writing,
+    Closing,
+    ClosingWriter,
+    Poisoned,
+    PoisonedWriter,
+}
+
+#[cfg(all(test, feature = "bench"))]
+impl SoloWriterOwnership {
+    fn acquire(&self) -> Result<()> {
+        let mut state = self.state.lock();
+        ensure!(
+            *state == SoloWriterState::Idle,
+            "Solo DATA writer is unavailable"
+        );
+        *state = SoloWriterState::Writing;
+        Ok(())
+    }
+
+    fn begin_close(&self) {
+        let mut state = self.state.lock();
+        *state = match *state {
+            SoloWriterState::Idle => SoloWriterState::Closing,
+            SoloWriterState::Writing => SoloWriterState::ClosingWriter,
+            terminal => terminal,
+        };
+    }
+
+    fn poison(&self) {
+        let mut state = self.state.lock();
+        *state = match *state {
+            SoloWriterState::Writing
+            | SoloWriterState::ClosingWriter
+            | SoloWriterState::PoisonedWriter => SoloWriterState::PoisonedWriter,
+            _ => SoloWriterState::Poisoned,
+        };
+    }
+
+    fn release(&self) -> Result<()> {
+        let mut state = self.state.lock();
+        *state = match *state {
+            SoloWriterState::Writing => SoloWriterState::Idle,
+            SoloWriterState::ClosingWriter => SoloWriterState::Closing,
+            SoloWriterState::PoisonedWriter => SoloWriterState::Poisoned,
+            _ => anyhow::bail!("Solo DATA writer is not held"),
+        };
+        Ok(())
+    }
+}
+
 enum WalV8DataBackend {
     Worker {
         client: IoWorkerClient<WalV8DataBuffer>,
         worker: Mutex<Option<IoWorker<WalV8DataBuffer>>>,
     },
+    #[cfg(all(test, feature = "bench"))]
+    SoloDirect {
+        data_file: File,
+        ownership: SoloWriterOwnership,
+    },
 }
 
 impl WalV8DataBackend {
+    #[cfg(all(test, feature = "bench"))]
+    fn open_solo(
+        data_file: File,
+        serial_point: bool,
+        cursor_progress: bool,
+        frontier_mode: WalV8FrontierWriteMode,
+    ) -> Result<Self> {
+        ensure!(
+            serial_point,
+            "Solo DATA requires an explicitly serial Point workload"
+        );
+        ensure!(cursor_progress, "Solo DATA requires Cursor progress");
+        ensure!(
+            frontier_mode == WalV8FrontierWriteMode::Direct,
+            "Solo DATA requires direct FRONTIER"
+        );
+        ensure!(
+            is_o_direct_file(&data_file)?,
+            "Solo DATA requires an O_DIRECT file"
+        );
+        Ok(Self::SoloDirect {
+            data_file,
+            ownership: SoloWriterOwnership::default(),
+        })
+    }
+
     fn submit_group(&self, group: WriteGroup<WalV8DataBuffer>) -> Result<u64> {
         match self {
             Self::Worker { client, .. } => client.submit_group(group),
+            #[cfg(all(test, feature = "bench"))]
+            Self::SoloDirect { .. } => anyhow::bail!("Solo DATA has no worker"),
         }
     }
 
     fn take_worker_for_shutdown(&mut self) -> Option<IoWorker<WalV8DataBuffer>> {
         match self {
             Self::Worker { worker, .. } => worker.get_mut().take(),
+            #[cfg(all(test, feature = "bench"))]
+            Self::SoloDirect { ownership, .. } => {
+                ownership.begin_close();
+                None
+            }
         }
     }
 
     #[cfg(test)]
-    fn worker_for_test(&self) -> &Mutex<Option<IoWorker<WalV8DataBuffer>>> {
+    fn take_worker_for_test(&self) -> Option<IoWorker<WalV8DataBuffer>> {
         match self {
-            Self::Worker { worker, .. } => worker,
+            Self::Worker { worker, .. } => worker.lock().take(),
+            #[cfg(feature = "bench")]
+            Self::SoloDirect { .. } => None,
+        }
+    }
+
+    #[cfg(all(test, feature = "chaos-testing"))]
+    fn active_group_count_for_test(&self) -> Result<usize> {
+        match self {
+            Self::Worker { worker, .. } => Ok(worker
+                .lock()
+                .as_ref()
+                .context("DATA worker was already removed")?
+                .active_group_count_for_test()),
+            #[cfg(feature = "bench")]
+            Self::SoloDirect { .. } => anyhow::bail!("Solo DATA has no worker"),
         }
     }
 }
@@ -12631,6 +12746,55 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "bench")]
+    #[test]
+    fn solo_backend_validates_open_and_serializes_ownership() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("solo.wal");
+        let buffered = File::create(&path)?;
+        let direct = WalV8FrontierWriteMode::Direct;
+        for (serial, cursor, frontier) in [
+            (false, true, direct),
+            (true, false, direct),
+            (true, true, WalV8FrontierWriteMode::Buffered),
+            (true, true, direct),
+        ] {
+            assert!(
+                WalV8DataBackend::open_solo(buffered.try_clone()?, serial, cursor, frontier)
+                    .is_err()
+            );
+        }
+
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)?;
+        let WalV8DataBackend::SoloDirect {
+            data_file,
+            ownership,
+        } = WalV8DataBackend::open_solo(file, true, true, direct)?
+        else {
+            unreachable!("open_solo returned a Worker backend");
+        };
+        assert!(is_o_direct_file(&data_file)?);
+        ownership.acquire()?;
+        thread::scope(|scope| {
+            scope.spawn(|| assert!(ownership.acquire().is_err()));
+        });
+        ownership.release()?;
+        assert!(ownership.release().is_err());
+        ownership.acquire()?;
+        ownership.begin_close();
+        assert!(ownership.acquire().is_err());
+        assert_eq!(*ownership.state.lock(), SoloWriterState::ClosingWriter);
+        ownership.poison();
+        assert_eq!(*ownership.state.lock(), SoloWriterState::PoisonedWriter);
+        ownership.release()?;
+        assert!(ownership.acquire().is_err());
+        assert_eq!(*ownership.state.lock(), SoloWriterState::Poisoned);
+        Ok(())
+    }
+
     #[test]
     fn ordered_single_frame_validates_entire_frontier_gap_before_submit() -> Result<()> {
         for (missing_offset, close_worker) in [(false, false), (true, false), (false, true)] {
@@ -12680,7 +12844,7 @@ mod tests {
                 (gap_start, offset, state.frontier_offsets.clone())
             };
             let worker = if close_worker {
-                writer.io.data_backend.worker_for_test().lock().take()
+                writer.io.data_backend.take_worker_for_test()
             } else {
                 None
             };
@@ -13244,14 +13408,7 @@ mod tests {
                 }
             }
 
-            let active_groups = writer
-                .io
-                .data_backend
-                .worker_for_test()
-                .lock()
-                .as_ref()
-                .context("direct completion worker was already removed")?
-                .active_group_count_for_test();
+            let active_groups = writer.io.data_backend.active_group_count_for_test()?;
             assert_eq!(
                 active_groups, GROUP_LIMIT,
                 "the test must fill every Worker GroupSlot before blocking the next producer"
@@ -13368,9 +13525,7 @@ mod tests {
             let worker = writer
                 .io
                 .data_backend
-                .worker_for_test()
-                .lock()
-                .take()
+                .take_worker_for_test()
                 .context("direct completion worker was already removed")?;
             // Joining a failed or stopped worker must complete after it has
             // closed GroupSlots and released permits for queued commands.
