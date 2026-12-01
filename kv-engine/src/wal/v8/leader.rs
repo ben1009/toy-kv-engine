@@ -509,6 +509,9 @@ const WAL_V8_PROGRESS_MODE_ENV: &str = "TOYKV_WAL_V8_PROGRESS_MODE";
 const WAL_V8_EXTENT_PREPARATION_CHUNK_BYTES: usize = 128 * 1024;
 
 #[cfg(test)]
+type WalV8SoloWriteHook = Arc<dyn Fn(&File, &[u8], u64) -> Option<io::Result<usize>> + Send + Sync>;
+
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct WalV8TestModeOverride {
     progress_mode: WalV8ProgressMode,
@@ -523,6 +526,25 @@ thread_local! {
     static WAL_V8_TEST_PROFILE_OVERRIDE: std::cell::Cell<Option<WalV8Profile>> = const {
         std::cell::Cell::new(None)
     };
+    #[cfg(feature = "bench")]
+    static WAL_V8_TEST_SOLO_DIRECT_OVERRIDE: std::cell::Cell<Option<bool>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(all(test, feature = "bench"))]
+pub(crate) fn with_v8_solo_direct_for_test<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WAL_V8_TEST_SOLO_DIRECT_OVERRIDE.with(|current| current.set(self.0));
+        }
+    }
+
+    let previous = WAL_V8_TEST_SOLO_DIRECT_OVERRIDE.with(|current| current.replace(Some(true)));
+    let _restore = Restore(previous);
+    run()
 }
 
 /// Run an engine-level test with the Candidate V8 profile without mutating
@@ -931,6 +953,52 @@ pub(crate) enum WalV8ExtentPreparationPolicy {
     OneShotInitialize,
 }
 
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum WalV8DataBackendKind {
+    #[default]
+    Worker,
+    SoloDirect,
+}
+
+#[cfg(feature = "bench")]
+fn data_backend_kind_from_environment() -> Result<WalV8DataBackendKind> {
+    #[cfg(test)]
+    if WAL_V8_TEST_SOLO_DIRECT_OVERRIDE.with(std::cell::Cell::get) == Some(true) {
+        return Ok(WalV8DataBackendKind::SoloDirect);
+    }
+    match std::env::var("TOYKV_WAL_V8_DATA_BACKEND") {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "worker" => Ok(WalV8DataBackendKind::Worker),
+            "solo_direct" | "solo-direct" => Ok(WalV8DataBackendKind::SoloDirect),
+            other => anyhow::bail!(
+                "invalid TOYKV_WAL_V8_DATA_BACKEND={other:?}; expected worker or solo_direct"
+            ),
+        },
+        Err(std::env::VarError::NotPresent) => Ok(WalV8DataBackendKind::Worker),
+        Err(error) => Err(error).context("read TOYKV_WAL_V8_DATA_BACKEND"),
+    }
+}
+
+#[cfg(feature = "bench")]
+fn solo_serial_point_from_environment() -> Result<bool> {
+    #[cfg(test)]
+    if WAL_V8_TEST_SOLO_DIRECT_OVERRIDE.with(std::cell::Cell::get) == Some(true) {
+        return Ok(true);
+    }
+    match std::env::var("TOYKV_WAL_V8_SOLO_SERIAL_POINT") {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            other => {
+                anyhow::bail!("invalid TOYKV_WAL_V8_SOLO_SERIAL_POINT={other:?}; expected boolean")
+            }
+        },
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(error) => Err(error).context("read TOYKV_WAL_V8_SOLO_SERIAL_POINT"),
+    }
+}
+
 /// Process-wide V8 WAL configuration requested at Engine open and inherited
 /// across automatic and PITR WAL rotations without on-disk serialization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -942,6 +1010,10 @@ pub(crate) struct WalV8RequestedConfig {
     pub(crate) extent_lookahead: bool,
     pub(crate) point_buffer_preallocation_enabled: bool,
     pub(crate) coalesce_policy: WalV8CoalesceTargetPolicy,
+    #[cfg(feature = "bench")]
+    pub(crate) data_backend: WalV8DataBackendKind,
+    #[cfg(feature = "bench")]
+    pub(crate) solo_direct_serial_point: bool,
     #[cfg(feature = "bench")]
     progress_counters_enabled: bool,
     #[cfg(feature = "bench")]
@@ -975,6 +1047,10 @@ impl WalV8RequestedConfig {
             extent_lookahead: false,
             point_buffer_preallocation_enabled: false,
             coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            #[cfg(feature = "bench")]
+            data_backend: WalV8DataBackendKind::Worker,
+            #[cfg(feature = "bench")]
+            solo_direct_serial_point: false,
             #[cfg(feature = "bench")]
             progress_counters_enabled: false,
             #[cfg(feature = "bench")]
@@ -1111,6 +1187,10 @@ impl WalV8RequestedConfig {
         };
 
         #[cfg(feature = "bench")]
+        let data_backend = data_backend_kind_from_environment()?;
+        #[cfg(feature = "bench")]
+        let solo_direct_serial_point = solo_serial_point_from_environment()?;
+        #[cfg(feature = "bench")]
         let progress_counters_enabled = progress_counters_enabled_from_environment(progress_mode)?;
         #[cfg(feature = "bench")]
         let extent_preparation = bench_extent_override_from_environment()?;
@@ -1132,6 +1212,10 @@ impl WalV8RequestedConfig {
             extent_lookahead,
             point_buffer_preallocation_enabled,
             coalesce_policy,
+            #[cfg(feature = "bench")]
+            data_backend,
+            #[cfg(feature = "bench")]
+            solo_direct_serial_point,
             #[cfg(feature = "bench")]
             progress_counters_enabled,
             #[cfg(feature = "bench")]
@@ -1176,6 +1260,10 @@ pub(crate) struct WalV8EffectiveConfig {
     pub(crate) o_direct_worker: bool,
     pub(crate) ext_family_filesystem: bool,
     pub(crate) has_reservation_owner: bool,
+    #[cfg(feature = "bench")]
+    pub(crate) data_backend: WalV8DataBackendKind,
+    #[cfg(feature = "bench")]
+    pub(crate) solo_direct_serial_point: bool,
     #[cfg(feature = "bench")]
     pub(crate) progress_counters_enabled: bool,
     #[cfg(feature = "bench")]
@@ -1227,6 +1315,22 @@ impl WalV8EffectiveConfig {
                 }
             }
         };
+        #[cfg(feature = "bench")]
+        if requested.data_backend == WalV8DataBackendKind::SoloDirect {
+            ensure!(
+                requested.solo_direct_serial_point,
+                "Solo DATA requires an explicitly serial Point workload"
+            );
+            ensure!(
+                requested.progress_mode == WalV8ProgressMode::Cursor,
+                "Solo DATA requires Cursor progress"
+            );
+            ensure!(
+                frontier_mode == WalV8FrontierWriteMode::Direct,
+                "Solo DATA requires direct FRONTIER"
+            );
+            ensure!(o_direct_worker, "Solo DATA requires an O_DIRECT file");
+        }
 
         let (extent_policy, extent_window_bytes) = {
             #[cfg(test)]
@@ -1337,6 +1441,10 @@ impl WalV8EffectiveConfig {
             o_direct_worker,
             ext_family_filesystem,
             has_reservation_owner,
+            #[cfg(feature = "bench")]
+            data_backend: requested.data_backend,
+            #[cfg(feature = "bench")]
+            solo_direct_serial_point: requested.solo_direct_serial_point,
             #[cfg(feature = "bench")]
             progress_counters_enabled: requested.progress_counters_enabled,
             #[cfg(feature = "bench")]
@@ -3645,12 +3753,335 @@ fn benchmark_submits_any_ready_ticket() -> Result<bool> {
     }
 }
 
-/// DATA submission over the repository's bounded io_uring worker. Production
-/// submits only contiguous ticket ranges. A benchmark-only mode can submit
-/// each ready ticket independently at its preassigned file offset.
+// Constructed only by tests until the lease can guard the write entry point.
+#[cfg(feature = "bench")]
+#[derive(Default)]
+struct SoloWriterOwnership {
+    inner: Mutex<SoloWriterOwnershipInner>,
+    close_cv: Condvar,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Default)]
+struct SoloWriterOwnershipInner {
+    state: SoloWriterState,
+    active_token: Option<u64>,
+    next_token: u64,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum SoloWriterState {
+    #[default]
+    Idle,
+    Writing,
+    Closing,
+    ClosingWriter,
+    Poisoned,
+    PoisonedWriter,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoloLeasePhase {
+    Unadmitted,
+    Admitted { ticket: u64 },
+    Durable,
+}
+
+#[cfg(feature = "bench")]
+pub(crate) struct SoloWriterLease<'a> {
+    ownership: &'a SoloWriterOwnership,
+    coordinator: &'a WalV8ParallelCoordinator,
+    token: u64,
+    phase: SoloLeasePhase,
+}
+
+#[cfg(feature = "bench")]
+impl SoloWriterLease<'_> {
+    fn mark_admitted(&mut self, ticket: u64) -> Result<()> {
+        ensure!(
+            self.phase == SoloLeasePhase::Unadmitted,
+            "Solo DATA lease was already admitted"
+        );
+        self.phase = SoloLeasePhase::Admitted { ticket };
+        Ok(())
+    }
+
+    pub(crate) fn mark_durable(&mut self) -> Result<()> {
+        let SoloLeasePhase::Admitted { ticket } = self.phase else {
+            anyhow::bail!(
+                "Solo DATA lease cannot be marked durable from {:?}",
+                self.phase
+            );
+        };
+        let durable_ticket_end = self.coordinator.durable_ticket_end();
+        ensure!(
+            durable_ticket_end > ticket,
+            "Solo DATA ticket {ticket} is not yet covered by durable_ticket_end {durable_ticket_end}"
+        );
+        self.phase = SoloLeasePhase::Durable;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "bench")]
+impl Drop for SoloWriterLease<'_> {
+    fn drop(&mut self) {
+        if matches!(self.phase, SoloLeasePhase::Admitted { .. }) {
+            self.coordinator.poison();
+            self.ownership.poison();
+        }
+        if let Err(error) = self.ownership.release() {
+            log::error!("failed to release Solo DATA writer lease: {error:#}");
+        }
+    }
+}
+
+#[cfg(feature = "bench")]
+impl SoloWriterOwnership {
+    fn begin_close_locked(state: &mut SoloWriterState) {
+        *state = match *state {
+            SoloWriterState::Idle => SoloWriterState::Closing,
+            SoloWriterState::Writing => SoloWriterState::ClosingWriter,
+            terminal => terminal,
+        };
+    }
+
+    fn poison_locked(state: &mut SoloWriterState) {
+        *state = match *state {
+            SoloWriterState::Writing
+            | SoloWriterState::ClosingWriter
+            | SoloWriterState::PoisonedWriter => SoloWriterState::PoisonedWriter,
+            _ => SoloWriterState::Poisoned,
+        };
+    }
+
+    fn acquire_lease<'a>(
+        &'a self,
+        coordinator: &'a WalV8ParallelCoordinator,
+    ) -> Result<SoloWriterLease<'a>> {
+        let mut inner = self.inner.lock();
+        if coordinator.is_poisoned() {
+            Self::poison_locked(&mut inner.state);
+            anyhow::bail!("Solo DATA WAL coordinator is poisoned");
+        }
+        ensure!(
+            inner.state == SoloWriterState::Idle,
+            "Solo DATA writer is unavailable"
+        );
+        inner.next_token = inner
+            .next_token
+            .checked_add(1)
+            .context("Solo DATA lease token overflow")?;
+        let token = inner.next_token;
+        inner.state = SoloWriterState::Writing;
+        inner.active_token = Some(token);
+        Ok(SoloWriterLease {
+            ownership: self,
+            coordinator,
+            token,
+            phase: SoloLeasePhase::Unadmitted,
+        })
+    }
+
+    fn validate_lease_for_admission(&self, lease: &SoloWriterLease<'_>) -> Result<()> {
+        ensure!(
+            std::ptr::eq(lease.ownership, self),
+            "Solo DATA lease belongs to a different segment"
+        );
+        ensure!(
+            lease.phase == SoloLeasePhase::Unadmitted,
+            "Solo DATA lease was already admitted"
+        );
+        let inner = self.inner.lock();
+        ensure!(
+            matches!(
+                inner.state,
+                SoloWriterState::Writing | SoloWriterState::ClosingWriter
+            ) && inner.active_token == Some(lease.token),
+            "Solo DATA lease token is not active"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn state_for_test(&self) -> SoloWriterState {
+        self.inner.lock().state
+    }
+
+    #[cfg(test)]
+    fn acquire(&self) -> Result<()> {
+        let mut inner = self.inner.lock();
+        ensure!(
+            inner.state == SoloWriterState::Idle,
+            "Solo DATA writer is unavailable"
+        );
+        inner.next_token = inner
+            .next_token
+            .checked_add(1)
+            .context("Solo DATA lease token overflow")?;
+        inner.state = SoloWriterState::Writing;
+        inner.active_token = Some(inner.next_token);
+        Ok(())
+    }
+
+    fn begin_close(&self) {
+        let mut inner = self.inner.lock();
+        Self::begin_close_locked(&mut inner.state);
+    }
+
+    fn close_and_wait(&self) {
+        let mut inner = self.inner.lock();
+        Self::begin_close_locked(&mut inner.state);
+        while matches!(
+            inner.state,
+            SoloWriterState::ClosingWriter | SoloWriterState::PoisonedWriter
+        ) {
+            self.close_cv.wait(&mut inner);
+        }
+    }
+
+    fn poison(&self) {
+        let mut inner = self.inner.lock();
+        Self::poison_locked(&mut inner.state);
+    }
+
+    fn release(&self) -> Result<()> {
+        let mut inner = self.inner.lock();
+        let previous = inner.state;
+        inner.state = match previous {
+            SoloWriterState::Writing => SoloWriterState::Idle,
+            SoloWriterState::ClosingWriter => SoloWriterState::Closing,
+            SoloWriterState::PoisonedWriter => SoloWriterState::Poisoned,
+            _ => anyhow::bail!("Solo DATA writer is not held"),
+        };
+        inner.active_token = None;
+        if matches!(
+            previous,
+            SoloWriterState::ClosingWriter | SoloWriterState::PoisonedWriter
+        ) {
+            self.close_cv.notify_all();
+        }
+        Ok(())
+    }
+}
+
+enum WalV8DataBackend {
+    Worker {
+        client: IoWorkerClient<WalV8DataBuffer>,
+        worker: Mutex<Option<IoWorker<WalV8DataBuffer>>>,
+    },
+    #[cfg(feature = "bench")]
+    SoloDirect {
+        data_file: File,
+        ownership: SoloWriterOwnership,
+    },
+}
+
+impl WalV8DataBackend {
+    #[cfg(feature = "bench")]
+    fn open_solo(
+        data_file: File,
+        serial_point: bool,
+        cursor_progress: bool,
+        frontier_mode: WalV8FrontierWriteMode,
+    ) -> Result<Self> {
+        ensure!(
+            serial_point,
+            "Solo DATA requires an explicitly serial Point workload"
+        );
+        ensure!(cursor_progress, "Solo DATA requires Cursor progress");
+        ensure!(
+            frontier_mode == WalV8FrontierWriteMode::Direct,
+            "Solo DATA requires direct FRONTIER"
+        );
+        ensure!(
+            is_o_direct_file(&data_file)?,
+            "Solo DATA requires an O_DIRECT file"
+        );
+        Ok(Self::SoloDirect {
+            data_file,
+            ownership: SoloWriterOwnership::default(),
+        })
+    }
+
+    #[cfg(feature = "bench")]
+    fn is_solo_direct(&self) -> bool {
+        matches!(self, Self::SoloDirect { .. })
+    }
+
+    #[cfg(feature = "bench")]
+    fn acquire_solo_lease<'a>(
+        &'a self,
+        coordinator: &'a WalV8ParallelCoordinator,
+    ) -> Result<Option<SoloWriterLease<'a>>> {
+        match self {
+            Self::Worker { .. } => Ok(None),
+            Self::SoloDirect { ownership, .. } => ownership.acquire_lease(coordinator).map(Some),
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    fn validate_solo_lease_for_admission(&self, lease: &SoloWriterLease<'_>) -> Result<()> {
+        match self {
+            Self::Worker { .. } => Ok(()),
+            Self::SoloDirect { ownership, .. } => ownership.validate_lease_for_admission(lease),
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    fn close_solo_writer(&self) {
+        if let Self::SoloDirect { ownership, .. } = self {
+            ownership.close_and_wait();
+        }
+    }
+
+    fn submit_group(&self, group: WriteGroup<WalV8DataBuffer>) -> Result<u64> {
+        match self {
+            Self::Worker { client, .. } => client.submit_group(group),
+            #[cfg(feature = "bench")]
+            Self::SoloDirect { .. } => anyhow::bail!("Solo DATA has no worker"),
+        }
+    }
+
+    fn take_worker_for_shutdown(&mut self) -> Option<IoWorker<WalV8DataBuffer>> {
+        match self {
+            Self::Worker { worker, .. } => worker.get_mut().take(),
+            #[cfg(feature = "bench")]
+            Self::SoloDirect { ownership, .. } => {
+                ownership.begin_close();
+                None
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn take_worker_for_test(&self) -> Option<IoWorker<WalV8DataBuffer>> {
+        match self {
+            Self::Worker { worker, .. } => worker.lock().take(),
+            #[cfg(feature = "bench")]
+            Self::SoloDirect { .. } => None,
+        }
+    }
+
+    #[cfg(all(test, feature = "chaos-testing"))]
+    fn active_group_count_for_test(&self) -> Result<usize> {
+        match self {
+            Self::Worker { worker, .. } => Ok(worker
+                .lock()
+                .as_ref()
+                .context("DATA worker was already removed")?
+                .active_group_count_for_test()),
+            #[cfg(feature = "bench")]
+            Self::SoloDirect { .. } => anyhow::bail!("Solo DATA has no worker"),
+        }
+    }
+}
+
+/// Owns the DATA backend and the coordinator resources shared with durability.
 struct WalV8ParallelIo {
-    client: IoWorkerClient<WalV8DataBuffer>,
-    worker: Mutex<Option<IoWorker<WalV8DataBuffer>>>,
+    data_backend: WalV8DataBackend,
     submission: Mutex<WalV8SubmissionState>,
     frames_ready: Condvar,
     #[cfg(test)]
@@ -3668,6 +4099,14 @@ struct WalV8ParallelIo {
     extent_preparation: Option<Arc<WalV8SlidingExtentPreparation>>,
     completion_events: Option<Receiver<WalV8CompletedGroupEvent>>,
     direct_completions: Option<Receiver<DirectGroupWriteCompletion>>,
+    #[cfg(feature = "bench")]
+    solo_local_completion: Mutex<Option<DirectGroupWriteCompletion>>,
+    #[cfg(test)]
+    solo_write_hook: Mutex<Option<WalV8SoloWriteHook>>,
+    #[cfg(test)]
+    frontier_write_fail_once: AtomicBool,
+    #[cfg(test)]
+    fdatasync_fail_once: AtomicBool,
     coalesce_ready_target: WalV8CoalesceTargetPolicy,
     #[cfg(feature = "bench")]
     coalesce_ready_target_hits: AtomicU64,
@@ -3701,6 +4140,12 @@ struct WalV8CoalesceOutcome {
 
 struct WalV8ParallelIoConfig {
     #[cfg(feature = "bench")]
+    data_backend: WalV8DataBackendKind,
+    #[cfg(feature = "bench")]
+    solo_direct_serial_point: bool,
+    #[cfg(feature = "bench")]
+    frontier_mode: WalV8FrontierWriteMode,
+    #[cfg(feature = "bench")]
     extent_preparation: Option<Arc<WalV8SlidingExtentPreparation>>,
     direct_completion_enabled: bool,
     coalesce_ready_target: WalV8CoalesceTargetPolicy,
@@ -3732,183 +4177,225 @@ impl WalV8ParallelIo {
             "Cursor direct completion requires Cursor progress mode"
         );
 
-        let (completion_event_sender, completion_events) =
-            if coordinator.progress_ring_enabled() && !direct_completion_enabled {
-                let capacity = coordinator.completion_queue_capacity();
-                ensure!(capacity > 0, "v8 completion event queue capacity is empty");
-                let (sender, receiver) = crossbeam_channel::bounded(capacity);
-                (Some(sender), Some(receiver))
-            } else {
-                (None, None)
-            };
         let progress_tokens = coordinator.take_progress_token_receiver()?;
         let shutdown_started = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "bench")]
         let submit_any_ready_ticket = config.data_submit_ready_order;
         #[cfg(not(feature = "bench"))]
         let submit_any_ready_ticket = false;
-        let worker_file = Arc::new(worker_file);
-        let buffer_pool = Arc::new(ArrayQueue::<WalV8DataBuffer>::new(1));
-        let direct_completion_handle = coordinator.worker_completion_handle();
-        let (mut worker, direct_completions) = if direct_completion_enabled {
-            // Each queued group covers at least one distinct admitted ticket.
-            // A ticket stays in flight until durability, which requires consuming
-            // its DATA completion. Thus a drain cannot enqueue more groups than
-            // this ticket-sized queue can hold, even before notifying the consumer.
-            let capacity = coordinator.completion_queue_capacity();
-            ensure!(capacity > 0, "v8 direct completion queue capacity is empty");
-            let (sender, receiver) = crossbeam_channel::bounded(capacity);
-            #[cfg(test)]
-            let worker = if let Some(group_limit) = worker_group_limit {
-                IoWorker::spawn_cursor_direct_completions_with_group_limit(
-                    worker_file,
-                    buffer_pool,
-                    None,
-                    submit_any_ready_ticket,
-                    sender,
-                    direct_completion_handle,
-                    group_limit,
-                )?
-            } else {
-                IoWorker::spawn_cursor_direct_completions(
-                    worker_file,
-                    buffer_pool,
-                    None,
-                    submit_any_ready_ticket,
-                    sender,
-                    direct_completion_handle,
-                )?
-            };
-            #[cfg(not(test))]
-            let worker = IoWorker::spawn_cursor_direct_completions(
-                worker_file,
-                buffer_pool,
-                None,
-                submit_any_ready_ticket,
-                sender,
-                direct_completion_handle,
-            )?;
-            (worker, Some(receiver))
-        } else {
-            let worker = if submit_any_ready_ticket {
-                IoWorker::spawn_out_of_order(worker_file, buffer_pool, None)?
-            } else {
-                IoWorker::spawn(worker_file, buffer_pool, None)?
-            };
-            (worker, None)
-        };
-        let client = worker.client();
-        let progress = worker.sync_progress();
-        progress.initialize_frontiers(first_ticket);
-        // V8 reports one commit group per embedded FRONTIER/sync cycle. The
-        // worker still contributes SQE/CQE and eventfd metrics, but its DATA
-        // submission groups are not V8 durability groups.
-        progress.suppress_commit_group_metrics();
-        let completions = if direct_completion_enabled {
-            None
-        } else {
-            Some(worker.take_completions())
-        };
+
         #[cfg(feature = "bench")]
-        let completion_progress = Arc::clone(&progress);
-        let completion_coordinator = coordinator.clone();
-        let completion_shutdown_started = Arc::clone(&shutdown_started);
-        let completion_event_sender_for_thread = completion_event_sender;
+        let solo_direct = config.data_backend == WalV8DataBackendKind::SoloDirect;
+        #[cfg(not(feature = "bench"))]
+        let solo_direct = false;
         #[cfg(test)]
         let completion_reap_hook: WalV8SharedCompletionReapHook = Arc::new(Mutex::new(None));
-        #[cfg(test)]
-        let completion_reap_hook_for_thread = Arc::clone(&completion_reap_hook);
-        let completion_thread = if let Some(completions) = completions {
-            Some(
-                thread::Builder::new()
-                    .name("wal-v8-completion-reaper".to_owned())
-                    .spawn(move || {
-                        let _exit_guard = WalV8CompletionReaperExitGuard {
-                            coordinator: completion_coordinator.clone(),
-                            shutdown_started: completion_shutdown_started,
-                        };
-                        #[cfg(feature = "bench")]
-                        let mut completion_timeline_enabled = None;
-                        while let Ok(result) = completions.recv() {
-                            #[cfg(feature = "bench")]
-                            let completion_observed_at =
-                                completion_coordinator.capture_data_completion_time();
-                            #[cfg(feature = "bench")]
-                            let timeline_enabled =
-                                *completion_timeline_enabled.get_or_insert_with(|| {
-                                    completion_progress.completion_timeline_sample_every() > 0
-                                });
-                            #[cfg(feature = "bench")]
-                            let reaper_recv_at = timeline_enabled
-                                .then(|| completion_observed_at.unwrap_or_else(Instant::now));
-                            #[cfg(feature = "bench")]
-                            let mut cpu_sample = {
-                                let profile = completion_progress.profile();
-                                let work_items =
-                                    result.tickets.end.saturating_sub(result.tickets.start);
-                                profile.as_ref().and_then(|profile| {
-                                    profile.begin_wal_cpu_thread_sample(
-                                        crate::mem_table::WalCpuThreadRole::V8CompletionReaper,
-                                        work_items,
-                                    )
-                                })
-                            };
-                            #[cfg(feature = "bench")]
-                            let timeline = reaper_recv_at.and_then(|received_at| {
-                                completion_progress
-                                    .take_completion_timeline(result.group_id, received_at)
-                            });
-                            #[cfg(test)]
-                            if let Some(hook) = completion_reap_hook_for_thread.lock().clone() {
-                                hook(WalV8CompletionReapTestEvent::BeforeReap);
-                            }
-                            let reap_result = {
+
+        let (data_backend, progress, completion_events, direct_completions, completion_thread) =
+            if solo_direct {
+                #[cfg(feature = "bench")]
+                {
+                    let data_backend = WalV8DataBackend::open_solo(
+                        worker_file,
+                        config.solo_direct_serial_point,
+                        coordinator.progress_cursor_enabled(),
+                        config.frontier_mode,
+                    )?;
+                    let progress =
+                        Arc::new(crate::wal::parallel_worker::WalSyncProgress::default());
+                    progress.initialize_frontiers(first_ticket);
+                    progress.suppress_commit_group_metrics();
+                    (data_backend, progress, None, None, None)
+                }
+                #[cfg(not(feature = "bench"))]
+                {
+                    unreachable!("SoloDirect is only available with feature = \"bench\"")
+                }
+            } else {
+                let (completion_event_sender, completion_events) =
+                    if coordinator.progress_ring_enabled() && !direct_completion_enabled {
+                        let capacity = coordinator.completion_queue_capacity();
+                        ensure!(capacity > 0, "v8 completion event queue capacity is empty");
+                        let (sender, receiver) = crossbeam_channel::bounded(capacity);
+                        (Some(sender), Some(receiver))
+                    } else {
+                        (None, None)
+                    };
+                let worker_file = Arc::new(worker_file);
+                let buffer_pool = Arc::new(ArrayQueue::<WalV8DataBuffer>::new(1));
+                let direct_completion_handle = coordinator.worker_completion_handle();
+                let (mut worker, direct_completions) = if direct_completion_enabled {
+                    // Each queued group covers at least one distinct admitted ticket.
+                    // A ticket stays in flight until durability, which requires consuming
+                    // its DATA completion. Thus a drain cannot enqueue more groups than
+                    // this ticket-sized queue can hold, even before notifying the consumer.
+                    let capacity = coordinator.completion_queue_capacity();
+                    ensure!(capacity > 0, "v8 direct completion queue capacity is empty");
+                    let (sender, receiver) = crossbeam_channel::bounded(capacity);
+                    #[cfg(test)]
+                    let worker = if let Some(group_limit) = worker_group_limit {
+                        IoWorker::spawn_cursor_direct_completions_with_group_limit(
+                            worker_file,
+                            buffer_pool,
+                            None,
+                            submit_any_ready_ticket,
+                            sender,
+                            direct_completion_handle,
+                            group_limit,
+                        )?
+                    } else {
+                        IoWorker::spawn_cursor_direct_completions(
+                            worker_file,
+                            buffer_pool,
+                            None,
+                            submit_any_ready_ticket,
+                            sender,
+                            direct_completion_handle,
+                        )?
+                    };
+                    #[cfg(not(test))]
+                    let worker = IoWorker::spawn_cursor_direct_completions(
+                        worker_file,
+                        buffer_pool,
+                        None,
+                        submit_any_ready_ticket,
+                        sender,
+                        direct_completion_handle,
+                    )?;
+                    (worker, Some(receiver))
+                } else {
+                    let worker = if submit_any_ready_ticket {
+                        IoWorker::spawn_out_of_order(worker_file, buffer_pool, None)?
+                    } else {
+                        IoWorker::spawn(worker_file, buffer_pool, None)?
+                    };
+                    (worker, None)
+                };
+                let client = worker.client();
+                let progress = worker.sync_progress();
+                progress.initialize_frontiers(first_ticket);
+                // V8 reports one commit group per embedded FRONTIER/sync cycle. The
+                // worker still contributes SQE/CQE and eventfd metrics, but its DATA
+                // submission groups are not V8 durability groups.
+                progress.suppress_commit_group_metrics();
+                let completions = if direct_completion_enabled {
+                    None
+                } else {
+                    Some(worker.take_completions())
+                };
+                #[cfg(feature = "bench")]
+                let completion_progress = Arc::clone(&progress);
+                let completion_coordinator = coordinator.clone();
+                let completion_shutdown_started = Arc::clone(&shutdown_started);
+                let completion_event_sender_for_thread = completion_event_sender;
+                #[cfg(test)]
+                let completion_reap_hook_for_thread = Arc::clone(&completion_reap_hook);
+                let completion_thread = if let Some(completions) = completions {
+                    Some(
+                        thread::Builder::new()
+                            .name("wal-v8-completion-reaper".to_owned())
+                            .spawn(move || {
+                                let _exit_guard = WalV8CompletionReaperExitGuard {
+                                    coordinator: completion_coordinator.clone(),
+                                    shutdown_started: completion_shutdown_started,
+                                };
                                 #[cfg(feature = "bench")]
-                                {
-                                    reap_v8_group_result(
-                                        &completion_coordinator,
-                                        result,
-                                        completion_event_sender_for_thread.as_ref(),
-                                        completion_observed_at,
-                                        timeline,
-                                    )
+                                let mut completion_timeline_enabled = None;
+                                while let Ok(result) = completions.recv() {
+                                    #[cfg(feature = "bench")]
+                                    let completion_observed_at =
+                                        completion_coordinator.capture_data_completion_time();
+                                    #[cfg(feature = "bench")]
+                                    let timeline_enabled = *completion_timeline_enabled
+                                        .get_or_insert_with(|| {
+                                            completion_progress.completion_timeline_sample_every()
+                                                > 0
+                                        });
+                                    #[cfg(feature = "bench")]
+                                    let reaper_recv_at = timeline_enabled.then(|| {
+                                        completion_observed_at.unwrap_or_else(Instant::now)
+                                    });
+                                    #[cfg(feature = "bench")]
+                                    let mut cpu_sample = {
+                                        let profile = completion_progress.profile();
+                                        let work_items =
+                                            result.tickets.end.saturating_sub(result.tickets.start);
+                                        profile.as_ref().and_then(|profile| {
+                                            profile.begin_wal_cpu_thread_sample(
+                                                crate::mem_table::WalCpuThreadRole::V8CompletionReaper,
+                                                work_items,
+                                            )
+                                        })
+                                    };
+                                    #[cfg(feature = "bench")]
+                                    let timeline = reaper_recv_at.and_then(|received_at| {
+                                        completion_progress
+                                            .take_completion_timeline(result.group_id, received_at)
+                                    });
+                                    #[cfg(test)]
+                                    if let Some(hook) =
+                                        completion_reap_hook_for_thread.lock().clone()
+                                    {
+                                        hook(WalV8CompletionReapTestEvent::BeforeReap);
+                                    }
+                                    let reap_result = {
+                                        #[cfg(feature = "bench")]
+                                        {
+                                            reap_v8_group_result(
+                                                &completion_coordinator,
+                                                result,
+                                                completion_event_sender_for_thread.as_ref(),
+                                                completion_observed_at,
+                                                timeline,
+                                            )
+                                        }
+                                        #[cfg(not(feature = "bench"))]
+                                        {
+                                            reap_v8_group_result(
+                                                &completion_coordinator,
+                                                result,
+                                                completion_event_sender_for_thread.as_ref(),
+                                            )
+                                        }
+                                    };
+                                    #[cfg(test)]
+                                    if reap_result.is_ok()
+                                        && let Some(hook) =
+                                            completion_reap_hook_for_thread.lock().clone()
+                                    {
+                                        hook(WalV8CompletionReapTestEvent::AfterReap);
+                                    }
+                                    #[cfg(feature = "bench")]
+                                    if let Some(sample) = cpu_sample.as_mut()
+                                        && reap_result.is_ok()
+                                    {
+                                        sample.mark_completed();
+                                    }
+                                    if let Err(error) = reap_result {
+                                        log::error!("v8 WAL completion reaper failed: {error:#}");
+                                        completion_coordinator.poison();
+                                    }
                                 }
-                                #[cfg(not(feature = "bench"))]
-                                {
-                                    reap_v8_group_result(
-                                        &completion_coordinator,
-                                        result,
-                                        completion_event_sender_for_thread.as_ref(),
-                                    )
-                                }
-                            };
-                            #[cfg(test)]
-                            if reap_result.is_ok()
-                                && let Some(hook) = completion_reap_hook_for_thread.lock().clone()
-                            {
-                                hook(WalV8CompletionReapTestEvent::AfterReap);
-                            }
-                            #[cfg(feature = "bench")]
-                            if let Some(sample) = cpu_sample.as_mut()
-                                && reap_result.is_ok()
-                            {
-                                sample.mark_completed();
-                            }
-                            if let Err(error) = reap_result {
-                                log::error!("v8 WAL completion reaper failed: {error:#}");
-                                completion_coordinator.poison();
-                            }
-                        }
-                    })
-                    .context("failed to spawn v8 WAL completion reaper")?,
-            )
-        } else {
-            None
-        };
+                            })
+                            .context("failed to spawn v8 WAL completion reaper")?,
+                    )
+                } else {
+                    None
+                };
+                (
+                    WalV8DataBackend::Worker {
+                        client,
+                        worker: Mutex::new(Some(worker)),
+                    },
+                    progress,
+                    completion_events,
+                    direct_completions,
+                    completion_thread,
+                )
+            };
 
         Ok(Arc::new(Self {
-            client,
-            worker: Mutex::new(Some(worker)),
+            data_backend,
             submission: Mutex::new(WalV8SubmissionState {
                 next_ticket: first_ticket,
                 next_file_offset: None,
@@ -3943,6 +4430,14 @@ impl WalV8ParallelIo {
             extent_preparation,
             completion_events,
             direct_completions,
+            #[cfg(feature = "bench")]
+            solo_local_completion: Mutex::new(None),
+            #[cfg(test)]
+            solo_write_hook: Mutex::new(None),
+            #[cfg(test)]
+            frontier_write_fail_once: AtomicBool::new(false),
+            #[cfg(test)]
+            fdatasync_fail_once: AtomicBool::new(false),
             coalesce_ready_target,
             #[cfg(feature = "bench")]
             coalesce_ready_target_hits: AtomicU64::new(0),
@@ -4016,7 +4511,11 @@ impl WalV8ParallelIo {
             "v8 progress scan is not owned by the active durability driver"
         );
         let has_direct_completion_queue = self.direct_completions.is_some();
-        if self.completion_events.is_none() && !has_direct_completion_queue {
+        #[cfg(feature = "bench")]
+        let is_solo_direct = self.data_backend.is_solo_direct();
+        #[cfg(not(feature = "bench"))]
+        let is_solo_direct = false;
+        if self.completion_events.is_none() && !has_direct_completion_queue && !is_solo_direct {
             return Ok(if capture_monotonic_ns {
                 #[cfg(feature = "bench")]
                 {
@@ -4033,8 +4532,9 @@ impl WalV8ParallelIo {
 
         // The capacity-one token is persistent: consuming it before scanning
         // means a publisher racing after the scan leaves another token for the
-        // subsequent park.
-        if let Some(tokens) = &self.progress_tokens {
+        // subsequent park. Solo Direct consumes its local completion directly
+        // without using worker progress tokens.
+        if !is_solo_direct && let Some(tokens) = &self.progress_tokens {
             consume_progress_token_before_scan(tokens);
         }
 
@@ -4053,6 +4553,17 @@ impl WalV8ParallelIo {
                 "cursor completion seed exceeds the reusable batch capacity"
             );
             let remaining_capacity = capacity - batch.len();
+            #[cfg(feature = "bench")]
+            if is_solo_direct {
+                ensure!(
+                    remaining_capacity >= 1,
+                    "Solo DATA local completion exceeds batch capacity"
+                );
+                if let Some(completion) = self.solo_local_completion.lock().take() {
+                    self.push_direct_completion_event(completion, &mut batch)?;
+                }
+                return Ok(());
+            }
             if let Some(receiver) = &self.completion_events {
                 self.drain_completion_events(receiver, &mut batch, remaining_capacity)
             } else {
@@ -4518,6 +5029,37 @@ impl WalV8ParallelIo {
         buffer: WalV8DataBuffer,
         frame_ready_at: Option<Instant>,
     ) -> Result<()> {
+        self.publish_data_with_expected_range(
+            ticket,
+            file_offset,
+            buffer,
+            frame_ready_at,
+            #[cfg(feature = "bench")]
+            None,
+        )
+    }
+
+    fn publish_data_with_expected_range(
+        &self,
+        ticket: u64,
+        file_offset: u64,
+        buffer: WalV8DataBuffer,
+        frame_ready_at: Option<Instant>,
+        #[cfg(feature = "bench")] expected_solo_range: Option<(u64, usize)>,
+    ) -> Result<()> {
+        #[cfg(feature = "bench")]
+        if let WalV8DataBackend::SoloDirect { data_file, .. } = &self.data_backend {
+            let (expected_offset, expected_len) =
+                expected_solo_range.context("v8 Solo DATA publish requires admission range")?;
+            return self.publish_solo_data(
+                ticket,
+                file_offset,
+                buffer,
+                data_file,
+                expected_offset,
+                expected_len,
+            );
+        }
         #[cfg(feature = "bench")]
         let profile = self.profile.load();
         #[cfg(feature = "bench")]
@@ -4703,6 +5245,127 @@ impl WalV8ParallelIo {
         state.data_submit_hol = Some(hol);
     }
 
+    #[cfg(feature = "bench")]
+    fn publish_solo_data(
+        &self,
+        ticket: u64,
+        file_offset: u64,
+        mut buffer: WalV8DataBuffer,
+        data_file: &File,
+        expected_first_data_offset: u64,
+        expected_frame_buffer_bytes: usize,
+    ) -> Result<()> {
+        let write_len = buffer.len();
+        ensure!(
+            file_offset == expected_first_data_offset && write_len == expected_frame_buffer_bytes,
+            "v8 Solo DATA range ({file_offset}, {write_len}) does not match admission assignment ({expected_first_data_offset}, {expected_frame_buffer_bytes})"
+        );
+        ensure!(
+            write_len > 0
+                && write_len.is_multiple_of(WAL_V8_FRAME_LEN)
+                && file_offset.is_multiple_of(FRAME_LEN_U64),
+            "v8 Solo DATA write ({write_len} bytes at {file_offset}) is not 4 KiB aligned"
+        );
+        ensure!(
+            self.solo_local_completion.lock().is_none(),
+            "v8 Solo local completion was not consumed before next write"
+        );
+        let ticket_end = ticket.checked_add(1).context("v8 Solo ticket overflows")?;
+        let allocation_end = file_offset
+            .checked_add(u64::try_from(write_len)?)
+            .context("v8 Solo DATA allocation end overflows")?;
+        self.request_extent_preparation_through(allocation_end)?;
+
+        let (frontier_offsets, next_file_offset_before) = {
+            let submission = self.submission.lock();
+            ensure!(
+                ticket == submission.next_ticket,
+                "v8 Solo DATA ticket {ticket} does not match expected {}",
+                submission.next_ticket
+            );
+            ensure!(
+                submission.pending.is_empty() && !submission.packing,
+                "v8 Solo DATA has unexpected pending worker state"
+            );
+            ensure!(
+                ticket < self.coordinator.admitted_ticket_end(),
+                "v8 Solo DATA ticket has not been admitted"
+            );
+            let allocation_start = submission.next_file_offset.unwrap_or(file_offset);
+            let mut frontier_offsets = smallvec::SmallVec::<[u64; 1]>::new();
+            let mut cursor = allocation_start;
+            while cursor < file_offset {
+                let Some(next) = submission.registered_frontier_end(cursor)? else {
+                    break;
+                };
+                frontier_offsets.push(cursor);
+                cursor = next;
+            }
+            ensure!(
+                cursor == file_offset,
+                "v8 Solo DATA has unregistered FRONTIER gap between {cursor} and {file_offset}"
+            );
+            self.ensure_extent_prepared_through(allocation_end)?;
+            self.consume_extent_source_credit(file_offset, allocation_end)?;
+            (frontier_offsets, submission.next_file_offset)
+        };
+
+        // Issue the aligned positional write outside both coordinator and submission locks,
+        // keeping `buffer` alive across the syscall.
+        #[cfg(test)]
+        {
+            let hook = self.solo_write_hook.lock().clone();
+            write_aligned_once_with(buffer.as_mut_slice(), file_offset, |bytes, offset| {
+                if let Some(hook) = &hook
+                    && let Some(result) = hook(data_file, bytes, offset)
+                {
+                    return result;
+                }
+                data_file.write_at(bytes, offset)
+            })
+            .context("Solo DATA pwrite failed")?;
+        }
+        #[cfg(not(test))]
+        write_aligned_once(data_file, buffer.as_mut_slice(), file_offset)
+            .context("Solo DATA pwrite failed")?;
+
+        #[cfg(feature = "chaos-testing")]
+        crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_data_write");
+
+        {
+            let mut submission = self.submission.lock();
+            ensure!(
+                submission.next_ticket == ticket
+                    && submission.next_file_offset == next_file_offset_before,
+                "v8 Solo submission cursor changed concurrently during pwrite"
+            );
+            for offset in &frontier_offsets {
+                let removed = submission.frontier_offsets.remove(offset);
+                ensure!(removed, "v8 Solo FRONTIER offset disappeared");
+            }
+            submission.next_ticket = ticket_end;
+            submission.next_file_offset = Some(allocation_end);
+        }
+
+        let mut local_completion = self.solo_local_completion.lock();
+        ensure!(
+            local_completion.is_none(),
+            "v8 Solo local completion was not consumed before next write"
+        );
+        *local_completion = Some(DirectGroupWriteCompletion {
+            result: crate::wal::parallel_worker::GroupWriteResult {
+                group_id: ticket,
+                tickets: ticket..ticket_end,
+                write_count: 1,
+                write_bytes: u64::try_from(write_len)?,
+                error: None,
+            },
+            completion_observed_at: self.coordinator.capture_data_completion_time(),
+        });
+
+        Ok(())
+    }
+
     fn submit_ordered_single_frame_locked(
         &self,
         state: &mut WalV8SubmissionState,
@@ -4768,7 +5431,7 @@ impl WalV8ParallelIo {
                 data_ranges: vec![file_offset..allocation_end],
                 frontier_offsets: frontier_offsets.to_vec(),
             });
-        self.client
+        self.data_backend
             .submit_group(group)
             .context("submit v8 DATA worker group")?;
         crate::wal::data_submit_cpu::measure!(CursorUpdate, {
@@ -4838,7 +5501,7 @@ impl WalV8ParallelIo {
                 WriteGroup::new(ticket..ticket_end, writes)
             )
             .map_err(|error| anyhow::anyhow!("build v8 out-of-order DATA group: {error:?}"))?;
-            self.client
+            self.data_backend
                 .submit_group(group)
                 .context("submit out-of-order v8 DATA ticket")?;
             crate::wal::data_submit_cpu::measure!(CursorUpdate, {
@@ -5035,7 +5698,7 @@ impl WalV8ParallelIo {
                     data_ranges,
                     frontier_offsets: frontier_offsets.clone(),
                 });
-            self.client
+            self.data_backend
                 .submit_group(group)
                 .context("submit v8 DATA worker group")?;
 
@@ -5178,7 +5841,7 @@ impl Drop for WalV8CompletionReaperExitGuard {
 impl Drop for WalV8ParallelIo {
     fn drop(&mut self) {
         self.shutdown_started.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.get_mut().take()
+        if let Some(worker) = self.data_backend.take_worker_for_shutdown()
             && let Err(error) = worker.close()
         {
             log::error!("failed to close v8 WAL I/O worker: {error:#}");
@@ -5233,6 +5896,8 @@ pub(crate) struct WalV8FrameJob<'a> {
     admitted:
         Option<AdmittedWalV8Batch<'a, WalV8ParallelAdmissionGuard, WalV8PreflightReservation>>,
     assignment: WalV8BatchAssignment,
+    #[cfg(feature = "bench")]
+    expected_frame_bytes: usize,
     coordinator: WalV8ParallelCoordinator,
     ticket_resources: Arc<Mutex<BTreeMap<u64, WalV8TicketResources>>>,
     io: Arc<WalV8ParallelIo>,
@@ -5486,11 +6151,13 @@ impl WalV8FrameJob<'_> {
                 }
             }
         }
-        let write_result = self.io.publish_data(
+        let write_result = self.io.publish_data_with_expected_range(
             ticket,
             self.assignment.first_data_offset,
             data_buffer,
             frame_ready_at,
+            #[cfg(feature = "bench")]
+            Some((self.assignment.first_data_offset, self.expected_frame_bytes)),
         );
         if let Err(error) = write_result {
             self.coordinator.poison();
@@ -6103,6 +6770,12 @@ impl WalV8LeaderWriter {
             initial_ticket,
             extent_preallocator,
             WalV8ParallelIoConfig {
+                #[cfg(feature = "bench")]
+                data_backend: effective_config.data_backend,
+                #[cfg(feature = "bench")]
+                solo_direct_serial_point: effective_config.solo_direct_serial_point,
+                #[cfg(feature = "bench")]
+                frontier_mode: effective_config.frontier_mode,
                 #[cfg(feature = "bench")]
                 extent_preparation: _extent_preparation,
                 direct_completion_enabled: effective_config.direct_completion_enabled,
@@ -6722,6 +7395,21 @@ impl WalV8ParallelWriter {
         self.coordinator.progress_ring_enabled()
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) fn is_solo_direct(&self) -> bool {
+        self.io.data_backend.is_solo_direct()
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn acquire_solo_writer_lease(&self) -> Result<Option<SoloWriterLease<'_>>> {
+        self.io.data_backend.acquire_solo_lease(&self.coordinator)
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn close_solo_writer(&self) {
+        self.io.data_backend.close_solo_writer();
+    }
+
     #[cfg(test)]
     pub(crate) fn uses_cursor_direct_completion(&self) -> bool {
         self.coordinator.progress_cursor_enabled()
@@ -6908,6 +7596,11 @@ impl WalV8ParallelWriter {
         write_class: WalV8WriteClass,
     ) -> Result<WalV8PreparedBatch<'a>> {
         ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+        #[cfg(feature = "bench")]
+        ensure!(
+            !self.is_solo_direct() || write_class == WalV8WriteClass::Point,
+            "Solo DATA rejects non-Point writes before admission"
+        );
         let limits = bounded_limits(limits);
 
         WalV8PreparedBatch::preflight_with_write_class(batch, limits, write_class, |bytes| {
@@ -6952,8 +7645,14 @@ impl WalV8ParallelWriter {
     where
         F: FnOnce(),
     {
-        let job =
-            self.admit_prepared_batch_inner(prepared, commit_ts, recorded_at, after_admission)?;
+        let job = self.admit_prepared_batch_inner(
+            prepared,
+            commit_ts,
+            recorded_at,
+            #[cfg(feature = "bench")]
+            None,
+            after_admission,
+        )?;
         let assignment = job.assignment();
         let metrics = job.finish()?;
         #[cfg(feature = "bench")]
@@ -6986,7 +7685,25 @@ impl WalV8ParallelWriter {
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
     ) -> Result<WalV8FrameJob<'a>> {
-        self.admit_prepared_batch_inner(prepared, commit_ts, recorded_at, || {})
+        self.admit_prepared_batch_inner(
+            prepared,
+            commit_ts,
+            recorded_at,
+            #[cfg(feature = "bench")]
+            None,
+            || {},
+        )
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn admit_prepared_batch_with_solo_lease<'a>(
+        &self,
+        prepared: WalV8PreparedBatch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        solo_lease: Option<&mut SoloWriterLease<'_>>,
+    ) -> Result<WalV8FrameJob<'a>> {
+        self.admit_prepared_batch_inner(prepared, commit_ts, recorded_at, solo_lease, || {})
     }
 
     /// Prepare optional Point scratch before the sequencer. The return value
@@ -7039,15 +7756,68 @@ impl WalV8ParallelWriter {
         true
     }
 
+    #[cfg(feature = "bench")]
+    fn validate_solo_admission_lease(
+        &self,
+        write_class: WalV8WriteClass,
+        solo_lease: Option<&SoloWriterLease<'_>>,
+    ) -> Result<()> {
+        if !self.is_solo_direct() {
+            ensure!(
+                solo_lease.is_none(),
+                "Worker DATA backend rejects SoloWriterLease"
+            );
+            return Ok(());
+        }
+        ensure!(
+            write_class == WalV8WriteClass::Point,
+            "Solo DATA rejects non-Point writes before admission"
+        );
+        let lease = solo_lease.context("Solo DATA admission requires an active SoloWriterLease")?;
+        self.io
+            .data_backend
+            .validate_solo_lease_for_admission(lease)
+    }
+
     /// Admit a Point scratch object using ordered quota reservation and then
     /// consume its optional speculative DATA buffer.
+    #[cfg_attr(feature = "bench", allow(dead_code))]
     pub(crate) fn admit_prepared_point_batch<'a>(
         &self,
         scratch: WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
     ) -> Result<WalV8FrameJob<'a>> {
+        self.admit_prepared_point_batch_inner(
+            scratch,
+            commit_ts,
+            recorded_at,
+            #[cfg(feature = "bench")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn admit_prepared_point_batch_with_solo_lease<'a>(
+        &self,
+        scratch: WalV8PointAdmissionScratch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        solo_lease: Option<&mut SoloWriterLease<'_>>,
+    ) -> Result<WalV8FrameJob<'a>> {
+        self.admit_prepared_point_batch_inner(scratch, commit_ts, recorded_at, solo_lease)
+    }
+
+    fn admit_prepared_point_batch_inner<'a>(
+        &self,
+        scratch: WalV8PointAdmissionScratch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        #[cfg(feature = "bench")] solo_lease: Option<&mut SoloWriterLease<'_>>,
+    ) -> Result<WalV8FrameJob<'a>> {
         ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+        #[cfg(feature = "bench")]
+        self.validate_solo_admission_lease(scratch.prepared.write_class(), solo_lease.as_deref())?;
         let WalV8PointAdmissionScratch {
             prepared,
             preallocated_buffer,
@@ -7067,6 +7837,8 @@ impl WalV8ParallelWriter {
             recorded_at,
             resources,
             true,
+            #[cfg(feature = "bench")]
+            solo_lease,
             || {},
         )
     }
@@ -7101,12 +7873,15 @@ impl WalV8ParallelWriter {
         prepared: WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
+        #[cfg(feature = "bench")] solo_lease: Option<&mut SoloWriterLease<'_>>,
         after_admission: F,
     ) -> Result<WalV8FrameJob<'a>>
     where
         F: FnOnce(),
     {
         ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+        #[cfg(feature = "bench")]
+        self.validate_solo_admission_lease(prepared.write_class(), solo_lease.as_deref())?;
         let logical_bytes = u64::try_from(prepared.logical_batch_bytes())?;
         let frame_bytes = u64::try_from(prepared.frame_buffer_bytes())?;
         let resources = self.reserve_and_allocate_batch_resources(
@@ -7121,6 +7896,8 @@ impl WalV8ParallelWriter {
             recorded_at,
             resources,
             false,
+            #[cfg(feature = "bench")]
+            solo_lease,
             after_admission,
         )
     }
@@ -7145,6 +7922,7 @@ impl WalV8ParallelWriter {
         })
     }
 
+    #[cfg_attr(feature = "bench", allow(clippy::too_many_arguments))]
     fn admit_prepared_batch_with_resources<'a, F>(
         &self,
         prepared: WalV8PreparedBatch<'a>,
@@ -7152,11 +7930,16 @@ impl WalV8ParallelWriter {
         recorded_at: crate::pitr::RecordedAt,
         mut resources: WalV8AdmissionResources,
         defer_frontier_resource_registration: bool,
+        #[cfg(feature = "bench")] solo_lease: Option<&mut SoloWriterLease<'_>>,
         after_admission: F,
     ) -> Result<WalV8FrameJob<'a>>
     where
         F: FnOnce(),
     {
+        #[cfg(feature = "bench")]
+        self.validate_solo_admission_lease(prepared.write_class(), solo_lease.as_deref())?;
+        #[cfg(feature = "bench")]
+        let expected_frame_bytes = prepared.frame_buffer_bytes();
         let publisher = WalV8LeaderAdmissionPublisher {
             coordinator: &self.coordinator,
             reservation: RefCell::new(&mut resources.reservation),
@@ -7164,6 +7947,10 @@ impl WalV8ParallelWriter {
         };
         let admitted = prepared.admit_with_metadata(commit_ts, recorded_at, &publisher)?;
         let assignment = admitted.assignment();
+        #[cfg(feature = "bench")]
+        if let Some(lease) = solo_lease {
+            lease.mark_admitted(assignment.segment_ticket)?;
+        }
         let reservation = if defer_frontier_resource_registration {
             resources.reservation.take()
         } else {
@@ -7193,6 +7980,8 @@ impl WalV8ParallelWriter {
         Ok(WalV8FrameJob {
             admitted: Some(admitted),
             assignment,
+            #[cfg(feature = "bench")]
+            expected_frame_bytes,
             coordinator: self.coordinator.clone(),
             ticket_resources: Arc::clone(&self.ticket_resources),
             io: Arc::clone(&self.io),
@@ -7306,7 +8095,12 @@ impl WalV8ParallelWriter {
             let phase_sample_guard = phase_sample_id
                 .and_then(|_| profile.as_ref().cloned())
                 .map(WalV8DurabilityPhaseSampleGuard::new);
-            if !snapshot.ready_prefix.is_empty()
+            #[cfg(feature = "bench")]
+            let is_solo = self.is_solo_direct();
+            #[cfg(not(feature = "bench"))]
+            let is_solo = false;
+            if !is_solo
+                && !snapshot.ready_prefix.is_empty()
                 && snapshot.ready_prefix.len() < snapshot.admitted_ticket_count
                 && let Some(latency) = previous.last_sync_latency
             {
@@ -7422,6 +8216,10 @@ impl WalV8ParallelWriter {
             let ready = snapshot.ready_prefix;
 
             if ready.is_empty() {
+                if is_solo {
+                    self.coordinator.poison();
+                    anyhow::bail!("Solo DATA ticket could not advance ready cursor");
+                }
                 #[cfg(feature = "bench")]
                 if driver_attempt_sequence.is_some() {
                     profile
@@ -7532,6 +8330,14 @@ impl WalV8ParallelWriter {
             #[cfg(feature = "bench")]
             let phase_frontier_write_cpu_started =
                 phase_sample_id.map(|_| digest::thread_cpu_time_ns());
+            #[cfg(test)]
+            if self
+                .io
+                .frontier_write_fail_once
+                .swap(false, Ordering::AcqRel)
+            {
+                return Err(anyhow::anyhow!("injected v8 FRONTIER write failure"));
+            }
             write_aligned_once(
                 &self.frontier_file,
                 frontier_buffer.initialized_slice(0, WAL_V8_FRAME_LEN),
@@ -7564,7 +8370,20 @@ impl WalV8ParallelWriter {
             let sync_started = Instant::now();
             #[cfg(feature = "bench")]
             let phase_sync_cpu_started = phase_sample_id.map(|_| digest::thread_cpu_time_ns());
-            let sync_result = fdatasync_once(&self.sync_file);
+            let sync_result = {
+                #[cfg(test)]
+                {
+                    if self.io.fdatasync_fail_once.swap(false, Ordering::AcqRel) {
+                        Err(io::Error::other("injected v8 WAL fdatasync failure"))
+                    } else {
+                        fdatasync_once(&self.sync_file)
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    fdatasync_once(&self.sync_file)
+                }
+            };
             previous.last_sync_latency = Some(sync_started.elapsed());
             #[cfg(feature = "bench")]
             let phase_fdatasync_wall_ns =
@@ -8367,6 +9186,16 @@ fn validate_positional_write_handle(file: &File) -> io::Result<()> {
 }
 
 fn write_aligned_once(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    write_aligned_once_with(bytes, offset, |chunk, chunk_offset| {
+        file.write_at(chunk, chunk_offset)
+    })
+}
+
+fn write_aligned_once_with(
+    bytes: &[u8],
+    offset: u64,
+    mut write_at: impl FnMut(&[u8], u64) -> io::Result<usize>,
+) -> io::Result<()> {
     if bytes.is_empty()
         || !bytes.len().is_multiple_of(WAL_V8_FRAME_LEN)
         || !offset.is_multiple_of(FRAME_LEN_U64)
@@ -8378,7 +9207,7 @@ fn write_aligned_once(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> 
     }
 
     loop {
-        match file.write_at(bytes, offset) {
+        match write_at(bytes, offset) {
             Ok(written) if written == bytes.len() => return Ok(()),
             Ok(written) => {
                 return Err(io::Error::new(
@@ -12604,6 +13433,1045 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "bench")]
+    #[test]
+    fn solo_backend_validates_open_and_serializes_ownership() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("solo.wal");
+        let buffered = File::create(&path)?;
+        let direct_file = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)?;
+        let direct = WalV8FrontierWriteMode::Direct;
+
+        for (file, serial, cursor, frontier, expected_err) in [
+            (
+                direct_file.try_clone()?,
+                false,
+                true,
+                direct,
+                "serial Point",
+            ),
+            (
+                direct_file.try_clone()?,
+                true,
+                false,
+                direct,
+                "Cursor progress",
+            ),
+            (
+                direct_file.try_clone()?,
+                true,
+                true,
+                WalV8FrontierWriteMode::Buffered,
+                "direct FRONTIER",
+            ),
+            (buffered, true, true, direct, "O_DIRECT"),
+        ] {
+            let err = match WalV8DataBackend::open_solo(file, serial, cursor, frontier) {
+                Ok(_) => anyhow::bail!("expected open_solo to reject invalid config"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains(expected_err),
+                "expected error containing {expected_err:?}, got: {err:#}"
+            );
+        }
+
+        let WalV8DataBackend::SoloDirect {
+            data_file,
+            ownership,
+        } = WalV8DataBackend::open_solo(direct_file, true, true, direct)?
+        else {
+            unreachable!("open_solo returned a Worker backend");
+        };
+        assert!(is_o_direct_file(&data_file)?);
+        ownership.acquire()?;
+        thread::scope(|scope| {
+            scope.spawn(|| assert!(ownership.acquire().is_err()));
+        });
+        ownership.release()?;
+        assert!(ownership.release().is_err());
+        ownership.acquire()?;
+        ownership.begin_close();
+        assert!(ownership.acquire().is_err());
+        assert_eq!(ownership.state_for_test(), SoloWriterState::ClosingWriter);
+        ownership.poison();
+        assert_eq!(ownership.state_for_test(), SoloWriterState::PoisonedWriter);
+        ownership.release()?;
+        assert!(ownership.acquire().is_err());
+        assert_eq!(ownership.state_for_test(), SoloWriterState::Poisoned);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    fn wait_for_solo_state(
+        ownership: &SoloWriterOwnership,
+        expected: SoloWriterState,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        let deadline = std::time::Instant::now() + timeout;
+        while ownership.state_for_test() != expected {
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for SoloWriterState::{expected:?}, current={:?}",
+                ownership.state_for_test()
+            );
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn solo_writer_ownership_acquire_close_race() -> Result<()> {
+        let (coordinator, _tokens) = cursor_completion_coordinator()?;
+        for _ in 0..64 {
+            let ownership = SoloWriterOwnership::default();
+            let barrier = std::sync::Barrier::new(2);
+            let lease_result = thread::scope(|scope| {
+                let acquire_handle = scope.spawn(|| {
+                    barrier.wait();
+                    ownership.acquire_lease(&coordinator)
+                });
+                let close_handle = scope.spawn(|| {
+                    barrier.wait();
+                    ownership.begin_close();
+                });
+                close_handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("close thread panicked"))?;
+                acquire_handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("acquire thread panicked"))
+            })?;
+
+            match lease_result {
+                Ok(lease) => {
+                    assert_eq!(ownership.state_for_test(), SoloWriterState::ClosingWriter);
+                    drop(lease);
+                    assert_eq!(ownership.state_for_test(), SoloWriterState::Closing);
+                }
+                Err(_) => {
+                    assert_eq!(ownership.state_for_test(), SoloWriterState::Closing);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn solo_writer_lease_lifecycle_and_close_wakeup() -> Result<()> {
+        let timeout = std::time::Duration::from_secs(2);
+
+        // 1. Unadmitted drop releases cleanly without poisoning.
+        {
+            let (coordinator, _tokens) = cursor_completion_coordinator()?;
+            let ownership = SoloWriterOwnership::default();
+            let lease = ownership.acquire_lease(&coordinator)?;
+            assert_eq!(ownership.state_for_test(), SoloWriterState::Writing);
+            drop(lease);
+            assert_eq!(ownership.state_for_test(), SoloWriterState::Idle);
+            assert!(!coordinator.is_poisoned());
+        }
+
+        // 2. mark_durable rejects unadmitted and un-covered tickets; admitted drop poisons both.
+        {
+            let (coordinator, _tokens) = cursor_completion_coordinator()?;
+            let ownership = SoloWriterOwnership::default();
+            let mut lease = ownership.acquire_lease(&coordinator)?;
+            assert!(lease.mark_durable().is_err());
+            lease.mark_admitted(0)?;
+            assert!(lease.mark_admitted(1).is_err());
+            assert!(lease.mark_durable().is_err());
+            drop(lease);
+            assert!(coordinator.is_poisoned());
+            assert_eq!(ownership.state_for_test(), SoloWriterState::Poisoned);
+            assert!(ownership.acquire_lease(&coordinator).is_err());
+        }
+
+        // 3. Close waits on Condvar for active unadmitted lease, then sees Closing.
+        {
+            let (coordinator, _tokens) = cursor_completion_coordinator()?;
+            let ownership = SoloWriterOwnership::default();
+            let lease = ownership.acquire_lease(&coordinator)?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::scope(|scope| -> Result<()> {
+                let closer = scope.spawn(|| {
+                    tx.send(()).expect("signal close start");
+                    ownership.close_and_wait();
+                });
+                let wait_result = rx
+                    .recv_timeout(timeout)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| {
+                        wait_for_solo_state(&ownership, SoloWriterState::ClosingWriter, timeout)
+                    });
+                drop(lease);
+                let join_result = closer
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("close thread panicked"));
+                wait_result?;
+                join_result
+            })?;
+            assert_eq!(ownership.state_for_test(), SoloWriterState::Closing);
+            assert!(!coordinator.is_poisoned());
+        }
+
+        // 4. Close waits on Condvar when ClosingWriter unwinds an admitted-not-durable lease.
+        {
+            let (coordinator, _tokens) = cursor_completion_coordinator()?;
+            let ownership = SoloWriterOwnership::default();
+            let mut lease = ownership.acquire_lease(&coordinator)?;
+            lease.mark_admitted(0)?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::scope(|scope| -> Result<()> {
+                let closer = scope.spawn(|| {
+                    tx.send(()).expect("signal close start");
+                    ownership.close_and_wait();
+                });
+                let wait_result = rx
+                    .recv_timeout(timeout)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| {
+                        wait_for_solo_state(&ownership, SoloWriterState::ClosingWriter, timeout)
+                    });
+                drop(lease);
+                let join_result = closer
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("close thread panicked"));
+                wait_result?;
+                join_result
+            })?;
+            assert_eq!(ownership.state_for_test(), SoloWriterState::Poisoned);
+            assert!(coordinator.is_poisoned());
+        }
+
+        // 5. PoisonedWriter stays Poisoned and wakes waiting close.
+        {
+            let (coordinator, _tokens) = cursor_completion_coordinator()?;
+            let ownership = SoloWriterOwnership::default();
+            let lease = ownership.acquire_lease(&coordinator)?;
+            ownership.poison();
+            assert_eq!(ownership.state_for_test(), SoloWriterState::PoisonedWriter);
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::scope(|scope| -> Result<()> {
+                let closer = scope.spawn(|| {
+                    tx.send(()).expect("signal close start");
+                    ownership.close_and_wait();
+                });
+                let recv_result = rx.recv_timeout(timeout).map_err(anyhow::Error::from);
+                drop(lease);
+                let join_result = closer
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("close thread panicked"));
+                recv_result?;
+                join_result
+            })?;
+            assert_eq!(ownership.state_for_test(), SoloWriterState::Poisoned);
+        }
+
+        // 6. Pre-poisoned coordinator prevents acquiring a lease and poisons ownership.
+        {
+            let (coordinator, _tokens) = cursor_completion_coordinator()?;
+            let ownership = SoloWriterOwnership::default();
+            coordinator.poison();
+            assert!(ownership.acquire_lease(&coordinator).is_err());
+            assert_eq!(ownership.state_for_test(), SoloWriterState::Poisoned);
+        }
+
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn solo_parallel_writer_enforces_lease_and_rejects_batch_without_poison() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("solo-writer.wal");
+        let installed = install_empty(&path, header())?;
+        let mut writer = open_parallel_with_direct_completion(
+            &path,
+            &installed,
+            WalV8ProgressMode::Cursor,
+            None,
+        )?;
+        let direct_file = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)?;
+        let solo_backend =
+            WalV8DataBackend::open_solo(direct_file, true, true, WalV8FrontierWriteMode::Direct)?;
+        let io = Arc::get_mut(&mut writer.io)
+            .context("expected unique WalV8ParallelIo reference in test")?;
+        if let Some(worker) = io.data_backend.take_worker_for_shutdown() {
+            worker.close()?;
+        }
+        io.data_backend = solo_backend;
+        assert!(writer.is_solo_direct());
+
+        // Batch preflight is rejected before admission without poisoning.
+        let batch_input = batch(10);
+        assert!(
+            writer
+                .preflight_batch_with_write_class(
+                    &batch_input,
+                    LIVE_WAL_V5_LIMITS,
+                    WalV8WriteClass::Batch,
+                )
+                .is_err()
+        );
+        assert!(!writer.is_poisoned());
+
+        // Admission without a lease is rejected before ticket allocation without poisoning.
+        let point_prepared = writer.preflight_batch_with_write_class(
+            &batch_input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        assert!(
+            writer
+                .admit_prepared_point_batch(
+                    WalV8PointAdmissionScratch::new(point_prepared),
+                    10,
+                    batch_input.recorded_at,
+                )
+                .is_err()
+        );
+        assert_eq!(writer.admitted_ticket_end(), 0);
+        assert!(!writer.is_poisoned());
+
+        let point_prepared = writer.preflight_batch_with_write_class(
+            &batch_input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        assert!(
+            writer
+                .admit_prepared_batch(point_prepared, 10, batch_input.recorded_at)
+                .is_err()
+        );
+        assert_eq!(writer.admitted_ticket_end(), 0);
+        assert!(!writer.is_poisoned());
+
+        // A lease from a different segment is rejected before ticket allocation without poisoning.
+        let other_ownership = SoloWriterOwnership::default();
+        let mut foreign_lease = other_ownership.acquire_lease(&writer.coordinator)?;
+        let point_prepared = writer.preflight_batch_with_write_class(
+            &batch_input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        assert!(
+            writer
+                .admit_prepared_point_batch_with_solo_lease(
+                    WalV8PointAdmissionScratch::new(point_prepared),
+                    10,
+                    batch_input.recorded_at,
+                    Some(&mut foreign_lease),
+                )
+                .is_err()
+        );
+        drop(foreign_lease);
+        assert_eq!(writer.admitted_ticket_end(), 0);
+        assert!(!writer.is_poisoned());
+
+        // Overlapping writer is rejected before admission without poisoning, and unadmitted drop
+        // leaves the segment healthy.
+        let lease = writer
+            .acquire_solo_writer_lease()?
+            .context("expected SoloWriterLease")?;
+        assert!(writer.acquire_solo_writer_lease().is_err());
+        assert!(!writer.is_poisoned());
+        drop(lease);
+
+        // Valid lease admits once, rejects reuse, rejects mark_durable before durability, and
+        // poisons coordinator + ownership when dropped after admission without durability.
+        let mut lease = writer
+            .acquire_solo_writer_lease()?
+            .context("expected SoloWriterLease")?;
+        let prepared = writer.preflight_batch_with_write_class(
+            &batch_input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job = writer.admit_prepared_point_batch_with_solo_lease(
+            WalV8PointAdmissionScratch::new(prepared),
+            10,
+            batch_input.recorded_at,
+            Some(&mut lease),
+        )?;
+        assert_eq!(job.assignment().segment_ticket, 0);
+        assert_eq!(writer.admitted_ticket_end(), 1);
+        assert!(lease.mark_durable().is_err());
+
+        let reuse_prepared = writer.preflight_batch_with_write_class(
+            &batch_input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        assert!(
+            writer
+                .admit_prepared_point_batch_with_solo_lease(
+                    WalV8PointAdmissionScratch::new(reuse_prepared),
+                    11,
+                    batch_input.recorded_at,
+                    Some(&mut lease),
+                )
+                .is_err()
+        );
+        assert_eq!(writer.admitted_ticket_end(), 1);
+
+        drop(job);
+        drop(lease);
+        assert!(writer.is_poisoned());
+        assert!(writer.acquire_solo_writer_lease().is_err());
+
+        // PoisonedWriter must reject new admission even with an Unadmitted lease.
+        let (poison_coord, _tokens) = cursor_completion_coordinator()?;
+        let poison_ownership = SoloWriterOwnership::default();
+        let poisoned_lease = poison_ownership.acquire_lease(&poison_coord)?;
+        poison_ownership.poison();
+        assert_eq!(
+            poison_ownership.state_for_test(),
+            SoloWriterState::PoisonedWriter
+        );
+        assert!(
+            poison_ownership
+                .validate_lease_for_admission(&poisoned_lease)
+                .is_err()
+        );
+        drop(poisoned_lease);
+        assert_eq!(poison_ownership.state_for_test(), SoloWriterState::Poisoned);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_backend_rejects_foreign_solo_lease_before_admission() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("worker-foreign-lease.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = open_parallel_with_direct_completion(
+            &path,
+            &installed,
+            WalV8ProgressMode::Cursor,
+            None,
+        )?;
+        assert!(!writer.is_solo_direct());
+
+        let (foreign_coord, _tokens) = cursor_completion_coordinator()?;
+        let foreign_ownership = SoloWriterOwnership::default();
+        let mut foreign_lease = foreign_ownership.acquire_lease(&foreign_coord)?;
+
+        let batch_input = batch(10);
+        let point_prepared = writer.preflight_batch_with_write_class(
+            &batch_input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        assert!(
+            writer
+                .admit_prepared_point_batch_with_solo_lease(
+                    WalV8PointAdmissionScratch::new(point_prepared),
+                    10,
+                    batch_input.recorded_at,
+                    Some(&mut foreign_lease),
+                )
+                .is_err()
+        );
+        assert_eq!(writer.admitted_ticket_end(), 0);
+        assert!(!writer.is_poisoned());
+
+        let batch_prepared = writer.preflight_batch_with_write_class(
+            &batch_input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Batch,
+        )?;
+        assert!(
+            writer
+                .admit_prepared_batch_with_solo_lease(
+                    batch_prepared,
+                    11,
+                    batch_input.recorded_at,
+                    Some(&mut foreign_lease),
+                )
+                .is_err()
+        );
+        assert_eq!(writer.admitted_ticket_end(), 0);
+        assert!(!writer.is_poisoned());
+
+        drop(foreign_lease);
+        assert!(!foreign_coord.is_poisoned());
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn solo_real_open_skips_worker_inherits_rotation_and_closes_without_blocking_locks()
+    -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+
+        let solo_requested = WalV8RequestedConfig {
+            data_backend: WalV8DataBackendKind::SoloDirect,
+            solo_direct_serial_point: true,
+            ..WalV8RequestedConfig::candidate()
+        };
+
+        // 1. Real SoloDirect open on O_DIRECT handle skips Worker, GroupSlot, completion queues,
+        //    and reaper thread.
+        let path1 = dir.path().join("solo-seg1.wal");
+        let installed1 = install_empty(&path1, header())?;
+        let direct_file1 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path1)?;
+        let writer1 = open_writer(&path1, &installed1)?
+            .into_parallel_with_worker_file_and_config(direct_file1, solo_requested)?;
+        assert!(writer1.is_solo_direct());
+        assert_eq!(
+            writer1.effective_config().data_backend,
+            WalV8DataBackendKind::SoloDirect
+        );
+        assert!(writer1.io.completion_events.is_none());
+        assert!(writer1.io.direct_completions.is_none());
+        assert!(writer1.io.completion_thread.lock().is_none());
+
+        // 2. Invalid SoloDirect configs are rejected at real open.
+        for (bad_requested, use_buffered) in [
+            (
+                WalV8RequestedConfig {
+                    solo_direct_serial_point: false,
+                    ..solo_requested
+                },
+                false,
+            ),
+            (
+                WalV8RequestedConfig {
+                    progress_mode: WalV8ProgressMode::Eager,
+                    direct_completion_enabled: false,
+                    coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+                    ..solo_requested
+                },
+                false,
+            ),
+            (
+                WalV8RequestedConfig {
+                    frontier_mode: WalV8FrontierWriteMode::Buffered,
+                    ..solo_requested
+                },
+                false,
+            ),
+            (solo_requested, true),
+        ] {
+            let bad_path = dir.path().join("solo-bad.wal");
+            let bad_installed = install_empty(&bad_path, header())?;
+            let handle = if use_buffered {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&bad_path)?
+            } else {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_DIRECT)
+                    .open(&bad_path)?
+            };
+            assert!(
+                open_writer(&bad_path, &bad_installed)?
+                    .into_parallel_with_worker_file_and_config(handle, bad_requested)
+                    .is_err()
+            );
+        }
+
+        // 3. Rotated successor segment inherits and re-validates SoloDirect config.
+        let path2 = dir.path().join("solo-seg2.wal");
+        let installed2 = install_empty(&path2, header())?;
+        let direct_file2 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path2)?;
+        let writer2 = open_writer(&path2, &installed2)?
+            .into_parallel_with_worker_file_and_config(direct_file2, solo_requested)?;
+        assert!(writer2.is_solo_direct());
+        assert!(writer2.io.completion_events.is_none());
+        assert!(writer2.io.direct_completions.is_none());
+        assert!(writer2.io.completion_thread.lock().is_none());
+
+        // 4. Close does not hold locks blocking writer completion while waiting on close_cv.
+        let lease = writer1
+            .acquire_solo_writer_lease()?
+            .context("expected SoloWriterLease")?;
+        let ownership = match &writer1.io.data_backend {
+            WalV8DataBackend::SoloDirect { ownership, .. } => ownership,
+            WalV8DataBackend::Worker { .. } => unreachable!("expected SoloDirect backend"),
+        };
+        let timeout = std::time::Duration::from_secs(2);
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::scope(|scope| -> Result<()> {
+            let closer = scope.spawn(|| {
+                tx.send(()).expect("signal close start");
+                writer1.close_solo_writer();
+            });
+            let wait_result = rx
+                .recv_timeout(timeout)
+                .map_err(anyhow::Error::from)
+                .and_then(|()| {
+                    wait_for_solo_state(ownership, SoloWriterState::ClosingWriter, timeout)?;
+                    // Verify writer locks needed for DATA/FRONTIER/durable publication remain
+                    // uncontended while close is waiting on close_cv.
+                    drop(writer1.io.submission.lock());
+                    drop(writer1.frontier.lock());
+                    drop(writer1.ticket_resources.lock());
+                    let _ = writer1.coordinator.durable_ticket_end();
+                    Ok(())
+                });
+            drop(lease);
+            let join_result = closer
+                .join()
+                .map_err(|_| anyhow::anyhow!("close thread panicked"));
+            wait_result?;
+            join_result
+        })?;
+        assert_eq!(ownership.state_for_test(), SoloWriterState::Closing);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn solo_direct_point_writes_advance_durability_close_and_recover() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("solo-e2e.wal");
+        let hdr = header();
+        let installed = install_empty(&path, hdr)?;
+        let solo_requested = WalV8RequestedConfig {
+            data_backend: WalV8DataBackendKind::SoloDirect,
+            solo_direct_serial_point: true,
+            ..WalV8RequestedConfig::candidate()
+        };
+        let direct_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)?;
+        let writer = open_writer(&path, &installed)?
+            .into_parallel_with_worker_file_and_config(direct_file, solo_requested)?;
+        assert!(writer.is_solo_direct());
+
+        let batches = [batch(10), batch(20), batch(30)];
+        for (expected_ticket, input) in batches.iter().enumerate() {
+            let expected_ticket = u64::try_from(expected_ticket)?;
+            let mut lease = writer
+                .acquire_solo_writer_lease()?
+                .context("expected SoloWriterLease")?;
+            let prepared = writer.preflight_batch_with_write_class(
+                input,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = writer.admit_prepared_point_batch_with_solo_lease(
+                WalV8PointAdmissionScratch::new(prepared),
+                input.commit_ts,
+                input.recorded_at,
+                Some(&mut lease),
+            )?;
+            let ticket = job.assignment().segment_ticket;
+            assert_eq!(ticket, expected_ticket);
+            job.finish()?;
+            writer.wait_durable(ticket)?;
+            lease.mark_durable()?;
+            drop(lease);
+            assert!(writer.io.solo_local_completion.lock().is_none());
+        }
+
+        assert_eq!(writer.io.submission.lock().next_ticket, 3);
+        assert_eq!(writer.coordinator.durable_ticket_end(), 3);
+        writer.close_solo_writer();
+        let (_, boundary) = writer.active_boundaries()?;
+        drop(writer);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary],
+            hdr.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(recovered.active_boundary.ticket_end, 3);
+        assert_eq!(replayed_batches(&path, &recovered)?, batches);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    fn open_solo_test_writer(
+        path: &Path,
+        installed: &WalV8InstalledRecovery,
+    ) -> Result<WalV8ParallelWriter> {
+        let solo_requested = WalV8RequestedConfig {
+            data_backend: WalV8DataBackendKind::SoloDirect,
+            solo_direct_serial_point: true,
+            ..WalV8RequestedConfig::candidate()
+        };
+        let direct_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)?;
+        open_writer(path, installed)?
+            .into_parallel_with_worker_file_and_config(direct_file, solo_requested)
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn solo_direct_fault_injection_and_range_validation() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+
+        // 1. Range mismatch and non-empty completion slot are rejected before pwrite on an admitted
+        //    ticket.
+        {
+            let dir = tempfile::tempdir_in(&parent)?;
+            let path = dir.path().join("solo-range-mismatch.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = open_solo_test_writer(&path, &installed)?;
+            let pwrite_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let pwrite_calls_hook = Arc::clone(&pwrite_calls);
+            *writer.io.solo_write_hook.lock() = Some(Arc::new(move |_, _, _| {
+                pwrite_calls_hook.fetch_add(1, Ordering::Relaxed);
+                None
+            }));
+
+            let b = batch(10);
+            let mut lease = writer
+                .acquire_solo_writer_lease()?
+                .context("expected SoloWriterLease")?;
+            let prepared = writer.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = writer.admit_prepared_point_batch_with_solo_lease(
+                WalV8PointAdmissionScratch::new(prepared),
+                10,
+                b.recorded_at,
+                Some(&mut lease),
+            )?;
+            let assignment = job.assignment();
+            let mut buf = WalV8DataBuffer(DirectBuf::new(WAL_V8_FRAME_LEN));
+            buf.set_len(WAL_V8_FRAME_LEN);
+            let err = writer
+                .io
+                .publish_data_with_expected_range(
+                    assignment.segment_ticket,
+                    assignment.first_data_offset,
+                    buf,
+                    None,
+                    Some((
+                        assignment.first_data_offset + FRAME_LEN_U64,
+                        WAL_V8_FRAME_LEN,
+                    )),
+                )
+                .expect_err("range mismatch must fail");
+            assert!(
+                err.to_string()
+                    .contains("does not match admission assignment"),
+                "unexpected error: {err:#}"
+            );
+            assert_eq!(pwrite_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(writer.io.submission.lock().next_ticket, 0);
+            drop(job);
+            drop(lease);
+        }
+        {
+            let dir = tempfile::tempdir_in(&parent)?;
+            let path = dir.path().join("solo-slot-nonempty.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = open_solo_test_writer(&path, &installed)?;
+            let pwrite_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let pwrite_calls_hook = Arc::clone(&pwrite_calls);
+            *writer.io.solo_write_hook.lock() = Some(Arc::new(move |_, _, _| {
+                pwrite_calls_hook.fetch_add(1, Ordering::Relaxed);
+                None
+            }));
+
+            let b = batch(10);
+            let mut lease = writer
+                .acquire_solo_writer_lease()?
+                .context("expected SoloWriterLease")?;
+            let prepared = writer.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = writer.admit_prepared_point_batch_with_solo_lease(
+                WalV8PointAdmissionScratch::new(prepared),
+                10,
+                b.recorded_at,
+                Some(&mut lease),
+            )?;
+            let assignment = job.assignment();
+            *writer.io.solo_local_completion.lock() = Some(DirectGroupWriteCompletion {
+                result: crate::wal::parallel_worker::GroupWriteResult {
+                    group_id: 0,
+                    tickets: 0..1,
+                    write_count: 1,
+                    write_bytes: WAL_V8_FRAME_LEN as u64,
+                    error: None,
+                },
+                completion_observed_at: None,
+            });
+            let mut buf = WalV8DataBuffer(DirectBuf::new(WAL_V8_FRAME_LEN));
+            buf.set_len(WAL_V8_FRAME_LEN);
+            let err = writer
+                .io
+                .publish_data_with_expected_range(
+                    assignment.segment_ticket,
+                    assignment.first_data_offset,
+                    buf,
+                    None,
+                    Some((assignment.first_data_offset, WAL_V8_FRAME_LEN)),
+                )
+                .expect_err("non-empty completion slot must fail");
+            assert!(
+                err.to_string()
+                    .contains("Solo local completion was not consumed before next write"),
+                "unexpected error: {err:#}"
+            );
+            assert_eq!(pwrite_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(writer.io.submission.lock().next_ticket, 0);
+            drop(job);
+            drop(lease);
+        }
+
+        // 2. Short write (exercising write_aligned_once exact byte count check) leaves submission
+        //    cursor unadvanced, no completion staged, and poisons.
+        {
+            let dir = tempfile::tempdir_in(&parent)?;
+            let path = dir.path().join("solo-short-write.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = open_solo_test_writer(&path, &installed)?;
+            *writer.io.solo_write_hook.lock() =
+                Some(Arc::new(|_, bytes, _| Some(Ok(bytes.len() / 2))));
+            let b = batch(10);
+            let mut lease = writer
+                .acquire_solo_writer_lease()?
+                .context("expected SoloWriterLease")?;
+            let prepared = writer.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = writer.admit_prepared_point_batch_with_solo_lease(
+                WalV8PointAdmissionScratch::new(prepared),
+                10,
+                b.recorded_at,
+                Some(&mut lease),
+            )?;
+            let err = job.finish().expect_err("short write must fail");
+            assert!(
+                format!("{err:#}").contains("short v8 positional write"),
+                "unexpected error: {err:#}"
+            );
+            assert_eq!(writer.io.submission.lock().next_ticket, 0);
+            assert!(writer.io.solo_local_completion.lock().is_none());
+            drop(lease);
+            assert!(writer.is_poisoned());
+            assert_eq!(writer.coordinator.durable_ticket_end(), 0);
+        }
+
+        // 3. DATA EIO poisons and does not advance durable boundary.
+        {
+            let dir = tempfile::tempdir_in(&parent)?;
+            let path = dir.path().join("solo-eio.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = open_solo_test_writer(&path, &installed)?;
+            *writer.io.solo_write_hook.lock() = Some(Arc::new(|_, _, _| {
+                Some(Err(io::Error::other("injected Solo DATA EIO")))
+            }));
+            let b = batch(10);
+            let mut lease = writer
+                .acquire_solo_writer_lease()?
+                .context("expected SoloWriterLease")?;
+            let prepared = writer.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = writer.admit_prepared_point_batch_with_solo_lease(
+                WalV8PointAdmissionScratch::new(prepared),
+                10,
+                b.recorded_at,
+                Some(&mut lease),
+            )?;
+            assert!(job.finish().is_err());
+            drop(lease);
+            assert!(writer.is_poisoned());
+            assert_eq!(writer.coordinator.durable_ticket_end(), 0);
+        }
+
+        // 4. Completion rejection (both error-bearing completion and out-of-range ticket in
+        //    coordinator.advance_and_snapshot) does not advance durable boundary and poisons.
+        for mismatched_ticket in [false, true] {
+            let dir = tempfile::tempdir_in(&parent)?;
+            let path = dir.path().join("solo-completion-reject.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = open_solo_test_writer(&path, &installed)?;
+            let b = batch(10);
+            let mut lease = writer
+                .acquire_solo_writer_lease()?
+                .context("expected SoloWriterLease")?;
+            let prepared = writer.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = writer.admit_prepared_point_batch_with_solo_lease(
+                WalV8PointAdmissionScratch::new(prepared),
+                10,
+                b.recorded_at,
+                Some(&mut lease),
+            )?;
+            let ticket = job.assignment().segment_ticket;
+            job.finish()?;
+            *writer.io.solo_local_completion.lock() = Some(DirectGroupWriteCompletion {
+                result: crate::wal::parallel_worker::GroupWriteResult {
+                    group_id: ticket,
+                    tickets: if mismatched_ticket {
+                        ticket + 1..ticket + 2
+                    } else {
+                        ticket..ticket + 1
+                    },
+                    write_count: 1,
+                    write_bytes: WAL_V8_FRAME_LEN as u64,
+                    error: if mismatched_ticket {
+                        None
+                    } else {
+                        Some("injected completion rejection".to_owned())
+                    },
+                },
+                completion_observed_at: None,
+            });
+            assert!(writer.wait_durable(ticket).is_err());
+            assert!(lease.mark_durable().is_err());
+            drop(lease);
+            assert!(writer.is_poisoned());
+            assert_eq!(writer.coordinator.durable_ticket_end(), 0);
+        }
+
+        // 5. FRONTIER write failure and fdatasync failure poison and never ACK.
+        for fail_frontier in [true, false] {
+            let dir = tempfile::tempdir_in(&parent)?;
+            let path = dir.path().join("solo-frontier-sync-fail.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = open_solo_test_writer(&path, &installed)?;
+            let b = batch(10);
+            let mut lease = writer
+                .acquire_solo_writer_lease()?
+                .context("expected SoloWriterLease")?;
+            let prepared = writer.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = writer.admit_prepared_point_batch_with_solo_lease(
+                WalV8PointAdmissionScratch::new(prepared),
+                10,
+                b.recorded_at,
+                Some(&mut lease),
+            )?;
+            let ticket = job.assignment().segment_ticket;
+            job.finish()?;
+            if fail_frontier {
+                writer
+                    .io
+                    .frontier_write_fail_once
+                    .store(true, Ordering::Release);
+            } else {
+                writer.io.fdatasync_fail_once.store(true, Ordering::Release);
+            }
+            assert!(writer.wait_durable(ticket).is_err());
+            assert!(lease.mark_durable().is_err());
+            drop(lease);
+            assert!(writer.is_poisoned());
+            assert_eq!(writer.coordinator.durable_ticket_end(), 0);
+        }
+
+        // 6. Crash after DATA (before FRONTIER) does not recover uncommitted ticket.
+        {
+            let dir = tempfile::tempdir_in(&parent)?;
+            let path = dir.path().join("solo-crash-after-data.wal");
+            let hdr = header();
+            let installed = install_empty(&path, hdr)?;
+            let writer = open_solo_test_writer(&path, &installed)?;
+
+            let durable_batch = batch(10);
+            let mut lease = writer
+                .acquire_solo_writer_lease()?
+                .context("expected SoloWriterLease")?;
+            let prepared = writer.preflight_batch_with_write_class(
+                &durable_batch,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = writer.admit_prepared_point_batch_with_solo_lease(
+                WalV8PointAdmissionScratch::new(prepared),
+                10,
+                durable_batch.recorded_at,
+                Some(&mut lease),
+            )?;
+            let ticket = job.assignment().segment_ticket;
+            job.finish()?;
+            writer.wait_durable(ticket)?;
+            lease.mark_durable()?;
+            drop(lease);
+            let (_, boundary) = writer.active_boundaries()?;
+
+            let uncommitted_batch = batch(20);
+            let mut lease2 = writer
+                .acquire_solo_writer_lease()?
+                .context("expected SoloWriterLease")?;
+            let prepared2 = writer.preflight_batch_with_write_class(
+                &uncommitted_batch,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job2 = writer.admit_prepared_point_batch_with_solo_lease(
+                WalV8PointAdmissionScratch::new(prepared2),
+                20,
+                uncommitted_batch.recorded_at,
+                Some(&mut lease2),
+            )?;
+            job2.finish()?;
+            // Drop lease2 and writer without wait_durable (crash after DATA pwrite).
+            drop(lease2);
+            drop(writer);
+
+            let recovered = super::super::install::recover_and_install_active(
+                &path,
+                &[boundary],
+                hdr.predecessor,
+                LIVE_WAL_V5_LIMITS,
+                MAX_WAL_FILE_SIZE,
+            )?;
+            assert_eq!(recovered.active_boundary.ticket_end, 1);
+            assert_eq!(replayed_batches(&path, &recovered)?, [durable_batch]);
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn ordered_single_frame_validates_entire_frontier_gap_before_submit() -> Result<()> {
         for (missing_offset, close_worker) in [(false, false), (true, false), (false, true)] {
@@ -12653,7 +14521,7 @@ mod tests {
                 (gap_start, offset, state.frontier_offsets.clone())
             };
             let worker = if close_worker {
-                writer.io.worker.lock().take()
+                writer.io.data_backend.take_worker_for_test()
             } else {
                 None
             };
@@ -13217,13 +15085,7 @@ mod tests {
                 }
             }
 
-            let active_groups = writer
-                .io
-                .worker
-                .lock()
-                .as_ref()
-                .context("direct completion worker was already removed")?
-                .active_group_count_for_test();
+            let active_groups = writer.io.data_backend.active_group_count_for_test()?;
             assert_eq!(
                 active_groups, GROUP_LIMIT,
                 "the test must fill every Worker GroupSlot before blocking the next producer"
@@ -13339,9 +15201,8 @@ mod tests {
 
             let worker = writer
                 .io
-                .worker
-                .lock()
-                .take()
+                .data_backend
+                .take_worker_for_test()
                 .context("direct completion worker was already removed")?;
             // Joining a failed or stopped worker must complete after it has
             // closed GroupSlots and released permits for queued commands.

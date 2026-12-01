@@ -4650,11 +4650,61 @@ impl MemTable {
     /// Admit a preflighted v8 batch with sequencer-allocated metadata. The
     /// returned producer job must be finished after releasing the MVCC
     /// sequencer, before waiting for the ticket's durability.
+    #[cfg(feature = "bench")]
+    pub(crate) fn acquire_v8_solo_writer_lease(
+        &self,
+    ) -> Result<Option<crate::wal::v8::leader::SoloWriterLease<'_>>> {
+        let Some(wal) = &self.wal else {
+            return Ok(None);
+        };
+        wal.acquire_v8_solo_writer_lease()
+    }
+
     pub(crate) fn admit_prepared_v8_pitr_wal_batch_only<'a>(
         &self,
         prepared: crate::wal::v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
+    ) -> Result<(
+        Option<u64>,
+        Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
+    )> {
+        self.admit_prepared_v8_pitr_wal_batch_only_inner(
+            prepared,
+            commit_ts,
+            recorded_at,
+            #[cfg(feature = "bench")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn admit_prepared_v8_pitr_wal_batch_only_with_solo_lease<'a>(
+        &self,
+        prepared: crate::wal::v8::leader::WalV8PreparedBatch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        solo_lease: Option<&mut crate::wal::v8::leader::SoloWriterLease<'_>>,
+    ) -> Result<(
+        Option<u64>,
+        Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
+    )> {
+        self.admit_prepared_v8_pitr_wal_batch_only_inner(
+            prepared,
+            commit_ts,
+            recorded_at,
+            solo_lease,
+        )
+    }
+
+    fn admit_prepared_v8_pitr_wal_batch_only_inner<'a>(
+        &self,
+        prepared: crate::wal::v8::leader::WalV8PreparedBatch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        #[cfg(feature = "bench")] solo_lease: Option<
+            &mut crate::wal::v8::leader::SoloWriterLease<'_>,
+        >,
     ) -> Result<(
         Option<u64>,
         Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
@@ -4667,6 +4717,14 @@ impl MemTable {
             wal.is_v8() && wal.is_parallel(),
             "prepared v8 batch requires a Parallel v8 WAL"
         );
+        #[cfg(feature = "bench")]
+        let (ticket, frame_job) = wal.admit_v8_prepared_parallel_batch_with_solo_lease(
+            prepared,
+            commit_ts,
+            recorded_at,
+            solo_lease,
+        )?;
+        #[cfg(not(feature = "bench"))]
         let (ticket, frame_job) =
             wal.admit_v8_prepared_parallel_batch(prepared, commit_ts, recorded_at)?;
         self.last_ticket
@@ -4686,11 +4744,46 @@ impl MemTable {
         false
     }
 
+    #[cfg(not(feature = "bench"))]
     pub(crate) fn admit_prepared_v8_point_pitr_wal_batch_only<'a>(
         &self,
         scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
+    ) -> Result<(
+        Option<u64>,
+        Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
+    )> {
+        self.admit_prepared_v8_point_pitr_wal_batch_only_inner(scratch, commit_ts, recorded_at)
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn admit_prepared_v8_point_pitr_wal_batch_only_with_solo_lease<'a>(
+        &self,
+        scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        solo_lease: Option<&mut crate::wal::v8::leader::SoloWriterLease<'_>>,
+    ) -> Result<(
+        Option<u64>,
+        Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
+    )> {
+        self.admit_prepared_v8_point_pitr_wal_batch_only_inner(
+            scratch,
+            commit_ts,
+            recorded_at,
+            solo_lease,
+        )
+    }
+
+    fn admit_prepared_v8_point_pitr_wal_batch_only_inner<'a>(
+        &self,
+        scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        #[cfg(feature = "bench")] solo_lease: Option<
+            &mut crate::wal::v8::leader::SoloWriterLease<'_>,
+        >,
     ) -> Result<(
         Option<u64>,
         Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
@@ -4703,6 +4796,14 @@ impl MemTable {
             wal.is_v8() && wal.is_parallel(),
             "prepared v8 batch requires a Parallel v8 WAL"
         );
+        #[cfg(feature = "bench")]
+        let (ticket, frame_job) = wal.admit_v8_prepared_parallel_point_batch_with_solo_lease(
+            scratch,
+            commit_ts,
+            recorded_at,
+            solo_lease,
+        )?;
+        #[cfg(not(feature = "bench"))]
         let (ticket, frame_job) =
             wal.admit_v8_prepared_parallel_point_batch(scratch, commit_ts, recorded_at)?;
         self.last_ticket

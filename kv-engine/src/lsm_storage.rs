@@ -19583,7 +19583,18 @@ impl LsmStorageInner {
             let _guard = self.active_memtable_lock.read();
             before_wal_admission();
             let state = self.state.load_full();
+            #[cfg(feature = "bench")]
+            let mut solo_lease = state.memtable.acquire_v8_solo_writer_lease()?;
             let (memtable, publish_data, ticket) = if let Some(ref mvcc) = self.mvcc {
+                #[cfg(feature = "bench")]
+                let (commit_ts, encoded_key, prefixed_val, ticket) = mvcc
+                    .write_wal_only_with_solo_lease(
+                        key,
+                        value,
+                        &state.memtable,
+                        solo_lease.as_mut(),
+                    )?;
+                #[cfg(not(feature = "bench"))]
                 let (commit_ts, encoded_key, prefixed_val, ticket) =
                     mvcc.write_wal_only(key, value, &state.memtable)?;
                 (
@@ -19621,6 +19632,10 @@ impl LsmStorageInner {
                     .as_ref()
                     .map_or(0, |(commit_ts, _, _)| *commit_ts),
             )?;
+            #[cfg(feature = "bench")]
+            if let Some(lease) = solo_lease.as_mut() {
+                lease.mark_durable()?;
+            }
             #[cfg(not(feature = "bench"))]
             Self::commit_wal_ticket_or_poison(
                 &memtable,
@@ -41598,6 +41613,137 @@ mod tests {
                     Some(format!("mix-bv-{tid:02}-{iter:02}-b").as_bytes())
                 );
             }
+        }
+        reopened.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "bench"))]
+    #[test]
+    fn v8_solo_direct_engine_put_rotation_and_reopen_recovers() -> anyhow::Result<()> {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::{WalV8DataBackendKind, with_v8_solo_direct_for_test};
+
+        // Use standard 4 MiB segment size with a short archive interval so PITR triggers real
+        // automatic WAL rotation across SoloDirect segments.
+        const MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine =
+            match with_v8_solo_direct_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(PitrOptions {
+                    repository: repository.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_millis(50),
+                        max_segment_bytes: MAX_SEGMENT_BYTES,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+
+        let initial_memtable = engine.inner.state.load().memtable.clone();
+        let initial_effective = initial_memtable
+            .v8_effective_config_for_test()
+            .expect("active V8 WAL exposes effective config");
+        assert_eq!(
+            initial_effective.data_backend,
+            WalV8DataBackendKind::SoloDirect
+        );
+
+        // Batch writes are rejected before admission without poisoning the active SoloDirect WAL.
+        assert!(
+            engine
+                .write_batch(&[
+                    WriteBatchRecord::Put(b"batch-a".to_vec(), b"v1".to_vec()),
+                    WriteBatchRecord::Put(b"batch-b".to_vec(), b"v2".to_vec()),
+                ])
+                .is_err()
+        );
+
+        // Continuous Point Puts on initial segment, then wait for automatic PITR rotation,
+        // then continue Point Puts on the rotated SoloDirect segment.
+        let mut expected = Vec::new();
+        for idx in 0..12u32 {
+            let key = format!("solo-k-{idx:03}").into_bytes();
+            let val = vec![b'a' + (idx % 26) as u8; 512];
+            engine.put(&key, &val)?;
+            expected.push((key, val));
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let rotated_memtable = loop {
+            let current = engine.inner.state.load().memtable.clone();
+            if !Arc::ptr_eq(&current, &initial_memtable) {
+                break current;
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "expected PITR archive interval to trigger SoloDirect WAL rotation"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let rotated_effective = rotated_memtable
+            .v8_effective_config_for_test()
+            .expect("rotated V8 WAL exposes effective config");
+        assert_eq!(
+            rotated_effective.data_backend,
+            WalV8DataBackendKind::SoloDirect
+        );
+
+        for idx in 12..24u32 {
+            let key = format!("solo-k-{idx:03}").into_bytes();
+            let val = vec![b'a' + (idx % 26) as u8; 512];
+            engine.put(&key, &val)?;
+            expected.push((key, val));
+        }
+
+        engine.close()?;
+        drop(engine);
+
+        let reopened =
+            match with_v8_solo_direct_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(error) if is_io_uring_unavailable_error(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+        assert!(reopened.get(b"batch-a")?.is_none());
+        for (key, val) in &expected {
+            assert_eq!(reopened.get(key)?.as_deref(), Some(val.as_slice()));
         }
         reopened.close()?;
 

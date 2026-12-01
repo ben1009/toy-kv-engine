@@ -2716,11 +2716,49 @@ impl Wal {
             .preflight_batch_with_write_class(batch, limits, write_class)
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) fn acquire_v8_solo_writer_lease(
+        &self,
+    ) -> Result<Option<v8::leader::SoloWriterLease<'_>>> {
+        let Some(writer) = &self.v8_parallel else {
+            return Ok(None);
+        };
+        writer.acquire_solo_writer_lease()
+    }
+
+    #[cfg(not(feature = "bench"))]
     pub(crate) fn admit_v8_prepared_parallel_batch<'a>(
         &self,
         prepared: v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
+    ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
+        self.admit_v8_prepared_parallel_batch_inner(
+            prepared,
+            commit_ts,
+            recorded_at,
+            #[cfg(feature = "bench")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn admit_v8_prepared_parallel_batch_with_solo_lease<'a>(
+        &self,
+        prepared: v8::leader::WalV8PreparedBatch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        solo_lease: Option<&mut v8::leader::SoloWriterLease<'_>>,
+    ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
+        self.admit_v8_prepared_parallel_batch_inner(prepared, commit_ts, recorded_at, solo_lease)
+    }
+
+    fn admit_v8_prepared_parallel_batch_inner<'a>(
+        &self,
+        prepared: v8::leader::WalV8PreparedBatch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        #[cfg(feature = "bench")] solo_lease: Option<&mut v8::leader::SoloWriterLease<'_>>,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
         ensure!(
             self.format_version == WAL_FORMAT_VERSION_V8,
@@ -2735,7 +2773,32 @@ impl Wal {
             .v8_parallel
             .as_ref()
             .context("v8 WAL has no Parallel writer")?;
-        let job = match writer.admit_prepared_batch(prepared, commit_ts, recorded_at) {
+        #[cfg(feature = "bench")]
+        if writer.is_solo_direct() {
+            ensure!(
+                prepared.write_class() == v8::prepare::WalV8WriteClass::Point,
+                "Solo DATA rejects non-Point writes before admission"
+            );
+            ensure!(
+                solo_lease.is_some(),
+                "Solo DATA admission requires an active SoloWriterLease"
+            );
+        } else {
+            ensure!(
+                solo_lease.is_none(),
+                "Worker DATA backend rejects SoloWriterLease"
+            );
+        }
+        #[cfg(feature = "bench")]
+        let job_result = writer.admit_prepared_batch_with_solo_lease(
+            prepared,
+            commit_ts,
+            recorded_at,
+            solo_lease,
+        );
+        #[cfg(not(feature = "bench"))]
+        let job_result = writer.admit_prepared_batch(prepared, commit_ts, recorded_at);
+        let job = match job_result {
             Ok(job) => job,
             Err(error) => {
                 self.record_v8_parallel_error(writer, &error);
@@ -2795,11 +2858,44 @@ impl Wal {
             .map(v8::leader::WalV8ParallelWriter::effective_config)
     }
 
+    #[cfg_attr(feature = "bench", allow(dead_code))]
     pub(crate) fn admit_v8_prepared_parallel_point_batch<'a>(
         &self,
         scratch: v8::leader::WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
+    ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
+        self.admit_v8_prepared_parallel_point_batch_inner(
+            scratch,
+            commit_ts,
+            recorded_at,
+            #[cfg(feature = "bench")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn admit_v8_prepared_parallel_point_batch_with_solo_lease<'a>(
+        &self,
+        scratch: v8::leader::WalV8PointAdmissionScratch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        solo_lease: Option<&mut v8::leader::SoloWriterLease<'_>>,
+    ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
+        self.admit_v8_prepared_parallel_point_batch_inner(
+            scratch,
+            commit_ts,
+            recorded_at,
+            solo_lease,
+        )
+    }
+
+    fn admit_v8_prepared_parallel_point_batch_inner<'a>(
+        &self,
+        scratch: v8::leader::WalV8PointAdmissionScratch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        #[cfg(feature = "bench")] solo_lease: Option<&mut v8::leader::SoloWriterLease<'_>>,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
         ensure!(
             self.format_version == WAL_FORMAT_VERSION_V8,
@@ -2814,7 +2910,28 @@ impl Wal {
             .v8_parallel
             .as_ref()
             .context("v8 WAL has no Parallel writer")?;
-        let job = match writer.admit_prepared_point_batch(scratch, commit_ts, recorded_at) {
+        #[cfg(feature = "bench")]
+        if writer.is_solo_direct() {
+            ensure!(
+                solo_lease.is_some(),
+                "Solo DATA admission requires an active SoloWriterLease"
+            );
+        } else {
+            ensure!(
+                solo_lease.is_none(),
+                "Worker DATA backend rejects SoloWriterLease"
+            );
+        }
+        #[cfg(feature = "bench")]
+        let job_result = writer.admit_prepared_point_batch_with_solo_lease(
+            scratch,
+            commit_ts,
+            recorded_at,
+            solo_lease,
+        );
+        #[cfg(not(feature = "bench"))]
+        let job_result = writer.admit_prepared_point_batch(scratch, commit_ts, recorded_at);
+        let job = match job_result {
             Ok(job) => job,
             Err(error) => {
                 self.record_v8_parallel_error(writer, &error);
@@ -4159,6 +4276,8 @@ impl Wal {
             return self.wait_for_v7_leader(writer, None);
         }
         if let Some(writer) = &self.v8_parallel {
+            #[cfg(feature = "bench")]
+            writer.close_solo_writer();
             return self.wait_for_v8_parallel(writer, None);
         }
         if let Some(writer) = &self.v8_leader {
