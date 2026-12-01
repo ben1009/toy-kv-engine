@@ -19634,7 +19634,7 @@ impl LsmStorageInner {
             )?;
             #[cfg(feature = "bench")]
             if let Some(lease) = solo_lease.as_mut() {
-                lease.mark_durable();
+                lease.mark_durable()?;
             }
             #[cfg(not(feature = "bench"))]
             Self::commit_wal_ticket_or_poison(

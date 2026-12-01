@@ -3649,8 +3649,16 @@ fn benchmark_submits_any_ready_ticket() -> Result<bool> {
 #[cfg(feature = "bench")]
 #[derive(Default)]
 struct SoloWriterOwnership {
-    state: Mutex<SoloWriterState>,
+    inner: Mutex<SoloWriterOwnershipInner>,
     close_cv: Condvar,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Default)]
+struct SoloWriterOwnershipInner {
+    state: SoloWriterState,
+    active_token: Option<u64>,
+    next_token: u64,
 }
 
 #[cfg(feature = "bench")]
@@ -3666,29 +3674,53 @@ enum SoloWriterState {
 }
 
 #[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoloLeasePhase {
+    Unadmitted,
+    Admitted { ticket: u64 },
+    Durable,
+}
+
+#[cfg(feature = "bench")]
 pub(crate) struct SoloWriterLease<'a> {
     ownership: &'a SoloWriterOwnership,
     coordinator: &'a WalV8ParallelCoordinator,
-    admitted: bool,
-    durable: bool,
+    token: u64,
+    phase: SoloLeasePhase,
 }
 
 #[cfg(feature = "bench")]
 impl SoloWriterLease<'_> {
-    pub(crate) fn mark_admitted(&mut self) {
-        self.admitted = true;
+    pub(crate) fn mark_admitted(&mut self, ticket: u64) -> Result<()> {
+        ensure!(
+            self.phase == SoloLeasePhase::Unadmitted,
+            "Solo DATA lease was already admitted"
+        );
+        self.phase = SoloLeasePhase::Admitted { ticket };
+        Ok(())
     }
 
-    pub(crate) fn mark_durable(&mut self) {
-        debug_assert!(self.admitted);
-        self.durable = true;
+    pub(crate) fn mark_durable(&mut self) -> Result<()> {
+        let SoloLeasePhase::Admitted { ticket } = self.phase else {
+            anyhow::bail!(
+                "Solo DATA lease cannot be marked durable from {:?}",
+                self.phase
+            );
+        };
+        let durable_ticket_end = self.coordinator.durable_ticket_end();
+        ensure!(
+            durable_ticket_end > ticket,
+            "Solo DATA ticket {ticket} is not yet covered by durable_ticket_end {durable_ticket_end}"
+        );
+        self.phase = SoloLeasePhase::Durable;
+        Ok(())
     }
 }
 
 #[cfg(feature = "bench")]
 impl Drop for SoloWriterLease<'_> {
     fn drop(&mut self) {
-        if self.admitted && !self.durable {
+        if matches!(self.phase, SoloLeasePhase::Admitted { .. }) {
             self.coordinator.poison();
             self.ownership.poison();
         }
@@ -3721,65 +3753,104 @@ impl SoloWriterOwnership {
         &'a self,
         coordinator: &'a WalV8ParallelCoordinator,
     ) -> Result<SoloWriterLease<'a>> {
-        let mut state = self.state.lock();
+        let mut inner = self.inner.lock();
         if coordinator.is_poisoned() {
-            Self::poison_locked(&mut state);
+            Self::poison_locked(&mut inner.state);
             anyhow::bail!("Solo DATA WAL coordinator is poisoned");
         }
         ensure!(
-            *state == SoloWriterState::Idle,
+            inner.state == SoloWriterState::Idle,
             "Solo DATA writer is unavailable"
         );
-        *state = SoloWriterState::Writing;
+        inner.next_token = inner
+            .next_token
+            .checked_add(1)
+            .context("Solo DATA lease token overflow")?;
+        let token = inner.next_token;
+        inner.state = SoloWriterState::Writing;
+        inner.active_token = Some(token);
         Ok(SoloWriterLease {
             ownership: self,
             coordinator,
-            admitted: false,
-            durable: false,
+            token,
+            phase: SoloLeasePhase::Unadmitted,
         })
+    }
+
+    fn validate_lease_for_admission(&self, lease: &SoloWriterLease<'_>) -> Result<()> {
+        ensure!(
+            std::ptr::eq(lease.ownership, self),
+            "Solo DATA lease belongs to a different segment"
+        );
+        ensure!(
+            lease.phase == SoloLeasePhase::Unadmitted,
+            "Solo DATA lease was already admitted"
+        );
+        let inner = self.inner.lock();
+        ensure!(
+            matches!(
+                inner.state,
+                SoloWriterState::Writing
+                    | SoloWriterState::ClosingWriter
+                    | SoloWriterState::PoisonedWriter
+            ) && inner.active_token == Some(lease.token),
+            "Solo DATA lease token is not active"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn state_for_test(&self) -> SoloWriterState {
+        self.inner.lock().state
     }
 
     #[cfg(test)]
     fn acquire(&self) -> Result<()> {
-        let mut state = self.state.lock();
+        let mut inner = self.inner.lock();
         ensure!(
-            *state == SoloWriterState::Idle,
+            inner.state == SoloWriterState::Idle,
             "Solo DATA writer is unavailable"
         );
-        *state = SoloWriterState::Writing;
+        inner.next_token = inner
+            .next_token
+            .checked_add(1)
+            .context("Solo DATA lease token overflow")?;
+        inner.state = SoloWriterState::Writing;
+        inner.active_token = Some(inner.next_token);
         Ok(())
     }
 
     fn begin_close(&self) {
-        let mut state = self.state.lock();
-        Self::begin_close_locked(&mut state);
+        let mut inner = self.inner.lock();
+        Self::begin_close_locked(&mut inner.state);
     }
 
     fn close_and_wait(&self) {
-        let mut state = self.state.lock();
-        Self::begin_close_locked(&mut state);
+        let mut inner = self.inner.lock();
+        Self::begin_close_locked(&mut inner.state);
         while matches!(
-            *state,
+            inner.state,
             SoloWriterState::ClosingWriter | SoloWriterState::PoisonedWriter
         ) {
-            self.close_cv.wait(&mut state);
+            self.close_cv.wait(&mut inner);
         }
     }
 
     fn poison(&self) {
-        let mut state = self.state.lock();
-        Self::poison_locked(&mut state);
+        let mut inner = self.inner.lock();
+        Self::poison_locked(&mut inner.state);
     }
 
     fn release(&self) -> Result<()> {
-        let mut state = self.state.lock();
-        let previous = *state;
-        *state = match previous {
+        let mut inner = self.inner.lock();
+        let previous = inner.state;
+        inner.state = match previous {
             SoloWriterState::Writing => SoloWriterState::Idle,
             SoloWriterState::ClosingWriter => SoloWriterState::Closing,
             SoloWriterState::PoisonedWriter => SoloWriterState::Poisoned,
             _ => anyhow::bail!("Solo DATA writer is not held"),
         };
+        inner.active_token = None;
         if matches!(
             previous,
             SoloWriterState::ClosingWriter | SoloWriterState::PoisonedWriter
@@ -3842,6 +3913,14 @@ impl WalV8DataBackend {
         match self {
             Self::Worker { .. } => Ok(None),
             Self::SoloDirect { ownership, .. } => ownership.acquire_lease(coordinator).map(Some),
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    fn validate_solo_lease_for_admission(&self, lease: &SoloWriterLease<'_>) -> Result<()> {
+        match self {
+            Self::Worker { .. } => Ok(()),
+            Self::SoloDirect { ownership, .. } => ownership.validate_lease_for_admission(lease),
         }
     }
 
@@ -7220,8 +7299,14 @@ impl WalV8ParallelWriter {
     where
         F: FnOnce(),
     {
-        let job =
-            self.admit_prepared_batch_inner(prepared, commit_ts, recorded_at, after_admission)?;
+        let job = self.admit_prepared_batch_inner(
+            prepared,
+            commit_ts,
+            recorded_at,
+            #[cfg(feature = "bench")]
+            None,
+            after_admission,
+        )?;
         let assignment = job.assignment();
         let metrics = job.finish()?;
         #[cfg(feature = "bench")]
@@ -7254,7 +7339,25 @@ impl WalV8ParallelWriter {
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
     ) -> Result<WalV8FrameJob<'a>> {
-        self.admit_prepared_batch_inner(prepared, commit_ts, recorded_at, || {})
+        self.admit_prepared_batch_inner(
+            prepared,
+            commit_ts,
+            recorded_at,
+            #[cfg(feature = "bench")]
+            None,
+            || {},
+        )
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn admit_prepared_batch_with_solo_lease<'a>(
+        &self,
+        prepared: WalV8PreparedBatch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        solo_lease: Option<&mut SoloWriterLease<'_>>,
+    ) -> Result<WalV8FrameJob<'a>> {
+        self.admit_prepared_batch_inner(prepared, commit_ts, recorded_at, solo_lease, || {})
     }
 
     /// Prepare optional Point scratch before the sequencer. The return value
@@ -7307,20 +7410,64 @@ impl WalV8ParallelWriter {
         true
     }
 
+    #[cfg(feature = "bench")]
+    fn validate_solo_admission_lease(
+        &self,
+        write_class: WalV8WriteClass,
+        solo_lease: Option<&SoloWriterLease<'_>>,
+    ) -> Result<()> {
+        if !self.is_solo_direct() {
+            return Ok(());
+        }
+        ensure!(
+            write_class == WalV8WriteClass::Point,
+            "Solo DATA rejects non-Point writes before admission"
+        );
+        let lease = solo_lease.context("Solo DATA admission requires an active SoloWriterLease")?;
+        self.io
+            .data_backend
+            .validate_solo_lease_for_admission(lease)
+    }
+
     /// Admit a Point scratch object using ordered quota reservation and then
     /// consume its optional speculative DATA buffer.
+    #[cfg_attr(feature = "bench", allow(dead_code))]
     pub(crate) fn admit_prepared_point_batch<'a>(
         &self,
         scratch: WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
     ) -> Result<WalV8FrameJob<'a>> {
+        self.admit_prepared_point_batch_inner(
+            scratch,
+            commit_ts,
+            recorded_at,
+            #[cfg(feature = "bench")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn admit_prepared_point_batch_with_solo_lease<'a>(
+        &self,
+        scratch: WalV8PointAdmissionScratch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        solo_lease: Option<&mut SoloWriterLease<'_>>,
+    ) -> Result<WalV8FrameJob<'a>> {
+        self.admit_prepared_point_batch_inner(scratch, commit_ts, recorded_at, solo_lease)
+    }
+
+    fn admit_prepared_point_batch_inner<'a>(
+        &self,
+        scratch: WalV8PointAdmissionScratch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        #[cfg(feature = "bench")] solo_lease: Option<&mut SoloWriterLease<'_>>,
+    ) -> Result<WalV8FrameJob<'a>> {
         ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
         #[cfg(feature = "bench")]
-        ensure!(
-            !self.is_solo_direct() || scratch.prepared.write_class() == WalV8WriteClass::Point,
-            "Solo DATA rejects non-Point writes before admission"
-        );
+        self.validate_solo_admission_lease(scratch.prepared.write_class(), solo_lease.as_deref())?;
         let WalV8PointAdmissionScratch {
             prepared,
             preallocated_buffer,
@@ -7340,6 +7487,8 @@ impl WalV8ParallelWriter {
             recorded_at,
             resources,
             true,
+            #[cfg(feature = "bench")]
+            solo_lease,
             || {},
         )
     }
@@ -7374,6 +7523,7 @@ impl WalV8ParallelWriter {
         prepared: WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
+        #[cfg(feature = "bench")] solo_lease: Option<&mut SoloWriterLease<'_>>,
         after_admission: F,
     ) -> Result<WalV8FrameJob<'a>>
     where
@@ -7381,10 +7531,7 @@ impl WalV8ParallelWriter {
     {
         ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
         #[cfg(feature = "bench")]
-        ensure!(
-            !self.is_solo_direct() || prepared.write_class() == WalV8WriteClass::Point,
-            "Solo DATA rejects non-Point writes before admission"
-        );
+        self.validate_solo_admission_lease(prepared.write_class(), solo_lease.as_deref())?;
         let logical_bytes = u64::try_from(prepared.logical_batch_bytes())?;
         let frame_bytes = u64::try_from(prepared.frame_buffer_bytes())?;
         let resources = self.reserve_and_allocate_batch_resources(
@@ -7399,6 +7546,8 @@ impl WalV8ParallelWriter {
             recorded_at,
             resources,
             false,
+            #[cfg(feature = "bench")]
+            solo_lease,
             after_admission,
         )
     }
@@ -7423,6 +7572,7 @@ impl WalV8ParallelWriter {
         })
     }
 
+    #[cfg_attr(feature = "bench", allow(clippy::too_many_arguments))]
     fn admit_prepared_batch_with_resources<'a, F>(
         &self,
         prepared: WalV8PreparedBatch<'a>,
@@ -7430,11 +7580,14 @@ impl WalV8ParallelWriter {
         recorded_at: crate::pitr::RecordedAt,
         mut resources: WalV8AdmissionResources,
         defer_frontier_resource_registration: bool,
+        #[cfg(feature = "bench")] solo_lease: Option<&mut SoloWriterLease<'_>>,
         after_admission: F,
     ) -> Result<WalV8FrameJob<'a>>
     where
         F: FnOnce(),
     {
+        #[cfg(feature = "bench")]
+        self.validate_solo_admission_lease(prepared.write_class(), solo_lease.as_deref())?;
         let publisher = WalV8LeaderAdmissionPublisher {
             coordinator: &self.coordinator,
             reservation: RefCell::new(&mut resources.reservation),
@@ -7442,6 +7595,10 @@ impl WalV8ParallelWriter {
         };
         let admitted = prepared.admit_with_metadata(commit_ts, recorded_at, &publisher)?;
         let assignment = admitted.assignment();
+        #[cfg(feature = "bench")]
+        if let Some(lease) = solo_lease {
+            lease.mark_admitted(assignment.segment_ticket)?;
+        }
         let reservation = if defer_frontier_resource_registration {
             resources.reservation.take()
         } else {
@@ -12945,12 +13102,30 @@ mod tests {
         ownership.acquire()?;
         ownership.begin_close();
         assert!(ownership.acquire().is_err());
-        assert_eq!(*ownership.state.lock(), SoloWriterState::ClosingWriter);
+        assert_eq!(ownership.state_for_test(), SoloWriterState::ClosingWriter);
         ownership.poison();
-        assert_eq!(*ownership.state.lock(), SoloWriterState::PoisonedWriter);
+        assert_eq!(ownership.state_for_test(), SoloWriterState::PoisonedWriter);
         ownership.release()?;
         assert!(ownership.acquire().is_err());
-        assert_eq!(*ownership.state.lock(), SoloWriterState::Poisoned);
+        assert_eq!(ownership.state_for_test(), SoloWriterState::Poisoned);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    fn wait_for_solo_state(
+        ownership: &SoloWriterOwnership,
+        expected: SoloWriterState,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        let deadline = std::time::Instant::now() + timeout;
+        while ownership.state_for_test() != expected {
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for SoloWriterState::{expected:?}, current={:?}",
+                ownership.state_for_test()
+            );
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
         Ok(())
     }
 
@@ -12980,12 +13155,12 @@ mod tests {
 
             match lease_result {
                 Ok(lease) => {
-                    assert_eq!(*ownership.state.lock(), SoloWriterState::ClosingWriter);
+                    assert_eq!(ownership.state_for_test(), SoloWriterState::ClosingWriter);
                     drop(lease);
-                    assert_eq!(*ownership.state.lock(), SoloWriterState::Closing);
+                    assert_eq!(ownership.state_for_test(), SoloWriterState::Closing);
                 }
                 Err(_) => {
-                    assert_eq!(*ownership.state.lock(), SoloWriterState::Closing);
+                    assert_eq!(ownership.state_for_test(), SoloWriterState::Closing);
                 }
             }
         }
@@ -12995,86 +13170,88 @@ mod tests {
     #[cfg(feature = "bench")]
     #[test]
     fn solo_writer_lease_lifecycle_and_close_wakeup() -> Result<()> {
+        let timeout = std::time::Duration::from_secs(2);
+
         // 1. Unadmitted drop releases cleanly without poisoning.
         {
             let (coordinator, _tokens) = cursor_completion_coordinator()?;
             let ownership = SoloWriterOwnership::default();
             let lease = ownership.acquire_lease(&coordinator)?;
-            assert_eq!(*ownership.state.lock(), SoloWriterState::Writing);
+            assert_eq!(ownership.state_for_test(), SoloWriterState::Writing);
             drop(lease);
-            assert_eq!(*ownership.state.lock(), SoloWriterState::Idle);
-            assert!(!coordinator.is_poisoned());
-            let mut durable_lease = ownership.acquire_lease(&coordinator)?;
-            durable_lease.mark_admitted();
-            durable_lease.mark_durable();
-            drop(durable_lease);
-            assert_eq!(*ownership.state.lock(), SoloWriterState::Idle);
+            assert_eq!(ownership.state_for_test(), SoloWriterState::Idle);
             assert!(!coordinator.is_poisoned());
         }
 
-        // 2. Admitted-but-not-durable drop poisons both coordinator and ownership.
+        // 2. mark_durable rejects unadmitted and un-covered tickets; admitted drop poisons both.
         {
             let (coordinator, _tokens) = cursor_completion_coordinator()?;
             let ownership = SoloWriterOwnership::default();
             let mut lease = ownership.acquire_lease(&coordinator)?;
-            lease.mark_admitted();
+            assert!(lease.mark_durable().is_err());
+            lease.mark_admitted(0)?;
+            assert!(lease.mark_admitted(1).is_err());
+            assert!(lease.mark_durable().is_err());
             drop(lease);
             assert!(coordinator.is_poisoned());
-            assert_eq!(*ownership.state.lock(), SoloWriterState::Poisoned);
+            assert_eq!(ownership.state_for_test(), SoloWriterState::Poisoned);
             assert!(ownership.acquire_lease(&coordinator).is_err());
         }
 
-        // 3. Close waits on Condvar for active durable lease, then sees Closing.
+        // 3. Close waits on Condvar for active unadmitted lease, then sees Closing.
         {
             let (coordinator, _tokens) = cursor_completion_coordinator()?;
             let ownership = SoloWriterOwnership::default();
-            let mut lease = ownership.acquire_lease(&coordinator)?;
-            lease.mark_admitted();
+            let lease = ownership.acquire_lease(&coordinator)?;
             let (tx, rx) = std::sync::mpsc::channel();
             thread::scope(|scope| -> Result<()> {
                 let closer = scope.spawn(|| {
                     tx.send(()).expect("signal close start");
                     ownership.close_and_wait();
                 });
-                rx.recv()?;
-                while *ownership.state.lock() != SoloWriterState::ClosingWriter {
-                    thread::yield_now();
-                }
-                lease.mark_durable();
+                let wait_result = rx
+                    .recv_timeout(timeout)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| {
+                        wait_for_solo_state(&ownership, SoloWriterState::ClosingWriter, timeout)
+                    });
                 drop(lease);
-                closer
+                let join_result = closer
                     .join()
-                    .map_err(|_| anyhow::anyhow!("close thread panicked"))?;
-                Ok(())
+                    .map_err(|_| anyhow::anyhow!("close thread panicked"));
+                wait_result?;
+                join_result
             })?;
-            assert_eq!(*ownership.state.lock(), SoloWriterState::Closing);
+            assert_eq!(ownership.state_for_test(), SoloWriterState::Closing);
             assert!(!coordinator.is_poisoned());
         }
 
-        // 4. Close waits on Condvar when ClosingWriter unwinds unadmitted-durable (poisons) or
-        //    PoisonedWriter.
+        // 4. Close waits on Condvar when ClosingWriter unwinds an admitted-not-durable lease.
         {
             let (coordinator, _tokens) = cursor_completion_coordinator()?;
             let ownership = SoloWriterOwnership::default();
             let mut lease = ownership.acquire_lease(&coordinator)?;
-            lease.mark_admitted();
+            lease.mark_admitted(0)?;
             let (tx, rx) = std::sync::mpsc::channel();
             thread::scope(|scope| -> Result<()> {
                 let closer = scope.spawn(|| {
                     tx.send(()).expect("signal close start");
                     ownership.close_and_wait();
                 });
-                rx.recv()?;
-                while *ownership.state.lock() != SoloWriterState::ClosingWriter {
-                    thread::yield_now();
-                }
+                let wait_result = rx
+                    .recv_timeout(timeout)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| {
+                        wait_for_solo_state(&ownership, SoloWriterState::ClosingWriter, timeout)
+                    });
                 drop(lease);
-                closer
+                let join_result = closer
                     .join()
-                    .map_err(|_| anyhow::anyhow!("close thread panicked"))?;
-                Ok(())
+                    .map_err(|_| anyhow::anyhow!("close thread panicked"));
+                wait_result?;
+                join_result
             })?;
-            assert_eq!(*ownership.state.lock(), SoloWriterState::Poisoned);
+            assert_eq!(ownership.state_for_test(), SoloWriterState::Poisoned);
             assert!(coordinator.is_poisoned());
         }
 
@@ -13082,25 +13259,24 @@ mod tests {
         {
             let (coordinator, _tokens) = cursor_completion_coordinator()?;
             let ownership = SoloWriterOwnership::default();
-            let mut lease = ownership.acquire_lease(&coordinator)?;
-            lease.mark_admitted();
-            lease.mark_durable();
+            let lease = ownership.acquire_lease(&coordinator)?;
             ownership.poison();
-            assert_eq!(*ownership.state.lock(), SoloWriterState::PoisonedWriter);
+            assert_eq!(ownership.state_for_test(), SoloWriterState::PoisonedWriter);
             let (tx, rx) = std::sync::mpsc::channel();
             thread::scope(|scope| -> Result<()> {
                 let closer = scope.spawn(|| {
                     tx.send(()).expect("signal close start");
                     ownership.close_and_wait();
                 });
-                rx.recv()?;
+                let recv_result = rx.recv_timeout(timeout).map_err(anyhow::Error::from);
                 drop(lease);
-                closer
+                let join_result = closer
                     .join()
-                    .map_err(|_| anyhow::anyhow!("close thread panicked"))?;
-                Ok(())
+                    .map_err(|_| anyhow::anyhow!("close thread panicked"));
+                recv_result?;
+                join_result
             })?;
-            assert_eq!(*ownership.state.lock(), SoloWriterState::Poisoned);
+            assert_eq!(ownership.state_for_test(), SoloWriterState::Poisoned);
         }
 
         // 6. Pre-poisoned coordinator prevents acquiring a lease and poisons ownership.
@@ -13109,7 +13285,7 @@ mod tests {
             let ownership = SoloWriterOwnership::default();
             coordinator.poison();
             assert!(ownership.acquire_lease(&coordinator).is_err());
-            assert_eq!(*ownership.state.lock(), SoloWriterState::Poisoned);
+            assert_eq!(ownership.state_for_test(), SoloWriterState::Poisoned);
         }
 
         Ok(())
@@ -13135,8 +13311,6 @@ mod tests {
             .open(&path)?;
         let solo_backend =
             WalV8DataBackend::open_solo(direct_file, true, true, WalV8FrontierWriteMode::Direct)?;
-        // Replace the Worker backend with SoloDirect so we can exercise WalV8ParallelWriter
-        // admission, batch rejection, lease overlap, and close wakeup end-to-end.
         let io = Arc::get_mut(&mut writer.io)
             .context("expected unique WalV8ParallelIo reference in test")?;
         if let Some(worker) = io.data_backend.take_worker_for_shutdown() {
@@ -13158,16 +13332,71 @@ mod tests {
         );
         assert!(!writer.is_poisoned());
 
-        // Overlapping writer is rejected before admission without poisoning.
-        let mut lease = writer
+        // Admission without a lease is rejected before ticket allocation without poisoning.
+        let point_prepared = writer.preflight_batch_with_write_class(
+            &batch_input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        assert!(
+            writer
+                .admit_prepared_point_batch(
+                    WalV8PointAdmissionScratch::new(point_prepared),
+                    10,
+                    batch_input.recorded_at,
+                )
+                .is_err()
+        );
+        assert_eq!(writer.admitted_ticket_end(), 0);
+        assert!(!writer.is_poisoned());
+
+        let point_prepared = writer.preflight_batch_with_write_class(
+            &batch_input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        assert!(
+            writer
+                .admit_prepared_batch(point_prepared, 10, batch_input.recorded_at)
+                .is_err()
+        );
+        assert_eq!(writer.admitted_ticket_end(), 0);
+        assert!(!writer.is_poisoned());
+
+        // A lease from a different segment is rejected before ticket allocation without poisoning.
+        let other_ownership = SoloWriterOwnership::default();
+        let mut foreign_lease = other_ownership.acquire_lease(&writer.coordinator)?;
+        let point_prepared = writer.preflight_batch_with_write_class(
+            &batch_input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        assert!(
+            writer
+                .admit_prepared_point_batch_with_solo_lease(
+                    WalV8PointAdmissionScratch::new(point_prepared),
+                    10,
+                    batch_input.recorded_at,
+                    Some(&mut foreign_lease),
+                )
+                .is_err()
+        );
+        drop(foreign_lease);
+        assert_eq!(writer.admitted_ticket_end(), 0);
+        assert!(!writer.is_poisoned());
+
+        // Overlapping writer is rejected before admission without poisoning, and unadmitted drop
+        // leaves the segment healthy.
+        let lease = writer
             .acquire_solo_writer_lease()?
             .context("expected SoloWriterLease")?;
         assert!(writer.acquire_solo_writer_lease().is_err());
         assert!(!writer.is_poisoned());
         drop(lease);
 
-        // Concurrent close waits until the active lease marks durable and drops.
-        lease = writer
+        // Valid lease admits once, rejects reuse, rejects mark_durable before durability, and
+        // poisons coordinator + ownership when dropped after admission without durability.
+        let mut lease = writer
             .acquire_solo_writer_lease()?
             .context("expected SoloWriterLease")?;
         let prepared = writer.preflight_batch_with_write_class(
@@ -13175,27 +13404,36 @@ mod tests {
             LIVE_WAL_V5_LIMITS,
             WalV8WriteClass::Point,
         )?;
-        let scratch = WalV8PointAdmissionScratch::new(prepared);
-        let job = writer.admit_prepared_point_batch(scratch, 10, batch_input.recorded_at)?;
-        lease.mark_admitted();
-        // Keep the admitted job from dropping and poisoning before close wakes.
-        std::mem::forget(job);
+        let job = writer.admit_prepared_point_batch_with_solo_lease(
+            WalV8PointAdmissionScratch::new(prepared),
+            10,
+            batch_input.recorded_at,
+            Some(&mut lease),
+        )?;
+        assert_eq!(job.assignment().segment_ticket, 0);
+        assert_eq!(writer.admitted_ticket_end(), 1);
+        assert!(lease.mark_durable().is_err());
 
-        let (tx, rx) = std::sync::mpsc::channel();
-        thread::scope(|scope| -> Result<()> {
-            let closer = scope.spawn(|| {
-                tx.send(()).expect("signal close start");
-                writer.close_solo_writer();
-            });
-            rx.recv()?;
-            lease.mark_durable();
-            drop(lease);
-            closer
-                .join()
-                .map_err(|_| anyhow::anyhow!("close thread panicked"))?;
-            Ok(())
-        })?;
-        assert!(!writer.is_poisoned());
+        let reuse_prepared = writer.preflight_batch_with_write_class(
+            &batch_input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        assert!(
+            writer
+                .admit_prepared_point_batch_with_solo_lease(
+                    WalV8PointAdmissionScratch::new(reuse_prepared),
+                    11,
+                    batch_input.recorded_at,
+                    Some(&mut lease),
+                )
+                .is_err()
+        );
+        assert_eq!(writer.admitted_ticket_end(), 1);
+
+        drop(job);
+        drop(lease);
+        assert!(writer.is_poisoned());
         assert!(writer.acquire_solo_writer_lease().is_err());
         Ok(())
     }
