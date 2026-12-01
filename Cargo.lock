@@ -895,6 +895,7 @@ dependencies = [
  "serde_json",
  "setsum",
  "sha2",
+ "smallvec",
  "static_assertions",
  "tempfile",
  "tokio",

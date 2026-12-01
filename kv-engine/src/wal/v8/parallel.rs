@@ -6,7 +6,7 @@
 //! driver and followers.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     ops::Range,
     sync::{
         Arc,
@@ -15,9 +15,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "bench")]
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
+use smallvec::SmallVec;
 
 use crate::{pitr::RecordedAt, wal::MAX_WAL_FILE_SIZE, wal::v8::prepare::WalV8WriteClass};
 
@@ -518,7 +522,7 @@ struct CoordinatorState {
     durability_generation: u64,
     durability_driver_active: bool,
     durability_driver_waiters: u64,
-    follower_waiters: BTreeMap<(u64, usize), DurabilityFollowerWaiter>,
+    follower_waiters: FollowerRegistry,
     closed: bool,
     poisoned: bool,
     #[cfg(test)]
@@ -550,6 +554,46 @@ struct CoordinatorState {
     #[cfg(test)]
     driver_drop_notify_one_count: u64,
 }
+
+thread_local! {
+    static CACHED_FOLLOWER_CONDVAR: std::cell::Cell<Option<Arc<Condvar>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct FollowerWaiterLease(Option<Arc<Condvar>>);
+
+impl FollowerWaiterLease {
+    fn acquire(on_allocate: impl FnOnce()) -> Self {
+        let condvar = CACHED_FOLLOWER_CONDVAR
+            .try_with(std::cell::Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                on_allocate();
+                Arc::new(Condvar::new())
+            });
+        Self(Some(condvar))
+    }
+
+    fn condvar(&self) -> &Arc<Condvar> {
+        self.0.as_ref().expect("live follower waiter lease")
+    }
+}
+
+impl Drop for FollowerWaiterLease {
+    fn drop(&mut self) {
+        if let Some(condvar) = self.0.take() {
+            // A registration that still owns a reference must never be reused.
+            if Arc::strong_count(&condvar) == 1 {
+                let _ = CACHED_FOLLOWER_CONDVAR.try_with(|slot| slot.set(Some(condvar)));
+            }
+        }
+    }
+}
+
+// Keep registrations sorted by (ticket_end, waiter identity) so a handoff
+// can traverse uncovered waiters once, even after the inline capacity spills.
+type FollowerRegistry = SmallVec<[((u64, usize), DurabilityFollowerWaiter); 16]>;
 
 struct DurabilityFollowerWaiter {
     condvar: Arc<Condvar>,
@@ -1289,7 +1333,7 @@ impl WalV8ParallelCoordinator {
                     durability_generation: 0,
                     durability_driver_active: false,
                     durability_driver_waiters: 0,
-                    follower_waiters: BTreeMap::new(),
+                    follower_waiters: SmallVec::new(),
                     closed: false,
                     poisoned: false,
                     #[cfg(test)]
@@ -2836,8 +2880,8 @@ impl WalV8ParallelCoordinator {
         let notify_started = sample.then(Instant::now);
         if state
             .follower_waiters
-            .first_key_value()
-            .is_some_and(|(&(end, _), _)| end <= state.durable_ticket_end)
+            .first()
+            .is_some_and(|((end, _), _)| *end <= state.durable_ticket_end)
         {
             #[cfg(test)]
             {
@@ -3146,6 +3190,8 @@ impl WalV8ParallelCoordinator {
         let lock_wait_cpu_started = entry_sample_id
             .is_some()
             .then(super::digest::thread_cpu_time_ns);
+        // Declare the lease first so early returns unlock the coordinator before caching it.
+        let mut waiter = None;
         let mut state = self.inner.state.lock();
         #[cfg(feature = "bench")]
         let coordinator_lock_wait_ns = lock_wait_started
@@ -3181,9 +3227,14 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")]
         let mut wait_returns = 0;
         #[cfg(feature = "bench")]
+        let mut waiter_allocated = false;
+        #[cfg(feature = "bench")]
+        let mut registry_occupancy_sum = 0;
+        #[cfg(feature = "bench")]
+        let mut registry_spilled_registrations = 0;
+        #[cfg(feature = "bench")]
         let mut rewaits = 0;
 
-        let mut waiter = None;
         let driver = loop {
             ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
             if state.durable_ticket_end >= ticket_end {
@@ -3228,19 +3279,45 @@ impl WalV8ParallelCoordinator {
             // terminal; a normal handoff permits the next caller to drive.
             // The allocation address is unique while this call owns the Arc.
             // Registration and Condvar wait share the predicate mutex.
-            let waiter = waiter.get_or_insert_with(|| Arc::new(Condvar::new()));
+            let waiter = waiter
+                .get_or_insert_with(|| {
+                    FollowerWaiterLease::acquire(|| {
+                        #[cfg(feature = "bench")]
+                        {
+                            waiter_allocated = true;
+                        }
+                    })
+                })
+                .condvar();
             let key = (ticket_end, Arc::as_ptr(waiter) as usize);
+            let index = state
+                .follower_waiters
+                .binary_search_by_key(&key, |(registered, _)| *registered)
+                .expect_err("unique durability follower registration");
             state.follower_waiters.insert(
-                key,
-                DurabilityFollowerWaiter {
-                    condvar: Arc::clone(waiter),
-                    #[cfg(feature = "bench")]
-                    notification: None,
-                },
+                index,
+                (
+                    key,
+                    DurabilityFollowerWaiter {
+                        condvar: Arc::clone(waiter),
+                        #[cfg(feature = "bench")]
+                        notification: None,
+                    },
+                ),
             );
             state.durability_driver_waiters += 1;
+            #[cfg(feature = "bench")]
+            if diagnostics_enabled {
+                registry_occupancy_sum += state.durability_driver_waiters;
+                // Count registrations served by a heap-backed registry, even after it shrinks.
+                registry_spilled_registrations += u64::from(state.follower_waiters.spilled());
+            }
             waiter.wait(&mut state);
-            let _registration = state.follower_waiters.remove(&key);
+            let index = state
+                .follower_waiters
+                .binary_search_by_key(&key, |(registered, _)| *registered)
+                .expect("registered durability follower");
+            let _registration = state.follower_waiters.remove(index).1;
 
             #[cfg(feature = "bench")]
             if diagnostics_enabled {
@@ -3250,10 +3327,7 @@ impl WalV8ParallelCoordinator {
             #[cfg(feature = "bench")]
             if diagnostics_enabled && follower_sample_id.is_some() {
                 follower_condvar_wait_count = follower_condvar_wait_count.saturating_add(1);
-                if let Some(notification) = _registration
-                    .as_ref()
-                    .and_then(|registration| registration.notification)
-                {
+                if let Some(notification) = _registration.notification {
                     notify_to_resume_ns = notification
                         .notified_at
                         .map(|at| at.elapsed().as_nanos().min(u64::MAX as u128) as u64);
@@ -3269,6 +3343,7 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")]
         let durable_ticket_end_on_resume = state.durable_ticket_end;
         drop(state);
+        drop(waiter);
         #[cfg(feature = "bench")]
         if let Some(profile) = diagnostics {
             let entry_cpu_ns = if follower_sampling_decided {
@@ -3302,6 +3377,15 @@ impl WalV8ParallelCoordinator {
             profile.record_wal_v8_acquire(outcome, 1);
             if follower_sampling_decided {
                 profile.record_wal_v8_acquire(Counter::FollowersEntered, 1);
+                profile
+                    .record_wal_v8_acquire(Counter::WaiterAllocations, u64::from(waiter_allocated));
+                profile.record_wal_v8_acquire(Counter::WaiterReuses, u64::from(!waiter_allocated));
+                profile
+                    .record_wal_v8_acquire(Counter::RegistryOccupancySum, registry_occupancy_sum);
+                profile.record_wal_v8_acquire(
+                    Counter::RegistrySpilledRegistrations,
+                    registry_spilled_registrations,
+                );
                 profile.record_wal_v8_acquire(Counter::WaitReturns, wait_returns);
                 if rewaits != 0 {
                     profile.record_wal_v8_acquire(Counter::Rewaits, rewaits);
@@ -3461,21 +3545,17 @@ impl Drop for WalV8DurabilityDriver {
             // Skip covered followers. They return without taking ownership,
             // so one uncovered caller must also get a chance to drive.
             let durable_ticket_end = state.durable_ticket_end;
-            #[cfg(feature = "bench")]
-            let handoff_notification_batch = if state
+            let first_uncovered = state
                 .follower_waiters
-                .last_key_value()
-                .is_some_and(|(&(ticket_end, _), _)| ticket_end > durable_ticket_end)
-            {
+                .partition_point(|((ticket_end, _), _)| *ticket_end <= durable_ticket_end);
+            #[cfg(feature = "bench")]
+            let handoff_notification_batch = if first_uncovered < state.follower_waiters.len() {
                 begin_durability_notification_batch(inner, &mut state)
             } else {
                 None
             };
             let mut next = false;
-            for (_, waiter) in state.follower_waiters.range_mut((
-                std::ops::Bound::Excluded((durable_ticket_end, usize::MAX)),
-                std::ops::Bound::Unbounded,
-            )) {
+            for (_, waiter) in &mut state.follower_waiters[first_uncovered..] {
                 if waiter.condvar.notify_one() {
                     next = true;
                     #[cfg(feature = "bench")]
@@ -4305,7 +4385,7 @@ fn notify_terminal_followers(
     };
     #[cfg(feature = "bench")]
     let mut notified = 0;
-    for waiter in state.follower_waiters.values_mut() {
+    for (_, waiter) in &mut state.follower_waiters {
         if waiter.condvar.notify_one() {
             #[cfg(feature = "bench")]
             {
@@ -4333,21 +4413,17 @@ fn notify_terminal_followers(
 
 fn notify_covered_followers(_inner: &CoordinatorInner, state: &mut CoordinatorState) -> u64 {
     let durable_ticket_end = state.durable_ticket_end;
-    #[cfg(feature = "bench")]
-    let notification_batch = if state
+    let covered = state
         .follower_waiters
-        .first_key_value()
-        .is_some_and(|(&(ticket_end, _), _)| ticket_end <= durable_ticket_end)
-    {
+        .partition_point(|((ticket_end, _), _)| *ticket_end <= durable_ticket_end);
+    #[cfg(feature = "bench")]
+    let notification_batch = if covered != 0 {
         begin_durability_notification_batch(_inner, state)
     } else {
         None
     };
     let mut notified = 0;
-    for (_, waiter) in state
-        .follower_waiters
-        .range_mut(..=(durable_ticket_end, usize::MAX))
-    {
+    for (_, waiter) in &mut state.follower_waiters[..covered] {
         if waiter.condvar.notify_one() {
             notified += 1;
             #[cfg(feature = "bench")]
@@ -4405,7 +4481,7 @@ fn finish_durability_notification_batch(
     let Some(batch) = batch else {
         return;
     };
-    for waiter in state.follower_waiters.values_mut() {
+    for (_, waiter) in &mut state.follower_waiters {
         if let Some(notification) = waiter
             .notification
             .as_mut()
@@ -7189,6 +7265,66 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn follower_reuses_waiter_across_poisoned_coordinators() -> Result<()> {
+        let first = coordinator(8)?;
+        let second = coordinator(8)?;
+        let _first_entry = admit(&batch(10), &first)?.encode()?;
+        let _second_entry = admit(&batch(10), &second)?.encode()?;
+        let first_driver = first
+            .acquire_durability_driver(1)?
+            .context("missing driver")?;
+        let second_driver = second
+            .acquire_durability_driver(1)?
+            .context("missing driver")?;
+
+        let first_follower = first.clone();
+        let second_follower = second.clone();
+        let follower = std::thread::spawn(move || {
+            assert!(first_follower.acquire_durability_driver(1).is_err());
+            let first_address = CACHED_FOLLOWER_CONDVAR.with(|slot| {
+                let cached = slot.take().expect("waiter returned after poison");
+                let address = Arc::as_ptr(&cached);
+                slot.set(Some(cached));
+                address
+            });
+            assert!(second_follower.acquire_durability_driver(1).is_err());
+            let cached = CACHED_FOLLOWER_CONDVAR.with(std::cell::Cell::take);
+            assert_eq!(
+                first_address,
+                Arc::as_ptr(&cached.expect("waiter returned again"))
+            );
+        });
+
+        wait_for_waiter_count(&first, 1);
+        drop(first_driver);
+        wait_for_waiter_count(&second, 1);
+        drop(second_driver);
+        follower.join().expect("follower panicked");
+        assert!(first.inner.state.lock().follower_waiters.is_empty());
+        assert!(second.inner.state.lock().follower_waiters.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn follower_waiter_lease_reuses_only_unregistered_condvars() {
+        let first = FollowerWaiterLease::acquire(|| {});
+        let registered = Arc::clone(first.condvar());
+        drop(first);
+
+        let second = FollowerWaiterLease::acquire(|| {});
+        assert!(!Arc::ptr_eq(&registered, second.condvar()));
+        let second_address = Arc::as_ptr(second.condvar());
+
+        let overlapping = FollowerWaiterLease::acquire(|| {});
+        assert_ne!(second_address, Arc::as_ptr(overlapping.condvar()));
+        drop(overlapping);
+        drop(second);
+
+        let reused = FollowerWaiterLease::acquire(|| {});
+        assert_eq!(second_address, Arc::as_ptr(reused.condvar()));
+    }
+
     #[cfg(feature = "bench")]
     #[test]
     fn bench_wake_metadata_is_kept_per_registration() -> Result<()> {
@@ -7198,40 +7334,46 @@ mod tests {
         let first_key = (1, Arc::as_ptr(&first_condvar) as usize);
         let second_key = (2, Arc::as_ptr(&second_condvar) as usize);
         let mut state = coordinator.inner.state.lock();
-        state.follower_waiters.insert(
+        state.follower_waiters.push((
             first_key,
             DurabilityFollowerWaiter {
                 condvar: first_condvar,
                 notification: None,
             },
-        );
-        state.follower_waiters.insert(
+        ));
+        state.follower_waiters.push((
             second_key,
             DurabilityFollowerWaiter {
                 condvar: second_condvar,
                 notification: None,
             },
-        );
+        ));
 
         let publish_batch = DurabilityFollowerNotificationBatch { generation: 1 };
         note_durability_follower_notification(
             state
                 .follower_waiters
-                .get_mut(&first_key)
+                .iter_mut()
+                .find(|(key, _)| *key == first_key)
+                .map(|(_, waiter)| waiter)
                 .expect("first waiter exists"),
             Some(publish_batch),
         );
         note_durability_follower_notification(
             state
                 .follower_waiters
-                .get_mut(&second_key)
+                .iter_mut()
+                .find(|(key, _)| *key == second_key)
+                .map(|(_, waiter)| waiter)
                 .expect("second waiter exists"),
             Some(publish_batch),
         );
         finish_durability_notification_batch(&mut state, Some(publish_batch), 2);
         let first_wake = state
             .follower_waiters
-            .get(&first_key)
+            .iter()
+            .find(|(key, _)| *key == first_key)
+            .map(|(_, waiter)| waiter)
             .and_then(|waiter| waiter.notification)
             .expect("first waiter has publish metadata");
 
@@ -7239,7 +7381,9 @@ mod tests {
         note_durability_follower_notification(
             state
                 .follower_waiters
-                .get_mut(&second_key)
+                .iter_mut()
+                .find(|(key, _)| *key == second_key)
+                .map(|(_, waiter)| waiter)
                 .expect("second waiter exists"),
             Some(handoff_batch),
         );
@@ -7248,13 +7392,17 @@ mod tests {
         assert_eq!(
             state
                 .follower_waiters
-                .get(&first_key)
+                .iter()
+                .find(|(key, _)| *key == first_key)
+                .map(|(_, waiter)| waiter)
                 .and_then(|waiter| waiter.notification),
             Some(first_wake),
         );
         let second_wake = state
             .follower_waiters
-            .get(&second_key)
+            .iter()
+            .find(|(key, _)| *key == second_key)
+            .map(|(_, waiter)| waiter)
             .and_then(|waiter| waiter.notification)
             .expect("second waiter has handoff metadata");
         assert_eq!(first_wake.notified_waiters, 2);
@@ -7316,6 +7464,93 @@ mod tests {
         }
         assert!(coordinator.inner.state.lock().follower_waiters.is_empty());
         driver.complete();
+        Ok(())
+    }
+
+    #[test]
+    fn spilled_follower_registry_preserves_order_through_publication_and_handoff() -> Result<()> {
+        let coordinator = coordinator(8)?;
+        let mut first = admit(&batch(10), &coordinator)?.encode()?;
+        mark_producer_ready(&mut first, &coordinator, true)?;
+        let mut driver = coordinator
+            .acquire_durability_driver(1)?
+            .context("missing driver")?;
+        let frontier = coordinator.reserve_frontier(1)?;
+        let mut second = admit(&batch(20), &coordinator)?.encode()?;
+        mark_producer_ready(&mut second, &coordinator, true)?;
+
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut followers = Vec::new();
+        // Register later tickets first, then earlier tickets, to exercise
+        // ordered insertion and spill beyond the inline capacity.
+        for ticket_end in [2, 1] {
+            for _ in 0..16 {
+                let (coordinator, send) = (coordinator.clone(), send.clone());
+                followers.push(std::thread::spawn(move || {
+                    let result = (|| -> Result<bool> {
+                        if let Some(mut driver) =
+                            coordinator.acquire_durability_driver(ticket_end)?
+                        {
+                            let frontier = coordinator.reserve_frontier(ticket_end)?;
+                            coordinator.publish_durable_frontier(frontier)?;
+                            driver.complete();
+                            Ok(true)
+                        } else {
+                            Ok(false)
+                        }
+                    })();
+                    let _ = send.send((ticket_end, result));
+                }));
+            }
+            wait_for_waiter_count(&coordinator, if ticket_end == 2 { 16 } else { 32 });
+        }
+        {
+            let state = coordinator.inner.state.lock();
+            assert!(state.follower_waiters.spilled());
+            assert_eq!(state.follower_waiters.len(), 32);
+            assert!(
+                state
+                    .follower_waiters
+                    .windows(2)
+                    .all(|pair| pair[0].0 < pair[1].0)
+            );
+        }
+
+        coordinator.publish_durable_frontier(frontier)?;
+        first.disarm_after_durable();
+        for _ in 0..16 {
+            let (ticket_end, result) = receive.recv_timeout(Duration::from_secs(2))?;
+            assert_eq!(ticket_end, 1);
+            assert!(!result?);
+        }
+        {
+            let state = coordinator.inner.state.lock();
+            assert_eq!(state.follower_waiters.len(), 16);
+            assert!(state.follower_waiters.iter().all(|((end, _), _)| *end == 2));
+            assert!(
+                state
+                    .follower_waiters
+                    .windows(2)
+                    .all(|pair| pair[0].0 < pair[1].0)
+            );
+        }
+
+        driver.complete();
+        drop(driver);
+        let mut elected = 0;
+        for _ in 0..16 {
+            let (ticket_end, result) = receive.recv_timeout(Duration::from_secs(2))?;
+            assert_eq!(ticket_end, 2);
+            elected += usize::from(result?);
+        }
+        for follower in followers {
+            follower.join().expect("follower panicked");
+        }
+        second.disarm_after_durable();
+        assert_eq!(elected, 1);
+        assert_eq!(coordinator.durable_ticket_end(), 2);
+        assert_eq!(coordinator.inner.state.lock().durability_driver_waiters, 0);
+        assert!(coordinator.inner.state.lock().follower_waiters.is_empty());
         Ok(())
     }
 
@@ -7428,8 +7663,9 @@ mod tests {
                 .state
                 .lock()
                 .follower_waiters
-                .first_key_value()
-                .map(|(&(end, _), _)| end),
+                .iter()
+                .map(|((end, _), _)| *end)
+                .min(),
             Some(3),
         );
 
