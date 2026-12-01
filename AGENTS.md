@@ -5,7 +5,7 @@ A toy LSM-tree-based key-value storage engine written in Rust. This is an educat
 ## Technology Stack
 
 - **Language**: Rust (Edition 2024)
-- **Toolchain**: Nightly (`nightly-2026-09-23`), managed via `rust-toolchain` file
+- **Toolchain**: Nightly, pinned in the `rust-toolchain` file
 - **Build Tool**: Cargo + cargo-make (minimum version `0.37.24`, in `Makefile.toml`)
 - **Test Runner**: cargo-nextest `0.9.145`
 - **Coverage**: cargo-llvm-cov `0.9.0`

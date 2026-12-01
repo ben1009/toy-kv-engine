@@ -192,951 +192,6 @@ impl CompactionTask {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    use crate::{
-        key::KeySlice,
-        lsm_storage::{LsmStorageInner, LsmStorageOptions},
-        table::SsTableBuilder,
-        vlog::{KvKind, encode_ttl_value},
-    };
-
-    fn build_test_sst(
-        storage: &LsmStorageInner,
-        sst_id: usize,
-        key: &[u8],
-        ts: u64,
-    ) -> Arc<SsTable> {
-        let mut builder = SsTableBuilder::new(storage.options.block_size);
-        let encoded = KeySlice::for_testing_from_slice_with_ts(key, ts);
-
-        builder.add(encoded.as_key_slice(), b"v").unwrap();
-
-        Arc::new(
-            builder
-                .build(sst_id, None, storage.path_of_sst(sst_id))
-                .unwrap(),
-        )
-    }
-
-    fn build_test_ttl_sst(
-        storage: &LsmStorageInner,
-        sst_id: usize,
-        key: &[u8],
-        ts: u64,
-        expire_at_secs: u64,
-    ) -> Arc<SsTable> {
-        let mut builder = SsTableBuilder::new(storage.options.block_size);
-        let encoded = KeySlice::for_testing_from_slice_with_ts(key, ts);
-        let value = encode_ttl_value(KvKind::TtlInline, expire_at_secs, b"v");
-        builder
-            .add_with_ttl(encoded.as_key_slice(), &value)
-            .unwrap();
-
-        Arc::new(
-            builder
-                .build(sst_id, None, storage.path_of_sst(sst_id))
-                .unwrap(),
-        )
-    }
-
-    fn build_test_multi_version_sst(
-        storage: &LsmStorageInner,
-        sst_id: usize,
-        key: &[u8],
-        tses: &[u64],
-    ) -> Arc<SsTable> {
-        let mut builder = SsTableBuilder::new(storage.options.block_size);
-        for &ts in tses {
-            let encoded = KeySlice::for_testing_from_slice_with_ts(key, ts);
-            builder.add(encoded.as_key_slice(), b"v").unwrap();
-        }
-
-        Arc::new(
-            builder
-                .build(sst_id, None, storage.path_of_sst(sst_id))
-                .unwrap(),
-        )
-    }
-
-    fn build_test_multi_ttl_sst(
-        storage: &LsmStorageInner,
-        sst_id: usize,
-        key: &[u8],
-        tses_and_expire_secs: &[(u64, u64)],
-    ) -> Arc<SsTable> {
-        let mut builder = SsTableBuilder::new(storage.options.block_size);
-        for &(ts, expire_at_secs) in tses_and_expire_secs {
-            let encoded = KeySlice::for_testing_from_slice_with_ts(key, ts);
-            let value = encode_ttl_value(KvKind::TtlInline, expire_at_secs, b"v");
-            builder
-                .add_with_ttl(encoded.as_key_slice(), &value)
-                .unwrap();
-        }
-
-        Arc::new(
-            builder
-                .build(sst_id, None, storage.path_of_sst(sst_id))
-                .unwrap(),
-        )
-    }
-
-    #[test]
-    fn test_compact_to_bottom_level() {
-        let force = CompactionTask::ForceFullCompaction {
-            l0_sstables: vec![],
-            l1_sstables: vec![],
-        };
-        assert!(force.compact_to_bottom_level());
-
-        let leveled = CompactionTask::Leveled(LeveledCompactionTask {
-            upper_level: Some(1),
-            upper_level_sst_ids: vec![],
-            lower_level: 2,
-            lower_level_sst_ids: vec![],
-            is_lower_level_bottom_level: true,
-        });
-        assert!(leveled.compact_to_bottom_level());
-
-        let leveled_no = CompactionTask::Leveled(LeveledCompactionTask {
-            upper_level: Some(1),
-            upper_level_sst_ids: vec![],
-            lower_level: 2,
-            lower_level_sst_ids: vec![],
-            is_lower_level_bottom_level: false,
-        });
-        assert!(!leveled_no.compact_to_bottom_level());
-
-        let simple = CompactionTask::Simple(SimpleLeveledCompactionTask {
-            upper_level: None,
-            upper_level_sst_ids: vec![],
-            lower_level: 1,
-            lower_level_sst_ids: vec![],
-            is_lower_level_bottom_level: true,
-        });
-        assert!(simple.compact_to_bottom_level());
-
-        let tiered = CompactionTask::Tiered(TieredCompactionTask {
-            tiers: vec![],
-            bottom_tier_included: true,
-        });
-        assert!(tiered.compact_to_bottom_level());
-
-        let tiered_no = CompactionTask::Tiered(TieredCompactionTask {
-            tiers: vec![],
-            bottom_tier_included: false,
-        });
-        assert!(!tiered_no.compact_to_bottom_level());
-    }
-
-    #[test]
-    fn test_is_upper_level_compaction() {
-        let force = CompactionTask::ForceFullCompaction {
-            l0_sstables: vec![],
-            l1_sstables: vec![],
-        };
-        assert!(!force.is_upper_level_compaction());
-
-        // Leveled: lower_level=1 → upper
-        let lev1 = CompactionTask::Leveled(LeveledCompactionTask {
-            upper_level: None,
-            upper_level_sst_ids: vec![],
-            lower_level: 1,
-            lower_level_sst_ids: vec![],
-            is_lower_level_bottom_level: false,
-        });
-        assert!(lev1.is_upper_level_compaction());
-
-        // Leveled: lower_level=2 → upper
-        let lev2 = CompactionTask::Leveled(LeveledCompactionTask {
-            upper_level: Some(1),
-            upper_level_sst_ids: vec![],
-            lower_level: 2,
-            lower_level_sst_ids: vec![],
-            is_lower_level_bottom_level: false,
-        });
-        assert!(lev2.is_upper_level_compaction());
-
-        // Leveled: lower_level=3 → NOT upper
-        let lev3 = CompactionTask::Leveled(LeveledCompactionTask {
-            upper_level: Some(2),
-            upper_level_sst_ids: vec![],
-            lower_level: 3,
-            lower_level_sst_ids: vec![],
-            is_lower_level_bottom_level: true,
-        });
-        assert!(!lev3.is_upper_level_compaction());
-
-        // Simple: lower_level=2 → upper
-        let simp = CompactionTask::Simple(SimpleLeveledCompactionTask {
-            upper_level: None,
-            upper_level_sst_ids: vec![],
-            lower_level: 2,
-            lower_level_sst_ids: vec![],
-            is_lower_level_bottom_level: false,
-        });
-        assert!(simp.is_upper_level_compaction());
-
-        // Simple: lower_level=5 → NOT upper
-        let simp5 = CompactionTask::Simple(SimpleLeveledCompactionTask {
-            upper_level: Some(4),
-            upper_level_sst_ids: vec![],
-            lower_level: 5,
-            lower_level_sst_ids: vec![],
-            is_lower_level_bottom_level: true,
-        });
-        assert!(!simp5.is_upper_level_compaction());
-
-        // Tiered: bottom_tier_included=false → upper (minor compaction)
-        let tiered_minor = CompactionTask::Tiered(TieredCompactionTask {
-            tiers: vec![],
-            bottom_tier_included: false,
-        });
-        assert!(tiered_minor.is_upper_level_compaction());
-
-        // Tiered: bottom_tier_included=true → NOT upper
-        let tiered_major = CompactionTask::Tiered(TieredCompactionTask {
-            tiers: vec![],
-            bottom_tier_included: true,
-        });
-        assert!(!tiered_major.is_upper_level_compaction());
-    }
-
-    #[test]
-    fn test_generate_mvcc_gc_task_uses_effective_bottommost_level() {
-        let dir = tempdir().unwrap();
-        let options = LsmStorageOptions {
-            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
-                level_size_multiplier: 2,
-                level0_file_num_compaction_trigger: 8,
-                max_levels: 3,
-                base_level_size_mb: 128,
-            }),
-            ..LsmStorageOptions::default_for_test()
-        };
-        let storage = LsmStorageInner::open(&dir, options).unwrap();
-        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
-
-        let sst_id = storage.next_sst_id();
-        let mut builder = SsTableBuilder::new(storage.options.block_size);
-        builder
-            .add(
-                KeySlice::for_testing_from_slice_with_ts(b"a", 3).as_key_slice(),
-                b"v3",
-            )
-            .unwrap();
-        builder
-            .add(
-                KeySlice::for_testing_from_slice_with_ts(b"a", 2).as_key_slice(),
-                b"v2",
-            )
-            .unwrap();
-        let sst = Arc::new(
-            builder
-                .build(sst_id, None, storage.path_of_sst(sst_id))
-                .unwrap(),
-        );
-        let mut snapshot = storage.state.load().as_ref().clone();
-        snapshot.levels[0].1.push(sst_id);
-        snapshot.sstables.insert(sst_id, sst);
-        storage.state.store(Arc::new(snapshot));
-
-        let task = storage
-            .generate_mvcc_gc_task(storage.state.load().as_ref())
-            .expect("expected GC task");
-
-        match task {
-            CompactionTask::Leveled(task) => {
-                assert_eq!(task.upper_level, Some(1));
-                assert_eq!(task.lower_level, 1);
-                assert_eq!(task.upper_level_sst_ids, vec![sst_id]);
-            }
-            other => panic!("expected leveled task, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_generate_mvcc_gc_task_skips_noop_leveled_bottom_sst() {
-        let dir = tempdir().unwrap();
-        let options = LsmStorageOptions {
-            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
-                level_size_multiplier: 2,
-                level0_file_num_compaction_trigger: 8,
-                max_levels: 3,
-                base_level_size_mb: 128,
-            }),
-            ..LsmStorageOptions::default_for_test()
-        };
-        let storage = LsmStorageInner::open(&dir, options).unwrap();
-        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
-
-        let sst_id = storage.next_sst_id();
-        let sst = build_test_sst(&storage, sst_id, b"a", 3);
-        let mut snapshot = storage.state.load().as_ref().clone();
-        snapshot.levels[0].1.push(sst_id);
-        snapshot.sstables.insert(sst_id, sst);
-        storage.state.store(Arc::new(snapshot));
-
-        assert!(
-            storage
-                .generate_mvcc_gc_task(storage.state.load().as_ref())
-                .is_none(),
-            "fully-old leveled SSTs without reclaimable MVCC entries should be skipped"
-        );
-    }
-
-    #[test]
-    fn test_generate_mvcc_gc_task_leveled_prefers_redundant_versions_over_plain_sst() {
-        let dir = tempdir().unwrap();
-        let options = LsmStorageOptions {
-            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
-                level_size_multiplier: 2,
-                level0_file_num_compaction_trigger: 8,
-                max_levels: 3,
-                base_level_size_mb: 128,
-            }),
-            ..LsmStorageOptions::default_for_test()
-        };
-        let storage = LsmStorageInner::open(&dir, options).unwrap();
-        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
-
-        let sst_with_redundancy = storage.next_sst_id();
-        let plain_sst = storage.next_sst_id();
-        let redundant_obj =
-            build_test_multi_version_sst(&storage, sst_with_redundancy, b"a", &[4, 3]);
-        let plain_obj = build_test_sst(&storage, plain_sst, b"b", 4);
-
-        let mut snapshot = storage.state.load().as_ref().clone();
-        snapshot.levels[0]
-            .1
-            .extend([sst_with_redundancy, plain_sst]);
-        snapshot.sstables.insert(sst_with_redundancy, redundant_obj);
-        snapshot.sstables.insert(plain_sst, plain_obj);
-        storage.state.store(Arc::new(snapshot));
-
-        let task = storage
-            .generate_mvcc_gc_task(storage.state.load().as_ref())
-            .expect("expected GC task");
-
-        match task {
-            CompactionTask::Leveled(task) => {
-                assert_eq!(task.upper_level, Some(1));
-                assert_eq!(task.lower_level, 1);
-                assert_eq!(task.upper_level_sst_ids, vec![sst_with_redundancy]);
-            }
-            other => panic!("expected leveled task, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_generate_mvcc_gc_task_leveled_prefers_larger_sst_on_equal_score() {
-        let dir = tempdir().unwrap();
-        let options = LsmStorageOptions {
-            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
-                level_size_multiplier: 2,
-                level0_file_num_compaction_trigger: 8,
-                max_levels: 3,
-                base_level_size_mb: 128,
-            }),
-            ..LsmStorageOptions::default_for_test()
-        };
-        let storage = LsmStorageInner::open(&dir, options).unwrap();
-        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
-
-        let small_sst = storage.next_sst_id();
-        let large_sst = storage.next_sst_id();
-        let small_obj = build_test_multi_version_sst(&storage, small_sst, b"a", &[4, 3]);
-        let large_obj = build_test_multi_version_sst(
-            &storage,
-            large_sst,
-            b"this-key-is-deliberately-long",
-            &[4, 3],
-        );
-
-        let mut snapshot = storage.state.load().as_ref().clone();
-        snapshot.levels[0].1.extend([small_sst, large_sst]);
-        snapshot.sstables.insert(small_sst, small_obj);
-        snapshot.sstables.insert(large_sst, large_obj);
-        storage.state.store(Arc::new(snapshot));
-
-        let task = storage
-            .generate_mvcc_gc_task(storage.state.load().as_ref())
-            .expect("expected GC task");
-
-        match task {
-            CompactionTask::Leveled(task) => {
-                assert_eq!(task.upper_level, Some(1));
-                assert_eq!(task.lower_level, 1);
-                assert_eq!(task.upper_level_sst_ids, vec![large_sst]);
-            }
-            other => panic!("expected leveled task, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_generate_mvcc_gc_task_leveled_prefers_expired_ttl_sst_without_size_pressure() {
-        let dir = tempdir().unwrap();
-        let options = LsmStorageOptions {
-            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
-                level_size_multiplier: 2,
-                level0_file_num_compaction_trigger: 8,
-                max_levels: 3,
-                base_level_size_mb: 128,
-            }),
-            ..LsmStorageOptions::default_for_test()
-        };
-        let storage = LsmStorageInner::open(&dir, options).unwrap();
-        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
-        let expire_at_secs = crate::vlog::wall_clock_secs().saturating_sub(1);
-
-        let ttl_sst = storage.next_sst_id();
-        let plain_sst = storage.next_sst_id();
-        let ttl_obj = build_test_multi_ttl_sst(
-            &storage,
-            ttl_sst,
-            b"a",
-            &[(5, expire_at_secs), (4, expire_at_secs)],
-        );
-        let plain_obj = build_test_sst(&storage, plain_sst, b"b", 4);
-
-        let mut snapshot = storage.state.load().as_ref().clone();
-        snapshot.levels[0].1.extend([ttl_sst, plain_sst]);
-        snapshot.sstables.insert(ttl_sst, ttl_obj);
-        snapshot.sstables.insert(plain_sst, plain_obj);
-        storage.state.store(Arc::new(snapshot));
-
-        let task = storage
-            .generate_mvcc_gc_task(storage.state.load().as_ref())
-            .expect("expected GC task");
-
-        match task {
-            CompactionTask::Leveled(task) => {
-                assert_eq!(task.upper_level, Some(1));
-                assert_eq!(task.lower_level, 1);
-                assert_eq!(task.upper_level_sst_ids, vec![ttl_sst]);
-            }
-            other => panic!("expected leveled task, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_generate_mvcc_gc_task_leveled_accepts_partially_expired_ttl_sst() {
-        let dir = tempdir().unwrap();
-        let options = LsmStorageOptions {
-            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
-                level_size_multiplier: 2,
-                level0_file_num_compaction_trigger: 8,
-                max_levels: 3,
-                base_level_size_mb: 128,
-            }),
-            ..LsmStorageOptions::default_for_test()
-        };
-        let storage = LsmStorageInner::open(&dir, options).unwrap();
-        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
-        let expired_at_secs = crate::vlog::wall_clock_secs().saturating_sub(1);
-        let future_at_secs = crate::vlog::wall_clock_secs().saturating_add(60);
-
-        let ttl_sst = storage.next_sst_id();
-        let plain_sst = storage.next_sst_id();
-        let mut ttl_builder = SsTableBuilder::new(storage.options.block_size);
-        ttl_builder
-            .add_with_ttl(
-                KeySlice::for_testing_from_slice_with_ts(b"a", 5).as_key_slice(),
-                &encode_ttl_value(KvKind::TtlInline, expired_at_secs, b"va"),
-            )
-            .unwrap();
-        ttl_builder
-            .add_with_ttl(
-                KeySlice::for_testing_from_slice_with_ts(b"b", 4).as_key_slice(),
-                &encode_ttl_value(KvKind::TtlInline, future_at_secs, b"vb"),
-            )
-            .unwrap();
-        let ttl_obj = Arc::new(
-            ttl_builder
-                .build(ttl_sst, None, storage.path_of_sst(ttl_sst))
-                .unwrap(),
-        );
-        let plain_obj = build_test_sst(&storage, plain_sst, b"c", 4);
-
-        let mut snapshot = storage.state.load().as_ref().clone();
-        snapshot.levels[0].1.extend([ttl_sst, plain_sst]);
-        snapshot.sstables.insert(ttl_sst, ttl_obj);
-        snapshot.sstables.insert(plain_sst, plain_obj);
-        storage.state.store(Arc::new(snapshot));
-
-        let task = storage
-            .generate_mvcc_gc_task(storage.state.load().as_ref())
-            .expect("expected GC task");
-
-        match task {
-            CompactionTask::Leveled(task) => {
-                assert_eq!(task.upper_level, Some(1));
-                assert_eq!(task.lower_level, 1);
-                assert_eq!(task.upper_level_sst_ids, vec![ttl_sst]);
-            }
-            other => panic!("expected leveled task, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_generate_mvcc_gc_task_leveled_accepts_range_only_bottom_level() {
-        let dir = tempdir().unwrap();
-        let options = LsmStorageOptions {
-            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
-                level_size_multiplier: 2,
-                level0_file_num_compaction_trigger: 8,
-                max_levels: 3,
-                base_level_size_mb: 128,
-            }),
-            ..LsmStorageOptions::default_for_test()
-        };
-        let storage = LsmStorageInner::open(&dir, options).unwrap();
-        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
-
-        let sst_id = storage.next_sst_id();
-        let mut builder = SsTableBuilder::new(storage.options.block_size);
-        builder.add_range_tombstones(vec![crate::range_tombstone::RangeTombstoneFragment {
-            start: bytes::Bytes::from_static(b"a"),
-            end: bytes::Bytes::from_static(b"z"),
-            covering_ts: vec![3],
-        }]);
-        let sst = Arc::new(
-            builder
-                .build(sst_id, None, storage.path_of_sst(sst_id))
-                .unwrap(),
-        );
-
-        let mut snapshot = storage.state.load().as_ref().clone();
-        snapshot.range_only_ssts = vec![(1, vec![sst_id])];
-        snapshot.sstables.insert(sst_id, sst);
-        storage.state.store(Arc::new(snapshot));
-
-        let task = storage
-            .generate_mvcc_gc_task(storage.state.load().as_ref())
-            .expect("expected GC task");
-
-        match task {
-            CompactionTask::Leveled(task) => {
-                assert_eq!(task.upper_level, Some(1));
-                assert_eq!(task.upper_level_sst_ids, Vec::<usize>::new());
-                assert_eq!(task.lower_level, 1);
-                assert_eq!(task.lower_level_sst_ids, vec![sst_id]);
-            }
-            other => panic!("expected leveled task, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_tiered_compaction_tracks_generated_range_only_ssts() {
-        let dir = tempdir().unwrap();
-        let options = LsmStorageOptions {
-            compaction_options: CompactionOptions::Tiered(TieredCompactionOptions {
-                num_tiers: 3,
-                max_size_amplification_percent: 200,
-                size_ratio: 1,
-                min_merge_width: 2,
-                max_merge_width: None,
-            }),
-            manifest_snapshot_threshold_bytes: 1,
-            ..LsmStorageOptions::default_for_test()
-        };
-        let storage = LsmStorageInner::open(&dir, options).unwrap();
-        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
-
-        let point_sst_id = storage.next_sst_id();
-        let range_only_sst_id = storage.next_sst_id();
-        let point_sst = build_test_sst(&storage, point_sst_id, b"m", 3);
-        let mut ro_builder = SsTableBuilder::new(storage.options.block_size);
-        ro_builder.add_range_tombstones(vec![crate::range_tombstone::RangeTombstoneFragment {
-            start: bytes::Bytes::from_static(b"a"),
-            end: bytes::Bytes::from_static(b"z"),
-            covering_ts: vec![5],
-        }]);
-        let range_only_sst = Arc::new(
-            ro_builder
-                .build(
-                    range_only_sst_id,
-                    None,
-                    storage.path_of_sst(range_only_sst_id),
-                )
-                .unwrap(),
-        );
-
-        let mut snapshot = storage.state.load().as_ref().clone();
-        snapshot.levels = vec![(7, vec![point_sst_id])];
-        snapshot.range_only_ssts = vec![(7, vec![range_only_sst_id])];
-        snapshot.sstables.insert(point_sst_id, point_sst);
-        snapshot.sstables.insert(range_only_sst_id, range_only_sst);
-        storage.state.store(Arc::new(snapshot));
-        let state = storage.state.load();
-        storage
-            .manifest
-            .as_ref()
-            .expect("manifest initialized")
-            .snapshot(crate::manifest::ManifestRecord::Snapshot {
-                l0_sstables: state.l0_sstables.clone(),
-                levels: state.levels.clone(),
-                range_only_ssts: state.range_only_ssts.clone(),
-                next_sst_id: storage.current_sst_id(),
-                vlog_references: vec![],
-                imm_memtable_ids: state.imm_memtables.iter().map(|m| m.id()).collect(),
-                pitr_memtable_segments: LsmStorageInner::snapshot_pitr_memtable_segments(
-                    state.imm_memtables.iter().map(|memtable| memtable.as_ref()),
-                ),
-                active_compaction_filters: storage.snapshot_compaction_filters(),
-                next_compaction_filter_id: storage.snapshot_compaction_filter_next_id(),
-                format_version: crate::manifest::MANIFEST_FORMAT_VERSION,
-                immutable_file_metadata: state.immutable_file_metadata.clone(),
-                pitr_state: Some(storage.pitr_state.lock().clone()),
-            })
-            .unwrap();
-        drop(state);
-
-        let task = CompactionTask::Tiered(TieredCompactionTask {
-            tiers: vec![(7, vec![point_sst_id])],
-            bottom_tier_included: true,
-        });
-        storage.publish_compaction_task(&task).unwrap();
-
-        let state = storage.state.load();
-        assert_eq!(state.levels.len(), 1);
-        let new_tier_id = state.levels[0].0;
-        assert!(
-            state.levels[0].1.is_empty(),
-            "all point entries should have been dropped under the covering range tombstone"
-        );
-        let ro_ids = state
-            .range_only_ssts
-            .iter()
-            .find(|(tier_id, _)| *tier_id == new_tier_id)
-            .map(|(_, ids)| ids.clone())
-            .expect("expected replacement range-only SSTs");
-        assert_eq!(ro_ids.len(), 1);
-        assert_ne!(ro_ids[0], range_only_sst_id);
-        assert!(state.sstables.contains_key(&ro_ids[0]));
-        assert!(!state.sstables.contains_key(&point_sst_id));
-        assert!(!state.sstables.contains_key(&range_only_sst_id));
-    }
-
-    #[test]
-    fn test_reopen_recovers_tiered_range_only_compaction_v3() {
-        let dir = tempdir().unwrap();
-        let options = LsmStorageOptions {
-            compaction_options: CompactionOptions::Tiered(TieredCompactionOptions {
-                num_tiers: 3,
-                max_size_amplification_percent: 200,
-                size_ratio: 1,
-                min_merge_width: 2,
-                max_merge_width: None,
-            }),
-            ..LsmStorageOptions::default_for_test()
-        };
-        let storage = LsmStorageInner::open(&dir, options.clone()).unwrap();
-        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
-
-        let point_sst_id = storage.next_sst_id();
-        let range_only_sst_id = storage.next_sst_id();
-        let point_sst = build_test_sst(&storage, point_sst_id, b"m", 3);
-        let mut ro_builder = SsTableBuilder::new(storage.options.block_size);
-        ro_builder.add_range_tombstones(vec![crate::range_tombstone::RangeTombstoneFragment {
-            start: bytes::Bytes::from_static(b"a"),
-            end: bytes::Bytes::from_static(b"z"),
-            covering_ts: vec![5],
-        }]);
-        let range_only_sst = Arc::new(
-            ro_builder
-                .build(
-                    range_only_sst_id,
-                    None,
-                    storage.path_of_sst(range_only_sst_id),
-                )
-                .unwrap(),
-        );
-
-        let mut snapshot = storage.state.load().as_ref().clone();
-        snapshot.levels = vec![(7, vec![point_sst_id])];
-        snapshot.range_only_ssts = vec![(7, vec![range_only_sst_id])];
-        snapshot.sstables.insert(point_sst_id, point_sst);
-        snapshot.sstables.insert(range_only_sst_id, range_only_sst);
-        storage.state.store(Arc::new(snapshot));
-
-        let task = CompactionTask::Tiered(TieredCompactionTask {
-            tiers: vec![(7, vec![point_sst_id])],
-            bottom_tier_included: true,
-        });
-        storage.publish_compaction_task(&task).unwrap();
-        let expected = storage.state.load().as_ref().clone();
-        drop(storage);
-
-        let reopened = LsmStorageInner::open(&dir, options).unwrap();
-        let state = reopened.state.load();
-        assert_eq!(state.levels, expected.levels);
-        assert_eq!(state.range_only_ssts, expected.range_only_ssts);
-        assert_eq!(state.sstables.len(), expected.sstables.len());
-    }
-
-    #[test]
-    fn test_generate_mvcc_gc_task_tiered_accepts_range_only_bottom_tier() {
-        let dir = tempdir().unwrap();
-        let options = LsmStorageOptions {
-            compaction_options: CompactionOptions::Tiered(TieredCompactionOptions {
-                num_tiers: 3,
-                max_size_amplification_percent: 200,
-                size_ratio: 1,
-                min_merge_width: 2,
-                max_merge_width: None,
-            }),
-            ..LsmStorageOptions::default_for_test()
-        };
-        let storage = LsmStorageInner::open(&dir, options).unwrap();
-        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
-
-        let sst_id = storage.next_sst_id();
-        let mut builder = SsTableBuilder::new(storage.options.block_size);
-        builder.add_range_tombstones(vec![crate::range_tombstone::RangeTombstoneFragment {
-            start: bytes::Bytes::from_static(b"a"),
-            end: bytes::Bytes::from_static(b"z"),
-            covering_ts: vec![3],
-        }]);
-        let sst = Arc::new(
-            builder
-                .build(sst_id, None, storage.path_of_sst(sst_id))
-                .unwrap(),
-        );
-
-        let mut snapshot = storage.state.load().as_ref().clone();
-        snapshot.levels = vec![(7, vec![])];
-        snapshot.range_only_ssts = vec![(7, vec![sst_id])];
-        snapshot.sstables.insert(sst_id, sst);
-        storage.state.store(Arc::new(snapshot));
-
-        let task = storage
-            .generate_mvcc_gc_task(storage.state.load().as_ref())
-            .expect("expected GC task");
-
-        match task {
-            CompactionTask::Tiered(task) => {
-                assert_eq!(task.tiers, vec![(7, vec![])]);
-                assert!(task.bottom_tier_included);
-            }
-            other => panic!("expected tiered task, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_trigger_compaction_prefers_ordinary_over_gc_when_both_exist() {
-        let dir = tempdir().unwrap();
-        let options = LsmStorageOptions {
-            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
-                level_size_multiplier: 2,
-                level0_file_num_compaction_trigger: 1,
-                max_levels: 3,
-                base_level_size_mb: 128,
-            }),
-            ..LsmStorageOptions::default_for_test()
-        };
-        let storage = LsmStorageInner::open(&dir, options).unwrap();
-        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
-
-        let ordinary_sst = storage.next_sst_id();
-        let gc_sst = storage.next_sst_id();
-        let ordinary_obj = build_test_sst(&storage, ordinary_sst, b"l0", 5);
-        let gc_obj = build_test_multi_version_sst(&storage, gc_sst, b"gc", &[4, 3]);
-
-        let mut snapshot = storage.state.load().as_ref().clone();
-        snapshot.l0_sstables.push(ordinary_sst);
-        snapshot.levels[0].1.push(gc_sst);
-        snapshot.sstables.insert(ordinary_sst, ordinary_obj);
-        snapshot.sstables.insert(gc_sst, gc_obj);
-        storage.state.store(Arc::new(snapshot));
-
-        let snapshot = storage.state.load();
-        assert!(
-            storage
-                .compaction_controller
-                .generate_compaction_task(snapshot.as_ref())
-                .is_some(),
-            "ordinary compaction candidate should exist"
-        );
-        assert!(
-            storage.generate_mvcc_gc_task(snapshot.as_ref()).is_some(),
-            "MVCC GC candidate should coexist with ordinary compaction"
-        );
-
-        assert!(storage.try_reserve_ssts(&[ordinary_sst]));
-        assert_eq!(
-            storage.trigger_compaction().unwrap(),
-            CompactionTriggerOutcome::Submitted
-        );
-        assert_eq!(storage.state.load().l0_sstables, vec![ordinary_sst]);
-
-        assert_eq!(
-            storage.get(b"gc").unwrap(),
-            Some(bytes::Bytes::from_static(b"v"))
-        );
-        assert_eq!(
-            storage.get(b"l0").unwrap(),
-            Some(bytes::Bytes::from_static(b"v"))
-        );
-
-        storage.release_reserved_ssts(&[ordinary_sst]);
-        assert_eq!(
-            storage.trigger_compaction().unwrap(),
-            CompactionTriggerOutcome::Submitted
-        );
-        assert!(storage.state.load().l0_sstables.is_empty());
-    }
-
-    #[test]
-    fn test_generate_mvcc_gc_task_simple_rewrites_entire_bottom_level() {
-        let dir = tempdir().unwrap();
-        let options = LsmStorageOptions {
-            compaction_options: CompactionOptions::Simple(SimpleLeveledCompactionOptions {
-                size_ratio_percent: 200,
-                level0_file_num_compaction_trigger: 8,
-                max_levels: 3,
-            }),
-            ..LsmStorageOptions::default_for_test()
-        };
-        let storage = LsmStorageInner::open(&dir, options).unwrap();
-        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
-
-        let sst_a = storage.next_sst_id();
-        let sst_b = storage.next_sst_id();
-        let sst_a_obj = build_test_sst(&storage, sst_a, b"a", 3);
-        let sst_b_obj = build_test_sst(&storage, sst_b, b"a", 4);
-        let mut snapshot = storage.state.load().as_ref().clone();
-        snapshot.levels[0].1.extend([sst_a, sst_b]);
-        snapshot.sstables.insert(sst_a, sst_a_obj);
-        snapshot.sstables.insert(sst_b, sst_b_obj);
-        storage.state.store(Arc::new(snapshot));
-
-        let task = storage
-            .generate_mvcc_gc_task(storage.state.load().as_ref())
-            .expect("expected GC task");
-
-        match task {
-            CompactionTask::Simple(task) => {
-                assert_eq!(task.upper_level, Some(1));
-                assert_eq!(task.lower_level, 1);
-                assert_eq!(task.upper_level_sst_ids, vec![sst_a, sst_b]);
-            }
-            other => panic!("expected simple task, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_generate_mvcc_gc_task_simple_skips_disjoint_bottom_level() {
-        let dir = tempdir().unwrap();
-        let options = LsmStorageOptions {
-            compaction_options: CompactionOptions::Simple(SimpleLeveledCompactionOptions {
-                size_ratio_percent: 200,
-                level0_file_num_compaction_trigger: 8,
-                max_levels: 3,
-            }),
-            ..LsmStorageOptions::default_for_test()
-        };
-        let storage = LsmStorageInner::open(&dir, options).unwrap();
-        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
-
-        let sst_a = storage.next_sst_id();
-        let sst_b = storage.next_sst_id();
-        let sst_a_obj = build_test_sst(&storage, sst_a, b"a", 3);
-        let sst_b_obj = build_test_sst(&storage, sst_b, b"b", 4);
-        let mut snapshot = storage.state.load().as_ref().clone();
-        snapshot.levels[0].1.extend([sst_a, sst_b]);
-        snapshot.sstables.insert(sst_a, sst_a_obj);
-        snapshot.sstables.insert(sst_b, sst_b_obj);
-        storage.state.store(Arc::new(snapshot));
-
-        assert!(
-            storage
-                .generate_mvcc_gc_task(storage.state.load().as_ref())
-                .is_none(),
-            "disjoint bottom-level SSTs should not trigger standalone MVCC GC"
-        );
-    }
-
-    #[test]
-    fn test_generate_mvcc_gc_task_tiered_accepts_expired_ttl_sst() {
-        let dir = tempdir().unwrap();
-        let options = LsmStorageOptions {
-            compaction_options: CompactionOptions::Tiered(TieredCompactionOptions {
-                num_tiers: 3,
-                max_size_amplification_percent: 200,
-                size_ratio: 1,
-                min_merge_width: 2,
-                max_merge_width: None,
-            }),
-            ..LsmStorageOptions::default_for_test()
-        };
-        let storage = LsmStorageInner::open(&dir, options).unwrap();
-        storage.mvcc.as_ref().unwrap().update_commit_ts(1);
-
-        let sst_id = storage.next_sst_id();
-        let expire_at_secs = crate::vlog::wall_clock_secs().saturating_sub(1);
-        let sst = build_test_ttl_sst(&storage, sst_id, b"a", 10, expire_at_secs);
-        let mut snapshot = storage.state.load().as_ref().clone();
-        snapshot.levels = vec![(1, vec![sst_id])];
-        snapshot.sstables.insert(sst_id, sst);
-        storage.state.store(Arc::new(snapshot));
-
-        let task = storage
-            .generate_mvcc_gc_task(storage.state.load().as_ref())
-            .expect("expected GC task");
-
-        match task {
-            CompactionTask::Tiered(task) => {
-                assert_eq!(task.tiers, vec![(1, vec![sst_id])]);
-                assert!(task.bottom_tier_included);
-            }
-            other => panic!("expected tiered task, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_generate_mvcc_gc_task_tiered_skips_disjoint_bottom_level() {
-        let dir = tempdir().unwrap();
-        let options = LsmStorageOptions {
-            compaction_options: CompactionOptions::Tiered(TieredCompactionOptions {
-                num_tiers: 3,
-                max_size_amplification_percent: 200,
-                size_ratio: 1,
-                min_merge_width: 2,
-                max_merge_width: None,
-            }),
-            ..LsmStorageOptions::default_for_test()
-        };
-        let storage = LsmStorageInner::open(&dir, options).unwrap();
-        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
-
-        let sst_a = storage.next_sst_id();
-        let sst_b = storage.next_sst_id();
-        let sst_a_obj = build_test_sst(&storage, sst_a, b"a", 3);
-        let sst_b_obj = build_test_sst(&storage, sst_b, b"b", 4);
-        let mut snapshot = storage.state.load().as_ref().clone();
-        snapshot.levels = vec![(1, vec![sst_a, sst_b])];
-        snapshot.sstables.insert(sst_a, sst_a_obj);
-        snapshot.sstables.insert(sst_b, sst_b_obj);
-        storage.state.store(Arc::new(snapshot));
-
-        assert!(
-            storage
-                .generate_mvcc_gc_task(storage.state.load().as_ref())
-                .is_none(),
-            "disjoint bottom-tier SSTs should not trigger standalone MVCC GC"
-        );
-    }
-
-    #[test]
-    fn test_compaction_controller_flush_to_l0() {
-        assert!(CompactionController::NoCompaction.flush_to_l0());
-    }
-}
-
 pub(crate) enum CompactionController {
     Leveled(LeveledCompactionController),
     Tiered(TieredCompactionController),
@@ -3221,5 +2276,950 @@ impl LsmStorageInner {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    use crate::{
+        key::KeySlice,
+        lsm_storage::{LsmStorageInner, LsmStorageOptions},
+        table::SsTableBuilder,
+        vlog::{KvKind, encode_ttl_value},
+    };
+
+    fn build_test_sst(
+        storage: &LsmStorageInner,
+        sst_id: usize,
+        key: &[u8],
+        ts: u64,
+    ) -> Arc<SsTable> {
+        let mut builder = SsTableBuilder::new(storage.options.block_size);
+        let encoded = KeySlice::for_testing_from_slice_with_ts(key, ts);
+
+        builder.add(encoded.as_key_slice(), b"v").unwrap();
+
+        Arc::new(
+            builder
+                .build(sst_id, None, storage.path_of_sst(sst_id))
+                .unwrap(),
+        )
+    }
+
+    fn build_test_ttl_sst(
+        storage: &LsmStorageInner,
+        sst_id: usize,
+        key: &[u8],
+        ts: u64,
+        expire_at_secs: u64,
+    ) -> Arc<SsTable> {
+        let mut builder = SsTableBuilder::new(storage.options.block_size);
+        let encoded = KeySlice::for_testing_from_slice_with_ts(key, ts);
+        let value = encode_ttl_value(KvKind::TtlInline, expire_at_secs, b"v");
+        builder
+            .add_with_ttl(encoded.as_key_slice(), &value)
+            .unwrap();
+
+        Arc::new(
+            builder
+                .build(sst_id, None, storage.path_of_sst(sst_id))
+                .unwrap(),
+        )
+    }
+
+    fn build_test_multi_version_sst(
+        storage: &LsmStorageInner,
+        sst_id: usize,
+        key: &[u8],
+        tses: &[u64],
+    ) -> Arc<SsTable> {
+        let mut builder = SsTableBuilder::new(storage.options.block_size);
+        for &ts in tses {
+            let encoded = KeySlice::for_testing_from_slice_with_ts(key, ts);
+            builder.add(encoded.as_key_slice(), b"v").unwrap();
+        }
+
+        Arc::new(
+            builder
+                .build(sst_id, None, storage.path_of_sst(sst_id))
+                .unwrap(),
+        )
+    }
+
+    fn build_test_multi_ttl_sst(
+        storage: &LsmStorageInner,
+        sst_id: usize,
+        key: &[u8],
+        tses_and_expire_secs: &[(u64, u64)],
+    ) -> Arc<SsTable> {
+        let mut builder = SsTableBuilder::new(storage.options.block_size);
+        for &(ts, expire_at_secs) in tses_and_expire_secs {
+            let encoded = KeySlice::for_testing_from_slice_with_ts(key, ts);
+            let value = encode_ttl_value(KvKind::TtlInline, expire_at_secs, b"v");
+            builder
+                .add_with_ttl(encoded.as_key_slice(), &value)
+                .unwrap();
+        }
+
+        Arc::new(
+            builder
+                .build(sst_id, None, storage.path_of_sst(sst_id))
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn test_compact_to_bottom_level() {
+        let force = CompactionTask::ForceFullCompaction {
+            l0_sstables: vec![],
+            l1_sstables: vec![],
+        };
+        assert!(force.compact_to_bottom_level());
+
+        let leveled = CompactionTask::Leveled(LeveledCompactionTask {
+            upper_level: Some(1),
+            upper_level_sst_ids: vec![],
+            lower_level: 2,
+            lower_level_sst_ids: vec![],
+            is_lower_level_bottom_level: true,
+        });
+        assert!(leveled.compact_to_bottom_level());
+
+        let leveled_no = CompactionTask::Leveled(LeveledCompactionTask {
+            upper_level: Some(1),
+            upper_level_sst_ids: vec![],
+            lower_level: 2,
+            lower_level_sst_ids: vec![],
+            is_lower_level_bottom_level: false,
+        });
+        assert!(!leveled_no.compact_to_bottom_level());
+
+        let simple = CompactionTask::Simple(SimpleLeveledCompactionTask {
+            upper_level: None,
+            upper_level_sst_ids: vec![],
+            lower_level: 1,
+            lower_level_sst_ids: vec![],
+            is_lower_level_bottom_level: true,
+        });
+        assert!(simple.compact_to_bottom_level());
+
+        let tiered = CompactionTask::Tiered(TieredCompactionTask {
+            tiers: vec![],
+            bottom_tier_included: true,
+        });
+        assert!(tiered.compact_to_bottom_level());
+
+        let tiered_no = CompactionTask::Tiered(TieredCompactionTask {
+            tiers: vec![],
+            bottom_tier_included: false,
+        });
+        assert!(!tiered_no.compact_to_bottom_level());
+    }
+
+    #[test]
+    fn test_is_upper_level_compaction() {
+        let force = CompactionTask::ForceFullCompaction {
+            l0_sstables: vec![],
+            l1_sstables: vec![],
+        };
+        assert!(!force.is_upper_level_compaction());
+
+        // Leveled: lower_level=1 → upper
+        let lev1 = CompactionTask::Leveled(LeveledCompactionTask {
+            upper_level: None,
+            upper_level_sst_ids: vec![],
+            lower_level: 1,
+            lower_level_sst_ids: vec![],
+            is_lower_level_bottom_level: false,
+        });
+        assert!(lev1.is_upper_level_compaction());
+
+        // Leveled: lower_level=2 → upper
+        let lev2 = CompactionTask::Leveled(LeveledCompactionTask {
+            upper_level: Some(1),
+            upper_level_sst_ids: vec![],
+            lower_level: 2,
+            lower_level_sst_ids: vec![],
+            is_lower_level_bottom_level: false,
+        });
+        assert!(lev2.is_upper_level_compaction());
+
+        // Leveled: lower_level=3 → NOT upper
+        let lev3 = CompactionTask::Leveled(LeveledCompactionTask {
+            upper_level: Some(2),
+            upper_level_sst_ids: vec![],
+            lower_level: 3,
+            lower_level_sst_ids: vec![],
+            is_lower_level_bottom_level: true,
+        });
+        assert!(!lev3.is_upper_level_compaction());
+
+        // Simple: lower_level=2 → upper
+        let simp = CompactionTask::Simple(SimpleLeveledCompactionTask {
+            upper_level: None,
+            upper_level_sst_ids: vec![],
+            lower_level: 2,
+            lower_level_sst_ids: vec![],
+            is_lower_level_bottom_level: false,
+        });
+        assert!(simp.is_upper_level_compaction());
+
+        // Simple: lower_level=5 → NOT upper
+        let simp5 = CompactionTask::Simple(SimpleLeveledCompactionTask {
+            upper_level: Some(4),
+            upper_level_sst_ids: vec![],
+            lower_level: 5,
+            lower_level_sst_ids: vec![],
+            is_lower_level_bottom_level: true,
+        });
+        assert!(!simp5.is_upper_level_compaction());
+
+        // Tiered: bottom_tier_included=false → upper (minor compaction)
+        let tiered_minor = CompactionTask::Tiered(TieredCompactionTask {
+            tiers: vec![],
+            bottom_tier_included: false,
+        });
+        assert!(tiered_minor.is_upper_level_compaction());
+
+        // Tiered: bottom_tier_included=true → NOT upper
+        let tiered_major = CompactionTask::Tiered(TieredCompactionTask {
+            tiers: vec![],
+            bottom_tier_included: true,
+        });
+        assert!(!tiered_major.is_upper_level_compaction());
+    }
+
+    #[test]
+    fn test_generate_mvcc_gc_task_uses_effective_bottommost_level() {
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                level_size_multiplier: 2,
+                level0_file_num_compaction_trigger: 8,
+                max_levels: 3,
+                base_level_size_mb: 128,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
+
+        let sst_id = storage.next_sst_id();
+        let mut builder = SsTableBuilder::new(storage.options.block_size);
+        builder
+            .add(
+                KeySlice::for_testing_from_slice_with_ts(b"a", 3).as_key_slice(),
+                b"v3",
+            )
+            .unwrap();
+        builder
+            .add(
+                KeySlice::for_testing_from_slice_with_ts(b"a", 2).as_key_slice(),
+                b"v2",
+            )
+            .unwrap();
+        let sst = Arc::new(
+            builder
+                .build(sst_id, None, storage.path_of_sst(sst_id))
+                .unwrap(),
+        );
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.levels[0].1.push(sst_id);
+        snapshot.sstables.insert(sst_id, sst);
+        storage.state.store(Arc::new(snapshot));
+
+        let task = storage
+            .generate_mvcc_gc_task(storage.state.load().as_ref())
+            .expect("expected GC task");
+
+        match task {
+            CompactionTask::Leveled(task) => {
+                assert_eq!(task.upper_level, Some(1));
+                assert_eq!(task.lower_level, 1);
+                assert_eq!(task.upper_level_sst_ids, vec![sst_id]);
+            }
+            other => panic!("expected leveled task, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_generate_mvcc_gc_task_skips_noop_leveled_bottom_sst() {
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                level_size_multiplier: 2,
+                level0_file_num_compaction_trigger: 8,
+                max_levels: 3,
+                base_level_size_mb: 128,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
+
+        let sst_id = storage.next_sst_id();
+        let sst = build_test_sst(&storage, sst_id, b"a", 3);
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.levels[0].1.push(sst_id);
+        snapshot.sstables.insert(sst_id, sst);
+        storage.state.store(Arc::new(snapshot));
+
+        assert!(
+            storage
+                .generate_mvcc_gc_task(storage.state.load().as_ref())
+                .is_none(),
+            "fully-old leveled SSTs without reclaimable MVCC entries should be skipped"
+        );
+    }
+
+    #[test]
+    fn test_generate_mvcc_gc_task_leveled_prefers_redundant_versions_over_plain_sst() {
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                level_size_multiplier: 2,
+                level0_file_num_compaction_trigger: 8,
+                max_levels: 3,
+                base_level_size_mb: 128,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
+
+        let sst_with_redundancy = storage.next_sst_id();
+        let plain_sst = storage.next_sst_id();
+        let redundant_obj =
+            build_test_multi_version_sst(&storage, sst_with_redundancy, b"a", &[4, 3]);
+        let plain_obj = build_test_sst(&storage, plain_sst, b"b", 4);
+
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.levels[0]
+            .1
+            .extend([sst_with_redundancy, plain_sst]);
+        snapshot.sstables.insert(sst_with_redundancy, redundant_obj);
+        snapshot.sstables.insert(plain_sst, plain_obj);
+        storage.state.store(Arc::new(snapshot));
+
+        let task = storage
+            .generate_mvcc_gc_task(storage.state.load().as_ref())
+            .expect("expected GC task");
+
+        match task {
+            CompactionTask::Leveled(task) => {
+                assert_eq!(task.upper_level, Some(1));
+                assert_eq!(task.lower_level, 1);
+                assert_eq!(task.upper_level_sst_ids, vec![sst_with_redundancy]);
+            }
+            other => panic!("expected leveled task, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_generate_mvcc_gc_task_leveled_prefers_larger_sst_on_equal_score() {
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                level_size_multiplier: 2,
+                level0_file_num_compaction_trigger: 8,
+                max_levels: 3,
+                base_level_size_mb: 128,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
+
+        let small_sst = storage.next_sst_id();
+        let large_sst = storage.next_sst_id();
+        let small_obj = build_test_multi_version_sst(&storage, small_sst, b"a", &[4, 3]);
+        let large_obj = build_test_multi_version_sst(
+            &storage,
+            large_sst,
+            b"this-key-is-deliberately-long",
+            &[4, 3],
+        );
+
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.levels[0].1.extend([small_sst, large_sst]);
+        snapshot.sstables.insert(small_sst, small_obj);
+        snapshot.sstables.insert(large_sst, large_obj);
+        storage.state.store(Arc::new(snapshot));
+
+        let task = storage
+            .generate_mvcc_gc_task(storage.state.load().as_ref())
+            .expect("expected GC task");
+
+        match task {
+            CompactionTask::Leveled(task) => {
+                assert_eq!(task.upper_level, Some(1));
+                assert_eq!(task.lower_level, 1);
+                assert_eq!(task.upper_level_sst_ids, vec![large_sst]);
+            }
+            other => panic!("expected leveled task, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_generate_mvcc_gc_task_leveled_prefers_expired_ttl_sst_without_size_pressure() {
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                level_size_multiplier: 2,
+                level0_file_num_compaction_trigger: 8,
+                max_levels: 3,
+                base_level_size_mb: 128,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
+        let expire_at_secs = crate::vlog::wall_clock_secs().saturating_sub(1);
+
+        let ttl_sst = storage.next_sst_id();
+        let plain_sst = storage.next_sst_id();
+        let ttl_obj = build_test_multi_ttl_sst(
+            &storage,
+            ttl_sst,
+            b"a",
+            &[(5, expire_at_secs), (4, expire_at_secs)],
+        );
+        let plain_obj = build_test_sst(&storage, plain_sst, b"b", 4);
+
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.levels[0].1.extend([ttl_sst, plain_sst]);
+        snapshot.sstables.insert(ttl_sst, ttl_obj);
+        snapshot.sstables.insert(plain_sst, plain_obj);
+        storage.state.store(Arc::new(snapshot));
+
+        let task = storage
+            .generate_mvcc_gc_task(storage.state.load().as_ref())
+            .expect("expected GC task");
+
+        match task {
+            CompactionTask::Leveled(task) => {
+                assert_eq!(task.upper_level, Some(1));
+                assert_eq!(task.lower_level, 1);
+                assert_eq!(task.upper_level_sst_ids, vec![ttl_sst]);
+            }
+            other => panic!("expected leveled task, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_generate_mvcc_gc_task_leveled_accepts_partially_expired_ttl_sst() {
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                level_size_multiplier: 2,
+                level0_file_num_compaction_trigger: 8,
+                max_levels: 3,
+                base_level_size_mb: 128,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
+        let expired_at_secs = crate::vlog::wall_clock_secs().saturating_sub(1);
+        let future_at_secs = crate::vlog::wall_clock_secs().saturating_add(60);
+
+        let ttl_sst = storage.next_sst_id();
+        let plain_sst = storage.next_sst_id();
+        let mut ttl_builder = SsTableBuilder::new(storage.options.block_size);
+        ttl_builder
+            .add_with_ttl(
+                KeySlice::for_testing_from_slice_with_ts(b"a", 5).as_key_slice(),
+                &encode_ttl_value(KvKind::TtlInline, expired_at_secs, b"va"),
+            )
+            .unwrap();
+        ttl_builder
+            .add_with_ttl(
+                KeySlice::for_testing_from_slice_with_ts(b"b", 4).as_key_slice(),
+                &encode_ttl_value(KvKind::TtlInline, future_at_secs, b"vb"),
+            )
+            .unwrap();
+        let ttl_obj = Arc::new(
+            ttl_builder
+                .build(ttl_sst, None, storage.path_of_sst(ttl_sst))
+                .unwrap(),
+        );
+        let plain_obj = build_test_sst(&storage, plain_sst, b"c", 4);
+
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.levels[0].1.extend([ttl_sst, plain_sst]);
+        snapshot.sstables.insert(ttl_sst, ttl_obj);
+        snapshot.sstables.insert(plain_sst, plain_obj);
+        storage.state.store(Arc::new(snapshot));
+
+        let task = storage
+            .generate_mvcc_gc_task(storage.state.load().as_ref())
+            .expect("expected GC task");
+
+        match task {
+            CompactionTask::Leveled(task) => {
+                assert_eq!(task.upper_level, Some(1));
+                assert_eq!(task.lower_level, 1);
+                assert_eq!(task.upper_level_sst_ids, vec![ttl_sst]);
+            }
+            other => panic!("expected leveled task, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_generate_mvcc_gc_task_leveled_accepts_range_only_bottom_level() {
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                level_size_multiplier: 2,
+                level0_file_num_compaction_trigger: 8,
+                max_levels: 3,
+                base_level_size_mb: 128,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
+
+        let sst_id = storage.next_sst_id();
+        let mut builder = SsTableBuilder::new(storage.options.block_size);
+        builder.add_range_tombstones(vec![crate::range_tombstone::RangeTombstoneFragment {
+            start: bytes::Bytes::from_static(b"a"),
+            end: bytes::Bytes::from_static(b"z"),
+            covering_ts: vec![3],
+        }]);
+        let sst = Arc::new(
+            builder
+                .build(sst_id, None, storage.path_of_sst(sst_id))
+                .unwrap(),
+        );
+
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.range_only_ssts = vec![(1, vec![sst_id])];
+        snapshot.sstables.insert(sst_id, sst);
+        storage.state.store(Arc::new(snapshot));
+
+        let task = storage
+            .generate_mvcc_gc_task(storage.state.load().as_ref())
+            .expect("expected GC task");
+
+        match task {
+            CompactionTask::Leveled(task) => {
+                assert_eq!(task.upper_level, Some(1));
+                assert_eq!(task.upper_level_sst_ids, Vec::<usize>::new());
+                assert_eq!(task.lower_level, 1);
+                assert_eq!(task.lower_level_sst_ids, vec![sst_id]);
+            }
+            other => panic!("expected leveled task, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_tiered_compaction_tracks_generated_range_only_ssts() {
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Tiered(TieredCompactionOptions {
+                num_tiers: 3,
+                max_size_amplification_percent: 200,
+                size_ratio: 1,
+                min_merge_width: 2,
+                max_merge_width: None,
+            }),
+            manifest_snapshot_threshold_bytes: 1,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
+
+        let point_sst_id = storage.next_sst_id();
+        let range_only_sst_id = storage.next_sst_id();
+        let point_sst = build_test_sst(&storage, point_sst_id, b"m", 3);
+        let mut ro_builder = SsTableBuilder::new(storage.options.block_size);
+        ro_builder.add_range_tombstones(vec![crate::range_tombstone::RangeTombstoneFragment {
+            start: bytes::Bytes::from_static(b"a"),
+            end: bytes::Bytes::from_static(b"z"),
+            covering_ts: vec![5],
+        }]);
+        let range_only_sst = Arc::new(
+            ro_builder
+                .build(
+                    range_only_sst_id,
+                    None,
+                    storage.path_of_sst(range_only_sst_id),
+                )
+                .unwrap(),
+        );
+
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.levels = vec![(7, vec![point_sst_id])];
+        snapshot.range_only_ssts = vec![(7, vec![range_only_sst_id])];
+        snapshot.sstables.insert(point_sst_id, point_sst);
+        snapshot.sstables.insert(range_only_sst_id, range_only_sst);
+        storage.state.store(Arc::new(snapshot));
+        let state = storage.state.load();
+        storage
+            .manifest
+            .as_ref()
+            .expect("manifest initialized")
+            .snapshot(crate::manifest::ManifestRecord::Snapshot {
+                l0_sstables: state.l0_sstables.clone(),
+                levels: state.levels.clone(),
+                range_only_ssts: state.range_only_ssts.clone(),
+                next_sst_id: storage.current_sst_id(),
+                vlog_references: vec![],
+                imm_memtable_ids: state.imm_memtables.iter().map(|m| m.id()).collect(),
+                pitr_memtable_segments: LsmStorageInner::snapshot_pitr_memtable_segments(
+                    state.imm_memtables.iter().map(|memtable| memtable.as_ref()),
+                ),
+                active_compaction_filters: storage.snapshot_compaction_filters(),
+                next_compaction_filter_id: storage.snapshot_compaction_filter_next_id(),
+                format_version: crate::manifest::MANIFEST_FORMAT_VERSION,
+                immutable_file_metadata: state.immutable_file_metadata.clone(),
+                pitr_state: Some(storage.pitr_state.lock().clone()),
+            })
+            .unwrap();
+        drop(state);
+
+        let task = CompactionTask::Tiered(TieredCompactionTask {
+            tiers: vec![(7, vec![point_sst_id])],
+            bottom_tier_included: true,
+        });
+        storage.publish_compaction_task(&task).unwrap();
+
+        let state = storage.state.load();
+        assert_eq!(state.levels.len(), 1);
+        let new_tier_id = state.levels[0].0;
+        assert!(
+            state.levels[0].1.is_empty(),
+            "all point entries should have been dropped under the covering range tombstone"
+        );
+        let ro_ids = state
+            .range_only_ssts
+            .iter()
+            .find(|(tier_id, _)| *tier_id == new_tier_id)
+            .map(|(_, ids)| ids.clone())
+            .expect("expected replacement range-only SSTs");
+        assert_eq!(ro_ids.len(), 1);
+        assert_ne!(ro_ids[0], range_only_sst_id);
+        assert!(state.sstables.contains_key(&ro_ids[0]));
+        assert!(!state.sstables.contains_key(&point_sst_id));
+        assert!(!state.sstables.contains_key(&range_only_sst_id));
+    }
+
+    #[test]
+    fn test_reopen_recovers_tiered_range_only_compaction_v3() {
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Tiered(TieredCompactionOptions {
+                num_tiers: 3,
+                max_size_amplification_percent: 200,
+                size_ratio: 1,
+                min_merge_width: 2,
+                max_merge_width: None,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options.clone()).unwrap();
+        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
+
+        let point_sst_id = storage.next_sst_id();
+        let range_only_sst_id = storage.next_sst_id();
+        let point_sst = build_test_sst(&storage, point_sst_id, b"m", 3);
+        let mut ro_builder = SsTableBuilder::new(storage.options.block_size);
+        ro_builder.add_range_tombstones(vec![crate::range_tombstone::RangeTombstoneFragment {
+            start: bytes::Bytes::from_static(b"a"),
+            end: bytes::Bytes::from_static(b"z"),
+            covering_ts: vec![5],
+        }]);
+        let range_only_sst = Arc::new(
+            ro_builder
+                .build(
+                    range_only_sst_id,
+                    None,
+                    storage.path_of_sst(range_only_sst_id),
+                )
+                .unwrap(),
+        );
+
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.levels = vec![(7, vec![point_sst_id])];
+        snapshot.range_only_ssts = vec![(7, vec![range_only_sst_id])];
+        snapshot.sstables.insert(point_sst_id, point_sst);
+        snapshot.sstables.insert(range_only_sst_id, range_only_sst);
+        storage.state.store(Arc::new(snapshot));
+
+        let task = CompactionTask::Tiered(TieredCompactionTask {
+            tiers: vec![(7, vec![point_sst_id])],
+            bottom_tier_included: true,
+        });
+        storage.publish_compaction_task(&task).unwrap();
+        let expected = storage.state.load().as_ref().clone();
+        drop(storage);
+
+        let reopened = LsmStorageInner::open(&dir, options).unwrap();
+        let state = reopened.state.load();
+        assert_eq!(state.levels, expected.levels);
+        assert_eq!(state.range_only_ssts, expected.range_only_ssts);
+        assert_eq!(state.sstables.len(), expected.sstables.len());
+    }
+
+    #[test]
+    fn test_generate_mvcc_gc_task_tiered_accepts_range_only_bottom_tier() {
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Tiered(TieredCompactionOptions {
+                num_tiers: 3,
+                max_size_amplification_percent: 200,
+                size_ratio: 1,
+                min_merge_width: 2,
+                max_merge_width: None,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
+
+        let sst_id = storage.next_sst_id();
+        let mut builder = SsTableBuilder::new(storage.options.block_size);
+        builder.add_range_tombstones(vec![crate::range_tombstone::RangeTombstoneFragment {
+            start: bytes::Bytes::from_static(b"a"),
+            end: bytes::Bytes::from_static(b"z"),
+            covering_ts: vec![3],
+        }]);
+        let sst = Arc::new(
+            builder
+                .build(sst_id, None, storage.path_of_sst(sst_id))
+                .unwrap(),
+        );
+
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.levels = vec![(7, vec![])];
+        snapshot.range_only_ssts = vec![(7, vec![sst_id])];
+        snapshot.sstables.insert(sst_id, sst);
+        storage.state.store(Arc::new(snapshot));
+
+        let task = storage
+            .generate_mvcc_gc_task(storage.state.load().as_ref())
+            .expect("expected GC task");
+
+        match task {
+            CompactionTask::Tiered(task) => {
+                assert_eq!(task.tiers, vec![(7, vec![])]);
+                assert!(task.bottom_tier_included);
+            }
+            other => panic!("expected tiered task, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_trigger_compaction_prefers_ordinary_over_gc_when_both_exist() {
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Leveled(LeveledCompactionOptions {
+                level_size_multiplier: 2,
+                level0_file_num_compaction_trigger: 1,
+                max_levels: 3,
+                base_level_size_mb: 128,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
+
+        let ordinary_sst = storage.next_sst_id();
+        let gc_sst = storage.next_sst_id();
+        let ordinary_obj = build_test_sst(&storage, ordinary_sst, b"l0", 5);
+        let gc_obj = build_test_multi_version_sst(&storage, gc_sst, b"gc", &[4, 3]);
+
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.l0_sstables.push(ordinary_sst);
+        snapshot.levels[0].1.push(gc_sst);
+        snapshot.sstables.insert(ordinary_sst, ordinary_obj);
+        snapshot.sstables.insert(gc_sst, gc_obj);
+        storage.state.store(Arc::new(snapshot));
+
+        let snapshot = storage.state.load();
+        assert!(
+            storage
+                .compaction_controller
+                .generate_compaction_task(snapshot.as_ref())
+                .is_some(),
+            "ordinary compaction candidate should exist"
+        );
+        assert!(
+            storage.generate_mvcc_gc_task(snapshot.as_ref()).is_some(),
+            "MVCC GC candidate should coexist with ordinary compaction"
+        );
+
+        assert!(storage.try_reserve_ssts(&[ordinary_sst]));
+        assert_eq!(
+            storage.trigger_compaction().unwrap(),
+            CompactionTriggerOutcome::Submitted
+        );
+        assert_eq!(storage.state.load().l0_sstables, vec![ordinary_sst]);
+
+        assert_eq!(
+            storage.get(b"gc").unwrap(),
+            Some(bytes::Bytes::from_static(b"v"))
+        );
+        assert_eq!(
+            storage.get(b"l0").unwrap(),
+            Some(bytes::Bytes::from_static(b"v"))
+        );
+
+        storage.release_reserved_ssts(&[ordinary_sst]);
+        assert_eq!(
+            storage.trigger_compaction().unwrap(),
+            CompactionTriggerOutcome::Submitted
+        );
+        assert!(storage.state.load().l0_sstables.is_empty());
+    }
+
+    #[test]
+    fn test_generate_mvcc_gc_task_simple_rewrites_entire_bottom_level() {
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Simple(SimpleLeveledCompactionOptions {
+                size_ratio_percent: 200,
+                level0_file_num_compaction_trigger: 8,
+                max_levels: 3,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
+
+        let sst_a = storage.next_sst_id();
+        let sst_b = storage.next_sst_id();
+        let sst_a_obj = build_test_sst(&storage, sst_a, b"a", 3);
+        let sst_b_obj = build_test_sst(&storage, sst_b, b"a", 4);
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.levels[0].1.extend([sst_a, sst_b]);
+        snapshot.sstables.insert(sst_a, sst_a_obj);
+        snapshot.sstables.insert(sst_b, sst_b_obj);
+        storage.state.store(Arc::new(snapshot));
+
+        let task = storage
+            .generate_mvcc_gc_task(storage.state.load().as_ref())
+            .expect("expected GC task");
+
+        match task {
+            CompactionTask::Simple(task) => {
+                assert_eq!(task.upper_level, Some(1));
+                assert_eq!(task.lower_level, 1);
+                assert_eq!(task.upper_level_sst_ids, vec![sst_a, sst_b]);
+            }
+            other => panic!("expected simple task, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_generate_mvcc_gc_task_simple_skips_disjoint_bottom_level() {
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Simple(SimpleLeveledCompactionOptions {
+                size_ratio_percent: 200,
+                level0_file_num_compaction_trigger: 8,
+                max_levels: 3,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
+
+        let sst_a = storage.next_sst_id();
+        let sst_b = storage.next_sst_id();
+        let sst_a_obj = build_test_sst(&storage, sst_a, b"a", 3);
+        let sst_b_obj = build_test_sst(&storage, sst_b, b"b", 4);
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.levels[0].1.extend([sst_a, sst_b]);
+        snapshot.sstables.insert(sst_a, sst_a_obj);
+        snapshot.sstables.insert(sst_b, sst_b_obj);
+        storage.state.store(Arc::new(snapshot));
+
+        assert!(
+            storage
+                .generate_mvcc_gc_task(storage.state.load().as_ref())
+                .is_none(),
+            "disjoint bottom-level SSTs should not trigger standalone MVCC GC"
+        );
+    }
+
+    #[test]
+    fn test_generate_mvcc_gc_task_tiered_accepts_expired_ttl_sst() {
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Tiered(TieredCompactionOptions {
+                num_tiers: 3,
+                max_size_amplification_percent: 200,
+                size_ratio: 1,
+                min_merge_width: 2,
+                max_merge_width: None,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        storage.mvcc.as_ref().unwrap().update_commit_ts(1);
+
+        let sst_id = storage.next_sst_id();
+        let expire_at_secs = crate::vlog::wall_clock_secs().saturating_sub(1);
+        let sst = build_test_ttl_sst(&storage, sst_id, b"a", 10, expire_at_secs);
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.levels = vec![(1, vec![sst_id])];
+        snapshot.sstables.insert(sst_id, sst);
+        storage.state.store(Arc::new(snapshot));
+
+        let task = storage
+            .generate_mvcc_gc_task(storage.state.load().as_ref())
+            .expect("expected GC task");
+
+        match task {
+            CompactionTask::Tiered(task) => {
+                assert_eq!(task.tiers, vec![(1, vec![sst_id])]);
+                assert!(task.bottom_tier_included);
+            }
+            other => panic!("expected tiered task, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_generate_mvcc_gc_task_tiered_skips_disjoint_bottom_level() {
+        let dir = tempdir().unwrap();
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::Tiered(TieredCompactionOptions {
+                num_tiers: 3,
+                max_size_amplification_percent: 200,
+                size_ratio: 1,
+                min_merge_width: 2,
+                max_merge_width: None,
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let storage = LsmStorageInner::open(&dir, options).unwrap();
+        storage.mvcc.as_ref().unwrap().update_commit_ts(10);
+
+        let sst_a = storage.next_sst_id();
+        let sst_b = storage.next_sst_id();
+        let sst_a_obj = build_test_sst(&storage, sst_a, b"a", 3);
+        let sst_b_obj = build_test_sst(&storage, sst_b, b"b", 4);
+        let mut snapshot = storage.state.load().as_ref().clone();
+        snapshot.levels = vec![(1, vec![sst_a, sst_b])];
+        snapshot.sstables.insert(sst_a, sst_a_obj);
+        snapshot.sstables.insert(sst_b, sst_b_obj);
+        storage.state.store(Arc::new(snapshot));
+
+        assert!(
+            storage
+                .generate_mvcc_gc_task(storage.state.load().as_ref())
+                .is_none(),
+            "disjoint bottom-tier SSTs should not trigger standalone MVCC GC"
+        );
+    }
+
+    #[test]
+    fn test_compaction_controller_flush_to_l0() {
+        assert!(CompactionController::NoCompaction.flush_to_l0());
     }
 }

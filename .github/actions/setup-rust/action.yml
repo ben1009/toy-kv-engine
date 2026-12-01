@@ -1,0 +1,33 @@
+name: Setup Rust from rust-toolchain
+description: Install the toolchain pinned in the repository's rust-toolchain file
+inputs:
+  components:
+    description: Optional additional rustup components
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - id: toolchain
+      name: Read rust-toolchain channel
+      shell: bash
+      run: |
+        channel="$(awk '
+          /^\[toolchain\][[:space:]]*$/ { in_toolchain=1; next }
+          /^\[/ { in_toolchain=0 }
+          in_toolchain && /^[[:space:]]*channel[[:space:]]*=/ {
+            if (match($0, /"[^"]+"/)) {
+              print substr($0, RSTART + 1, RLENGTH - 2)
+              exit
+            }
+          }
+        ' rust-toolchain)"
+        if [[ -z "$channel" ]]; then
+          echo "::error::Could not read [toolchain].channel from rust-toolchain"
+          exit 1
+        fi
+        echo "channel=$channel" >> "$GITHUB_OUTPUT"
+    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      with:
+        toolchain: ${{ steps.toolchain.outputs.channel }}
+        components: ${{ inputs.components }}
