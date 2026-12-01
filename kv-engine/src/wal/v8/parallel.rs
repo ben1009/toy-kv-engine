@@ -7250,6 +7250,47 @@ mod tests {
     }
 
     #[test]
+    fn follower_reuses_waiter_across_poisoned_coordinators() -> Result<()> {
+        let first = coordinator(8)?;
+        let second = coordinator(8)?;
+        let _first_entry = admit(&batch(10), &first)?.encode()?;
+        let _second_entry = admit(&batch(10), &second)?.encode()?;
+        let first_driver = first
+            .acquire_durability_driver(1)?
+            .context("missing driver")?;
+        let second_driver = second
+            .acquire_durability_driver(1)?
+            .context("missing driver")?;
+
+        let first_follower = first.clone();
+        let second_follower = second.clone();
+        let follower = std::thread::spawn(move || {
+            assert!(first_follower.acquire_durability_driver(1).is_err());
+            let first_address = CACHED_FOLLOWER_CONDVAR.with(|slot| {
+                let cached = slot.take().expect("waiter returned after poison");
+                let address = Arc::as_ptr(&cached);
+                slot.set(Some(cached));
+                address
+            });
+            assert!(second_follower.acquire_durability_driver(1).is_err());
+            let cached = CACHED_FOLLOWER_CONDVAR.with(std::cell::Cell::take);
+            assert_eq!(
+                first_address,
+                Arc::as_ptr(&cached.expect("waiter returned again"))
+            );
+        });
+
+        wait_for_waiter_count(&first, 1);
+        drop(first_driver);
+        wait_for_waiter_count(&second, 1);
+        drop(second_driver);
+        follower.join().expect("follower panicked");
+        assert!(first.inner.state.lock().follower_waiters.is_empty());
+        assert!(second.inner.state.lock().follower_waiters.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn follower_waiter_lease_reuses_only_unregistered_condvars() {
         let first = FollowerWaiterLease::acquire(|| {});
         let registered = Arc::clone(first.condvar());
