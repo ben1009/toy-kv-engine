@@ -17,100 +17,167 @@ At the same time, the full-latency Worker regression retest (`--latency-sample-e
 
 However, RFC 029's `SoloDirect` mode is gated behind `#[cfg(feature = "bench")]`, bound statically at segment open, and rejects overlapping writers or Batch operations. Production workloads are dynamic: a single-writer database may burst into multi-writer concurrency or Batch writes and later return to single-writer Point traffic.
 
-RFC 030 proposes an **Adaptive DATA Backend** that brings `SoloDirect` to production by dynamically switching between `SoloDirect` (caller-direct `O_DIRECT` `pwrite`) and `Parallel` (`IoWorker`) at runtime without rejecting concurrent writers or Batch operations.
+RFC 030 proposes an **Adaptive DATA Backend** that brings `SoloDirect` to production by keeping the unified V8 coordinator, admission, FRONTIER, and durability protocol while dynamically switching DATA execution between `SoloDirect` (caller-direct `O_DIRECT` `pwrite`) and `Parallel` (`IoWorker`) at runtime—without rejecting concurrent writers or Batch operations.
 
 ## Why Naive `in_flight == 1` Switching Is Unsafe
 
 Switching per-operation based solely on `in_flight == 1` breaks V8 ordering and durability invariants:
 
-1. **Dual ownership of `data_file` and `submission_cursor`**: `SoloDirect` writes directly via `pwrite` and advances `submission_cursor` + local completion, whereas `Parallel` submits through `IoWorkerClient` and advances via the worker completion queue. Both paths cannot run concurrently on the same segment without racing on cursor order, gap registrations, and completion staging.
-2. **Mid-flight arrival of a second writer**: When Writer 1 holds a `SoloDirect` lease (admitted, writing `pwrite`, or waiting in `wait_durable()`), Writer 2 cannot immediately submit to `IoWorker` until Writer 1's `SoloDirect` operation reaches a clean quiescent boundary.
-3. **Worker lifecycle thrashing**: Spawning or destroying the `IoWorker` thread and `io_uring` ring on every transient contention spike would negate the CPU savings and add tail-latency spikes.
-4. **Oscillation under bursty concurrency**: Demoting back to `SoloDirect` immediately when `in_flight` momentarily drops to 0 or 1 causes rapid `Solo <-> Parallel` ping-ponging under bursty traffic.
+1. **Dual ownership of `data_file` and `submission_cursor`**: `SoloDirect` writes directly via `pwrite` and advances `submission_cursor` + local completion, whereas `Parallel` submits through `IoWorkerClient` and advances via `WorkerCore` + the worker completion queue. Both paths cannot own DATA submission on the same segment concurrently.
+2. **Sticky `IoWorker` cursor divergence (`WorkerError::TicketHole`)**: `WorkerCore` (`wal/parallel/worker.rs`) enforces contiguous `next_ticket` and `next_file_offset` on every submitted group (returning `WorkerError::TicketHole` or `WorkerError::InvalidWriteRange` on gaps). If a segment runs `Parallel` (tickets `0..100`), demotes to `SoloDirect` (tickets `100..200`), and later re-enters `Parallel` (ticket `200`), the sticky `IoWorker` still expects ticket `100` unless explicitly rebased.
+3. **Lazy worker initialization race**: Spawning `IoWorker` outside the backend state mutex can race with `SoloLease` release; releasing `Parallel` to waiters before `IoWorker` initialization and any required cursor rebase succeed would expose waiters to an unready or misaligned worker.
+4. **Mid-operation mode re-reading (`is_solo_direct()`)**: Existing submission, completion-drain, and durability-driver paths check `self.is_solo_direct()`. Under dynamic switching, an already-admitted operation or an external `Wal::sync()` caller could observe a stale or transitioned mode mid-flight.
+5. **Lock-order inversion with rotation**: In RFC 029, `active_memtable_lock.read()` is acquired before `acquire_v8_solo_writer_lease()`. If a writer blocks waiting for `Solo -> Parallel` transition while holding `active_memtable_lock.read()`, it blocks `active_memtable_lock.write()` during memtable freeze/rotation.
 
-## Execution Modes and Resource Ownership
+## Execution Modes and Operation Guard
 
-Replace the bench-only static split for eligible production V8 segments (those opened with `O_DIRECT`, Cursor progress, and Direct FRONTIER) with an adaptive backend:
+Every eligible V8 segment (opened with `O_DIRECT`, Cursor progress, and Direct FRONTIER) has a single `AdaptiveDataBackend` capable of both execution modes, with **at most one mode owning DATA submission at any instant**:
 
 - **`Mode::SoloDirect`**: Caller issues aligned `pwrite` directly on `data_file` under an exclusive `SoloLease`, staging one local completion for `coordinator.advance_and_snapshot()`, with no `IoWorker` wakeup or channel round trip.
 - **`Mode::Parallel`**: Callers submit `WalV8DataBuffer` through `IoWorkerClient<WalV8DataBuffer>` to a segment-scoped `IoWorker<WalV8DataBuffer>`.
-- **Lazy, sticky `IoWorker`**: Segments start in `SoloIdle` without spawning an `IoWorker` thread or `io_uring` ring, preserving zero startup overhead for pure `Point1` workloads. The `IoWorker` is lazily initialized on the first transition to `Parallel` (overlapped with draining if an active `SoloDirect` write is in flight) and remains alive (parked) until segment close or rotation, even if the mode later returns to `SoloDirect`.
+- **Lazy, sticky `IoWorker`**: Segments start in `SoloIdle` with no `IoWorker` thread or `io_uring` ring, preserving zero startup overhead for pure `Point1` workloads. The `IoWorker` is lazily initialized on the first `SoloDirect -> Parallel` escalation and remains alive (parked) until segment close or rotation.
 - **Fallback / explicit controls**: Segments without `O_DIRECT`, Cursor progress, or Direct FRONTIER remain `Worker`-only. An explicit `Worker`-only override remains available for diagnostics and A/B baselines.
 
-## Ownership State Machine
+### Operation-Bound Execution Guard
 
-A single mutex-protected `AdaptiveBackendState` serializes mode transitions, writer admission gating, and close/poison handling:
+Execution paths must **never** re-read `is_solo_direct()` after admission. Instead, pre-admission acquisition returns an operation-bound guard carrying `(mode, generation)`:
+
+```rust
+enum WriteExecutionGuard<'a> {
+    Solo(SoloLease<'a>),
+    Parallel(ParallelLease<'a>),
+}
+```
+
+- The guard is acquired **before** WAL admission and MVCC allocation, and is held through DATA submission, `wait_durable()`, and ticket resource retirement.
+- DATA submission, completion drain, and `advance_and_snapshot_inner()` dispatch strictly on the caller's `WriteExecutionGuard` variant (and verify `generation`), never by re-polling current backend mode.
+- **External `Wal::sync()` / `flush()` callers**: Callers that advance durability without a `WriteExecutionGuard` (such as `LsmStorageInner::close()`, `try_freeze_memtable()`, or PITR boundary capture) must not read `is_solo_direct()` or consume `solo_local_completion`. If a `SoloActive` writer holds an admitted ticket `<= target_ticket`, `Wal::sync()` waits on the backend/coordinator state until that `SoloActive` owner finishes its own `wait_durable()` (or poisons), and then runs `Parallel` / `frontier_ready_snapshot()` without touching `solo_local_completion`.
+
+## Ownership State Machine and Activation Barrier
+
+A mutex-protected `AdaptiveBackendState` serializes mode transitions, guard acquisition, and close/poison handling:
 
 ```text
 SoloIdle ──(Point acquire)──────────────────────────► SoloActive
    ▲                                                      │
-   │ (hysteresis + quiescence)                            │ (2nd Point or Batch arrives)
+   │ (Stage B: Quiescent Rebase + Hysteresis)             │ (2nd Point or Batch arrives)
    │                                                      ▼
-Parallel ◄──(SoloLease drop / drain complete)──── DrainingToParallel
+Parallel ◄──(ParallelActivation barrier met)────── DrainingToParallel
    ▲                                                      │
-   └────────────(Batch in SoloIdle)───────────────────────┘ (direct switch)
+   └────────────(Batch in SoloIdle + worker_ready)────────┘
 ```
 
 Terminal states (`Closing`, `ClosingWriter`, `Poisoned`, `PoisonedWriter`) mirror RFC 029's fail-stop and drain guarantees.
 
-### State Invariants
+### `ParallelActivation` Barrier
 
-1. **`SoloActive`**: At most one writer holds `SoloLease`. It owns `SoloDirect` `pwrite` and local completion staging through `wait_durable()` (until `mark_durable()` or drop).
-2. **`DrainingToParallel`**: No new `SoloLease` is granted. New Point and Batch writers wait (after lazily ensuring the `IoWorker` is initialized) until the active `SoloLease` releases and transitions the state to `Parallel`.
-3. **`Parallel`**: Tracks `active_writers` (writers between pre-admission acquire and `wait_durable()` completion). All Point and Batch writers submit through `IoWorkerClient`.
-4. **Quiescent boundary**: Every `SoloDirect <-> Parallel` transition occurs only with zero cross-mode operations in flight.
+Transitioning into `Parallel` is gated by an explicit activation barrier rather than `SoloLease::drop` alone:
+
+```rust
+struct ParallelActivation {
+    solo_drained: bool,
+    worker_ready: bool,
+    cursor_rebased: bool,
+}
+```
+
+`Parallel` becomes visible to waiting writers **only** when all three conditions hold:
+1. `solo_drained`: No `SoloLease` is active (immediate if `SoloIdle`, or set when the active `SoloLease` drops).
+2. `worker_ready`: The segment's `IoWorker` has been spawned and initialized successfully.
+3. `cursor_rebased`: On the first activation, `WorkerCore` starts with an empty cursor (`cursor_rebased = true`). On any subsequent `Parallel` activation (Stage B), `WorkerCommand::Rebase` has been acknowledged by the worker (`cursor_rebased = true`).
+
+### Failure and Cancellation During Activation
+
+- **Worker spawn / init failure or Rebase failure**: Transitions backend activation to failed/poisoned (if post-admission or fatal) or returns the initialization error to the initiating writer and **all** waiting writers on the condvar, rather than leaving waiters stranded forever.
+- **Initiating writer cancelled before completion**: Worker initialization / rebase is driven to completion or cleanly aborted under a `worker_init` coordinator state so another waiting writer can take over or receive the error; no waiter can block indefinitely on a cancelled initiator.
+- **Close during `DrainingToParallel` / init**: `begin_close` transitions state to `Closing` / `ClosingWriter`, wakes all `DrainingToParallel` waiters with a segment-closing error (before admission, allowing clean rotation retry), and drains any active `SoloLease` or `Parallel` writers before shutting down the `IoWorker`.
 
 ## Transition Protocols
 
 ### 1. Fast Path (`SoloIdle -> SoloActive -> SoloIdle`)
 
-1. Point writer checks operation class (`Point`) and acquires `SoloLease` before WAL admission and MVCC allocation.
-2. When uncontended (`SoloIdle`), acquisition is a single state transition with no `IoWorker` interaction.
-3. Writer executes RFC 029's `SoloDirect` path: admission, aligned encode, `pwrite`, local completion, `wait_durable()`, and `SoloLease::mark_durable()`.
-4. On release, if state is still `SoloActive`, state returns to `SoloIdle`.
+1. Point writer acquires `WriteExecutionGuard::Solo(SoloLease)` in `SoloIdle` (zero `IoWorker` interaction).
+2. Writer executes RFC 029's `SoloDirect` path: admission, aligned encode, `pwrite`, local completion, `wait_durable()`, and `SoloLease::mark_durable()`.
+3. On drop, if state is still `SoloActive`, state returns to `SoloIdle`.
 
 ### 2. Contention Escalation (`SoloDirect -> Parallel`)
 
 Triggered when a **Batch** operation arrives (in `SoloIdle` or `SoloActive`) or a **second Point writer** arrives while `SoloActive`:
 
-1. If `SoloIdle` and Batch: transition directly to `Parallel`, lazily initialize `IoWorker` if not yet spawned, and proceed.
-2. If `SoloActive`:
-   - Transition state to `DrainingToParallel` and increment `waiting_writers`.
-   - Outside the state mutex (under a `worker_init` guard), lazily spawn `IoWorker` if not yet initialized—overlapping worker startup with the active `SoloDirect` `fdatasync`.
-   - Wait on a `Condvar` (for sync callers) until state becomes `Parallel`, `Closing`, or `Poisoned`.
-3. When the active `SoloDirect` owner finishes `wait_durable()` (or unwinds/poisons on error), `SoloLease::drop` transitions `DrainingToParallel -> Parallel` (or `Poisoned` if poisoned) and broadcasts to all waiters.
-4. Waiting writers wake and enter `Parallel` (`active_writers += 1`), submitting via `IoWorkerClient`.
+1. Contending caller transitions `SoloIdle` / `SoloActive` into `DrainingToParallel` (setting `solo_drained = false` if `SoloActive`, `true` if `SoloIdle`).
+2. Outside the state mutex (under a `worker_init` guard), lazily spawn `IoWorker` if `!worker_ready`—overlapping worker startup with the active `SoloDirect` `fdatasync`. Once ready, update `worker_ready = true` under the state mutex.
+3. When `SoloActive` finishes `wait_durable()` (or unwinds/poisons on error), `SoloLease::drop` sets `solo_drained = true`.
+4. Whichever side satisfies the final `ParallelActivation` flag (`solo_drained && worker_ready && cursor_rebased`) transitions state to `Parallel`, increments `generation`, and broadcasts to all waiters.
+5. Waiting callers wake, acquire `WriteExecutionGuard::Parallel(ParallelLease)`, and submit via `IoWorkerClient`.
 
-Because `SoloLease` is held through `wait_durable()`, the active `SoloDirect` write is guaranteed to have completed both `pwrite` and local completion consumption before any `Parallel` ticket is admitted.
+### 3. Worker Cursor Rebase and Quiescent Demotion (`Parallel -> SoloIdle`, Stage B)
 
-### 3. Quiescent Demotion (`Parallel -> SoloIdle`)
+To re-enter `Parallel` after `SoloDirect` has advanced `next_ticket` and `next_file_offset`, `WorkerCommand` is extended with:
 
-To avoid oscillation, `Parallel` never demotes on a momentary `in_flight == 1`. Demotion from `Parallel` to `SoloIdle` requires **all** of:
+```rust
+WorkerCommand::Rebase {
+    next_ticket: u64,
+    next_file_offset: Option<u64>,
+    generation: u64,
+    ack: Sender<Result<()>>,
+}
+```
 
-1. `active_writers == 0` at release time.
-2. Coordinator has zero pending worker DATA tickets (`durable_ticket_end == next_ticket` and worker completion queue empty).
-3. **Hysteresis**: A configurable quiet threshold is satisfied—both a minimum cooldown window since the last `SoloDirect -> Parallel` escalation (e.g., 50 ms) and `N` consecutive uncontended single-writer `Parallel` Point completions (e.g., 64 consecutive ops with `max_concurrent_writers == 1` and no Batch ops).
+**Rebase invariants**:
+- `WorkerCommand::Rebase` may execute **only** when the worker is completely quiescent: zero queued groups, zero staged SQEs, zero outstanding SQEs, completion queue drained, and all `GroupSlots` released.
+- `WorkerCore` updates `self.next_ticket` and `self.next_file_offset` (and synchronizes `WalSyncProgress` diagnostic frontier state so no spurious ticket-hole diagnostics occur).
+- `Parallel` admission remains closed (`cursor_rebased = false`) until the worker sends `ack = Ok(())`.
+- Outer `WalV8SubmissionState` cursor updates alone or disabling `WorkerCore`'s contiguous ticket/offset checks are explicitly disallowed.
 
-When all conditions hold, the last `Parallel` writer transitions `Parallel -> SoloIdle` under the state mutex without stopping the `IoWorker`.
+**Hysteresis for `Parallel -> SoloIdle`**:
+Demotion never triggers on a momentary `in_flight == 1`. It requires:
+1. `active_writers == 0` and zero pending worker DATA tickets (`durable_ticket_end == next_ticket` and empty worker completion queue).
+2. Both a minimum cooldown since the last `SoloDirect -> Parallel` escalation (e.g., 50 ms) and `N` consecutive uncontended single-writer `Parallel` Point completions (e.g., 64 ops with `max_concurrent_writers == 1` and zero Batch ops).
+3. The `IoWorker` remains alive (parked) across demotion.
 
-## Async, Cancellation, and Rotation Safety
+## Lock Order with Rotation and Admission
 
-- **Async callers**: Async write paths must not block Tokio executor threads on `parking_lot::Condvar`. Async callers either await an async `tokio::sync::Notify` during `DrainingToParallel` or, in the initial phase, keep `Async` writes on `Parallel` (which escalates `SoloDirect -> Parallel` without blocking the executor on a sync condvar if an async-friendly notify is used).
-- **Pre-admission cancellation**: A waiter in `DrainingToParallel` that is cancelled or times out before WAL admission decrements `waiting_writers` cleanly without poisoning the segment.
-- **Admitted unwind**: Dropping an admitted `SoloLease` or `Parallel` guard before `mark_durable()` runs the existing coordinator + backend poison path and wakes any `DrainingToParallel` waiters with the poison error.
-- **Rotation and close**: `begin_close` transitions any non-terminal state to `Closing` / `ClosingWriter`, wakes `DrainingToParallel` waiters with a rotation/closing error (before admission, allowing clean rotation retry on the successor segment), and drains active writers before shutting down the `IoWorker` (if spawned).
+Waiting writers in `DrainingToParallel` **must not** hold `active_memtable_lock` (which memtable freeze / rotation requires in write mode) or any MVCC sequencer lock. The required acquisition order is:
 
-## Implementation Plan
+```text
+Load Segment (Arc<MemTable> via state.load_full())
+    → Acquire WriteExecutionGuard (before active_memtable_lock and MVCC)
+    → Acquire active_memtable_lock.read()
+    → Revalidate Active Segment (Arc::ptr_eq(&state.load().memtable, &segment))
+    → MVCC / WAL Admission
+    → DATA Submission
+    → Durability (wait_durable)
+    → Release WriteExecutionGuard (and active_memtable_lock.read())
+```
 
-1. **Phase 1 — Production `AdaptiveDataBackend` & State Machine**: Remove `#[cfg(feature = "bench")]` from the core `SoloDirect` path, implement `AdaptiveBackendState` with `SoloIdle` / `SoloActive` / `DrainingToParallel` / `Parallel`, lazy `IoWorker` initialization, and `SoloDirect -> Parallel` escalation.
-2. **Phase 2 — Hysteresis Demotion (`Parallel -> SoloIdle`)**: Add quiet-window + consecutive-uncontended-Point counters and coordinator quiescence check.
-3. **Phase 3 — Correctness & Chaos Qualification**: Unit tests for `Solo -> Parallel` under active `pwrite` and `wait_durable()`, Batch escalation, `Parallel -> Solo` hysteresis, rotation during `DrainingToParallel`, poison propagation, and process-level crash/failpoint tests.
-4. **Phase 4 — GCP Qualification**: Benchmark `Adaptive` vs `Worker` vs `SoloDirect` on `c4-standard-16-lssd` across steady `Point1`, steady `Point16`, steady `Batch64`, and phase-change (`Point1 -> Point8 -> Point1`, `Point1 -> Batch64 -> Point1`) workloads.
+- If `Revalidate Active Segment` fails (a rotation occurred while waiting in `DrainingToParallel`), the caller drops `active_memtable_lock.read()`, drops its **unadmitted** `WriteExecutionGuard` without poisoning the old segment, reloads the new active `MemTable`, and retries.
+- Async write paths must not block Tokio executor threads on `parking_lot::Condvar`; async callers use `tokio::sync::Notify` during `DrainingToParallel` (or, in Stage A, route async writes through `Parallel` with async-safe notification).
+
+## Phased Implementation Order
+
+### Stage A — One-Way Escalation (`SoloDirect → Parallel`)
+
+Stage A enables production `SoloDirect` for single-writer workloads while escalating safely to `Parallel` on any contention or Batch without requiring `WorkerCore` cursor rebase:
+
+1. **A1**: Production `AdaptiveDataBackend` + `WriteExecutionGuard` (`SoloLease` / `ParallelLease`), removing `is_solo_direct()` post-admission checks and fixing `Wal::sync()` / `flush()` coordination.
+2. **A2**: Lazy `IoWorker` initialization and `ParallelActivation` barrier (with init failure and cancellation handling).
+3. **A3**: `SoloDirect → Parallel` one-way escalation (`DrainingToParallel`), plus updated lock order (`WriteExecutionGuard` before `active_memtable_lock.read()` and segment revalidation).
+4. **A4**: Rotation, close, pre-admission cancellation, admitted unwind/poison, and process-level chaos/failpoint tests.
+5. **A5**: GCP Stage A qualification (verifying `Point1`, `Point2`, `Point4`, `Point8`, `Point16`, `Batch64`, and contention escalation).
+
+### Stage B — Bidirectional Switching (`Parallel → SoloDirect`)
+
+6. **B1**: `WorkerCommand::Rebase` with strict worker quiescence checks and `WalSyncProgress` alignment.
+7. **B2**: `Parallel → SoloIdle` demotion and `cursor_rebased` integration in `ParallelActivation`.
+8. **B3**: Hysteresis & cooldown tuning + oscillation/burst stress tests.
+9. **B4**: GCP Stage B qualification across repeated phase-change workloads.
 
 ## Acceptance Criteria
+
+Benchmark on `c4-standard-16-lssd` (`us-central1-a`, ext4 over 2× NVMe Local SSD RAID0, fresh DB per run, `--latency-sample-every 1`):
 
 | Workload | Metric | Target |
 | --- | --- | --- |
 | Steady `Point1` | Throughput & CPU/Put | Within ±2% of RFC 029 `SoloDirect` (≥12K Put/s, ≤25 μs CPU/Put) |
-| Steady `Point16` / `Batch64` | Throughput, CPU/Put, P99 | No regression vs `Worker` (CPU ≤ +2%, Tput ≥ −2%, P99 ≤ +5%) |
-| Phase-change (`Point1 → Point8 → Point1`) | Transition & recovery | No stall beyond 1× `fdatasync` + worker init; `Point1` recovers `SoloDirect` speed after hysteresis |
+| Steady `Point2`, `Point4`, `Point8`, `Point16`, `Batch64` | Throughput, CPU/Put, P99 | No regression vs `Worker` baseline (CPU ≤ +2%, Tput ≥ −2%, P99 ≤ +5%); verify `AdaptiveBackendState` mutex adds no global contention on `Point8`/`Point16` |
+| Mixed Point/Batch & Phase-change (`Point1 → Point8 → Point1`, `Point1 → Batch64 → Point1`) | Transition & recovery | Clean escalation within 1× `fdatasync` + worker init; Stage B recovers `SoloDirect` `Point1` speed after hysteresis without `TicketHole` or thrashing |
