@@ -7526,12 +7526,7 @@ mod tests {
         {
             let state = coordinator.inner.state.lock();
             assert_eq!(state.follower_waiters.len(), 16);
-            assert!(
-                state
-                    .follower_waiters
-                    .iter()
-                    .all(|((end, _), _)| *end == 2)
-            );
+            assert!(state.follower_waiters.iter().all(|((end, _), _)| *end == 2));
             assert!(
                 state
                     .follower_waiters
