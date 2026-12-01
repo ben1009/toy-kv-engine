@@ -5,9 +5,6 @@ on:
     branches: [main, master]
   pull_request:
 
-env:
-  RUST_TOOLCHAIN: nightly-2026-12-01
-
 name: Safety
 jobs:
   sanitizers-unit:
@@ -22,10 +19,8 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
-      - name: Install ${{ env.RUST_TOOLCHAIN }}
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Install Rust from rust-toolchain
+        uses: ./.github/actions/setup-rust
       - run: |
             # to get the symbolizer for debug symbol resolution
             sudo apt install llvm
@@ -71,10 +66,8 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
-      - name: Install ${{ env.RUST_TOOLCHAIN }}
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Install Rust from rust-toolchain
+        uses: ./.github/actions/setup-rust
       - run: |
             # to get the symbolizer for debug symbol resolution
             sudo apt install llvm
