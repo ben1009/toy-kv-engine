@@ -591,6 +591,8 @@ impl Drop for FollowerWaiterLease {
     }
 }
 
+// Keep registrations sorted by (ticket_end, waiter identity) so a handoff
+// can traverse uncovered waiters once, even after the inline capacity spills.
 type FollowerRegistry = SmallVec<[((u64, usize), DurabilityFollowerWaiter); 16]>;
 
 struct DurabilityFollowerWaiter {
@@ -2878,8 +2880,8 @@ impl WalV8ParallelCoordinator {
         let notify_started = sample.then(Instant::now);
         if state
             .follower_waiters
-            .iter()
-            .any(|((end, _), _)| *end <= state.durable_ticket_end)
+            .first()
+            .is_some_and(|((end, _), _)| *end <= state.durable_ticket_end)
         {
             #[cfg(test)]
             {
@@ -3288,14 +3290,21 @@ impl WalV8ParallelCoordinator {
                 })
                 .condvar();
             let key = (ticket_end, Arc::as_ptr(waiter) as usize);
-            state.follower_waiters.push((
-                key,
-                DurabilityFollowerWaiter {
-                    condvar: Arc::clone(waiter),
-                    #[cfg(feature = "bench")]
-                    notification: None,
-                },
-            ));
+            let index = state
+                .follower_waiters
+                .binary_search_by_key(&key, |(registered, _)| *registered)
+                .expect_err("unique durability follower registration");
+            state.follower_waiters.insert(
+                index,
+                (
+                    key,
+                    DurabilityFollowerWaiter {
+                        condvar: Arc::clone(waiter),
+                        #[cfg(feature = "bench")]
+                        notification: None,
+                    },
+                ),
+            );
             state.durability_driver_waiters += 1;
             #[cfg(feature = "bench")]
             if diagnostics_enabled {
@@ -3306,10 +3315,9 @@ impl WalV8ParallelCoordinator {
             waiter.wait(&mut state);
             let index = state
                 .follower_waiters
-                .iter()
-                .position(|(registered, _)| *registered == key)
+                .binary_search_by_key(&key, |(registered, _)| *registered)
                 .expect("registered durability follower");
-            let _registration = state.follower_waiters.swap_remove(index).1;
+            let _registration = state.follower_waiters.remove(index).1;
 
             #[cfg(feature = "bench")]
             if diagnostics_enabled {
@@ -3537,25 +3545,17 @@ impl Drop for WalV8DurabilityDriver {
             // Skip covered followers. They return without taking ownership,
             // so one uncovered caller must also get a chance to drive.
             let durable_ticket_end = state.durable_ticket_end;
-            #[cfg(feature = "bench")]
-            let handoff_notification_batch = if state
+            let first_uncovered = state
                 .follower_waiters
-                .iter()
-                .any(|((ticket_end, _), _)| *ticket_end > durable_ticket_end)
-            {
+                .partition_point(|((ticket_end, _), _)| *ticket_end <= durable_ticket_end);
+            #[cfg(feature = "bench")]
+            let handoff_notification_batch = if first_uncovered < state.follower_waiters.len() {
                 begin_durability_notification_batch(inner, &mut state)
             } else {
                 None
             };
             let mut next = false;
-            let mut after = (durable_ticket_end, usize::MAX);
-            while let Some((key, waiter)) = state
-                .follower_waiters
-                .iter_mut()
-                .filter(|(key, _)| *key > after)
-                .min_by_key(|(key, _)| *key)
-            {
-                after = *key;
+            for (_, waiter) in &mut state.follower_waiters[first_uncovered..] {
                 if waiter.condvar.notify_one() {
                     next = true;
                     #[cfg(feature = "bench")]
@@ -4413,22 +4413,17 @@ fn notify_terminal_followers(
 
 fn notify_covered_followers(_inner: &CoordinatorInner, state: &mut CoordinatorState) -> u64 {
     let durable_ticket_end = state.durable_ticket_end;
-    #[cfg(feature = "bench")]
-    let notification_batch = if state
+    let covered = state
         .follower_waiters
-        .iter()
-        .any(|((ticket_end, _), _)| *ticket_end <= durable_ticket_end)
-    {
+        .partition_point(|((ticket_end, _), _)| *ticket_end <= durable_ticket_end);
+    #[cfg(feature = "bench")]
+    let notification_batch = if covered != 0 {
         begin_durability_notification_batch(_inner, state)
     } else {
         None
     };
     let mut notified = 0;
-    for (_, waiter) in state
-        .follower_waiters
-        .iter_mut()
-        .filter(|((end, _), _)| *end <= durable_ticket_end)
-    {
+    for (_, waiter) in &mut state.follower_waiters[..covered] {
         if waiter.condvar.notify_one() {
             notified += 1;
             #[cfg(feature = "bench")]
@@ -7469,6 +7464,98 @@ mod tests {
         }
         assert!(coordinator.inner.state.lock().follower_waiters.is_empty());
         driver.complete();
+        Ok(())
+    }
+
+    #[test]
+    fn spilled_follower_registry_preserves_order_through_publication_and_handoff() -> Result<()> {
+        let coordinator = coordinator(8)?;
+        let mut first = admit(&batch(10), &coordinator)?.encode()?;
+        mark_producer_ready(&mut first, &coordinator, true)?;
+        let mut driver = coordinator
+            .acquire_durability_driver(1)?
+            .context("missing driver")?;
+        let frontier = coordinator.reserve_frontier(1)?;
+        let mut second = admit(&batch(20), &coordinator)?.encode()?;
+        mark_producer_ready(&mut second, &coordinator, true)?;
+
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut followers = Vec::new();
+        // Register later tickets first, then earlier tickets, to exercise
+        // ordered insertion and spill beyond the inline capacity.
+        for ticket_end in [2, 1] {
+            for _ in 0..16 {
+                let (coordinator, send) = (coordinator.clone(), send.clone());
+                followers.push(std::thread::spawn(move || {
+                    let result = (|| -> Result<bool> {
+                        if let Some(mut driver) =
+                            coordinator.acquire_durability_driver(ticket_end)?
+                        {
+                            let frontier = coordinator.reserve_frontier(ticket_end)?;
+                            coordinator.publish_durable_frontier(frontier)?;
+                            driver.complete();
+                            Ok(true)
+                        } else {
+                            Ok(false)
+                        }
+                    })();
+                    let _ = send.send((ticket_end, result));
+                }));
+            }
+            wait_for_waiter_count(&coordinator, if ticket_end == 2 { 16 } else { 32 });
+        }
+        {
+            let state = coordinator.inner.state.lock();
+            assert!(state.follower_waiters.spilled());
+            assert_eq!(state.follower_waiters.len(), 32);
+            assert!(
+                state
+                    .follower_waiters
+                    .windows(2)
+                    .all(|pair| pair[0].0 < pair[1].0)
+            );
+        }
+
+        coordinator.publish_durable_frontier(frontier)?;
+        first.disarm_after_durable();
+        for _ in 0..16 {
+            let (ticket_end, result) = receive.recv_timeout(Duration::from_secs(2))?;
+            assert_eq!(ticket_end, 1);
+            assert!(!result?);
+        }
+        {
+            let state = coordinator.inner.state.lock();
+            assert_eq!(state.follower_waiters.len(), 16);
+            assert!(
+                state
+                    .follower_waiters
+                    .iter()
+                    .all(|((end, _), _)| *end == 2)
+            );
+            assert!(
+                state
+                    .follower_waiters
+                    .windows(2)
+                    .all(|pair| pair[0].0 < pair[1].0)
+            );
+        }
+
+        driver.complete();
+        drop(driver);
+        let mut elected = 0;
+        for _ in 0..16 {
+            let (ticket_end, result) = receive.recv_timeout(Duration::from_secs(2))?;
+            assert_eq!(ticket_end, 2);
+            elected += usize::from(result?);
+        }
+        for follower in followers {
+            follower.join().expect("follower panicked");
+        }
+        second.disarm_after_durable();
+        assert_eq!(elected, 1);
+        assert_eq!(coordinator.durable_ticket_end(), 2);
+        assert_eq!(coordinator.inner.state.lock().durability_driver_waiters, 0);
+        assert!(coordinator.inner.state.lock().follower_waiters.is_empty());
         Ok(())
     }
 
