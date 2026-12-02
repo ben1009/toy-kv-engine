@@ -17211,6 +17211,11 @@ impl LsmStorageInner {
                     match waiter.wait()? {
                         crate::wal::v8::leader::WalV8ExecutionGuardWaitOutcome::Activated => {}
                         crate::wal::v8::leader::WalV8ExecutionGuardWaitOutcome::SegmentClosing => {
+                            if let Some(mvcc) = &self.mvcc {
+                                mvcc.wait_for_commit_admission_open(
+                                    std::time::Duration::from_secs(5),
+                                );
+                            }
                             let _active_guard = self.active_memtable_lock.read();
                             let current = self.state.load();
                             anyhow::ensure!(

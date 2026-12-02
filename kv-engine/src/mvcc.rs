@@ -588,6 +588,26 @@ impl LsmMvccInner {
         true
     }
 
+    pub(crate) fn wait_for_commit_admission_open(&self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut publication = self.publication.lock();
+        while !publication.admission_open && publication.poisoned_at.is_none() {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            if self
+                .publication_condvar
+                .wait_for(&mut publication, remaining)
+                .timed_out()
+            {
+                break;
+            }
+        }
+    }
+
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn commit_admission_is_open(&self) -> bool {
         self.publication.lock().admission_open
