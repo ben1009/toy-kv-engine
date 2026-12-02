@@ -147,6 +147,7 @@ impl WalIoEvent<'_> {
 #[cfg(feature = "bench")]
 #[derive(Default)]
 struct WalSyncProgressState {
+    sync_window_open: bool,
     sync_write_sqes_submitted: u64,
     sync_write_cqes_completed: u64,
     sync_groups_completed: u64,
@@ -273,6 +274,9 @@ impl WalSyncProgress {
                 return Err("WAL sync is active during rebase".to_owned());
             }
             let mut state = self.state.lock();
+            if state.sync_window_open {
+                return Err("WAL sync window is still finishing during rebase".to_owned());
+            }
             if !state.completed_groups.is_empty() {
                 return Err("WAL diagnostic completed_groups is not empty during rebase".to_owned());
             }
@@ -679,6 +683,7 @@ impl WalSyncProgress {
         if diagnostics_enabled {
             let _event_gate = self.io_event_gate.lock();
             let mut state = self.state.lock();
+            state.sync_window_open = true;
             state.sync_written_frontier_start = state.written_frontier;
             state.sync_written_frontier_end = state.written_frontier;
             state.sync_io_events.clear();
@@ -761,6 +766,7 @@ impl WalSyncProgress {
                 }
                 state.sync_written_frontier_end = end;
             }
+            state.sync_window_open = false;
             (
                 SyncProgressSnapshot {
                     written_frontier_start,
@@ -5761,6 +5767,44 @@ mod tests {
         assert_eq!(core.next_ticket, Some(15));
         assert_eq!(core.next_file_offset, Some(61_440));
         assert_eq!(core.last_rebase_generation, Some(2));
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn b1_try_realign_frontiers_rejects_while_finish_sync_teardown_is_in_progress() {
+        let progress = WalSyncProgress::default();
+        {
+            let mut state = progress.state.lock();
+            state.written_frontier = 4;
+            state.durable_frontier = 4;
+            state.sync_written_frontier_start = 2;
+            state.sync_written_frontier_end = 4;
+            state.sync_window_open = true;
+        }
+        assert!(!progress.sync_active.load(Ordering::Acquire));
+
+        let err = progress
+            .try_realign_frontiers(10)
+            .expect_err("teardown-in-progress sync window must reject rebase");
+        assert!(err.contains("still finishing"), "unexpected error: {err}");
+        {
+            let state = progress.state.lock();
+            assert_eq!(state.sync_written_frontier_start, 2);
+            assert_eq!(state.sync_written_frontier_end, 4);
+        }
+
+        {
+            let mut state = progress.state.lock();
+            state.sync_window_open = false;
+        }
+        progress
+            .try_realign_frontiers(10)
+            .expect("closed sync window should allow rebase");
+        let state = progress.state.lock();
+        assert_eq!(state.written_frontier, 10);
+        assert_eq!(state.durable_frontier, 10);
+        assert_eq!(state.sync_written_frontier_start, 10);
+        assert_eq!(state.sync_written_frontier_end, 10);
     }
 
     #[test]
