@@ -55,7 +55,7 @@ After transferring and verifying `a5-adaptive-results.tar.gz`, `terraform destro
 
 ## 5. Final Head (`0d62852c`) Targeted Re-Test
 
-- **Commits**: Arm A `main` (`b852ca6906f84898892fd667d83424e25d744121`) vs Arms B/C/D `#597` (`0d62852cf121...`)
+- **Commits**: Arm A `main` (`b852ca6906f84898892fd667d83424e25d744121`) vs Arms B/C/D `#597` (`0d62852cbc4c2d5eaf8ab23ae628f84c4f1dd83a`)
 - **Host Shape**: `c4-standard-16-lssd`, `us-central1-c`, 2x NVMe Local SSD RAID0 (`/dev/md/test-ssd`), `--latency-sample-every 1`, 5 counterbalanced blocks per workload (40 scored runs, `summary.json`: `complete: true`, `40/40` valid; `remote-exit.json`: `failed: false`).
 - **Local Artifact Archive**: `bench-results/a5-retest-20261202/a5-retest-results.tar.gz` (SHA-256 `40c2f5c75934e072...`, verified locally before VM teardown).
 
@@ -83,3 +83,50 @@ After transferring and verifying `a5-adaptive-results.tar.gz`, `terraform destro
 - `point16-D` diagnostic: `48,832.6 ops/s`, `sync_count=11,342` (escalated to Parallel Worker group commit), `data.o_direct=true`, `frontier.o_direct=true`, `wal_io_stable=true`.
 - Release-mode `v8_adaptive` tests (`cargo test --locked --release --package kv-engine --lib v8_adaptive`): 4 passed, 0 failed (`0.08s`), verifying contention escalation, batch escalation, rotation retry, and async escalation on `c4-standard-16-lssd`.
 - Cloud cleanup verified: `terraform destroy` destroyed all 5 resources and `gcloud compute` inventory checks confirmed 0 remaining resources.
+
+### Per-Pair Deltas (`0d62852cbc4c` Re-Test)
+
+#### Point1 (`D` vs `C`)
+
+| Block | Arm C (`SoloDirect`) | Arm D (`Adaptive`) | Tput Delta | CPU Delta | P99 Delta |
+|---:|---|---|---:|---:|---:|
+| b1 | 12,437.7 / 22.50 us / P99 262.1 us | 12,434.2 / 22.70 us / P99 255.1 us | -0.03% | +0.89% | -2.67% |
+| b2 | 12,376.1 / 22.50 us / P99 267.6 us | 12,385.1 / 22.70 us / P99 261.5 us | +0.07% | +0.89% | -2.26% |
+| b3 | 12,296.7 / 22.80 us / P99 302.1 us | 12,481.8 / 22.50 us / P99 251.5 us | +1.51% | -1.32% | -16.77% |
+| b4 | 12,339.0 / 22.80 us / P99 300.6 us | 12,650.2 / 22.30 us / P99 246.4 us | +2.52% | -2.19% | -18.04% |
+| b5 | 12,375.0 / 22.60 us / P99 256.0 us | 12,319.9 / 22.50 us / P99 262.1 us | -0.45% | -0.44% | +2.39% |
+
+#### Point16 (`D` vs `B`)
+
+| Block | Arm B (`#597` Worker) | Arm D (`Adaptive`) | Tput Delta | CPU Delta | P99 Delta |
+|---:|---|---|---:|---:|---:|
+| b1 | 54,350.1 / 53.60 us / P99 780.2 us | 54,360.2 / 53.00 us / P99 816.7 us | +0.02% | -1.12% | +4.68% |
+| b2 | 53,090.3 / 54.10 us / P99 839.0 us | 53,430.0 / 53.60 us / P99 821.0 us | +0.64% | -0.92% | -2.15% |
+| b3 | 54,080.5 / 53.10 us / P99 766.4 us | 54,012.4 / 53.30 us / P99 787.0 us | -0.13% | +0.38% | +2.70% |
+| b4 | 54,271.9 / 53.20 us / P99 788.6 us | 52,492.8 / 53.00 us / P99 825.4 us | -3.28% | -0.38% | +4.66% |
+| b5 | 53,724.8 / 53.00 us / P99 898.1 us | 53,829.2 / 53.50 us / P99 770.7 us | +0.19% | +0.94% | -14.19% |
+
+#### Point16 (`B` vs `A`)
+
+| Block | Arm A (`main` Worker) | Arm B (`#597` Worker) | Tput Delta | CPU Delta | P99 Delta |
+|---:|---|---|---:|---:|---:|
+| b1 | 54,476.3 / 53.30 us / P99 774.9 us | 54,350.1 / 53.60 us / P99 780.2 us | -0.23% | +0.56% | +0.69% |
+| b2 | 53,071.6 / 53.10 us / P99 826.9 us | 53,090.3 / 54.10 us / P99 839.0 us | +0.04% | +1.88% | +1.47% |
+| b3 | 54,279.5 / 52.70 us / P99 770.0 us | 54,080.5 / 53.10 us / P99 766.4 us | -0.37% | +0.76% | -0.47% |
+| b4 | 54,464.1 / 53.00 us / P99 779.4 us | 54,271.9 / 53.20 us / P99 788.6 us | -0.35% | +0.38% | +1.17% |
+| b5 | 54,602.9 / 53.60 us / P99 791.1 us | 53,724.8 / 53.00 us / P99 898.1 us | -1.61% | -1.12% | +13.53% |
+
+#### Batch64 (`B` vs `A`)
+
+| Block | Arm A (`main` Worker) | Arm B (`#597` Worker) | Tput Delta | CPU Delta | P99 Delta |
+|---:|---|---|---:|---:|---:|
+| b1 | 611,698.7 / 4.56 us / P99 1362.8 us | 607,858.5 / 4.52 us / P99 1381.7 us | -0.63% | -0.88% | +1.38% |
+| b2 | 593,210.5 / 4.52 us / P99 3077.7 us | 608,202.9 / 4.58 us / P99 1412.6 us | +2.53% | +1.33% | -54.10% |
+| b3 | 593,459.3 / 4.56 us / P99 2901.3 us | 611,428.9 / 4.58 us / P99 1377.8 us | +3.03% | +0.44% | -52.51% |
+| b4 | 611,512.6 / 4.54 us / P99 1402.8 us | 610,398.1 / 4.44 us / P99 1421.0 us | -0.18% | -2.20% | +1.30% |
+| b5 | 611,164.2 / 4.54 us / P99 1363.7 us | 610,104.7 / 4.64 us / P99 1390.9 us | -0.17% | +2.20% | +1.99% |
+
+### Known Instrumentation Gaps (Stage A)
+
+- Direct per-backend hit counters (`SoloDirect` vs `Parallel` execution counts), lazy worker initialization counts, and quantitative Phase Change (`Point1 -> Point8`) transition latency were not instrumented in `write-perf` for Stage A and remain unmeasured here (Stage A only verified functional escalation in release tests and inferred backend selection from `Point1` vs `Point16` `sync_count` and CPU/put profiles).
+
