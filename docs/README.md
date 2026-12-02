@@ -77,6 +77,7 @@ their measured revisions and do not define the current writer selection.
 - [GCP V7/V8 sync decision snapshots, 2026-11-19](wal/benchmarks/rfc-026-v7-v8-sync-decision-snapshots-gcp-20261119.md)
 - [GCP V7/V8 DATA completion timeline, 2026-11-19](wal/benchmarks/rfc-026-v7-v8-data-completion-timeline-gcp-20261119.md)
 - [GCP V8 Solo Direct DATA qualification (RFC 029 B5), 2026-12-01](wal/benchmarks/v8-solo-direct-b5-gcp-20261201.md)
+- [RFC 030 B4 Adaptive DATA Backend GCP qualification, 2026-12-02](wal/benchmarks/rfc-030-v8-adaptive-b4-gcp-20261202.md)
 - [GCP V7/V8 DATA completion handoff retest, 2026-11-19](wal/benchmarks/rfc-026-v7-v8-completion-handoff-retest-gcp-20261119.md)
 - [GCP V7/V8 Point DATA submission and HOL timeline rerun, 2026-11-19](wal/benchmarks/rfc-026-v7-v8-point-data-completion-hol-rerun-gcp-20261119.md)
 - [GCP V7/V8 Point same-ticket DATA HOL diagnosis, 2026-11-20](wal/benchmarks/rfc-026-v7-v8-point-hol-ticket-gcp-20261120.md)
