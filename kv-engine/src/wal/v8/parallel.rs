@@ -3118,6 +3118,17 @@ impl WalV8ParallelCoordinator {
         self.inner.state.lock().next_ticket
     }
 
+    pub(crate) fn is_quiescent_for_demotion(&self) -> bool {
+        let state = self.inner.state.lock();
+        state.tickets.is_empty()
+            && state.next_ticket == state.durable_ticket_end
+            && state.pending_frontier.is_none()
+            && !state.durability_driver_active
+            && state.durability_driver_waiters == 0
+            && !state.closed
+            && !state.poisoned
+    }
+
     /// Run a diagnostics-state update while excluding ticket admission. This
     /// keeps the benchmark-only enablement check atomic with publication of a
     /// new ticket.
