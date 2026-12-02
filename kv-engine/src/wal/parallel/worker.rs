@@ -2091,11 +2091,20 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         {
             return Err(WorkerError::InvalidRebaseCursor);
         }
-        if cursor
-            .next_file_offset
-            .is_some_and(|offset| self.next_file_offset.is_some_and(|cur| offset < cur))
+        if let Some(next_offset) = cursor.next_file_offset
+            && (!next_offset.is_multiple_of(DIRECT_IO_ALIGNMENT as u64)
+                || next_offset > MAX_WAL_FILE_SIZE)
         {
             return Err(WorkerError::InvalidRebaseCursor);
+        }
+        match (self.next_file_offset, cursor.next_file_offset) {
+            (Some(_), None) => {
+                return Err(WorkerError::InvalidRebaseCursor);
+            }
+            (Some(current), Some(next)) if next < current => {
+                return Err(WorkerError::InvalidRebaseCursor);
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -5678,7 +5687,7 @@ mod tests {
                 .expect("complete gen 1 write"),
         );
 
-        // Repeated forward rebase (gen 2) and None offset rebase (gen 3).
+        // Repeated forward rebase (gen 2).
         core.rebase(WorkerRebaseCursor {
             next_ticket: 20,
             next_file_offset: Some(81_920),
@@ -5688,16 +5697,70 @@ mod tests {
         assert_eq!(core.next_ticket, Some(20));
         assert_eq!(core.next_file_offset, Some(81_920));
         assert_eq!(core.last_rebase_generation, Some(2));
+    }
+
+    #[test]
+    fn b1_worker_core_rebase_rejects_none_reset_and_unaligned_offset() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::new();
+
+        core.enqueue(make_group(0..1, 0, 1, 4_096, &drops))
+            .expect("enqueue initial group");
+        let staged = core.stage_writes(1).expect("stage initial write");
+        core.mark_submitted(staged[0].request_id)
+            .expect("mark initial submitted");
+        drop(
+            core.complete_write(staged[0].request_id, 4_096)
+                .expect("complete initial write"),
+        );
+        assert!(core.is_idle());
 
         core.rebase(WorkerRebaseCursor {
-            next_ticket: 25,
-            next_file_offset: None,
-            generation: 3,
+            next_ticket: 10,
+            next_file_offset: Some(40_960),
+            generation: 1,
         })
-        .expect("gen 3 rebase with None offset");
-        assert_eq!(core.next_ticket, Some(25));
-        assert_eq!(core.next_file_offset, None);
-        assert_eq!(core.last_rebase_generation, Some(3));
+        .expect("gen 1 rebase");
+
+        // Resetting an initialized offset back to None must be rejected and preserve state.
+        assert_eq!(
+            core.rebase(WorkerRebaseCursor {
+                next_ticket: 15,
+                next_file_offset: None,
+                generation: 2,
+            }),
+            Err(WorkerError::InvalidRebaseCursor)
+        );
+        assert_eq!(core.next_ticket, Some(10));
+        assert_eq!(core.next_file_offset, Some(40_960));
+        assert_eq!(core.last_rebase_generation, Some(1));
+
+        // Unaligned offsets must be rejected and preserve state.
+        for bad_offset in [40_961, 41_472] {
+            assert_eq!(
+                core.rebase(WorkerRebaseCursor {
+                    next_ticket: 15,
+                    next_file_offset: Some(bad_offset),
+                    generation: 2,
+                }),
+                Err(WorkerError::InvalidRebaseCursor)
+            );
+            assert_eq!(core.next_ticket, Some(10));
+            assert_eq!(core.next_file_offset, Some(40_960));
+            assert_eq!(core.last_rebase_generation, Some(1));
+        }
+
+        // Generation 2 was not consumed by rejected rebases, so a valid aligned forward rebase
+        // succeeds.
+        core.rebase(WorkerRebaseCursor {
+            next_ticket: 15,
+            next_file_offset: Some(61_440),
+            generation: 2,
+        })
+        .expect("gen 2 aligned forward rebase after rejections");
+        assert_eq!(core.next_ticket, Some(15));
+        assert_eq!(core.next_file_offset, Some(61_440));
+        assert_eq!(core.last_rebase_generation, Some(2));
     }
 
     #[test]
