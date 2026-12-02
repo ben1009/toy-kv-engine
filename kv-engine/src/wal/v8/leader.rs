@@ -4296,6 +4296,7 @@ const ADAPTIVE_GENERATION_MASK: u64 = (1 << 29) - 1;
 const ADAPTIVE_ACTIVE_WRITERS_MASK: u64 = (1 << 32) - 1;
 
 enum AdaptiveExternalSyncAction<'a> {
+    AlreadyDurable,
     DriveParallel(ParallelWriterLease<'a>),
     RetryAfterWait,
     SoloIdleCheckDurable,
@@ -5184,9 +5185,10 @@ impl AdaptiveDataBackend {
     fn resolve_external_sync_slow_path<'a>(
         &'a self,
         backend: &'a WalV8DataBackend,
+        ticket_end: u64,
     ) -> Result<AdaptiveExternalSyncAction<'a>> {
         #[cfg(test)]
-        if let Some(hook) = self.external_sync_slow_path_hook.lock().clone() {
+        if let Some(hook) = self.external_sync_slow_path_hook.lock().take() {
             hook();
         }
         let mut state = self.state.lock();
@@ -5196,6 +5198,13 @@ impl AdaptiveDataBackend {
             self.cv.notify_all();
             anyhow::bail!("Adaptive DATA WAL is poisoned");
         }
+        if self.worker_spec.coordinator.durable_ticket_end() >= ticket_end {
+            return Ok(AdaptiveExternalSyncAction::AlreadyDurable);
+        }
+        ensure!(
+            ticket_end <= self.worker_spec.coordinator.admitted_ticket_end(),
+            "cannot wait for unadmitted Adaptive WAL ticket range ..{ticket_end}"
+        );
         match &state.lifecycle {
             AdaptiveLifecycle::Poisoned | AdaptiveLifecycle::PoisonedSolo { .. } => {
                 anyhow::bail!("Adaptive DATA WAL is poisoned")
@@ -5255,7 +5264,7 @@ impl AdaptiveDataBackend {
             return Ok(false);
         }
         #[cfg(test)]
-        if let Some(hook) = self.demote_after_clear_hook.lock().clone() {
+        if let Some(hook) = self.demote_after_clear_hook.lock().take() {
             hook();
         }
         let quiescent = self.worker_spec.coordinator.is_quiescent_for_demotion()
@@ -9615,7 +9624,10 @@ impl WalV8ParallelWriter {
                         drop(durability_lease);
                         return result;
                     }
-                    match adaptive.resolve_external_sync_slow_path(&self.io.data_backend)? {
+                    match adaptive
+                        .resolve_external_sync_slow_path(&self.io.data_backend, ticket_end)?
+                    {
+                        AdaptiveExternalSyncAction::AlreadyDurable => return Ok(()),
                         AdaptiveExternalSyncAction::DriveParallel(durability_lease) => {
                             let result = self.advance_frontier_through_with_context(
                                 ticket,
@@ -17870,9 +17882,9 @@ mod tests {
         job1.finish()?;
         drop(guard);
 
-        let poison_writer = Arc::clone(&writer);
+        let poison_coordinator = writer.coordinator.clone();
         *adaptive.demote_after_clear_hook.lock() = Some(Arc::new(move || {
-            poison_writer.coordinator.poison();
+            poison_coordinator.poison();
         }));
 
         let err = writer
