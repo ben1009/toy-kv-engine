@@ -147,6 +147,7 @@ impl WalIoEvent<'_> {
 #[cfg(feature = "bench")]
 #[derive(Default)]
 struct WalSyncProgressState {
+    sync_window_open: bool,
     sync_write_sqes_submitted: u64,
     sync_write_cqes_completed: u64,
     sync_groups_completed: u64,
@@ -261,6 +262,38 @@ impl WalSyncProgress {
         }
         #[cfg(not(feature = "bench"))]
         let _ = ticket;
+    }
+
+    /// Validate that diagnostic sync/completion state is quiescent and monotonic,
+    /// then realign the diagnostic frontiers atomically.
+    pub(crate) fn try_realign_frontiers(&self, ticket: u64) -> std::result::Result<(), String> {
+        #[cfg(feature = "bench")]
+        {
+            let _gate = self.io_event_gate.lock();
+            if self.sync_active.load(Ordering::Acquire) {
+                return Err("WAL sync is active during rebase".to_owned());
+            }
+            let mut state = self.state.lock();
+            if state.sync_window_open {
+                return Err("WAL sync window is still finishing during rebase".to_owned());
+            }
+            if !state.completed_groups.is_empty() {
+                return Err("WAL diagnostic completed_groups is not empty during rebase".to_owned());
+            }
+            if ticket < state.written_frontier || ticket < state.durable_frontier {
+                return Err(format!(
+                    "WAL diagnostic frontier regression: target={ticket}, written={}, durable={}",
+                    state.written_frontier, state.durable_frontier
+                ));
+            }
+            state.written_frontier = ticket;
+            state.durable_frontier = ticket;
+            state.sync_written_frontier_start = ticket;
+            state.sync_written_frontier_end = ticket;
+        }
+        #[cfg(not(feature = "bench"))]
+        let _ = ticket;
+        Ok(())
     }
 
     #[cfg(feature = "bench")]
@@ -650,6 +683,7 @@ impl WalSyncProgress {
         if diagnostics_enabled {
             let _event_gate = self.io_event_gate.lock();
             let mut state = self.state.lock();
+            state.sync_window_open = true;
             state.sync_written_frontier_start = state.written_frontier;
             state.sync_written_frontier_end = state.written_frontier;
             state.sync_io_events.clear();
@@ -732,6 +766,7 @@ impl WalSyncProgress {
                 }
                 state.sync_written_frontier_end = end;
             }
+            state.sync_window_open = false;
             (
                 SyncProgressSnapshot {
                     written_frontier_start,
@@ -1156,6 +1191,16 @@ pub(crate) enum WorkerError {
     RequestNotStaged,
     RequestNotOutstanding,
     TooManySqes,
+    NotQuiescent,
+    InvalidRebaseCursor,
+    StaleRebaseGeneration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerRebaseCursor {
+    pub(crate) next_ticket: u64,
+    pub(crate) next_file_offset: Option<u64>,
+    pub(crate) generation: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1221,6 +1266,13 @@ impl WorkerCompletionSender {
 
     fn fail_stop_after_delivery_error(&self) -> bool {
         matches!(self, Self::CursorDirect { .. })
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Relay(sender) => sender.is_empty(),
+            Self::CursorDirect { sender, .. } => sender.is_empty(),
+        }
     }
 
     fn send(&self, result: GroupWriteResult) -> Result<()> {
@@ -1355,6 +1407,7 @@ struct WorkerCore<B: WorkerBuffer> {
     staged_sqes: usize,
     outstanding_sqes: usize,
     poison_ticket: Option<u64>,
+    last_rebase_generation: Option<u64>,
 }
 
 impl<B: WorkerBuffer> WorkerCore<B> {
@@ -1377,6 +1430,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             staged_sqes: 0,
             outstanding_sqes: 0,
             poison_ticket: None,
+            last_rebase_generation: None,
         }
     }
 
@@ -2019,6 +2073,60 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         );
     }
 
+    fn validate_rebase(&self, cursor: WorkerRebaseCursor) -> Result<(), WorkerError> {
+        if self.poison_ticket.is_some() {
+            return Err(WorkerError::Poisoned);
+        }
+        if !self.is_idle()
+            || !self.group_order.is_empty()
+            || !self.writes.is_empty()
+            || self.stage_cursor != 0
+        {
+            return Err(WorkerError::NotQuiescent);
+        }
+        if cursor.generation == 0
+            || self
+                .last_rebase_generation
+                .is_some_and(|last| cursor.generation <= last)
+        {
+            return Err(WorkerError::StaleRebaseGeneration);
+        }
+        if self
+            .next_ticket
+            .is_some_and(|current| cursor.next_ticket < current)
+        {
+            return Err(WorkerError::InvalidRebaseCursor);
+        }
+        if let Some(next_offset) = cursor.next_file_offset
+            && (!next_offset.is_multiple_of(DIRECT_IO_ALIGNMENT as u64)
+                || next_offset > MAX_WAL_FILE_SIZE)
+        {
+            return Err(WorkerError::InvalidRebaseCursor);
+        }
+        match (self.next_file_offset, cursor.next_file_offset) {
+            (Some(_), None) => {
+                return Err(WorkerError::InvalidRebaseCursor);
+            }
+            (Some(current), Some(next)) if next < current => {
+                return Err(WorkerError::InvalidRebaseCursor);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn apply_rebase_unchecked(&mut self, cursor: WorkerRebaseCursor) {
+        self.next_ticket = Some(cursor.next_ticket);
+        self.next_file_offset = cursor.next_file_offset;
+        self.last_rebase_generation = Some(cursor.generation);
+    }
+
+    fn rebase(&mut self, cursor: WorkerRebaseCursor) -> Result<(), WorkerError> {
+        self.validate_rebase(cursor)?;
+        self.apply_rebase_unchecked(cursor);
+        Ok(())
+    }
+
     fn assert_invariants(&self) {
         debug_assert!(self.groups.len() <= MAX_INFLIGHT_GROUPS);
         debug_assert_eq!(self.group_order.len(), self.groups.len());
@@ -2140,6 +2248,10 @@ enum WorkerCommand<B = DirectBuf> {
         id: GroupId,
         group: WriteGroup<B>,
         permit: GroupPermit,
+    },
+    Rebase {
+        cursor: WorkerRebaseCursor,
+        reply: Sender<std::result::Result<u64, String>>,
     },
     Shutdown(Sender<Result<(), String>>),
 }
@@ -2826,6 +2938,45 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
         }
         .with_context(|| format!("failed to enqueue WAL group for tickets {tickets:?}"))
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn rebase_cursor(&self, cursor: WorkerRebaseCursor) -> Result<u64> {
+        ensure!(
+            cursor.generation > 0,
+            "WAL I/O worker rebase generation must be positive"
+        );
+        let (ack_tx, ack_rx) = bounded(1);
+        let state = self.slots.state.lock();
+        ensure!(!state.closed, "WAL I/O worker is closed");
+        ensure!(
+            state.active_groups == 0,
+            "WAL I/O worker is not quiescent for rebase (active_groups={})",
+            state.active_groups
+        );
+        self.commands
+            .send(WorkerCommand::Rebase {
+                cursor,
+                reply: ack_tx,
+            })
+            .map_err(|_| anyhow!("WAL I/O worker has stopped"))?;
+        drop(state);
+
+        let _ = self.wake.signal_if_waiting();
+        match ack_rx.recv() {
+            Ok(Ok(ack_generation)) => {
+                ensure!(
+                    ack_generation == cursor.generation,
+                    "WAL worker rebase generation mismatch: expected {}, got {ack_generation}",
+                    cursor.generation
+                );
+                Ok(ack_generation)
+            }
+            Ok(Err(message)) => Err(anyhow!(message)),
+            Err(error) => Err(anyhow!(
+                "WAL worker exited before acknowledging rebase: {error}"
+            )),
+        }
+    }
 }
 
 impl<B: WorkerBuffer> Drop for IoWorker<B> {
@@ -2908,6 +3059,9 @@ fn run_worker<B: WorkerBuffer>(
                         error: Some(reason.clone()),
                     });
                 }
+                WorkerCommand::Rebase { reply, .. } => {
+                    let _ = reply.send(Err(reason.clone()));
+                }
                 WorkerCommand::Shutdown(reply) => {
                     let _ = reply.send(Err(reason.clone()));
                 }
@@ -2961,6 +3115,17 @@ fn run_worker_loop<B: WorkerBuffer>(
                             completions,
                             timeline_sample_every,
                         )?;
+                    }
+                    Ok(WorkerCommand::Rebase { cursor, reply }) => {
+                        let _ = reply.send(handle_rebase_command(
+                            cursor,
+                            core,
+                            ring_staged,
+                            group_permits,
+                            completions,
+                            sync_progress,
+                            *stopping,
+                        ));
                     }
                     Ok(WorkerCommand::Shutdown(reply)) => {
                         *shutdown_reply = Some(reply);
@@ -3104,6 +3269,17 @@ fn run_worker_loop<B: WorkerBuffer>(
                         timeline_sample_every,
                     )?;
                 }
+                Ok(WorkerCommand::Rebase { cursor, reply }) => {
+                    let _ = reply.send(handle_rebase_command(
+                        cursor,
+                        core,
+                        ring_staged,
+                        group_permits,
+                        completions,
+                        sync_progress,
+                        *stopping,
+                    ));
+                }
                 Ok(WorkerCommand::Shutdown(reply)) => {
                     *shutdown_reply = Some(reply);
                     *stopping = true;
@@ -3123,6 +3299,31 @@ fn run_worker_loop<B: WorkerBuffer>(
             .context("failed while waiting for WAL I/O progress")?;
         }
     }
+}
+
+fn handle_rebase_command<B: WorkerBuffer>(
+    cursor: WorkerRebaseCursor,
+    core: &mut WorkerCore<B>,
+    ring_staged: &VecDeque<RequestId>,
+    group_permits: &HashMap<GroupId, GroupPermit>,
+    completions: &WorkerCompletionSender,
+    sync_progress: &WalSyncProgress,
+    stopping: bool,
+) -> std::result::Result<u64, String> {
+    if stopping {
+        return Err("WAL I/O worker is shutting down".to_owned());
+    }
+    if !ring_staged.is_empty() || !group_permits.is_empty() {
+        return Err("WAL I/O worker is not quiescent for rebase".to_owned());
+    }
+    if !completions.is_empty() {
+        return Err("WAL I/O worker completion queue is not empty for rebase".to_owned());
+    }
+    core.validate_rebase(cursor)
+        .map_err(|error| format!("WAL I/O worker rebase rejected: {error:?}"))?;
+    sync_progress.try_realign_frontiers(cursor.next_ticket)?;
+    core.apply_rebase_unchecked(cursor);
+    Ok(cursor.generation)
 }
 
 fn enqueue_group_command<B: WorkerBuffer>(
@@ -3527,9 +3728,9 @@ mod tests {
         DIRECT_IO_ALIGNMENT, DirectBuf, GroupId, GroupPermit, GroupSlots, GroupWriteResult,
         IoWorker, MAX_INFLIGHT_GROUPS, RequestId, SlotState, WalSyncProgress, WorkerCommand,
         WorkerCompletionExitGuard, WorkerCompletionSender, WorkerCore, WorkerError, WorkerEvent,
-        WorkerWake, WriteBuffer, WriteGroup, WriteGroupBuffers, close_group_admission,
-        enqueue_group_command, fail_shutdown_reply, flush_staged_writes, process_completions,
-        process_worker_events, retry_interrupted, wait_for_worker_progress,
+        WorkerRebaseCursor, WorkerWake, WriteBuffer, WriteGroup, WriteGroupBuffers,
+        close_group_admission, enqueue_group_command, fail_shutdown_reply, flush_staged_writes,
+        process_completions, process_worker_events, retry_interrupted, wait_for_worker_progress,
     };
     use crossbeam_channel::bounded;
     use crossbeam_queue::ArrayQueue;
@@ -3786,7 +3987,7 @@ mod tests {
             .custom_flags(libc::O_DIRECT)
             .open(&path)
             .expect("open direct WAL handle");
-        let buffer_pool = Arc::new(super::ArrayQueue::new(4));
+        let buffer_pool = Arc::new(super::ArrayQueue::<DirectBuf>::new(4));
         let worker = match IoWorker::spawn(Arc::new(file), buffer_pool, async_write_min_bytes) {
             Ok(worker) => worker,
             Err(error) if io_uring_unavailable(&error) => {
@@ -3879,7 +4080,7 @@ mod tests {
                 .write(true)
                 .custom_flags(libc::O_DIRECT)
                 .open(&path)?;
-            let buffer_pool = Arc::new(super::ArrayQueue::new(4));
+            let buffer_pool = Arc::new(super::ArrayQueue::<DirectBuf>::new(4));
             let mut worker = match IoWorker::spawn(Arc::new(file), buffer_pool, None) {
                 Ok(worker) => worker,
                 Err(error) if io_uring_unavailable(&error) => {
@@ -5445,6 +5646,680 @@ mod tests {
         assert!(!clean_slots.state.lock().closed);
         assert!(!clean_coordinator.is_poisoned());
 
+        Ok(())
+    }
+
+    #[test]
+    fn b1_worker_core_rebase_advances_ticket_and_offset_when_quiescent() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::new();
+        core.enqueue(make_group(0..2, 0, 1, 8_192, &drops))
+            .expect("enqueue initial group");
+        let staged = core.stage_writes(1).expect("stage write");
+        assert_eq!(staged.len(), 1);
+        core.mark_submitted(staged[0].request_id)
+            .expect("mark submitted");
+        drop(
+            core.complete_write(staged[0].request_id, 8_192)
+                .expect("complete write"),
+        );
+        assert!(core.is_idle());
+
+        core.rebase(WorkerRebaseCursor {
+            next_ticket: 10,
+            next_file_offset: Some(40_960),
+            generation: 1,
+        })
+        .expect("quiescent worker core should rebase cleanly");
+        assert_eq!(core.next_ticket, Some(10));
+        assert_eq!(core.next_file_offset, Some(40_960));
+        assert_eq!(core.last_rebase_generation, Some(1));
+
+        assert_eq!(
+            core.enqueue(make_group(2..3, 8_192, 1, 4_096, &drops)),
+            Err(WorkerError::TicketHole)
+        );
+        assert_eq!(
+            core.enqueue(make_group(10..11, 8_192, 1, 4_096, &drops)),
+            Err(WorkerError::InvalidWriteRange)
+        );
+        core.enqueue(make_group(10..12, 40_960, 1, 8_192, &drops))
+            .expect("enqueue after gen 1 rebase");
+        let staged2 = core.stage_writes(1).expect("stage gen 1 write");
+        core.mark_submitted(staged2[0].request_id)
+            .expect("mark gen 1 submitted");
+        drop(
+            core.complete_write(staged2[0].request_id, 8_192)
+                .expect("complete gen 1 write"),
+        );
+
+        // Repeated forward rebase (gen 2).
+        core.rebase(WorkerRebaseCursor {
+            next_ticket: 20,
+            next_file_offset: Some(81_920),
+            generation: 2,
+        })
+        .expect("gen 2 rebase");
+        assert_eq!(core.next_ticket, Some(20));
+        assert_eq!(core.next_file_offset, Some(81_920));
+        assert_eq!(core.last_rebase_generation, Some(2));
+    }
+
+    #[test]
+    fn b1_worker_core_rebase_rejects_none_reset_and_unaligned_offset() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::new();
+
+        core.enqueue(make_group(0..1, 0, 1, 4_096, &drops))
+            .expect("enqueue initial group");
+        let staged = core.stage_writes(1).expect("stage initial write");
+        core.mark_submitted(staged[0].request_id)
+            .expect("mark initial submitted");
+        drop(
+            core.complete_write(staged[0].request_id, 4_096)
+                .expect("complete initial write"),
+        );
+        assert!(core.is_idle());
+
+        core.rebase(WorkerRebaseCursor {
+            next_ticket: 10,
+            next_file_offset: Some(40_960),
+            generation: 1,
+        })
+        .expect("gen 1 rebase");
+
+        // Resetting an initialized offset back to None must be rejected and preserve state.
+        assert_eq!(
+            core.rebase(WorkerRebaseCursor {
+                next_ticket: 15,
+                next_file_offset: None,
+                generation: 2,
+            }),
+            Err(WorkerError::InvalidRebaseCursor)
+        );
+        assert_eq!(core.next_ticket, Some(10));
+        assert_eq!(core.next_file_offset, Some(40_960));
+        assert_eq!(core.last_rebase_generation, Some(1));
+
+        // Unaligned offsets must be rejected and preserve state.
+        for bad_offset in [40_961, 41_472] {
+            assert_eq!(
+                core.rebase(WorkerRebaseCursor {
+                    next_ticket: 15,
+                    next_file_offset: Some(bad_offset),
+                    generation: 2,
+                }),
+                Err(WorkerError::InvalidRebaseCursor)
+            );
+            assert_eq!(core.next_ticket, Some(10));
+            assert_eq!(core.next_file_offset, Some(40_960));
+            assert_eq!(core.last_rebase_generation, Some(1));
+        }
+
+        // Generation 2 was not consumed by rejected rebases, so a valid aligned forward rebase
+        // succeeds.
+        core.rebase(WorkerRebaseCursor {
+            next_ticket: 15,
+            next_file_offset: Some(61_440),
+            generation: 2,
+        })
+        .expect("gen 2 aligned forward rebase after rejections");
+        assert_eq!(core.next_ticket, Some(15));
+        assert_eq!(core.next_file_offset, Some(61_440));
+        assert_eq!(core.last_rebase_generation, Some(2));
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn b1_try_realign_frontiers_rejects_while_finish_sync_teardown_is_in_progress() {
+        let progress = WalSyncProgress::default();
+        {
+            let mut state = progress.state.lock();
+            state.written_frontier = 4;
+            state.durable_frontier = 4;
+            state.sync_written_frontier_start = 2;
+            state.sync_written_frontier_end = 4;
+            state.sync_window_open = true;
+        }
+        assert!(!progress.sync_active.load(Ordering::Acquire));
+
+        let err = progress
+            .try_realign_frontiers(10)
+            .expect_err("teardown-in-progress sync window must reject rebase");
+        assert!(err.contains("still finishing"), "unexpected error: {err}");
+        {
+            let state = progress.state.lock();
+            assert_eq!(state.sync_written_frontier_start, 2);
+            assert_eq!(state.sync_written_frontier_end, 4);
+        }
+
+        {
+            let mut state = progress.state.lock();
+            state.sync_window_open = false;
+        }
+        progress
+            .try_realign_frontiers(10)
+            .expect("closed sync window should allow rebase");
+        let state = progress.state.lock();
+        assert_eq!(state.written_frontier, 10);
+        assert_eq!(state.durable_frontier, 10);
+        assert_eq!(state.sync_written_frontier_start, 10);
+        assert_eq!(state.sync_written_frontier_end, 10);
+    }
+
+    #[test]
+    fn b1_worker_core_rebase_rejects_non_quiescent_backwards_and_poisoned() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::new();
+        core.enqueue(make_group(0..1, 0, 1, 4_096, &drops))
+            .expect("enqueue active group");
+        assert_eq!(
+            core.rebase(WorkerRebaseCursor {
+                next_ticket: 5,
+                next_file_offset: Some(20_480),
+                generation: 1,
+            }),
+            Err(WorkerError::NotQuiescent)
+        );
+        assert_eq!(core.next_ticket, Some(1));
+        assert_eq!(core.next_file_offset, Some(4_096));
+        assert_eq!(core.last_rebase_generation, None);
+
+        let staged = core.stage_writes(1).expect("stage write");
+        core.mark_submitted(staged[0].request_id)
+            .expect("mark submitted");
+        drop(
+            core.complete_write(staged[0].request_id, 4_096)
+                .expect("complete write"),
+        );
+        assert!(core.is_idle());
+
+        // Generation 0 is invalid.
+        assert_eq!(
+            core.rebase(WorkerRebaseCursor {
+                next_ticket: 5,
+                next_file_offset: Some(20_480),
+                generation: 0,
+            }),
+            Err(WorkerError::StaleRebaseGeneration)
+        );
+        assert_eq!(core.next_ticket, Some(1));
+        assert_eq!(core.next_file_offset, Some(4_096));
+        assert_eq!(core.last_rebase_generation, None);
+
+        // Backwards ticket or offset preserves previous state.
+        assert_eq!(
+            core.rebase(WorkerRebaseCursor {
+                next_ticket: 0,
+                next_file_offset: Some(8_192),
+                generation: 1,
+            }),
+            Err(WorkerError::InvalidRebaseCursor)
+        );
+        assert_eq!(
+            core.rebase(WorkerRebaseCursor {
+                next_ticket: 5,
+                next_file_offset: Some(0),
+                generation: 1,
+            }),
+            Err(WorkerError::InvalidRebaseCursor)
+        );
+        assert_eq!(core.next_ticket, Some(1));
+        assert_eq!(core.next_file_offset, Some(4_096));
+        assert_eq!(core.last_rebase_generation, None);
+
+        core.rebase(WorkerRebaseCursor {
+            next_ticket: 5,
+            next_file_offset: Some(20_480),
+            generation: 2,
+        })
+        .expect("valid gen 2 rebase");
+
+        // Duplicate or older generation must fail without mutating cursors.
+        assert_eq!(
+            core.rebase(WorkerRebaseCursor {
+                next_ticket: 9,
+                next_file_offset: Some(36_864),
+                generation: 2,
+            }),
+            Err(WorkerError::StaleRebaseGeneration)
+        );
+        assert_eq!(
+            core.rebase(WorkerRebaseCursor {
+                next_ticket: 9,
+                next_file_offset: Some(36_864),
+                generation: 1,
+            }),
+            Err(WorkerError::StaleRebaseGeneration)
+        );
+        assert_eq!(core.next_ticket, Some(5));
+        assert_eq!(core.next_file_offset, Some(20_480));
+        assert_eq!(core.last_rebase_generation, Some(2));
+
+        core.poison_at(5);
+        assert_eq!(
+            core.rebase(WorkerRebaseCursor {
+                next_ticket: 9,
+                next_file_offset: Some(36_864),
+                generation: 3,
+            }),
+            Err(WorkerError::Poisoned)
+        );
+        assert_eq!(core.next_ticket, Some(5));
+        assert_eq!(core.next_file_offset, Some(20_480));
+        assert_eq!(core.last_rebase_generation, Some(2));
+    }
+
+    #[test]
+    fn b1_io_worker_rebase_updates_cursor_and_diagnostic_frontier() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("worker-rebase.wal");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)?;
+        file.set_len(65_536)?;
+
+        let buffer_pool = Arc::new(super::ArrayQueue::<DirectBuf>::new(4));
+        let worker = match IoWorker::spawn(Arc::new(file), buffer_pool, None) {
+            Ok(worker) => worker,
+            Err(error) if io_uring_unavailable(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let client = worker.client();
+
+        let mut buf0 = DirectBuf::new(4_096);
+        buf0.as_mut_slice().fill(0x11);
+        buf0.set_len(4_096);
+        client.submit_group(
+            WriteGroup::new(0..1, vec![WriteBuffer::new(buf0, 0, 4_096)])
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?,
+        )?;
+        let comp0 = worker.completions().recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(comp0.tickets, 0..1);
+        assert_eq!(comp0.error, None);
+
+        let ack1 = client.rebase_cursor(WorkerRebaseCursor {
+            next_ticket: 5,
+            next_file_offset: Some(20_480),
+            generation: 1,
+        })?;
+        assert_eq!(ack1, 1);
+        #[cfg(feature = "bench")]
+        {
+            let progress = worker.sync_progress();
+            let state = progress.state.lock();
+            assert_eq!(state.written_frontier, 5);
+            assert_eq!(state.durable_frontier, 5);
+        }
+
+        // Stale generation must be rejected.
+        let stale_err = client
+            .rebase_cursor(WorkerRebaseCursor {
+                next_ticket: 6,
+                next_file_offset: Some(24_576),
+                generation: 1,
+            })
+            .expect_err("stale generation must be rejected");
+        assert!(
+            stale_err.to_string().contains("StaleRebaseGeneration"),
+            "unexpected stale error: {stale_err:#}"
+        );
+
+        let mut buf5 = DirectBuf::new(4_096);
+        buf5.as_mut_slice().fill(0x55);
+        buf5.set_len(4_096);
+        client.submit_group(
+            WriteGroup::new(5..6, vec![WriteBuffer::new(buf5, 20_480, 4_096)])
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?,
+        )?;
+        let comp5 = worker.completions().recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(comp5.tickets, 5..6);
+        assert_eq!(comp5.error, None);
+
+        let mut verify = vec![0_u8; 4_096];
+        let verify_file = std::fs::OpenOptions::new().read(true).open(&path)?;
+        std::os::unix::fs::FileExt::read_exact_at(&verify_file, &mut verify, 20_480)?;
+        assert!(verify.iter().all(|&b| b == 0x55));
+
+        worker.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn b1_io_worker_rebase_rejects_unconsumed_completion_and_preserves_cursor() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("worker-rebase-unconsumed.wal");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)?;
+        file.set_len(65_536)?;
+
+        let worker = match IoWorker::spawn(
+            Arc::new(file),
+            Arc::new(super::ArrayQueue::<DirectBuf>::new(4)),
+            None,
+        ) {
+            Ok(worker) => worker,
+            Err(error) if io_uring_unavailable(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let client = worker.client();
+
+        let mut buf0 = DirectBuf::new(4_096);
+        buf0.as_mut_slice().fill(0x33);
+        buf0.set_len(4_096);
+        client.submit_group(
+            WriteGroup::new(0..1, vec![WriteBuffer::new(buf0, 0, 4_096)])
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?,
+        )?;
+
+        // Wait until the worker finishes writing and enqueues the completion, without consuming it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while worker.completions().is_empty() {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for queued completion"
+            );
+            std::thread::yield_now();
+        }
+        while worker.slots.state.lock().active_groups > 0 {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for active_groups == 0"
+            );
+            std::thread::yield_now();
+        }
+
+        let err = client
+            .rebase_cursor(WorkerRebaseCursor {
+                next_ticket: 5,
+                next_file_offset: Some(20_480),
+                generation: 1,
+            })
+            .expect_err("unconsumed completion must reject rebase");
+        assert!(
+            err.to_string().contains("completion queue is not empty"),
+            "unexpected error: {err:#}"
+        );
+
+        // Consume the completion, then verify generation 1 rebase now succeeds (cursor/gen was
+        // preserved).
+        let comp0 = worker.completions().recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(comp0.tickets, 0..1);
+        assert_eq!(comp0.error, None);
+
+        let ack = client.rebase_cursor(WorkerRebaseCursor {
+            next_ticket: 5,
+            next_file_offset: Some(20_480),
+            generation: 1,
+        })?;
+        assert_eq!(ack, 1);
+
+        worker.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn b1_cursor_direct_worker_rebase_updates_cursor_and_realigns_frontier() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("worker-rebase-cursor-direct.wal");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)?;
+        file.set_len(65_536)?;
+
+        let (coordinator, _progress_tokens) = cursor_completion_coordinator()?;
+        let (completion_tx, completion_rx) = bounded(16);
+        let worker = match IoWorker::spawn_cursor_direct_completions(
+            Arc::new(file),
+            Arc::new(super::ArrayQueue::<DirectBuf>::new(4)),
+            None,
+            false,
+            completion_tx,
+            coordinator.worker_completion_handle(),
+        ) {
+            Ok(worker) => worker,
+            Err(error) if io_uring_unavailable(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let client = worker.client();
+
+        let mut buf0 = DirectBuf::new(4_096);
+        buf0.as_mut_slice().fill(0x44);
+        buf0.set_len(4_096);
+        client.submit_group(
+            WriteGroup::new(0..1, vec![WriteBuffer::new(buf0, 0, 4_096)])
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?,
+        )?;
+
+        // Wait for direct completion to be queued without consuming it; rebase must reject.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while completion_rx.is_empty() {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for direct completion"
+            );
+            std::thread::yield_now();
+        }
+        while worker.slots.state.lock().active_groups > 0 {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for active_groups == 0"
+            );
+            std::thread::yield_now();
+        }
+        let unconsumed_err = client
+            .rebase_cursor(WorkerRebaseCursor {
+                next_ticket: 5,
+                next_file_offset: Some(20_480),
+                generation: 1,
+            })
+            .expect_err("unconsumed direct completion must reject rebase");
+        assert!(
+            unconsumed_err
+                .to_string()
+                .contains("completion queue is not empty"),
+            "unexpected error: {unconsumed_err:#}"
+        );
+
+        let comp0 = completion_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(comp0.result.tickets, 0..1);
+        assert_eq!(comp0.result.error, None);
+
+        // Rebase gen 1 after consuming completion.
+        let ack1 = client.rebase_cursor(WorkerRebaseCursor {
+            next_ticket: 5,
+            next_file_offset: Some(20_480),
+            generation: 1,
+        })?;
+        assert_eq!(ack1, 1);
+        #[cfg(feature = "bench")]
+        {
+            let progress = worker.sync_progress();
+            let state = progress.state.lock();
+            assert_eq!(state.written_frontier, 5);
+            assert_eq!(state.durable_frontier, 5);
+        }
+
+        let mut buf5 = DirectBuf::new(4_096);
+        buf5.as_mut_slice().fill(0x66);
+        buf5.set_len(4_096);
+        client.submit_group(
+            WriteGroup::new(5..6, vec![WriteBuffer::new(buf5, 20_480, 4_096)])
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?,
+        )?;
+        let comp5 = completion_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(comp5.result.tickets, 5..6);
+        assert_eq!(comp5.result.error, None);
+
+        // Repeated rebase (gen 2) and stale gen 2 rejection.
+        let ack2 = client.rebase_cursor(WorkerRebaseCursor {
+            next_ticket: 9,
+            next_file_offset: Some(36_864),
+            generation: 2,
+        })?;
+        assert_eq!(ack2, 2);
+        assert!(
+            client
+                .rebase_cursor(WorkerRebaseCursor {
+                    next_ticket: 10,
+                    next_file_offset: Some(40_960),
+                    generation: 2,
+                })
+                .is_err()
+        );
+
+        let mut verify = vec![0_u8; 4_096];
+        let verify_file = std::fs::OpenOptions::new().read(true).open(&path)?;
+        std::os::unix::fs::FileExt::read_exact_at(&verify_file, &mut verify, 20_480)?;
+        assert!(verify.iter().all(|&b| b == 0x66));
+
+        worker.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn b1_io_worker_close_and_poison_take_priority_over_rebase() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("worker-rebase-close.wal");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)?;
+        file.set_len(32_768)?;
+
+        let buffer_pool = Arc::new(super::ArrayQueue::<DirectBuf>::new(4));
+        let worker = match IoWorker::spawn(Arc::new(file), buffer_pool, None) {
+            Ok(worker) => worker,
+            Err(error) if io_uring_unavailable(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let client = worker.client();
+        worker.close()?;
+
+        let err = client
+            .rebase_cursor(WorkerRebaseCursor {
+                next_ticket: 3,
+                next_file_offset: Some(12_288),
+                generation: 1,
+            })
+            .expect_err("closed worker must reject rebase");
+        assert!(
+            err.to_string().contains("closed") || err.to_string().contains("stopped"),
+            "unexpected close error: {err:#}"
+        );
+
+        let dir2 = tempfile::tempdir()?;
+        let path2 = dir2.path().join("worker-rebase-poison.wal");
+        {
+            let init_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&path2)?;
+            init_file.set_len(32_768)?;
+        }
+        let file2 = std::fs::OpenOptions::new().read(true).open(&path2)?;
+
+        // Trigger a worker error via a read-only file handle (EBADF) so the worker exits/poisons.
+        let worker2 =
+            match IoWorker::spawn(Arc::new(file2), Arc::new(super::ArrayQueue::new(4)), None) {
+                Ok(worker) => worker,
+                Err(error) if io_uring_unavailable(&error) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+        let client2 = worker2.client();
+        let mut bad_buf = DirectBuf::new(4_096);
+        bad_buf.as_mut_slice().fill(0x22);
+        bad_buf.set_len(4_096);
+        client2.submit_group(
+            WriteGroup::new(0..1, vec![WriteBuffer::new(bad_buf, 0, 4_096)])
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?,
+        )?;
+        let comp = worker2.completions().recv_timeout(Duration::from_secs(5))?;
+        assert!(comp.error.is_some());
+
+        let err2 = client2
+            .rebase_cursor(WorkerRebaseCursor {
+                next_ticket: 5,
+                next_file_offset: Some(20_480),
+                generation: 1,
+            })
+            .expect_err("poisoned/stopped worker must reject rebase");
+        assert!(
+            err2.to_string().contains("stopped")
+                || err2.to_string().contains("closed")
+                || err2.to_string().contains("quiescent")
+                || err2.to_string().contains("Poisoned"),
+            "unexpected poison error: {err2:#}"
+        );
+
+        let _ = worker2.close();
+        Ok(())
+    }
+
+    #[test]
+    fn b1_io_worker_rebase_and_close_concurrency_never_acks_after_close() -> anyhow::Result<()> {
+        for iter in 0..8_u64 {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("worker-rebase-race.wal");
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(&path)?;
+            file.set_len(32_768)?;
+
+            let worker = match IoWorker::spawn(
+                Arc::new(file),
+                Arc::new(super::ArrayQueue::<DirectBuf>::new(4)),
+                None,
+            ) {
+                Ok(worker) => worker,
+                Err(error) if io_uring_unavailable(&error) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            let client = worker.client();
+            let client_post = worker.client();
+            let gen_id = iter + 1;
+
+            let rebase_handle = thread::spawn(move || {
+                client.rebase_cursor(WorkerRebaseCursor {
+                    next_ticket: 4 + iter,
+                    next_file_offset: Some((4 + iter) * 4_096),
+                    generation: gen_id,
+                })
+            });
+            worker.close()?;
+            if let Ok(ack) = rebase_handle.join().expect("rebase thread panicked") {
+                assert_eq!(ack, gen_id);
+            }
+            // Any rebase after close() completed must fail.
+            let post_close = client_post.rebase_cursor(WorkerRebaseCursor {
+                next_ticket: 100 + iter,
+                next_file_offset: Some((100 + iter) * 4_096),
+                generation: gen_id + 1,
+            });
+            assert!(post_close.is_err());
+        }
         Ok(())
     }
 }
