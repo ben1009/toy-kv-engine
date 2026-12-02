@@ -16587,7 +16587,7 @@ mod tests {
     }
 
     #[test]
-    fn a1_execution_guard_parallel_and_stale_generation_check() -> Result<()> {
+    fn adaptive_execution_guard_parallel_and_stale_generation_check() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -16681,7 +16681,7 @@ mod tests {
     }
 
     #[test]
-    fn a1_external_sync_waits_for_solo_active_and_preserves_local_completion() -> Result<()> {
+    fn adaptive_external_sync_waits_for_solo_active_and_preserves_local_completion() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -16748,7 +16748,8 @@ mod tests {
     }
 
     #[test]
-    fn a1_unguarded_wait_durable_waits_for_solo_and_guard_durability_validation() -> Result<()> {
+    fn adaptive_unguarded_wait_durable_waits_for_solo_and_guard_durability_validation() -> Result<()>
+    {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -16850,7 +16851,7 @@ mod tests {
     }
 
     #[test]
-    fn a2_lazy_worker_init_once_outside_state_mutex_and_barrier_order() -> Result<()> {
+    fn adaptive_lazy_worker_init_once_outside_state_mutex_and_barrier_order() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -17024,7 +17025,7 @@ mod tests {
     }
 
     #[test]
-    fn a2_lazy_worker_init_failure_wakes_all_waiters() -> Result<()> {
+    fn adaptive_lazy_worker_init_failure_wakes_all_waiters() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -17088,7 +17089,7 @@ mod tests {
     }
 
     #[test]
-    fn a2_close_and_poison_take_priority_over_activation() -> Result<()> {
+    fn adaptive_close_and_poison_take_priority_over_activation() -> Result<()> {
         for do_poison in [false, true] {
             let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
             std::fs::create_dir_all(&parent)?;
@@ -17164,7 +17165,7 @@ mod tests {
     }
 
     #[test]
-    fn a2_solo_active_draining_close_and_poison_preserve_token() -> Result<()> {
+    fn adaptive_solo_active_draining_close_and_poison_preserve_token() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
 
@@ -17251,7 +17252,7 @@ mod tests {
     }
 
     #[test]
-    fn a2_parallel_closing_rejects_new_guard_and_completes_admitted_writer() -> Result<()> {
+    fn adaptive_parallel_closing_rejects_new_guard_and_completes_admitted_writer() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -17305,7 +17306,7 @@ mod tests {
     }
 
     #[test]
-    fn a2_init_failure_immutable_for_new_arrivals_and_coordinator_poison_forbids_parallel()
+    fn adaptive_init_failure_immutable_for_new_arrivals_and_coordinator_poison_forbids_parallel()
     -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
@@ -17366,7 +17367,7 @@ mod tests {
     }
 
     #[test]
-    fn a3_contention_and_batch_escalate_one_way_from_solo_to_parallel() -> Result<()> {
+    fn adaptive_contention_and_batch_escalate_one_way_from_solo_to_parallel() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
 
@@ -17497,7 +17498,7 @@ mod tests {
     }
 
     #[test]
-    fn a4_concurrent_initializers_observe_single_spawn_and_same_failure() -> Result<()> {
+    fn adaptive_concurrent_initializers_observe_single_spawn_and_same_failure() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -17556,7 +17557,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_1_parallel_writer_lease_tracks_active_count_and_releases_on_drop() -> Result<()> {
+    fn adaptive_parallel_writer_lease_tracks_active_count_and_releases_on_drop() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -17605,7 +17606,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_1_close_and_wait_blocks_until_all_parallel_leases_drop() -> Result<()> {
+    fn adaptive_close_and_wait_blocks_until_all_parallel_leases_drop() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -17682,7 +17683,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_1_parallel_lease_validate_active_rejects_after_close_drain() -> Result<()> {
+    fn adaptive_parallel_lease_validate_active_rejects_after_close_drain() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -17729,7 +17730,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_1_worker_backend_parallel_lease_drop_is_noop() -> Result<()> {
+    fn worker_backend_parallel_lease_drop_is_noop() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -17752,7 +17753,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_1_adaptive_rejects_unguarded_admission_in_parallel_mode() -> Result<()> {
+    fn adaptive_rejects_unguarded_admission_in_parallel_mode() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -17801,7 +17802,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_1_adaptive_close_finishes_remaining_parallel_durability_and_recovers() -> Result<()> {
+    fn adaptive_close_finishes_remaining_parallel_durability_and_recovers() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -17871,7 +17872,8 @@ mod tests {
     }
 
     #[test]
-    fn b2_1_finish_close_cas_blocks_while_durability_lease_held_and_rejects_after() -> Result<()> {
+    fn adaptive_finish_close_cas_blocks_while_durability_lease_held_and_rejects_after() -> Result<()>
+    {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -17927,8 +17929,8 @@ mod tests {
     }
 
     #[test]
-    fn b2_3_quiescent_demotion_transitions_parallel_to_solo_idle_and_runs_solo_writes() -> Result<()>
-    {
+    fn adaptive_quiescent_demotion_transitions_parallel_to_solo_idle_and_runs_solo_writes()
+    -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -18018,7 +18020,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_3_demotion_rejects_when_active_lease_or_undurable_ticket_and_preserves_parallel()
+    fn adaptive_demotion_rejects_when_active_lease_or_undurable_ticket_and_preserves_parallel()
     -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
@@ -18074,7 +18076,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_3_demotion_is_noop_when_solo_closing_or_poisoned() -> Result<()> {
+    fn adaptive_demotion_is_noop_when_solo_closing_or_poisoned() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
 
@@ -18118,7 +18120,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_3_demotion_rollback_vs_external_sync_completes_durability() -> Result<()> {
+    fn adaptive_demotion_rollback_vs_external_sync_completes_durability() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -18193,7 +18195,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_3_demotion_vs_new_writer_mutual_exclusion() -> Result<()> {
+    fn adaptive_demotion_vs_new_writer_mutual_exclusion() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -18259,7 +18261,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_3_demotion_vs_coordinator_poison_never_reopens_admission() -> Result<()> {
+    fn adaptive_demotion_vs_coordinator_poison_never_reopens_admission() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -18313,8 +18315,8 @@ mod tests {
     }
 
     #[test]
-    fn b2_4_full_bidirectional_cycle_parallel_demote_solo_rebase_parallel_and_recover() -> Result<()>
-    {
+    fn adaptive_full_bidirectional_cycle_parallel_demote_solo_rebase_parallel_and_recover()
+    -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -18432,7 +18434,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_4_rebase_waits_for_active_solo_owner_and_blocks_parallel_admission_until_ack()
+    fn adaptive_rebase_waits_for_active_solo_owner_and_blocks_parallel_admission_until_ack()
     -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
@@ -18557,7 +18559,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_4_rebase_failure_propagates_to_all_waiters_and_never_opens_parallel_admission()
+    fn adaptive_rebase_failure_propagates_to_all_waiters_and_never_opens_parallel_admission()
     -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
@@ -18618,7 +18620,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_4_pending_activation_waiter_blocks_demotion_and_releases_on_drop() -> Result<()> {
+    fn adaptive_pending_activation_waiter_blocks_demotion_and_releases_on_drop() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -18656,7 +18658,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_4_rebase_checks_coordinator_closed_and_never_reopens_admission() -> Result<()> {
+    fn adaptive_rebase_checks_coordinator_closed_and_never_reopens_admission() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -18689,7 +18691,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_5_rebase_ack_delay_blocks_parallel_admission_for_all_writers() -> Result<()> {
+    fn adaptive_rebase_ack_delay_blocks_parallel_admission_for_all_writers() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -18849,7 +18851,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_5_close_and_poison_during_in_flight_rebase_never_open_admission() -> Result<()> {
+    fn adaptive_close_and_poison_during_in_flight_rebase_never_open_admission() -> Result<()> {
         for (is_poison, after_rpc) in [(false, false), (false, true), (true, false), (true, true)] {
             let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
             std::fs::create_dir_all(&parent)?;
@@ -18922,7 +18924,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_5_concurrent_writers_execute_rebase_exactly_once() -> Result<()> {
+    fn adaptive_concurrent_writers_execute_rebase_exactly_once() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -19136,7 +19138,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_5_bidirectional_transitions_crash_recovery_without_graceful_close() -> Result<()> {
+    fn adaptive_bidirectional_transitions_drop_recovery_without_explicit_close() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -19222,7 +19224,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_5_waiter_cancellation_and_error_exit_cleanup() -> Result<()> {
+    fn adaptive_waiter_cancellation_and_error_exit_cleanup() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -19294,7 +19296,7 @@ mod tests {
     }
 
     #[test]
-    fn b2_5_hundred_bidirectional_rounds_no_resource_leak_and_recovers() -> Result<()> {
+    fn adaptive_hundred_bidirectional_rounds_no_resource_leak_and_recovers() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -19421,7 +19423,7 @@ mod tests {
     }
 
     #[test]
-    fn b3_hysteresis_requires_both_streak_and_cooldown_before_auto_demote() -> Result<()> {
+    fn adaptive_hysteresis_requires_both_streak_and_cooldown_before_auto_demote() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -19522,7 +19524,7 @@ mod tests {
     }
 
     #[test]
-    fn b3_hysteresis_batch_and_concurrent_writers_reset_point_streak() -> Result<()> {
+    fn adaptive_hysteresis_batch_and_concurrent_writers_reset_point_streak() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;
@@ -19636,7 +19638,7 @@ mod tests {
     }
 
     #[test]
-    fn b3_hysteresis_default_50ms_and_64_points_auto_demotes_and_recovers() -> Result<()> {
+    fn adaptive_hysteresis_default_50ms_and_64_points_auto_demotes_and_recovers() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
         std::fs::create_dir_all(&parent)?;
         let dir = tempfile::tempdir_in(parent)?;

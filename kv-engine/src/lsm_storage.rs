@@ -41994,7 +41994,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn b2_1_adaptive_engine_all_write_paths_close_and_reopen() -> anyhow::Result<()> {
+    fn v8_adaptive_engine_all_write_paths_close_and_reopen() -> anyhow::Result<()> {
         use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
         use crate::tests::harness::is_io_uring_unavailable_error;
         use crate::wal::WalIoMode;
@@ -42100,7 +42100,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn b2_5_adaptive_bidirectional_transitions_across_segment_rotation() -> anyhow::Result<()> {
+    fn v8_adaptive_bidirectional_transitions_across_segment_rotation() -> anyhow::Result<()> {
         use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
         use crate::tests::harness::is_io_uring_unavailable_error;
         use crate::wal::WalIoMode;
@@ -42268,7 +42268,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn b2_5_adaptive_async_ttl_delete_and_range_delete_across_transitions() -> anyhow::Result<()> {
+    fn v8_adaptive_async_ttl_delete_and_range_delete_across_transitions() -> anyhow::Result<()> {
         use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
         use crate::tests::harness::is_io_uring_unavailable_error;
         use crate::wal::WalIoMode;
@@ -42420,7 +42420,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn b3_adaptive_engine_phase_change_auto_demotes_and_re_escalates() -> anyhow::Result<()> {
+    fn v8_adaptive_engine_phase_change_auto_demotes_and_re_escalates() -> anyhow::Result<()> {
         use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
         use crate::tests::harness::is_io_uring_unavailable_error;
         use crate::wal::WalIoMode;
@@ -43194,7 +43194,7 @@ mod tests {
 
     #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
     #[test]
-    fn failpoint_b2_5_parallel_demote_then_solo_crash_recovers() -> anyhow::Result<()> {
+    fn failpoint_v8_adaptive_parallel_demote_then_solo_crash_recovers() -> anyhow::Result<()> {
         use crate::chaos::failpoint::{
             PARALLEL_WAL_CRASH_MARKER_ENV, PARALLEL_WAL_CRASH_OCCURRENCE_ENV,
             PARALLEL_WAL_CRASH_POINT_ENV,
@@ -43204,9 +43204,9 @@ mod tests {
         use crate::wal::WalIoMode;
         use crate::wal::v8::leader::with_v8_adaptive_for_test;
 
-        const CHILD_DIR_ENV: &str = "TOY_KV_B2_5_PARALLEL_DEMOTE_SOLO_CRASH_CHILD_DIR";
+        const CHILD_DIR_ENV: &str = "TOY_KV_V8_ADAPTIVE_PARALLEL_DEMOTE_SOLO_CRASH_CHILD_DIR";
         const TEST_NAME: &str =
-            "lsm_storage::tests::failpoint_b2_5_parallel_demote_then_solo_crash_recovers";
+            "lsm_storage::tests::failpoint_v8_adaptive_parallel_demote_then_solo_crash_recovers";
 
         let options = LsmStorageOptions {
             enable_wal: true,
@@ -43332,7 +43332,7 @@ mod tests {
 
     #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
     #[test]
-    fn failpoint_b2_5_solo_rebase_then_parallel_crash_recovers() -> anyhow::Result<()> {
+    fn failpoint_v8_adaptive_solo_rebase_then_parallel_crash_recovers() -> anyhow::Result<()> {
         use crate::chaos::failpoint::{
             PARALLEL_WAL_CRASH_MARKER_ENV, PARALLEL_WAL_CRASH_OCCURRENCE_ENV,
             PARALLEL_WAL_CRASH_POINT_ENV,
@@ -43342,9 +43342,9 @@ mod tests {
         use crate::wal::WalIoMode;
         use crate::wal::v8::leader::with_v8_adaptive_for_test;
 
-        const CHILD_DIR_ENV: &str = "TOY_KV_B2_5_SOLO_REBASE_PARALLEL_CRASH_CHILD_DIR";
+        const CHILD_DIR_ENV: &str = "TOY_KV_V8_ADAPTIVE_SOLO_REBASE_PARALLEL_CRASH_CHILD_DIR";
         const TEST_NAME: &str =
-            "lsm_storage::tests::failpoint_b2_5_solo_rebase_then_parallel_crash_recovers";
+            "lsm_storage::tests::failpoint_v8_adaptive_solo_rebase_then_parallel_crash_recovers";
 
         let options = LsmStorageOptions {
             enable_wal: true,
