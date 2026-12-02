@@ -17187,6 +17187,48 @@ impl LsmStorageInner {
         entries >= OWNED_PUBLISH_MIN_BATCH
     }
 
+    fn with_v8_execution_guard<R>(
+        &self,
+        write_class: crate::wal::v8::prepare::WalV8WriteClass,
+        f: impl FnOnce(
+            &Arc<LsmStorageState>,
+            Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
+        ) -> Result<R>,
+    ) -> Result<R> {
+        loop {
+            let _active_guard = self.active_memtable_lock.read();
+            let state = self.state.load_full();
+            match state.memtable.try_acquire_v8_execution_guard(write_class)? {
+                None => return f(&state, None),
+                Some(crate::wal::v8::leader::WalV8ExecutionGuardAcquisition::Acquired(
+                    mut guard,
+                )) => {
+                    return f(&state, Some(&mut guard));
+                }
+                Some(crate::wal::v8::leader::WalV8ExecutionGuardAcquisition::MustWait(waiter)) => {
+                    let waited_memtable = Arc::clone(&state.memtable);
+                    drop(_active_guard);
+                    match waiter.wait()? {
+                        crate::wal::v8::leader::WalV8ExecutionGuardWaitOutcome::Activated => {}
+                        crate::wal::v8::leader::WalV8ExecutionGuardWaitOutcome::SegmentClosing => {
+                            if let Some(mvcc) = &self.mvcc {
+                                mvcc.wait_for_commit_admission_open(
+                                    std::time::Duration::from_secs(5),
+                                );
+                            }
+                            let _active_guard = self.active_memtable_lock.read();
+                            let current = self.state.load();
+                            anyhow::ensure!(
+                                !Arc::ptr_eq(&current.memtable, &waited_memtable),
+                                "Adaptive DATA WAL is closing"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn commit_wal_ticket_or_poison(
         memtable: &MemTable,
         ticket: Option<u64>,
@@ -17205,14 +17247,35 @@ impl LsmStorageInner {
         Ok(())
     }
 
+    #[cfg(not(feature = "bench"))]
+    fn commit_wal_ticket_or_poison_with_guard(
+        memtable: &MemTable,
+        ticket: Option<u64>,
+        mvcc: Option<&crate::mvcc::LsmMvccInner>,
+        commit_ts: u64,
+        guard: Option<&crate::wal::v8::leader::WriteExecutionGuard<'_>>,
+    ) -> Result<()> {
+        if let Err(error) = memtable.commit_wal_ticket_with_guard(ticket, guard) {
+            if commit_ts > 0
+                && let Some(mvcc) = mvcc
+            {
+                mvcc.poison_commit_ts(commit_ts);
+            }
+            return Err(error);
+        }
+
+        Ok(())
+    }
+
     #[cfg(feature = "bench")]
     fn commit_wal_ticket_or_poison_with_publish_timestamp(
         memtable: &MemTable,
         ticket: Option<u64>,
         mvcc: Option<&crate::mvcc::LsmMvccInner>,
         commit_ts: u64,
+        guard: Option<&crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<Option<std::time::Instant>> {
-        match memtable.commit_wal_ticket_with_publish_timestamp(ticket) {
+        match memtable.commit_wal_ticket_with_publish_timestamp(ticket, guard) {
             Ok(published_at) => Ok(published_at),
             Err(error) => {
                 if commit_ts > 0
@@ -17295,29 +17358,40 @@ impl LsmStorageInner {
         mvcc: &crate::mvcc::LsmMvccInner,
         preparation: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<()> {
-        let _read_guard = self.active_memtable_lock.read();
-        let state = self.state.load();
-        let (commit_ts, data, ticket) = mvcc.write_batch_wal_only(
-            entries,
-            &state.memtable,
-            Self::use_owned_batch_publish(entries.len()),
-        )?;
-        let memtable = state.memtable.clone();
-        // Admission succeeded, so this attempt cannot rotate. Let subsequent
-        // preparers proceed while the WAL's own worker handles durability.
-        drop(preparation.take());
-        Self::commit_wal_ticket_or_poison(&memtable, ticket, self.mvcc.as_deref(), commit_ts)?;
-        #[cfg(test)]
-        self.pause_native_write_blocking(native_write::NativeWriteStage::Durable, commit_ts);
-        if !data.is_empty() {
-            Self::publish_deferred_batch_or_poison(&memtable, data, mvcc, commit_ts)?;
-        }
-        // Advance current_ts AFTER publish.
-        if commit_ts > 0 {
-            mvcc.publish_commit_ts(commit_ts)?;
-        }
+        self.with_v8_execution_guard(
+            crate::wal::v8::prepare::WalV8WriteClass::Batch,
+            |state, _execution_guard| {
+                let (commit_ts, data, ticket) = mvcc.write_batch_wal_only(
+                    entries,
+                    &state.memtable,
+                    Self::use_owned_batch_publish(entries.len()),
+                )?;
+                let memtable = state.memtable.clone();
+                // Admission succeeded, so this attempt cannot rotate. Let subsequent
+                // preparers proceed while the WAL's own worker handles durability.
+                drop(preparation.take());
+                Self::commit_wal_ticket_or_poison(
+                    &memtable,
+                    ticket,
+                    self.mvcc.as_deref(),
+                    commit_ts,
+                )?;
+                #[cfg(test)]
+                self.pause_native_write_blocking(
+                    native_write::NativeWriteStage::Durable,
+                    commit_ts,
+                );
+                if !data.is_empty() {
+                    Self::publish_deferred_batch_or_poison(&memtable, data, mvcc, commit_ts)?;
+                }
+                // Advance current_ts AFTER publish.
+                if commit_ts > 0 {
+                    mvcc.publish_commit_ts(commit_ts)?;
+                }
 
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     /// Write a batch through MVCC without freezing the memtable.
@@ -17880,29 +17954,36 @@ impl LsmStorageInner {
             .mvcc
             .as_ref()
             .expect("mvcc_write_batch_inner requires MVCC");
-        let commit_ts = {
-            let _read_guard = self.active_memtable_lock.read();
-            // L5: Use load() (borrow) instead of load_full() (Arc clone)
-            // to avoid an unnecessary atomic increment.
-            let guard = self.state.load();
-            let (commit_ts, data, ticket) = mvcc.write_batch_wal_only(
-                entries,
-                &guard.memtable,
-                Self::use_owned_batch_publish(entries.len()),
-            )?;
-            let memtable = guard.memtable.clone();
-            Self::commit_wal_ticket_or_poison(&memtable, ticket, self.mvcc.as_deref(), commit_ts)?;
-            #[cfg(test)]
-            self.pause_native_write_blocking(native_write::NativeWriteStage::Durable, commit_ts);
-            if !data.is_empty() {
-                Self::publish_deferred_batch_or_poison(&memtable, data, mvcc, commit_ts)?;
-            }
-            // Advance current_ts AFTER publish.
-            if commit_ts > 0 {
-                mvcc.publish_commit_ts(commit_ts)?;
-            }
-            commit_ts
-        };
+        let commit_ts = self.with_v8_execution_guard(
+            crate::wal::v8::prepare::WalV8WriteClass::Batch,
+            |guard, _execution_guard| {
+                let (commit_ts, data, ticket) = mvcc.write_batch_wal_only(
+                    entries,
+                    &guard.memtable,
+                    Self::use_owned_batch_publish(entries.len()),
+                )?;
+                let memtable = guard.memtable.clone();
+                Self::commit_wal_ticket_or_poison(
+                    &memtable,
+                    ticket,
+                    self.mvcc.as_deref(),
+                    commit_ts,
+                )?;
+                #[cfg(test)]
+                self.pause_native_write_blocking(
+                    native_write::NativeWriteStage::Durable,
+                    commit_ts,
+                );
+                if !data.is_empty() {
+                    Self::publish_deferred_batch_or_poison(&memtable, data, mvcc, commit_ts)?;
+                }
+                // Advance current_ts AFTER publish.
+                if commit_ts > 0 {
+                    mvcc.publish_commit_ts(commit_ts)?;
+                }
+                Ok(commit_ts)
+            },
+        )?;
 
         Ok(commit_ts)
     }
@@ -18834,6 +18915,10 @@ impl LsmStorageInner {
         batch: &[WriteBatchRecord<T>],
         delete_only: bool,
     ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+
         // Defer serializable txn recording until after commit_wal_ticket succeeds.
         let mut txn_info: Option<(u64, std::collections::HashSet<bytes::Bytes>)> = None;
         // Track commit_ts for advancing current_ts after publish.
@@ -18852,114 +18937,120 @@ impl LsmStorageInner {
 
         // M5: WAL-only writes under the lock. Publish to skiplist happens
         // AFTER commit_wal_ticket succeeds, preventing ghost entries on sync failure.
-        {
-            let _guard = self.active_memtable_lock.read();
-            let state = self.state.load();
-            let (memtable, publish_data, ticket): (
-                Arc<MemTable>,
-                crate::mvcc::DeferredBatchPublish,
-                Option<u64>,
-            ) = if let Some(ref mvcc) = self.mvcc {
-                // MVCC path: allocate a single commit_ts for the entire batch.
-                let shared_publish_bytes = Self::use_owned_batch_publish(batch.len());
-                #[cfg(feature = "bench")]
-                let build_start = std::time::Instant::now();
-                let (commit_ts, data, ticket) = if Self::use_delete_only_key_batch(
-                    self.options.serializable,
-                    delete_only,
-                    batch.len(),
-                ) {
-                    let (keys, _) = Self::build_unique_delete_batch_keys_or_dedup(batch);
+        self.with_v8_execution_guard(
+            crate::wal::v8::prepare::WalV8WriteClass::Batch,
+            |state, _execution_guard| {
+                let (memtable, publish_data, ticket): (
+                    Arc<MemTable>,
+                    crate::mvcc::DeferredBatchPublish,
+                    Option<u64>,
+                ) = if let Some(ref mvcc) = self.mvcc {
+                    // MVCC path: allocate a single commit_ts for the entire batch.
+                    let shared_publish_bytes = Self::use_owned_batch_publish(batch.len());
                     #[cfg(feature = "bench")]
-                    self.write_profile
-                        .record_batch_build_ns(build_start.elapsed().as_nanos() as u64);
-                    #[cfg(feature = "bench")]
-                    let wal_only_start = std::time::Instant::now();
-                    let result = mvcc.write_delete_batch_wal_only(
-                        &keys,
-                        &state.memtable,
-                        shared_publish_bytes,
-                    )?;
-                    #[cfg(feature = "bench")]
-                    self.write_profile
-                        .record_mvcc_wal_only_ns(wal_only_start.elapsed().as_nanos() as u64);
-                    result
+                    let build_start = std::time::Instant::now();
+                    let (commit_ts, data, ticket) = if Self::use_delete_only_key_batch(
+                        self.options.serializable,
+                        delete_only,
+                        batch.len(),
+                    ) {
+                        let (keys, _) = Self::build_unique_delete_batch_keys_or_dedup(batch);
+                        #[cfg(feature = "bench")]
+                        self.write_profile
+                            .record_batch_build_ns(build_start.elapsed().as_nanos() as u64);
+                        #[cfg(feature = "bench")]
+                        let wal_only_start = std::time::Instant::now();
+                        let result = mvcc.write_delete_batch_wal_only(
+                            &keys,
+                            &state.memtable,
+                            shared_publish_bytes,
+                        )?;
+                        #[cfg(feature = "bench")]
+                        self.write_profile
+                            .record_mvcc_wal_only_ns(wal_only_start.elapsed().as_nanos() as u64);
+                        result
+                    } else {
+                        let (entries, dedup_indices) =
+                            Self::build_unique_point_batch_entries_or_dedup(
+                                batch,
+                                shared_publish_bytes,
+                            );
+                        #[cfg(feature = "bench")]
+                        self.write_profile
+                            .record_batch_build_ns(build_start.elapsed().as_nanos() as u64);
+                        // WAL-only: do NOT publish to skiplist yet.
+                        #[cfg(feature = "bench")]
+                        let wal_only_start = std::time::Instant::now();
+                        let result = mvcc.write_batch_wal_only(
+                            &entries,
+                            &state.memtable,
+                            shared_publish_bytes,
+                        )?;
+                        #[cfg(feature = "bench")]
+                        self.write_profile
+                            .record_mvcc_wal_only_ns(wal_only_start.elapsed().as_nanos() as u64);
+                        // Defer record_committed_txn until after commit_wal_ticket succeeds
+                        // so that failed WAL syncs don't poison serializable validation.
+                        if self.options.serializable && result.0 > 0 {
+                            txn_info = Some((
+                                result.0,
+                                Self::build_serializable_write_set(batch, dedup_indices.as_deref()),
+                            ));
+                        }
+                        result
+                    };
+                    mvcc_commit_ts = commit_ts;
+                    (state.memtable.clone(), data, ticket)
                 } else {
-                    let (entries, dedup_indices) = Self::build_unique_point_batch_entries_or_dedup(
-                        batch,
-                        shared_publish_bytes,
-                    );
-                    #[cfg(feature = "bench")]
-                    self.write_profile
-                        .record_batch_build_ns(build_start.elapsed().as_nanos() as u64);
-                    // WAL-only: do NOT publish to skiplist yet.
-                    #[cfg(feature = "bench")]
-                    let wal_only_start = std::time::Instant::now();
-                    let result =
-                        mvcc.write_batch_wal_only(&entries, &state.memtable, shared_publish_bytes)?;
-                    #[cfg(feature = "bench")]
-                    self.write_profile
-                        .record_mvcc_wal_only_ns(wal_only_start.elapsed().as_nanos() as u64);
-                    // Defer record_committed_txn until after commit_wal_ticket succeeds
-                    // so that failed WAL syncs don't poison serializable validation.
-                    if self.options.serializable && result.0 > 0 {
-                        txn_info = Some((
-                            result.0,
-                            Self::build_serializable_write_set(batch, dedup_indices.as_deref()),
-                        ));
-                    }
-                    result
+                    // Non-MVCC path: write raw user keys to WAL only.
+                    let dedup_indices = Self::dedup_write_batch_indices(batch);
+                    let data = Self::build_non_mvcc_batch_entries(batch, dedup_indices.as_deref());
+                    let publish_data = crate::mvcc::DeferredBatchPublish::from_entries(data);
+                    let ticket = publish_data
+                        .with_borrowed_refs(|refs| state.memtable.write_wal_batch_only(refs))?;
+                    (state.memtable.clone(), publish_data, ticket)
                 };
-                mvcc_commit_ts = commit_ts;
-                (state.memtable.clone(), data, ticket)
-            } else {
-                // Non-MVCC path: write raw user keys to WAL only.
-                let dedup_indices = Self::dedup_write_batch_indices(batch);
-                let data = Self::build_non_mvcc_batch_entries(batch, dedup_indices.as_deref());
-                let publish_data = crate::mvcc::DeferredBatchPublish::from_entries(data);
-                let ticket = publish_data
-                    .with_borrowed_refs(|refs| state.memtable.write_wal_batch_only(refs))?;
-                (state.memtable.clone(), publish_data, ticket)
-            };
-            Self::commit_wal_ticket_or_poison(
-                &memtable,
-                ticket,
-                self.mvcc.as_deref(),
-                mvcc_commit_ts,
-            )?;
-            #[cfg(test)]
-            self.pause_native_write_blocking(
-                native_write::NativeWriteStage::Durable,
-                mvcc_commit_ts,
-            );
-            // Publish to skiplist + bloom AFTER WAL sync succeeds.
-            if !publish_data.is_empty() {
-                if let Some(ref mvcc) = self.mvcc {
-                    Self::publish_deferred_batch_or_poison(
-                        &memtable,
-                        publish_data,
-                        mvcc,
-                        mvcc_commit_ts,
-                    )?;
-                } else {
-                    Self::publish_deferred_batch(&memtable, publish_data)?;
+                Self::commit_wal_ticket_or_poison(
+                    &memtable,
+                    ticket,
+                    self.mvcc.as_deref(),
+                    mvcc_commit_ts,
+                )?;
+                #[cfg(test)]
+                self.pause_native_write_blocking(
+                    native_write::NativeWriteStage::Durable,
+                    mvcc_commit_ts,
+                );
+                // Publish to skiplist + bloom AFTER WAL sync succeeds.
+                if !publish_data.is_empty() {
+                    if let Some(ref mvcc) = self.mvcc {
+                        Self::publish_deferred_batch_or_poison(
+                            &memtable,
+                            publish_data,
+                            mvcc,
+                            mvcc_commit_ts,
+                        )?;
+                    } else {
+                        Self::publish_deferred_batch(&memtable, publish_data)?;
+                    }
                 }
-            }
-            // Advance current_ts AFTER publish — readers must not see the
-            // timestamp before data is visible in the skiplist.
-            if mvcc_commit_ts > 0
-                && let Some(ref mvcc) = self.mvcc
-            {
-                mvcc.publish_commit_ts(mvcc_commit_ts)?;
-            }
-            // Record serializable txn AFTER WAL sync succeeds, so that failed
-            // syncs don't poison the committed_txns set.
-            if let Some((commit_ts, write_set)) = txn_info
-                && let Some(ref mvcc) = self.mvcc
-            {
-                mvcc.record_committed_txn(commit_ts, write_set, 0);
-            }
-        }
+                // Advance current_ts AFTER publish — readers must not see the
+                // timestamp before data is visible in the skiplist.
+                if mvcc_commit_ts > 0
+                    && let Some(ref mvcc) = self.mvcc
+                {
+                    mvcc.publish_commit_ts(mvcc_commit_ts)?;
+                }
+                // Record serializable txn AFTER WAL sync succeeds, so that failed
+                // syncs don't poison the committed_txns set.
+                if let Some((commit_ts, write_set)) = txn_info
+                    && let Some(ref mvcc) = self.mvcc
+                {
+                    mvcc.record_committed_txn(commit_ts, write_set, 0);
+                }
+                Ok(())
+            },
+        )?;
         drop(_commit_guard);
         self.try_freeze_memtable()?;
 
@@ -19579,173 +19670,171 @@ impl LsmStorageInner {
                 None
             }
         });
-        {
-            let _guard = self.active_memtable_lock.read();
-            before_wal_admission();
-            let state = self.state.load_full();
-            #[cfg(feature = "bench")]
-            let mut solo_lease = state.memtable.acquire_v8_solo_writer_lease()?;
-            let (memtable, publish_data, ticket) = if let Some(ref mvcc) = self.mvcc {
+        self.with_v8_execution_guard(
+            crate::wal::v8::prepare::WalV8WriteClass::Point,
+            |state, mut execution_guard| {
+                before_wal_admission();
+                let (memtable, publish_data, ticket) = if let Some(ref mvcc) = self.mvcc {
+                    let (commit_ts, encoded_key, prefixed_val, ticket) = mvcc
+                        .write_wal_only_with_guard(
+                            key,
+                            value,
+                            &state.memtable,
+                            execution_guard.as_deref_mut(),
+                        )?;
+                    (
+                        state.memtable.clone(),
+                        Some((commit_ts, encoded_key, prefixed_val)),
+                        ticket,
+                    )
+                } else {
+                    // Non-MVCC path: write to WAL, publish after sync.
+                    let mut prefixed = Vec::with_capacity(1 + value.len());
+                    prefixed.push(crate::vlog::KvKind::Inline as u8);
+                    prefixed.extend_from_slice(value);
+                    let ticket = state.memtable.write_wal_batch_only(&[(
+                        crate::key::KeySlice::from_slice(key),
+                        prefixed.as_slice(),
+                    )])?;
+                    (
+                        state.memtable.clone(),
+                        Some((0, key.to_vec(), prefixed)),
+                        ticket,
+                    )
+                };
                 #[cfg(feature = "bench")]
-                let (commit_ts, encoded_key, prefixed_val, ticket) = mvcc
-                    .write_wal_only_with_solo_lease(
-                        key,
-                        value,
-                        &state.memtable,
-                        solo_lease.as_mut(),
+                if let Some((commit_ts, _, _)) = publish_data.as_ref()
+                    && *commit_ts > 0
+                {
+                    ack_timing.commit_ts = Some(*commit_ts);
+                }
+                #[cfg(feature = "bench")]
+                let durable_published_at =
+                    Self::commit_wal_ticket_or_poison_with_publish_timestamp(
+                        &memtable,
+                        ticket,
+                        self.mvcc.as_deref(),
+                        publish_data
+                            .as_ref()
+                            .map_or(0, |(commit_ts, _, _)| *commit_ts),
+                        execution_guard.as_deref(),
                     )?;
                 #[cfg(not(feature = "bench"))]
-                let (commit_ts, encoded_key, prefixed_val, ticket) =
-                    mvcc.write_wal_only(key, value, &state.memtable)?;
-                (
-                    state.memtable.clone(),
-                    Some((commit_ts, encoded_key, prefixed_val)),
+                Self::commit_wal_ticket_or_poison_with_guard(
+                    &memtable,
                     ticket,
-                )
-            } else {
-                // Non-MVCC path: write to WAL, publish after sync.
-                let mut prefixed = Vec::with_capacity(1 + value.len());
-                prefixed.push(crate::vlog::KvKind::Inline as u8);
-                prefixed.extend_from_slice(value);
-                let ticket = state.memtable.write_wal_batch_only(&[(
-                    crate::key::KeySlice::from_slice(key),
-                    prefixed.as_slice(),
-                )])?;
-                (
-                    state.memtable.clone(),
-                    Some((0, key.to_vec(), prefixed)),
-                    ticket,
-                )
-            };
-            #[cfg(feature = "bench")]
-            if let Some((commit_ts, _, _)) = publish_data.as_ref()
-                && *commit_ts > 0
-            {
-                ack_timing.commit_ts = Some(*commit_ts);
-            }
-            #[cfg(feature = "bench")]
-            let durable_published_at = Self::commit_wal_ticket_or_poison_with_publish_timestamp(
-                &memtable,
-                ticket,
-                self.mvcc.as_deref(),
-                publish_data
-                    .as_ref()
-                    .map_or(0, |(commit_ts, _, _)| *commit_ts),
-            )?;
-            #[cfg(feature = "bench")]
-            if let Some(lease) = solo_lease.as_mut() {
-                lease.mark_durable()?;
-            }
-            #[cfg(not(feature = "bench"))]
-            Self::commit_wal_ticket_or_poison(
-                &memtable,
-                ticket,
-                self.mvcc.as_deref(),
-                publish_data
-                    .as_ref()
-                    .map_or(0, |(commit_ts, _, _)| *commit_ts),
-            )?;
-            #[cfg(feature = "bench")]
-            if let (Some(ticket), Some((commit_ts, _, _))) = (ticket, publish_data.as_ref()) {
-                memtable
-                    .write_profile()
-                    .record_commit_order_wal_return(*commit_ts, ticket);
-            }
-            #[cfg(feature = "bench")]
-            if let (Some(ticket), Some(durable_published_at)) = (ticket, durable_published_at) {
-                ack_timing.wal_return_at = Some(std::time::Instant::now());
-                ack_timing.observation = Some(crate::mem_table::WalV8AckObservation {
-                    ticket,
-                    durable_publish_to_wal_return_ns: durable_published_at
-                        .elapsed()
-                        .as_nanos()
-                        .min(u64::MAX as u128)
-                        as u64,
-                    ..crate::mem_table::WalV8AckObservation::default()
-                });
-            }
-            #[cfg(test)]
-            if let Some((commit_ts, _, _)) = publish_data.as_ref() {
-                self.pause_native_write_blocking(
-                    native_write::NativeWriteStage::Durable,
-                    *commit_ts,
-                );
-            }
-            // Publish to skiplist + bloom AFTER WAL sync succeeds.
-            if let Some((commit_ts, encoded_key, prefixed_val)) = publish_data {
-                #[cfg(feature = "bench")]
-                let publish_started = ack_timing
-                    .observation
-                    .is_some()
-                    .then(std::time::Instant::now);
-                if let Some(ref mvcc) = self.mvcc {
-                    Self::publish_raw_batch_or_poison(
-                        &memtable,
-                        &[(
-                            crate::key::KeySlice::from_slice(&encoded_key),
-                            prefixed_val.as_slice(),
-                        )],
-                        mvcc,
-                        commit_ts,
-                    )?;
-                } else {
-                    memtable.publish_raw_batch(&[(
-                        crate::key::KeySlice::from_slice(&encoded_key),
-                        prefixed_val.as_slice(),
-                    )])?;
+                    self.mvcc.as_deref(),
+                    publish_data
+                        .as_ref()
+                        .map_or(0, |(commit_ts, _, _)| *commit_ts),
+                    execution_guard.as_deref(),
+                )?;
+                if let Some(guard) = execution_guard {
+                    guard.mark_durable()?;
                 }
                 #[cfg(feature = "bench")]
-                memtable
-                    .write_profile()
-                    .record_commit_order_memtable_publish_complete(commit_ts);
-                #[cfg(feature = "bench")]
-                if let (Some(started), Some(observation)) =
-                    (publish_started, ack_timing.observation.as_mut())
-                {
-                    if let Some(wal_return_at) = ack_timing.wal_return_at {
-                        observation.wal_return_to_memtable_start_ns = started
-                            .saturating_duration_since(wal_return_at)
-                            .as_nanos()
-                            .min(u64::MAX as u128)
-                            as u64;
-                    }
-                    observation.memtable_publish_wall_ns =
-                        started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                }
-                // Advance current_ts AFTER publish — readers must not see the
-                // timestamp before data is visible in the skiplist.
-                if commit_ts > 0
-                    && let Some(ref mvcc) = self.mvcc
-                {
-                    #[cfg(feature = "bench")]
+                if let (Some(ticket), Some((commit_ts, _, _))) = (ticket, publish_data.as_ref()) {
                     memtable
                         .write_profile()
-                        .record_commit_order_mvcc_publication_entry(commit_ts);
+                        .record_commit_order_wal_return(*commit_ts, ticket);
+                }
+                #[cfg(feature = "bench")]
+                if let (Some(ticket), Some(durable_published_at)) = (ticket, durable_published_at) {
+                    ack_timing.wal_return_at = Some(std::time::Instant::now());
+                    ack_timing.observation = Some(crate::mem_table::WalV8AckObservation {
+                        ticket,
+                        durable_publish_to_wal_return_ns: durable_published_at
+                            .elapsed()
+                            .as_nanos()
+                            .min(u64::MAX as u128)
+                            as u64,
+                        ..crate::mem_table::WalV8AckObservation::default()
+                    });
+                }
+                #[cfg(test)]
+                if let Some((commit_ts, _, _)) = publish_data.as_ref() {
+                    self.pause_native_write_blocking(
+                        native_write::NativeWriteStage::Durable,
+                        *commit_ts,
+                    );
+                }
+                // Publish to skiplist + bloom AFTER WAL sync succeeds.
+                if let Some((commit_ts, encoded_key, prefixed_val)) = publish_data {
                     #[cfg(feature = "bench")]
-                    let publish_commit_started = ack_timing
+                    let publish_started = ack_timing
                         .observation
                         .is_some()
                         .then(std::time::Instant::now);
-                    mvcc.publish_commit_ts(commit_ts)?;
+                    if let Some(ref mvcc) = self.mvcc {
+                        Self::publish_raw_batch_or_poison(
+                            &memtable,
+                            &[(
+                                crate::key::KeySlice::from_slice(&encoded_key),
+                                prefixed_val.as_slice(),
+                            )],
+                            mvcc,
+                            commit_ts,
+                        )?;
+                    } else {
+                        memtable.publish_raw_batch(&[(
+                            crate::key::KeySlice::from_slice(&encoded_key),
+                            prefixed_val.as_slice(),
+                        )])?;
+                    }
                     #[cfg(feature = "bench")]
                     memtable
                         .write_profile()
-                        .record_commit_order_mvcc_publication_complete(commit_ts);
+                        .record_commit_order_memtable_publish_complete(commit_ts);
                     #[cfg(feature = "bench")]
                     if let (Some(started), Some(observation)) =
-                        (publish_commit_started, ack_timing.observation.as_mut())
+                        (publish_started, ack_timing.observation.as_mut())
                     {
-                        observation.mvcc_publish_commit_ts_ns =
+                        if let Some(wal_return_at) = ack_timing.wal_return_at {
+                            observation.wal_return_to_memtable_start_ns = started
+                                .saturating_duration_since(wal_return_at)
+                                .as_nanos()
+                                .min(u64::MAX as u128)
+                                as u64;
+                        }
+                        observation.memtable_publish_wall_ns =
                             started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     }
+                    // Advance current_ts AFTER publish — readers must not see the
+                    // timestamp before data is visible in the skiplist.
+                    if commit_ts > 0
+                        && let Some(ref mvcc) = self.mvcc
+                    {
+                        #[cfg(feature = "bench")]
+                        memtable
+                            .write_profile()
+                            .record_commit_order_mvcc_publication_entry(commit_ts);
+                        #[cfg(feature = "bench")]
+                        let publish_commit_started = ack_timing
+                            .observation
+                            .is_some()
+                            .then(std::time::Instant::now);
+                        mvcc.publish_commit_ts(commit_ts)?;
+                        #[cfg(feature = "bench")]
+                        memtable
+                            .write_profile()
+                            .record_commit_order_mvcc_publication_complete(commit_ts);
+                        #[cfg(feature = "bench")]
+                        if let (Some(started), Some(observation)) =
+                            (publish_commit_started, ack_timing.observation.as_mut())
+                        {
+                            observation.mvcc_publish_commit_ts_ns =
+                                started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                        }
+                    }
+                    if self.options.serializable
+                        && let Some(ref mvcc) = self.mvcc
+                    {
+                        Self::record_write(mvcc, commit_ts, key);
+                    }
                 }
-                if self.options.serializable
-                    && let Some(ref mvcc) = self.mvcc
-                {
-                    Self::record_write(mvcc, commit_ts, key);
-                }
-            }
-        }
+                Ok(())
+            },
+        )?;
         drop(_commit_guard);
 
         self.try_freeze_memtable()
@@ -41747,6 +41836,771 @@ mod tests {
         }
         reopened.close()?;
 
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_adaptive_engine_escalates_on_contention_and_batch_and_recovers() -> anyhow::Result<()> {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::{WalV8DataBackendKind, with_v8_adaptive_for_test};
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(PitrOptions {
+                    repository: repository.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+
+        let initial_memtable = engine.inner.state.load().memtable.clone();
+        let initial_effective = initial_memtable
+            .v8_effective_config_for_test()
+            .expect("active V8 WAL exposes effective config");
+        assert_eq!(
+            initial_effective.data_backend,
+            WalV8DataBackendKind::Adaptive
+        );
+
+        // 1. Serial Point puts run in SoloDirect before escalation.
+        let mut expected = Vec::new();
+        for idx in 0..8u32 {
+            let key = format!("adapt-solo-{idx:03}").into_bytes();
+            let val = vec![b'a' + (idx % 26) as u8; 256];
+            engine.put(&key, &val)?;
+            expected.push((key, val));
+        }
+
+        // 2. WriteBatch escalates Adaptive -> Parallel without rejecting.
+        engine.write_batch(&[
+            WriteBatchRecord::Put(b"adapt-batch-0".to_vec(), b"v0".to_vec()),
+            WriteBatchRecord::Put(b"adapt-batch-1".to_vec(), b"v1".to_vec()),
+        ])?;
+        expected.push((b"adapt-batch-0".to_vec(), b"v0".to_vec()));
+        expected.push((b"adapt-batch-1".to_vec(), b"v1".to_vec()));
+
+        // 3. Concurrent multi-writer Point puts run cleanly in Parallel.
+        let mut handles = Vec::new();
+        for t in 0..4u32 {
+            let eng = Arc::clone(&engine);
+            handles.push(std::thread::spawn(
+                move || -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+                    let mut local = Vec::new();
+                    for i in 0..8u32 {
+                        let key = format!("adapt-t{t}-{i:03}").into_bytes();
+                        let val = format!("val-{t}-{i}").into_bytes();
+                        eng.put(&key, &val)?;
+                        local.push((key, val));
+                    }
+                    Ok(local)
+                },
+            ));
+        }
+        for handle in handles {
+            expected.extend(handle.join().expect("writer thread panicked")?);
+        }
+
+        engine.close()?;
+        drop(engine);
+
+        let reopened =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(error) if is_io_uring_unavailable_error(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+        for (key, val) in &expected {
+            assert_eq!(reopened.get(key)?.as_deref(), Some(val.as_slice()));
+        }
+        reopened.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_adaptive_engine_second_point_writer_escalates_cleanly() -> anyhow::Result<()> {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::{
+            WalV8AdaptiveLifecycleKind, WalV8DataBackendKind, WalV8ExecutionGuardAcquisition,
+            with_v8_adaptive_for_test,
+        };
+        use crate::wal::v8::prepare::WalV8WriteClass;
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(PitrOptions {
+                    repository: repository.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+
+        let memtable = engine.inner.state.load().memtable.clone();
+        assert_eq!(
+            memtable
+                .v8_effective_config_for_test()
+                .expect("V8 config")
+                .data_backend,
+            WalV8DataBackendKind::Adaptive
+        );
+
+        // Hold an unadmitted Solo guard to simulate Writer 1 in SoloActive, then have
+        // Writer 2 call engine.put() (2nd Point writer) -> Writer 2 hits MustWait and
+        // escalates to Parallel as soon as Writer 1 releases.
+        let solo_guard = match memtable.try_acquire_v8_execution_guard(WalV8WriteClass::Point)? {
+            Some(WalV8ExecutionGuardAcquisition::Acquired(guard)) => guard,
+            _ => anyhow::bail!("expected Solo guard"),
+        };
+
+        let eng2 = Arc::clone(&engine);
+        let writer2 = std::thread::spawn(move || eng2.put(b"point2-key", b"point2-val"));
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while memtable.v8_adaptive_lifecycle_for_test()
+            != Some(WalV8AdaptiveLifecycleKind::DrainingToParallel)
+        {
+            anyhow::ensure!(
+                std::time::Instant::now() < drain_deadline,
+                "expected writer2 to drive backend into DrainingToParallel"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            !writer2.is_finished(),
+            "Writer 2 must wait while SoloActive is held"
+        );
+        drop(solo_guard);
+
+        writer2.join().expect("writer2 panicked")?;
+        assert_eq!(
+            memtable.v8_adaptive_lifecycle_for_test(),
+            Some(WalV8AdaptiveLifecycleKind::Parallel),
+            "backend must have escalated to Parallel after 2nd Point writer"
+        );
+        assert_eq!(
+            engine.get(b"point2-key")?.as_deref(),
+            Some(b"point2-val".as_slice())
+        );
+        engine.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_adaptive_engine_rotation_during_activation_retries_on_new_segment() -> anyhow::Result<()>
+    {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::{
+            WalV8AdaptiveLifecycleKind, WalV8ExecutionGuardAcquisition, with_v8_adaptive_for_test,
+        };
+        use crate::wal::v8::prepare::WalV8WriteClass;
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(PitrOptions {
+                    repository: repository.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+
+        engine.put(b"rot-before", b"v0")?;
+        let old_memtable = engine.inner.state.load().memtable.clone();
+        // Hold Solo guard on old_memtable so a contending put enters MustWait (without holding
+        // active_memtable_lock.read()), allowing PITR rotation to acquire
+        // active_memtable_lock.write().
+        let old_guard = match old_memtable.try_acquire_v8_execution_guard(WalV8WriteClass::Point)? {
+            Some(WalV8ExecutionGuardAcquisition::Acquired(guard)) => guard,
+            _ => anyhow::bail!("expected Solo guard on old_memtable"),
+        };
+
+        let eng_bg = Arc::clone(&engine);
+        let writer_bg = std::thread::spawn(move || eng_bg.put(b"rot-during", b"v1"));
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while old_memtable.v8_adaptive_lifecycle_for_test()
+            != Some(WalV8AdaptiveLifecycleKind::DrainingToParallel)
+        {
+            anyhow::ensure!(
+                std::time::Instant::now() < drain_deadline,
+                "expected writer_bg to drive old_memtable into DrainingToParallel"
+            );
+            std::thread::yield_now();
+        }
+
+        // Trigger PITR rotation on another thread while writer_bg waits outside
+        // active_memtable_lock.write(). create_recovery_point() acquires
+        // active_memtable_lock.write(), seals old_memtable (transitioning it to
+        // ClosingSolo and waking writer_bg with SegmentClosing while rot_thread holds
+        // active_memtable_lock.write()), waits for old_guard to drop, and installs the
+        // successor memtable.
+        let eng_rot = Arc::clone(&engine);
+        let rot_thread = std::thread::spawn(move || {
+            with_v8_adaptive_for_test(|| eng_rot.create_recovery_point())
+        });
+        let closing_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while old_memtable.v8_adaptive_lifecycle_for_test()
+            != Some(WalV8AdaptiveLifecycleKind::ClosingSolo)
+        {
+            anyhow::ensure!(
+                std::time::Instant::now() < closing_deadline,
+                "expected rot_thread to transition old_memtable into ClosingSolo"
+            );
+            std::thread::yield_now();
+        }
+        drop(old_guard);
+
+        let _ = rot_thread.join().expect("rotation thread panicked")?;
+        assert!(
+            !Arc::ptr_eq(&engine.inner.state.load().memtable, &old_memtable),
+            "expected PITR rotation to install a successor memtable"
+        );
+        writer_bg.join().expect("rotated writer thread panicked")?;
+        assert_eq!(
+            engine.get(b"rot-during")?.as_deref(),
+            Some(b"v1".as_slice())
+        );
+
+        // Non-rotated SegmentClosing (closing active WAL directly on a clean engine) must return
+        // Err, not loop.
+        let db2 = directory.path().join("db2");
+        let repo2 = directory.path().join("repo2");
+        let engine2 =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let eng = match KvEngine::open_with_wal_io_mode(
+                    &db2,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(eng) => eng,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                eng.enable_pitr(PitrOptions {
+                    repository: repo2.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(eng))
+            })? {
+                Some(eng) => eng,
+                None => {
+                    engine.close()?;
+                    return Ok(());
+                }
+            };
+        let current_memtable = engine2.inner.state.load().memtable.clone();
+        assert_eq!(
+            current_memtable
+                .v8_effective_config_for_test()
+                .expect("V8 config")
+                .data_backend,
+            crate::wal::v8::leader::WalV8DataBackendKind::Adaptive
+        );
+        let cur_guard =
+            match current_memtable.try_acquire_v8_execution_guard(WalV8WriteClass::Point)? {
+                Some(WalV8ExecutionGuardAcquisition::Acquired(guard)) => guard,
+                _ => anyhow::bail!("expected guard on current_memtable"),
+            };
+        let eng_close_writer = Arc::clone(&engine2);
+        let waiter_close = std::thread::spawn(move || eng_close_writer.put(b"after-close", b"v2"));
+        let drain_close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while current_memtable.v8_adaptive_lifecycle_for_test()
+            != Some(WalV8AdaptiveLifecycleKind::DrainingToParallel)
+        {
+            anyhow::ensure!(
+                std::time::Instant::now() < drain_close_deadline,
+                "expected waiter_close to drive current_memtable into DrainingToParallel"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            !waiter_close.is_finished(),
+            "waiter_close must block while SoloActive cur_guard is held"
+        );
+        let mem_for_close = current_memtable.clone();
+        let close_thread = std::thread::spawn(move || mem_for_close.close_wal_for_test());
+        let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !waiter_close.is_finished() && std::time::Instant::now() < close_deadline {
+            std::thread::yield_now();
+        }
+        drop(cur_guard);
+        close_thread.join().expect("close_thread panicked")?;
+        let close_err = waiter_close
+            .join()
+            .expect("waiter_close panicked")
+            .expect_err("non-rotated SegmentClosing must fail instead of retrying");
+        assert!(
+            close_err.to_string().contains("closing") || close_err.to_string().contains("closed"),
+            "unexpected error: {close_err:#}"
+        );
+
+        engine.close()?;
+        engine2.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_adaptive_async_put_escalates_and_recovers() -> anyhow::Result<()> {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::with_v8_adaptive_for_test;
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(PitrOptions {
+                    repository: repository.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            engine.put_async(b"async-solo-0", b"v0").await?;
+            let mut tasks = Vec::new();
+            for i in 0..8u32 {
+                let eng = Arc::clone(&engine);
+                tasks.push(tokio::spawn(async move {
+                    let k = format!("async-par-{i}");
+                    let v = format!("val-{i}");
+                    eng.put_async(k.as_bytes(), v.as_bytes()).await
+                }));
+            }
+            for t in tasks {
+                t.await.expect("async task panicked")?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+
+        engine.close()?;
+        drop(engine);
+
+        let reopened =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(error) if is_io_uring_unavailable_error(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+        assert_eq!(
+            reopened.get(b"async-solo-0")?.as_deref(),
+            Some(b"v0".as_slice())
+        );
+        for i in 0..8u32 {
+            let k = format!("async-par-{i}");
+            let v = format!("val-{i}");
+            assert_eq!(reopened.get(k.as_bytes())?.as_deref(), Some(v.as_bytes()));
+        }
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_v8_adaptive_crash_after_data_write_recovers() -> anyhow::Result<()> {
+        use crate::chaos::failpoint::{
+            PARALLEL_WAL_CRASH_MARKER_ENV, PARALLEL_WAL_CRASH_OCCURRENCE_ENV,
+            PARALLEL_WAL_CRASH_POINT_ENV,
+        };
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::with_v8_adaptive_for_test;
+
+        const CHILD_DIR_ENV: &str = "TOY_KV_V8_ADAPTIVE_CRASH_CHILD_DIR";
+        const TEST_NAME: &str =
+            "lsm_storage::tests::failpoint_v8_adaptive_crash_after_data_write_recovers";
+
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        if let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) {
+            let child_dir = std::path::PathBuf::from(child_dir);
+            let database = child_dir.join("db");
+            let repository = child_dir.join("repository");
+            let skip_marker = child_dir.join("skip.marker");
+            let engine =
+                match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                    let engine = match KvEngine::open_with_wal_io_mode(
+                        &database,
+                        options.clone(),
+                        WalIoMode::Parallel,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(error) if is_io_uring_unavailable_error(&error) => {
+                            std::fs::write(&skip_marker, b"skip")?;
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    engine.enable_pitr(PitrOptions {
+                        repository: repository.clone(),
+                        config: PersistedPitrConfig {
+                            archive_interval: std::time::Duration::from_secs(3600),
+                            max_segment_bytes: 4 * 1024 * 1024,
+                            max_unarchived_bytes: 16 * 1024 * 1024,
+                            max_source_spool_bytes: 64 * 1024 * 1024,
+                        },
+                        runtime: PitrRuntimeOptions::default(),
+                    })?;
+                    Ok(Some(engine))
+                })? {
+                    Some(engine) => engine,
+                    None => return Ok(()),
+                };
+
+            engine.put(b"durable-before-crash", b"v-durable")?;
+            let _ = engine.put(b"uncommitted-after-data", b"v-lost");
+            return Ok(());
+        }
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let marker_path = directory.path().join("crash.marker");
+        let skip_marker = directory.path().join("skip.marker");
+
+        let exe = std::env::current_exe()?;
+        let mut child = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .arg("--nocapture")
+            .env(CHILD_DIR_ENV, directory.path())
+            .env(
+                PARALLEL_WAL_CRASH_POINT_ENV,
+                "wal_v8.parallel.after_data_write",
+            )
+            .env(PARALLEL_WAL_CRASH_OCCURRENCE_ENV, "2")
+            .env(PARALLEL_WAL_CRASH_MARKER_ENV, &marker_path)
+            .spawn()?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if marker_path.exists() {
+                break;
+            }
+            if let Some(status) = child.try_wait()? {
+                if status.success() && skip_marker.exists() {
+                    return Ok(());
+                }
+                anyhow::bail!("crash child exited unexpectedly before marker: {status}");
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("timed out waiting for adaptive V8 crash marker");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let reopened =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(error) if is_io_uring_unavailable_error(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+        assert_eq!(
+            reopened.get(b"durable-before-crash")?.as_deref(),
+            Some(b"v-durable".as_slice())
+        );
+        assert!(reopened.get(b"uncommitted-after-data")?.is_none());
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_v8_adaptive_solo_durable_then_parallel_crash_recovers() -> anyhow::Result<()> {
+        use crate::chaos::failpoint::{
+            PARALLEL_WAL_CRASH_MARKER_ENV, PARALLEL_WAL_CRASH_OCCURRENCE_ENV,
+            PARALLEL_WAL_CRASH_POINT_ENV,
+        };
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::with_v8_adaptive_for_test;
+
+        const CHILD_DIR_ENV: &str = "TOY_KV_V8_ADAPTIVE_CROSS_CRASH_CHILD_DIR";
+        const TEST_NAME: &str =
+            "lsm_storage::tests::failpoint_v8_adaptive_solo_durable_then_parallel_crash_recovers";
+
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        if let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) {
+            let child_dir = std::path::PathBuf::from(child_dir);
+            let database = child_dir.join("db");
+            let repository = child_dir.join("repository");
+            let skip_marker = child_dir.join("skip.marker");
+            let engine =
+                match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                    let engine = match KvEngine::open_with_wal_io_mode(
+                        &database,
+                        options.clone(),
+                        WalIoMode::Parallel,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(error) if is_io_uring_unavailable_error(&error) => {
+                            std::fs::write(&skip_marker, b"skip")?;
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    engine.enable_pitr(PitrOptions {
+                        repository: repository.clone(),
+                        config: PersistedPitrConfig {
+                            archive_interval: std::time::Duration::from_secs(3600),
+                            max_segment_bytes: 4 * 1024 * 1024,
+                            max_unarchived_bytes: 16 * 1024 * 1024,
+                            max_source_spool_bytes: 64 * 1024 * 1024,
+                        },
+                        runtime: PitrRuntimeOptions::default(),
+                    })?;
+                    Ok(Some(engine))
+                })? {
+                    Some(engine) => engine,
+                    None => return Ok(()),
+                };
+
+            // Occurrence 1: durable SoloDirect write before escalation.
+            engine.put(b"solo-durable", b"v-solo")?;
+            // Occurrence 2: 2-entry WriteBatch escalates to Parallel and pauses after Parallel
+            // DATA write before FRONTIER/fdatasync durability advance.
+            let _ = engine.write_batch(&[
+                WriteBatchRecord::Put(b"uncommitted-parallel-0".to_vec(), b"v-lost-0".to_vec()),
+                WriteBatchRecord::Put(b"uncommitted-parallel-1".to_vec(), b"v-lost-1".to_vec()),
+            ]);
+            return Ok(());
+        }
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let marker_path = directory.path().join("crash.marker");
+        let skip_marker = directory.path().join("skip.marker");
+
+        let exe = std::env::current_exe()?;
+        let mut child = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .arg("--nocapture")
+            .env(CHILD_DIR_ENV, directory.path())
+            .env(
+                PARALLEL_WAL_CRASH_POINT_ENV,
+                "wal_v8.parallel.after_data_write",
+            )
+            .env(PARALLEL_WAL_CRASH_OCCURRENCE_ENV, "2")
+            .env(PARALLEL_WAL_CRASH_MARKER_ENV, &marker_path)
+            .spawn()?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if marker_path.exists() {
+                break;
+            }
+            if let Some(status) = child.try_wait()? {
+                if status.success() && skip_marker.exists() {
+                    return Ok(());
+                }
+                anyhow::bail!("crash child exited unexpectedly before marker: {status}");
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("timed out waiting for cross-backend adaptive V8 crash marker");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let reopened =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(error) if is_io_uring_unavailable_error(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+        assert_eq!(
+            reopened.get(b"solo-durable")?.as_deref(),
+            Some(b"v-solo".as_slice())
+        );
+        assert!(reopened.get(b"uncommitted-parallel-0")?.is_none());
+        assert!(reopened.get(b"uncommitted-parallel-1")?.is_none());
+        reopened.close()?;
         Ok(())
     }
 

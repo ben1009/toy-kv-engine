@@ -2716,41 +2716,35 @@ impl Wal {
             .preflight_batch_with_write_class(batch, limits, write_class)
     }
 
-    #[cfg(feature = "bench")]
-    pub(crate) fn acquire_v8_solo_writer_lease(
+    pub(crate) fn try_acquire_v8_execution_guard(
         &self,
-    ) -> Result<Option<v8::leader::SoloWriterLease<'_>>> {
+        write_class: v8::prepare::WalV8WriteClass,
+    ) -> Result<Option<v8::leader::WalV8ExecutionGuardAcquisition<'_>>> {
         let Some(writer) = &self.v8_parallel else {
             return Ok(None);
         };
-        writer.acquire_solo_writer_lease()
+        writer.try_acquire_execution_guard(write_class).map(Some)
     }
 
-    #[cfg(not(feature = "bench"))]
+    #[allow(dead_code)]
     pub(crate) fn admit_v8_prepared_parallel_batch<'a>(
         &self,
         prepared: v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
-        self.admit_v8_prepared_parallel_batch_inner(
-            prepared,
-            commit_ts,
-            recorded_at,
-            #[cfg(feature = "bench")]
-            None,
-        )
+        self.admit_v8_prepared_parallel_batch_inner(prepared, commit_ts, recorded_at, None)
     }
 
-    #[cfg(feature = "bench")]
-    pub(crate) fn admit_v8_prepared_parallel_batch_with_solo_lease<'a>(
+    #[allow(dead_code)]
+    pub(crate) fn admit_v8_prepared_parallel_batch_with_guard<'a>(
         &self,
         prepared: v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
-        solo_lease: Option<&mut v8::leader::SoloWriterLease<'_>>,
+        guard: Option<&mut v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
-        self.admit_v8_prepared_parallel_batch_inner(prepared, commit_ts, recorded_at, solo_lease)
+        self.admit_v8_prepared_parallel_batch_inner(prepared, commit_ts, recorded_at, guard)
     }
 
     fn admit_v8_prepared_parallel_batch_inner<'a>(
@@ -2758,7 +2752,7 @@ impl Wal {
         prepared: v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
-        #[cfg(feature = "bench")] solo_lease: Option<&mut v8::leader::SoloWriterLease<'_>>,
+        guard: Option<&mut v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
         ensure!(
             self.format_version == WAL_FORMAT_VERSION_V8,
@@ -2773,31 +2767,8 @@ impl Wal {
             .v8_parallel
             .as_ref()
             .context("v8 WAL has no Parallel writer")?;
-        #[cfg(feature = "bench")]
-        if writer.is_solo_direct() {
-            ensure!(
-                prepared.write_class() == v8::prepare::WalV8WriteClass::Point,
-                "Solo DATA rejects non-Point writes before admission"
-            );
-            ensure!(
-                solo_lease.is_some(),
-                "Solo DATA admission requires an active SoloWriterLease"
-            );
-        } else {
-            ensure!(
-                solo_lease.is_none(),
-                "Worker DATA backend rejects SoloWriterLease"
-            );
-        }
-        #[cfg(feature = "bench")]
-        let job_result = writer.admit_prepared_batch_with_solo_lease(
-            prepared,
-            commit_ts,
-            recorded_at,
-            solo_lease,
-        );
-        #[cfg(not(feature = "bench"))]
-        let job_result = writer.admit_prepared_batch(prepared, commit_ts, recorded_at);
+        let job_result =
+            writer.admit_prepared_batch_with_guard(prepared, commit_ts, recorded_at, guard);
         let job = match job_result {
             Ok(job) => job,
             Err(error) => {
@@ -2858,36 +2829,33 @@ impl Wal {
             .map(v8::leader::WalV8ParallelWriter::effective_config)
     }
 
-    #[cfg_attr(feature = "bench", allow(dead_code))]
+    #[cfg(test)]
+    pub(crate) fn v8_adaptive_lifecycle_for_test(
+        &self,
+    ) -> Option<v8::leader::WalV8AdaptiveLifecycleKind> {
+        self.v8_parallel
+            .as_ref()
+            .and_then(v8::leader::WalV8ParallelWriter::adaptive_lifecycle_kind_for_test)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn admit_v8_prepared_parallel_point_batch<'a>(
         &self,
         scratch: v8::leader::WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
-        self.admit_v8_prepared_parallel_point_batch_inner(
-            scratch,
-            commit_ts,
-            recorded_at,
-            #[cfg(feature = "bench")]
-            None,
-        )
+        self.admit_v8_prepared_parallel_point_batch_inner(scratch, commit_ts, recorded_at, None)
     }
 
-    #[cfg(feature = "bench")]
-    pub(crate) fn admit_v8_prepared_parallel_point_batch_with_solo_lease<'a>(
+    pub(crate) fn admit_v8_prepared_parallel_point_batch_with_guard<'a>(
         &self,
         scratch: v8::leader::WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
-        solo_lease: Option<&mut v8::leader::SoloWriterLease<'_>>,
+        guard: Option<&mut v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
-        self.admit_v8_prepared_parallel_point_batch_inner(
-            scratch,
-            commit_ts,
-            recorded_at,
-            solo_lease,
-        )
+        self.admit_v8_prepared_parallel_point_batch_inner(scratch, commit_ts, recorded_at, guard)
     }
 
     fn admit_v8_prepared_parallel_point_batch_inner<'a>(
@@ -2895,7 +2863,7 @@ impl Wal {
         scratch: v8::leader::WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
-        #[cfg(feature = "bench")] solo_lease: Option<&mut v8::leader::SoloWriterLease<'_>>,
+        guard: Option<&mut v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
         ensure!(
             self.format_version == WAL_FORMAT_VERSION_V8,
@@ -2910,27 +2878,8 @@ impl Wal {
             .v8_parallel
             .as_ref()
             .context("v8 WAL has no Parallel writer")?;
-        #[cfg(feature = "bench")]
-        if writer.is_solo_direct() {
-            ensure!(
-                solo_lease.is_some(),
-                "Solo DATA admission requires an active SoloWriterLease"
-            );
-        } else {
-            ensure!(
-                solo_lease.is_none(),
-                "Worker DATA backend rejects SoloWriterLease"
-            );
-        }
-        #[cfg(feature = "bench")]
-        let job_result = writer.admit_prepared_point_batch_with_solo_lease(
-            scratch,
-            commit_ts,
-            recorded_at,
-            solo_lease,
-        );
-        #[cfg(not(feature = "bench"))]
-        let job_result = writer.admit_prepared_point_batch(scratch, commit_ts, recorded_at);
+        let job_result =
+            writer.admit_prepared_point_batch_with_guard(scratch, commit_ts, recorded_at, guard);
         let job = match job_result {
             Ok(job) => job,
             Err(error) => {
@@ -3148,13 +3097,29 @@ impl Wal {
         writer: &v8::leader::WalV8ParallelWriter,
         ticket: Option<u64>,
     ) -> Result<()> {
+        self.wait_for_v8_parallel_with_guard(writer, ticket, None)
+    }
+
+    fn wait_for_v8_parallel_with_guard(
+        &self,
+        writer: &v8::leader::WalV8ParallelWriter,
+        ticket: Option<u64>,
+        guard: Option<&v8::leader::WriteExecutionGuard<'_>>,
+    ) -> Result<()> {
+        let mut validated_ctx = match (ticket, guard) {
+            (Some(ticket), Some(guard)) => {
+                Some(writer.validate_guard_for_durability(ticket, guard)?)
+            }
+            _ => None,
+        };
         let waited = match wait_for_v8_parallel_if_needed(
             &self.completion_state.durable_ticket,
             &self.poisoned,
             ticket,
-            || match ticket {
-                Some(ticket) => writer.wait_durable(ticket),
-                None => writer.sync(),
+            || match (ticket, validated_ctx.take()) {
+                (Some(_), Some(ctx)) => ctx.wait(),
+                (Some(ticket), None) => writer.wait_durable(ticket),
+                (None, _) => writer.sync(),
             },
         ) {
             Ok(waited) => waited,
@@ -4276,7 +4241,6 @@ impl Wal {
             return self.wait_for_v7_leader(writer, None);
         }
         if let Some(writer) = &self.v8_parallel {
-            #[cfg(feature = "bench")]
             writer.close_solo_writer();
             return self.wait_for_v8_parallel(writer, None);
         }
@@ -4339,6 +4303,7 @@ impl Wal {
         &self,
         ticket: u64,
         profile: &crate::mem_table::WriteProfile,
+        guard: Option<&v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<Option<std::time::Instant>> {
         let Some(writer) = &self.v8_parallel else {
             self.submit_and_commit_profiled(ticket, profile)?;
@@ -4346,17 +4311,31 @@ impl Wal {
             return Ok(None);
         };
         if !profile.wal_v8_ack_ticket_is_sampled(ticket) {
-            self.submit_and_commit_profiled(ticket, profile)?;
+            self.commit_ticket_with_v8_guard(ticket, guard, Some(profile))?;
 
             return Ok(None);
         }
-        self.wait_for_v8_parallel(writer, Some(ticket))?;
+        self.wait_for_v8_parallel_with_guard(writer, Some(ticket), guard)?;
         let published_at = writer.take_durable_publish_sample_timestamp(ticket);
         if published_at.is_none() {
             profile.drop_wal_v8_ack_publish_timestamp();
         }
 
         Ok(published_at)
+    }
+
+    pub(crate) fn commit_ticket_with_v8_guard(
+        &self,
+        ticket: u64,
+        guard: Option<&v8::leader::WriteExecutionGuard<'_>>,
+        profile: Option<&crate::mem_table::WriteProfile>,
+    ) -> Result<()> {
+        if let Some(writer) = &self.v8_parallel {
+            #[cfg(not(feature = "bench"))]
+            let _ = profile;
+            return self.wait_for_v8_parallel_with_guard(writer, Some(ticket), guard);
+        }
+        self.submit_and_commit_inner(ticket, profile)
     }
 
     fn submit_and_commit_inner(

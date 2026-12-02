@@ -247,6 +247,22 @@ impl WalSyncProgress {
         let _ = ticket;
     }
 
+    /// Realign diagnostic ticket coordinates before activating a lazily spawned
+    /// worker after SoloDirect execution has advanced the segment ticket cursor.
+    pub(crate) fn realign_frontiers(&self, ticket: u64) {
+        #[cfg(feature = "bench")]
+        {
+            let mut state = self.state.lock();
+            debug_assert!(state.completed_groups.is_empty());
+            state.written_frontier = ticket;
+            state.durable_frontier = ticket;
+            state.sync_written_frontier_start = ticket;
+            state.sync_written_frontier_end = ticket;
+        }
+        #[cfg(not(feature = "bench"))]
+        let _ = ticket;
+    }
+
     #[cfg(feature = "bench")]
     pub(crate) fn set_profile(&self, profile: std::sync::Arc<crate::mem_table::WriteProfile>) {
         self.profile.store(Some(profile));

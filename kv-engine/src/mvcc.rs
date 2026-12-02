@@ -588,6 +588,26 @@ impl LsmMvccInner {
         true
     }
 
+    pub(crate) fn wait_for_commit_admission_open(&self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut publication = self.publication.lock();
+        while !publication.admission_open && publication.poisoned_at.is_none() {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            if self
+                .publication_condvar
+                .wait_for(&mut publication, remaining)
+                .timed_out()
+            {
+                break;
+            }
+        }
+    }
+
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn commit_admission_is_open(&self) -> bool {
         self.publication.lock().admission_open
@@ -1392,30 +1412,24 @@ impl LsmMvccInner {
     ///
     /// This ensures data is not visible until the WAL sync succeeds.
     #[cfg(any(test, not(feature = "bench")))]
+    #[allow(dead_code)]
     pub fn write_wal_only(
         &self,
         user_key: &[u8],
         value: &[u8],
         memtable: &MemTable,
     ) -> Result<WalPublish, anyhow::Error> {
-        self.write_wal_only_inner(
-            user_key,
-            value,
-            memtable,
-            #[cfg(feature = "bench")]
-            None,
-        )
+        self.write_wal_only_inner(user_key, value, memtable, None)
     }
 
-    #[cfg(feature = "bench")]
-    pub(crate) fn write_wal_only_with_solo_lease(
+    pub(crate) fn write_wal_only_with_guard(
         &self,
         user_key: &[u8],
         value: &[u8],
         memtable: &MemTable,
-        solo_lease: Option<&mut crate::wal::v8::leader::SoloWriterLease<'_>>,
+        guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<WalPublish, anyhow::Error> {
-        self.write_wal_only_inner(user_key, value, memtable, solo_lease)
+        self.write_wal_only_inner(user_key, value, memtable, guard)
     }
 
     fn write_wal_only_inner(
@@ -1423,22 +1437,14 @@ impl LsmMvccInner {
         user_key: &[u8],
         value: &[u8],
         memtable: &MemTable,
-        #[cfg(feature = "bench")] solo_lease: Option<
-            &mut crate::wal::v8::leader::SoloWriterLease<'_>,
-        >,
+        guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<WalPublish, anyhow::Error> {
         anyhow::ensure!(
             !(value.len() == 1 && value[0] == crate::vlog::KvKind::Tombstone as u8),
             "value must not be the tombstone marker byte (0x02)"
         );
         if memtable.uses_v8_wal() && memtable.uses_parallel_wal() {
-            return self.write_v8_parallel_wal_only(
-                user_key,
-                value,
-                memtable,
-                #[cfg(feature = "bench")]
-                solo_lease,
-            );
+            return self.write_v8_parallel_wal_only(user_key, value, memtable, guard);
         }
         if memtable.uses_v7_wal() && memtable.uses_parallel_wal() {
             return self.write_v7_parallel_wal_only(user_key, value, memtable);
@@ -1500,9 +1506,7 @@ impl LsmMvccInner {
         user_key: &[u8],
         value: &[u8],
         memtable: &MemTable,
-        #[cfg(feature = "bench")] solo_lease: Option<
-            &mut crate::wal::v8::leader::SoloWriterLease<'_>,
-        >,
+        guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<WalPublish, anyhow::Error> {
         #[cfg(feature = "bench")]
         let profile = memtable.write_profile();
@@ -1589,33 +1593,21 @@ impl LsmMvccInner {
 
         #[cfg(feature = "bench")]
         let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
-        #[cfg(feature = "bench")]
         let admission_result = if point_buffer_preallocated {
-            memtable.admit_prepared_v8_point_pitr_wal_batch_only_with_solo_lease(
+            memtable.admit_prepared_v8_point_pitr_wal_batch_only_with_guard(
                 point_scratch,
                 commit_ts,
                 recorded_at,
-                solo_lease,
+                guard,
             )
         } else {
             let prepared = point_scratch.into_prepared();
-            memtable.admit_prepared_v8_pitr_wal_batch_only_with_solo_lease(
+            memtable.admit_prepared_v8_pitr_wal_batch_only_with_guard(
                 prepared,
                 commit_ts,
                 recorded_at,
-                solo_lease,
+                guard,
             )
-        };
-        #[cfg(not(feature = "bench"))]
-        let admission_result = if point_buffer_preallocated {
-            memtable.admit_prepared_v8_point_pitr_wal_batch_only(
-                point_scratch,
-                commit_ts,
-                recorded_at,
-            )
-        } else {
-            let prepared = point_scratch.into_prepared();
-            memtable.admit_prepared_v8_pitr_wal_batch_only(prepared, commit_ts, recorded_at)
         };
         #[cfg(feature = "bench")]
         if let Some(sample) = cpu_attribution.as_mut() {
