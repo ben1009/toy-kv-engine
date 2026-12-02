@@ -3923,10 +3923,19 @@ pub(crate) enum WalV8DurabilityContext {
     ExternalSync,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParallelLeaseReleaseKind {
+    DurableUncontendedPoint,
+    CancelledOrFailed,
+    ContendedOrBatch,
+    DurabilityOnly,
+}
+
 pub(crate) struct ParallelWriterLease<'a> {
     backend: &'a WalV8DataBackend,
     io: Option<&'a WalV8ParallelIo>,
     generation: u64,
+    is_durability_lease: bool,
     uncontended_point_candidate: bool,
     durable: bool,
 }
@@ -3959,14 +3968,24 @@ impl ParallelWriterLease<'_> {
 impl Drop for ParallelWriterLease<'_> {
     fn drop(&mut self) {
         if let WalV8DataBackend::Adaptive(adaptive) = self.backend {
-            let became_idle = adaptive.release_parallel_lease();
-            if became_idle
-                && self.durable
-                && self.uncontended_point_candidate
-                && adaptive.should_attempt_auto_demote()
+            let kind = if self.is_durability_lease {
+                ParallelLeaseReleaseKind::DurabilityOnly
+            } else if !self.durable {
+                ParallelLeaseReleaseKind::CancelledOrFailed
+            } else if self.uncontended_point_candidate {
+                ParallelLeaseReleaseKind::DurableUncontendedPoint
+            } else {
+                ParallelLeaseReleaseKind::ContendedOrBatch
+            };
+            if let Some(expected_gen) = adaptive.release_parallel_lease(kind)
+                && adaptive.cooldown_elapsed_for_auto_demote()
                 && let Some(io) = self.io
             {
-                let _ = io.try_demote_parallel_to_solo_idle();
+                #[cfg(test)]
+                if let Some(hook) = adaptive.auto_demote_before_try_hook.lock().take() {
+                    hook();
+                }
+                let _ = io.try_auto_demote_parallel_to_solo_idle(expected_gen);
             }
         }
     }
@@ -4326,9 +4345,12 @@ struct AdaptiveWorkerSpec {
 const ADAPTIVE_ADMISSION_OPEN_BIT: u64 = 1 << 63;
 const ADAPTIVE_PARALLEL_ACTIVE_BIT: u64 = 1 << 62;
 const ADAPTIVE_NOTIFY_ON_ZERO_BIT: u64 = 1 << 61;
+const ADAPTIVE_CONTENDED_BIT: u64 = 1 << 60;
 const ADAPTIVE_GENERATION_SHIFT: u32 = 32;
-const ADAPTIVE_GENERATION_MASK: u64 = (1 << 29) - 1;
-const ADAPTIVE_ACTIVE_WRITERS_MASK: u64 = (1 << 32) - 1;
+const ADAPTIVE_GENERATION_MASK: u64 = (1 << 28) - 1;
+const ADAPTIVE_STREAK_SHIFT: u32 = 24;
+const ADAPTIVE_STREAK_MASK: u64 = (1 << 8) - 1;
+const ADAPTIVE_ACTIVE_WRITERS_MASK: u64 = (1 << 24) - 1;
 const ADAPTIVE_DEMOTION_COOLDOWN_NS: u64 = 50_000_000;
 const ADAPTIVE_DEMOTION_POINT_STREAK: u32 = 64;
 
@@ -4349,11 +4371,12 @@ struct AdaptiveDataBackend {
     atomic_parallel_state: std::sync::atomic::AtomicU64,
     opened_at: Instant,
     last_activated_at_ns: std::sync::atomic::AtomicU64,
-    uncontended_point_streak: std::sync::atomic::AtomicU32,
     #[cfg(test)]
     demotion_cooldown_ns: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     demotion_point_streak: std::sync::atomic::AtomicU32,
+    #[cfg(test)]
+    auto_demote_before_try_hook: Mutex<Option<AdaptiveTestHook>>,
     worker_init: Mutex<()>,
     worker_spec: AdaptiveWorkerSpec,
     worker: Mutex<Option<IoWorker<WalV8DataBuffer>>>,
@@ -4409,13 +4432,14 @@ impl AdaptiveDataBackend {
             atomic_parallel_state: std::sync::atomic::AtomicU64::new(0),
             opened_at: Instant::now(),
             last_activated_at_ns: std::sync::atomic::AtomicU64::new(0),
-            uncontended_point_streak: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             demotion_cooldown_ns: std::sync::atomic::AtomicU64::new(ADAPTIVE_DEMOTION_COOLDOWN_NS),
             #[cfg(test)]
             demotion_point_streak: std::sync::atomic::AtomicU32::new(
                 ADAPTIVE_DEMOTION_POINT_STREAK,
             ),
+            #[cfg(test)]
+            auto_demote_before_try_hook: Mutex::new(None),
             worker_init: Mutex::new(()),
             worker_spec: AdaptiveWorkerSpec {
                 data_file: worker_file,
@@ -4528,12 +4552,7 @@ impl AdaptiveDataBackend {
         }
     }
 
-    fn should_attempt_auto_demote(&self) -> bool {
-        if self.uncontended_point_streak.load(Ordering::Relaxed)
-            < self.hysteresis_point_streak_threshold()
-        {
-            return false;
-        }
+    fn cooldown_elapsed_for_auto_demote(&self) -> bool {
         let activated_ns = self.last_activated_at_ns.load(Ordering::Relaxed);
         let now_ns = self.opened_at.elapsed().as_nanos() as u64;
         now_ns.saturating_sub(activated_ns) >= self.hysteresis_demotion_cooldown_ns()
@@ -4541,6 +4560,10 @@ impl AdaptiveDataBackend {
 
     #[cfg(test)]
     fn set_hysteresis_for_test(&self, cooldown: Duration, point_streak: u32) {
+        assert!(
+            point_streak <= ADAPTIVE_STREAK_MASK as u32,
+            "point_streak {point_streak} exceeds 8-bit streak field"
+        );
         self.demotion_cooldown_ns
             .store(cooldown.as_nanos() as u64, Ordering::Relaxed);
         self.demotion_point_streak
@@ -4549,7 +4572,8 @@ impl AdaptiveDataBackend {
 
     #[cfg(test)]
     fn uncontended_point_streak_for_test(&self) -> u32 {
-        self.uncontended_point_streak.load(Ordering::Relaxed)
+        ((self.atomic_parallel_state.load(Ordering::Acquire) >> ADAPTIVE_STREAK_SHIFT)
+            & ADAPTIVE_STREAK_MASK) as u32
     }
 
     fn try_acquire_parallel_lease_fast<'a>(
@@ -4568,33 +4592,30 @@ impl AdaptiveDataBackend {
             if (word & ADAPTIVE_ACTIVE_WRITERS_MASK) == ADAPTIVE_ACTIVE_WRITERS_MASK {
                 return None;
             }
+            let prev_writers = word & ADAPTIVE_ACTIVE_WRITERS_MASK;
+            let (next, uncontended_point_candidate) =
+                if write_class == WalV8WriteClass::Point && prev_writers == 0 {
+                    ((word & !ADAPTIVE_CONTENDED_BIT) + 1, true)
+                } else {
+                    (
+                        ((word & !(ADAPTIVE_STREAK_MASK << ADAPTIVE_STREAK_SHIFT))
+                            | ADAPTIVE_CONTENDED_BIT)
+                            + 1,
+                        false,
+                    )
+                };
             match self.atomic_parallel_state.compare_exchange_weak(
                 word,
-                word + 1,
+                next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    let prev_writers = word & ADAPTIVE_ACTIVE_WRITERS_MASK;
-                    let uncontended_point_candidate =
-                        if write_class == WalV8WriteClass::Point && prev_writers == 0 {
-                            if self.uncontended_point_streak.load(Ordering::Relaxed)
-                                < self.hysteresis_point_streak_threshold()
-                            {
-                                self.uncontended_point_streak
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
-                            true
-                        } else {
-                            if self.uncontended_point_streak.load(Ordering::Relaxed) != 0 {
-                                self.uncontended_point_streak.store(0, Ordering::Relaxed);
-                            }
-                            false
-                        };
                     return Some(ParallelWriterLease {
                         backend,
                         io,
                         generation: (word >> ADAPTIVE_GENERATION_SHIFT) & ADAPTIVE_GENERATION_MASK,
+                        is_durability_lease: false,
                         uncontended_point_candidate,
                         durable: false,
                     });
@@ -4627,6 +4648,7 @@ impl AdaptiveDataBackend {
                         backend,
                         io: None,
                         generation: (word >> ADAPTIVE_GENERATION_SHIFT) & ADAPTIVE_GENERATION_MASK,
+                        is_durability_lease: true,
                         uncontended_point_candidate: false,
                         durable: false,
                     });
@@ -4636,20 +4658,60 @@ impl AdaptiveDataBackend {
         }
     }
 
-    fn release_parallel_lease(&self) -> bool {
-        let prev = self.atomic_parallel_state.fetch_sub(1, Ordering::AcqRel);
-        let prev_count = prev & ADAPTIVE_ACTIVE_WRITERS_MASK;
-        debug_assert!(prev_count > 0, "Adaptive parallel writer lease underflow");
-        if prev_count == 1 {
-            if (prev & ADAPTIVE_NOTIFY_ON_ZERO_BIT) != 0 {
-                let _state = self.state.lock();
-                self.cv.notify_all();
-                false
-            } else {
-                true
+    fn release_parallel_lease(&self, kind: ParallelLeaseReleaseKind) -> Option<u64> {
+        let mut word = self.atomic_parallel_state.load(Ordering::Acquire);
+        loop {
+            let prev_count = word & ADAPTIVE_ACTIVE_WRITERS_MASK;
+            debug_assert!(prev_count > 0, "Adaptive parallel writer lease underflow");
+            let next_count = prev_count - 1;
+            let prev_streak = ((word >> ADAPTIVE_STREAK_SHIFT) & ADAPTIVE_STREAK_MASK) as u32;
+            let new_streak = match kind {
+                ParallelLeaseReleaseKind::DurableUncontendedPoint => {
+                    if prev_count == 1 && (word & ADAPTIVE_CONTENDED_BIT) == 0 {
+                        prev_streak
+                            .saturating_add(1)
+                            .min(ADAPTIVE_STREAK_MASK as u32)
+                    } else {
+                        0
+                    }
+                }
+                ParallelLeaseReleaseKind::CancelledOrFailed
+                | ParallelLeaseReleaseKind::ContendedOrBatch => 0,
+                ParallelLeaseReleaseKind::DurabilityOnly => prev_streak,
+            };
+            let mut next = (word
+                & !(ADAPTIVE_ACTIVE_WRITERS_MASK
+                    | (ADAPTIVE_STREAK_MASK << ADAPTIVE_STREAK_SHIFT)))
+                | ((u64::from(new_streak) & ADAPTIVE_STREAK_MASK) << ADAPTIVE_STREAK_SHIFT)
+                | next_count;
+            if next_count == 0 {
+                next &= !ADAPTIVE_CONTENDED_BIT;
             }
-        } else {
-            false
+            match self.atomic_parallel_state.compare_exchange_weak(
+                word,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if prev_count == 1 {
+                        if (word & ADAPTIVE_NOTIFY_ON_ZERO_BIT) != 0 {
+                            let _state = self.state.lock();
+                            self.cv.notify_all();
+                            return None;
+                        }
+                        if kind == ParallelLeaseReleaseKind::DurableUncontendedPoint
+                            && new_streak >= self.hysteresis_point_streak_threshold()
+                        {
+                            return Some(
+                                (word >> ADAPTIVE_GENERATION_SHIFT) & ADAPTIVE_GENERATION_MASK,
+                            );
+                        }
+                    }
+                    return None;
+                }
+                Err(actual) => word = actual,
+            }
         }
     }
 
@@ -4674,16 +4736,24 @@ impl AdaptiveDataBackend {
         }
     }
 
-    fn try_clear_parallel_active_when_zero(&self) -> bool {
+    fn try_clear_parallel_active_when_zero(&self, min_streak: Option<u32>) -> bool {
         let mut word = self.atomic_parallel_state.load(Ordering::Acquire);
         loop {
             if (word & ADAPTIVE_ACTIVE_WRITERS_MASK) != 0 {
                 return false;
             }
+            if let Some(required_streak) = min_streak {
+                let streak = ((word >> ADAPTIVE_STREAK_SHIFT) & ADAPTIVE_STREAK_MASK) as u32;
+                if streak < required_streak || (word & ADAPTIVE_CONTENDED_BIT) != 0 {
+                    return false;
+                }
+            }
             let next = word
                 & !(ADAPTIVE_ADMISSION_OPEN_BIT
                     | ADAPTIVE_PARALLEL_ACTIVE_BIT
-                    | ADAPTIVE_NOTIFY_ON_ZERO_BIT);
+                    | ADAPTIVE_NOTIFY_ON_ZERO_BIT
+                    | ADAPTIVE_CONTENDED_BIT
+                    | (ADAPTIVE_STREAK_MASK << ADAPTIVE_STREAK_SHIFT));
             match self.atomic_parallel_state.compare_exchange_weak(
                 word,
                 next,
@@ -4727,7 +4797,6 @@ impl AdaptiveDataBackend {
             self.opened_at.elapsed().as_nanos() as u64,
             Ordering::Relaxed,
         );
-        self.uncontended_point_streak.store(0, Ordering::Relaxed);
         self.atomic_parallel_state.store(
             Self::encode_parallel_state(true, true, false, generation, 0),
             Ordering::Release,
@@ -5535,7 +5604,7 @@ impl AdaptiveDataBackend {
             {
                 self.cv.wait(&mut state);
             }
-            if self.try_clear_parallel_active_when_zero() {
+            if self.try_clear_parallel_active_when_zero(None) {
                 break;
             }
             self.close_atomic_admission_and_request_notify_on_zero();
@@ -5612,6 +5681,22 @@ impl AdaptiveDataBackend {
     }
 
     fn try_demote_to_solo_idle(&self, is_io_quiescent: impl FnOnce() -> bool) -> Result<bool> {
+        self.try_demote_to_solo_idle_inner(None, is_io_quiescent)
+    }
+
+    fn try_auto_demote_to_solo_idle(
+        &self,
+        expected_generation: u64,
+        is_io_quiescent: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        self.try_demote_to_solo_idle_inner(Some(expected_generation), is_io_quiescent)
+    }
+
+    fn try_demote_to_solo_idle_inner(
+        &self,
+        auto_demote_generation: Option<u64>,
+        is_io_quiescent: impl FnOnce() -> bool,
+    ) -> Result<bool> {
         let mut state = self.state.lock();
         if self.worker_spec.coordinator.is_poisoned()
             || matches!(
@@ -5627,10 +5712,16 @@ impl AdaptiveDataBackend {
         let AdaptiveLifecycle::Parallel { generation } = state.lifecycle else {
             return Ok(false);
         };
+        if let Some(expected_gen) = auto_demote_generation
+            && (generation != expected_gen || !self.cooldown_elapsed_for_auto_demote())
+        {
+            return Ok(false);
+        }
         if state.pending_activation_waiters > 0 {
             return Ok(false);
         }
-        if !self.try_clear_parallel_active_when_zero() {
+        let min_streak = auto_demote_generation.map(|_| self.hysteresis_point_streak_threshold());
+        if !self.try_clear_parallel_active_when_zero(min_streak) {
             return Ok(false);
         }
         #[cfg(test)]
@@ -5672,7 +5763,6 @@ impl AdaptiveDataBackend {
         }
         state.lifecycle = AdaptiveLifecycle::SoloIdle;
         state.worker_needs_rebase = true;
-        self.uncontended_point_streak.store(0, Ordering::Relaxed);
         self.cv.notify_all();
         Ok(true)
     }
@@ -5747,6 +5837,7 @@ impl WalV8DataBackend {
                         backend: self,
                         io: None,
                         generation: generation.load(Ordering::Acquire),
+                        is_durability_lease: false,
                         uncontended_point_candidate: false,
                         durable: false,
                     }),
@@ -6069,6 +6160,23 @@ impl WalV8ParallelIo {
                     && !submission.packing
                     && submission.next_ticket == self.coordinator.next_ticket()
             }),
+            WalV8DataBackend::Worker { .. } | WalV8DataBackend::SoloDirect { .. } => Ok(false),
+        }
+    }
+
+    fn try_auto_demote_parallel_to_solo_idle(&self, expected_generation: u64) -> Result<bool> {
+        match &self.data_backend {
+            WalV8DataBackend::Adaptive(adaptive) => {
+                adaptive.try_auto_demote_to_solo_idle(expected_generation, || {
+                    let solo_empty = self.solo_local_completion.lock().is_none();
+                    let submission = self.submission.lock();
+                    solo_empty
+                        && !submission.submit_any_ready_ticket
+                        && submission.pending.is_empty()
+                        && !submission.packing
+                        && submission.next_ticket == self.coordinator.next_ticket()
+                })
+            }
             WalV8DataBackend::Worker { .. } | WalV8DataBackend::SoloDirect { .. } => Ok(false),
         }
     }
@@ -19614,7 +19722,7 @@ mod tests {
             else {
                 anyhow::bail!("expected g1");
             };
-            assert_eq!(adaptive.uncontended_point_streak_for_test(), 7);
+            assert_eq!(adaptive.uncontended_point_streak_for_test(), 6);
             let WalV8ExecutionGuardAcquisition::Acquired(g2) =
                 writer.try_acquire_execution_guard(WalV8WriteClass::Point)?
             else {
@@ -19755,6 +19863,292 @@ mod tests {
         )?;
         assert_eq!(recovered.next_ticket, 66);
         assert_eq!(recovered.replay_tickets.len(), 66);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_hysteresis_overlapping_batch_invalidates_in_flight_point_streak() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("adaptive-hysteresis-overlap-batch.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = open_adaptive_test_writer(&path, &installed)?;
+        let WalV8DataBackend::Adaptive(adaptive) = &writer.io.data_backend else {
+            anyhow::bail!("expected Adaptive backend");
+        };
+
+        let WalV8ExecutionGuardAcquisition::MustWait(w0) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected MustWait on Gen 1");
+        };
+        assert_eq!(w0.wait()?, WalV8ExecutionGuardWaitOutcome::Activated);
+        adaptive.set_hysteresis_for_test(Duration::ZERO, 4);
+
+        let mut next_ts = 10u64;
+        for _ in 0..3 {
+            let WalV8ExecutionGuardAcquisition::Acquired(mut g) =
+                writer.try_acquire_execution_guard(WalV8WriteClass::Point)?
+            else {
+                anyhow::bail!("expected Point guard");
+            };
+            let b = batch(next_ts);
+            next_ts += 10;
+            let p = writer.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let j = writer.admit_prepared_point_batch_with_guard(
+                WalV8PointAdmissionScratch::new(p),
+                b.commit_ts,
+                b.recorded_at,
+                Some(&mut g),
+            )?;
+            let t = j.assignment().segment_ticket;
+            j.finish()?;
+            writer.wait_durable_with_guard(t, &g)?;
+            g.mark_durable()?;
+        }
+        assert_eq!(adaptive.uncontended_point_streak_for_test(), 3);
+
+        // Acquire Point guard (0 -> 1, C=0), then overlap a Batch guard (1 -> 2, C=1, streak=0).
+        let WalV8ExecutionGuardAcquisition::Acquired(mut g_point) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Point)?
+        else {
+            anyhow::bail!("expected g_point");
+        };
+        let WalV8ExecutionGuardAcquisition::Acquired(mut g_batch) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected g_batch");
+        };
+        assert_eq!(adaptive.uncontended_point_streak_for_test(), 0);
+
+        let b_batch = batch(next_ts);
+        next_ts += 10;
+        let p_batch = writer.preflight_batch(&b_batch, LIVE_WAL_V5_LIMITS)?;
+        let j_batch = writer.admit_prepared_batch_with_guard(
+            p_batch,
+            b_batch.commit_ts,
+            b_batch.recorded_at,
+            Some(&mut g_batch),
+        )?;
+        let t_batch = j_batch.assignment().segment_ticket;
+        j_batch.finish()?;
+        writer.wait_durable_with_guard(t_batch, &g_batch)?;
+        g_batch.mark_durable()?;
+        drop(g_batch);
+
+        // Now complete and drop g_point (1 -> 0): C=1 must prevent incrementing streak or demoting.
+        let b_point = batch(next_ts);
+        let p_point = writer.preflight_batch_with_write_class(
+            &b_point,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j_point = writer.admit_prepared_point_batch_with_guard(
+            WalV8PointAdmissionScratch::new(p_point),
+            b_point.commit_ts,
+            b_point.recorded_at,
+            Some(&mut g_point),
+        )?;
+        let t_point = j_point.assignment().segment_ticket;
+        j_point.finish()?;
+        writer.wait_durable_with_guard(t_point, &g_point)?;
+        g_point.mark_durable()?;
+        drop(g_point);
+
+        assert_eq!(adaptive.uncontended_point_streak_for_test(), 0);
+        assert_eq!(
+            adaptive.lifecycle_for_test(),
+            AdaptiveLifecycle::Parallel { generation: 1 }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_hysteresis_cancelled_undurable_point_guard_resets_streak() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("adaptive-hysteresis-cancelled-point.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = open_adaptive_test_writer(&path, &installed)?;
+        let WalV8DataBackend::Adaptive(adaptive) = &writer.io.data_backend else {
+            anyhow::bail!("expected Adaptive backend");
+        };
+
+        let WalV8ExecutionGuardAcquisition::MustWait(w0) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected MustWait on Gen 1");
+        };
+        assert_eq!(w0.wait()?, WalV8ExecutionGuardWaitOutcome::Activated);
+        adaptive.set_hysteresis_for_test(Duration::ZERO, 4);
+
+        let mut next_ts = 10u64;
+        for _ in 0..3 {
+            let WalV8ExecutionGuardAcquisition::Acquired(mut g) =
+                writer.try_acquire_execution_guard(WalV8WriteClass::Point)?
+            else {
+                anyhow::bail!("expected Point guard");
+            };
+            let b = batch(next_ts);
+            next_ts += 10;
+            let p = writer.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let j = writer.admit_prepared_point_batch_with_guard(
+                WalV8PointAdmissionScratch::new(p),
+                b.commit_ts,
+                b.recorded_at,
+                Some(&mut g),
+            )?;
+            let t = j.assignment().segment_ticket;
+            j.finish()?;
+            writer.wait_durable_with_guard(t, &g)?;
+            g.mark_durable()?;
+        }
+        assert_eq!(adaptive.uncontended_point_streak_for_test(), 3);
+
+        // Acquire 4th Point guard and drop it without mark_durable().
+        let WalV8ExecutionGuardAcquisition::Acquired(cancelled) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Point)?
+        else {
+            anyhow::bail!("expected 4th Point guard");
+        };
+        drop(cancelled);
+
+        assert_eq!(adaptive.uncontended_point_streak_for_test(), 0);
+        assert_eq!(
+            adaptive.lifecycle_for_test(),
+            AdaptiveLifecycle::Parallel { generation: 1 }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_hysteresis_intervening_batch_aborts_stale_auto_demote() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("adaptive-hysteresis-intervening-batch.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = Arc::new(open_adaptive_test_writer(&path, &installed)?);
+        let WalV8DataBackend::Adaptive(adaptive) = &writer.io.data_backend else {
+            anyhow::bail!("expected Adaptive backend");
+        };
+
+        let WalV8ExecutionGuardAcquisition::MustWait(w0) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected MustWait on Gen 1");
+        };
+        assert_eq!(w0.wait()?, WalV8ExecutionGuardWaitOutcome::Activated);
+        adaptive.set_hysteresis_for_test(Duration::ZERO, 4);
+
+        let mut next_ts = 10u64;
+        for _ in 0..3 {
+            let WalV8ExecutionGuardAcquisition::Acquired(mut g) =
+                writer.try_acquire_execution_guard(WalV8WriteClass::Point)?
+            else {
+                anyhow::bail!("expected Point guard");
+            };
+            let b = batch(next_ts);
+            next_ts += 10;
+            let p = writer.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let j = writer.admit_prepared_point_batch_with_guard(
+                WalV8PointAdmissionScratch::new(p),
+                b.commit_ts,
+                b.recorded_at,
+                Some(&mut g),
+            )?;
+            let t = j.assignment().segment_ticket;
+            j.finish()?;
+            writer.wait_durable_with_guard(t, &g)?;
+            g.mark_durable()?;
+        }
+        assert_eq!(adaptive.uncontended_point_streak_for_test(), 3);
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let release_barrier = Arc::new(std::sync::Barrier::new(2));
+        let hook_barrier = Arc::clone(&release_barrier);
+        *adaptive.auto_demote_before_try_hook.lock() = Some(Arc::new(move || {
+            let _ = paused_tx.send(());
+            hook_barrier.wait();
+        }));
+
+        let w_a = Arc::clone(&writer);
+        let handle_a = thread::spawn(move || -> Result<()> {
+            let WalV8ExecutionGuardAcquisition::Acquired(mut g) =
+                w_a.try_acquire_execution_guard(WalV8WriteClass::Point)?
+            else {
+                anyhow::bail!("expected Point guard in Thread A");
+            };
+            let b = batch(next_ts);
+            let p = w_a.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let j = w_a.admit_prepared_point_batch_with_guard(
+                WalV8PointAdmissionScratch::new(p),
+                b.commit_ts,
+                b.recorded_at,
+                Some(&mut g),
+            )?;
+            let t = j.assignment().segment_ticket;
+            j.finish()?;
+            w_a.wait_durable_with_guard(t, &g)?;
+            g.mark_durable()?;
+            drop(g);
+            Ok(())
+        });
+
+        paused_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("timed out waiting for auto-demote hook")?;
+
+        // Intervening durable Batch resets streak to 0 while Thread A is paused before demotion
+        // CAS.
+        {
+            let WalV8ExecutionGuardAcquisition::Acquired(mut g_batch) =
+                writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+            else {
+                anyhow::bail!("expected Batch guard");
+            };
+            let b = batch(next_ts + 10);
+            let p = writer.preflight_batch(&b, LIVE_WAL_V5_LIMITS)?;
+            let j = writer.admit_prepared_batch_with_guard(
+                p,
+                b.commit_ts,
+                b.recorded_at,
+                Some(&mut g_batch),
+            )?;
+            let t = j.assignment().segment_ticket;
+            j.finish()?;
+            writer.wait_durable_with_guard(t, &g_batch)?;
+            g_batch.mark_durable()?;
+        }
+        assert_eq!(adaptive.uncontended_point_streak_for_test(), 0);
+
+        release_barrier.wait();
+        handle_a.join().expect("Thread A panicked")?;
+
+        // Stale auto-demote must be aborted, leaving Parallel Gen 1 active.
+        assert_eq!(
+            adaptive.lifecycle_for_test(),
+            AdaptiveLifecycle::Parallel { generation: 1 }
+        );
+        assert_eq!(adaptive.uncontended_point_streak_for_test(), 0);
         Ok(())
     }
 
