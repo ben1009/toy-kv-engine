@@ -5826,6 +5826,14 @@ impl WalV8DataBackend {
     }
 
     #[cfg(test)]
+    fn adaptive_parallel_generation_for_test(&self) -> Option<u64> {
+        match self {
+            Self::Adaptive(adaptive) => adaptive.atomic_parallel_admission_generation(),
+            Self::Worker { .. } | Self::SoloDirect { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
     fn take_worker_for_test(&self) -> Option<IoWorker<WalV8DataBuffer>> {
         match self {
             Self::Worker { worker, .. } => worker.lock().take(),
@@ -9286,6 +9294,11 @@ impl WalV8ParallelWriter {
     #[cfg(test)]
     pub(crate) fn adaptive_lifecycle_kind_for_test(&self) -> Option<WalV8AdaptiveLifecycleKind> {
         self.io.data_backend.adaptive_lifecycle_kind_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adaptive_parallel_generation_for_test(&self) -> Option<u64> {
+        self.io.data_backend.adaptive_parallel_generation_for_test()
     }
 
     #[cfg(feature = "bench")]
@@ -18842,10 +18855,60 @@ mod tests {
 
         assert_eq!(adaptive.rebase_call_count_for_test(), 0);
 
-        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let (in_rebase_tx, in_rebase_rx) = std::sync::mpsc::channel();
+        let release_barrier = Arc::new(std::sync::Barrier::new(2));
+        let hook_barrier = Arc::clone(&release_barrier);
+        *adaptive.rebase_before_rpc_hook.lock() = Some(Arc::new(move || {
+            let _ = in_rebase_tx.send(());
+            hook_barrier.wait();
+        }));
+
         let commit_ts_gate = Arc::new(Mutex::new(20u64));
         let mut handles = Vec::new();
-        for idx in 0..6u64 {
+
+        // Thread 0 initiates Rebase and pauses at `rebase_before_rpc_hook`.
+        {
+            let w = Arc::clone(&writer);
+            let ts_gate = Arc::clone(&commit_ts_gate);
+            handles.push(thread::spawn(move || -> Result<()> {
+                let mut guard = loop {
+                    match w.try_acquire_execution_guard(WalV8WriteClass::Batch)? {
+                        WalV8ExecutionGuardAcquisition::Acquired(guard) => break guard,
+                        WalV8ExecutionGuardAcquisition::MustWait(waiter) => {
+                            assert_eq!(waiter.wait()?, WalV8ExecutionGuardWaitOutcome::Activated);
+                        }
+                    }
+                };
+                assert_eq!(guard.mode(), WalV8ExecutionMode::Parallel { generation: 2 });
+                let b_rec;
+                let job = {
+                    let mut next_ts = ts_gate.lock();
+                    *next_ts += 10;
+                    b_rec = batch(*next_ts);
+                    let prep = w.preflight_batch(&b_rec, LIVE_WAL_V5_LIMITS)?;
+                    w.admit_prepared_batch_with_guard(
+                        prep,
+                        b_rec.commit_ts,
+                        b_rec.recorded_at,
+                        Some(&mut guard),
+                    )?
+                };
+                let ticket = job.assignment().segment_ticket;
+                job.finish()?;
+                w.wait_durable_with_guard(ticket, &guard)?;
+                guard.mark_durable()?;
+                drop(guard);
+                Ok(())
+            }));
+        }
+
+        in_rebase_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("timed out waiting for Thread 0 to enter rebase")?;
+
+        // Threads 1..6 (2 Batch + 3 Point) all enter MustWait while Rebase is paused.
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        for idx in 1..6u64 {
             let w = Arc::clone(&writer);
             let b = Arc::clone(&barrier);
             let ts_gate = Arc::clone(&commit_ts_gate);
@@ -18864,6 +18927,7 @@ mod tests {
                         }
                     }
                 };
+                assert_eq!(guard.mode(), WalV8ExecutionMode::Parallel { generation: 2 });
                 let b_rec;
                 let job = {
                     let mut next_ts = ts_gate.lock();
@@ -18902,6 +18966,19 @@ mod tests {
                 Ok(())
             }));
         }
+
+        let waiters_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while adaptive.pending_activation_waiters_for_test() < 6 {
+            anyhow::ensure!(
+                std::time::Instant::now() < waiters_deadline,
+                "timed out waiting for all 6 writers to queue on Rebase (saw {})",
+                adaptive.pending_activation_waiters_for_test()
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(adaptive.pending_activation_waiters_for_test(), 6);
+
+        release_barrier.wait();
 
         for handle in handles {
             handle.join().expect("concurrent writer thread panicked")?;

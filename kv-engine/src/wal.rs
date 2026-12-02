@@ -2846,6 +2846,13 @@ impl Wal {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn v8_adaptive_parallel_generation_for_test(&self) -> Option<u64> {
+        self.v8_parallel
+            .as_ref()
+            .and_then(v8::leader::WalV8ParallelWriter::adaptive_parallel_generation_for_test)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn admit_v8_prepared_parallel_point_batch<'a>(
         &self,
