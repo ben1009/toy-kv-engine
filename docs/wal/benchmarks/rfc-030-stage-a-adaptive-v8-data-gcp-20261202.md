@@ -79,7 +79,7 @@ After transferring and verifying `a5-adaptive-results.tar.gz`, `terraform destro
 
 ### Diagnostics & Phase Change (`0d62852c`)
 
-- `point1-D` diagnostic: `12,369.4 ops/s`, `sync_count=100,000` (100% SoloDirect), `data.o_direct=true`, `frontier.o_direct=true`, `wal_io_stable=true`.
+- `point1-D` diagnostic: `12,369.4 ops/s`, `sync_count=100,000` (consistent with SoloDirect selection, inferred from sync counts), `data.o_direct=true`, `frontier.o_direct=true`, `wal_io_stable=true`.
 - `point16-D` diagnostic: `48,832.6 ops/s`, `sync_count=11,342` (escalated to Parallel Worker group commit), `data.o_direct=true`, `frontier.o_direct=true`, `wal_io_stable=true`.
 - Release-mode `v8_adaptive` tests (`cargo test --locked --release --package kv-engine --lib v8_adaptive`): 4 passed, 0 failed (`0.08s`), verifying contention escalation, batch escalation, rotation retry, and async escalation on `c4-standard-16-lssd`.
 - Cloud cleanup verified: `terraform destroy` destroyed all 5 resources and `gcloud compute` inventory checks confirmed 0 remaining resources.
