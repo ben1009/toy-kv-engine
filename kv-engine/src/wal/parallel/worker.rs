@@ -2939,6 +2939,11 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
         .with_context(|| format!("failed to enqueue WAL group for tickets {tickets:?}"))
     }
 
+    pub(crate) fn is_quiescent(&self) -> bool {
+        let state = self.slots.state.lock();
+        state.active_groups == 0 && !state.closed
+    }
+
     #[allow(dead_code)]
     pub(crate) fn rebase_cursor(&self, cursor: WorkerRebaseCursor) -> Result<u64> {
         ensure!(
