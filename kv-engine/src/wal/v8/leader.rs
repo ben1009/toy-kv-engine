@@ -5279,6 +5279,10 @@ impl AdaptiveDataBackend {
         }
         if self.worker_spec.coordinator.is_closed() {
             Self::begin_close_locked(&mut state.lifecycle);
+            self.atomic_parallel_state.store(
+                Self::encode_parallel_state(false, true, true, generation, 0),
+                Ordering::Release,
+            );
             self.cv.notify_all();
             return Ok(false);
         }
@@ -5287,6 +5291,12 @@ impl AdaptiveDataBackend {
                 Self::encode_parallel_state(true, true, false, generation, 0),
                 Ordering::Release,
             );
+            if self.worker_spec.coordinator.is_poisoned() {
+                Self::poison_locked(&mut state.lifecycle);
+                self.close_atomic_admission_gate();
+                self.cv.notify_all();
+                anyhow::bail!("Adaptive DATA WAL is poisoned");
+            }
             self.cv.notify_all();
             return Ok(false);
         }
@@ -8989,6 +8999,7 @@ impl WalV8ParallelWriter {
                 let solo_empty = self.io.solo_local_completion.lock().is_none();
                 let submission = self.io.submission.lock();
                 solo_empty
+                    && !submission.submit_any_ready_ticket
                     && submission.pending.is_empty()
                     && !submission.packing
                     && submission.next_ticket == self.coordinator.next_ticket()
