@@ -5126,8 +5126,6 @@ impl AdaptiveDataBackend {
         {
             self.cv.wait(&mut state);
         }
-        self.atomic_parallel_state
-            .fetch_and(!ADAPTIVE_NOTIFY_ON_ZERO_BIT, Ordering::AcqRel);
     }
 
     fn finish_close_parallel_backend(&self) {
