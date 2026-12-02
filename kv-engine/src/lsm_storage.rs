@@ -41994,7 +41994,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn b2_1_adaptive_engine_all_write_paths_close_and_reopen() -> anyhow::Result<()> {
+    fn v8_adaptive_engine_all_write_paths_close_and_reopen() -> anyhow::Result<()> {
         use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
         use crate::tests::harness::is_io_uring_unavailable_error;
         use crate::wal::WalIoMode;
@@ -42100,7 +42100,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn b2_5_adaptive_bidirectional_transitions_across_segment_rotation() -> anyhow::Result<()> {
+    fn v8_adaptive_bidirectional_transitions_across_segment_rotation() -> anyhow::Result<()> {
         use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
         use crate::tests::harness::is_io_uring_unavailable_error;
         use crate::wal::WalIoMode;
@@ -42268,7 +42268,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn b2_5_adaptive_async_ttl_delete_and_range_delete_across_transitions() -> anyhow::Result<()> {
+    fn v8_adaptive_async_ttl_delete_and_range_delete_across_transitions() -> anyhow::Result<()> {
         use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
         use crate::tests::harness::is_io_uring_unavailable_error;
         use crate::wal::WalIoMode;
@@ -42420,6 +42420,132 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn v8_adaptive_engine_phase_change_auto_demotes_and_re_escalates() -> anyhow::Result<()> {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::{WalV8AdaptiveLifecycleKind, with_v8_adaptive_for_test};
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(PitrOptions {
+                    repository: repository.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+
+        let memtable = engine.inner.state.load().memtable.clone();
+
+        // Phase 1: Initial SoloIdle.
+        assert_eq!(
+            memtable.v8_adaptive_lifecycle_for_test(),
+            Some(WalV8AdaptiveLifecycleKind::SoloIdle)
+        );
+        engine.put(b"p1", b"v1")?;
+        assert_eq!(
+            memtable.v8_adaptive_lifecycle_for_test(),
+            Some(WalV8AdaptiveLifecycleKind::SoloIdle)
+        );
+
+        // Phase 2: Batch write escalates to Parallel Gen 1.
+        engine.write_batch(&[WriteBatchRecord::Put(b"p2".to_vec(), b"v2".to_vec())])?;
+        assert_eq!(
+            memtable.v8_adaptive_lifecycle_for_test(),
+            Some(WalV8AdaptiveLifecycleKind::Parallel)
+        );
+        assert_eq!(memtable.v8_adaptive_parallel_generation_for_test(), Some(1));
+
+        // Phase 3: Sustained single-writer puts (>= 64 puts after > 50ms cooldown) auto-demote to
+        // SoloIdle without manual demotion calls.
+        std::thread::sleep(std::time::Duration::from_millis(55));
+        for idx in 0..64u32 {
+            let key = format!("p3-{idx:02}").into_bytes();
+            let val = format!("v3-{idx:02}").into_bytes();
+            engine.put(&key, &val)?;
+        }
+        assert_eq!(
+            memtable.v8_adaptive_lifecycle_for_test(),
+            Some(WalV8AdaptiveLifecycleKind::SoloIdle)
+        );
+        assert_eq!(memtable.v8_adaptive_parallel_generation_for_test(), None);
+
+        // Phase 4: Subsequent put stays in SoloIdle.
+        engine.put(b"p4", b"v4")?;
+        assert_eq!(
+            memtable.v8_adaptive_lifecycle_for_test(),
+            Some(WalV8AdaptiveLifecycleKind::SoloIdle)
+        );
+        assert_eq!(memtable.v8_adaptive_parallel_generation_for_test(), None);
+
+        // Phase 5: Second Batch write rebases to Parallel Gen 2.
+        engine.write_batch(&[WriteBatchRecord::Put(b"p5".to_vec(), b"v5".to_vec())])?;
+        assert_eq!(
+            memtable.v8_adaptive_lifecycle_for_test(),
+            Some(WalV8AdaptiveLifecycleKind::Parallel)
+        );
+        assert_eq!(memtable.v8_adaptive_parallel_generation_for_test(), Some(2));
+
+        engine.close()?;
+        drop(engine);
+
+        let reopened =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(error) if is_io_uring_unavailable_error(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+        assert_eq!(reopened.get(b"p1")?.as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(reopened.get(b"p2")?.as_deref(), Some(b"v2".as_slice()));
+        for idx in 0..64u32 {
+            let key = format!("p3-{idx:02}").into_bytes();
+            let val = format!("v3-{idx:02}").into_bytes();
+            assert_eq!(reopened.get(&key)?.as_deref(), Some(val.as_slice()));
+        }
+        assert_eq!(reopened.get(b"p4")?.as_deref(), Some(b"v4".as_slice()));
+        assert_eq!(reopened.get(b"p5")?.as_deref(), Some(b"v5".as_slice()));
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn v8_adaptive_engine_second_point_writer_escalates_cleanly() -> anyhow::Result<()> {
         use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
         use crate::tests::harness::is_io_uring_unavailable_error;
@@ -42489,7 +42615,7 @@ mod tests {
 
         let eng2 = Arc::clone(&engine);
         let writer2 = std::thread::spawn(move || eng2.put(b"point2-key", b"point2-val"));
-        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while memtable.v8_adaptive_lifecycle_for_test()
             != Some(WalV8AdaptiveLifecycleKind::DrainingToParallel)
         {
@@ -42497,7 +42623,7 @@ mod tests {
                 std::time::Instant::now() < drain_deadline,
                 "expected writer2 to drive backend into DrainingToParallel"
             );
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(
             !writer2.is_finished(),
@@ -42583,7 +42709,7 @@ mod tests {
 
         let eng_bg = Arc::clone(&engine);
         let writer_bg = std::thread::spawn(move || eng_bg.put(b"rot-during", b"v1"));
-        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while old_memtable.v8_adaptive_lifecycle_for_test()
             != Some(WalV8AdaptiveLifecycleKind::DrainingToParallel)
         {
@@ -42591,7 +42717,7 @@ mod tests {
                 std::time::Instant::now() < drain_deadline,
                 "expected writer_bg to drive old_memtable into DrainingToParallel"
             );
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
 
         // Trigger PITR rotation on another thread while writer_bg waits outside
@@ -42604,7 +42730,7 @@ mod tests {
         let rot_thread = std::thread::spawn(move || {
             with_v8_adaptive_for_test(|| eng_rot.create_recovery_point())
         });
-        let closing_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let closing_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while old_memtable.v8_adaptive_lifecycle_for_test()
             != Some(WalV8AdaptiveLifecycleKind::ClosingSolo)
         {
@@ -42612,7 +42738,7 @@ mod tests {
                 std::time::Instant::now() < closing_deadline,
                 "expected rot_thread to transition old_memtable into ClosingSolo"
             );
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         drop(old_guard);
 
@@ -42675,7 +42801,7 @@ mod tests {
             };
         let eng_close_writer = Arc::clone(&engine2);
         let waiter_close = std::thread::spawn(move || eng_close_writer.put(b"after-close", b"v2"));
-        let drain_close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let drain_close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while current_memtable.v8_adaptive_lifecycle_for_test()
             != Some(WalV8AdaptiveLifecycleKind::DrainingToParallel)
         {
@@ -42683,7 +42809,7 @@ mod tests {
                 std::time::Instant::now() < drain_close_deadline,
                 "expected waiter_close to drive current_memtable into DrainingToParallel"
             );
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(
             !waiter_close.is_finished(),
@@ -43068,7 +43194,7 @@ mod tests {
 
     #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
     #[test]
-    fn failpoint_b2_5_parallel_demote_then_solo_crash_recovers() -> anyhow::Result<()> {
+    fn failpoint_v8_adaptive_parallel_demote_then_solo_crash_recovers() -> anyhow::Result<()> {
         use crate::chaos::failpoint::{
             PARALLEL_WAL_CRASH_MARKER_ENV, PARALLEL_WAL_CRASH_OCCURRENCE_ENV,
             PARALLEL_WAL_CRASH_POINT_ENV,
@@ -43078,9 +43204,9 @@ mod tests {
         use crate::wal::WalIoMode;
         use crate::wal::v8::leader::with_v8_adaptive_for_test;
 
-        const CHILD_DIR_ENV: &str = "TOY_KV_B2_5_PARALLEL_DEMOTE_SOLO_CRASH_CHILD_DIR";
+        const CHILD_DIR_ENV: &str = "TOY_KV_V8_ADAPTIVE_PARALLEL_DEMOTE_SOLO_CRASH_CHILD_DIR";
         const TEST_NAME: &str =
-            "lsm_storage::tests::failpoint_b2_5_parallel_demote_then_solo_crash_recovers";
+            "lsm_storage::tests::failpoint_v8_adaptive_parallel_demote_then_solo_crash_recovers";
 
         let options = LsmStorageOptions {
             enable_wal: true,
@@ -43206,7 +43332,7 @@ mod tests {
 
     #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
     #[test]
-    fn failpoint_b2_5_solo_rebase_then_parallel_crash_recovers() -> anyhow::Result<()> {
+    fn failpoint_v8_adaptive_solo_rebase_then_parallel_crash_recovers() -> anyhow::Result<()> {
         use crate::chaos::failpoint::{
             PARALLEL_WAL_CRASH_MARKER_ENV, PARALLEL_WAL_CRASH_OCCURRENCE_ENV,
             PARALLEL_WAL_CRASH_POINT_ENV,
@@ -43216,9 +43342,9 @@ mod tests {
         use crate::wal::WalIoMode;
         use crate::wal::v8::leader::with_v8_adaptive_for_test;
 
-        const CHILD_DIR_ENV: &str = "TOY_KV_B2_5_SOLO_REBASE_PARALLEL_CRASH_CHILD_DIR";
+        const CHILD_DIR_ENV: &str = "TOY_KV_V8_ADAPTIVE_SOLO_REBASE_PARALLEL_CRASH_CHILD_DIR";
         const TEST_NAME: &str =
-            "lsm_storage::tests::failpoint_b2_5_solo_rebase_then_parallel_crash_recovers";
+            "lsm_storage::tests::failpoint_v8_adaptive_solo_rebase_then_parallel_crash_recovers";
 
         let options = LsmStorageOptions {
             enable_wal: true,

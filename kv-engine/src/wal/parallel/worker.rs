@@ -5654,7 +5654,7 @@ mod tests {
     }
 
     #[test]
-    fn b1_worker_core_rebase_advances_ticket_and_offset_when_quiescent() {
+    fn worker_core_rebase_advances_ticket_and_offset_when_quiescent() {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut core = WorkerCore::new();
         core.enqueue(make_group(0..2, 0, 1, 8_192, &drops))
@@ -5710,7 +5710,7 @@ mod tests {
     }
 
     #[test]
-    fn b1_worker_core_rebase_rejects_none_reset_and_unaligned_offset() {
+    fn worker_core_rebase_rejects_none_reset_and_unaligned_offset() {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut core = WorkerCore::new();
 
@@ -5775,7 +5775,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn b1_try_realign_frontiers_rejects_while_finish_sync_teardown_is_in_progress() {
+    fn try_realign_frontiers_rejects_while_finish_sync_teardown_is_in_progress() {
         let progress = WalSyncProgress::default();
         {
             let mut state = progress.state.lock();
@@ -5812,7 +5812,7 @@ mod tests {
     }
 
     #[test]
-    fn b1_worker_core_rebase_rejects_non_quiescent_backwards_and_poisoned() {
+    fn worker_core_rebase_rejects_non_quiescent_backwards_and_poisoned() {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut core = WorkerCore::new();
         core.enqueue(make_group(0..1, 0, 1, 4_096, &drops))
@@ -5915,7 +5915,7 @@ mod tests {
     }
 
     #[test]
-    fn b1_io_worker_rebase_updates_cursor_and_diagnostic_frontier() -> anyhow::Result<()> {
+    fn io_worker_rebase_updates_cursor_and_diagnostic_frontier() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("worker-rebase.wal");
         let file = std::fs::OpenOptions::new()
@@ -5994,8 +5994,7 @@ mod tests {
     }
 
     #[test]
-    fn b1_io_worker_rebase_rejects_unconsumed_completion_and_preserves_cursor() -> anyhow::Result<()>
-    {
+    fn io_worker_rebase_rejects_unconsumed_completion_and_preserves_cursor() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("worker-rebase-unconsumed.wal");
         let file = std::fs::OpenOptions::new()
@@ -6073,7 +6072,7 @@ mod tests {
     }
 
     #[test]
-    fn b1_cursor_direct_worker_rebase_updates_cursor_and_realigns_frontier() -> anyhow::Result<()> {
+    fn cursor_direct_worker_rebase_updates_cursor_and_realigns_frontier() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("worker-rebase-cursor-direct.wal");
         let file = std::fs::OpenOptions::new()
@@ -6196,7 +6195,7 @@ mod tests {
     }
 
     #[test]
-    fn b1_io_worker_close_and_poison_take_priority_over_rebase() -> anyhow::Result<()> {
+    fn io_worker_close_and_poison_take_priority_over_rebase() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("worker-rebase-close.wal");
         let file = std::fs::OpenOptions::new()
@@ -6279,7 +6278,7 @@ mod tests {
     }
 
     #[test]
-    fn b1_io_worker_rebase_and_close_concurrency_never_acks_after_close() -> anyhow::Result<()> {
+    fn io_worker_rebase_and_close_concurrency_never_acks_after_close() -> anyhow::Result<()> {
         for iter in 0..8_u64 {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("worker-rebase-race.wal");
