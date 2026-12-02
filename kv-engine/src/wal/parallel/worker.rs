@@ -2944,7 +2944,6 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
         state.active_groups == 0 && !state.closed
     }
 
-    #[allow(dead_code)]
     pub(crate) fn rebase_cursor(&self, cursor: WorkerRebaseCursor) -> Result<u64> {
         ensure!(
             cursor.generation > 0,
