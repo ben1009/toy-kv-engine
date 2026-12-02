@@ -4033,6 +4033,12 @@ pub(crate) struct WalV8ExecutionGuardWaiter<'a> {
     activation: ParallelActivation,
 }
 
+impl Drop for WalV8ExecutionGuardWaiter<'_> {
+    fn drop(&mut self) {
+        self.adaptive.release_activation_waiter();
+    }
+}
+
 impl WalV8ExecutionGuardWaiter<'_> {
     pub(crate) fn wait(self) -> Result<WalV8ExecutionGuardWaitOutcome> {
         if !self.activation.worker_ready
@@ -4286,6 +4292,7 @@ struct AdaptiveBackendState {
     next_token: u64,
     next_generation: u64,
     worker_needs_rebase: bool,
+    pending_activation_waiters: usize,
 }
 
 #[cfg(test)]
@@ -4845,6 +4852,7 @@ impl AdaptiveDataBackend {
                         WriteExecutionGuard::Parallel(lease),
                     ));
                 }
+                state.pending_activation_waiters += 1;
                 Ok(WalV8ExecutionGuardAcquisition::MustWait(
                     WalV8ExecutionGuardWaiter {
                         adaptive: self,
@@ -5064,6 +5072,12 @@ impl AdaptiveDataBackend {
                     self.cv.notify_all();
                     anyhow::bail!("Adaptive DATA WAL is poisoned");
                 }
+                if self.worker_spec.coordinator.is_closed() {
+                    Self::begin_close_locked(&mut state.lifecycle);
+                    self.close_atomic_admission_gate();
+                    self.cv.notify_all();
+                    return Ok(WalV8ExecutionGuardWaitOutcome::SegmentClosing);
+                }
                 if Self::is_terminal_lifecycle(&state.lifecycle) {
                     return self.check_terminal_or_activated(&state.lifecycle);
                 }
@@ -5104,6 +5118,12 @@ impl AdaptiveDataBackend {
                 self.close_atomic_admission_gate();
                 self.cv.notify_all();
                 anyhow::bail!("Adaptive DATA WAL is poisoned");
+            }
+            if self.worker_spec.coordinator.is_closed() {
+                Self::begin_close_locked(&mut state.lifecycle);
+                self.close_atomic_admission_gate();
+                self.cv.notify_all();
+                return Ok(WalV8ExecutionGuardWaitOutcome::SegmentClosing);
             }
             if Self::is_terminal_lifecycle(&state.lifecycle) {
                 return self.check_terminal_or_activated(&state.lifecycle);
@@ -5155,6 +5175,12 @@ impl AdaptiveDataBackend {
             self.cv.notify_all();
             anyhow::bail!("Adaptive DATA WAL is poisoned");
         }
+        if self.worker_spec.coordinator.is_closed() {
+            Self::begin_close_locked(&mut state.lifecycle);
+            self.close_atomic_admission_gate();
+            self.cv.notify_all();
+            return Ok(WalV8ExecutionGuardWaitOutcome::SegmentClosing);
+        }
         let still_targeted = matches!(
             &state.lifecycle,
             AdaptiveLifecycle::DrainingToParallel { activation, .. }
@@ -5204,6 +5230,19 @@ impl AdaptiveDataBackend {
         }
     }
 
+    fn release_activation_waiter(&self) {
+        let mut state = self.state.lock();
+        state.pending_activation_waiters = state
+            .pending_activation_waiters
+            .checked_sub(1)
+            .expect("pending activation waiter count underflow");
+    }
+
+    #[cfg(test)]
+    fn pending_activation_waiters_for_test(&self) -> usize {
+        self.state.lock().pending_activation_waiters
+    }
+
     fn wait_for_parallel_activation_outcome(
         &self,
         target_generation: u64,
@@ -5216,6 +5255,21 @@ impl AdaptiveDataBackend {
                         anyhow::bail!("Adaptive DATA WAL is poisoned");
                     }
                     return Ok(Ok(*generation));
+                }
+                AdaptiveLifecycle::DrainingToParallel {
+                    activation,
+                    init_error: None,
+                    ..
+                } if activation.generation > target_generation => {
+                    return Ok(Ok(activation.generation));
+                }
+                AdaptiveLifecycle::SoloIdle | AdaptiveLifecycle::SoloActive { .. }
+                    if state.next_generation >= target_generation =>
+                {
+                    if self.worker_spec.coordinator.is_poisoned() {
+                        anyhow::bail!("Adaptive DATA WAL is poisoned");
+                    }
+                    return Ok(Ok(state.next_generation));
                 }
                 AdaptiveLifecycle::DrainingToParallel {
                     init_error: Some(err),
@@ -5427,6 +5481,9 @@ impl AdaptiveDataBackend {
         let AdaptiveLifecycle::Parallel { generation } = state.lifecycle else {
             return Ok(false);
         };
+        if state.pending_activation_waiters > 0 {
+            return Ok(false);
+        }
         if !self.try_clear_parallel_active_when_zero() {
             return Ok(false);
         }
@@ -18384,6 +18441,77 @@ mod tests {
         }
         assert_eq!(adaptive.atomic_parallel_admission_generation(), None);
         assert_eq!(adaptive.atomic_parallel_active_generation(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn b2_4_pending_activation_waiter_blocks_demotion_and_releases_on_drop() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("b2-4-waiter-demotion-barrier.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = open_adaptive_test_writer(&path, &installed)?;
+        let WalV8DataBackend::Adaptive(adaptive) = &writer.io.data_backend else {
+            anyhow::bail!("expected Adaptive backend");
+        };
+
+        let WalV8ExecutionGuardAcquisition::MustWait(w1) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected MustWait for first waiter");
+        };
+        let WalV8ExecutionGuardAcquisition::MustWait(w2) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected MustWait for second waiter");
+        };
+        assert_eq!(adaptive.pending_activation_waiters_for_test(), 2);
+
+        assert_eq!(w1.wait()?, WalV8ExecutionGuardWaitOutcome::Activated);
+        assert_eq!(adaptive.pending_activation_waiters_for_test(), 1);
+        assert!(!writer.try_demote_parallel_to_solo_idle()?);
+        assert_eq!(adaptive.atomic_parallel_admission_generation(), Some(1));
+
+        // Dropping an unwaited waiter must release its count and unblock demotion.
+        drop(w2);
+        assert_eq!(adaptive.pending_activation_waiters_for_test(), 0);
+        assert!(writer.try_demote_parallel_to_solo_idle()?);
+        assert_eq!(adaptive.atomic_parallel_admission_generation(), None);
+        assert_eq!(adaptive.atomic_parallel_active_generation(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn b2_4_rebase_checks_coordinator_closed_and_never_reopens_admission() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("b2-4-rebase-closed.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = open_adaptive_test_writer(&path, &installed)?;
+        let WalV8DataBackend::Adaptive(adaptive) = &writer.io.data_backend else {
+            anyhow::bail!("expected Adaptive backend");
+        };
+
+        let WalV8ExecutionGuardAcquisition::MustWait(w1) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected MustWait on Gen 1 escalation");
+        };
+        assert_eq!(w1.wait()?, WalV8ExecutionGuardWaitOutcome::Activated);
+        assert!(writer.try_demote_parallel_to_solo_idle()?);
+
+        let WalV8ExecutionGuardAcquisition::MustWait(w2) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected MustWait on Gen 2 rebase escalation");
+        };
+        writer.coordinator.close();
+        assert_eq!(w2.wait()?, WalV8ExecutionGuardWaitOutcome::SegmentClosing);
+        assert_eq!(adaptive.atomic_parallel_admission_generation(), None);
+        assert_eq!(adaptive.atomic_parallel_active_generation(), None);
+        assert_eq!(adaptive.pending_activation_waiters_for_test(), 0);
         Ok(())
     }
 
