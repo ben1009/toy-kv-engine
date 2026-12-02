@@ -42100,6 +42100,326 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn b2_5_adaptive_bidirectional_transitions_across_segment_rotation() -> anyhow::Result<()> {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::{
+            WalV8AdaptiveLifecycleKind, WalV8DataBackendKind, with_v8_adaptive_for_test,
+        };
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(PitrOptions {
+                    repository: repository.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+
+        let mut expected = Vec::new();
+        let mut segment_ids = Vec::new();
+
+        // Exercise 3 segments (initial + 2 explicit PITR rotations), asserting the full
+        // SoloIdle -> Parallel Gen 1 -> SoloIdle -> SoloDirect -> Parallel Gen 2 -> Rotation
+        // lifecycle on every segment.
+        for seg_idx in 0..3usize {
+            let seg_memtable = engine.inner.state.load().memtable.clone();
+            segment_ids.push(seg_memtable.id());
+            assert_eq!(
+                seg_memtable
+                    .v8_effective_config_for_test()
+                    .expect("active V8 WAL")
+                    .data_backend,
+                WalV8DataBackendKind::Adaptive
+            );
+            assert_eq!(
+                seg_memtable.v8_adaptive_lifecycle_for_test(),
+                Some(WalV8AdaptiveLifecycleKind::SoloIdle)
+            );
+            assert_eq!(
+                seg_memtable.v8_adaptive_parallel_generation_for_test(),
+                None
+            );
+
+            let k_parallel = format!("rot-par-{seg_idx:02}").into_bytes();
+            let v_parallel = vec![b'p'; 512];
+            engine.write_batch(&[WriteBatchRecord::Put(
+                k_parallel.clone(),
+                v_parallel.clone(),
+            )])?;
+            expected.push((k_parallel, v_parallel));
+            assert_eq!(
+                seg_memtable.v8_adaptive_lifecycle_for_test(),
+                Some(WalV8AdaptiveLifecycleKind::Parallel)
+            );
+            assert_eq!(
+                seg_memtable.v8_adaptive_parallel_generation_for_test(),
+                Some(1)
+            );
+
+            assert!(seg_memtable.try_demote_v8_parallel_to_solo_idle_for_test()?);
+            assert_eq!(
+                seg_memtable.v8_adaptive_lifecycle_for_test(),
+                Some(WalV8AdaptiveLifecycleKind::SoloIdle)
+            );
+            assert_eq!(
+                seg_memtable.v8_adaptive_parallel_generation_for_test(),
+                None
+            );
+
+            let k_solo = format!("rot-solo-{seg_idx:02}").into_bytes();
+            let v_solo = vec![b's'; 512];
+            engine.put(&k_solo, &v_solo)?;
+            expected.push((k_solo, v_solo));
+            assert_eq!(
+                seg_memtable.v8_adaptive_lifecycle_for_test(),
+                Some(WalV8AdaptiveLifecycleKind::SoloIdle)
+            );
+            assert_eq!(
+                seg_memtable.v8_adaptive_parallel_generation_for_test(),
+                None
+            );
+
+            // Rebase back to Parallel Gen 2 on the same segment.
+            let k_rebase = format!("rot-reb-{seg_idx:02}").into_bytes();
+            let v_rebase = vec![b'r'; 512];
+            engine.write_batch(&[WriteBatchRecord::Put(k_rebase.clone(), v_rebase.clone())])?;
+            expected.push((k_rebase, v_rebase));
+            assert_eq!(
+                seg_memtable.v8_adaptive_lifecycle_for_test(),
+                Some(WalV8AdaptiveLifecycleKind::Parallel)
+            );
+            assert_eq!(
+                seg_memtable.v8_adaptive_parallel_generation_for_test(),
+                Some(2)
+            );
+            assert!(Arc::ptr_eq(
+                &engine.inner.state.load().memtable,
+                &seg_memtable
+            ));
+
+            if seg_idx < 2 {
+                assert!(matches!(
+                    engine.create_recovery_point()?,
+                    crate::pitr::api::RecoveryPointOutcome::Durable(_)
+                ));
+                let next_memtable = engine.inner.state.load().memtable.clone();
+                assert!(!Arc::ptr_eq(&seg_memtable, &next_memtable));
+            }
+        }
+
+        assert!(
+            segment_ids.windows(2).all(|w| w[1] > w[0]),
+            "expected strictly increasing memtable/segment IDs across 2 rotations: {segment_ids:?}"
+        );
+
+        engine.close()?;
+        drop(engine);
+
+        let reopened =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(error) if is_io_uring_unavailable_error(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+        for (k, v) in expected {
+            assert_eq!(reopened.get(&k)?.as_deref(), Some(v.as_slice()));
+        }
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn b2_5_adaptive_async_ttl_delete_and_range_delete_across_transitions() -> anyhow::Result<()> {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::{WalV8AdaptiveLifecycleKind, with_v8_adaptive_for_test};
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(PitrOptions {
+                    repository: repository.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let memtable = engine.inner.state.load().memtable.clone();
+
+        runtime.block_on(async {
+            // Phase 1: Initial Solo.
+            assert_eq!(
+                memtable.v8_adaptive_lifecycle_for_test(),
+                Some(WalV8AdaptiveLifecycleKind::SoloIdle)
+            );
+            engine.put_async(b"p1-put", b"v1").await?;
+            engine
+                .put_with_ttl_async(b"p1-ttl", b"vt1", std::time::Duration::from_secs(3600))
+                .await?;
+            engine.put_async(b"p1-del", b"vd1").await?;
+            engine.delete_async(b"p1-del").await?;
+            engine.put_async(b"p1-rng-a", b"vr1").await?;
+            engine.delete_range_async(b"p1-rng-a", b"p1-rng-z").await?;
+
+            // Phase 2: Escalate to Parallel Gen 1.
+            engine
+                .write_batch_async(&[
+                    WriteBatchRecord::Put(b"p2-batch".to_vec(), b"v2b".to_vec()),
+                    WriteBatchRecord::Put(b"p2-rng-a".to_vec(), b"vr2".to_vec()),
+                ])
+                .await?;
+            assert_eq!(
+                memtable.v8_adaptive_lifecycle_for_test(),
+                Some(WalV8AdaptiveLifecycleKind::Parallel)
+            );
+            engine
+                .put_with_ttl_async(b"p2-ttl", b"vt2", std::time::Duration::from_secs(3600))
+                .await?;
+            engine.delete_async(b"p1-put").await?;
+            engine.delete_range_async(b"p2-rng-a", b"p2-rng-z").await?;
+
+            // Phase 3: Demote to Solo.
+            assert!(memtable.try_demote_v8_parallel_to_solo_idle_for_test()?);
+            assert_eq!(
+                memtable.v8_adaptive_lifecycle_for_test(),
+                Some(WalV8AdaptiveLifecycleKind::SoloIdle)
+            );
+            engine.put_async(b"p3-put", b"v3").await?;
+            engine
+                .put_with_ttl_async(b"p3-ttl", b"vt3", std::time::Duration::from_secs(3600))
+                .await?;
+            engine.delete_async(b"p2-batch").await?;
+            engine.put_async(b"p3-rng-a", b"vr3").await?;
+            engine.delete_range_async(b"p3-rng-a", b"p3-rng-z").await?;
+
+            // Phase 4: Rebase to Parallel Gen 2.
+            engine
+                .write_batch_async(&[
+                    WriteBatchRecord::Put(b"p4-batch".to_vec(), b"v4b".to_vec()),
+                    WriteBatchRecord::Put(b"p4-rng-a".to_vec(), b"vr4".to_vec()),
+                ])
+                .await?;
+            assert_eq!(
+                memtable.v8_adaptive_lifecycle_for_test(),
+                Some(WalV8AdaptiveLifecycleKind::Parallel)
+            );
+            engine
+                .put_with_ttl_async(b"p4-ttl", b"vt4", std::time::Duration::from_secs(3600))
+                .await?;
+            engine.delete_async(b"p3-put").await?;
+            engine.delete_range_async(b"p4-rng-a", b"p4-rng-z").await?;
+            anyhow::Ok(())
+        })?;
+
+        engine.close()?;
+        drop(engine);
+
+        let reopened =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(error) if is_io_uring_unavailable_error(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+        assert_eq!(reopened.get(b"p1-put")?, None);
+        assert_eq!(reopened.get(b"p1-ttl")?.as_deref(), Some(b"vt1".as_slice()));
+        assert_eq!(reopened.get(b"p1-del")?, None);
+        assert_eq!(reopened.get(b"p1-rng-a")?, None);
+        assert_eq!(reopened.get(b"p2-batch")?, None);
+        assert_eq!(reopened.get(b"p2-ttl")?.as_deref(), Some(b"vt2".as_slice()));
+        assert_eq!(reopened.get(b"p2-rng-a")?, None);
+        assert_eq!(reopened.get(b"p3-put")?, None);
+        assert_eq!(reopened.get(b"p3-ttl")?.as_deref(), Some(b"vt3".as_slice()));
+        assert_eq!(reopened.get(b"p3-rng-a")?, None);
+        assert_eq!(
+            reopened.get(b"p4-batch")?.as_deref(),
+            Some(b"v4b".as_slice())
+        );
+        assert_eq!(reopened.get(b"p4-ttl")?.as_deref(), Some(b"vt4".as_slice()));
+        assert_eq!(reopened.get(b"p4-rng-a")?, None);
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn v8_adaptive_engine_second_point_writer_escalates_cleanly() -> anyhow::Result<()> {
         use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
         use crate::tests::harness::is_io_uring_unavailable_error;
@@ -42742,6 +43062,285 @@ mod tests {
         );
         assert!(reopened.get(b"uncommitted-parallel-0")?.is_none());
         assert!(reopened.get(b"uncommitted-parallel-1")?.is_none());
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_b2_5_parallel_demote_then_solo_crash_recovers() -> anyhow::Result<()> {
+        use crate::chaos::failpoint::{
+            PARALLEL_WAL_CRASH_MARKER_ENV, PARALLEL_WAL_CRASH_OCCURRENCE_ENV,
+            PARALLEL_WAL_CRASH_POINT_ENV,
+        };
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::with_v8_adaptive_for_test;
+
+        const CHILD_DIR_ENV: &str = "TOY_KV_B2_5_PARALLEL_DEMOTE_SOLO_CRASH_CHILD_DIR";
+        const TEST_NAME: &str =
+            "lsm_storage::tests::failpoint_b2_5_parallel_demote_then_solo_crash_recovers";
+
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        if let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) {
+            let child_dir = std::path::PathBuf::from(child_dir);
+            let database = child_dir.join("db");
+            let repository = child_dir.join("repository");
+            let skip_marker = child_dir.join("skip.marker");
+            let engine =
+                match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                    let engine = match KvEngine::open_with_wal_io_mode(
+                        &database,
+                        options.clone(),
+                        WalIoMode::Parallel,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(error) if is_io_uring_unavailable_error(&error) => {
+                            std::fs::write(&skip_marker, b"skip")?;
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    engine.enable_pitr(PitrOptions {
+                        repository: repository.clone(),
+                        config: PersistedPitrConfig {
+                            archive_interval: std::time::Duration::from_secs(3600),
+                            max_segment_bytes: 4 * 1024 * 1024,
+                            max_unarchived_bytes: 16 * 1024 * 1024,
+                            max_source_spool_bytes: 64 * 1024 * 1024,
+                        },
+                        runtime: PitrRuntimeOptions::default(),
+                    })?;
+                    Ok(Some(engine))
+                })? {
+                    Some(engine) => engine,
+                    None => return Ok(()),
+                };
+
+            // Occurrence 1: durable Parallel Gen 1 WriteBatch.
+            engine.write_batch(&[
+                WriteBatchRecord::Put(b"par-durable-0".to_vec(), b"vp0".to_vec()),
+                WriteBatchRecord::Put(b"par-durable-1".to_vec(), b"vp1".to_vec()),
+            ])?;
+            let memtable = engine.inner.state.load().memtable.clone();
+            assert!(memtable.try_demote_v8_parallel_to_solo_idle_for_test()?);
+            // Occurrence 2: SoloDirect Point write pauses after DATA pwrite before
+            // FRONTIER/fdatasync.
+            let _ = engine.put(b"uncommitted-solo", b"v-lost-solo");
+            return Ok(());
+        }
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let marker_path = directory.path().join("crash.marker");
+        let skip_marker = directory.path().join("skip.marker");
+
+        let exe = std::env::current_exe()?;
+        let mut child = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .arg("--nocapture")
+            .env(CHILD_DIR_ENV, directory.path())
+            .env(
+                PARALLEL_WAL_CRASH_POINT_ENV,
+                "wal_v8.parallel.after_data_write",
+            )
+            .env(PARALLEL_WAL_CRASH_OCCURRENCE_ENV, "2")
+            .env(PARALLEL_WAL_CRASH_MARKER_ENV, &marker_path)
+            .spawn()?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if marker_path.exists() {
+                break;
+            }
+            if let Some(status) = child.try_wait()? {
+                if status.success() && skip_marker.exists() {
+                    return Ok(());
+                }
+                anyhow::bail!("crash child exited unexpectedly before marker: {status}");
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("timed out waiting for parallel->demote->solo crash marker");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let reopened =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(error) if is_io_uring_unavailable_error(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+        assert_eq!(
+            reopened.get(b"par-durable-0")?.as_deref(),
+            Some(b"vp0".as_slice())
+        );
+        assert_eq!(
+            reopened.get(b"par-durable-1")?.as_deref(),
+            Some(b"vp1".as_slice())
+        );
+        assert!(reopened.get(b"uncommitted-solo")?.is_none());
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_b2_5_solo_rebase_then_parallel_crash_recovers() -> anyhow::Result<()> {
+        use crate::chaos::failpoint::{
+            PARALLEL_WAL_CRASH_MARKER_ENV, PARALLEL_WAL_CRASH_OCCURRENCE_ENV,
+            PARALLEL_WAL_CRASH_POINT_ENV,
+        };
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::with_v8_adaptive_for_test;
+
+        const CHILD_DIR_ENV: &str = "TOY_KV_B2_5_SOLO_REBASE_PARALLEL_CRASH_CHILD_DIR";
+        const TEST_NAME: &str =
+            "lsm_storage::tests::failpoint_b2_5_solo_rebase_then_parallel_crash_recovers";
+
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        if let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) {
+            let child_dir = std::path::PathBuf::from(child_dir);
+            let database = child_dir.join("db");
+            let repository = child_dir.join("repository");
+            let skip_marker = child_dir.join("skip.marker");
+            let engine =
+                match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                    let engine = match KvEngine::open_with_wal_io_mode(
+                        &database,
+                        options.clone(),
+                        WalIoMode::Parallel,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(error) if is_io_uring_unavailable_error(&error) => {
+                            std::fs::write(&skip_marker, b"skip")?;
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    engine.enable_pitr(PitrOptions {
+                        repository: repository.clone(),
+                        config: PersistedPitrConfig {
+                            archive_interval: std::time::Duration::from_secs(3600),
+                            max_segment_bytes: 4 * 1024 * 1024,
+                            max_unarchived_bytes: 16 * 1024 * 1024,
+                            max_source_spool_bytes: 64 * 1024 * 1024,
+                        },
+                        runtime: PitrRuntimeOptions::default(),
+                    })?;
+                    Ok(Some(engine))
+                })? {
+                    Some(engine) => engine,
+                    None => return Ok(()),
+                };
+
+            // Occurrence 1: durable Parallel Gen 1 WriteBatch, then demote to SoloIdle.
+            engine.write_batch(&[WriteBatchRecord::Put(b"gen1-par".to_vec(), b"vg1".to_vec())])?;
+            let memtable = engine.inner.state.load().memtable.clone();
+            assert!(memtable.try_demote_v8_parallel_to_solo_idle_for_test()?);
+            // Occurrence 2: durable SoloDirect Point write.
+            engine.put(b"solo-durable", b"v-solo")?;
+            // Occurrence 3: Rebase to Parallel Gen 2 and pause after DATA write before
+            // FRONTIER/fdatasync.
+            let _ = engine.write_batch(&[
+                WriteBatchRecord::Put(b"uncommitted-gen2-0".to_vec(), b"v-lost-0".to_vec()),
+                WriteBatchRecord::Put(b"uncommitted-gen2-1".to_vec(), b"v-lost-1".to_vec()),
+            ]);
+            return Ok(());
+        }
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let marker_path = directory.path().join("crash.marker");
+        let skip_marker = directory.path().join("skip.marker");
+
+        let exe = std::env::current_exe()?;
+        let mut child = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .arg("--nocapture")
+            .env(CHILD_DIR_ENV, directory.path())
+            .env(
+                PARALLEL_WAL_CRASH_POINT_ENV,
+                "wal_v8.parallel.after_data_write",
+            )
+            .env(PARALLEL_WAL_CRASH_OCCURRENCE_ENV, "3")
+            .env(PARALLEL_WAL_CRASH_MARKER_ENV, &marker_path)
+            .spawn()?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if marker_path.exists() {
+                break;
+            }
+            if let Some(status) = child.try_wait()? {
+                if status.success() && skip_marker.exists() {
+                    return Ok(());
+                }
+                anyhow::bail!("crash child exited unexpectedly before marker: {status}");
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("timed out waiting for solo->rebase->parallel crash marker");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let reopened =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(error) if is_io_uring_unavailable_error(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+        assert_eq!(
+            reopened.get(b"gen1-par")?.as_deref(),
+            Some(b"vg1".as_slice())
+        );
+        assert_eq!(
+            reopened.get(b"solo-durable")?.as_deref(),
+            Some(b"v-solo".as_slice())
+        );
+        assert!(reopened.get(b"uncommitted-gen2-0")?.is_none());
+        assert!(reopened.get(b"uncommitted-gen2-1")?.is_none());
         reopened.close()?;
         Ok(())
     }

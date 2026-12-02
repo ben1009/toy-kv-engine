@@ -2838,6 +2838,21 @@ impl Wal {
             .and_then(v8::leader::WalV8ParallelWriter::adaptive_lifecycle_kind_for_test)
     }
 
+    #[cfg(test)]
+    pub(crate) fn try_demote_v8_parallel_to_solo_idle_for_test(&self) -> Result<bool> {
+        self.v8_parallel.as_ref().map_or(
+            Ok(false),
+            v8::leader::WalV8ParallelWriter::try_demote_parallel_to_solo_idle,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v8_adaptive_parallel_generation_for_test(&self) -> Option<u64> {
+        self.v8_parallel
+            .as_ref()
+            .and_then(v8::leader::WalV8ParallelWriter::adaptive_parallel_generation_for_test)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn admit_v8_prepared_parallel_point_batch<'a>(
         &self,

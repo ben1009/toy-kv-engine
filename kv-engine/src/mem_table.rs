@@ -5046,6 +5046,20 @@ impl MemTable {
             .and_then(Wal::v8_adaptive_lifecycle_for_test)
     }
 
+    #[cfg(test)]
+    pub(crate) fn try_demote_v8_parallel_to_solo_idle_for_test(&self) -> Result<bool> {
+        self.wal
+            .as_ref()
+            .map_or(Ok(false), Wal::try_demote_v8_parallel_to_solo_idle_for_test)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v8_adaptive_parallel_generation_for_test(&self) -> Option<u64> {
+        self.wal
+            .as_ref()
+            .and_then(Wal::v8_adaptive_parallel_generation_for_test)
+    }
+
     pub(crate) fn uses_pitr_batch_wal(&self) -> bool {
         self.wal_v7_source || self.wal_v8_source || self.wal.as_ref().is_some_and(Wal::is_pitr)
     }
