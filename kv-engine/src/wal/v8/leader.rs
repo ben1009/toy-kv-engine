@@ -4507,6 +4507,28 @@ impl AdaptiveDataBackend {
         }
     }
 
+    fn try_clear_parallel_active_when_zero(&self) -> bool {
+        let mut word = self.atomic_parallel_state.load(Ordering::Acquire);
+        loop {
+            if (word & ADAPTIVE_ACTIVE_WRITERS_MASK) != 0 {
+                return false;
+            }
+            let next = word
+                & !(ADAPTIVE_ADMISSION_OPEN_BIT
+                    | ADAPTIVE_PARALLEL_ACTIVE_BIT
+                    | ADAPTIVE_NOTIFY_ON_ZERO_BIT);
+            match self.atomic_parallel_state.compare_exchange_weak(
+                word,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => word = actual,
+            }
+        }
+    }
+
     fn try_finish_activation_locked(&self, state: &mut AdaptiveBackendState) {
         let AdaptiveLifecycle::DrainingToParallel {
             active_token,
@@ -5113,17 +5135,19 @@ impl AdaptiveDataBackend {
         Self::begin_close_locked(&mut state.lifecycle);
         self.close_atomic_admission_and_request_notify_on_zero();
         self.cv.notify_all();
-        while matches!(
-            state.lifecycle,
-            AdaptiveLifecycle::ClosingSolo { .. } | AdaptiveLifecycle::PoisonedSolo { .. }
-        ) || self.active_parallel_writers() > 0
-        {
-            self.cv.wait(&mut state);
+        loop {
+            while matches!(
+                state.lifecycle,
+                AdaptiveLifecycle::ClosingSolo { .. } | AdaptiveLifecycle::PoisonedSolo { .. }
+            ) || self.active_parallel_writers() > 0
+            {
+                self.cv.wait(&mut state);
+            }
+            if self.try_clear_parallel_active_when_zero() {
+                break;
+            }
+            self.close_atomic_admission_and_request_notify_on_zero();
         }
-        self.atomic_parallel_state.fetch_and(
-            !(ADAPTIVE_PARALLEL_ACTIVE_BIT | ADAPTIVE_NOTIFY_ON_ZERO_BIT),
-            Ordering::AcqRel,
-        );
     }
 
     fn poison(&self) {
@@ -10518,31 +10542,7 @@ impl WalV8ParallelWriter {
         if ticket_end == 0 || self.coordinator.durable_ticket_end() >= ticket_end {
             return Ok(());
         }
-        match &self.io.data_backend {
-            WalV8DataBackend::SoloDirect { ownership, .. } => self
-                .wait_for_solo_target_durable(ticket_end, || ownership.wait_for_idle_or_poisoned()),
-            WalV8DataBackend::Worker { generation, .. } => self
-                .advance_frontier_through_with_context(
-                    ticket_end - 1,
-                    WalV8DurabilityContext::Parallel {
-                        generation: generation.load(Ordering::Acquire),
-                    },
-                ),
-            WalV8DataBackend::Adaptive(adaptive) => {
-                if let Some(parallel_gen) = adaptive.atomic_parallel_active_generation() {
-                    self.advance_frontier_through_with_context(
-                        ticket_end - 1,
-                        WalV8DurabilityContext::Parallel {
-                            generation: parallel_gen,
-                        },
-                    )
-                } else {
-                    self.wait_for_solo_target_durable(ticket_end, || {
-                        adaptive.wait_for_solo_idle_or_poisoned()
-                    })
-                }
-            }
-        }
+        self.advance_frontier_through(ticket_end - 1)
     }
 
     pub(crate) fn wait_durable(&self, ticket: u64) -> Result<()> {
@@ -17285,7 +17285,7 @@ mod tests {
         writer.close_solo_writer();
         assert_eq!(adaptive.atomic_parallel_active_generation(), Some(1));
         // Phase 2: external sync advances durability via Parallel (not Solo).
-        writer.wait_durable(ticket)?;
+        writer.sync()?;
         assert_eq!(writer.coordinator.durable_ticket_end(), 1);
         assert_eq!(adaptive.active_parallel_writers_for_test(), 0);
         // Phase 3: clear Parallel active bit and shut down.
@@ -17305,6 +17305,62 @@ mod tests {
         assert_eq!(recovered.next_ticket, 1);
         assert_eq!(recovered.replay_tickets.len(), 1);
         assert_eq!(recovered.frontier.last_commit_ts, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn b2_1_finish_close_cas_blocks_while_durability_lease_held_and_rejects_after() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("b2-1-finish-close-cas.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = Arc::new(open_adaptive_test_writer(&path, &installed)?);
+        let WalV8DataBackend::Adaptive(adaptive) = &writer.io.data_backend else {
+            anyhow::bail!("expected Adaptive backend");
+        };
+
+        let WalV8ExecutionGuardAcquisition::MustWait(waiter) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected MustWait on initial Batch escalation");
+        };
+        assert_eq!(waiter.wait()?, WalV8ExecutionGuardWaitOutcome::Activated);
+
+        // Phase 1 close drains active writers while leaving Parallel active for durability.
+        writer.close_solo_writer();
+        assert_eq!(adaptive.atomic_parallel_active_generation(), Some(1));
+
+        // Simulate an in-flight ExternalSync/close sync holding a durability lease.
+        let durability_lease = adaptive
+            .try_acquire_parallel_durability_lease(&writer.io.data_backend)
+            .context("expected durability lease while Parallel active")?;
+        assert_eq!(adaptive.active_parallel_writers_for_test(), 1);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let close_barrier = Arc::clone(&barrier);
+        let close_writer = Arc::clone(&writer);
+        let close_handle = thread::spawn(move || {
+            close_barrier.wait();
+            close_writer.finish_close_parallel_backend();
+        });
+        barrier.wait();
+        thread::sleep(Duration::from_millis(20));
+        assert!(
+            !close_handle.is_finished(),
+            "finish_close_parallel_backend must wait while durability lease is held"
+        );
+
+        drop(durability_lease);
+        close_handle.join().expect("finish close thread panicked");
+        assert_eq!(adaptive.active_parallel_writers_for_test(), 0);
+        assert_eq!(adaptive.atomic_parallel_active_generation(), None);
+        assert!(
+            adaptive
+                .try_acquire_parallel_durability_lease(&writer.io.data_backend)
+                .is_none(),
+            "durability lease must be rejected after finish_close_parallel_backend"
+        );
         Ok(())
     }
 

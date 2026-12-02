@@ -41994,6 +41994,112 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn b2_1_adaptive_engine_all_write_paths_close_and_reopen() -> anyhow::Result<()> {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::{WalV8DataBackendKind, with_v8_adaptive_for_test};
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(PitrOptions {
+                    repository: repository.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+
+        let memtable = engine.inner.state.load().memtable.clone();
+        assert_eq!(
+            memtable
+                .v8_effective_config_for_test()
+                .expect("active V8 WAL exposes effective config")
+                .data_backend,
+            WalV8DataBackendKind::Adaptive
+        );
+
+        engine.put(b"k-put", b"v-put")?;
+        engine.put_with_ttl(b"k-ttl", b"v-ttl", std::time::Duration::from_secs(3600))?;
+        engine.put(b"k-del", b"v-del")?;
+        engine.delete(b"k-del")?;
+        engine.write_batch(&[
+            WriteBatchRecord::Put(b"k-batch-keep".to_vec(), b"v-keep".to_vec()),
+            WriteBatchRecord::Put(b"k-batch-del".to_vec(), b"v-del".to_vec()),
+            WriteBatchRecord::Put(b"k-range-a".to_vec(), b"v-ra".to_vec()),
+            WriteBatchRecord::Put(b"k-range-b".to_vec(), b"v-rb".to_vec()),
+        ])?;
+        // Delete-only write_batch path.
+        engine.write_batch(&[WriteBatchRecord::Del(b"k-batch-del".to_vec())])?;
+        // Range tombstone path.
+        engine.delete_range(b"k-range-a", b"k-range-c")?;
+
+        engine.close()?;
+        drop(engine);
+
+        let reopened =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(error) if is_io_uring_unavailable_error(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+        assert_eq!(
+            reopened.get(b"k-put")?.as_deref(),
+            Some(b"v-put".as_slice())
+        );
+        assert_eq!(
+            reopened.get(b"k-ttl")?.as_deref(),
+            Some(b"v-ttl".as_slice())
+        );
+        assert_eq!(reopened.get(b"k-del")?, None);
+        assert_eq!(
+            reopened.get(b"k-batch-keep")?.as_deref(),
+            Some(b"v-keep".as_slice())
+        );
+        assert_eq!(reopened.get(b"k-batch-del")?, None);
+        assert_eq!(reopened.get(b"k-range-a")?, None);
+        assert_eq!(reopened.get(b"k-range-b")?, None);
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn v8_adaptive_engine_second_point_writer_escalates_cleanly() -> anyhow::Result<()> {
         use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
         use crate::tests::harness::is_io_uring_unavailable_error;
