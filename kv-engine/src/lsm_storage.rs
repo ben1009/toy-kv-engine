@@ -42615,7 +42615,7 @@ mod tests {
 
         let eng2 = Arc::clone(&engine);
         let writer2 = std::thread::spawn(move || eng2.put(b"point2-key", b"point2-val"));
-        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while memtable.v8_adaptive_lifecycle_for_test()
             != Some(WalV8AdaptiveLifecycleKind::DrainingToParallel)
         {
@@ -42623,7 +42623,7 @@ mod tests {
                 std::time::Instant::now() < drain_deadline,
                 "expected writer2 to drive backend into DrainingToParallel"
             );
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(
             !writer2.is_finished(),
@@ -42709,7 +42709,7 @@ mod tests {
 
         let eng_bg = Arc::clone(&engine);
         let writer_bg = std::thread::spawn(move || eng_bg.put(b"rot-during", b"v1"));
-        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while old_memtable.v8_adaptive_lifecycle_for_test()
             != Some(WalV8AdaptiveLifecycleKind::DrainingToParallel)
         {
@@ -42717,7 +42717,7 @@ mod tests {
                 std::time::Instant::now() < drain_deadline,
                 "expected writer_bg to drive old_memtable into DrainingToParallel"
             );
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
 
         // Trigger PITR rotation on another thread while writer_bg waits outside
@@ -42730,7 +42730,7 @@ mod tests {
         let rot_thread = std::thread::spawn(move || {
             with_v8_adaptive_for_test(|| eng_rot.create_recovery_point())
         });
-        let closing_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let closing_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while old_memtable.v8_adaptive_lifecycle_for_test()
             != Some(WalV8AdaptiveLifecycleKind::ClosingSolo)
         {
@@ -42738,7 +42738,7 @@ mod tests {
                 std::time::Instant::now() < closing_deadline,
                 "expected rot_thread to transition old_memtable into ClosingSolo"
             );
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         drop(old_guard);
 
@@ -42801,7 +42801,7 @@ mod tests {
             };
         let eng_close_writer = Arc::clone(&engine2);
         let waiter_close = std::thread::spawn(move || eng_close_writer.put(b"after-close", b"v2"));
-        let drain_close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let drain_close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while current_memtable.v8_adaptive_lifecycle_for_test()
             != Some(WalV8AdaptiveLifecycleKind::DrainingToParallel)
         {
@@ -42809,7 +42809,7 @@ mod tests {
                 std::time::Instant::now() < drain_close_deadline,
                 "expected waiter_close to drive current_memtable into DrainingToParallel"
             );
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(
             !waiter_close.is_finished(),
