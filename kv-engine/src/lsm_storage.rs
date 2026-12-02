@@ -42420,6 +42420,132 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn b3_adaptive_engine_phase_change_auto_demotes_and_re_escalates() -> anyhow::Result<()> {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::{WalV8AdaptiveLifecycleKind, with_v8_adaptive_for_test};
+
+        let parent =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let parent = parent.canonicalize()?;
+        let directory = tempfile::tempdir_in(parent)?;
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(PitrOptions {
+                    repository: repository.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+
+        let memtable = engine.inner.state.load().memtable.clone();
+
+        // Phase 1: Initial SoloIdle.
+        assert_eq!(
+            memtable.v8_adaptive_lifecycle_for_test(),
+            Some(WalV8AdaptiveLifecycleKind::SoloIdle)
+        );
+        engine.put(b"p1", b"v1")?;
+        assert_eq!(
+            memtable.v8_adaptive_lifecycle_for_test(),
+            Some(WalV8AdaptiveLifecycleKind::SoloIdle)
+        );
+
+        // Phase 2: Batch write escalates to Parallel Gen 1.
+        engine.write_batch(&[WriteBatchRecord::Put(b"p2".to_vec(), b"v2".to_vec())])?;
+        assert_eq!(
+            memtable.v8_adaptive_lifecycle_for_test(),
+            Some(WalV8AdaptiveLifecycleKind::Parallel)
+        );
+        assert_eq!(memtable.v8_adaptive_parallel_generation_for_test(), Some(1));
+
+        // Phase 3: Sustained single-writer puts (>= 64 puts after > 50ms cooldown) auto-demote to
+        // SoloIdle without manual demotion calls.
+        std::thread::sleep(std::time::Duration::from_millis(55));
+        for idx in 0..64u32 {
+            let key = format!("p3-{idx:02}").into_bytes();
+            let val = format!("v3-{idx:02}").into_bytes();
+            engine.put(&key, &val)?;
+        }
+        assert_eq!(
+            memtable.v8_adaptive_lifecycle_for_test(),
+            Some(WalV8AdaptiveLifecycleKind::SoloIdle)
+        );
+        assert_eq!(memtable.v8_adaptive_parallel_generation_for_test(), None);
+
+        // Phase 4: Subsequent put stays in SoloIdle.
+        engine.put(b"p4", b"v4")?;
+        assert_eq!(
+            memtable.v8_adaptive_lifecycle_for_test(),
+            Some(WalV8AdaptiveLifecycleKind::SoloIdle)
+        );
+        assert_eq!(memtable.v8_adaptive_parallel_generation_for_test(), None);
+
+        // Phase 5: Second Batch write rebases to Parallel Gen 2.
+        engine.write_batch(&[WriteBatchRecord::Put(b"p5".to_vec(), b"v5".to_vec())])?;
+        assert_eq!(
+            memtable.v8_adaptive_lifecycle_for_test(),
+            Some(WalV8AdaptiveLifecycleKind::Parallel)
+        );
+        assert_eq!(memtable.v8_adaptive_parallel_generation_for_test(), Some(2));
+
+        engine.close()?;
+        drop(engine);
+
+        let reopened =
+            match with_v8_adaptive_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Ok(Some(engine)),
+                    Err(error) if is_io_uring_unavailable_error(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })? {
+                Some(engine) => engine,
+                None => return Ok(()),
+            };
+        assert_eq!(reopened.get(b"p1")?.as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(reopened.get(b"p2")?.as_deref(), Some(b"v2".as_slice()));
+        for idx in 0..64u32 {
+            let key = format!("p3-{idx:02}").into_bytes();
+            let val = format!("v3-{idx:02}").into_bytes();
+            assert_eq!(reopened.get(&key)?.as_deref(), Some(val.as_slice()));
+        }
+        assert_eq!(reopened.get(b"p4")?.as_deref(), Some(b"v4".as_slice()));
+        assert_eq!(reopened.get(b"p5")?.as_deref(), Some(b"v5".as_slice()));
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn v8_adaptive_engine_second_point_writer_escalates_cleanly() -> anyhow::Result<()> {
         use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
         use crate::tests::harness::is_io_uring_unavailable_error;
