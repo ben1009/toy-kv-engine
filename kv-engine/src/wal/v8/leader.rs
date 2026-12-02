@@ -4295,6 +4295,15 @@ const ADAPTIVE_GENERATION_SHIFT: u32 = 32;
 const ADAPTIVE_GENERATION_MASK: u64 = (1 << 29) - 1;
 const ADAPTIVE_ACTIVE_WRITERS_MASK: u64 = (1 << 32) - 1;
 
+enum AdaptiveExternalSyncAction<'a> {
+    DriveParallel(ParallelWriterLease<'a>),
+    RetryAfterWait,
+    SoloIdleCheckDurable,
+}
+
+#[cfg(test)]
+type AdaptiveTestHook = Arc<dyn Fn() + Send + Sync>;
+
 struct AdaptiveDataBackend {
     data_file: File,
     state: Mutex<AdaptiveBackendState>,
@@ -4308,6 +4317,10 @@ struct AdaptiveDataBackend {
     worker_progress: std::sync::OnceLock<Arc<crate::wal::parallel_worker::WalSyncProgress>>,
     #[cfg(feature = "bench")]
     profile: arc_swap::ArcSwapOption<crate::mem_table::WriteProfile>,
+    #[cfg(test)]
+    demote_after_clear_hook: Mutex<Option<AdaptiveTestHook>>,
+    #[cfg(test)]
+    external_sync_slow_path_hook: Mutex<Option<AdaptiveTestHook>>,
 }
 
 impl AdaptiveDataBackend {
@@ -4359,6 +4372,10 @@ impl AdaptiveDataBackend {
             worker_progress: std::sync::OnceLock::new(),
             #[cfg(feature = "bench")]
             profile: arc_swap::ArcSwapOption::empty(),
+            #[cfg(test)]
+            demote_after_clear_hook: Mutex::new(None),
+            #[cfg(test)]
+            external_sync_slow_path_hook: Mutex::new(None),
         })
     }
 
@@ -5164,31 +5181,58 @@ impl AdaptiveDataBackend {
         self.cv.notify_all();
     }
 
-    fn wait_for_solo_idle_or_poisoned(&self) -> Result<()> {
-        let mut state = self.state.lock();
-        while matches!(
-            &state.lifecycle,
-            AdaptiveLifecycle::SoloActive { .. }
-                | AdaptiveLifecycle::ClosingSolo { .. }
-                | AdaptiveLifecycle::PoisonedSolo { .. }
-                | AdaptiveLifecycle::DrainingToParallel {
-                    activation: ParallelActivation {
-                        solo_drained: false,
-                        ..
-                    },
-                    ..
-                }
-        ) {
-            self.cv.wait(&mut state);
+    fn resolve_external_sync_slow_path<'a>(
+        &'a self,
+        backend: &'a WalV8DataBackend,
+    ) -> Result<AdaptiveExternalSyncAction<'a>> {
+        #[cfg(test)]
+        if let Some(hook) = self.external_sync_slow_path_hook.lock().clone() {
+            hook();
         }
-        ensure!(
-            !matches!(
-                state.lifecycle,
-                AdaptiveLifecycle::Poisoned | AdaptiveLifecycle::PoisonedSolo { .. }
-            ),
-            "Adaptive DATA WAL is poisoned"
-        );
-        Ok(())
+        let mut state = self.state.lock();
+        if self.worker_spec.coordinator.is_poisoned() {
+            Self::poison_locked(&mut state.lifecycle);
+            self.close_atomic_admission_gate();
+            self.cv.notify_all();
+            anyhow::bail!("Adaptive DATA WAL is poisoned");
+        }
+        match &state.lifecycle {
+            AdaptiveLifecycle::Poisoned | AdaptiveLifecycle::PoisonedSolo { .. } => {
+                anyhow::bail!("Adaptive DATA WAL is poisoned")
+            }
+            AdaptiveLifecycle::Parallel { .. } => {
+                if let Some(lease) = self.try_acquire_parallel_durability_lease(backend) {
+                    Ok(AdaptiveExternalSyncAction::DriveParallel(lease))
+                } else {
+                    Ok(AdaptiveExternalSyncAction::RetryAfterWait)
+                }
+            }
+            AdaptiveLifecycle::Closing => {
+                if let Some(lease) = self.try_acquire_parallel_durability_lease(backend) {
+                    Ok(AdaptiveExternalSyncAction::DriveParallel(lease))
+                } else {
+                    Ok(AdaptiveExternalSyncAction::SoloIdleCheckDurable)
+                }
+            }
+            AdaptiveLifecycle::SoloActive { .. } | AdaptiveLifecycle::ClosingSolo { .. } => {
+                self.cv.wait(&mut state);
+                Ok(AdaptiveExternalSyncAction::RetryAfterWait)
+            }
+            AdaptiveLifecycle::DrainingToParallel {
+                activation,
+                init_error,
+                ..
+            } => {
+                if activation.solo_drained
+                    && let Some(err) = init_error
+                {
+                    anyhow::bail!("{err}")
+                }
+                self.cv.wait(&mut state);
+                Ok(AdaptiveExternalSyncAction::RetryAfterWait)
+            }
+            AdaptiveLifecycle::SoloIdle => Ok(AdaptiveExternalSyncAction::SoloIdleCheckDurable),
+        }
     }
 
     fn try_demote_to_solo_idle(&self, is_io_quiescent: impl FnOnce() -> bool) -> Result<bool> {
@@ -5210,10 +5254,25 @@ impl AdaptiveDataBackend {
         if !self.try_clear_parallel_active_when_zero() {
             return Ok(false);
         }
+        #[cfg(test)]
+        if let Some(hook) = self.demote_after_clear_hook.lock().clone() {
+            hook();
+        }
         let quiescent = self.worker_spec.coordinator.is_quiescent_for_demotion()
             && self.direct_completions.get().is_none_or(|rx| rx.is_empty())
             && self.client.get().is_none_or(|client| client.is_quiescent())
             && is_io_quiescent();
+        if self.worker_spec.coordinator.is_poisoned() {
+            Self::poison_locked(&mut state.lifecycle);
+            self.close_atomic_admission_gate();
+            self.cv.notify_all();
+            anyhow::bail!("Adaptive DATA WAL is poisoned");
+        }
+        if self.worker_spec.coordinator.is_closed() {
+            Self::begin_close_locked(&mut state.lifecycle);
+            self.cv.notify_all();
+            return Ok(false);
+        }
         if !quiescent {
             self.atomic_parallel_state.store(
                 Self::encode_parallel_state(true, true, false, generation, 0),
@@ -9539,25 +9598,44 @@ impl WalV8ParallelWriter {
                 let ticket_end = ticket
                     .checked_add(1)
                     .context("v8 Parallel durable ticket end overflows")?;
-                if self.coordinator.durable_ticket_end() >= ticket_end {
-                    ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
-                    return Ok(());
-                }
-                if let Some(durability_lease) =
-                    adaptive.try_acquire_parallel_durability_lease(&self.io.data_backend)
-                {
-                    let result = self.advance_frontier_through_with_context(
-                        ticket,
-                        WalV8DurabilityContext::Parallel {
-                            generation: durability_lease.generation,
-                        },
-                    );
-                    drop(durability_lease);
-                    result
-                } else {
-                    self.wait_for_solo_target_durable(ticket_end, || {
-                        adaptive.wait_for_solo_idle_or_poisoned()
-                    })
+                loop {
+                    if self.coordinator.durable_ticket_end() >= ticket_end {
+                        ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+                        return Ok(());
+                    }
+                    if let Some(durability_lease) =
+                        adaptive.try_acquire_parallel_durability_lease(&self.io.data_backend)
+                    {
+                        let result = self.advance_frontier_through_with_context(
+                            ticket,
+                            WalV8DurabilityContext::Parallel {
+                                generation: durability_lease.generation,
+                            },
+                        );
+                        drop(durability_lease);
+                        return result;
+                    }
+                    match adaptive.resolve_external_sync_slow_path(&self.io.data_backend)? {
+                        AdaptiveExternalSyncAction::DriveParallel(durability_lease) => {
+                            let result = self.advance_frontier_through_with_context(
+                                ticket,
+                                WalV8DurabilityContext::Parallel {
+                                    generation: durability_lease.generation,
+                                },
+                            );
+                            drop(durability_lease);
+                            return result;
+                        }
+                        AdaptiveExternalSyncAction::RetryAfterWait => continue,
+                        AdaptiveExternalSyncAction::SoloIdleCheckDurable => {
+                            ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+                            ensure!(
+                                self.coordinator.durable_ticket_end() >= ticket_end,
+                                "Solo DATA owner exited before making admitted ticket range ..{ticket_end} durable"
+                            );
+                            return Ok(());
+                        }
+                    }
                 }
             }
         }
@@ -17616,6 +17694,197 @@ mod tests {
             assert!(writer.try_demote_parallel_to_solo_idle().is_err());
             assert_eq!(adaptive.lifecycle_for_test(), AdaptiveLifecycle::Poisoned);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn b2_3_demotion_rollback_vs_external_sync_completes_durability() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("b2-3-rollback-vs-sync.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = Arc::new(open_adaptive_test_writer(&path, &installed)?);
+        let WalV8DataBackend::Adaptive(adaptive) = &writer.io.data_backend else {
+            anyhow::bail!("expected Adaptive backend");
+        };
+
+        let WalV8ExecutionGuardAcquisition::MustWait(waiter) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected MustWait on initial Batch escalation");
+        };
+        assert_eq!(waiter.wait()?, WalV8ExecutionGuardWaitOutcome::Activated);
+
+        // Admit a real batch and drop the guard before durability so demotion will roll back.
+        let WalV8ExecutionGuardAcquisition::Acquired(mut guard) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected Acquired Batch guard");
+        };
+        let b1 = batch(10);
+        let p1 = writer.preflight_batch(&b1, LIVE_WAL_V5_LIMITS)?;
+        let job1 = writer.admit_prepared_batch_with_guard(
+            p1,
+            b1.commit_ts,
+            b1.recorded_at,
+            Some(&mut guard),
+        )?;
+        job1.finish()?;
+        drop(guard);
+
+        let (cleared_tx, cleared_rx) = crossbeam_channel::bounded::<()>(1);
+        let (resume_tx, resume_rx) = crossbeam_channel::bounded::<()>(1);
+        *adaptive.demote_after_clear_hook.lock() = Some(Arc::new(move || {
+            let _ = cleared_tx.send(());
+            let _ = resume_rx.recv();
+        }));
+
+        let (entered_slow_tx, entered_slow_rx) = crossbeam_channel::bounded::<()>(1);
+        *adaptive.external_sync_slow_path_hook.lock() = Some(Arc::new(move || {
+            let _ = entered_slow_tx.send(());
+        }));
+
+        let demote_writer = Arc::clone(&writer);
+        let demote_handle = thread::spawn(move || demote_writer.try_demote_parallel_to_solo_idle());
+        cleared_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("timed out waiting for demotion to clear Parallel active bit")?;
+        assert_eq!(adaptive.atomic_parallel_active_generation(), None);
+
+        let sync_writer = Arc::clone(&writer);
+        let sync_handle = thread::spawn(move || sync_writer.sync());
+        entered_slow_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("timed out waiting for ExternalSync to enter slow path")?;
+
+        // Resume demotion: it will fail quiescence, roll back Parallel, and unblock ExternalSync.
+        let _ = resume_tx.send(());
+        assert!(!demote_handle.join().expect("demote thread panicked")?);
+        sync_handle.join().expect("sync thread panicked")?;
+
+        assert_eq!(writer.coordinator.durable_ticket_end(), 1);
+        assert_eq!(adaptive.atomic_parallel_admission_generation(), Some(1));
+        assert_eq!(
+            adaptive.lifecycle_for_test(),
+            AdaptiveLifecycle::Parallel { generation: 1 }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn b2_3_demotion_vs_new_writer_mutual_exclusion() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("b2-3-vs-new-writer.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = Arc::new(open_adaptive_test_writer(&path, &installed)?);
+        let WalV8DataBackend::Adaptive(adaptive) = &writer.io.data_backend else {
+            anyhow::bail!("expected Adaptive backend");
+        };
+
+        let WalV8ExecutionGuardAcquisition::MustWait(waiter) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected MustWait on initial Batch escalation");
+        };
+        assert_eq!(waiter.wait()?, WalV8ExecutionGuardWaitOutcome::Activated);
+
+        let (cleared_tx, cleared_rx) = crossbeam_channel::bounded::<()>(1);
+        let (resume_tx, resume_rx) = crossbeam_channel::bounded::<()>(1);
+        *adaptive.demote_after_clear_hook.lock() = Some(Arc::new(move || {
+            let _ = cleared_tx.send(());
+            let _ = resume_rx.recv();
+        }));
+
+        let demote_writer = Arc::clone(&writer);
+        let demote_handle = thread::spawn(move || demote_writer.try_demote_parallel_to_solo_idle());
+        cleared_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("timed out waiting for demotion to clear Parallel active bit")?;
+
+        // Fast-path Parallel lease acquisition must be closed while demotion cleared the bit.
+        assert!(
+            adaptive
+                .try_acquire_parallel_lease_fast(&writer.io.data_backend)
+                .is_none()
+        );
+
+        let (started_tx, started_rx) = crossbeam_channel::bounded::<()>(1);
+        let writer_handle_ref = Arc::clone(&writer);
+        let writer_handle = thread::spawn(move || -> Result<WalV8ExecutionMode> {
+            let _ = started_tx.send(());
+            match writer_handle_ref.try_acquire_execution_guard(WalV8WriteClass::Point)? {
+                WalV8ExecutionGuardAcquisition::Acquired(guard) => Ok(guard.mode()),
+                WalV8ExecutionGuardAcquisition::MustWait(_) => {
+                    anyhow::bail!("expected Acquired Solo guard after demotion")
+                }
+            }
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("timed out waiting for new Point writer to start")?;
+
+        let _ = resume_tx.send(());
+        assert!(demote_handle.join().expect("demote thread panicked")?);
+        let acquired_mode = writer_handle.join().expect("writer thread panicked")?;
+        assert_eq!(acquired_mode, WalV8ExecutionMode::SoloDirect);
+        assert_eq!(adaptive.lifecycle_for_test(), AdaptiveLifecycle::SoloIdle);
+        Ok(())
+    }
+
+    #[test]
+    fn b2_3_demotion_vs_coordinator_poison_never_reopens_admission() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("b2-3-vs-poison.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = Arc::new(open_adaptive_test_writer(&path, &installed)?);
+        let WalV8DataBackend::Adaptive(adaptive) = &writer.io.data_backend else {
+            anyhow::bail!("expected Adaptive backend");
+        };
+
+        let WalV8ExecutionGuardAcquisition::MustWait(waiter) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected MustWait on initial Batch escalation");
+        };
+        assert_eq!(waiter.wait()?, WalV8ExecutionGuardWaitOutcome::Activated);
+
+        // Admit an undurable batch so demotion would normally roll back to Parallel.
+        let WalV8ExecutionGuardAcquisition::Acquired(mut guard) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected Acquired Batch guard");
+        };
+        let b1 = batch(10);
+        let p1 = writer.preflight_batch(&b1, LIVE_WAL_V5_LIMITS)?;
+        let job1 = writer.admit_prepared_batch_with_guard(
+            p1,
+            b1.commit_ts,
+            b1.recorded_at,
+            Some(&mut guard),
+        )?;
+        job1.finish()?;
+        drop(guard);
+
+        let poison_writer = Arc::clone(&writer);
+        *adaptive.demote_after_clear_hook.lock() = Some(Arc::new(move || {
+            poison_writer.coordinator.poison();
+        }));
+
+        let err = writer
+            .try_demote_parallel_to_solo_idle()
+            .expect_err("poisoned coordinator must fail demotion without rolling back Parallel");
+        assert!(
+            format!("{err:#}").contains("poisoned"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(adaptive.lifecycle_for_test(), AdaptiveLifecycle::Poisoned);
+        assert_eq!(adaptive.atomic_parallel_admission_generation(), None);
+        assert_eq!(adaptive.atomic_parallel_active_generation(), None);
         Ok(())
     }
 
