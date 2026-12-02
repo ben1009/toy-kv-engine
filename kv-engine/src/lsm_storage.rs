@@ -17229,25 +17229,6 @@ impl LsmStorageInner {
         }
     }
 
-    fn commit_wal_ticket_or_poison(
-        memtable: &MemTable,
-        ticket: Option<u64>,
-        mvcc: Option<&crate::mvcc::LsmMvccInner>,
-        commit_ts: u64,
-    ) -> Result<()> {
-        if let Err(error) = memtable.commit_wal_ticket(ticket) {
-            if commit_ts > 0
-                && let Some(mvcc) = mvcc
-            {
-                mvcc.poison_commit_ts(commit_ts);
-            }
-            return Err(error);
-        }
-
-        Ok(())
-    }
-
-    #[cfg(not(feature = "bench"))]
     fn commit_wal_ticket_or_poison_with_guard(
         memtable: &MemTable,
         ticket: Option<u64>,
@@ -17360,22 +17341,27 @@ impl LsmStorageInner {
     ) -> Result<()> {
         self.with_v8_execution_guard(
             crate::wal::v8::prepare::WalV8WriteClass::Batch,
-            |state, _execution_guard| {
-                let (commit_ts, data, ticket) = mvcc.write_batch_wal_only(
+            |state, mut execution_guard| {
+                let (commit_ts, data, ticket) = mvcc.write_batch_wal_only_with_v8_guard(
                     entries,
                     &state.memtable,
                     Self::use_owned_batch_publish(entries.len()),
+                    execution_guard.as_deref_mut(),
                 )?;
                 let memtable = state.memtable.clone();
                 // Admission succeeded, so this attempt cannot rotate. Let subsequent
                 // preparers proceed while the WAL's own worker handles durability.
                 drop(preparation.take());
-                Self::commit_wal_ticket_or_poison(
+                Self::commit_wal_ticket_or_poison_with_guard(
                     &memtable,
                     ticket,
                     self.mvcc.as_deref(),
                     commit_ts,
+                    execution_guard.as_deref(),
                 )?;
+                if let Some(guard) = execution_guard {
+                    guard.mark_durable()?;
+                }
                 #[cfg(test)]
                 self.pause_native_write_blocking(
                     native_write::NativeWriteStage::Durable,
@@ -17650,37 +17636,51 @@ impl LsmStorageInner {
     }
 
     fn range_batch_write_attempt(&self, entries: &[(&[u8], &[u8])]) -> Result<()> {
-        {
-            let _guard = self.active_memtable_lock.read();
-            let state = self.state.load_full();
-            let (ts, ticket) = if let Some(ref mvcc) = self.mvcc {
-                mvcc.write_range_batch_wal_only(entries, &state.memtable)?
-            } else {
-                let ticket = state
-                    .memtable
-                    .put_range_tombstone_batch_wal_only(entries, 0, 0)?;
-                (0, ticket)
-            };
-            let memtable = state.memtable.clone();
-            Self::commit_wal_ticket_or_poison(&memtable, ticket, self.mvcc.as_deref(), ts)?;
-            #[cfg(test)]
-            self.pause_native_write_blocking(native_write::NativeWriteStage::Durable, ts);
-            if ts > 0
-                && let Some(ref mvcc) = self.mvcc
-            {
-                Self::publish_range_tombstones_or_poison(
+        self.with_v8_execution_guard(
+            crate::wal::v8::prepare::WalV8WriteClass::Batch,
+            |state, mut execution_guard| {
+                let (ts, ticket) = if let Some(ref mvcc) = self.mvcc {
+                    mvcc.write_range_batch_wal_only_with_guard(
+                        entries,
+                        &state.memtable,
+                        execution_guard.as_deref_mut(),
+                    )?
+                } else {
+                    let ticket = state
+                        .memtable
+                        .put_range_tombstone_batch_wal_only(entries, 0, 0)?;
+                    (0, ticket)
+                };
+                let memtable = state.memtable.clone();
+                Self::commit_wal_ticket_or_poison_with_guard(
                     &memtable,
-                    entries.iter().copied(),
+                    ticket,
+                    self.mvcc.as_deref(),
                     ts,
-                    mvcc,
+                    execution_guard.as_deref(),
                 )?;
-                mvcc.publish_commit_ts(ts)?;
-            } else {
-                memtable.publish_range_tombstones(entries, ts, 0)?;
-            }
-        }
+                if let Some(guard) = execution_guard {
+                    guard.mark_durable()?;
+                }
+                #[cfg(test)]
+                self.pause_native_write_blocking(native_write::NativeWriteStage::Durable, ts);
+                if ts > 0
+                    && let Some(ref mvcc) = self.mvcc
+                {
+                    Self::publish_range_tombstones_or_poison(
+                        &memtable,
+                        entries.iter().copied(),
+                        ts,
+                        mvcc,
+                    )?;
+                    mvcc.publish_commit_ts(ts)?;
+                } else {
+                    memtable.publish_range_tombstones(entries, ts, 0)?;
+                }
 
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     fn push_point_batch_entry<T: AsRef<[u8]>>(
@@ -17956,19 +17956,24 @@ impl LsmStorageInner {
             .expect("mvcc_write_batch_inner requires MVCC");
         let commit_ts = self.with_v8_execution_guard(
             crate::wal::v8::prepare::WalV8WriteClass::Batch,
-            |guard, _execution_guard| {
-                let (commit_ts, data, ticket) = mvcc.write_batch_wal_only(
+            |guard, mut execution_guard| {
+                let (commit_ts, data, ticket) = mvcc.write_batch_wal_only_with_v8_guard(
                     entries,
                     &guard.memtable,
                     Self::use_owned_batch_publish(entries.len()),
+                    execution_guard.as_deref_mut(),
                 )?;
                 let memtable = guard.memtable.clone();
-                Self::commit_wal_ticket_or_poison(
+                Self::commit_wal_ticket_or_poison_with_guard(
                     &memtable,
                     ticket,
                     self.mvcc.as_deref(),
                     commit_ts,
+                    execution_guard.as_deref(),
                 )?;
+                if let Some(guard) = execution_guard {
+                    guard.mark_durable()?;
+                }
                 #[cfg(test)]
                 self.pause_native_write_blocking(
                     native_write::NativeWriteStage::Durable,
@@ -18939,7 +18944,7 @@ impl LsmStorageInner {
         // AFTER commit_wal_ticket succeeds, preventing ghost entries on sync failure.
         self.with_v8_execution_guard(
             crate::wal::v8::prepare::WalV8WriteClass::Batch,
-            |state, _execution_guard| {
+            |state, mut execution_guard| {
                 let (memtable, publish_data, ticket): (
                     Arc<MemTable>,
                     crate::mvcc::DeferredBatchPublish,
@@ -18960,10 +18965,11 @@ impl LsmStorageInner {
                             .record_batch_build_ns(build_start.elapsed().as_nanos() as u64);
                         #[cfg(feature = "bench")]
                         let wal_only_start = std::time::Instant::now();
-                        let result = mvcc.write_delete_batch_wal_only(
+                        let result = mvcc.write_delete_batch_wal_only_with_v8_guard(
                             &keys,
                             &state.memtable,
                             shared_publish_bytes,
+                            execution_guard.as_deref_mut(),
                         )?;
                         #[cfg(feature = "bench")]
                         self.write_profile
@@ -18981,10 +18987,11 @@ impl LsmStorageInner {
                         // WAL-only: do NOT publish to skiplist yet.
                         #[cfg(feature = "bench")]
                         let wal_only_start = std::time::Instant::now();
-                        let result = mvcc.write_batch_wal_only(
+                        let result = mvcc.write_batch_wal_only_with_v8_guard(
                             &entries,
                             &state.memtable,
                             shared_publish_bytes,
+                            execution_guard.as_deref_mut(),
                         )?;
                         #[cfg(feature = "bench")]
                         self.write_profile
@@ -19010,12 +19017,16 @@ impl LsmStorageInner {
                         .with_borrowed_refs(|refs| state.memtable.write_wal_batch_only(refs))?;
                     (state.memtable.clone(), publish_data, ticket)
                 };
-                Self::commit_wal_ticket_or_poison(
+                Self::commit_wal_ticket_or_poison_with_guard(
                     &memtable,
                     ticket,
                     self.mvcc.as_deref(),
                     mvcc_commit_ts,
+                    execution_guard.as_deref(),
                 )?;
+                if let Some(guard) = execution_guard {
+                    guard.mark_durable()?;
+                }
                 #[cfg(test)]
                 self.pause_native_write_blocking(
                     native_write::NativeWriteStage::Durable,
@@ -19894,75 +19905,90 @@ impl LsmStorageInner {
                 None
             }
         });
-        {
-            let _guard = self.active_memtable_lock.read();
-            let state = self.state.load_full();
-            let (memtable, publish_data, ticket) = if let Some(ref mvcc) = self.mvcc {
-                let (commit_ts, encoded_key, prefixed_val, ticket) =
-                    mvcc.write_ttl_wal_only(key, value, ttl, &state.memtable)?;
-                (
-                    state.memtable.clone(),
-                    Some((commit_ts, encoded_key, prefixed_val)),
+        self.with_v8_execution_guard(
+            crate::wal::v8::prepare::WalV8WriteClass::Point,
+            |state, mut execution_guard| {
+                let (memtable, publish_data, ticket) = if let Some(ref mvcc) = self.mvcc {
+                    let (commit_ts, encoded_key, prefixed_val, ticket) = mvcc
+                        .write_ttl_wal_only_with_guard(
+                            key,
+                            value,
+                            ttl,
+                            &state.memtable,
+                            execution_guard.as_deref_mut(),
+                        )?;
+                    (
+                        state.memtable.clone(),
+                        Some((commit_ts, encoded_key, prefixed_val)),
+                        ticket,
+                    )
+                } else {
+                    let expire_at = crate::vlog::compute_expire_at(ttl);
+                    let prefixed = crate::vlog::encode_ttl_value(
+                        crate::vlog::KvKind::TtlInline,
+                        expire_at,
+                        value,
+                    );
+                    let ticket = state.memtable.write_wal_batch_only(&[(
+                        crate::key::KeySlice::from_slice(key),
+                        prefixed.as_slice(),
+                    )])?;
+                    (
+                        state.memtable.clone(),
+                        Some((0, key.to_vec(), prefixed)),
+                        ticket,
+                    )
+                };
+                Self::commit_wal_ticket_or_poison_with_guard(
+                    &memtable,
                     ticket,
-                )
-            } else {
-                let expire_at = crate::vlog::compute_expire_at(ttl);
-                let prefixed =
-                    crate::vlog::encode_ttl_value(crate::vlog::KvKind::TtlInline, expire_at, value);
-                let ticket = state.memtable.write_wal_batch_only(&[(
-                    crate::key::KeySlice::from_slice(key),
-                    prefixed.as_slice(),
-                )])?;
-                (
-                    state.memtable.clone(),
-                    Some((0, key.to_vec(), prefixed)),
-                    ticket,
-                )
-            };
-            Self::commit_wal_ticket_or_poison(
-                &memtable,
-                ticket,
-                self.mvcc.as_deref(),
-                publish_data
-                    .as_ref()
-                    .map_or(0, |(commit_ts, _, _)| *commit_ts),
-            )?;
-            #[cfg(test)]
-            if let Some((commit_ts, _, _)) = publish_data.as_ref() {
-                self.pause_native_write_blocking(
-                    native_write::NativeWriteStage::Durable,
-                    *commit_ts,
-                );
-            }
-            if let Some((commit_ts, encoded_key, prefixed_val)) = publish_data {
-                if let Some(ref mvcc) = self.mvcc {
-                    Self::publish_raw_batch_or_poison(
-                        &memtable,
-                        &[(
+                    self.mvcc.as_deref(),
+                    publish_data
+                        .as_ref()
+                        .map_or(0, |(commit_ts, _, _)| *commit_ts),
+                    execution_guard.as_deref(),
+                )?;
+                if let Some(guard) = execution_guard {
+                    guard.mark_durable()?;
+                }
+                #[cfg(test)]
+                if let Some((commit_ts, _, _)) = publish_data.as_ref() {
+                    self.pause_native_write_blocking(
+                        native_write::NativeWriteStage::Durable,
+                        *commit_ts,
+                    );
+                }
+                if let Some((commit_ts, encoded_key, prefixed_val)) = publish_data {
+                    if let Some(ref mvcc) = self.mvcc {
+                        Self::publish_raw_batch_or_poison(
+                            &memtable,
+                            &[(
+                                crate::key::KeySlice::from_slice(&encoded_key),
+                                prefixed_val.as_slice(),
+                            )],
+                            mvcc,
+                            commit_ts,
+                        )?;
+                    } else {
+                        memtable.publish_raw_batch(&[(
                             crate::key::KeySlice::from_slice(&encoded_key),
                             prefixed_val.as_slice(),
-                        )],
-                        mvcc,
-                        commit_ts,
-                    )?;
-                } else {
-                    memtable.publish_raw_batch(&[(
-                        crate::key::KeySlice::from_slice(&encoded_key),
-                        prefixed_val.as_slice(),
-                    )])?;
+                        )])?;
+                    }
+                    if commit_ts > 0
+                        && let Some(ref mvcc) = self.mvcc
+                    {
+                        mvcc.publish_commit_ts(commit_ts)?;
+                    }
+                    if self.options.serializable
+                        && let Some(ref mvcc) = self.mvcc
+                    {
+                        Self::record_write(mvcc, commit_ts, key);
+                    }
                 }
-                if commit_ts > 0
-                    && let Some(ref mvcc) = self.mvcc
-                {
-                    mvcc.publish_commit_ts(commit_ts)?;
-                }
-                if self.options.serializable
-                    && let Some(ref mvcc) = self.mvcc
-                {
-                    Self::record_write(mvcc, commit_ts, key);
-                }
-            }
-        }
+                Ok(())
+            },
+        )?;
         drop(_commit_guard);
 
         self.try_freeze_memtable()
@@ -20011,76 +20037,86 @@ impl LsmStorageInner {
                 None
             }
         });
-        {
-            let _guard = self.active_memtable_lock.read();
-            let state = self.state.load_full();
-            let (memtable, publish_data, ticket) = if let Some(ref mvcc) = self.mvcc {
-                let (commit_ts, encoded_key, tombstone_val, ticket) =
-                    mvcc.write_tombstone_wal_only(key, &state.memtable)?;
-                (
-                    state.memtable.clone(),
-                    Some((commit_ts, encoded_key, tombstone_val)),
-                    ticket,
-                )
-            } else {
-                // Non-MVCC path: write to WAL, publish after sync.
-                let tombstone_val = vec![crate::vlog::KvKind::Tombstone as u8];
-                let ticket = state.memtable.write_wal_batch_only(&[(
-                    crate::key::KeySlice::from_slice(key),
-                    tombstone_val.as_slice(),
-                )])?;
-                (
-                    state.memtable.clone(),
-                    Some((0, key.to_vec(), tombstone_val)),
-                    ticket,
-                )
-            };
-            Self::commit_wal_ticket_or_poison(
-                &memtable,
-                ticket,
-                self.mvcc.as_deref(),
-                publish_data
-                    .as_ref()
-                    .map_or(0, |(commit_ts, _, _)| *commit_ts),
-            )?;
-            #[cfg(test)]
-            if let Some((commit_ts, _, _)) = publish_data.as_ref() {
-                self.pause_native_write_blocking(
-                    native_write::NativeWriteStage::Durable,
-                    *commit_ts,
-                );
-            }
-            if let Some((commit_ts, encoded_key, tombstone_val)) = publish_data {
-                if let Some(ref mvcc) = self.mvcc {
-                    Self::publish_raw_batch_or_poison(
-                        &memtable,
-                        &[(
-                            crate::key::KeySlice::from_slice(&encoded_key),
-                            tombstone_val.as_slice(),
-                        )],
-                        mvcc,
-                        commit_ts,
-                    )?;
+        self.with_v8_execution_guard(
+            crate::wal::v8::prepare::WalV8WriteClass::Point,
+            |state, mut execution_guard| {
+                let (memtable, publish_data, ticket) = if let Some(ref mvcc) = self.mvcc {
+                    let (commit_ts, encoded_key, tombstone_val, ticket) = mvcc
+                        .write_tombstone_wal_only_with_guard(
+                            key,
+                            &state.memtable,
+                            execution_guard.as_deref_mut(),
+                        )?;
+                    (
+                        state.memtable.clone(),
+                        Some((commit_ts, encoded_key, tombstone_val)),
+                        ticket,
+                    )
                 } else {
-                    memtable.publish_raw_batch(&[(
-                        crate::key::KeySlice::from_slice(&encoded_key),
+                    // Non-MVCC path: write to WAL, publish after sync.
+                    let tombstone_val = vec![crate::vlog::KvKind::Tombstone as u8];
+                    let ticket = state.memtable.write_wal_batch_only(&[(
+                        crate::key::KeySlice::from_slice(key),
                         tombstone_val.as_slice(),
                     )])?;
+                    (
+                        state.memtable.clone(),
+                        Some((0, key.to_vec(), tombstone_val)),
+                        ticket,
+                    )
+                };
+                Self::commit_wal_ticket_or_poison_with_guard(
+                    &memtable,
+                    ticket,
+                    self.mvcc.as_deref(),
+                    publish_data
+                        .as_ref()
+                        .map_or(0, |(commit_ts, _, _)| *commit_ts),
+                    execution_guard.as_deref(),
+                )?;
+                if let Some(guard) = execution_guard {
+                    guard.mark_durable()?;
                 }
-                // Advance current_ts AFTER publish — readers must not see the
-                // timestamp before data is visible in the skiplist.
-                if commit_ts > 0
-                    && let Some(ref mvcc) = self.mvcc
-                {
-                    mvcc.publish_commit_ts(commit_ts)?;
+                #[cfg(test)]
+                if let Some((commit_ts, _, _)) = publish_data.as_ref() {
+                    self.pause_native_write_blocking(
+                        native_write::NativeWriteStage::Durable,
+                        *commit_ts,
+                    );
                 }
-                if self.options.serializable
-                    && let Some(ref mvcc) = self.mvcc
-                {
-                    Self::record_write(mvcc, commit_ts, key);
+                if let Some((commit_ts, encoded_key, tombstone_val)) = publish_data {
+                    if let Some(ref mvcc) = self.mvcc {
+                        Self::publish_raw_batch_or_poison(
+                            &memtable,
+                            &[(
+                                crate::key::KeySlice::from_slice(&encoded_key),
+                                tombstone_val.as_slice(),
+                            )],
+                            mvcc,
+                            commit_ts,
+                        )?;
+                    } else {
+                        memtable.publish_raw_batch(&[(
+                            crate::key::KeySlice::from_slice(&encoded_key),
+                            tombstone_val.as_slice(),
+                        )])?;
+                    }
+                    // Advance current_ts AFTER publish — readers must not see the
+                    // timestamp before data is visible in the skiplist.
+                    if commit_ts > 0
+                        && let Some(ref mvcc) = self.mvcc
+                    {
+                        mvcc.publish_commit_ts(commit_ts)?;
+                    }
+                    if self.options.serializable
+                        && let Some(ref mvcc) = self.mvcc
+                    {
+                        Self::record_write(mvcc, commit_ts, key);
+                    }
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
         drop(_commit_guard);
 
         self.try_freeze_memtable()

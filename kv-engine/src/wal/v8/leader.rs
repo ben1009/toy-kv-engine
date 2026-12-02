@@ -4447,6 +4447,35 @@ impl AdaptiveDataBackend {
         }
     }
 
+    fn try_acquire_parallel_durability_lease<'a>(
+        &'a self,
+        backend: &'a WalV8DataBackend,
+    ) -> Option<ParallelWriterLease<'a>> {
+        let mut word = self.atomic_parallel_state.load(Ordering::Acquire);
+        loop {
+            if (word & ADAPTIVE_PARALLEL_ACTIVE_BIT) == 0 {
+                return None;
+            }
+            if (word & ADAPTIVE_ACTIVE_WRITERS_MASK) == ADAPTIVE_ACTIVE_WRITERS_MASK {
+                return None;
+            }
+            match self.atomic_parallel_state.compare_exchange_weak(
+                word,
+                word + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ParallelWriterLease {
+                        backend,
+                        generation: (word >> ADAPTIVE_GENERATION_SHIFT) & ADAPTIVE_GENERATION_MASK,
+                    });
+                }
+                Err(actual) => word = actual,
+            }
+        }
+    }
+
     fn release_parallel_lease(&self) {
         let prev = self.atomic_parallel_state.fetch_sub(1, Ordering::AcqRel);
         let prev_count = prev & ADAPTIVE_ACTIVE_WRITERS_MASK;
@@ -5075,6 +5104,22 @@ impl AdaptiveDataBackend {
         {
             self.cv.wait(&mut state);
         }
+        self.atomic_parallel_state
+            .fetch_and(!ADAPTIVE_NOTIFY_ON_ZERO_BIT, Ordering::AcqRel);
+    }
+
+    fn finish_close_parallel_backend(&self) {
+        let mut state = self.state.lock();
+        Self::begin_close_locked(&mut state.lifecycle);
+        self.close_atomic_admission_and_request_notify_on_zero();
+        self.cv.notify_all();
+        while matches!(
+            state.lifecycle,
+            AdaptiveLifecycle::ClosingSolo { .. } | AdaptiveLifecycle::PoisonedSolo { .. }
+        ) || self.active_parallel_writers() > 0
+        {
+            self.cv.wait(&mut state);
+        }
         self.atomic_parallel_state.fetch_and(
             !(ADAPTIVE_PARALLEL_ACTIVE_BIT | ADAPTIVE_NOTIFY_ON_ZERO_BIT),
             Ordering::AcqRel,
@@ -5327,6 +5372,12 @@ impl WalV8DataBackend {
         }
     }
 
+    fn finish_close_parallel_backend(&self) {
+        if let Self::Adaptive(adaptive) = self {
+            adaptive.finish_close_parallel_backend();
+        }
+    }
+
     fn direct_completions(&self) -> Option<&Receiver<DirectGroupWriteCompletion>> {
         match self {
             Self::Adaptive(adaptive) => adaptive.direct_completions.get(),
@@ -5354,7 +5405,7 @@ impl WalV8DataBackend {
                 None
             }
             Self::Adaptive(adaptive) => {
-                adaptive.begin_close();
+                adaptive.finish_close_parallel_backend();
                 adaptive.worker.get_mut().take()
             }
         }
@@ -8786,6 +8837,10 @@ impl WalV8ParallelWriter {
         self.io.data_backend.close_solo_writer();
     }
 
+    pub(crate) fn finish_close_parallel_backend(&self) {
+        self.io.data_backend.finish_close_parallel_backend();
+    }
+
     #[cfg(test)]
     pub(crate) fn uses_cursor_direct_completion(&self) -> bool {
         self.coordinator.progress_cursor_enabled()
@@ -9146,16 +9201,8 @@ impl WalV8ParallelWriter {
             WalV8DataBackend::SoloDirect { .. } => {
                 anyhow::bail!("Solo DATA admission requires an active WriteExecutionGuard")
             }
-            WalV8DataBackend::Adaptive(adaptive) => {
-                if let Some(parallel_gen) = adaptive.atomic_parallel_admission_generation() {
-                    Ok(WalV8ExecutionMode::Parallel {
-                        generation: parallel_gen,
-                    })
-                } else {
-                    anyhow::bail!(
-                        "Adaptive Solo DATA admission requires an active WriteExecutionGuard"
-                    )
-                }
+            WalV8DataBackend::Adaptive(_) => {
+                anyhow::bail!("Adaptive DATA admission requires an active WriteExecutionGuard")
             }
         }
     }
@@ -9401,17 +9448,25 @@ impl WalV8ParallelWriter {
                 })
             }
             WalV8DataBackend::Adaptive(adaptive) => {
-                if let Some(parallel_gen) = adaptive.atomic_parallel_active_generation() {
-                    self.advance_frontier_through_with_context(
+                let ticket_end = ticket
+                    .checked_add(1)
+                    .context("v8 Parallel durable ticket end overflows")?;
+                if self.coordinator.durable_ticket_end() >= ticket_end {
+                    ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+                    return Ok(());
+                }
+                if let Some(durability_lease) =
+                    adaptive.try_acquire_parallel_durability_lease(&self.io.data_backend)
+                {
+                    let result = self.advance_frontier_through_with_context(
                         ticket,
                         WalV8DurabilityContext::Parallel {
-                            generation: parallel_gen,
+                            generation: durability_lease.generation,
                         },
-                    )
+                    );
+                    drop(durability_lease);
+                    result
                 } else {
-                    let ticket_end = ticket
-                        .checked_add(1)
-                        .context("v8 Parallel durable ticket end overflows")?;
                     self.wait_for_solo_target_durable(ticket_end, || {
                         adaptive.wait_for_solo_idle_or_poisoned()
                     })
@@ -17057,6 +17112,9 @@ mod tests {
         drop(g2);
         close_handle.join().expect("close thread panicked");
         assert_eq!(adaptive.active_parallel_writers_for_test(), 0);
+        // Phase 1 close drains active writers while keeping Parallel active for Phase 2 durability.
+        assert_eq!(adaptive.atomic_parallel_active_generation(), Some(1));
+        writer.finish_close_parallel_backend();
         assert_eq!(adaptive.atomic_parallel_active_generation(), None);
         Ok(())
     }
@@ -17102,6 +17160,8 @@ mod tests {
 
         drop(g1);
         close_handle.join().expect("close thread panicked");
+        assert_eq!(adaptive.atomic_parallel_active_generation(), Some(1));
+        writer.finish_close_parallel_backend();
         assert_eq!(adaptive.atomic_parallel_active_generation(), None);
         Ok(())
     }
@@ -17126,6 +17186,125 @@ mod tests {
         };
         guard.mark_durable()?;
         drop(guard);
+        Ok(())
+    }
+
+    #[test]
+    fn b2_1_adaptive_rejects_unguarded_admission_in_parallel_mode() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("b2-1-unguarded-reject.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = open_adaptive_test_writer(&path, &installed)?;
+
+        let WalV8ExecutionGuardAcquisition::MustWait(waiter) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected MustWait on initial Batch escalation");
+        };
+        assert_eq!(waiter.wait()?, WalV8ExecutionGuardWaitOutcome::Activated);
+
+        let b1 = batch(10);
+        let prepared_batch = writer.preflight_batch(&b1, LIVE_WAL_V5_LIMITS)?;
+        let batch_err =
+            match writer.admit_prepared_batch(prepared_batch, b1.commit_ts, b1.recorded_at) {
+                Ok(_) => anyhow::bail!("unguarded Batch admission must fail on Adaptive"),
+                Err(err) => err,
+            };
+        assert!(
+            format!("{batch_err:#}")
+                .contains("Adaptive DATA admission requires an active WriteExecutionGuard"),
+            "unexpected Batch error: {batch_err:#}"
+        );
+
+        let b2 = batch(20);
+        let prepared_point = writer.preflight_batch_with_write_class(
+            &b2,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let scratch = WalV8PointAdmissionScratch::new(prepared_point);
+        let point_err =
+            match writer.admit_prepared_point_batch(scratch, b2.commit_ts, b2.recorded_at) {
+                Ok(_) => anyhow::bail!("unguarded Point admission must fail on Adaptive"),
+                Err(err) => err,
+            };
+        assert!(
+            format!("{point_err:#}")
+                .contains("Adaptive DATA admission requires an active WriteExecutionGuard"),
+            "unexpected Point error: {point_err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn b2_1_adaptive_close_finishes_remaining_parallel_durability_and_recovers() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("b2-1-close-durability-recover.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = open_adaptive_test_writer(&path, &installed)?;
+        let WalV8DataBackend::Adaptive(adaptive) = &writer.io.data_backend else {
+            anyhow::bail!("expected Adaptive backend");
+        };
+
+        // Escalate to Parallel and admit a real DATA batch with a guard, then drop the guard
+        // BEFORE making the ticket durable.
+        let WalV8ExecutionGuardAcquisition::MustWait(waiter) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected MustWait on initial Batch escalation");
+        };
+        assert_eq!(waiter.wait()?, WalV8ExecutionGuardWaitOutcome::Activated);
+
+        let WalV8ExecutionGuardAcquisition::Acquired(mut guard) =
+            writer.try_acquire_execution_guard(WalV8WriteClass::Batch)?
+        else {
+            anyhow::bail!("expected Acquired Batch guard");
+        };
+        let b1 = batch(10);
+        let prepared = writer.preflight_batch(&b1, LIVE_WAL_V5_LIMITS)?;
+        let job = writer.admit_prepared_batch_with_guard(
+            prepared,
+            b1.commit_ts,
+            b1.recorded_at,
+            Some(&mut guard),
+        )?;
+        let ticket = job.assignment().segment_ticket;
+        assert_eq!(ticket, 0);
+        job.finish()?;
+        drop(guard);
+
+        assert_eq!(writer.coordinator.durable_ticket_end(), 0);
+        assert_eq!(adaptive.active_parallel_writers_for_test(), 0);
+
+        // 3-phase close:
+        // Phase 1: close admission & drain active writers.
+        writer.close_solo_writer();
+        assert_eq!(adaptive.atomic_parallel_active_generation(), Some(1));
+        // Phase 2: external sync advances durability via Parallel (not Solo).
+        writer.wait_durable(ticket)?;
+        assert_eq!(writer.coordinator.durable_ticket_end(), 1);
+        assert_eq!(adaptive.active_parallel_writers_for_test(), 0);
+        // Phase 3: clear Parallel active bit and shut down.
+        writer.finish_close_parallel_backend();
+        assert_eq!(adaptive.atomic_parallel_active_generation(), None);
+        let (_, boundary) = writer.active_boundaries()?;
+        drop(writer);
+
+        // Reopen/recover and verify the committed batch is intact.
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary],
+            header().predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(recovered.next_ticket, 1);
+        assert_eq!(recovered.replay_tickets.len(), 1);
+        assert_eq!(recovered.frontier.last_commit_ts, 10);
         Ok(())
     }
 

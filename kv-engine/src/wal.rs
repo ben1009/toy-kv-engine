@@ -4242,7 +4242,9 @@ impl Wal {
         }
         if let Some(writer) = &self.v8_parallel {
             writer.close_solo_writer();
-            return self.wait_for_v8_parallel(writer, None);
+            let result = self.wait_for_v8_parallel(writer, None);
+            writer.finish_close_parallel_backend();
+            return result;
         }
         if let Some(writer) = &self.v8_leader {
             return self.wait_for_v8_leader(writer, None);

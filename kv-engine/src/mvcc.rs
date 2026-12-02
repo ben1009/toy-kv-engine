@@ -1797,10 +1797,20 @@ impl LsmMvccInner {
     /// Write a tombstone to WAL only. Returns `(commit_ts, encoded_key, tombstone_value,
     /// wal_ticket)`. The caller must subsequently call [`MemTable::commit_wal_ticket`] then
     /// [`MemTable::publish_raw_batch`].
+    #[allow(dead_code)]
     pub fn write_tombstone_wal_only(
         &self,
         user_key: &[u8],
         memtable: &MemTable,
+    ) -> Result<WalPublish, anyhow::Error> {
+        self.write_tombstone_wal_only_with_guard(user_key, memtable, None)
+    }
+
+    pub(crate) fn write_tombstone_wal_only_with_guard(
+        &self,
+        user_key: &[u8],
+        memtable: &MemTable,
+        execution_guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<WalPublish, anyhow::Error> {
         let v8_batch = memtable.uses_v8_wal().then(|| crate::pitr::WalBatch {
             commit_ts: 1,
@@ -1828,7 +1838,12 @@ impl LsmMvccInner {
         let (ticket, frame_job) = match if let Some(prepared) = prepared_v8 {
             let recorded_at = self.pitr_recorded_at_for_commit(commit_ts)?;
             memtable
-                .admit_prepared_v8_pitr_wal_batch_only(prepared, commit_ts, recorded_at)
+                .admit_prepared_v8_pitr_wal_batch_only_with_guard(
+                    prepared,
+                    commit_ts,
+                    recorded_at,
+                    execution_guard,
+                )
                 .map(|(ticket, frame_job)| {
                     (
                         ticket,
@@ -1881,12 +1896,24 @@ impl LsmMvccInner {
     /// Returns `(commit_ts, encoded_key, ttl_prefixed_value, wal_ticket)`.
     /// The caller must subsequently call [`MemTable::commit_wal_ticket`] then
     /// [`MemTable::publish_raw_batch`].
+    #[allow(dead_code)]
     pub fn write_ttl_wal_only(
         &self,
         user_key: &[u8],
         value: &[u8],
         ttl: std::time::Duration,
         memtable: &MemTable,
+    ) -> Result<WalPublish, anyhow::Error> {
+        self.write_ttl_wal_only_with_guard(user_key, value, ttl, memtable, None)
+    }
+
+    pub(crate) fn write_ttl_wal_only_with_guard(
+        &self,
+        user_key: &[u8],
+        value: &[u8],
+        ttl: std::time::Duration,
+        memtable: &MemTable,
+        execution_guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<WalPublish, anyhow::Error> {
         anyhow::ensure!(
             !(value.len() == 1 && value[0] == crate::vlog::KvKind::Tombstone as u8),
@@ -1921,7 +1948,12 @@ impl LsmMvccInner {
         let (ticket, frame_job) = match if let Some(prepared) = prepared_v8 {
             let recorded_at = self.pitr_recorded_at_for_commit(commit_ts)?;
             memtable
-                .admit_prepared_v8_pitr_wal_batch_only(prepared, commit_ts, recorded_at)
+                .admit_prepared_v8_pitr_wal_batch_only_with_guard(
+                    prepared,
+                    commit_ts,
+                    recorded_at,
+                    execution_guard,
+                )
                 .map(|(ticket, frame_job)| {
                     (
                         ticket,
@@ -1975,10 +2007,20 @@ impl LsmMvccInner {
     ///
     /// The caller must subsequently call [`MemTable::commit_wal_ticket`] then
     /// [`MemTable::publish_range_tombstones`] to make tombstones visible.
+    #[allow(dead_code)]
     pub fn write_range_batch_wal_only(
         &self,
         entries: &[(&[u8], &[u8])],
         memtable: &MemTable,
+    ) -> Result<(u64, Option<u64>), anyhow::Error> {
+        self.write_range_batch_wal_only_with_guard(entries, memtable, None)
+    }
+
+    pub(crate) fn write_range_batch_wal_only_with_guard(
+        &self,
+        entries: &[(&[u8], &[u8])],
+        memtable: &MemTable,
+        execution_guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(u64, Option<u64>), anyhow::Error> {
         if entries.is_empty() {
             return Ok((0, None));
@@ -2015,7 +2057,12 @@ impl LsmMvccInner {
         let (ticket, frame_job) = match if let Some(prepared) = prepared_v8 {
             let recorded_at = self.pitr_recorded_at_for_commit(commit_ts)?;
             memtable
-                .admit_prepared_v8_pitr_wal_batch_only(prepared, commit_ts, recorded_at)
+                .admit_prepared_v8_pitr_wal_batch_only_with_guard(
+                    prepared,
+                    commit_ts,
+                    recorded_at,
+                    execution_guard,
+                )
                 .map(|(ticket, frame_job)| {
                     (
                         ticket,
@@ -2146,6 +2193,7 @@ impl LsmMvccInner {
     ///
     /// This split prevents ghost entries: data is not visible to readers until
     /// the WAL sync succeeds.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::type_complexity)]
     pub(crate) fn write_batch_wal_only(
         &self,
@@ -2153,7 +2201,34 @@ impl LsmMvccInner {
         memtable: &MemTable,
         shared_publish_bytes: bool,
     ) -> Result<(u64, DeferredBatchPublish, Option<u64>), anyhow::Error> {
-        self.write_batch_wal_only_inner(entries, memtable, shared_publish_bytes, false, None, None)
+        self.write_batch_wal_only_inner(
+            entries,
+            memtable,
+            shared_publish_bytes,
+            false,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn write_batch_wal_only_with_v8_guard(
+        &self,
+        entries: &[(bytes::Bytes, bytes::Bytes, BatchEntryKind)],
+        memtable: &MemTable,
+        shared_publish_bytes: bool,
+        execution_guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
+    ) -> Result<(u64, DeferredBatchPublish, Option<u64>), anyhow::Error> {
+        self.write_batch_wal_only_inner(
+            entries,
+            memtable,
+            shared_publish_bytes,
+            false,
+            None,
+            None,
+            execution_guard,
+        )
     }
 
     #[cfg(test)]
@@ -2172,6 +2247,7 @@ impl LsmMvccInner {
             false,
             None,
             Some(write_guard),
+            None,
         )
     }
 
@@ -2184,7 +2260,15 @@ impl LsmMvccInner {
         memtable: &MemTable,
         shared_publish_bytes: bool,
     ) -> Result<(u64, DeferredBatchPublish, Option<u64>), anyhow::Error> {
-        self.write_batch_wal_only_inner(entries, memtable, shared_publish_bytes, true, None, None)
+        self.write_batch_wal_only_inner(
+            entries,
+            memtable,
+            shared_publish_bytes,
+            true,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Buffer preparation precedes timestamp allocation. Encoding/admission stay
@@ -2216,6 +2300,7 @@ impl LsmMvccInner {
             false,
             Some(buffer),
             Some(guard),
+            None,
         )
         .map(Some)
     }
@@ -2255,6 +2340,7 @@ impl LsmMvccInner {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_batch_wal_only_inner(
         &self,
         entries: &[(Bytes, Bytes, BatchEntryKind)],
@@ -2263,6 +2349,7 @@ impl LsmMvccInner {
         prepare_v7_before_lock: bool,
         prepared: Option<crate::wal::EncodedWalBuffer>,
         write_guard: Option<parking_lot::MutexGuard<'_, ()>>,
+        execution_guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> anyhow::Result<(u64, DeferredBatchPublish, Option<u64>)> {
         if entries.is_empty() {
             return Ok((0, DeferredBatchPublish::from_entries(Vec::new()), None));
@@ -2351,7 +2438,12 @@ impl LsmMvccInner {
             let ticket_result = if let Some(prepared) = prepared_v8 {
                 let recorded_at = self.pitr_recorded_at_for_commit(commit_ts)?;
                 memtable
-                    .admit_prepared_v8_pitr_wal_batch_only(prepared, commit_ts, recorded_at)
+                    .admit_prepared_v8_pitr_wal_batch_only_with_guard(
+                        prepared,
+                        commit_ts,
+                        recorded_at,
+                        execution_guard,
+                    )
                     .map(|(ticket, frame_job)| {
                         (
                             ticket,
@@ -2494,11 +2586,22 @@ impl LsmMvccInner {
     /// `publish_data`, then advance `current_ts`, in that order. Do NOT advance
     /// `current_ts` here: readers must not observe the timestamp before WAL
     /// sync succeeds and the tombstones are visible in the skiplist.
+    #[allow(dead_code)]
     pub(crate) fn write_delete_batch_wal_only(
         &self,
         keys: &[bytes::Bytes],
         memtable: &MemTable,
         shared_publish_bytes: bool,
+    ) -> Result<(u64, DeferredBatchPublish, Option<u64>), anyhow::Error> {
+        self.write_delete_batch_wal_only_with_v8_guard(keys, memtable, shared_publish_bytes, None)
+    }
+
+    pub(crate) fn write_delete_batch_wal_only_with_v8_guard(
+        &self,
+        keys: &[bytes::Bytes],
+        memtable: &MemTable,
+        shared_publish_bytes: bool,
+        execution_guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(u64, DeferredBatchPublish, Option<u64>), anyhow::Error> {
         if keys.is_empty() {
             return Ok((0, DeferredBatchPublish::from_entries(Vec::new()), None));
@@ -2532,7 +2635,12 @@ impl LsmMvccInner {
             let recorded_at = self.pitr_recorded_at_for_commit(commit_ts)?;
             let ticket_result = if let Some(prepared) = prepared_v8 {
                 memtable
-                    .admit_prepared_v8_pitr_wal_batch_only(prepared, commit_ts, recorded_at)
+                    .admit_prepared_v8_pitr_wal_batch_only_with_guard(
+                        prepared,
+                        commit_ts,
+                        recorded_at,
+                        execution_guard,
+                    )
                     .map(|(ticket, frame_job)| {
                         (
                             ticket,
