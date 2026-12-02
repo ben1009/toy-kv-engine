@@ -5567,10 +5567,12 @@ mod tests {
     fn b1_worker_core_rebase_advances_ticket_and_offset_when_quiescent() {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut core = WorkerCore::new();
-        core.enqueue(make_group(0..2, 8_192, 0, 8_192, &drops))
+        core.enqueue(make_group(0..2, 0, 1, 8_192, &drops))
             .expect("enqueue initial group");
         let staged = core.stage_writes(1).expect("stage write");
         assert_eq!(staged.len(), 1);
+        core.mark_submitted(staged[0].request_id)
+            .expect("mark submitted");
         drop(
             core.complete_write(staged[0].request_id, 8_192)
                 .expect("complete write"),
@@ -5583,14 +5585,14 @@ mod tests {
         assert_eq!(core.next_file_offset, Some(40_960));
 
         assert_eq!(
-            core.enqueue(make_group(2..3, 4_096, 8_192, 4_096, &drops)),
+            core.enqueue(make_group(2..3, 8_192, 1, 4_096, &drops)),
             Err(WorkerError::TicketHole)
         );
         assert_eq!(
-            core.enqueue(make_group(10..11, 4_096, 8_192, 4_096, &drops)),
+            core.enqueue(make_group(10..11, 8_192, 1, 4_096, &drops)),
             Err(WorkerError::InvalidWriteRange)
         );
-        core.enqueue(make_group(10..12, 8_192, 40_960, 8_192, &drops))
+        core.enqueue(make_group(10..12, 40_960, 1, 8_192, &drops))
             .expect("enqueue after rebase");
     }
 
@@ -5598,11 +5600,13 @@ mod tests {
     fn b1_worker_core_rebase_rejects_non_quiescent_backwards_and_poisoned() {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut core = WorkerCore::new();
-        core.enqueue(make_group(0..1, 4_096, 0, 4_096, &drops))
+        core.enqueue(make_group(0..1, 0, 1, 4_096, &drops))
             .expect("enqueue active group");
         assert_eq!(core.rebase(5, 20_480), Err(WorkerError::NotQuiescent));
 
         let staged = core.stage_writes(1).expect("stage write");
+        core.mark_submitted(staged[0].request_id)
+            .expect("mark submitted");
         drop(
             core.complete_write(staged[0].request_id, 4_096)
                 .expect("complete write"),
@@ -5709,16 +5713,17 @@ mod tests {
 
         let dir2 = tempfile::tempdir()?;
         let path2 = dir2.path().join("worker-rebase-poison.wal");
-        let file2 = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_DIRECT)
-            .open(&path2)?;
-        file2.set_len(32_768)?;
+        {
+            let init_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&path2)?;
+            init_file.set_len(32_768)?;
+        }
+        let file2 = std::fs::OpenOptions::new().read(true).open(&path2)?;
 
-        // Trigger a worker error via non-aligned O_DIRECT write length so the worker exits/poisons.
+        // Trigger a worker error via a read-only file handle (EBADF) so the worker exits/poisons.
         let worker2 =
             match IoWorker::spawn(Arc::new(file2), Arc::new(super::ArrayQueue::new(4)), None) {
                 Ok(worker) => worker,
@@ -5727,9 +5732,10 @@ mod tests {
             };
         let client2 = worker2.client();
         let mut bad_buf = DirectBuf::new(4_096);
-        bad_buf.set_len(123);
+        bad_buf.as_mut_slice().fill(0x22);
+        bad_buf.set_len(4_096);
         client2.submit_group(
-            WriteGroup::new(0..1, vec![WriteBuffer::new(bad_buf, 0, 123)])
+            WriteGroup::new(0..1, vec![WriteBuffer::new(bad_buf, 0, 4_096)])
                 .map_err(|err| anyhow::anyhow!("{err:?}"))?,
         )?;
         let comp = worker2.completions().recv_timeout(Duration::from_secs(5))?;
