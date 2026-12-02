@@ -19442,7 +19442,27 @@ mod tests {
         g0.mark_durable()?;
         drop(g0);
 
-        let fd_before = std::fs::read_dir("/proc/self/fd")?.count();
+        let canonical_dir = dir.path().canonicalize()?;
+        let count_dir_fds = |target_dir: &Path| -> Result<usize> {
+            let mut count = 0usize;
+            for entry in std::fs::read_dir("/proc/self/fd")? {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                if let Ok(link) = std::fs::read_link(entry.path())
+                    && link.starts_with(target_dir)
+                {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        };
+        let client_ptr_before = adaptive
+            .client
+            .get()
+            .context("expected sticky worker client")? as *const _;
+        let fd_before = count_dir_fds(&canonical_dir)?;
+        assert!(fd_before > 0, "expected open WAL FDs in test directory");
         let mut next_ts = 20u64;
         for round in 0..100u64 {
             assert!(writer.try_demote_parallel_to_solo_idle()?);
@@ -19503,13 +19523,21 @@ mod tests {
             drop(pg);
         }
 
-        let fd_after = std::fs::read_dir("/proc/self/fd")?.count();
+        let fd_after = count_dir_fds(&canonical_dir)?;
+        let client_ptr_after = adaptive
+            .client
+            .get()
+            .context("expected sticky worker client")? as *const _;
+        assert!(
+            std::ptr::eq(client_ptr_before, client_ptr_after),
+            "sticky worker client must be reused across 100 rounds"
+        );
         assert_eq!(adaptive.rebase_call_count_for_test(), 100);
         assert_eq!(adaptive.pending_activation_waiters_for_test(), 0);
         assert_eq!(adaptive.active_parallel_writers_for_test(), 0);
-        assert!(
-            fd_after <= fd_before + 4,
-            "unexpected FD growth across 100 rounds: before={fd_before}, after={fd_after}"
+        assert_eq!(
+            fd_after, fd_before,
+            "unexpected WAL FD growth across 100 rounds: before={fd_before}, after={fd_after}"
         );
 
         writer.close_solo_writer();
