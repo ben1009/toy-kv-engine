@@ -4660,6 +4660,7 @@ impl MemTable {
         wal.try_acquire_v8_execution_guard(write_class)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn admit_prepared_v8_pitr_wal_batch_only<'a>(
         &self,
         prepared: crate::wal::v8::leader::WalV8PreparedBatch<'a>,
@@ -5843,7 +5844,6 @@ impl MemTable {
 
     /// Sync the caller's own WAL ticket. This avoids waiting for later tickets
     /// that were enqueued by other writers after this write.
-    #[cfg_attr(feature = "bench", allow(dead_code))]
     pub(crate) fn commit_wal_ticket_with_guard(
         &self,
         ticket: Option<u64>,
