@@ -8,7 +8,7 @@ Use V8 Worker and compare it against V7 Parallel on the same host. Preserve
 the Point throughput reached in B9 while reducing latency and CPU cost.
 Adaptive and its transition policy are outside the optimization scope.
 
-| Metric | V7 Parallel (B9) | V8 Worker (B9) | Target |
+| Metric | V7 Parallel (B9) | V8 Worker (B9) | B9-based reference target |
 | --- | ---: | ---: | ---: |
 | Point2 P99 | 376.5 µs | 453.4 µs | ≤395 µs |
 | Point4 P99 | 391.0 µs | 504.3 µs | ≤411 µs |
@@ -17,7 +17,14 @@ Adaptive and its transition policy are outside the optimization scope.
 
 [B9 qualification](../docs/wal/benchmarks/rfc-030-v8-b9-final-qualification.md)
 
-Final qualification uses paired same-host results.
+For each uninstrumented run, record API P99 from its latency histogram,
+throughput in puts/s, and process CPU time divided by completed puts. Report
+the median of the five run-level values for each backend and metric.
+
+Final qualification uses the median of five within-pair ratios on the same
+host. Divide the candidate value by the corresponding control value in each
+pair, then take the median. The B9-based values above are reference targets.
+All of the following relative gates must pass.
 
 - Point2/4/8 P99 must be at most 105% of V7 Parallel.
 - Point8 CPU/Put must be at most 102% of V7 Parallel.
@@ -31,8 +38,8 @@ Final qualification uses paired same-host results.
 Run 80,000 synchronous Point puts from eight writers with 1 KiB values on one
 GCP C4 Local SSD host. Build both arms from the same revision, use fresh
 databases, alternate backend order, and verify the effective WAL format and
-backend. Use the B9 V8 candidate profile. Capture every API latency in the
-existing benchmark histogram.
+backend. Use the B9 V8 candidate profile. Pass `--latency-sample-every 1`
+in every run to capture each Put latency in the benchmark histogram.
 
 | Run group | Existing option | Runs per backend |
 | --- | --- | ---: |
@@ -47,8 +54,9 @@ the Completion group. This brings the T1 design to 37 runs. If the initial
 34 runs are already complete, collect the calibration in the follow-up with
 a fresh same-host ring-enabled baseline. Use one diagnostic at a time. Report
 each group's throughput relative to its uninstrumented backend median to make
-instrumentation effects visible. Baseline supplies the performance scores. HOL, durability and mutex
-sampling remain available for a focused follow-up.
+instrumentation effects visible. The uninstrumented baseline supplies the
+performance scores. HOL, durability and mutex sampling remain available for
+a focused follow-up.
 
 The existing completion timeline requires the V8 progress ring to be disabled.
 Use the benchmark-only override for the V8 Completion group and verify the
@@ -62,8 +70,8 @@ durable frontier published, WAL return, memtable publish complete, MVCC
 publication entry, MVCC publication complete, and Put return. Report missing,
 out-of-order and dropped records. The recorder selects the first 16,384
 eligible timestamp reservations. This early-run cohort is not a random sample
-of all 80,000 puts and may include startup effects. The reservation-to-return span excludes pre-reservation work. Check how the
-trace cohort's tail compares with the measured API distribution. Report
+of all 80,000 puts and may include startup effects. The reservation-to-return
+span excludes pre-reservation work. Check how the trace cohort's tail compares with the measured API distribution. Report
 adjacent spans and the largest span per slow Put without summing stage
 percentiles. Use each separate diagnostic to corroborate hypotheses, without
 joining observations across runs as if they came from the same Put.
