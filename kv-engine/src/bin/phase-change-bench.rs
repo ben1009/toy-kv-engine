@@ -135,6 +135,32 @@ mod linux {
         }
     }
 
+    #[cfg(feature = "bench")]
+    #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+    enum ActivationArm {
+        Worker,
+        Cold,
+        Warm,
+    }
+
+    #[cfg(feature = "bench")]
+    impl ActivationArm {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::Worker => "worker",
+                Self::Cold => "cold",
+                Self::Warm => "warm",
+            }
+        }
+
+        fn backend(self) -> V8DataBackend {
+            match self {
+                Self::Worker => V8DataBackend::Worker,
+                Self::Cold | Self::Warm => V8DataBackend::Adaptive,
+            }
+        }
+    }
+
     #[derive(Parser)]
     struct Args {
         /// New directory for this run's database and backup repository.
@@ -156,6 +182,14 @@ mod linux {
         /// Fail fast if the active V8 DATA backend does not match this expectation.
         #[arg(long, value_enum)]
         expected_v8_data_backend: Option<V8DataBackend>,
+        /// Compare pre-verified Worker, Cold Adaptive, and Warm Adaptive starts.
+        #[cfg(feature = "bench")]
+        #[arg(long, value_enum, requires = "qualification_format")]
+        activation_arm: Option<ActivationArm>,
+        /// Capture activation timings for an independent diagnostic run.
+        #[cfg(feature = "bench")]
+        #[arg(long, requires = "activation_arm")]
+        activation_diagnostics: bool,
     }
 
     #[derive(Clone, Copy)]
@@ -621,7 +655,50 @@ mod linux {
         })
     }
 
+    #[cfg(feature = "bench")]
+    fn warm_adaptive_worker(db: &KvEngine) -> Result<u64> {
+        let keys: Vec<_> = (0_u64..64).map(u64::to_be_bytes).collect();
+        let batch: Vec<_> = keys
+            .iter()
+            .map(|key| WriteBatchRecord::Put(key.as_slice(), VALUE))
+            .collect();
+        db.write_batch(&batch)?;
+        ensure!(
+            db.benchmark_adaptive_solo_state() == Some((false, true)),
+            "warm-up Batch64 did not activate the Adaptive worker"
+        );
+        for start in (64_u64..4160).step_by(64) {
+            for key in start..start + 64 {
+                db.put(&key.to_be_bytes(), VALUE)?;
+            }
+            if db.benchmark_adaptive_solo_state() == Some((true, true)) {
+                return Ok(start + 64);
+            }
+        }
+        anyhow::bail!("warm-up did not return to SoloIdle with an initialized worker")
+    }
+
     fn qualify(args: Args, format: QualificationFormat, burst_config: BurstConfig) -> Result<()> {
+        #[cfg(feature = "bench")]
+        if let Some(arm) = args.activation_arm {
+            ensure!(
+                matches!(format, QualificationFormat::V8)
+                    && args.expected_v8_data_backend == Some(arm.backend())
+                    && matches!(burst_config.workload, Burst::Batch64)
+                    && burst_config.writers == 8
+                    && burst_config.calls_per_writer == 4,
+                "activation arms require V8, explicit matching backend, and Batch64 with 8 writers × 4 calls"
+            );
+            ensure!(
+                !args.activation_diagnostics || arm != ActivationArm::Worker,
+                "activation diagnostics require an Adaptive arm"
+            );
+            ensure!(
+                (std::env::var("TOYKV_WAL_V8_ADAPTIVE_DIAG").as_deref() == Ok("1"))
+                    == args.activation_diagnostics,
+                "set TOYKV_WAL_V8_ADAPTIVE_DIAG=1 only for an explicit activation diagnostic"
+            );
+        }
         let db = open(&args.path, format, args.expected_v8_data_backend)?;
         let v8_data_backend = db.active_v8_data_backend();
         let db_path = args.path.join("db");
@@ -637,16 +714,59 @@ mod linux {
             Ok(())
         };
         let burst_puts = burst_config.puts()?;
-        let (initial, timing) = write_burst(&db, 10_000, burst_config, || {
-            qualified_phase(10_000, || put_range(0, 10_000))
+        let first_key = {
+            #[cfg(feature = "bench")]
+            if args.activation_arm == Some(ActivationArm::Warm) {
+                warm_adaptive_worker(&db)?
+            } else {
+                0
+            }
+            #[cfg(not(feature = "bench"))]
+            0
+        };
+        #[cfg(feature = "bench")]
+        let arm = args.activation_arm.map(ActivationArm::as_str);
+        #[cfg(not(feature = "bench"))]
+        let arm = Option::<&str>::None;
+        let ((initial, state_at_release), timing) =
+            write_burst(&db, first_key + 10_000, burst_config, || {
+                let initial = qualified_phase(10_000, || put_range(first_key, 10_000))?;
+                #[cfg(feature = "bench")]
+                let mut state_at_release = None;
+                #[cfg(not(feature = "bench"))]
+                let state_at_release = Option::<(bool, bool)>::None;
+                #[cfg(feature = "bench")]
+                if let Some(arm) = args.activation_arm {
+                    let expected = match arm {
+                        ActivationArm::Worker => None,
+                        ActivationArm::Cold => Some((true, false)),
+                        ActivationArm::Warm => Some((true, true)),
+                    };
+                    state_at_release = db.benchmark_adaptive_solo_state();
+                    ensure!(
+                        state_at_release == expected,
+                        "unexpected Adaptive state at release"
+                    );
+                }
+                Ok((initial, state_at_release))
+            })?;
+        let transition = qualified_phase(200, || put_range(first_key + 10_000 + burst_puts, 200))?;
+        let recovery = qualified_phase(10_000, || {
+            put_range(first_key + 10_200 + burst_puts, 10_000)
         })?;
-        let transition = qualified_phase(200, || put_range(10_000 + burst_puts, 200))?;
-        let recovery = qualified_phase(10_000, || put_range(10_200 + burst_puts, 10_000))?;
+        #[cfg(feature = "bench")]
+        let activation = if args.activation_diagnostics {
+            Some(snapshot(&db)?)
+        } else {
+            None
+        };
         let (wal_after, sst_after) = storage_files(&db_path)?;
         ensure!(
             wal_before == wal_after && sst_after.is_empty(),
             "WAL rotation or SST flush during qualification"
         );
+        #[cfg(not(feature = "bench"))]
+        let activation = Option::<Value>::None;
         db.close()?;
         let mut burst = phase_metrics(burst_puts, timing.wall, timing.before, timing.after);
         timing.add_details(&mut burst);
@@ -665,6 +785,12 @@ mod linux {
                 "point_to_burst_gap_ns": timing.released_at.duration_since(initial.completed_at).as_nanos(),
                 "burst_to_point_gap_ns": transition.started_at.duration_since(timing.completed_at).as_nanos(),
                 "release_to_first_api_ns": timing.writers.iter().filter_map(|writer| writer.release_to_first_api_ns).min(),
+                "activation_arm": arm,
+                "adaptive_state_at_release": state_at_release.map(|(solo_idle, worker_initialized)| {
+                    json!({"solo_idle": solo_idle, "worker_initialized": worker_initialized})
+                }),
+                "warmup_puts": first_key,
+                "activation_diagnostics": activation,
                 "initial": initial.metrics(),
                 "burst_phase": burst,
                 "transition": transition.metrics(),

@@ -6096,6 +6096,12 @@ impl MemTable {
 
     #[cfg(feature = "bench")]
     #[doc(hidden)]
+    pub(crate) fn benchmark_adaptive_solo_state(&self) -> Option<(bool, bool)> {
+        self.wal.as_ref()?.benchmark_adaptive_solo_state()
+    }
+
+    #[cfg(feature = "bench")]
+    #[doc(hidden)]
     pub(crate) fn adaptive_diagnostics(&self) -> Option<serde_json::Value> {
         self.wal.as_ref()?.adaptive_diagnostics()
     }

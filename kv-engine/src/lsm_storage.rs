@@ -10169,6 +10169,16 @@ impl KvEngine {
 
     #[cfg(feature = "bench")]
     #[doc(hidden)]
+    pub fn benchmark_adaptive_solo_state(&self) -> Option<(bool, bool)> {
+        self.inner
+            .state
+            .load()
+            .memtable
+            .benchmark_adaptive_solo_state()
+    }
+
+    #[cfg(feature = "bench")]
+    #[doc(hidden)]
     pub fn adaptive_diagnostics(&self) -> Option<serde_json::Value> {
         self.inner.state.load().memtable.adaptive_diagnostics()
     }

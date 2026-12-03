@@ -4401,12 +4401,30 @@ enum AdaptiveExternalSyncAction<'a> {
 type AdaptiveTestHook = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(feature = "bench")]
+#[derive(serde::Serialize)]
+struct ActivationDiagnostic {
+    #[serde(skip)]
+    started_at: Instant,
+    worker_init_lock_wait_ns: Vec<u128>,
+    rebase_lock_wait_ns: Vec<u128>,
+    worker_spawn_ns: Option<u128>,
+    worker_ready_ns: Option<u128>,
+    solo_drain_wait_ns: Option<u128>,
+    rebase_rpc_ns: Option<u128>,
+    activation_total_ns: Option<u128>,
+    first_parallel_submit_ns: Option<u128>,
+    activation_waiters: u64,
+    demotion_ns: Option<u128>,
+}
+
+#[cfg(feature = "bench")]
 #[derive(Default)]
 struct AdaptiveDiagnostics {
     solo_writes: std::sync::atomic::AtomicU64,
     parallel_writes: std::sync::atomic::AtomicU64,
     demotion_outcomes: Mutex<std::collections::BTreeMap<&'static str, u64>>,
     rebase_rpc_ns: Mutex<Vec<u128>>,
+    activations: Mutex<std::collections::BTreeMap<u64, ActivationDiagnostic>>,
 }
 
 struct AdaptiveDataBackend {
@@ -4816,6 +4834,37 @@ impl AdaptiveDataBackend {
         }
     }
 
+    #[cfg(feature = "bench")]
+    fn record_activation_start(&self, activation: ParallelActivation) {
+        if let Some(diag) = &self.diagnostics {
+            diag.activations.lock().insert(
+                activation.generation,
+                ActivationDiagnostic {
+                    started_at: Instant::now(),
+                    worker_init_lock_wait_ns: Vec::new(),
+                    rebase_lock_wait_ns: Vec::new(),
+                    worker_spawn_ns: None,
+                    worker_ready_ns: activation.worker_ready.then_some(0),
+                    solo_drain_wait_ns: activation.solo_drained.then_some(0),
+                    rebase_rpc_ns: None,
+                    activation_total_ns: None,
+                    first_parallel_submit_ns: None,
+                    activation_waiters: 0,
+                    demotion_ns: None,
+                },
+            );
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    fn record_activation(&self, generation: u64, update: impl FnOnce(&mut ActivationDiagnostic)) {
+        if let Some(diag) = &self.diagnostics
+            && let Some(sample) = diag.activations.lock().get_mut(&generation)
+        {
+            update(sample);
+        }
+    }
+
     fn try_finish_activation_locked(&self, state: &mut AdaptiveBackendState) {
         let AdaptiveLifecycle::DrainingToParallel {
             active_token,
@@ -4847,6 +4896,10 @@ impl AdaptiveDataBackend {
             self.opened_at.elapsed().as_nanos() as u64,
             Ordering::Relaxed,
         );
+        #[cfg(feature = "bench")]
+        self.record_activation(generation, |sample| {
+            sample.activation_total_ns = Some(sample.started_at.elapsed().as_nanos());
+        });
         self.atomic_parallel_state.store(
             Self::encode_parallel_state(true, true, false, generation, 0),
             Ordering::Release,
@@ -4958,6 +5011,10 @@ impl AdaptiveDataBackend {
             } => {
                 let _ = active_token;
                 activation.solo_drained = true;
+                #[cfg(feature = "bench")]
+                self.record_activation(activation.generation, |sample| {
+                    sample.solo_drain_wait_ns = Some(sample.started_at.elapsed().as_nanos());
+                });
                 state.lifecycle = AdaptiveLifecycle::DrainingToParallel {
                     active_token: None,
                     activation,
@@ -5017,6 +5074,8 @@ impl AdaptiveDataBackend {
                     cursor_rebased: !state.worker_needs_rebase,
                     generation: state.next_generation,
                 };
+                #[cfg(feature = "bench")]
+                self.record_activation_start(activation);
                 state.lifecycle = AdaptiveLifecycle::DrainingToParallel {
                     active_token: None,
                     activation,
@@ -5038,6 +5097,8 @@ impl AdaptiveDataBackend {
                     cursor_rebased: !state.worker_needs_rebase,
                     generation: state.next_generation,
                 };
+                #[cfg(feature = "bench")]
+                self.record_activation_start(activation);
                 state.lifecycle = AdaptiveLifecycle::DrainingToParallel {
                     active_token: Some(active_token),
                     activation,
@@ -5106,6 +5167,10 @@ impl AdaptiveDataBackend {
                     ));
                 }
                 state.pending_activation_waiters += 1;
+                #[cfg(feature = "bench")]
+                self.record_activation(activation.generation, |sample| {
+                    sample.activation_waiters += 1;
+                });
                 Ok(WalV8ExecutionGuardAcquisition::MustWait(
                     WalV8ExecutionGuardWaiter {
                         adaptive: self,
@@ -5192,7 +5257,16 @@ impl AdaptiveDataBackend {
         &self,
         target_generation: u64,
     ) -> Result<WalV8ExecutionGuardWaitOutcome> {
+        #[cfg(feature = "bench")]
+        let wait_start = self.diagnostics.as_ref().map(|_| Instant::now());
         let _init_guard = self.worker_init.lock();
+        #[cfg(feature = "bench")]
+        if let Some(start) = wait_start {
+            let elapsed = start.elapsed().as_nanos();
+            self.record_activation(target_generation, |sample| {
+                sample.worker_init_lock_wait_ns.push(elapsed);
+            });
+        }
         if self.client.get().is_some() {
             let mut state = self.state.lock();
             if let AdaptiveLifecycle::DrainingToParallel { activation, .. } = &mut state.lifecycle
@@ -5227,7 +5301,16 @@ impl AdaptiveDataBackend {
         }
 
         // Spawn outside `self.state` mutex (and outside `active_memtable_lock`).
+        #[cfg(feature = "bench")]
+        let spawn_start = self.diagnostics.as_ref().map(|_| Instant::now());
         let spawn_result = self.spawn_lazy_worker();
+        #[cfg(feature = "bench")]
+        if let Some(start) = spawn_start {
+            let elapsed = start.elapsed().as_nanos();
+            self.record_activation(target_generation, |sample| {
+                sample.worker_spawn_ns = Some(elapsed);
+            });
+        }
 
         let mut state = self.state.lock();
         if self.worker_spec.coordinator.is_poisoned() {
@@ -5269,6 +5352,10 @@ impl AdaptiveDataBackend {
                 let _ = self.direct_completions.set(receiver);
                 let _ = self.worker_progress.set(progress);
                 *self.worker.lock() = Some(worker);
+                #[cfg(feature = "bench")]
+                self.record_activation(target_generation, |sample| {
+                    sample.worker_ready_ns = Some(sample.started_at.elapsed().as_nanos());
+                });
 
                 if let AdaptiveLifecycle::DrainingToParallel {
                     activation,
@@ -5363,7 +5450,16 @@ impl AdaptiveDataBackend {
             }
         }
 
+        #[cfg(feature = "bench")]
+        let wait_start = self.diagnostics.as_ref().map(|_| Instant::now());
         let _init_guard = self.worker_init.lock();
+        #[cfg(feature = "bench")]
+        if let Some(start) = wait_start {
+            let elapsed = start.elapsed().as_nanos();
+            self.record_activation(target_generation, |sample| {
+                sample.rebase_lock_wait_ns.push(elapsed);
+            });
+        }
         let (next_ticket, next_file_offset) = {
             let mut state = self.state.lock();
             if self.worker_spec.coordinator.is_poisoned() {
@@ -5434,6 +5530,9 @@ impl AdaptiveDataBackend {
         if let (Some(start), Some(diag)) = (rebase_start, &self.diagnostics) {
             let nanos = start.elapsed().as_nanos();
             diag.rebase_rpc_ns.lock().push(nanos);
+            self.record_activation(target_generation, |sample| {
+                sample.rebase_rpc_ns = Some(nanos)
+            });
         }
         #[cfg(test)]
         if let Some(hook) = self.rebase_after_rpc_hook.lock().take() {
@@ -5861,6 +5960,10 @@ impl AdaptiveDataBackend {
         }
         state.lifecycle = AdaptiveLifecycle::SoloIdle;
         state.worker_needs_rebase = true;
+        #[cfg(feature = "bench")]
+        self.record_activation(generation, |sample| {
+            sample.demotion_ns = Some(sample.started_at.elapsed().as_nanos());
+        });
         self.cv.notify_all();
         #[cfg(feature = "bench")]
         record("demoted");
@@ -6107,11 +6210,26 @@ impl WalV8DataBackend {
     fn submit_group(&self, group: WriteGroup<WalV8DataBuffer>) -> Result<u64> {
         match self {
             Self::Worker { client, .. } => client.submit_group(group),
-            Self::Adaptive(adaptive) => adaptive
-                .client
-                .get()
-                .context("Adaptive DATA worker is not initialized")?
-                .submit_group(group),
+            Self::Adaptive(adaptive) => {
+                let result = adaptive
+                    .client
+                    .get()
+                    .context("Adaptive DATA worker is not initialized")?
+                    .submit_group(group);
+                #[cfg(feature = "bench")]
+                if adaptive.diagnostics.is_some()
+                    && result.is_ok()
+                    && let Some(generation) = adaptive.atomic_parallel_active_generation()
+                {
+                    adaptive.record_activation(generation, |sample| {
+                        if sample.first_parallel_submit_ns.is_none() {
+                            sample.first_parallel_submit_ns =
+                                Some(sample.started_at.elapsed().as_nanos());
+                        }
+                    });
+                }
+                result
+            }
             Self::SoloDirect { .. } => anyhow::bail!("Solo DATA has no worker"),
         }
     }
@@ -9604,6 +9722,18 @@ impl WalV8ParallelWriter {
     }
 
     #[cfg(feature = "bench")]
+    pub(crate) fn benchmark_adaptive_solo_state(&self) -> Option<(bool, bool)> {
+        let WalV8DataBackend::Adaptive(adaptive) = &self.io.data_backend else {
+            return None;
+        };
+        let state = adaptive.state.lock();
+        Some((
+            matches!(state.lifecycle, AdaptiveLifecycle::SoloIdle),
+            adaptive.client.get().is_some(),
+        ))
+    }
+
+    #[cfg(feature = "bench")]
     pub(crate) fn adaptive_diagnostics(&self) -> Option<serde_json::Value> {
         let WalV8DataBackend::Adaptive(adaptive) = &self.io.data_backend else {
             return None;
@@ -9623,6 +9753,7 @@ impl WalV8ParallelWriter {
             "parallel_writes": diag.parallel_writes.load(Ordering::Relaxed),
             "demotion_outcomes": *diag.demotion_outcomes.lock(),
             "rebase_rpc_ns": *diag.rebase_rpc_ns.lock(),
+            "activations": *diag.activations.lock(),
         }))
     }
 
