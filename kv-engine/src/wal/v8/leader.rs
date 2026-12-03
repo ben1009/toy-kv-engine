@@ -4485,6 +4485,8 @@ struct AdaptiveDataBackend {
     last_activated_at_ns: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     demotion_cooldown_ns: std::sync::atomic::AtomicU64,
+    #[cfg(all(feature = "bench", not(test)))]
+    bench_demotion_cooldown_ns: u64,
     #[cfg(test)]
     demotion_point_streak: std::sync::atomic::AtomicU32,
     #[cfg(test)]
@@ -4535,6 +4537,19 @@ impl AdaptiveDataBackend {
             is_o_direct_file(&data_file)?,
             "Adaptive DATA requires an O_DIRECT file"
         );
+        #[cfg(all(feature = "bench", not(test)))]
+        let bench_demotion_cooldown_ns = match std::env::var("TOYKV_BENCH_V8_DEMOTION_COOLDOWN_MS")
+        {
+            Ok(value) => {
+                let ms = value
+                    .parse::<u64>()
+                    .context("parse TOYKV_BENCH_V8_DEMOTION_COOLDOWN_MS")?;
+                ensure!(ms <= 50, "benchmark demotion cooldown must be in 0..=50 ms");
+                ms * 1_000_000
+            }
+            Err(std::env::VarError::NotPresent) => ADAPTIVE_DEMOTION_COOLDOWN_NS,
+            Err(error) => return Err(error).context("read TOYKV_BENCH_V8_DEMOTION_COOLDOWN_MS"),
+        };
         let worker_file = Arc::new(
             data_file
                 .try_clone()
@@ -4552,6 +4567,8 @@ impl AdaptiveDataBackend {
             last_activated_at_ns: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             demotion_cooldown_ns: std::sync::atomic::AtomicU64::new(ADAPTIVE_DEMOTION_COOLDOWN_NS),
+            #[cfg(all(feature = "bench", not(test)))]
+            bench_demotion_cooldown_ns,
             #[cfg(test)]
             demotion_point_streak: std::sync::atomic::AtomicU32::new(
                 ADAPTIVE_DEMOTION_POINT_STREAK,
@@ -4646,7 +4663,11 @@ impl AdaptiveDataBackend {
         {
             self.demotion_cooldown_ns.load(Ordering::Relaxed)
         }
-        #[cfg(not(test))]
+        #[cfg(all(feature = "bench", not(test)))]
+        {
+            self.bench_demotion_cooldown_ns
+        }
+        #[cfg(not(any(feature = "bench", test)))]
         {
             ADAPTIVE_DEMOTION_COOLDOWN_NS
         }
@@ -9749,6 +9770,7 @@ impl WalV8ParallelWriter {
             "worker_needs_rebase": state.worker_needs_rebase,
             "point_streak": (word >> ADAPTIVE_STREAK_SHIFT) & ADAPTIVE_STREAK_MASK,
             "cooldown_elapsed": adaptive.cooldown_elapsed_for_auto_demote(),
+            "demotion_cooldown_ns": adaptive.hysteresis_demotion_cooldown_ns(),
             "solo_writes": diag.solo_writes.load(Ordering::Relaxed),
             "parallel_writes": diag.parallel_writes.load(Ordering::Relaxed),
             "demotion_outcomes": *diag.demotion_outcomes.lock(),

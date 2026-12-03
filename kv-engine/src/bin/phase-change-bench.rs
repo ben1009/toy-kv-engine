@@ -161,6 +161,29 @@ mod linux {
         }
     }
 
+    #[cfg(feature = "bench")]
+    const COOLDOWN_POINT_SPANS: [usize; 3] = [32, 200, 1_000];
+
+    #[cfg(feature = "bench")]
+    const COOLDOWN_BURSTS: usize = 12;
+
+    #[cfg(feature = "bench")]
+    #[derive(Clone, Copy, ValueEnum)]
+    enum MixedQualification {
+        Recovery,
+        Frequent,
+    }
+
+    #[cfg(feature = "bench")]
+    impl MixedQualification {
+        fn point_spans(self) -> &'static [usize] {
+            match self {
+                Self::Recovery => &COOLDOWN_POINT_SPANS,
+                Self::Frequent => &[64, 128],
+            }
+        }
+    }
+
     #[derive(Parser)]
     struct Args {
         /// New directory for this run's database and backup repository.
@@ -190,6 +213,14 @@ mod linux {
         #[cfg(feature = "bench")]
         #[arg(long, requires = "activation_arm")]
         activation_diagnostics: bool,
+        /// Run 12 short Batch64 bursts interleaved with Point1 recovery phases.
+        #[cfg(feature = "bench")]
+        #[arg(long, conflicts_with_all = ["qualification_format", "alignment"])]
+        cooldown_mixed: bool,
+        /// Score repeated Point1 and Batch64 writes with WAL diagnostics disabled.
+        #[cfg(feature = "bench")]
+        #[arg(long, value_enum, conflicts_with_all = ["qualification_format", "alignment", "cooldown_mixed"])]
+        mixed_qualification: Option<MixedQualification>,
     }
 
     #[derive(Clone, Copy)]
@@ -803,6 +834,122 @@ mod linux {
         Ok(())
     }
 
+    #[cfg(feature = "bench")]
+    fn qualify_mixed(args: Args, config: BurstConfig, workload: MixedQualification) -> Result<()> {
+        ensure!(
+            matches!(config.workload, Burst::Batch64)
+                && config.writers == 8
+                && config.calls_per_writer == 4
+                && args.expected_v8_data_backend == Some(V8DataBackend::Adaptive),
+            "mixed qualification requires Adaptive Batch64 with eight writers and four calls"
+        );
+        ensure!(
+            std::env::var_os("TOYKV_WAL_V8_ADAPTIVE_DIAG").is_none(),
+            "unset TOYKV_WAL_V8_ADAPTIVE_DIAG for mixed qualification"
+        );
+        let cooldown_ms = std::env::var("TOYKV_BENCH_V8_DEMOTION_COOLDOWN_MS")
+            .context("set the benchmark demotion cooldown explicitly")?
+            .parse::<u64>()?;
+
+        let db = open(
+            &args.path,
+            QualificationFormat::V8,
+            args.expected_v8_data_backend,
+        )?;
+        let db_path = args.path.join("db");
+        let (wal_before, sst_before) = storage_files(&db_path)?;
+        ensure!(
+            !wal_before.is_empty() && sst_before.is_empty(),
+            "unexpected initial storage state"
+        );
+
+        let point = |first_key: u64, puts: u64, sample: bool| -> Result<_> {
+            let first_200 = sample && puts >= 200;
+            let mut early_wall = None;
+            let timing = qualified_phase(puts, || {
+                let began = first_200.then(Instant::now);
+                for offset in 0..puts {
+                    db.put(&(first_key + offset).to_be_bytes(), VALUE)?;
+                    if offset == 199 {
+                        early_wall = began.map(|start| start.elapsed());
+                    }
+                }
+                Ok(())
+            })?;
+            Ok((timing, early_wall))
+        };
+
+        let spans = workload.point_spans();
+        let point_count = |phase: usize| -> u64 {
+            if phase == 0 {
+                5_000
+            } else {
+                spans[(phase - 1) % spans.len()] as u64
+            }
+        };
+        let burst_puts = config.puts()?;
+        let mut points = Vec::with_capacity(COOLDOWN_BURSTS + 1);
+        let mut bursts = Vec::with_capacity(COOLDOWN_BURSTS);
+        let mut first_key = 0;
+        for phase in 0..COOLDOWN_BURSTS {
+            let puts = point_count(phase);
+            let (point_timing, burst) = write_burst(&db, first_key + puts, config, || {
+                point(first_key, puts, phase != 0)
+            })?;
+            points.push(point_timing);
+            bursts.push(burst);
+            first_key += puts + burst_puts;
+        }
+        let last_puts = point_count(COOLDOWN_BURSTS);
+        points.push(point(first_key, last_puts, true)?);
+        let initial = &points[0].0;
+        let final_point = &points[COOLDOWN_BURSTS].0;
+        let mixed_puts = first_key + last_puts - initial.puts;
+        let mixed = phase_metrics(
+            mixed_puts,
+            final_point
+                .completed_at
+                .duration_since(initial.completed_at),
+            initial.after,
+            final_point.after,
+        );
+        let (wal_after, sst_after) = storage_files(&db_path)?;
+        ensure!(
+            wal_before == wal_after && sst_after.is_empty(),
+            "WAL rotation or SST flush during mixed qualification"
+        );
+        let backend = db.active_v8_data_backend();
+        db.close()?;
+
+        let phases: Vec<_> = bursts
+            .iter()
+            .zip(&points[1..])
+            .map(|(burst, (point, early))| {
+                json!({
+                    "burst": phase_metrics(burst_puts, burst.wall, burst.before, burst.after),
+                    "point": point.metrics(),
+                    "first_200_wall_ns": early.map(|wall| wall.as_nanos()),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "complete": true,
+                "v8_data_backend": backend,
+                "demotion_cooldown_ms": cooldown_ms,
+                "point_spans": spans,
+                "initial": initial.metrics(),
+                "mixed": mixed,
+                "phases": phases,
+                "wal_files_before": wal_before.len(),
+                "wal_files_after": wal_after.len(),
+                "sst_files_after": sst_after.len(),
+            }))?
+        );
+        Ok(())
+    }
+
     pub(super) fn run() -> Result<()> {
         let args = Args::parse();
         let burst_config = BurstConfig {
@@ -813,6 +960,11 @@ mod linux {
                 Burst::Batch64 => 50,
             }),
         };
+        #[cfg(feature = "bench")]
+        if let Some(workload) = args.mixed_qualification {
+            // Fixed 8 × 4 Batch64 bursts and Point spans fit the 1 GiB segment.
+            return qualify_mixed(args, burst_config, workload);
+        }
         burst_config.validate_wal_capacity(args.qualification_format.is_some())?;
         #[cfg(not(feature = "bench"))]
         ensure!(
@@ -834,6 +986,21 @@ mod linux {
             matches!(args.window, 200 | 500),
             "window must be 200 or 500"
         );
+        // This schedule fits the existing diagnostic capacity bound at 8 × 4 calls.
+        let bursts = if args.cooldown_mixed {
+            ensure!(
+                matches!(burst_config.workload, Burst::Batch64)
+                    && burst_config.writers == 8
+                    && burst_config.calls_per_writer == 4
+                    && args.window == 200
+                    && args.expected_v8_data_backend == Some(V8DataBackend::Adaptive),
+                "cooldown diagnostics require Adaptive Batch64, 8 writers × 4 calls and 200-put windows"
+            );
+            COOLDOWN_BURSTS
+        } else {
+            2
+        };
+        let final_phase = 2 * bursts + 1;
         let db = open(
             &args.path,
             QualificationFormat::V8,
@@ -870,8 +1037,14 @@ mod linux {
         let mut windows = Vec::new();
         let mut first_key = 0_u64;
         let mut baseline = 0.0;
-        for phase in [1, 3, 5] {
-            let puts = if phase == 1 { 5_000 } else { 10_200 };
+        for phase in (1..=final_phase).step_by(2) {
+            let puts = if phase == 1 {
+                5_000
+            } else if args.cooldown_mixed {
+                COOLDOWN_POINT_SPANS[(phase / 2 - 1) % COOLDOWN_POINT_SPANS.len()]
+            } else {
+                10_200
+            };
             let seed = if let Some(alignment) = args.alignment
                 && phase > 1
             {
@@ -901,9 +1074,21 @@ mod linux {
                     let count = args.window.min(puts - offset);
                     let start = DiagnosticStart::read(&db)?;
                     let before = Usage::read()?;
+                    let mut put_latencies =
+                        Vec::with_capacity(if args.cooldown_mixed && phase > 1 && offset == 0 {
+                            count
+                        } else {
+                            0
+                        });
+                    let sample_latency = put_latencies.capacity() > 0;
                     let began = Instant::now();
                     for key in first_key..first_key + count as u64 {
-                        db.put(&key.to_be_bytes(), VALUE)?;
+                        let key = key.to_be_bytes();
+                        let started = sample_latency.then(Instant::now);
+                        db.put(&key, VALUE)?;
+                        if let Some(started) = started {
+                            put_latencies.push(started.elapsed().as_nanos());
+                        }
                     }
                     let wall = began.elapsed();
                     let after = Usage::read()?;
@@ -920,6 +1105,11 @@ mod linux {
                         before,
                         after,
                     )?;
+                    if sample_latency {
+                        put_latencies.sort_unstable();
+                        sample["point_put_p99_ns"] =
+                            json!(put_latencies[(99 * count).div_ceil(100) - 1]);
+                    }
                     phase_wall += wall;
                     if phase > 1 {
                         let recovery = count as f64 / wall.as_secs_f64() / baseline;
@@ -948,7 +1138,7 @@ mod linux {
                 }
                 Ok(())
             };
-            if phase == 5 {
+            if phase == final_phase {
                 write_point_phase()?;
                 break;
             }
@@ -980,6 +1170,7 @@ mod linux {
             wal_after == wal_before && sst_after.is_empty(),
             "WAL rotation or SST flush during diagnostic"
         );
+        let cooldown_diagnostics = args.cooldown_mixed.then(|| snapshot(&db)).transpose()?;
         db.close()?;
         let result = json!({
             "complete": true,
@@ -1005,6 +1196,7 @@ mod linux {
                 "coalesce_ready_target": io.coalesce_ready_target,
             },
             "windows": windows,
+            "cooldown_diagnostics": cooldown_diagnostics,
         });
         println!("{}", serde_json::to_string_pretty(&result)?);
         Ok(())
