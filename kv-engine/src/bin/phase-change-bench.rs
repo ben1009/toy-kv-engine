@@ -35,6 +35,21 @@ mod linux {
         Batch64,
     }
 
+    #[derive(Clone, Copy, Debug, ValueEnum)]
+    enum Alignment {
+        DataFirst,
+        FrontierFirst,
+    }
+
+    impl Alignment {
+        fn parity(self) -> u64 {
+            match self {
+                Self::DataFirst => 0,
+                Self::FrontierFirst => 1,
+            }
+        }
+    }
+
     #[derive(Parser)]
     struct Args {
         /// New directory for this run's database and backup repository.
@@ -43,6 +58,8 @@ mod linux {
         burst: Burst,
         #[arg(long, default_value_t = 200)]
         window: usize,
+        #[arg(long, value_enum)]
+        alignment: Option<Alignment>,
     }
 
     struct Usage {
@@ -170,6 +187,7 @@ mod linux {
         write: impl FnOnce() -> Result<()>,
     ) -> Result<(Duration, Value)> {
         let before = snapshot(db)?;
+        let profile_before = db.write_profile();
         let usage = Usage::read()?;
         let start = Instant::now();
         write().with_context(|| {
@@ -178,6 +196,7 @@ mod linux {
         let wall = start.elapsed();
         let end = Usage::read()?;
         let after = snapshot(db)?;
+        let profile_after = db.write_profile();
         let count = |state: &Value, field| state[field].as_u64().expect("diagnostic counter");
         let solo = count(&after, "solo_writes").checked_sub(count(&before, "solo_writes"));
         let parallel =
@@ -200,6 +219,8 @@ mod linux {
                 "involuntary_context_switches": end.involuntary - usage.involuntary,
                 "solo_writes": solo,
                 "parallel_writes": parallel,
+                "fdatasync_ns": profile_after.wal_fdatasync_ns - profile_before.wal_fdatasync_ns,
+                "sync_count": profile_after.wal_sync_count - profile_before.wal_sync_count,
                 "before": before,
                 "after": after,
             }),
@@ -240,6 +261,23 @@ mod linux {
             "unexpected initial storage state"
         );
 
+        let extent = io
+            .sliding_extent_preparation
+            .context("missing V8 extent preparation")?;
+        let parity = |db: &KvEngine| -> Result<u64> {
+            let offset = snapshot(db)?["next_offset"]
+                .as_u64()
+                .context("missing WAL cursor")?;
+            let relative = offset
+                .checked_sub(extent.start_offset)
+                .context("WAL precedes extent origin")?;
+            ensure!(
+                extent.window_bytes.is_multiple_of(8192),
+                "expected an even number of frames per extent"
+            );
+            Ok((relative / 4096) % 2)
+        };
+        let mut seeds = Vec::new();
         let mut windows = Vec::new();
         let mut first_key = 0_u64;
         let mut baseline = 0.0;
@@ -257,6 +295,21 @@ mod linux {
                 continue;
             }
 
+            if let Some(alignment) = args.alignment
+                && phase > 1
+            {
+                if parity(&db)? != alignment.parity() {
+                    // One two-frame DATA and its FRONTIER advance the physical cursor
+                    // by three frames. Keep this alignment write outside timed windows.
+                    db.put(&first_key.to_be_bytes(), &[0x5a; 4096])?;
+                    seeds.push(first_key);
+                    first_key += 1;
+                }
+                ensure!(
+                    parity(&db)? == alignment.parity(),
+                    "failed to establish recovery alignment"
+                );
+            }
             let puts = if phase == 1 { 5_000 } else { 10_200 };
             let mut phase_wall = Duration::ZERO;
             for offset in (0..puts).step_by(args.window) {
@@ -282,6 +335,14 @@ mod linux {
                 windows.push(sample);
                 first_key += count as u64;
             }
+            if let Some(alignment) = args.alignment
+                && phase > 1
+            {
+                ensure!(
+                    parity(&db)? == alignment.parity(),
+                    "recovery changed WAL frame alignment"
+                );
+            }
             if phase == 1 {
                 baseline = puts as f64 / phase_wall.as_secs_f64();
             }
@@ -296,6 +357,8 @@ mod linux {
             "complete": true,
             "burst": format!("{:?}", args.burst),
             "point_window": args.window,
+            "alignment": args.alignment.map(|a| format!("{a:?}")),
+            "alignment_seed_keys": seeds,
             "baseline_put_ops_per_sec": baseline,
             "wal_files_before": wal_before.len(),
             "wal_files_after": wal_after.len(),

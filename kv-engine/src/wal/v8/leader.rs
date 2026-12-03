@@ -2555,20 +2555,37 @@ impl WalV8ExtentPreallocator {
         if !self.strategy.is_point_only() {
             return Ok(());
         }
+        let policy = if write_class == WalV8WriteClass::Point && frame_bytes == FRAME_LEN_U64 {
+            WalV8ExtentPolicy::Lookahead
+        } else {
+            WalV8ExtentPolicy::FallocateOnly
+        };
+        self.register_extent_policy(start, end, policy)
+    }
+
+    fn register_solo_point_frontier(&self, start: u64, end: u64) -> Result<()> {
+        // A FRONTIER can choose the policy only when it is the first frame in
+        // a new extent. Within an extent, DATA already selected the policy.
+        if self.strategy.is_point_only() && self.extent_window_start(start)? == start {
+            self.register_extent_policy(start, end, WalV8ExtentPolicy::Lookahead)?;
+        }
+        Ok(())
+    }
+
+    fn register_extent_policy(
+        &self,
+        start: u64,
+        end: u64,
+        policy: WalV8ExtentPolicy,
+    ) -> Result<()> {
         ensure!(
             start < end
                 && start >= self.start_offset
                 && end <= self.max_file_size
                 && start.is_multiple_of(FRAME_LEN_U64)
                 && end.is_multiple_of(FRAME_LEN_U64),
-            "invalid V8 DATA range for extent policy registration"
+            "invalid V8 frame range for extent policy registration"
         );
-
-        let policy = if write_class == WalV8WriteClass::Point && frame_bytes == FRAME_LEN_U64 {
-            WalV8ExtentPolicy::Lookahead
-        } else {
-            WalV8ExtentPolicy::FallocateOnly
-        };
         let (_extent_state_timer, mut state) =
             mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
         if let Some(failure) = &state.failure {
@@ -2577,12 +2594,8 @@ impl WalV8ExtentPreallocator {
         let prepared_end = state.prepared_end;
         let mut extent_start = self.extent_window_start(start)?;
         while extent_start < end {
-            // The first admitted DATA range chooses the policy for this
-            // physical extent. Single-frame Point API writes can use lookahead;
-            // Batch API writes and multi-frame writes keep the existing
-            // fallocate-only path. Later ranges inherit the first owner's policy.
-            // If preparation already passed it, keep the conservative
-            // fallocate-only policy instead of claiming bytes were initialized.
+            // Preserve the first owner and never initialize an extent that
+            // preparation has already passed.
             state.extent_policies.insert_if_absent(
                 extent_start,
                 if extent_start < prepared_end {
@@ -9586,11 +9599,13 @@ impl WalV8ParallelWriter {
             return None;
         };
         let diag = adaptive.diagnostics.as_ref()?;
+        let next_offset = self.coordinator.last_frontier_end();
         let state = adaptive.state.lock();
         let word = adaptive.atomic_parallel_state.load(Ordering::Acquire);
         Some(serde_json::json!({
             "lifecycle": format!("{:?}", state.lifecycle),
             "generation": state.next_generation,
+            "next_offset": next_offset,
             "worker_needs_rebase": state.worker_needs_rebase,
             "point_streak": (word >> ADAPTIVE_STREAK_SHIFT) & ADAPTIVE_STREAK_MASK,
             "cooldown_elapsed": adaptive.cooldown_elapsed_for_auto_demote(),
@@ -10567,6 +10582,13 @@ impl WalV8ParallelWriter {
                 .frame_offset
                 .checked_add(FRAME_LEN_U64)
                 .context("v8 Parallel FRONTIER extent end overflows")?;
+            if is_solo
+                && last.frame_buffer_bytes == WAL_V8_FRAME_LEN
+                && let Some(preallocator) = &self.io.extent_preallocator
+            {
+                preallocator
+                    .register_solo_point_frontier(reservation.frame_offset, frontier_end)?;
+            }
             self.io.ensure_extent_prepared_through(frontier_end)?;
             self.io
                 .consume_extent_source_credit(reservation.frame_offset, frontier_end)?;
@@ -12008,6 +12030,42 @@ mod tests {
                 .all(|byte| *byte == 0)
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn solo_point_frontier_initializes_only_an_unclaimed_extent() -> Result<()> {
+        const WINDOW: u64 = WAL_V8_EXTENT_PREPARATION_CHUNK_BYTES as u64;
+        let directory = tempfile::tempdir()?;
+        let fixture = point_only_extent_preallocator_fixture(
+            &directory.path().join("solo-frontier.wal"),
+            1024 * 1024,
+            WINDOW,
+        )?;
+        let next = fixture.window_end;
+        let preallocator = &fixture.preallocator;
+
+        preallocator.register_data_range(
+            fixture.start_offset,
+            fixture.required_end,
+            WalV8WriteClass::Batch,
+            FRAME_LEN_U64,
+        )?;
+        preallocator.register_solo_point_frontier(
+            fixture.start_offset,
+            fixture.start_offset + FRAME_LEN_U64,
+        )?;
+        preallocator.ensure_prepared_through(next)?;
+        assert_eq!(preallocator.state.lock().initialized_bytes, 0);
+
+        preallocator.register_solo_point_frontier(next, next + FRAME_LEN_U64)?;
+        preallocator.ensure_prepared_through(next + FRAME_LEN_U64)?;
+        let state = preallocator.state.lock();
+        assert_eq!(
+            state.extent_policies.get(next),
+            Some(WalV8ExtentPolicy::Lookahead)
+        );
+        assert_eq!(state.initialized_bytes, WINDOW);
         Ok(())
     }
 
