@@ -12,7 +12,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, Barrier, OnceLock};
     use std::time::{Duration, Instant};
     use std::{fs, thread};
 
@@ -28,11 +28,71 @@ mod linux {
     use serde_json::{Value, json};
 
     const VALUE: &[u8] = &[0x5a; 1024];
+    const QUALIFICATION_POINT_PUTS: u64 = 20_200;
+    const DIAGNOSTIC_POINT_PUTS: u64 = 25_400;
 
     #[derive(Clone, Copy, Debug, ValueEnum)]
     enum Burst {
         Point8,
         Batch64,
+    }
+
+    #[derive(Clone, Copy)]
+    struct BurstConfig {
+        workload: Burst,
+        writers: usize,
+        calls_per_writer: u64,
+    }
+
+    impl BurstConfig {
+        fn calls(self) -> Result<u64> {
+            u64::try_from(self.writers)?
+                .checked_mul(self.calls_per_writer)
+                .context("burst call count overflow")
+        }
+
+        fn batch_size(self) -> u64 {
+            match self.workload {
+                Burst::Point8 => 1,
+                Burst::Batch64 => 64,
+            }
+        }
+
+        fn puts(self) -> Result<u64> {
+            self.calls()?
+                .checked_mul(self.batch_size())
+                .context("burst put count overflow")
+        }
+
+        fn wal_segment_bytes(self, qualification: bool) -> Result<u64> {
+            const FRAME_BYTES: u64 = 4096;
+            const FRAME_PAYLOAD_BYTES: u64 = 4008;
+            const SEGMENT_LIMIT: u64 = 1 << 30;
+
+            // As in write-perf, bound each commit by its DATA frames and one
+            // uncoalesced FRONTIER. Include both bursts and alignment writes
+            // in diagnostics, plus space for headers and extent preparation.
+            let frame_count = |writes: u64| {
+                (((VALUE.len() as u64 + 128) * writes).div_ceil(FRAME_PAYLOAD_BYTES)) + 1
+            };
+            let (repetitions, point_puts) = if qualification {
+                (1, QUALIFICATION_POINT_PUTS)
+            } else {
+                (2, DIAGNOSTIC_POINT_PUTS)
+            };
+            let required = self
+                .calls()?
+                .checked_mul(repetitions * frame_count(self.batch_size()))
+                .and_then(|frames| frames.checked_add(point_puts * frame_count(1)))
+                .and_then(|frames| frames.checked_mul(FRAME_BYTES))
+                .and_then(|bytes| bytes.checked_add(1 << 20))
+                .context("phase-change WAL size overflow")?;
+            ensure!(
+                required <= SEGMENT_LIMIT,
+                "burst requires a {required}-byte WAL budget without rotation, above the 1 GiB segment limit; reduce writers or calls per writer"
+            );
+            Ok(required.max(256 << 20))
+        }
     }
 
     #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -81,6 +141,11 @@ mod linux {
         path: PathBuf,
         #[arg(value_enum)]
         burst: Burst,
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..))]
+        burst_writers: u32,
+        /// Calls per writer. Defaults to 3000 for Point8 and 50 for Batch64.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        burst_calls_per_writer: Option<u64>,
         #[arg(long, default_value_t = 200)]
         window: usize,
         #[arg(long, value_enum)]
@@ -125,6 +190,7 @@ mod linux {
         path: &Path,
         format: QualificationFormat,
         expected_backend: Option<V8DataBackend>,
+        segment_bytes: u64,
     ) -> Result<Arc<KvEngine>> {
         fs::create_dir(path).with_context(|| format!("create {}", path.display()))?;
         let options = LsmStorageOptions {
@@ -155,9 +221,9 @@ mod linux {
                     repository: repository.clone(),
                     config: PersistedPitrConfig {
                         archive_interval: Duration::from_secs(3600),
-                        max_segment_bytes: 1 << 30,
-                        max_unarchived_bytes: 5 << 30,
-                        max_source_spool_bytes: 5 << 30,
+                        max_segment_bytes: segment_bytes,
+                        max_unarchived_bytes: 5 * segment_bytes,
+                        max_source_spool_bytes: 5 * segment_bytes,
                     },
                     runtime: PitrRuntimeOptions::default(),
                 })?,
@@ -225,37 +291,47 @@ mod linux {
         Ok(db)
     }
 
-    fn write_burst(db: &KvEngine, first_key: u64, burst: Burst) -> Result<()> {
-        let (calls, batch_size) = match burst {
-            Burst::Point8 => (3_000, 1),
-            Burst::Batch64 => (50, 64),
-        };
-        let ready = Barrier::new(8);
+    fn write_burst(db: &KvEngine, first_key: u64, burst: BurstConfig) -> Result<()> {
+        let batch_size = burst.batch_size();
+        let ready = Barrier::new(burst.writers);
+        let start = OnceLock::new();
         thread::scope(|scope| {
-            let writers: Vec<_> = (0..8)
-                .map(|writer| {
-                    let ready = &ready;
-                    scope.spawn(move || -> Result<()> {
-                        ready.wait();
-                        for call in 0..calls {
-                            let key = first_key + (writer * calls + call) * batch_size;
-                            match burst {
-                                Burst::Point8 => db.put(&key.to_be_bytes(), VALUE)?,
-                                Burst::Batch64 => {
-                                    let keys: Vec<_> =
-                                        (key..key + batch_size).map(u64::to_be_bytes).collect();
-                                    let batch: Vec<_> = keys
-                                        .iter()
-                                        .map(|key| WriteBatchRecord::Put(key.as_slice(), VALUE))
-                                        .collect();
-                                    db.write_batch(&batch)?;
-                                }
+            let mut writers = Vec::new();
+            for writer in 0..burst.writers {
+                let ready = &ready;
+                let start = &start;
+                let handle = thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
+                    if !start.wait() {
+                        return Ok(());
+                    }
+                    ready.wait();
+                    for call in 0..burst.calls_per_writer {
+                        let key = first_key
+                            + (writer as u64 * burst.calls_per_writer + call) * batch_size;
+                        match burst.workload {
+                            Burst::Point8 => db.put(&key.to_be_bytes(), VALUE)?,
+                            Burst::Batch64 => {
+                                let keys: Vec<_> =
+                                    (key..key + batch_size).map(u64::to_be_bytes).collect();
+                                let batch: Vec<_> = keys
+                                    .iter()
+                                    .map(|key| WriteBatchRecord::Put(key.as_slice(), VALUE))
+                                    .collect();
+                                db.write_batch(&batch)?;
                             }
                         }
-                        Ok(())
-                    })
-                })
-                .collect();
+                    }
+                    Ok(())
+                });
+                match handle {
+                    Ok(handle) => writers.push(handle),
+                    Err(error) => {
+                        let _ = start.set(false);
+                        return Err(error).context("spawn burst writer");
+                    }
+                }
+            }
+            let _ = start.set(true);
             let failures: Vec<_> = writers
                 .into_iter()
                 .enumerate()
@@ -358,8 +434,18 @@ mod linux {
         }))
     }
 
-    fn qualify(args: Args, format: QualificationFormat) -> Result<()> {
-        let db = open(&args.path, format, args.expected_v8_data_backend)?;
+    fn qualify(
+        args: Args,
+        format: QualificationFormat,
+        burst_config: BurstConfig,
+        segment_bytes: u64,
+    ) -> Result<()> {
+        let db = open(
+            &args.path,
+            format,
+            args.expected_v8_data_backend,
+            segment_bytes,
+        )?;
         let v8_data_backend = db.active_v8_data_backend();
         let db_path = args.path.join("db");
         let (wal_before, sst_before) = storage_files(&db_path)?;
@@ -373,12 +459,9 @@ mod linux {
             }
             Ok(())
         };
-        let burst_puts = match args.burst {
-            Burst::Point8 => 24_000,
-            Burst::Batch64 => 25_600,
-        };
+        let burst_puts = burst_config.puts()?;
         let initial = qualified_phase(10_000, || put_range(0, 10_000))?;
-        let burst = qualified_phase(burst_puts, || write_burst(&db, 10_000, args.burst))?;
+        let burst = qualified_phase(burst_puts, || write_burst(&db, 10_000, burst_config))?;
         let transition = qualified_phase(200, || put_range(10_000 + burst_puts, 200))?;
         let recovery = qualified_phase(10_000, || put_range(10_200 + burst_puts, 10_000))?;
         let (wal_after, sst_after) = storage_files(&db_path)?;
@@ -395,6 +478,10 @@ mod linux {
                 "wal_io_mode": "parallel",
                 "v8_data_backend": v8_data_backend,
                 "burst": format!("{:?}", args.burst),
+                "burst_writers": burst_config.writers,
+                "burst_calls_per_writer": burst_config.calls_per_writer,
+                "burst_batch_size": burst_config.batch_size(),
+                "wal_segment_bytes": segment_bytes,
                 "initial": initial,
                 "burst_phase": burst,
                 "transition": transition,
@@ -409,22 +496,31 @@ mod linux {
 
     pub(super) fn run() -> Result<()> {
         let args = Args::parse();
+        let burst_config = BurstConfig {
+            workload: args.burst,
+            writers: usize::try_from(args.burst_writers)?,
+            calls_per_writer: args.burst_calls_per_writer.unwrap_or(match args.burst {
+                Burst::Point8 => 3_000,
+                Burst::Batch64 => 50,
+            }),
+        };
+        let segment_bytes = burst_config.wal_segment_bytes(args.qualification_format.is_some())?;
         #[cfg(not(feature = "bench"))]
         ensure!(
             args.qualification_format.is_some(),
             "use --qualification-format or build with --features bench"
         );
         if let Some(format) = args.qualification_format {
-            return qualify(args, format);
+            return qualify(args, format, burst_config, segment_bytes);
         }
         #[cfg(feature = "bench")]
-        return run_diagnostic(args);
+        return run_diagnostic(args, burst_config, segment_bytes);
         #[cfg(not(feature = "bench"))]
         unreachable!("qualification format checked before opening the database")
     }
 
     #[cfg(feature = "bench")]
-    fn run_diagnostic(args: Args) -> Result<()> {
+    fn run_diagnostic(args: Args, burst_config: BurstConfig, segment_bytes: u64) -> Result<()> {
         ensure!(
             matches!(args.window, 200 | 500),
             "window must be 200 or 500"
@@ -433,6 +529,7 @@ mod linux {
             &args.path,
             QualificationFormat::V8,
             args.expected_v8_data_backend,
+            segment_bytes,
         )?;
         let v8_data_backend = db.active_v8_data_backend();
         let io = db
@@ -467,15 +564,17 @@ mod linux {
         let mut baseline = 0.0;
         for phase in 1..=5 {
             if phase % 2 == 0 {
-                let (puts, calls) = match args.burst {
-                    Burst::Point8 => (24_000, 24_000),
-                    Burst::Batch64 => (25_600, 400),
-                };
-                let (_, sample) = measured(&db, phase, first_key, puts, calls, || {
-                    write_burst(&db, first_key, args.burst)
-                })?;
+                let puts = burst_config.puts()?;
+                let (_, sample) = measured(
+                    &db,
+                    phase,
+                    first_key,
+                    usize::try_from(puts)?,
+                    usize::try_from(burst_config.calls()?)?,
+                    || write_burst(&db, first_key, burst_config),
+                )?;
                 windows.push(sample);
-                first_key += puts as u64;
+                first_key += puts;
                 continue;
             }
 
@@ -541,6 +640,10 @@ mod linux {
             "complete": true,
             "v8_data_backend": v8_data_backend,
             "burst": format!("{:?}", args.burst),
+                "burst_writers": burst_config.writers,
+                "burst_calls_per_writer": burst_config.calls_per_writer,
+                "burst_batch_size": burst_config.batch_size(),
+                "wal_segment_bytes": segment_bytes,
             "point_window": args.window,
             "alignment": args.alignment.map(|a| format!("{a:?}")),
             "alignment_seed_keys": seeds,
