@@ -23,7 +23,7 @@ mod linux {
     use kv_engine::wal::WalIoMode;
     use kv_engine::{
         BackupOptions, CreateBackupOutcome, EnablePitrOutcome, PersistedPitrConfig, PitrOptions,
-        PitrRuntimeOptions, PitrWriterFormat,
+        PitrResumeOutcome, PitrRuntimeOptions, PitrStatusOptions, PitrWalIoMode, PitrWriterFormat,
     };
     use serde_json::{Value, json};
 
@@ -41,6 +41,7 @@ mod linux {
         FrontierFirst,
     }
 
+    #[cfg(feature = "bench")]
     impl Alignment {
         fn parity(self) -> u64 {
             match self {
@@ -48,6 +49,12 @@ mod linux {
                 Self::FrontierFirst => 1,
             }
         }
+    }
+
+    #[derive(Clone, Copy, Debug, ValueEnum)]
+    enum QualificationFormat {
+        V7,
+        V8,
     }
 
     #[derive(Parser)]
@@ -60,11 +67,16 @@ mod linux {
         window: usize,
         #[arg(long, value_enum)]
         alignment: Option<Alignment>,
+        /// Run the formal three-phase workload without Adaptive diagnostics.
+        #[arg(long, value_enum, conflicts_with = "alignment")]
+        qualification_format: Option<QualificationFormat>,
     }
 
     struct Usage {
         cpu_us: f64,
+        #[cfg(feature = "bench")]
         voluntary: libc::c_long,
+        #[cfg(feature = "bench")]
         involuntary: libc::c_long,
     }
 
@@ -80,18 +92,24 @@ mod linux {
             let micros = |t: libc::timeval| t.tv_sec as f64 * 1_000_000.0 + t.tv_usec as f64;
             Ok(Self {
                 cpu_us: micros(usage.ru_utime) + micros(usage.ru_stime),
+                #[cfg(feature = "bench")]
                 voluntary: usage.ru_nvcsw,
+                #[cfg(feature = "bench")]
                 involuntary: usage.ru_nivcsw,
             })
         }
     }
 
-    fn open(path: &Path) -> Result<Arc<KvEngine>> {
+    fn open(path: &Path, format: QualificationFormat) -> Result<Arc<KvEngine>> {
+        fs::create_dir(path).with_context(|| format!("create {}", path.display()))?;
         let options = LsmStorageOptions {
             compaction_options: CompactionOptions::NoCompaction,
             target_sst_size: 1 << 30,
             enable_wal: true,
-            pitr_writer_format: PitrWriterFormat::V8,
+            pitr_writer_format: match format {
+                QualificationFormat::V7 => PitrWriterFormat::V7,
+                QualificationFormat::V8 => PitrWriterFormat::V8,
+            },
             ..LsmStorageOptions::default_for_test()
         };
         let db = KvEngine::open_with_wal_io_mode(path.join("db"), options, WalIoMode::Parallel)?;
@@ -109,7 +127,7 @@ mod linux {
         ensure!(
             matches!(
                 db.enable_pitr(PitrOptions {
-                    repository,
+                    repository: repository.clone(),
                     config: PersistedPitrConfig {
                         archive_interval: Duration::from_secs(3600),
                         max_segment_bytes: 1 << 30,
@@ -122,7 +140,29 @@ mod linux {
             ),
             "PITR enable did not complete"
         );
-        db.wait_for_pitr_benchmark_maintenance()?;
+        let expected = match format {
+            QualificationFormat::V7 => {
+                db.put(b"phase-change-v7-migration-seed", b"setup")?;
+                ensure!(
+                    matches!(db.resume_pitr(&repository)?, PitrResumeOutcome::Resumed),
+                    "PITR V7 migration failed"
+                );
+                7
+            }
+            QualificationFormat::V8 => {
+                db.wait_for_pitr_benchmark_maintenance()?;
+                8
+            }
+        };
+        let status = db.pitr_status(PitrStatusOptions {
+            cursor: None,
+            page_size: kv_engine::MAX_STATUS_PAGE_SIZE,
+        })?;
+        ensure!(
+            status.active_wal_format_version == Some(expected)
+                && status.active_wal_io_mode == Some(PitrWalIoMode::Parallel),
+            "expected active V{expected} Parallel PITR WAL"
+        );
         Ok(db)
     }
 
@@ -172,12 +212,14 @@ mod linux {
         })
     }
 
+    #[cfg(feature = "bench")]
     fn snapshot(db: &KvEngine) -> Result<Value> {
         db.adaptive_diagnostics().context(
             "active WAL has no diagnostics; set TOYKV_WAL_V8_DATA_BACKEND=adaptive and TOYKV_WAL_V8_ADAPTIVE_DIAG=1",
         )
     }
 
+    #[cfg(feature = "bench")]
     fn measured(
         db: &KvEngine,
         phase: usize,
@@ -243,14 +285,90 @@ mod linux {
         Ok((wal, sst))
     }
 
+    fn qualified_phase(puts: u64, write: impl FnOnce() -> Result<()>) -> Result<Value> {
+        let before = Usage::read()?;
+        let start = Instant::now();
+        write()?;
+        let elapsed = start.elapsed();
+        let after = Usage::read()?;
+        Ok(json!({
+            "puts": puts,
+            "wall_ns": elapsed.as_nanos(),
+            "put_ops_per_sec": puts as f64 / elapsed.as_secs_f64(),
+            "process_cpu_us_per_put": (after.cpu_us - before.cpu_us) / puts as f64,
+        }))
+    }
+
+    fn qualify(args: Args, format: QualificationFormat) -> Result<()> {
+        let db = open(&args.path, format)?;
+        let db_path = args.path.join("db");
+        let (wal_before, sst_before) = storage_files(&db_path)?;
+        ensure!(
+            !wal_before.is_empty() && sst_before.is_empty(),
+            "unexpected initial storage state"
+        );
+        let put_range = |start: u64, count| {
+            for key in start..start + count {
+                db.put(&key.to_be_bytes(), VALUE)?;
+            }
+            Ok(())
+        };
+        let burst_puts = match args.burst {
+            Burst::Point8 => 24_000,
+            Burst::Batch64 => 25_600,
+        };
+        let initial = qualified_phase(10_000, || put_range(0, 10_000))?;
+        let burst = qualified_phase(burst_puts, || write_burst(&db, 10_000, args.burst))?;
+        let transition = qualified_phase(200, || put_range(10_000 + burst_puts, 200))?;
+        let recovery = qualified_phase(10_000, || put_range(10_200 + burst_puts, 10_000))?;
+        let (wal_after, sst_after) = storage_files(&db_path)?;
+        ensure!(
+            wal_before == wal_after && sst_after.is_empty(),
+            "WAL rotation or SST flush during qualification"
+        );
+        db.close()?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "complete": true,
+                "wal_format": match format { QualificationFormat::V7 => 7, QualificationFormat::V8 => 8 },
+                "wal_io_mode": "parallel",
+                "burst": format!("{:?}", args.burst),
+                "initial": initial,
+                "burst_phase": burst,
+                "transition": transition,
+                "recovery": recovery,
+                "wal_files_before": wal_before.len(),
+                "wal_files_after": wal_after.len(),
+                "sst_files_after": sst_after.len(),
+            }))?
+        );
+        Ok(())
+    }
+
     pub(super) fn run() -> Result<()> {
         let args = Args::parse();
+        #[cfg(not(feature = "bench"))]
+        ensure!(
+            args.qualification_format.is_some(),
+            "use --qualification-format or build with --features bench"
+        );
+        if let Some(format) = args.qualification_format {
+            return qualify(args, format);
+        }
+        #[cfg(feature = "bench")]
+        return run_diagnostic(args);
+        #[cfg(not(feature = "bench"))]
+        unreachable!("qualification format checked before opening the database")
+    }
+
+    #[cfg(feature = "bench")]
+    fn run_diagnostic(args: Args) -> Result<()> {
         ensure!(
             matches!(args.window, 200 | 500),
             "window must be 200 or 500"
         );
-        fs::create_dir(&args.path).with_context(|| format!("create {}", args.path.display()))?;
-        let db = open(&args.path)?;
+        let db = open(&args.path, QualificationFormat::V8)?;
         let io = db
             .benchmark_wal_io_diagnostics()
             .context("missing V8 WAL I/O metadata")?;

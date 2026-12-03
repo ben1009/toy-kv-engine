@@ -12070,6 +12070,36 @@ mod tests {
     }
 
     #[test]
+    fn solo_frontier_registration_preserves_prepared_extent() -> Result<()> {
+        const WINDOW: u64 = WAL_V8_EXTENT_PREPARATION_CHUNK_BYTES as u64;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("prepared-frontier.wal");
+        let fixture = point_only_extent_preallocator_fixture(&path, 1024 * 1024, WINDOW)?;
+        let start = fixture.start_offset;
+        let end = fixture.required_end;
+        let preallocator = &fixture.preallocator;
+        preallocator.ensure_prepared_through(end)?;
+        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        file.write_all_at(b"existing contents", start)?;
+        let initialized_before = preallocator.state.lock().initialized_bytes;
+
+        preallocator.register_solo_point_frontier(start, end)?;
+        preallocator.ensure_prepared_through(end)?;
+
+        let state = preallocator.state.lock();
+        assert_eq!(
+            state.extent_policies.get(start),
+            Some(WalV8ExtentPolicy::FallocateOnly)
+        );
+        assert_eq!(state.initialized_bytes, initialized_before);
+        drop(state);
+        let mut contents = [0; 17];
+        file.read_exact_at(&mut contents, start)?;
+        assert_eq!(&contents, b"existing contents");
+        Ok(())
+    }
+
+    #[test]
     fn point_only_lookahead_keeps_batches_on_fallocate_path() -> Result<()> {
         const SEGMENT_LIMIT: u64 = 1024 * 1024;
         const WINDOW_BYTES: u64 = WAL_V8_EXTENT_PREPARATION_CHUNK_BYTES as u64;
@@ -17667,6 +17697,11 @@ mod tests {
                 LIVE_WAL_V5_LIMITS,
                 WalV8WriteClass::Batch,
             )?;
+            assert_eq!(prepared.frame_buffer_bytes(), WAL_V8_FRAME_LEN);
+            assert!(matches!(
+                guard.durability_context(),
+                WalV8DurabilityContext::Parallel { .. }
+            ));
             let job = writer.admit_prepared_batch_with_guard(
                 prepared,
                 b.commit_ts,

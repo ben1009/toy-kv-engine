@@ -367,8 +367,11 @@ credentials, access tokens, or private keys in tracked files.
 
 Before creating the benchmark VM:
 
-1. Confirm the active `gcloud` identity and that Billing Overview still shows
-   Free Trial. Set `--confirm-free-trial` only after that attestation. Never
+1. Verify the active `gcloud` identity. Reuse the user’s Free Trial
+   confirmation for the same project and billing account during the active
+   session. Ask for a new Billing Overview confirmation only when none applies
+   or the project, account, or billing status may have changed.
+   Set `--confirm-free-trial` only with an applicable confirmation. Never
    enable Paid billing, APIs, or quotas.
 2. Known condition for the active Free Trial project, verified 2026-11-20:
    the default VPC has an effective project-wide SSH allow rule for
