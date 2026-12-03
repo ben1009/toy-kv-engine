@@ -219,7 +219,7 @@ mod linux {
         cooldown_mixed: bool,
         /// Score repeated Point1 and Batch64 writes with WAL diagnostics disabled.
         #[cfg(feature = "bench")]
-        #[arg(long, value_enum, conflicts_with_all = ["qualification_format", "alignment", "cooldown_mixed"])]
+        #[arg(long, value_enum, conflicts_with_all = ["alignment", "cooldown_mixed", "activation_arm"])]
         mixed_qualification: Option<MixedQualification>,
     }
 
@@ -836,26 +836,34 @@ mod linux {
 
     #[cfg(feature = "bench")]
     fn qualify_mixed(args: Args, config: BurstConfig, workload: MixedQualification) -> Result<()> {
+        let format = args.qualification_format.unwrap_or(QualificationFormat::V8);
         ensure!(
             matches!(config.workload, Burst::Batch64)
                 && config.writers == 8
                 && config.calls_per_writer == 4
-                && args.expected_v8_data_backend == Some(V8DataBackend::Adaptive),
-            "mixed qualification requires Adaptive Batch64 with eight writers and four calls"
+                && match format {
+                    QualificationFormat::V7 => args.expected_v8_data_backend.is_none(),
+                    QualificationFormat::V8 => matches!(
+                        args.expected_v8_data_backend,
+                        Some(V8DataBackend::Adaptive | V8DataBackend::Worker)
+                    ),
+                },
+            "mixed qualification requires Batch64 with eight writers, four calls, and an explicit V8 backend for V8"
         );
         ensure!(
             std::env::var_os("TOYKV_WAL_V8_ADAPTIVE_DIAG").is_none(),
             "unset TOYKV_WAL_V8_ADAPTIVE_DIAG for mixed qualification"
         );
-        let cooldown_ms = std::env::var("TOYKV_BENCH_V8_DEMOTION_COOLDOWN_MS")
-            .context("set the benchmark demotion cooldown explicitly")?
-            .parse::<u64>()?;
-
-        let db = open(
-            &args.path,
-            QualificationFormat::V8,
-            args.expected_v8_data_backend,
-        )?;
+        let cooldown_ms = if args.expected_v8_data_backend == Some(V8DataBackend::Adaptive) {
+            Some(
+                std::env::var("TOYKV_BENCH_V8_DEMOTION_COOLDOWN_MS")
+                    .context("set the benchmark demotion cooldown explicitly")?
+                    .parse::<u64>()?,
+            )
+        } else {
+            None
+        };
+        let db = open(&args.path, format, args.expected_v8_data_backend)?;
         let db_path = args.path.join("db");
         let (wal_before, sst_before) = storage_files(&db_path)?;
         ensure!(
@@ -866,17 +874,21 @@ mod linux {
         let point = |first_key: u64, puts: u64, sample: bool| -> Result<_> {
             let first_200 = sample && puts >= 200;
             let mut early_wall = None;
+            let mut latencies = Vec::with_capacity(puts as usize);
             let timing = qualified_phase(puts, || {
                 let began = first_200.then(Instant::now);
                 for offset in 0..puts {
-                    db.put(&(first_key + offset).to_be_bytes(), VALUE)?;
+                    let key = (first_key + offset).to_be_bytes();
+                    let started = Instant::now();
+                    db.put(&key, VALUE)?;
+                    latencies.push(started.elapsed().as_nanos());
                     if offset == 199 {
                         early_wall = began.map(|start| start.elapsed());
                     }
                 }
                 Ok(())
             })?;
-            Ok((timing, early_wall))
+            Ok((timing, early_wall, latencies))
         };
 
         let spans = workload.point_spans();
@@ -921,10 +933,28 @@ mod linux {
         let backend = db.active_v8_data_backend();
         db.close()?;
 
+        let percentiles = |mut samples: Vec<u128>| {
+            samples.sort_unstable();
+            let value = |rank: usize| samples[(samples.len() * rank).div_ceil(1000) - 1];
+            json!({"samples": samples.len(), "p50_ns": value(500), "p99_ns": value(990), "p999_ns": value(999)})
+        };
+        let point_latency = percentiles(
+            points[1..]
+                .iter()
+                .flat_map(|(_, _, samples)| samples.iter().copied())
+                .collect(),
+        );
+        let batch_latency = percentiles(
+            bursts
+                .iter()
+                .flat_map(|burst| &burst.writers)
+                .flat_map(|writer| writer.prefix_api_latency_ns.iter().copied())
+                .collect(),
+        );
         let phases: Vec<_> = bursts
             .iter()
             .zip(&points[1..])
-            .map(|(burst, (point, early))| {
+            .map(|(burst, (point, early, _))| {
                 json!({
                     "burst": phase_metrics(burst_puts, burst.wall, burst.before, burst.after),
                     "point": point.metrics(),
@@ -936,7 +966,11 @@ mod linux {
             "{}",
             serde_json::to_string_pretty(&json!({
                 "complete": true,
+                "wal_format": match format { QualificationFormat::V7 => 7, QualificationFormat::V8 => 8 },
+                "wal_io_mode": "parallel",
                 "v8_data_backend": backend,
+                "point_latency": point_latency,
+                "batch_latency": batch_latency,
                 "demotion_cooldown_ms": cooldown_ms,
                 "point_spans": spans,
                 "initial": initial.metrics(),

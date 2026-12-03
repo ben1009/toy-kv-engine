@@ -3386,6 +3386,7 @@ struct LatencyRecord {
     p50_ms: Option<f64>,
     p95_ms: Option<f64>,
     p99_ms: Option<f64>,
+    p999_ms: Option<f64>,
     max_ms: Option<f64>,
 }
 
@@ -7534,6 +7535,7 @@ fn latency_record(
             p50_ms: None,
             p95_ms: None,
             p99_ms: None,
+            p999_ms: None,
             max_ms: None,
         };
     }
@@ -7552,6 +7554,7 @@ fn latency_record(
         p50_ms: Some(percentile_latency_ms(&sorted, 0.50)),
         p95_ms: Some(percentile_latency_ms(&sorted, 0.95)),
         p99_ms: Some(percentile_latency_ms(&sorted, 0.99)),
+        p999_ms: Some(percentile_latency_ms(&sorted, 0.999)),
         max_ms: sorted.last().map(|sample| *sample as f64 / 1_000_000.0),
     }
 }
@@ -12232,6 +12235,7 @@ mod tests {
             p50_ms: Some(0.01),
             p95_ms: Some(0.01),
             p99_ms: Some(0.01),
+            p999_ms: Some(0.01),
             max_ms: Some(0.01),
         });
         let fixture_reads = match case.workload {
