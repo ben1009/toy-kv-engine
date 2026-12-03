@@ -48,3 +48,66 @@ The first submission timestamp is at the userspace Worker interface. Kernel
 submission and I/O completion require separate instrumentation. Use scored
 per-writer prefix latencies and the first 200 Point puts to compare the
 externally visible transitions.
+
+## GCP results
+
+Tested `9658d797599b1a05ecc7e170063c3323d58558ce` on one
+`c4-standard-16-lssd` host in `us-central1-c` with two NVMe Local SSDs in
+RAID0 and ext4. The run used an empty source patch. All 30 scored results
+passed effective-backend and pre-release state verification. Warm scored
+runs wrote 192–384 entries during warm-up.
+
+| Scored arm | Burst puts/s, median | Burst vs Worker, paired median | Initial Point1 puts/s | Initial CPU/put | First 200 vs own initial | Recovery ≥95% |
+|---|---:|---:|---:|---:|---:|---:|
+| Worker | 322,025 | baseline | 8,367 | 52.26 µs | 65.73% | 4/10 |
+| Cold Adaptive | 300,304 | −8.82% | 11,844 | 22.27 µs | 34.42% | 8/10 |
+| Warm Adaptive | 310,951 | −5.71% | 12,068 | 22.40 µs | 34.39% | 9/10 |
+
+Warm versus Cold improved burst throughput by a paired median of **5.51%**
+with a range of **−18.40% to +41.90%**. Both Adaptive arms missed the
+−5% burst guardrail against Worker in this sample.
+
+| Paired delta | Earliest first completion | Median writer first completion | Median writer fourth completion | Last writer fourth completion |
+|---|---:|---:|---:|---:|
+| Cold vs Worker | +0.355 ms | +0.516 ms | +0.350 ms | +0.597 ms |
+| Warm vs Worker | +0.268 ms | +0.586 ms | +0.500 ms | +0.404 ms |
+| Warm vs Cold | −0.093 ms | +0.169 ms | +0.264 ms | −0.353 ms |
+
+Each writer's completions use start gate release as their origin. The per-run
+writer median summarizes all eight writers before computing the paired change.
+Median release-to-first-API times were 18.0, 18.3, and 20.8 µs for Worker, Cold,
+and Warm. The largest Warm improvement appeared at the burst tail, while the
+typical writer's fourth completion still lagged Worker.
+
+### Independent diagnostics
+
+Three trials per Adaptive arm, with only the scored-workload activation
+generation selected per trial. Ranges are in microseconds except for waiters.
+
+| Metric | Cold | Warm |
+|---|---:|---:|
+| Lazy spawn, including startup acknowledgement | 173–190 | — |
+| Cursor rebase RPC | — | 17–164 |
+| Activation to Parallel admission | 184–251 | 23–170 |
+| Activation to first DATA group accepted | 417–500 | 276–446 |
+| Solo owner drain | 0 | 0 |
+| Activation waiters | 8 | 3–8 |
+| Maximum initializer lock wait per run | 556–864 | — |
+| Maximum rebase lock wait per run | — | 19–1,049 |
+
+Cold used the measured time to initialize Worker resources. Warm removed
+that initialization interval and performed a cursor rebase. The lock waits
+are elapsed times per waiter and may overlap activation or outlast admission
+publication. These observations account for a portion of the measured burst
+gap and leave the post-publication waiter and submission costs unresolved.
+Demotion occurred 50.05–50.29 ms after Parallel admission in all six traces,
+which matches the cooldown and explains why immediate Point1 recovery can
+remain slow even with an already initialized Worker.
+
+The retained local archive `b6-activation.tar.gz` has SHA-256
+`ebc0d279bd231eb6c928ab219491f7c74bba92bc497c4375024b90a12bbe08c7`.
+The checksum, plan, completion summaries, and all 36 result/metadata pairs
+were verified locally before starting teardown.
+
+Cloud inventory confirmed removal of the VM, boot disk, temporary SSH rule,
+egress route, subnet, and VPC.
