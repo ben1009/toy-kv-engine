@@ -321,6 +321,18 @@ mod linux {
         }
     }
 
+    struct BurstGateGuard<'a> {
+        start: &'a OnceLock<Option<Instant>>,
+        finish: &'a OnceLock<()>,
+    }
+
+    impl Drop for BurstGateGuard<'_> {
+        fn drop(&mut self) {
+            let _ = self.start.set(None);
+            let _ = self.finish.set(());
+        }
+    }
+
     fn write_burst<T>(
         db: &KvEngine,
         first_key: u64,
@@ -333,6 +345,10 @@ mod linux {
         let start: OnceLock<Option<Instant>> = OnceLock::new();
         let finish = OnceLock::new();
         thread::scope(|scope| {
+            let _gates = BurstGateGuard {
+                start: &start,
+                finish: &finish,
+            };
             let (ready_tx, ready_rx) = mpsc::channel();
             let (done_tx, done_rx) = mpsc::channel();
             let mut handles = Vec::with_capacity(burst.writers);
@@ -414,31 +430,16 @@ mod linux {
                         Ok(Some(latency))
                     },
                 );
-                match handle {
-                    Ok(handle) => handles.push(handle),
-                    Err(error) => {
-                        let _ = start.set(None);
-                        return Err(error).context("spawn burst writer");
-                    }
-                }
+                handles.push(handle.context("spawn burst writer")?);
             }
             drop(ready_tx);
             drop(done_tx);
-            let preparation = (|| -> Result<_> {
-                for _ in 0..burst.writers {
-                    ready_rx.recv().context("wait for prepared burst writer")?;
-                }
-                let setup = setup_start.elapsed();
-                let preceding_phase = before_release()?;
-                Ok((setup, preceding_phase, Usage::read()?))
-            })();
-            let (setup, preceding_phase, before) = match preparation {
-                Ok(preparation) => preparation,
-                Err(error) => {
-                    let _ = start.set(None);
-                    return Err(error);
-                }
-            };
+            for _ in 0..burst.writers {
+                ready_rx.recv().context("wait for prepared burst writer")?;
+            }
+            let setup = setup_start.elapsed();
+            let preceding_phase = before_release()?;
+            let before = Usage::read()?;
             let released_at = Instant::now();
             let _ = start.set(Some(released_at));
             let measurement = (|| -> Result<_> {
@@ -490,26 +491,48 @@ mod linux {
     }
 
     #[cfg(feature = "bench")]
-    fn measured(
-        db: &KvEngine,
+    struct DiagnosticWindow {
         phase: usize,
         first_key: u64,
         puts: usize,
         calls: usize,
-        write: impl FnOnce() -> Result<Option<BurstTiming>>,
-    ) -> Result<(Duration, Value)> {
-        let before = snapshot(db)?;
-        let profile_before = db.write_profile();
-        let usage = Usage::read()?;
-        let start = Instant::now();
-        let burst_timing = write().with_context(|| {
-            format!("phase {phase}, first key {first_key}, WAL state before window: {before}")
-        })?;
-        let wall = start.elapsed();
-        let end = Usage::read()?;
-        let (wall, usage, end) = burst_timing.as_ref().map_or((wall, usage, end), |timing| {
-            (timing.wall, timing.before, timing.after)
-        });
+    }
+
+    #[cfg(feature = "bench")]
+    struct DiagnosticStart {
+        state: Value,
+        profile: kv_engine::mem_table::WriteProfileSnapshot,
+    }
+
+    #[cfg(feature = "bench")]
+    impl DiagnosticStart {
+        fn read(db: &KvEngine) -> Result<Self> {
+            Ok(Self {
+                state: snapshot(db)?,
+                profile: db.write_profile(),
+            })
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    fn diagnostic_sample(
+        db: &KvEngine,
+        window: DiagnosticWindow,
+        start: DiagnosticStart,
+        wall: Duration,
+        usage: Usage,
+        end: Usage,
+    ) -> Result<Value> {
+        let DiagnosticWindow {
+            phase,
+            first_key,
+            puts,
+            calls,
+        } = window;
+        let DiagnosticStart {
+            state: before,
+            profile: profile_before,
+        } = start;
         let after = snapshot(db)?;
         let profile_after = db.write_profile();
         let count = |state: &Value, field| state[field].as_u64().expect("diagnostic counter");
@@ -521,7 +544,7 @@ mod linux {
             "WAL path counts disagree with completed calls in phase {phase} at key {first_key}: {before} -> {after}"
         );
 
-        let mut sample = json!({
+        Ok(json!({
                 "phase": phase,
                 "first_key": first_key,
                 "puts": puts,
@@ -536,11 +559,7 @@ mod linux {
                 "sync_count": profile_after.wal_sync_count - profile_before.wal_sync_count,
                 "before": before,
                 "after": after,
-        });
-        if let Some(timing) = burst_timing {
-            timing.add_details(&mut sample);
-        }
-        Ok((wall, sample))
+        }))
     }
 
     fn storage_files(path: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
@@ -725,76 +744,110 @@ mod linux {
         let mut windows = Vec::new();
         let mut first_key = 0_u64;
         let mut baseline = 0.0;
-        for phase in 1..=5 {
-            if phase % 2 == 0 {
-                let puts = burst_config.puts()?;
-                let (_, sample) = measured(
-                    &db,
-                    phase,
-                    first_key,
-                    usize::try_from(puts)?,
-                    usize::try_from(burst_config.calls()?)?,
-                    || {
-                        write_burst(&db, first_key, burst_config, || Ok(()))
-                            .map(|(_, timing)| Some(timing))
-                    },
-                )?;
-                windows.push(sample);
-                first_key += puts;
-                continue;
-            }
-
-            if let Some(alignment) = args.alignment
+        for phase in [1, 3, 5] {
+            let puts = if phase == 1 { 5_000 } else { 10_200 };
+            let seed = if let Some(alignment) = args.alignment
                 && phase > 1
             {
-                if parity(&db)? != alignment.parity() {
-                    // One two-frame DATA and its FRONTIER advance the physical cursor
-                    // by three frames. Keep this alignment write outside timed windows.
-                    db.put(&first_key.to_be_bytes(), &[0x5a; 4096])?;
-                    seeds.push(first_key);
-                    first_key += 1;
+                parity(&db)? != alignment.parity()
+            } else {
+                false
+            };
+            let burst_first_key = first_key + puts as u64 + u64::from(seed);
+            let mut write_point_phase = || -> Result<()> {
+                if let Some(alignment) = args.alignment
+                    && phase > 1
+                {
+                    if seed {
+                        // One two-frame DATA and its FRONTIER advance the physical cursor
+                        // by three frames. Keep this alignment write outside timed windows.
+                        db.put(&first_key.to_be_bytes(), &[0x5a; 4096])?;
+                        seeds.push(first_key);
+                        first_key += 1;
+                    }
+                    ensure!(
+                        parity(&db)? == alignment.parity(),
+                        "failed to establish recovery alignment"
+                    );
                 }
-                ensure!(
-                    parity(&db)? == alignment.parity(),
-                    "failed to establish recovery alignment"
-                );
-            }
-            let puts = if phase == 1 { 5_000 } else { 10_200 };
-            let mut phase_wall = Duration::ZERO;
-            for offset in (0..puts).step_by(args.window) {
-                let count = args.window.min(puts - offset);
-                let (wall, mut sample) = measured(&db, phase, first_key, count, count, || {
+                let mut phase_wall = Duration::ZERO;
+                for offset in (0..puts).step_by(args.window) {
+                    let count = args.window.min(puts - offset);
+                    let start = DiagnosticStart::read(&db)?;
+                    let before = Usage::read()?;
+                    let began = Instant::now();
                     for key in first_key..first_key + count as u64 {
                         db.put(&key.to_be_bytes(), VALUE)?;
                     }
-                    Ok(None)
-                })?;
-                phase_wall += wall;
-                if phase > 1 {
-                    let recovery = count as f64 / wall.as_secs_f64() / baseline;
-                    sample["throughput_recovery"] = json!(recovery);
-                    sample["flagged"] = json!(
-                        recovery < 0.9
-                            || sample["process_cpu_us_per_put"]
-                                .as_f64()
-                                .unwrap_or_default()
-                                > 30.0
+                    let wall = began.elapsed();
+                    let after = Usage::read()?;
+                    let mut sample = diagnostic_sample(
+                        &db,
+                        DiagnosticWindow {
+                            phase,
+                            first_key,
+                            puts: count,
+                            calls: count,
+                        },
+                        start,
+                        wall,
+                        before,
+                        after,
+                    )?;
+                    phase_wall += wall;
+                    if phase > 1 {
+                        let recovery = count as f64 / wall.as_secs_f64() / baseline;
+                        sample["throughput_recovery"] = json!(recovery);
+                        sample["flagged"] = json!(
+                            recovery < 0.9
+                                || sample["process_cpu_us_per_put"]
+                                    .as_f64()
+                                    .unwrap_or_default()
+                                    > 30.0
+                        );
+                    }
+                    windows.push(sample);
+                    first_key += count as u64;
+                }
+                if let Some(alignment) = args.alignment
+                    && phase > 1
+                {
+                    ensure!(
+                        parity(&db)? == alignment.parity(),
+                        "recovery changed WAL frame alignment"
                     );
                 }
-                windows.push(sample);
-                first_key += count as u64;
+                if phase == 1 {
+                    baseline = puts as f64 / phase_wall.as_secs_f64();
+                }
+                Ok(())
+            };
+            if phase == 5 {
+                write_point_phase()?;
+                break;
             }
-            if let Some(alignment) = args.alignment
-                && phase > 1
-            {
-                ensure!(
-                    parity(&db)? == alignment.parity(),
-                    "recovery changed WAL frame alignment"
-                );
-            }
-            if phase == 1 {
-                baseline = puts as f64 / phase_wall.as_secs_f64();
-            }
+
+            let (start, timing) = write_burst(&db, burst_first_key, burst_config, || {
+                write_point_phase()?;
+                DiagnosticStart::read(&db)
+            })?;
+            let burst_puts = burst_config.puts()?;
+            let mut sample = diagnostic_sample(
+                &db,
+                DiagnosticWindow {
+                    phase: phase + 1,
+                    first_key,
+                    puts: usize::try_from(burst_puts)?,
+                    calls: usize::try_from(burst_config.calls()?)?,
+                },
+                start,
+                timing.wall,
+                timing.before,
+                timing.after,
+            )?;
+            timing.add_details(&mut sample);
+            windows.push(sample);
+            first_key += burst_puts;
         }
         let (wal_after, sst_after) = storage_files(&db_path)?;
         ensure!(
@@ -833,7 +886,40 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
-        use super::{Burst, BurstConfig};
+        use std::panic::catch_unwind;
+        use std::sync::OnceLock;
+        use std::thread;
+        use std::time::Instant;
+
+        use super::{Burst, BurstConfig, BurstGateGuard};
+
+        #[test]
+        fn panic_releases_burst_gates_before_scope_joins() {
+            for released in [false, true] {
+                let start = OnceLock::new();
+                let finish = OnceLock::new();
+                let outcome = catch_unwind(|| {
+                    thread::scope(|scope| {
+                        let _gates = BurstGateGuard {
+                            start: &start,
+                            finish: &finish,
+                        };
+                        scope.spawn(|| {
+                            if start.wait().is_some() {
+                                finish.wait();
+                            }
+                        });
+                        if released {
+                            start.set(Some(Instant::now())).unwrap();
+                        }
+                        panic!("injected controller panic");
+                    });
+                });
+                assert!(outcome.is_err());
+                assert_eq!(start.get().unwrap().is_some(), released);
+                assert!(finish.get().is_some());
+            }
+        }
 
         #[test]
         fn qualification_batch64_matrix_fits_one_segment() {
