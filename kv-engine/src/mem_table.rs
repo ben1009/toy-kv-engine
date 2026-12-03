@@ -6091,6 +6091,12 @@ impl MemTable {
     }
 
     #[cfg(feature = "bench")]
+    #[doc(hidden)]
+    pub(crate) fn adaptive_diagnostics(&self) -> Option<serde_json::Value> {
+        self.wal.as_ref()?.adaptive_diagnostics()
+    }
+
+    #[cfg(feature = "bench")]
     pub(crate) fn set_wal_sync_diagnostics_enabled(&self, enabled: bool) -> Result<()> {
         let profile = self.write_profile.load_full();
 

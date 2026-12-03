@@ -10163,6 +10163,12 @@ impl KvEngine {
     }
 
     #[cfg(feature = "bench")]
+    #[doc(hidden)]
+    pub fn adaptive_diagnostics(&self) -> Option<serde_json::Value> {
+        self.inner.state.load().memtable.adaptive_diagnostics()
+    }
+
+    #[cfg(feature = "bench")]
     /// Enable detailed WAL sync observations for the active WAL.
     ///
     /// Diagnostics must be enabled before its first ticket is admitted. They

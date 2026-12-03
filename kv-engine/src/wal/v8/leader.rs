@@ -3893,6 +3893,12 @@ impl SoloWriterLease<'_> {
             durable_ticket_end > ticket,
             "Solo DATA ticket {ticket} is not yet covered by durable_ticket_end {durable_ticket_end}"
         );
+        #[cfg(feature = "bench")]
+        if let SoloLeaseOwner::Adaptive(adaptive) = self.owner
+            && let Some(diag) = &adaptive.diagnostics
+        {
+            diag.solo_writes.fetch_add(1, Ordering::Relaxed);
+        }
         self.phase = SoloLeasePhase::Durable;
         Ok(())
     }
@@ -4034,6 +4040,13 @@ impl<'a> WriteExecutionGuard<'a> {
             Self::Solo(lease) => lease.mark_durable(),
             Self::Parallel(lease) => {
                 lease.validate_active()?;
+                #[cfg(feature = "bench")]
+                if !lease.durable
+                    && let WalV8DataBackend::Adaptive(adaptive) = lease.backend
+                    && let Some(diag) = &adaptive.diagnostics
+                {
+                    diag.parallel_writes.fetch_add(1, Ordering::Relaxed);
+                }
                 lease.durable = true;
                 Ok(())
             }
@@ -4364,12 +4377,23 @@ enum AdaptiveExternalSyncAction<'a> {
 #[cfg(test)]
 type AdaptiveTestHook = Arc<dyn Fn() + Send + Sync>;
 
+#[cfg(feature = "bench")]
+#[derive(Default)]
+struct AdaptiveDiagnostics {
+    solo_writes: std::sync::atomic::AtomicU64,
+    parallel_writes: std::sync::atomic::AtomicU64,
+    demotion_outcomes: Mutex<std::collections::BTreeMap<&'static str, u64>>,
+    rebase_rpc_ns: Mutex<Vec<u128>>,
+}
+
 struct AdaptiveDataBackend {
     data_file: File,
     state: Mutex<AdaptiveBackendState>,
     cv: Condvar,
     atomic_parallel_state: std::sync::atomic::AtomicU64,
     opened_at: Instant,
+    #[cfg(feature = "bench")]
+    diagnostics: Option<AdaptiveDiagnostics>,
     last_activated_at_ns: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     demotion_cooldown_ns: std::sync::atomic::AtomicU64,
@@ -4431,6 +4455,9 @@ impl AdaptiveDataBackend {
             cv: Condvar::new(),
             atomic_parallel_state: std::sync::atomic::AtomicU64::new(0),
             opened_at: Instant::now(),
+            #[cfg(feature = "bench")]
+            diagnostics: (std::env::var("TOYKV_WAL_V8_ADAPTIVE_DIAG").as_deref() == Ok("1"))
+                .then(AdaptiveDiagnostics::default),
             last_activated_at_ns: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             demotion_cooldown_ns: std::sync::atomic::AtomicU64::new(ADAPTIVE_DEMOTION_COOLDOWN_NS),
@@ -5373,11 +5400,18 @@ impl AdaptiveDataBackend {
                 hook();
             }
         }
+        #[cfg(feature = "bench")]
+        let rebase_start = self.diagnostics.as_ref().map(|_| Instant::now());
         let rebase_result = client.rebase_cursor(crate::wal::parallel_worker::WorkerRebaseCursor {
             next_ticket,
             next_file_offset,
             generation: target_generation,
         });
+        #[cfg(feature = "bench")]
+        if let (Some(start), Some(diag)) = (rebase_start, &self.diagnostics) {
+            let nanos = start.elapsed().as_nanos();
+            diag.rebase_rpc_ns.lock().push(nanos);
+        }
         #[cfg(test)]
         if let Some(hook) = self.rebase_after_rpc_hook.lock().take() {
             hook();
@@ -5697,6 +5731,14 @@ impl AdaptiveDataBackend {
         auto_demote_generation: Option<u64>,
         is_io_quiescent: impl FnOnce() -> bool,
     ) -> Result<bool> {
+        #[cfg(feature = "bench")]
+        let record = |outcome| {
+            if auto_demote_generation.is_some()
+                && let Some(diag) = &self.diagnostics
+            {
+                *diag.demotion_outcomes.lock().entry(outcome).or_default() += 1;
+            }
+        };
         let mut state = self.state.lock();
         if self.worker_spec.coordinator.is_poisoned()
             || matches!(
@@ -5707,35 +5749,62 @@ impl AdaptiveDataBackend {
             Self::poison_locked(&mut state.lifecycle);
             self.close_atomic_admission_gate();
             self.cv.notify_all();
+            #[cfg(feature = "bench")]
+            record("poisoned");
             anyhow::bail!("Adaptive DATA WAL is poisoned");
         }
         let AdaptiveLifecycle::Parallel { generation } = state.lifecycle else {
+            #[cfg(feature = "bench")]
+            record("lifecycle");
             return Ok(false);
         };
         if let Some(expected_gen) = auto_demote_generation
             && (generation != expected_gen || !self.cooldown_elapsed_for_auto_demote())
         {
+            #[cfg(feature = "bench")]
+            record("generation_or_cooldown");
             return Ok(false);
         }
         if state.pending_activation_waiters > 0 {
+            #[cfg(feature = "bench")]
+            record("activation_waiters");
             return Ok(false);
         }
         let min_streak = auto_demote_generation.map(|_| self.hysteresis_point_streak_threshold());
         if !self.try_clear_parallel_active_when_zero(min_streak) {
+            #[cfg(feature = "bench")]
+            record("admission_or_streak");
             return Ok(false);
         }
         #[cfg(test)]
         if let Some(hook) = self.demote_after_clear_hook.lock().take() {
             hook();
         }
-        let quiescent = self.worker_spec.coordinator.is_quiescent_for_demotion()
-            && self.direct_completions.get().is_none_or(|rx| rx.is_empty())
-            && self.client.get().is_none_or(|client| client.is_quiescent())
-            && is_io_quiescent();
+        let busy = if !self.worker_spec.coordinator.is_quiescent_for_demotion() {
+            Some("coordinator_busy")
+        } else if self
+            .direct_completions
+            .get()
+            .is_some_and(|rx| !rx.is_empty())
+        {
+            Some("direct_completions_pending")
+        } else if self
+            .client
+            .get()
+            .is_some_and(|client| !client.is_quiescent())
+        {
+            Some("worker_busy")
+        } else if !is_io_quiescent() {
+            Some("submission_busy")
+        } else {
+            None
+        };
         if self.worker_spec.coordinator.is_poisoned() {
             Self::poison_locked(&mut state.lifecycle);
             self.close_atomic_admission_gate();
             self.cv.notify_all();
+            #[cfg(feature = "bench")]
+            record("poisoned");
             anyhow::bail!("Adaptive DATA WAL is poisoned");
         }
         if self.worker_spec.coordinator.is_closed() {
@@ -5745,9 +5814,11 @@ impl AdaptiveDataBackend {
                 Ordering::Release,
             );
             self.cv.notify_all();
+            #[cfg(feature = "bench")]
+            record("closed");
             return Ok(false);
         }
-        if !quiescent {
+        if let Some(_reason) = busy {
             self.atomic_parallel_state.store(
                 Self::encode_parallel_state(true, true, false, generation, 0),
                 Ordering::Release,
@@ -5756,14 +5827,20 @@ impl AdaptiveDataBackend {
                 Self::poison_locked(&mut state.lifecycle);
                 self.close_atomic_admission_gate();
                 self.cv.notify_all();
+                #[cfg(feature = "bench")]
+                record("poisoned");
                 anyhow::bail!("Adaptive DATA WAL is poisoned");
             }
             self.cv.notify_all();
+            #[cfg(feature = "bench")]
+            record(_reason);
             return Ok(false);
         }
         state.lifecycle = AdaptiveLifecycle::SoloIdle;
         state.worker_needs_rebase = true;
         self.cv.notify_all();
+        #[cfg(feature = "bench")]
+        record("demoted");
         Ok(true)
     }
 
@@ -9501,6 +9578,27 @@ impl WalV8ParallelWriter {
 
     pub(crate) fn finish_close_parallel_backend(&self) {
         self.io.data_backend.finish_close_parallel_backend();
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn adaptive_diagnostics(&self) -> Option<serde_json::Value> {
+        let WalV8DataBackend::Adaptive(adaptive) = &self.io.data_backend else {
+            return None;
+        };
+        let diag = adaptive.diagnostics.as_ref()?;
+        let state = adaptive.state.lock();
+        let word = adaptive.atomic_parallel_state.load(Ordering::Acquire);
+        Some(serde_json::json!({
+            "lifecycle": format!("{:?}", state.lifecycle),
+            "generation": state.next_generation,
+            "worker_needs_rebase": state.worker_needs_rebase,
+            "point_streak": (word >> ADAPTIVE_STREAK_SHIFT) & ADAPTIVE_STREAK_MASK,
+            "cooldown_elapsed": adaptive.cooldown_elapsed_for_auto_demote(),
+            "solo_writes": diag.solo_writes.load(Ordering::Relaxed),
+            "parallel_writes": diag.parallel_writes.load(Ordering::Relaxed),
+            "demotion_outcomes": *diag.demotion_outcomes.lock(),
+            "rebase_rpc_ns": *diag.rebase_rpc_ns.lock(),
+        }))
     }
 
     pub(crate) fn try_demote_parallel_to_solo_idle(&self) -> Result<bool> {

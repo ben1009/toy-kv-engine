@@ -57,7 +57,7 @@ Each phase-change scenario ran `5` counterbalanced pairs (`10` runs per scenario
 - **Phase 3b / Phase 1 throughput ratio median**: `Worker` `0.525`, `Adaptive` **`0.829`** (per-pair `Adaptive`: `[0.829, 0.43, 1.041, 0.992, 0.461]`).
 - **Phase 3b / Phase 1 CPU ratio median**: `Adaptive` **`1.029`** (per-pair `Adaptive`: `[0.993, 1.685, 1.029, 1.01, 1.566]`).
 
-In both phase-change scenarios, `2` of `5` pairs exhibited shared-VM/host-jitter slowdowns during Phase 3 affecting both `Worker` and `Adaptive` (`max sst_files_after = 0`, `max wal_file_delta = 0`), while the clean `Adaptive` pairs recovered `0.992–1.041×` Phase 1 throughput at `~1.01–1.03×` CPU/op.
+The archived paired results show that Adaptive Point8 pair 1 recovered 41.2% of phase-1 throughput while its paired Worker run recovered 99.0%. In Batch64 pair 2 the corresponding figures were 43.0% and 94.2%. Both arms slowed in Point8 pair 4 and Batch64 pair 5. These runs exclude SST flush and WAL rotation by file counts. The archive contains phase aggregates; it cannot establish whether the anomalous windows used SoloDirect or Parallel, or attribute the slowdowns to the GCP host.
 
 ## Isolated Diagnostic Counter Runs (`TOYKV_WAL_V8_ADAPTIVE_DIAG=1`)
 
@@ -71,3 +71,9 @@ Four separate diagnostic runs (excluded from scored throughput/latency numbers) 
 | `diag-04-p1-b64-p1-adaptive` | 15,136 | 464 | 1 | 1 | 0 | 0 | 0 |
 
 These counters verify that steady `point1` executes `30,000 / 30,000` puts on `SoloDirect` with `0` escalations, and both phase-change workloads escalate once on burst and auto-demote once after B3 hysteresis (~54–64 puts into Phase 3a, putting `15,146` and `15,136` of `15,200` total single-writer puts across Phase 1 + Phase 3a + Phase 3b on `SoloDirect`).
+
+
+The isolated diagnostic archive has counter output but no corresponding source
+patch. The Round-3 [harness](../../../kv-engine/src/bin/phase-change-bench.rs)
+and [runner](../../../scripts/rfc030-phase-change.py) are new implementations.
+See the [Round-3 diagnostic procedure](rfc-030-v8-adaptive-b4-r3-diagnostic.md).

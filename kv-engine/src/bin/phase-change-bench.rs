@@ -1,0 +1,316 @@
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("phase-change-bench requires Linux");
+    std::process::exit(1);
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> anyhow::Result<()> {
+    linux::run()
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+    use std::{fs, thread};
+
+    use anyhow::{Context, Result, ensure};
+    use clap::{Parser, ValueEnum};
+    use kv_engine::compact::CompactionOptions;
+    use kv_engine::lsm_storage::{KvEngine, LsmStorageOptions, WriteBatchRecord};
+    use kv_engine::wal::WalIoMode;
+    use kv_engine::{
+        BackupOptions, CreateBackupOutcome, EnablePitrOutcome, PersistedPitrConfig, PitrOptions,
+        PitrRuntimeOptions, PitrWriterFormat,
+    };
+    use serde_json::{Value, json};
+
+    const VALUE: &[u8] = &[0x5a; 1024];
+
+    #[derive(Clone, Copy, Debug, ValueEnum)]
+    enum Burst {
+        Point8,
+        Batch64,
+    }
+
+    #[derive(Parser)]
+    struct Args {
+        /// New directory for this run's database and backup repository.
+        path: PathBuf,
+        #[arg(value_enum)]
+        burst: Burst,
+        #[arg(long, default_value_t = 200)]
+        window: usize,
+    }
+
+    struct Usage {
+        cpu_us: f64,
+        voluntary: libc::c_long,
+        involuntary: libc::c_long,
+    }
+
+    impl Usage {
+        fn read() -> Result<Self> {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+            // SAFETY: getrusage writes the output structure on success.
+            if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error()).context("getrusage");
+            }
+            // SAFETY: getrusage succeeded.
+            let usage = unsafe { usage.assume_init() };
+            let micros = |t: libc::timeval| t.tv_sec as f64 * 1_000_000.0 + t.tv_usec as f64;
+            Ok(Self {
+                cpu_us: micros(usage.ru_utime) + micros(usage.ru_stime),
+                voluntary: usage.ru_nvcsw,
+                involuntary: usage.ru_nivcsw,
+            })
+        }
+    }
+
+    fn open(path: &Path) -> Result<Arc<KvEngine>> {
+        let options = LsmStorageOptions {
+            compaction_options: CompactionOptions::NoCompaction,
+            target_sst_size: 1 << 30,
+            enable_wal: true,
+            pitr_writer_format: PitrWriterFormat::V8,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let db = KvEngine::open_with_wal_io_mode(path.join("db"), options, WalIoMode::Parallel)?;
+        let repository = path.join("repository");
+        ensure!(
+            matches!(
+                db.create_backup(BackupOptions {
+                    repository: repository.clone(),
+                    use_hard_links: false,
+                })?,
+                CreateBackupOutcome::Committed(_)
+            ),
+            "PITR base backup failed"
+        );
+        ensure!(
+            matches!(
+                db.enable_pitr(PitrOptions {
+                    repository,
+                    config: PersistedPitrConfig {
+                        archive_interval: Duration::from_secs(3600),
+                        max_segment_bytes: 1 << 30,
+                        max_unarchived_bytes: 5 << 30,
+                        max_source_spool_bytes: 5 << 30,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?,
+                EnablePitrOutcome::Enabled { .. }
+            ),
+            "PITR enable did not complete"
+        );
+        db.wait_for_pitr_benchmark_maintenance()?;
+        Ok(db)
+    }
+
+    fn write_burst(db: &KvEngine, first_key: u64, burst: Burst) -> Result<()> {
+        let (calls, batch_size) = match burst {
+            Burst::Point8 => (3_000, 1),
+            Burst::Batch64 => (50, 64),
+        };
+        let ready = Barrier::new(8);
+        thread::scope(|scope| {
+            let writers: Vec<_> = (0..8)
+                .map(|writer| {
+                    let ready = &ready;
+                    scope.spawn(move || -> Result<()> {
+                        ready.wait();
+                        for call in 0..calls {
+                            let key = first_key + (writer * calls + call) * batch_size;
+                            match burst {
+                                Burst::Point8 => db.put(&key.to_be_bytes(), VALUE)?,
+                                Burst::Batch64 => {
+                                    let keys: Vec<_> =
+                                        (key..key + batch_size).map(u64::to_be_bytes).collect();
+                                    let batch: Vec<_> = keys
+                                        .iter()
+                                        .map(|key| WriteBatchRecord::Put(key.as_slice(), VALUE))
+                                        .collect();
+                                    db.write_batch(&batch)?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            let failures: Vec<_> = writers
+                .into_iter()
+                .enumerate()
+                .filter_map(|(id, writer)| {
+                    let outcome = writer
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("burst writer panicked")));
+                    outcome.err().map(|error| format!("writer {id}: {error:#}"))
+                })
+                .collect();
+            ensure!(failures.is_empty(), "{}", failures.join("\n"));
+            Ok(())
+        })
+    }
+
+    fn snapshot(db: &KvEngine) -> Result<Value> {
+        db.adaptive_diagnostics().context(
+            "active WAL has no diagnostics; set TOYKV_WAL_V8_DATA_BACKEND=adaptive and TOYKV_WAL_V8_ADAPTIVE_DIAG=1",
+        )
+    }
+
+    fn measured(
+        db: &KvEngine,
+        phase: usize,
+        first_key: u64,
+        puts: usize,
+        calls: usize,
+        write: impl FnOnce() -> Result<()>,
+    ) -> Result<(Duration, Value)> {
+        let before = snapshot(db)?;
+        let usage = Usage::read()?;
+        let start = Instant::now();
+        write().with_context(|| {
+            format!("phase {phase}, first key {first_key}, WAL state before window: {before}")
+        })?;
+        let wall = start.elapsed();
+        let end = Usage::read()?;
+        let after = snapshot(db)?;
+        let count = |state: &Value, field| state[field].as_u64().expect("diagnostic counter");
+        let solo = count(&after, "solo_writes").checked_sub(count(&before, "solo_writes"));
+        let parallel =
+            count(&after, "parallel_writes").checked_sub(count(&before, "parallel_writes"));
+        ensure!(
+            matches!((solo, parallel), (Some(s), Some(p)) if s + p == calls as u64),
+            "WAL path counts disagree with completed calls in phase {phase} at key {first_key}: {before} -> {after}"
+        );
+
+        Ok((
+            wall,
+            json!({
+                "phase": phase,
+                "first_key": first_key,
+                "puts": puts,
+                "wall_ns": wall.as_nanos(),
+                "put_ops_per_sec": puts as f64 / wall.as_secs_f64(),
+                "process_cpu_us_per_put": (end.cpu_us - usage.cpu_us) / puts as f64,
+                "voluntary_context_switches": end.voluntary - usage.voluntary,
+                "involuntary_context_switches": end.involuntary - usage.involuntary,
+                "solo_writes": solo,
+                "parallel_writes": parallel,
+                "before": before,
+                "after": after,
+            }),
+        ))
+    }
+
+    fn storage_files(path: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        let mut wal = Vec::new();
+        let mut sst = Vec::new();
+        for entry in fs::read_dir(path)? {
+            let path = entry?.path();
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("wal") => wal.push(path),
+                Some("sst") => sst.push(path),
+                _ => {}
+            }
+        }
+        wal.sort_unstable();
+        sst.sort_unstable();
+        Ok((wal, sst))
+    }
+
+    pub(super) fn run() -> Result<()> {
+        let args = Args::parse();
+        ensure!(
+            matches!(args.window, 200 | 500),
+            "window must be 200 or 500"
+        );
+        fs::create_dir(&args.path).with_context(|| format!("create {}", args.path.display()))?;
+        let db = open(&args.path)?;
+        let io = db
+            .benchmark_wal_io_diagnostics()
+            .context("missing V8 WAL I/O metadata")?;
+        let db_path = args.path.join("db");
+        let (wal_before, sst_before) = storage_files(&db_path)?;
+        ensure!(
+            !wal_before.is_empty() && sst_before.is_empty(),
+            "unexpected initial storage state"
+        );
+
+        let mut windows = Vec::new();
+        let mut first_key = 0_u64;
+        let mut baseline = 0.0;
+        for phase in 1..=5 {
+            if phase % 2 == 0 {
+                let (puts, calls) = match args.burst {
+                    Burst::Point8 => (24_000, 24_000),
+                    Burst::Batch64 => (25_600, 400),
+                };
+                let (_, sample) = measured(&db, phase, first_key, puts, calls, || {
+                    write_burst(&db, first_key, args.burst)
+                })?;
+                windows.push(sample);
+                first_key += puts as u64;
+                continue;
+            }
+
+            let puts = if phase == 1 { 5_000 } else { 10_200 };
+            let mut phase_wall = Duration::ZERO;
+            for offset in (0..puts).step_by(args.window) {
+                let count = args.window.min(puts - offset);
+                let (wall, mut sample) = measured(&db, phase, first_key, count, count, || {
+                    for key in first_key..first_key + count as u64 {
+                        db.put(&key.to_be_bytes(), VALUE)?;
+                    }
+                    Ok(())
+                })?;
+                phase_wall += wall;
+                if phase > 1 {
+                    let recovery = count as f64 / wall.as_secs_f64() / baseline;
+                    sample["throughput_recovery"] = json!(recovery);
+                    sample["flagged"] = json!(
+                        recovery < 0.9
+                            || sample["process_cpu_us_per_put"]
+                                .as_f64()
+                                .unwrap_or_default()
+                                > 30.0
+                    );
+                }
+                windows.push(sample);
+                first_key += count as u64;
+            }
+            if phase == 1 {
+                baseline = puts as f64 / phase_wall.as_secs_f64();
+            }
+        }
+        let (wal_after, sst_after) = storage_files(&db_path)?;
+        ensure!(
+            wal_after == wal_before && sst_after.is_empty(),
+            "WAL rotation or SST flush during diagnostic"
+        );
+        db.close()?;
+        let result = json!({
+            "complete": true,
+            "burst": format!("{:?}", args.burst),
+            "point_window": args.window,
+            "baseline_put_ops_per_sec": baseline,
+            "wal_files_before": wal_before.len(),
+            "wal_files_after": wal_after.len(),
+            "sst_files_after": sst_after.len(),
+            "wal_io": {
+                "data_o_direct": io.data.o_direct,
+                "frontier_o_direct": io.frontier.o_direct,
+                "sync_o_direct": io.sync.o_direct,
+                "cursor_direct_completion": io.cursor_direct_completion_enabled,
+                "progress_cursor": io.progress_cursor_enabled,
+                "coalesce_ready_target": io.coalesce_ready_target,
+            },
+            "windows": windows,
+        });
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        Ok(())
+    }
+}
