@@ -2828,6 +2828,12 @@ impl Wal {
         )
     }
 
+    pub(crate) fn active_v8_data_backend(&self) -> Option<&'static str> {
+        self.v8_parallel
+            .as_ref()
+            .map(|writer| writer.active_data_backend().as_str())
+    }
+
     #[cfg(test)]
     pub(crate) fn v8_effective_config_for_test(&self) -> Option<v8::leader::WalV8EffectiveConfig> {
         self.v8_parallel

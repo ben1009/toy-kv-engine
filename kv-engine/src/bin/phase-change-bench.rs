@@ -57,6 +57,24 @@ mod linux {
         V8,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+    enum V8DataBackend {
+        Worker,
+        #[value(name = "solo_direct", alias = "solo-direct")]
+        SoloDirect,
+        Adaptive,
+    }
+
+    impl V8DataBackend {
+        const fn as_str(self) -> &'static str {
+            match self {
+                Self::Worker => "worker",
+                Self::SoloDirect => "solo_direct",
+                Self::Adaptive => "adaptive",
+            }
+        }
+    }
+
     #[derive(Parser)]
     struct Args {
         /// New directory for this run's database and backup repository.
@@ -70,6 +88,9 @@ mod linux {
         /// Run the formal three-phase workload without Adaptive diagnostics.
         #[arg(long, value_enum, conflicts_with = "alignment")]
         qualification_format: Option<QualificationFormat>,
+        /// Fail fast if the active V8 DATA backend does not match this expectation.
+        #[arg(long, value_enum)]
+        expected_v8_data_backend: Option<V8DataBackend>,
     }
 
     struct Usage {
@@ -100,7 +121,11 @@ mod linux {
         }
     }
 
-    fn open(path: &Path, format: QualificationFormat) -> Result<Arc<KvEngine>> {
+    fn open(
+        path: &Path,
+        format: QualificationFormat,
+        expected_backend: Option<V8DataBackend>,
+    ) -> Result<Arc<KvEngine>> {
         fs::create_dir(path).with_context(|| format!("create {}", path.display()))?;
         let options = LsmStorageOptions {
             compaction_options: CompactionOptions::NoCompaction,
@@ -163,6 +188,36 @@ mod linux {
                 && status.active_wal_io_mode == Some(PitrWalIoMode::Parallel),
             "expected active V{expected} Parallel PITR WAL"
         );
+        let actual_backend = db.active_v8_data_backend();
+        match format {
+            QualificationFormat::V7 => {
+                ensure!(
+                    expected_backend.is_none(),
+                    "--expected-v8-data-backend cannot be used with V7"
+                );
+                ensure!(
+                    actual_backend.is_none(),
+                    "expected no active V8 DATA backend for V7, got {actual_backend:?}"
+                );
+            }
+            QualificationFormat::V8 => {
+                let env_backend = std::env::var("TOYKV_WAL_V8_DATA_BACKEND")
+                    .ok()
+                    .map(|value| match value.trim().to_ascii_lowercase().as_str() {
+                        "solo-direct" => "solo_direct".to_string(),
+                        other => other.to_string(),
+                    });
+                let expected_backend = expected_backend
+                    .map(|backend| backend.as_str().to_string())
+                    .or(env_backend);
+                if let Some(expected_backend) = expected_backend {
+                    ensure!(
+                        actual_backend == Some(expected_backend.as_str()),
+                        "expected V8 DATA backend {expected_backend}, got {actual_backend:?}"
+                    );
+                }
+            }
+        }
         Ok(db)
     }
 
@@ -300,7 +355,8 @@ mod linux {
     }
 
     fn qualify(args: Args, format: QualificationFormat) -> Result<()> {
-        let db = open(&args.path, format)?;
+        let db = open(&args.path, format, args.expected_v8_data_backend)?;
+        let v8_data_backend = db.active_v8_data_backend();
         let db_path = args.path.join("db");
         let (wal_before, sst_before) = storage_files(&db_path)?;
         ensure!(
@@ -333,6 +389,7 @@ mod linux {
                 "complete": true,
                 "wal_format": match format { QualificationFormat::V7 => 7, QualificationFormat::V8 => 8 },
                 "wal_io_mode": "parallel",
+                "v8_data_backend": v8_data_backend,
                 "burst": format!("{:?}", args.burst),
                 "initial": initial,
                 "burst_phase": burst,
@@ -368,7 +425,12 @@ mod linux {
             matches!(args.window, 200 | 500),
             "window must be 200 or 500"
         );
-        let db = open(&args.path, QualificationFormat::V8)?;
+        let db = open(
+            &args.path,
+            QualificationFormat::V8,
+            args.expected_v8_data_backend,
+        )?;
+        let v8_data_backend = db.active_v8_data_backend();
         let io = db
             .benchmark_wal_io_diagnostics()
             .context("missing V8 WAL I/O metadata")?;
@@ -473,6 +535,7 @@ mod linux {
         db.close()?;
         let result = json!({
             "complete": true,
+            "v8_data_backend": v8_data_backend,
             "burst": format!("{:?}", args.burst),
             "point_window": args.window,
             "alignment": args.alignment.map(|a| format!("{a:?}")),

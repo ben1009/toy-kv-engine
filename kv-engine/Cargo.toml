@@ -19,6 +19,7 @@ required-features = ["chaos-testing"]
 [[bin]]
 name = "phase-change-bench"
 path = "src/bin/phase-change-bench.rs"
+required-features = ["bench"]
 
 [[bin]]
 name = "write-perf"

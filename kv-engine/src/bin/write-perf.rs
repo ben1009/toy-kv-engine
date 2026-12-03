@@ -198,10 +198,29 @@ impl PitrFormatArg {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum V8DataBackendArg {
+    Worker,
+    #[value(name = "solo_direct", alias = "solo-direct")]
+    SoloDirect,
+    Adaptive,
+}
+
+impl V8DataBackendArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::SoloDirect => "solo_direct",
+            Self::Adaptive => "adaptive",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WalRunInfo {
     format_version: u16,
     io_mode: &'static str,
+    v8_data_backend: Option<&'static str>,
 }
 
 impl WalRunInfo {
@@ -209,6 +228,7 @@ impl WalRunInfo {
         Self {
             format_version: 4,
             io_mode: io_mode.as_str(),
+            v8_data_backend: None,
         }
     }
 
@@ -301,6 +321,9 @@ struct Args {
     /// Select the WAL scheduler for WAL comparisons (parallel by default; v6 PITR uses Leader).
     #[arg(long, value_enum)]
     wal_io_mode: Option<WalIoModeArg>,
+    /// Fail fast if the active PITR V8 DATA backend does not match this expectation.
+    #[arg(long, value_enum, requires = "pitr")]
+    expected_v8_data_backend: Option<V8DataBackendArg>,
     /// Capture per-sync V8 durability timing without enabling broad profiling.
     /// Requires a bench build and PITR V8 (the default when `--pitr` is used).
     #[arg(long, requires = "pitr")]
@@ -421,6 +444,7 @@ struct HarnessConfig {
     wal_override: Option<bool>,
     wal_io_mode: WalIoModeArg,
     wal_io_mode_explicit: bool,
+    expected_v8_data_backend: Option<V8DataBackendArg>,
     wal_sync_diagnostics: bool,
     wal_hol_diagnostics: bool,
     wal_completion_timeline: bool,
@@ -545,6 +569,7 @@ impl HarnessConfig {
             wal_override,
             wal_io_mode,
             wal_io_mode_explicit,
+            expected_v8_data_backend: args.expected_v8_data_backend,
             wal_sync_diagnostics: args.wal_sync_diagnostics,
             wal_hol_diagnostics: args.wal_hol_diagnostics,
             wal_completion_timeline: args.wal_completion_timeline,
@@ -1052,6 +1077,8 @@ struct MeasurementParams {
     wal_format_version: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wal_io_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    v8_data_backend: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wal_runtime_counters_available: Option<bool>,
     settle_timeout_secs: Option<u64>,
@@ -5432,7 +5459,10 @@ fn pitr_workload_limits(cfg: &HarnessConfig, batch_size: usize) -> Result<(u64, 
     Ok((segment, budget))
 }
 
-fn pitr_wal_run_info(status: &PitrStatus) -> Result<WalRunInfo> {
+fn pitr_wal_run_info(
+    status: &PitrStatus,
+    v8_data_backend: Option<&'static str>,
+) -> Result<WalRunInfo> {
     let format_version = status
         .active_wal_format_version
         .context("PITR status did not report an Active WAL format")?;
@@ -5446,6 +5476,7 @@ fn pitr_wal_run_info(status: &PitrStatus) -> Result<WalRunInfo> {
             PitrWalIoMode::Leader => "leader",
             PitrWalIoMode::Parallel => "parallel",
         },
+        v8_data_backend,
     })
 }
 
@@ -5511,7 +5542,7 @@ fn enable_pitr_for_workload(
         cursor: None,
         page_size: MAX_STATUS_PAGE_SIZE,
     })?;
-    let actual = pitr_wal_run_info(&status)?;
+    let actual = pitr_wal_run_info(&status, engine.active_v8_data_backend())?;
     let expected_version = requested_format.version();
     ensure!(
         actual.format_version == expected_version,
@@ -5528,6 +5559,35 @@ fn enable_pitr_for_workload(
         cfg.wal_io_mode.as_str(),
         actual.io_mode
     );
+    if expected_version == 7 {
+        ensure!(
+            cfg.expected_v8_data_backend.is_none(),
+            "--expected-v8-data-backend cannot be used with PITR v7"
+        );
+        ensure!(
+            actual.v8_data_backend.is_none(),
+            "expected no active V8 DATA backend for PITR v7, but got {:?}",
+            actual.v8_data_backend
+        );
+    } else if expected_version == 8 {
+        let env_backend = std::env::var("TOYKV_WAL_V8_DATA_BACKEND")
+            .ok()
+            .map(|value| match value.trim().to_ascii_lowercase().as_str() {
+                "solo-direct" => "solo_direct".to_string(),
+                other => other.to_string(),
+            });
+        let expected_backend = cfg
+            .expected_v8_data_backend
+            .map(|backend| backend.as_str().to_string())
+            .or(env_backend);
+        if let Some(expected_backend) = expected_backend {
+            ensure!(
+                actual.v8_data_backend == Some(expected_backend.as_str()),
+                "requested V8 DATA backend {expected_backend}, but Active PITR WAL reports {:?}",
+                actual.v8_data_backend
+            );
+        }
+    }
 
     Ok((engine, actual))
 }
@@ -5817,6 +5877,7 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             offered_rate_ops_per_sec: cfg.offered_rate_ops_per_sec,
             wal_format_version: Some(wal_run_info.format_version),
             wal_io_mode: Some(wal_run_info.io_mode),
+            v8_data_backend: wal_run_info.v8_data_backend,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -6056,6 +6117,7 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
             offered_rate_ops_per_sec: cfg.offered_rate_ops_per_sec,
             wal_format_version: Some(wal_run_info.format_version),
             wal_io_mode: Some(wal_run_info.io_mode),
+            v8_data_backend: wal_run_info.v8_data_backend,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -11031,6 +11093,7 @@ mod tests {
         let v8_parallel = WalRunInfo {
             format_version: 8,
             io_mode: "parallel",
+            v8_data_backend: None,
         };
         assert_eq!(
             effective_wal_v8_durability_sample_every(None, Some(128), v8_parallel, true),
@@ -11053,6 +11116,7 @@ mod tests {
                 WalRunInfo {
                     format_version: 7,
                     io_mode: "parallel",
+                    v8_data_backend: None,
                 },
                 false,
             ),
@@ -11457,6 +11521,7 @@ mod tests {
             WalRunInfo {
                 format_version: 8,
                 io_mode: "leader",
+                v8_data_backend: None,
             }
             .runtime_counters_available(),
             cfg!(feature = "bench")
@@ -13151,6 +13216,7 @@ mod tests {
             wal_override: None,
             wal_io_mode: WalIoModeArg::Leader,
             wal_io_mode_explicit: false,
+            expected_v8_data_backend: None,
             wal_sync_diagnostics: false,
             wal_hol_diagnostics: false,
             wal_completion_timeline: false,
@@ -15829,6 +15895,7 @@ mod tests {
             wal_override: None,
             wal_io_mode: WalIoModeArg::Leader,
             wal_io_mode_explicit: false,
+            expected_v8_data_backend: None,
             wal_sync_diagnostics: false,
             wal_hol_diagnostics: false,
             wal_completion_timeline: false,

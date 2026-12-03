@@ -978,6 +978,16 @@ pub(crate) enum WalV8DataBackendKind {
     Adaptive,
 }
 
+impl WalV8DataBackendKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::SoloDirect => "solo_direct",
+            Self::Adaptive => "adaptive",
+        }
+    }
+}
+
 #[cfg(any(feature = "bench", test))]
 fn data_backend_kind_from_environment() -> Result<WalV8DataBackendKind> {
     #[cfg(test)]
@@ -9631,6 +9641,10 @@ impl WalV8ParallelWriter {
     #[cfg(test)]
     pub(crate) fn uses_direct_frontier(&self) -> Result<bool> {
         is_o_direct_file(&self.frontier_file)
+    }
+
+    pub(crate) fn active_data_backend(&self) -> WalV8DataBackendKind {
+        self.effective_config.data_backend
     }
 
     #[cfg(test)]

@@ -5028,6 +5028,10 @@ impl MemTable {
             .map_or(0, Wal::v8_point_buffer_preallocation_hits_for_test)
     }
 
+    pub(crate) fn active_v8_data_backend(&self) -> Option<&'static str> {
+        self.wal.as_ref()?.active_v8_data_backend()
+    }
+
     #[cfg(test)]
     pub(crate) fn v8_effective_config_for_test(
         &self,
