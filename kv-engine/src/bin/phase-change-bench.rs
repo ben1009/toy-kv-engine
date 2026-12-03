@@ -95,42 +95,6 @@ mod linux {
         }
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::{Burst, BurstConfig};
-
-        #[test]
-        fn qualification_batch64_matrix_fits_one_segment() {
-            for writers in [8, 16] {
-                for calls_per_writer in [1, 4, 16, 50, 64, 256, 512, 1024] {
-                    let burst = BurstConfig {
-                        workload: Burst::Batch64,
-                        writers,
-                        calls_per_writer,
-                    };
-                    assert_eq!(
-                        burst.validate_wal_capacity(true).is_ok(),
-                        (writers, calls_per_writer) != (16, 1024),
-                        "{writers} writers × {calls_per_writer} calls"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn diagnostic_budget_accounts_for_both_bursts() {
-            let mut burst = BurstConfig {
-                workload: Burst::Batch64,
-                writers: 8,
-                calls_per_writer: 1024,
-            };
-            assert!(burst.validate_wal_capacity(true).is_ok());
-            assert!(burst.validate_wal_capacity(false).is_err());
-            burst.calls_per_writer = 512;
-            assert!(burst.validate_wal_capacity(false).is_ok());
-        }
-    }
-
     #[derive(Clone, Copy, Debug, ValueEnum)]
     enum Alignment {
         DataFirst,
@@ -865,5 +829,41 @@ mod linux {
         });
         println!("{}", serde_json::to_string_pretty(&result)?);
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Burst, BurstConfig};
+
+        #[test]
+        fn qualification_batch64_matrix_fits_one_segment() {
+            for writers in [8, 16] {
+                for calls_per_writer in [1, 4, 16, 50, 64, 256, 512, 1024] {
+                    let burst = BurstConfig {
+                        workload: Burst::Batch64,
+                        writers,
+                        calls_per_writer,
+                    };
+                    assert_eq!(
+                        burst.validate_wal_capacity(true).is_ok(),
+                        (writers, calls_per_writer) != (16, 1024),
+                        "{writers} writers × {calls_per_writer} calls"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn diagnostic_budget_accounts_for_both_bursts() {
+            let mut burst = BurstConfig {
+                workload: Burst::Batch64,
+                writers: 8,
+                calls_per_writer: 1024,
+            };
+            assert!(burst.validate_wal_capacity(true).is_ok());
+            assert!(burst.validate_wal_capacity(false).is_err());
+            burst.calls_per_writer = 512;
+            assert!(burst.validate_wal_capacity(false).is_ok());
+        }
     }
 }
