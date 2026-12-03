@@ -190,6 +190,10 @@ mod linux {
         #[cfg(feature = "bench")]
         #[arg(long, requires = "activation_arm")]
         activation_diagnostics: bool,
+        /// Run 12 short Batch64 bursts interleaved with Point1 recovery phases.
+        #[cfg(feature = "bench")]
+        #[arg(long, conflicts_with_all = ["qualification_format", "alignment"])]
+        cooldown_mixed: bool,
     }
 
     #[derive(Clone, Copy)]
@@ -834,6 +838,22 @@ mod linux {
             matches!(args.window, 200 | 500),
             "window must be 200 or 500"
         );
+        // This schedule fits the existing diagnostic capacity bound at 8 × 4 calls.
+        const POINT_SPANS: [usize; 3] = [32, 200, 1000];
+        let bursts = if args.cooldown_mixed {
+            ensure!(
+                matches!(burst_config.workload, Burst::Batch64)
+                    && burst_config.writers == 8
+                    && burst_config.calls_per_writer == 4
+                    && args.window == 200
+                    && args.expected_v8_data_backend == Some(V8DataBackend::Adaptive),
+                "cooldown diagnostics require Adaptive Batch64, 8 writers × 4 calls and 200-put windows"
+            );
+            12
+        } else {
+            2
+        };
+        let final_phase = 2 * bursts + 1;
         let db = open(
             &args.path,
             QualificationFormat::V8,
@@ -870,8 +890,14 @@ mod linux {
         let mut windows = Vec::new();
         let mut first_key = 0_u64;
         let mut baseline = 0.0;
-        for phase in [1, 3, 5] {
-            let puts = if phase == 1 { 5_000 } else { 10_200 };
+        for phase in (1..=final_phase).step_by(2) {
+            let puts = if phase == 1 {
+                5_000
+            } else if args.cooldown_mixed {
+                POINT_SPANS[(phase / 2 - 1) % POINT_SPANS.len()]
+            } else {
+                10_200
+            };
             let seed = if let Some(alignment) = args.alignment
                 && phase > 1
             {
@@ -901,9 +927,21 @@ mod linux {
                     let count = args.window.min(puts - offset);
                     let start = DiagnosticStart::read(&db)?;
                     let before = Usage::read()?;
+                    let mut put_latencies =
+                        Vec::with_capacity(if args.cooldown_mixed && phase > 1 && offset == 0 {
+                            count
+                        } else {
+                            0
+                        });
+                    let sample_latency = put_latencies.capacity() > 0;
                     let began = Instant::now();
                     for key in first_key..first_key + count as u64 {
-                        db.put(&key.to_be_bytes(), VALUE)?;
+                        let key = key.to_be_bytes();
+                        let started = sample_latency.then(Instant::now);
+                        db.put(&key, VALUE)?;
+                        if let Some(started) = started {
+                            put_latencies.push(started.elapsed().as_nanos());
+                        }
                     }
                     let wall = began.elapsed();
                     let after = Usage::read()?;
@@ -920,6 +958,11 @@ mod linux {
                         before,
                         after,
                     )?;
+                    if sample_latency {
+                        put_latencies.sort_unstable();
+                        sample["point_put_p99_ns"] =
+                            json!(put_latencies[(99 * count).div_ceil(100) - 1]);
+                    }
                     phase_wall += wall;
                     if phase > 1 {
                         let recovery = count as f64 / wall.as_secs_f64() / baseline;
@@ -948,7 +991,7 @@ mod linux {
                 }
                 Ok(())
             };
-            if phase == 5 {
+            if phase == final_phase {
                 write_point_phase()?;
                 break;
             }
@@ -980,6 +1023,7 @@ mod linux {
             wal_after == wal_before && sst_after.is_empty(),
             "WAL rotation or SST flush during diagnostic"
         );
+        let cooldown_diagnostics = args.cooldown_mixed.then(|| snapshot(&db)).transpose()?;
         db.close()?;
         let result = json!({
             "complete": true,
@@ -1005,6 +1049,7 @@ mod linux {
                 "coalesce_ready_target": io.coalesce_ready_target,
             },
             "windows": windows,
+            "cooldown_diagnostics": cooldown_diagnostics,
         });
         println!("{}", serde_json::to_string_pretty(&result)?);
         Ok(())
