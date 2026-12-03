@@ -978,6 +978,16 @@ pub(crate) enum WalV8DataBackendKind {
     Adaptive,
 }
 
+impl WalV8DataBackendKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::SoloDirect => "solo_direct",
+            Self::Adaptive => "adaptive",
+        }
+    }
+}
+
 #[cfg(any(feature = "bench", test))]
 fn data_backend_kind_from_environment() -> Result<WalV8DataBackendKind> {
     #[cfg(test)]
@@ -2555,20 +2565,37 @@ impl WalV8ExtentPreallocator {
         if !self.strategy.is_point_only() {
             return Ok(());
         }
+        let policy = if write_class == WalV8WriteClass::Point && frame_bytes == FRAME_LEN_U64 {
+            WalV8ExtentPolicy::Lookahead
+        } else {
+            WalV8ExtentPolicy::FallocateOnly
+        };
+        self.register_extent_policy(start, end, policy)
+    }
+
+    fn register_solo_point_frontier(&self, start: u64, end: u64) -> Result<()> {
+        // A FRONTIER can choose the policy only when it is the first frame in
+        // a new extent. Within an extent, DATA already selected the policy.
+        if self.strategy.is_point_only() && self.extent_window_start(start)? == start {
+            self.register_extent_policy(start, end, WalV8ExtentPolicy::Lookahead)?;
+        }
+        Ok(())
+    }
+
+    fn register_extent_policy(
+        &self,
+        start: u64,
+        end: u64,
+        policy: WalV8ExtentPolicy,
+    ) -> Result<()> {
         ensure!(
             start < end
                 && start >= self.start_offset
                 && end <= self.max_file_size
                 && start.is_multiple_of(FRAME_LEN_U64)
                 && end.is_multiple_of(FRAME_LEN_U64),
-            "invalid V8 DATA range for extent policy registration"
+            "invalid V8 frame range for extent policy registration"
         );
-
-        let policy = if write_class == WalV8WriteClass::Point && frame_bytes == FRAME_LEN_U64 {
-            WalV8ExtentPolicy::Lookahead
-        } else {
-            WalV8ExtentPolicy::FallocateOnly
-        };
         let (_extent_state_timer, mut state) =
             mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
         if let Some(failure) = &state.failure {
@@ -2577,12 +2604,8 @@ impl WalV8ExtentPreallocator {
         let prepared_end = state.prepared_end;
         let mut extent_start = self.extent_window_start(start)?;
         while extent_start < end {
-            // The first admitted DATA range chooses the policy for this
-            // physical extent. Single-frame Point API writes can use lookahead;
-            // Batch API writes and multi-frame writes keep the existing
-            // fallocate-only path. Later ranges inherit the first owner's policy.
-            // If preparation already passed it, keep the conservative
-            // fallocate-only policy instead of claiming bytes were initialized.
+            // Preserve the first owner and never initialize an extent that
+            // preparation has already passed.
             state.extent_policies.insert_if_absent(
                 extent_start,
                 if extent_start < prepared_end {
@@ -3893,6 +3916,12 @@ impl SoloWriterLease<'_> {
             durable_ticket_end > ticket,
             "Solo DATA ticket {ticket} is not yet covered by durable_ticket_end {durable_ticket_end}"
         );
+        #[cfg(feature = "bench")]
+        if let SoloLeaseOwner::Adaptive(adaptive) = self.owner
+            && let Some(diag) = &adaptive.diagnostics
+        {
+            diag.solo_writes.fetch_add(1, Ordering::Relaxed);
+        }
         self.phase = SoloLeasePhase::Durable;
         Ok(())
     }
@@ -4034,6 +4063,13 @@ impl<'a> WriteExecutionGuard<'a> {
             Self::Solo(lease) => lease.mark_durable(),
             Self::Parallel(lease) => {
                 lease.validate_active()?;
+                #[cfg(feature = "bench")]
+                if !lease.durable
+                    && let WalV8DataBackend::Adaptive(adaptive) = lease.backend
+                    && let Some(diag) = &adaptive.diagnostics
+                {
+                    diag.parallel_writes.fetch_add(1, Ordering::Relaxed);
+                }
                 lease.durable = true;
                 Ok(())
             }
@@ -4364,12 +4400,23 @@ enum AdaptiveExternalSyncAction<'a> {
 #[cfg(test)]
 type AdaptiveTestHook = Arc<dyn Fn() + Send + Sync>;
 
+#[cfg(feature = "bench")]
+#[derive(Default)]
+struct AdaptiveDiagnostics {
+    solo_writes: std::sync::atomic::AtomicU64,
+    parallel_writes: std::sync::atomic::AtomicU64,
+    demotion_outcomes: Mutex<std::collections::BTreeMap<&'static str, u64>>,
+    rebase_rpc_ns: Mutex<Vec<u128>>,
+}
+
 struct AdaptiveDataBackend {
     data_file: File,
     state: Mutex<AdaptiveBackendState>,
     cv: Condvar,
     atomic_parallel_state: std::sync::atomic::AtomicU64,
     opened_at: Instant,
+    #[cfg(feature = "bench")]
+    diagnostics: Option<AdaptiveDiagnostics>,
     last_activated_at_ns: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     demotion_cooldown_ns: std::sync::atomic::AtomicU64,
@@ -4431,6 +4478,9 @@ impl AdaptiveDataBackend {
             cv: Condvar::new(),
             atomic_parallel_state: std::sync::atomic::AtomicU64::new(0),
             opened_at: Instant::now(),
+            #[cfg(feature = "bench")]
+            diagnostics: (std::env::var("TOYKV_WAL_V8_ADAPTIVE_DIAG").as_deref() == Ok("1"))
+                .then(AdaptiveDiagnostics::default),
             last_activated_at_ns: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             demotion_cooldown_ns: std::sync::atomic::AtomicU64::new(ADAPTIVE_DEMOTION_COOLDOWN_NS),
@@ -5373,11 +5423,18 @@ impl AdaptiveDataBackend {
                 hook();
             }
         }
+        #[cfg(feature = "bench")]
+        let rebase_start = self.diagnostics.as_ref().map(|_| Instant::now());
         let rebase_result = client.rebase_cursor(crate::wal::parallel_worker::WorkerRebaseCursor {
             next_ticket,
             next_file_offset,
             generation: target_generation,
         });
+        #[cfg(feature = "bench")]
+        if let (Some(start), Some(diag)) = (rebase_start, &self.diagnostics) {
+            let nanos = start.elapsed().as_nanos();
+            diag.rebase_rpc_ns.lock().push(nanos);
+        }
         #[cfg(test)]
         if let Some(hook) = self.rebase_after_rpc_hook.lock().take() {
             hook();
@@ -5697,6 +5754,14 @@ impl AdaptiveDataBackend {
         auto_demote_generation: Option<u64>,
         is_io_quiescent: impl FnOnce() -> bool,
     ) -> Result<bool> {
+        #[cfg(feature = "bench")]
+        let record = |outcome| {
+            if auto_demote_generation.is_some()
+                && let Some(diag) = &self.diagnostics
+            {
+                *diag.demotion_outcomes.lock().entry(outcome).or_default() += 1;
+            }
+        };
         let mut state = self.state.lock();
         if self.worker_spec.coordinator.is_poisoned()
             || matches!(
@@ -5707,35 +5772,62 @@ impl AdaptiveDataBackend {
             Self::poison_locked(&mut state.lifecycle);
             self.close_atomic_admission_gate();
             self.cv.notify_all();
+            #[cfg(feature = "bench")]
+            record("poisoned");
             anyhow::bail!("Adaptive DATA WAL is poisoned");
         }
         let AdaptiveLifecycle::Parallel { generation } = state.lifecycle else {
+            #[cfg(feature = "bench")]
+            record("lifecycle");
             return Ok(false);
         };
         if let Some(expected_gen) = auto_demote_generation
             && (generation != expected_gen || !self.cooldown_elapsed_for_auto_demote())
         {
+            #[cfg(feature = "bench")]
+            record("generation_or_cooldown");
             return Ok(false);
         }
         if state.pending_activation_waiters > 0 {
+            #[cfg(feature = "bench")]
+            record("activation_waiters");
             return Ok(false);
         }
         let min_streak = auto_demote_generation.map(|_| self.hysteresis_point_streak_threshold());
         if !self.try_clear_parallel_active_when_zero(min_streak) {
+            #[cfg(feature = "bench")]
+            record("admission_or_streak");
             return Ok(false);
         }
         #[cfg(test)]
         if let Some(hook) = self.demote_after_clear_hook.lock().take() {
             hook();
         }
-        let quiescent = self.worker_spec.coordinator.is_quiescent_for_demotion()
-            && self.direct_completions.get().is_none_or(|rx| rx.is_empty())
-            && self.client.get().is_none_or(|client| client.is_quiescent())
-            && is_io_quiescent();
+        let busy = if !self.worker_spec.coordinator.is_quiescent_for_demotion() {
+            Some("coordinator_busy")
+        } else if self
+            .direct_completions
+            .get()
+            .is_some_and(|rx| !rx.is_empty())
+        {
+            Some("direct_completions_pending")
+        } else if self
+            .client
+            .get()
+            .is_some_and(|client| !client.is_quiescent())
+        {
+            Some("worker_busy")
+        } else if !is_io_quiescent() {
+            Some("submission_busy")
+        } else {
+            None
+        };
         if self.worker_spec.coordinator.is_poisoned() {
             Self::poison_locked(&mut state.lifecycle);
             self.close_atomic_admission_gate();
             self.cv.notify_all();
+            #[cfg(feature = "bench")]
+            record("poisoned");
             anyhow::bail!("Adaptive DATA WAL is poisoned");
         }
         if self.worker_spec.coordinator.is_closed() {
@@ -5745,9 +5837,11 @@ impl AdaptiveDataBackend {
                 Ordering::Release,
             );
             self.cv.notify_all();
+            #[cfg(feature = "bench")]
+            record("closed");
             return Ok(false);
         }
-        if !quiescent {
+        if let Some(_reason) = busy {
             self.atomic_parallel_state.store(
                 Self::encode_parallel_state(true, true, false, generation, 0),
                 Ordering::Release,
@@ -5756,14 +5850,20 @@ impl AdaptiveDataBackend {
                 Self::poison_locked(&mut state.lifecycle);
                 self.close_atomic_admission_gate();
                 self.cv.notify_all();
+                #[cfg(feature = "bench")]
+                record("poisoned");
                 anyhow::bail!("Adaptive DATA WAL is poisoned");
             }
             self.cv.notify_all();
+            #[cfg(feature = "bench")]
+            record(_reason);
             return Ok(false);
         }
         state.lifecycle = AdaptiveLifecycle::SoloIdle;
         state.worker_needs_rebase = true;
         self.cv.notify_all();
+        #[cfg(feature = "bench")]
+        record("demoted");
         Ok(true)
     }
 
@@ -9503,6 +9603,29 @@ impl WalV8ParallelWriter {
         self.io.data_backend.finish_close_parallel_backend();
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) fn adaptive_diagnostics(&self) -> Option<serde_json::Value> {
+        let WalV8DataBackend::Adaptive(adaptive) = &self.io.data_backend else {
+            return None;
+        };
+        let diag = adaptive.diagnostics.as_ref()?;
+        let next_offset = self.coordinator.last_frontier_end();
+        let state = adaptive.state.lock();
+        let word = adaptive.atomic_parallel_state.load(Ordering::Acquire);
+        Some(serde_json::json!({
+            "lifecycle": format!("{:?}", state.lifecycle),
+            "generation": state.next_generation,
+            "next_offset": next_offset,
+            "worker_needs_rebase": state.worker_needs_rebase,
+            "point_streak": (word >> ADAPTIVE_STREAK_SHIFT) & ADAPTIVE_STREAK_MASK,
+            "cooldown_elapsed": adaptive.cooldown_elapsed_for_auto_demote(),
+            "solo_writes": diag.solo_writes.load(Ordering::Relaxed),
+            "parallel_writes": diag.parallel_writes.load(Ordering::Relaxed),
+            "demotion_outcomes": *diag.demotion_outcomes.lock(),
+            "rebase_rpc_ns": *diag.rebase_rpc_ns.lock(),
+        }))
+    }
+
     pub(crate) fn try_demote_parallel_to_solo_idle(&self) -> Result<bool> {
         self.io.try_demote_parallel_to_solo_idle()
     }
@@ -9518,6 +9641,10 @@ impl WalV8ParallelWriter {
     #[cfg(test)]
     pub(crate) fn uses_direct_frontier(&self) -> Result<bool> {
         is_o_direct_file(&self.frontier_file)
+    }
+
+    pub(crate) fn active_data_backend(&self) -> WalV8DataBackendKind {
+        self.effective_config.data_backend
     }
 
     #[cfg(test)]
@@ -10469,6 +10596,13 @@ impl WalV8ParallelWriter {
                 .frame_offset
                 .checked_add(FRAME_LEN_U64)
                 .context("v8 Parallel FRONTIER extent end overflows")?;
+            if is_solo
+                && last.frame_buffer_bytes == WAL_V8_FRAME_LEN
+                && let Some(preallocator) = &self.io.extent_preallocator
+            {
+                preallocator
+                    .register_solo_point_frontier(reservation.frame_offset, frontier_end)?;
+            }
             self.io.ensure_extent_prepared_through(frontier_end)?;
             self.io
                 .consume_extent_source_credit(reservation.frame_offset, frontier_end)?;
@@ -11910,6 +12044,73 @@ mod tests {
                 .all(|byte| *byte == 0)
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn solo_point_frontier_initializes_only_an_unclaimed_extent() -> Result<()> {
+        const WINDOW: u64 = WAL_V8_EXTENT_PREPARATION_CHUNK_BYTES as u64;
+        let directory = tempfile::tempdir()?;
+        let fixture = point_only_extent_preallocator_fixture(
+            &directory.path().join("solo-frontier.wal"),
+            1024 * 1024,
+            WINDOW,
+        )?;
+        let next = fixture.window_end;
+        let preallocator = &fixture.preallocator;
+
+        preallocator.register_data_range(
+            fixture.start_offset,
+            fixture.required_end,
+            WalV8WriteClass::Batch,
+            FRAME_LEN_U64,
+        )?;
+        preallocator.register_solo_point_frontier(
+            fixture.start_offset,
+            fixture.start_offset + FRAME_LEN_U64,
+        )?;
+        preallocator.ensure_prepared_through(next)?;
+        assert_eq!(preallocator.state.lock().initialized_bytes, 0);
+
+        preallocator.register_solo_point_frontier(next, next + FRAME_LEN_U64)?;
+        preallocator.ensure_prepared_through(next + FRAME_LEN_U64)?;
+        preallocator.quiesce();
+        let state = preallocator.state.lock();
+        assert_eq!(
+            state.extent_policies.get(next),
+            Some(WalV8ExtentPolicy::Lookahead)
+        );
+        assert_eq!(state.initialized_bytes, WINDOW);
+        Ok(())
+    }
+
+    #[test]
+    fn solo_frontier_registration_preserves_prepared_extent() -> Result<()> {
+        const WINDOW: u64 = WAL_V8_EXTENT_PREPARATION_CHUNK_BYTES as u64;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("prepared-frontier.wal");
+        let fixture = point_only_extent_preallocator_fixture(&path, 1024 * 1024, WINDOW)?;
+        let start = fixture.start_offset;
+        let end = fixture.required_end;
+        let preallocator = &fixture.preallocator;
+        preallocator.ensure_prepared_through(end)?;
+        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        file.write_all_at(b"existing contents", start)?;
+        let initialized_before = preallocator.state.lock().initialized_bytes;
+
+        preallocator.register_solo_point_frontier(start, end)?;
+        preallocator.ensure_prepared_through(end)?;
+
+        let state = preallocator.state.lock();
+        assert_eq!(
+            state.extent_policies.get(start),
+            Some(WalV8ExtentPolicy::FallocateOnly)
+        );
+        assert_eq!(state.initialized_bytes, initialized_before);
+        drop(state);
+        let mut contents = [0; 17];
+        file.read_exact_at(&mut contents, start)?;
+        assert_eq!(&contents, b"existing contents");
         Ok(())
     }
 
@@ -17511,6 +17712,11 @@ mod tests {
                 LIVE_WAL_V5_LIMITS,
                 WalV8WriteClass::Batch,
             )?;
+            assert_eq!(prepared.frame_buffer_bytes(), WAL_V8_FRAME_LEN);
+            assert!(matches!(
+                guard.durability_context(),
+                WalV8DurabilityContext::Parallel { .. }
+            ));
             let job = writer.admit_prepared_batch_with_guard(
                 prepared,
                 b.commit_ts,

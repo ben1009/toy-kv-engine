@@ -10162,6 +10162,17 @@ impl KvEngine {
             .map(crate::mvcc::LsmMvccInner::benchmark_publication_diagnostics)
     }
 
+    #[doc(hidden)]
+    pub fn active_v8_data_backend(&self) -> Option<&'static str> {
+        self.inner.state.load().memtable.active_v8_data_backend()
+    }
+
+    #[cfg(feature = "bench")]
+    #[doc(hidden)]
+    pub fn adaptive_diagnostics(&self) -> Option<serde_json::Value> {
+        self.inner.state.load().memtable.adaptive_diagnostics()
+    }
+
     #[cfg(feature = "bench")]
     /// Enable detailed WAL sync observations for the active WAL.
     ///
