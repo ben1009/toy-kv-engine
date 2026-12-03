@@ -17,6 +17,13 @@ Adaptive and its transition policy are outside the optimization scope.
 
 [B9 qualification](../docs/wal/benchmarks/rfc-030-v8-b9-final-qualification.md)
 
+Final qualification uses paired same-host results.
+
+- Point2/4/8 P99 must be at most 105% of V7 Parallel.
+- Point8 CPU/Put must be at most 102% of V7 Parallel.
+- Point and Batch throughput must be at least 98% of the current V8 Worker.
+- Point1 CPU/Put must be at most 102% of the current V8 Worker.
+
 ## T1 Point8 attribution
 
 [Same-host T1 results](../docs/wal/benchmarks/rfc-031-t1-point8-tail-attribution.md)
@@ -35,9 +42,12 @@ existing benchmark histogram.
 | CPU attribution | `--wal-cpu-attribution-sample-every 128` | 3 |
 | MVCC publication | `--mvcc-publication-sample-every 128` | 3 |
 
-The 34 runs use one diagnostic at a time. Report each group's throughput
-relative to its uninstrumented backend median to make instrumentation effects
-visible. Baseline supplies the performance scores. HOL, durability and mutex
+Add three uninstrumented V8 Worker runs with the ring disabled to calibrate
+the Completion group. This brings the T1 design to 37 runs. If the initial
+34 runs are already complete, collect the calibration in the follow-up with
+a fresh same-host ring-enabled baseline. Use one diagnostic at a time. Report
+each group's throughput relative to its uninstrumented backend median to make
+instrumentation effects visible. Baseline supplies the performance scores. HOL, durability and mutex
 sampling remain available for a focused follow-up.
 
 The existing completion timeline requires the V8 progress ring to be disabled.
@@ -50,8 +60,9 @@ Analyze the slowest 1% of complete, chronological commit traces in each run.
 Use common boundaries in both formats: timestamp reserved, ticket admitted,
 durable frontier published, WAL return, memtable publish complete, MVCC
 publication entry, MVCC publication complete, and Put return. Report missing,
-out-of-order and dropped records. The trace limit bounds coverage and the
-reservation-to-return span excludes pre-reservation work. Check how the
+out-of-order and dropped records. The recorder selects the first 16,384
+eligible timestamp reservations. This early-run cohort is not a random sample
+of all 80,000 puts and may include startup effects. The reservation-to-return span excludes pre-reservation work. Check how the
 trace cohort's tail compares with the measured API distribution. Report
 adjacent spans and the largest span per slow Put without summing stage
 percentiles. Use each separate diagnostic to corroborate hypotheses, without
