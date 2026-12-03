@@ -4363,6 +4363,53 @@ struct AdaptiveBackendState {
     next_generation: u64,
     worker_needs_rebase: bool,
     pending_activation_waiters: usize,
+    // The generation that owns the current spawn or rebase. Followers use the lifecycle condvar.
+    activation_flight: Option<u64>,
+}
+
+enum ActivationStep {
+    Initialize,
+    Rebase,
+}
+
+enum ActivationFlightClaim<'a> {
+    Owner(ActivationFlight<'a>),
+    Done(WalV8ExecutionGuardWaitOutcome),
+}
+
+struct ActivationFlight<'a> {
+    adaptive: &'a AdaptiveDataBackend,
+    generation: u64,
+    armed: bool,
+}
+
+impl ActivationFlight<'_> {
+    fn complete(&mut self, state: &mut AdaptiveBackendState) {
+        debug_assert_eq!(state.activation_flight, Some(self.generation));
+        state.activation_flight = None;
+        self.armed = false;
+    }
+}
+
+impl Drop for ActivationFlight<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.adaptive.state.lock();
+            self.complete(&mut state);
+            if let AdaptiveLifecycle::DrainingToParallel {
+                activation,
+                init_error,
+                ..
+            } = &mut state.lifecycle
+                && activation.generation == self.generation
+            {
+                *init_error = Some(
+                    "Adaptive DATA activation owner exited before publishing its result".into(),
+                );
+            }
+            self.adaptive.cv.notify_all();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4405,8 +4452,8 @@ type AdaptiveTestHook = Arc<dyn Fn() + Send + Sync>;
 struct ActivationDiagnostic {
     #[serde(skip)]
     started_at: Instant,
-    worker_init_lock_wait_ns: Vec<u128>,
-    rebase_lock_wait_ns: Vec<u128>,
+    worker_init_flight_wait_ns: Vec<u128>,
+    rebase_flight_wait_ns: Vec<u128>,
     worker_spawn_ns: Option<u128>,
     worker_ready_ns: Option<u128>,
     solo_drain_wait_ns: Option<u128>,
@@ -4442,7 +4489,6 @@ struct AdaptiveDataBackend {
     demotion_point_streak: std::sync::atomic::AtomicU32,
     #[cfg(test)]
     auto_demote_before_try_hook: Mutex<Option<AdaptiveTestHook>>,
-    worker_init: Mutex<()>,
     worker_spec: AdaptiveWorkerSpec,
     worker: Mutex<Option<IoWorker<WalV8DataBuffer>>>,
     client: std::sync::OnceLock<IoWorkerClient<WalV8DataBuffer>>,
@@ -4508,7 +4554,6 @@ impl AdaptiveDataBackend {
             ),
             #[cfg(test)]
             auto_demote_before_try_hook: Mutex::new(None),
-            worker_init: Mutex::new(()),
             worker_spec: AdaptiveWorkerSpec {
                 data_file: worker_file,
                 coordinator,
@@ -4541,16 +4586,6 @@ impl AdaptiveDataBackend {
     fn rebase_call_count_for_test(&self) -> usize {
         self.rebase_call_count
             .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn is_terminal_lifecycle(lifecycle: &AdaptiveLifecycle) -> bool {
-        matches!(
-            lifecycle,
-            AdaptiveLifecycle::Closing
-                | AdaptiveLifecycle::ClosingSolo { .. }
-                | AdaptiveLifecycle::Poisoned
-                | AdaptiveLifecycle::PoisonedSolo { .. }
-        )
     }
 
     fn encode_parallel_state(
@@ -4841,8 +4876,8 @@ impl AdaptiveDataBackend {
                 activation.generation,
                 ActivationDiagnostic {
                     started_at: Instant::now(),
-                    worker_init_lock_wait_ns: Vec::new(),
-                    rebase_lock_wait_ns: Vec::new(),
+                    worker_init_flight_wait_ns: Vec::new(),
+                    rebase_flight_wait_ns: Vec::new(),
                     worker_spawn_ns: None,
                     worker_ready_ns: activation.worker_ready.then_some(0),
                     solo_drain_wait_ns: activation.solo_drained.then_some(0),
@@ -5253,52 +5288,94 @@ impl AdaptiveDataBackend {
         }
     }
 
+    fn claim_activation_flight(
+        &self,
+        generation: u64,
+        step: ActivationStep,
+    ) -> Result<ActivationFlightClaim<'_>> {
+        let mut state = self.state.lock();
+        loop {
+            if self.worker_spec.coordinator.is_poisoned() {
+                Self::poison_locked(&mut state.lifecycle);
+                self.close_atomic_admission_gate();
+                self.cv.notify_all();
+                anyhow::bail!("Adaptive DATA WAL is poisoned");
+            }
+            if self.worker_spec.coordinator.is_closed() {
+                Self::begin_close_locked(&mut state.lifecycle);
+                self.close_atomic_admission_gate();
+                self.cv.notify_all();
+                return Ok(ActivationFlightClaim::Done(
+                    WalV8ExecutionGuardWaitOutcome::SegmentClosing,
+                ));
+            }
+            let AdaptiveLifecycle::DrainingToParallel {
+                activation,
+                init_error,
+                ..
+            } = &state.lifecycle
+            else {
+                return Ok(ActivationFlightClaim::Done(
+                    self.check_terminal_or_activated(&state.lifecycle)?,
+                ));
+            };
+            if activation.generation != generation {
+                return Ok(ActivationFlightClaim::Done(
+                    WalV8ExecutionGuardWaitOutcome::Activated,
+                ));
+            }
+            if let Some(err) = init_error {
+                anyhow::bail!("{err}");
+            }
+            let done = match step {
+                ActivationStep::Initialize => activation.worker_ready,
+                ActivationStep::Rebase => activation.cursor_rebased,
+            };
+            if done {
+                return Ok(ActivationFlightClaim::Done(
+                    WalV8ExecutionGuardWaitOutcome::Activated,
+                ));
+            }
+            if state.activation_flight.is_some() {
+                #[cfg(feature = "bench")]
+                let start = self.diagnostics.as_ref().map(|_| Instant::now());
+                self.cv.wait(&mut state);
+                #[cfg(feature = "bench")]
+                if let Some(start) = start {
+                    let elapsed = start.elapsed().as_nanos();
+                    self.record_activation(generation, |sample| match step {
+                        ActivationStep::Initialize => {
+                            sample.worker_init_flight_wait_ns.push(elapsed)
+                        }
+                        ActivationStep::Rebase => sample.rebase_flight_wait_ns.push(elapsed),
+                    });
+                }
+            } else if matches!(step, ActivationStep::Rebase) && !activation.solo_drained {
+                self.cv.wait(&mut state);
+            } else {
+                ensure!(
+                    !matches!(step, ActivationStep::Rebase) || activation.worker_ready,
+                    "Adaptive worker rebase requires a ready worker"
+                );
+                state.activation_flight = Some(generation);
+                return Ok(ActivationFlightClaim::Owner(ActivationFlight {
+                    adaptive: self,
+                    generation,
+                    armed: true,
+                }));
+            }
+        }
+    }
+
     fn ensure_worker_initialized_for_waiter(
         &self,
         target_generation: u64,
     ) -> Result<WalV8ExecutionGuardWaitOutcome> {
-        #[cfg(feature = "bench")]
-        let wait_start = self.diagnostics.as_ref().map(|_| Instant::now());
-        let _init_guard = self.worker_init.lock();
-        #[cfg(feature = "bench")]
-        if let Some(start) = wait_start {
-            let elapsed = start.elapsed().as_nanos();
-            self.record_activation(target_generation, |sample| {
-                sample.worker_init_lock_wait_ns.push(elapsed);
-            });
-        }
-        if self.client.get().is_some() {
-            let mut state = self.state.lock();
-            if let AdaptiveLifecycle::DrainingToParallel { activation, .. } = &mut state.lifecycle
-                && activation.generation == target_generation
-            {
-                activation.worker_ready = true;
-                self.try_finish_activation_locked(&mut state);
-            }
-            return self.check_terminal_or_activated(&state.lifecycle);
-        }
-
-        {
-            let state = self.state.lock();
-            if Self::is_terminal_lifecycle(&state.lifecycle) {
-                return self.check_terminal_or_activated(&state.lifecycle);
-            }
-            match &state.lifecycle {
-                AdaptiveLifecycle::DrainingToParallel {
-                    activation,
-                    init_error: Some(err),
-                    ..
-                } if activation.generation == target_generation => {
-                    anyhow::bail!("{err}");
-                }
-                AdaptiveLifecycle::DrainingToParallel { activation, .. }
-                    if activation.generation == target_generation => {}
-                AdaptiveLifecycle::Parallel { generation } if *generation >= target_generation => {
-                    return Ok(WalV8ExecutionGuardWaitOutcome::Activated);
-                }
-                _ => return Ok(WalV8ExecutionGuardWaitOutcome::Activated),
-            }
-        }
+        let mut flight =
+            match self.claim_activation_flight(target_generation, ActivationStep::Initialize)? {
+                ActivationFlightClaim::Owner(flight) => flight,
+                ActivationFlightClaim::Done(outcome) => return Ok(outcome),
+            };
 
         // Spawn outside `self.state` mutex (and outside `active_memtable_lock`).
         #[cfg(feature = "bench")]
@@ -5313,15 +5390,13 @@ impl AdaptiveDataBackend {
         }
 
         let mut state = self.state.lock();
+        flight.complete(&mut state);
         if self.worker_spec.coordinator.is_poisoned() {
             Self::poison_locked(&mut state.lifecycle);
             self.close_atomic_admission_gate();
-            drop(state);
-            if let Ok((worker, _)) = spawn_result {
-                let _ = worker.close();
-            }
-            self.cv.notify_all();
-            anyhow::bail!("Adaptive DATA WAL is poisoned");
+        } else if self.worker_spec.coordinator.is_closed() {
+            Self::begin_close_locked(&mut state.lifecycle);
+            self.close_atomic_admission_gate();
         }
         let still_targeted = matches!(
             &state.lifecycle,
@@ -5330,11 +5405,11 @@ impl AdaptiveDataBackend {
         );
         if !still_targeted {
             let outcome = self.check_terminal_or_activated(&state.lifecycle);
+            self.cv.notify_all();
             drop(state);
             if let Ok((worker, _)) = spawn_result {
                 let _ = worker.close();
             }
-            self.cv.notify_all();
             return outcome;
         }
 
@@ -5403,110 +5478,14 @@ impl AdaptiveDataBackend {
         target_generation: u64,
         submission: &Mutex<WalV8SubmissionState>,
     ) -> Result<WalV8ExecutionGuardWaitOutcome> {
-        {
-            let mut state = self.state.lock();
-            loop {
-                if self.worker_spec.coordinator.is_poisoned() {
-                    Self::poison_locked(&mut state.lifecycle);
-                    self.close_atomic_admission_gate();
-                    self.cv.notify_all();
-                    anyhow::bail!("Adaptive DATA WAL is poisoned");
-                }
-                if self.worker_spec.coordinator.is_closed() {
-                    Self::begin_close_locked(&mut state.lifecycle);
-                    self.close_atomic_admission_gate();
-                    self.cv.notify_all();
-                    return Ok(WalV8ExecutionGuardWaitOutcome::SegmentClosing);
-                }
-                if Self::is_terminal_lifecycle(&state.lifecycle) {
-                    return self.check_terminal_or_activated(&state.lifecycle);
-                }
-                match &state.lifecycle {
-                    AdaptiveLifecycle::DrainingToParallel {
-                        activation,
-                        init_error: Some(err),
-                        ..
-                    } if activation.generation == target_generation => {
-                        anyhow::bail!("{err}");
-                    }
-                    AdaptiveLifecycle::DrainingToParallel { activation, .. }
-                        if activation.generation == target_generation =>
-                    {
-                        if activation.cursor_rebased {
-                            return Ok(WalV8ExecutionGuardWaitOutcome::Activated);
-                        }
-                        if activation.solo_drained {
-                            break;
-                        }
-                        self.cv.wait(&mut state);
-                    }
-                    AdaptiveLifecycle::Parallel { generation }
-                        if *generation >= target_generation =>
-                    {
-                        return Ok(WalV8ExecutionGuardWaitOutcome::Activated);
-                    }
-                    _ => return Ok(WalV8ExecutionGuardWaitOutcome::Activated),
-                }
-            }
-        }
+        let mut flight =
+            match self.claim_activation_flight(target_generation, ActivationStep::Rebase)? {
+                ActivationFlightClaim::Owner(flight) => flight,
+                ActivationFlightClaim::Done(outcome) => return Ok(outcome),
+            };
 
-        #[cfg(feature = "bench")]
-        let wait_start = self.diagnostics.as_ref().map(|_| Instant::now());
-        let _init_guard = self.worker_init.lock();
-        #[cfg(feature = "bench")]
-        if let Some(start) = wait_start {
-            let elapsed = start.elapsed().as_nanos();
-            self.record_activation(target_generation, |sample| {
-                sample.rebase_lock_wait_ns.push(elapsed);
-            });
-        }
-        let (next_ticket, next_file_offset) = {
-            let mut state = self.state.lock();
-            if self.worker_spec.coordinator.is_poisoned() {
-                Self::poison_locked(&mut state.lifecycle);
-                self.close_atomic_admission_gate();
-                self.cv.notify_all();
-                anyhow::bail!("Adaptive DATA WAL is poisoned");
-            }
-            if self.worker_spec.coordinator.is_closed() {
-                Self::begin_close_locked(&mut state.lifecycle);
-                self.close_atomic_admission_gate();
-                self.cv.notify_all();
-                return Ok(WalV8ExecutionGuardWaitOutcome::SegmentClosing);
-            }
-            if Self::is_terminal_lifecycle(&state.lifecycle) {
-                return self.check_terminal_or_activated(&state.lifecycle);
-            }
-            match &state.lifecycle {
-                AdaptiveLifecycle::DrainingToParallel {
-                    activation,
-                    init_error: Some(err),
-                    ..
-                } if activation.generation == target_generation => {
-                    anyhow::bail!("{err}");
-                }
-                AdaptiveLifecycle::DrainingToParallel { activation, .. }
-                    if activation.generation == target_generation =>
-                {
-                    if activation.cursor_rebased {
-                        return Ok(WalV8ExecutionGuardWaitOutcome::Activated);
-                    }
-                    ensure!(
-                        activation.solo_drained && activation.worker_ready,
-                        "Adaptive worker rebase requires drained Solo owner and ready worker"
-                    );
-                }
-                AdaptiveLifecycle::Parallel { generation } if *generation >= target_generation => {
-                    return Ok(WalV8ExecutionGuardWaitOutcome::Activated);
-                }
-                _ => return Ok(WalV8ExecutionGuardWaitOutcome::Activated),
-            }
-            (
-                self.worker_spec.coordinator.next_ticket(),
-                submission.lock().next_file_offset,
-            )
-        };
-
+        let next_ticket = self.worker_spec.coordinator.next_ticket();
+        let next_file_offset = submission.lock().next_file_offset;
         let client = self
             .client
             .get()
@@ -5540,6 +5519,7 @@ impl AdaptiveDataBackend {
         }
 
         let mut state = self.state.lock();
+        flight.complete(&mut state);
         if self.worker_spec.coordinator.is_poisoned() {
             Self::poison_locked(&mut state.lifecycle);
             self.close_atomic_admission_gate();
@@ -17564,12 +17544,15 @@ mod tests {
                 .recv_timeout(Duration::from_secs(2))
                 .context("timed out waiting for spawn_hook")?;
 
+            let (result_tx, result_rx) = crossbeam_channel::bounded(1);
             let wait_writer = Arc::clone(&writer);
-            let waiter_handle = thread::spawn(move || -> Result<u64> {
+            let waiter_handle = thread::spawn(move || {
                 let WalV8DataBackend::Adaptive(adaptive) = &wait_writer.io.data_backend else {
-                    anyhow::bail!("expected Adaptive backend");
+                    panic!("expected Adaptive backend");
                 };
-                adaptive.wait_for_parallel_activation(target_gen)
+                result_tx
+                    .send(adaptive.ensure_worker_initialized(target_gen))
+                    .unwrap();
             });
 
             if do_poison {
@@ -17578,9 +17561,13 @@ mod tests {
                 adaptive.begin_close();
             }
 
-            let waiter_err = waiter_handle
-                .join()
-                .expect("waiter panicked")
+            let waiter_result = result_rx.recv_timeout(Duration::from_secs(2));
+            let _ = release_tx.send(());
+            waiter_handle.join().expect("waiter panicked");
+            let init_res = init_handle.join().expect("init thread panicked");
+
+            let waiter_err = waiter_result
+                .context("terminal state must release the follower before the initializer returns")?
                 .expect_err("terminal state must wake waiter with error");
             assert!(format!("{waiter_err:#}").contains(if do_poison {
                 "poisoned"
@@ -17588,8 +17575,6 @@ mod tests {
                 "closing"
             }));
 
-            let _ = release_tx.send(());
-            let init_res = init_handle.join().expect("init thread panicked");
             assert!(init_res.is_err());
             assert_eq!(adaptive.atomic_parallel_admission_generation(), None);
             assert_eq!(
@@ -17601,6 +17586,32 @@ mod tests {
                 }
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_activation_owner_unwind_fails_generation() -> Result<()> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        let dir = tempfile::tempdir_in(parent)?;
+        let path = dir.path().join("activation-owner-unwind.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = open_adaptive_test_writer(&path, &installed)?;
+        let WalV8DataBackend::Adaptive(adaptive) = &writer.io.data_backend else {
+            anyhow::bail!("expected Adaptive backend");
+        };
+        *adaptive.worker_spec.spawn_hook.lock() = Some(Arc::new(|| panic!("injected spawn panic")));
+        let generation = adaptive.begin_parallel_activation()?.generation;
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            adaptive.ensure_worker_initialized(generation)
+        }));
+        assert!(unwind.is_err());
+        let err = adaptive
+            .wait_for_parallel_activation(generation)
+            .expect_err("the owner must publish a failure during unwind");
+        assert!(err.to_string().contains("activation owner exited"));
+        assert!(adaptive.state.lock().activation_flight.is_none());
+        assert_eq!(adaptive.atomic_parallel_admission_generation(), None);
         Ok(())
     }
 
@@ -17982,7 +17993,7 @@ mod tests {
         entered_rx
             .recv_timeout(Duration::from_secs(2))
             .context("timed out waiting for first initializer")?;
-        // Give the other 2 threads time to queue on worker_init before releasing.
+        // Give the other 2 threads time to wait for the activation flight before releasing.
         thread::sleep(Duration::from_millis(20));
         let _ = release_tx.send(());
 
