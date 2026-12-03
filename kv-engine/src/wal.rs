@@ -2185,6 +2185,12 @@ impl Wal {
 
     #[cfg(feature = "bench")]
     #[doc(hidden)]
+    pub(crate) fn benchmark_adaptive_solo_state(&self) -> Option<(bool, bool)> {
+        self.v8_parallel.as_ref()?.benchmark_adaptive_solo_state()
+    }
+
+    #[cfg(feature = "bench")]
+    #[doc(hidden)]
     pub(crate) fn adaptive_diagnostics(&self) -> Option<serde_json::Value> {
         self.v8_parallel.as_ref()?.adaptive_diagnostics()
     }
