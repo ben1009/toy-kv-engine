@@ -201,6 +201,10 @@ mod linux {
                 );
             }
             QualificationFormat::V8 => {
+                ensure!(
+                    actual_backend.is_some(),
+                    "active V8 Parallel WAL did not report a DATA backend"
+                );
                 let env_backend = std::env::var("TOYKV_WAL_V8_DATA_BACKEND")
                     .ok()
                     .map(|value| match value.trim().to_ascii_lowercase().as_str() {

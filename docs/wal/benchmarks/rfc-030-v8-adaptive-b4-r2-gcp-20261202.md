@@ -57,7 +57,7 @@ Each phase-change scenario ran `5` counterbalanced pairs (`10` runs per scenario
 - **Phase 3b / Phase 1 throughput ratio median**: `Worker` `0.525`, `Adaptive` **`0.829`** (per-pair `Adaptive`: `[0.829, 0.43, 1.041, 0.992, 0.461]`).
 - **Phase 3b / Phase 1 CPU ratio median**: `Adaptive` **`1.029`** (per-pair `Adaptive`: `[0.993, 1.685, 1.029, 1.01, 1.566]`).
 
-The archived paired results show that Adaptive Point8 pair 1 recovered 41.2% of phase-1 throughput while its paired Worker run recovered 99.0%. In Batch64 pair 2 the corresponding figures were 43.0% and 94.2%. Both arms slowed in Point8 pair 4 and Batch64 pair 5. These runs exclude SST flush and WAL rotation by file counts. The archive contains phase aggregates; it cannot establish whether the anomalous windows used SoloDirect or Parallel, or attribute the slowdowns to the GCP host.
+The archived paired results show that Adaptive Point8 pair 1 recovered 41.2% of phase-1 throughput while its paired Worker run recovered 99.0%. In Batch64 pair 2 the corresponding figures were 43.0% and 94.2%. Both arms slowed in Point8 pair 4 and Batch64 pair 5. Adaptive Batch64 pair 1 recovered 82.9%, the median across all five Batch64 pairs. These runs exclude SST flush and WAL rotation by file counts. The archive contains phase aggregates; it cannot establish whether the anomalous windows used SoloDirect or Parallel, or attribute the slowdowns to the GCP host.
 
 ## Isolated Diagnostic Counter Runs (`TOYKV_WAL_V8_ADAPTIVE_DIAG=1`)
 

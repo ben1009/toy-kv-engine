@@ -75,6 +75,20 @@ relative to initial Point1. The adaptive range uses the five individual runs.
 | batch64-point1-05-v8-adaptive | 78 | 0 | 102.38% |
 | point8-point1-05-v8-adaptive | 0 | 78 | 101.33% |
 
+## First 200 Point1 puts after the burst
+
+These medians cover the transition window before the 10,000-put recovery
+interval. Each cell lists puts/s and process CPU in µs/put.
+
+| Preceding burst | V7 Parallel | V8 Worker | V8 Adaptive |
+| --- | ---: | ---: | ---: |
+| Batch64 | 6,440 / 75.46 | 7,821 / 54.58 | 6,450 / 39.47 |
+| Point8 | 6,660 / 72.29 | 8,804 / 52.68 | 10,901 / 32.55 |
+
+This window times the Point1 puts after the burst. A B5 diagnostic would
+need timestamps inside the burst to attribute the preceding Solo-to-Worker
+handoff, worker wakeup, and first submission.
+
 ## Acceptance decision
 
 Keep the B4 extent fix and retain Adaptive as an explicit backend selection.
@@ -114,7 +128,13 @@ Linux `7.0.0-1018-gcp` and ext4 on two NVMe Local SSDs in RAID0. V8
 Adaptive's WAL metadata reports Direct DATA and FRONTIER on a buffered sync
 handle.
 
-The result archive is
+The [per-run samples](rfc-030-v8-adaptive-b4-backend-verified-samples.tsv)
+publish the measurements, commands with a normalized `DB_PATH`, source
+revision, active format, effective backend, and exit code for all 150 runs.
+The V8 arms used `TOYKV_WAL_V8_PROFILE=candidate` and set
+`TOYKV_WAL_V8_DATA_BACKEND` to their reported backend.
+
+The local result archive is
 `bench-results/b4-backend-qualified/b4-backend-qualified.tar.gz`, SHA-256
 `6f81d2c14d06caf72d11f147ce36a72cb26f63ee2d21bdccff1b4dc87163a9cb`.
 All 150 plan entries have matching successful result and metadata records.

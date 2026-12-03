@@ -5488,6 +5488,12 @@ fn enable_pitr_for_workload(
     options: LsmStorageOptions,
     batch_size: usize,
 ) -> Result<(Arc<KvEngine>, WalRunInfo)> {
+    let requested_format = cfg.pitr_format.unwrap_or(PitrFormatArg::V8);
+    let expected_version = requested_format.version();
+    ensure!(
+        expected_version == 8 || cfg.expected_v8_data_backend.is_none(),
+        "--expected-v8-data-backend requires PITR v8"
+    );
     let engine = KvEngine::open_with_wal_io_mode(path, options.clone(), cfg.wal_io_mode.into())?;
     let (segment, budget) = pitr_workload_limits(cfg, batch_size)?;
     let repository = path.with_extension("pitr-repository");
@@ -5521,7 +5527,6 @@ fn enable_pitr_for_workload(
         "PITR enable did not complete"
     );
 
-    let requested_format = cfg.pitr_format.unwrap_or(PitrFormatArg::V8);
     if requested_format == PitrFormatArg::V7 {
         // A nonempty v6 source lets the regular, capacity-checked migration
         // path install v7. Setup is outside the measured interval.
@@ -5543,7 +5548,6 @@ fn enable_pitr_for_workload(
         page_size: MAX_STATUS_PAGE_SIZE,
     })?;
     let actual = pitr_wal_run_info(&status, engine.active_v8_data_backend())?;
-    let expected_version = requested_format.version();
     ensure!(
         actual.format_version == expected_version,
         "requested PITR v{expected_version}, but Active WAL is v{} on {} (v7 migration capacity: {:?})",
@@ -5561,15 +5565,15 @@ fn enable_pitr_for_workload(
     );
     if expected_version == 7 {
         ensure!(
-            cfg.expected_v8_data_backend.is_none(),
-            "--expected-v8-data-backend cannot be used with PITR v7"
-        );
-        ensure!(
             actual.v8_data_backend.is_none(),
             "expected no active V8 DATA backend for PITR v7, but got {:?}",
             actual.v8_data_backend
         );
     } else if expected_version == 8 {
+        ensure!(
+            actual.io_mode != "parallel" || actual.v8_data_backend.is_some(),
+            "active V8 Parallel WAL did not report a DATA backend"
+        );
         let env_backend = std::env::var("TOYKV_WAL_V8_DATA_BACKEND")
             .ok()
             .map(|value| match value.trim().to_ascii_lowercase().as_str() {

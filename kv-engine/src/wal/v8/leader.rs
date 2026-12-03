@@ -12074,6 +12074,7 @@ mod tests {
 
         preallocator.register_solo_point_frontier(next, next + FRAME_LEN_U64)?;
         preallocator.ensure_prepared_through(next + FRAME_LEN_U64)?;
+        preallocator.quiesce();
         let state = preallocator.state.lock();
         assert_eq!(
             state.extent_policies.get(next),

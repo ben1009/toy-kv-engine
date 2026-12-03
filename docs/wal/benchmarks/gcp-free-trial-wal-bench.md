@@ -35,11 +35,14 @@ benchmark VMs.
 ## Free Trial and safety limits
 
 The runner never changes billing, enables APIs, adjusts quotas, or requests
-quota increases. Before a real run, check the Cloud Billing Overview page and
-confirm that the selected project is attached to a **Free Trial** billing
-account. Pass `--confirm-free-trial` only after that check. The CLI does not
-expose a reliable Free Trial-versus-Paid account-type field, so this step is an
-explicit operator attestation. Do not upgrade the billing account to Paid.
+quota increases. Verify the active `gcloud` identity before provisioning.
+Use the operator’s Billing Overview confirmation that the selected project is
+attached to a **Free Trial** billing account. Reuse that confirmation during
+the active session when the project, billing account, and billing status
+remain the same. Request a new confirmation when none applies or those
+details may have changed. Pass `--confirm-free-trial` only with an applicable
+confirmation. The CLI cannot distinguish a Free Trial account from a paid
+account reliably.
 
 Before creating any VM or firewall rule, the read-only preflight checks:
 
@@ -186,8 +189,8 @@ python3 scripts/gcp-free-trial-wal-bench.py \
   --preflight-only
 ```
 
-After confirming the Free Trial status in Billing Overview and choosing your
-current public IPv4 CIDR, run the benchmark. `--ssh-source-range auto` resolves
+With an applicable Free Trial confirmation, choose your
+current public IPv4 CIDR and run the benchmark. `--ssh-source-range auto` resolves
 the current public IPv4 as a `/32` through `https://api.ipify.org`; this sends
 the caller's public IP to that lookup service. The HTTPS lookup and SSH
 connection must use the same public IPv4 egress address. If they use different
