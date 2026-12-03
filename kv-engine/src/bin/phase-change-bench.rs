@@ -12,7 +12,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Barrier, OnceLock};
+    use std::sync::{Arc, OnceLock, mpsc};
     use std::time::{Duration, Instant};
     use std::{fs, thread};
 
@@ -158,6 +158,7 @@ mod linux {
         expected_v8_data_backend: Option<V8DataBackend>,
     }
 
+    #[derive(Clone, Copy)]
     struct Usage {
         cpu_us: f64,
         #[cfg(feature = "bench")]
@@ -291,59 +292,176 @@ mod linux {
         Ok(db)
     }
 
-    fn write_burst(db: &KvEngine, first_key: u64, burst: BurstConfig) -> Result<()> {
-        let batch_size = burst.batch_size();
-        let ready = Barrier::new(burst.writers);
-        let start = OnceLock::new();
+    #[derive(serde::Serialize)]
+    struct WriterLatency {
+        writer: usize,
+        first_call_ns: Option<u128>,
+        first_completion_ns: Option<u128>,
+        first_four_completion_ns: Option<u128>,
+        first_sixteen_completion_ns: Option<u128>,
+        prefix_api_latency_ns: Vec<u128>,
+    }
+
+    struct BurstTiming {
+        setup: Duration,
+        wall: Duration,
+        join: Duration,
+        before: Usage,
+        after: Usage,
+        writers: Vec<WriterLatency>,
+    }
+
+    impl BurstTiming {
+        fn add_details(&self, sample: &mut Value) {
+            sample["setup_wall_ns"] = json!(self.setup.as_nanos());
+            sample["join_wall_ns"] = json!(self.join.as_nanos());
+            sample["writer_latency"] = json!(self.writers);
+        }
+    }
+
+    fn write_burst(db: &KvEngine, first_key: u64, burst: BurstConfig) -> Result<BurstTiming> {
+        let setup_start = Instant::now();
+        let batch_size = usize::try_from(burst.batch_size())?;
+        let calls = usize::try_from(burst.calls_per_writer)?;
+        let start: OnceLock<Option<Instant>> = OnceLock::new();
+        let finish = OnceLock::new();
         thread::scope(|scope| {
-            let mut writers = Vec::new();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let mut handles = Vec::with_capacity(burst.writers);
             for writer in 0..burst.writers {
-                let ready = &ready;
-                let start = &start;
-                let handle = thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
-                    if !start.wait() {
-                        return Ok(());
-                    }
-                    ready.wait();
-                    for call in 0..burst.calls_per_writer {
-                        let key = first_key
-                            + (writer as u64 * burst.calls_per_writer + call) * batch_size;
-                        match burst.workload {
-                            Burst::Point8 => db.put(&key.to_be_bytes(), VALUE)?,
-                            Burst::Batch64 => {
-                                let keys: Vec<_> =
-                                    (key..key + batch_size).map(u64::to_be_bytes).collect();
-                                let batch: Vec<_> = keys
-                                    .iter()
-                                    .map(|key| WriteBatchRecord::Put(key.as_slice(), VALUE))
-                                    .collect();
-                                db.write_batch(&batch)?;
+                let (ready_tx, done_tx) = (ready_tx.clone(), done_tx.clone());
+                let (start, finish) = (&start, &finish);
+                let handle = thread::Builder::new().spawn_scoped(
+                    scope,
+                    move || -> Result<Option<WriterLatency>> {
+                        let writer_start = first_key + (writer * calls * batch_size) as u64;
+                        let keys: Vec<_> = (writer_start
+                            ..writer_start + (calls * batch_size) as u64)
+                            .map(u64::to_be_bytes)
+                            .collect();
+                        let batch: Vec<_> = if matches!(burst.workload, Burst::Batch64) {
+                            keys.iter()
+                                .map(|key| WriteBatchRecord::Put(key.as_slice(), VALUE))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let mut latency = WriterLatency {
+                            writer,
+                            first_call_ns: None,
+                            first_completion_ns: None,
+                            first_four_completion_ns: None,
+                            first_sixteen_completion_ns: None,
+                            prefix_api_latency_ns: Vec::with_capacity(calls.min(16)),
+                        };
+                        ready_tx.send(()).context("report ready burst writer")?;
+                        drop(ready_tx);
+
+                        // The main thread releases this start barrier only after
+                        // every writer has prepared its requests.
+                        let Some(released_at) = *start.wait() else {
+                            return Ok(None);
+                        };
+                        let outcome = (|| -> Result<()> {
+                            for (call, call_keys) in keys.chunks_exact(batch_size).enumerate() {
+                                let began = (call < 16).then(Instant::now);
+                                match burst.workload {
+                                    Burst::Point8 => db.put(&call_keys[0], VALUE)?,
+                                    Burst::Batch64 => {
+                                        let offset = call * batch_size;
+                                        db.write_batch(&batch[offset..offset + batch_size])?;
+                                    }
+                                }
+                                if let Some(began) = began {
+                                    let completed_at = Instant::now();
+                                    let api = completed_at.duration_since(began).as_nanos();
+                                    latency.prefix_api_latency_ns.push(api);
+                                    let since_release =
+                                        completed_at.duration_since(released_at).as_nanos();
+                                    match call {
+                                        0 => {
+                                            latency.first_call_ns = Some(api);
+                                            latency.first_completion_ns = Some(since_release);
+                                        }
+                                        3 => latency.first_four_completion_ns = Some(since_release),
+                                        15 => {
+                                            latency.first_sixteen_completion_ns =
+                                                Some(since_release)
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             }
-                        }
-                    }
-                    Ok(())
-                });
+                            Ok(())
+                        })();
+                        let _ = done_tx.send(Instant::now());
+                        drop(done_tx);
+                        // Keep request destruction and thread teardown outside
+                        // the process CPU measurement as well as the burst wall clock.
+                        finish.wait();
+                        outcome?;
+                        Ok(Some(latency))
+                    },
+                );
                 match handle {
-                    Ok(handle) => writers.push(handle),
+                    Ok(handle) => handles.push(handle),
                     Err(error) => {
-                        let _ = start.set(false);
+                        let _ = start.set(None);
                         return Err(error).context("spawn burst writer");
                     }
                 }
             }
-            let _ = start.set(true);
-            let failures: Vec<_> = writers
+            drop(ready_tx);
+            drop(done_tx);
+            let before = (|| -> Result<Usage> {
+                for _ in 0..burst.writers {
+                    ready_rx.recv().context("wait for prepared burst writer")?;
+                }
+                Usage::read()
+            })();
+            let before = match before {
+                Ok(before) => before,
+                Err(error) => {
+                    let _ = start.set(None);
+                    return Err(error);
+                }
+            };
+            let released_at = Instant::now();
+            let _ = start.set(Some(released_at));
+            let measurement = (|| -> Result<_> {
+                let mut completed_at = released_at;
+                for _ in 0..burst.writers {
+                    completed_at =
+                        completed_at.max(done_rx.recv().context("wait for burst completion")?);
+                }
+                Ok((completed_at.duration_since(released_at), Usage::read()?))
+            })();
+            let join_start = Instant::now();
+            let _ = finish.set(());
+            let writers = handles
                 .into_iter()
                 .enumerate()
-                .filter_map(|(id, writer)| {
-                    let outcome = writer
+                .map(|(writer, handle)| {
+                    handle
                         .join()
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("burst writer panicked")));
-                    outcome.err().map(|error| format!("writer {id}: {error:#}"))
+                        .map_err(|_| anyhow::anyhow!("burst writer {writer} panicked"))?
+                        .with_context(|| format!("burst writer {writer}"))
+                        .and_then(|latency| latency.context("burst writer never started"))
                 })
-                .collect();
-            ensure!(failures.is_empty(), "{}", failures.join("\n"));
-            Ok(())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            let join = join_start.elapsed();
+            let (wall, after) = measurement?;
+            Ok(BurstTiming {
+                setup: released_at.duration_since(setup_start),
+                wall,
+                join,
+                before,
+                after,
+                writers,
+            })
         })
     }
 
@@ -361,17 +479,20 @@ mod linux {
         first_key: u64,
         puts: usize,
         calls: usize,
-        write: impl FnOnce() -> Result<()>,
+        write: impl FnOnce() -> Result<Option<BurstTiming>>,
     ) -> Result<(Duration, Value)> {
         let before = snapshot(db)?;
         let profile_before = db.write_profile();
         let usage = Usage::read()?;
         let start = Instant::now();
-        write().with_context(|| {
+        let burst_timing = write().with_context(|| {
             format!("phase {phase}, first key {first_key}, WAL state before window: {before}")
         })?;
         let wall = start.elapsed();
         let end = Usage::read()?;
+        let (wall, usage, end) = burst_timing.as_ref().map_or((wall, usage, end), |timing| {
+            (timing.wall, timing.before, timing.after)
+        });
         let after = snapshot(db)?;
         let profile_after = db.write_profile();
         let count = |state: &Value, field| state[field].as_u64().expect("diagnostic counter");
@@ -383,9 +504,7 @@ mod linux {
             "WAL path counts disagree with completed calls in phase {phase} at key {first_key}: {before} -> {after}"
         );
 
-        Ok((
-            wall,
-            json!({
+        let mut sample = json!({
                 "phase": phase,
                 "first_key": first_key,
                 "puts": puts,
@@ -400,8 +519,11 @@ mod linux {
                 "sync_count": profile_after.wal_sync_count - profile_before.wal_sync_count,
                 "before": before,
                 "after": after,
-            }),
-        ))
+        });
+        if let Some(timing) = burst_timing {
+            timing.add_details(&mut sample);
+        }
+        Ok((wall, sample))
     }
 
     fn storage_files(path: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
@@ -426,12 +548,16 @@ mod linux {
         write()?;
         let elapsed = start.elapsed();
         let after = Usage::read()?;
-        Ok(json!({
+        Ok(phase_metrics(puts, elapsed, before, after))
+    }
+
+    fn phase_metrics(puts: u64, wall: Duration, before: Usage, after: Usage) -> Value {
+        json!({
             "puts": puts,
-            "wall_ns": elapsed.as_nanos(),
-            "put_ops_per_sec": puts as f64 / elapsed.as_secs_f64(),
+            "wall_ns": wall.as_nanos(),
+            "put_ops_per_sec": puts as f64 / wall.as_secs_f64(),
             "process_cpu_us_per_put": (after.cpu_us - before.cpu_us) / puts as f64,
-        }))
+        })
     }
 
     fn qualify(
@@ -461,7 +587,9 @@ mod linux {
         };
         let burst_puts = burst_config.puts()?;
         let initial = qualified_phase(10_000, || put_range(0, 10_000))?;
-        let burst = qualified_phase(burst_puts, || write_burst(&db, 10_000, burst_config))?;
+        let timing = write_burst(&db, 10_000, burst_config)?;
+        let mut burst = phase_metrics(burst_puts, timing.wall, timing.before, timing.after);
+        timing.add_details(&mut burst);
         let transition = qualified_phase(200, || put_range(10_000 + burst_puts, 200))?;
         let recovery = qualified_phase(10_000, || put_range(10_200 + burst_puts, 10_000))?;
         let (wal_after, sst_after) = storage_files(&db_path)?;
@@ -571,7 +699,7 @@ mod linux {
                     first_key,
                     usize::try_from(puts)?,
                     usize::try_from(burst_config.calls()?)?,
-                    || write_burst(&db, first_key, burst_config),
+                    || write_burst(&db, first_key, burst_config).map(Some),
                 )?;
                 windows.push(sample);
                 first_key += puts;
@@ -601,7 +729,7 @@ mod linux {
                     for key in first_key..first_key + count as u64 {
                         db.put(&key.to_be_bytes(), VALUE)?;
                     }
-                    Ok(())
+                    Ok(None)
                 })?;
                 phase_wall += wall;
                 if phase > 1 {
