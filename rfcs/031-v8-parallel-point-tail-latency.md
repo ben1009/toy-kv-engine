@@ -19,6 +19,8 @@ Adaptive and its transition policy are outside the optimization scope.
 
 ## T1 Point8 attribution
 
+[Same-host T1 results](../docs/wal/benchmarks/rfc-031-t1-point8-tail-attribution.md)
+
 Run 80,000 synchronous Point puts from eight writers with 1 KiB values on one
 GCP C4 Local SSD host. Build both arms from the same revision, use fresh
 databases, alternate backend order, and verify the effective WAL format and
