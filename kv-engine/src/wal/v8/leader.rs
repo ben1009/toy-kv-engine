@@ -6499,6 +6499,16 @@ impl WalV8ParallelIo {
                     let worker_file = Arc::new(worker_file);
                     let buffer_pool = Arc::new(ArrayQueue::<WalV8DataBuffer>::new(1));
                     let direct_completion_handle = coordinator.worker_completion_handle();
+                    #[cfg(feature = "bench")]
+                    let direct_completion_handle = {
+                        let mut handle = direct_completion_handle;
+                        handle.inline_progress = direct_completion_enabled
+                            && coordinator.progress_cursor_enabled()
+                            && std::env::var_os("TOYKV_BENCH_V8_INLINE_COMPLETION_PROGRESS")
+                                .as_deref()
+                                == Some(std::ffi::OsStr::new("1"));
+                        handle
+                    };
                     let (mut worker, direct_completions) = if direct_completion_enabled {
                         // Each queued group covers at least one distinct admitted ticket.
                         // A ticket stays in flight until durability, which requires consuming

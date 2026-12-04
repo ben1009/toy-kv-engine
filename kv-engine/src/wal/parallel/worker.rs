@@ -1306,6 +1306,10 @@ impl WorkerCompletionSender {
                 #[cfg(feature = "chaos-testing")]
                 crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_data_write");
 
+                #[cfg(feature = "bench")]
+                if _handle.try_apply_during_frontier(&result.tickets)? {
+                    return Ok(true);
+                }
                 let event = DirectGroupWriteCompletion {
                     result,
                     #[cfg(feature = "bench")]

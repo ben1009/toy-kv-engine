@@ -118,9 +118,44 @@ pub(crate) struct WalV8ParallelCoordinator {
 #[derive(Clone)]
 pub(crate) struct WalV8WorkerCompletionHandle {
     coordinator: WalV8ParallelCoordinator,
+    #[cfg(feature = "bench")]
+    pub(crate) inline_progress: bool,
 }
 
 impl WalV8WorkerCompletionHandle {
+    /// Apply a successor group while the durability driver owns an earlier
+    /// reservation. Contention and all other cases retain the queue path.
+    #[cfg(feature = "bench")]
+    pub(crate) fn try_apply_during_frontier(&self, tickets: &Range<u64>) -> Result<bool> {
+        if !self.inline_progress {
+            return Ok(false);
+        }
+        let inner = &self.coordinator.inner;
+        let Some(mut state) = inner.state.try_lock() else {
+            return Ok(false);
+        };
+        if state.poisoned
+            || state.closed
+            || !state.durability_driver_active
+            || state.ready_cursor.is_none()
+            || state
+                .pending_frontier
+                .is_none_or(|frontier| tickets.start < frontier.ticket_end)
+        {
+            return Ok(false);
+        }
+        let result = (|| -> Result<()> {
+            apply_data_group_completion_locked(inner, &mut state, tickets, false, None)?;
+            fold_ready_digests(inner, &mut state, None)?;
+            advance_ready_cursor(&mut state)
+        })();
+        if let Err(error) = result {
+            poison_locked(inner, &mut state);
+            return Err(error).context("apply inline v8 DATA completion");
+        }
+        Ok(true)
+    }
+
     pub(crate) fn notify_completion_queued(&self) -> Result<()> {
         ensure!(
             self.coordinator.progress_ring_enabled(),
@@ -1047,6 +1082,8 @@ impl WalV8ParallelCoordinator {
     pub(crate) fn worker_completion_handle(&self) -> WalV8WorkerCompletionHandle {
         WalV8WorkerCompletionHandle {
             coordinator: self.clone(),
+            #[cfg(feature = "bench")]
+            inline_progress: false,
         }
     }
 
@@ -7916,6 +7953,78 @@ mod tests {
 
     fn cursor_ring_coordinator(max_inflight_tickets: usize) -> Result<WalV8ParallelCoordinator> {
         coordinator_with_progress_mode(max_inflight_tickets, 0, WalV8ProgressMode::Cursor)
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn inline_completion_advances_ready_prefix_without_publishing_active_frontier() -> Result<()> {
+        let coordinator = cursor_ring_coordinator(4)?;
+        let first_input = batch(10);
+        let second_input = batch(20);
+        let third_input = batch(30);
+        let mut first = admit(&first_input, &coordinator)?.encode()?;
+        let mut second = admit(&second_input, &coordinator)?.encode()?;
+        let mut third = admit(&third_input, &coordinator)?.encode()?;
+        for encoded in [&first, &second, &third] {
+            coordinator
+                .publish_digest_and_frames_ready_before_data(encoded.digest_ready()?, false)?;
+        }
+
+        let mut handle = coordinator.worker_completion_handle();
+        handle.inline_progress = true;
+        assert!(!handle.try_apply_during_frontier(&(1..2))?);
+        let mut driver = coordinator
+            .acquire_durability_driver(3)?
+            .context("missing driver")?;
+        let first_event = WalV8CompletedGroupEvent {
+            group_id: 1,
+            tickets: 0..1,
+            write_count: 1,
+            write_bytes: WAL_V8_FRAME_LEN as u64,
+            completion_observed_at: None,
+        };
+        assert_eq!(
+            coordinator
+                .advance_and_snapshot(&driver, &[first_event], false)?
+                .ready_prefix
+                .len(),
+            1
+        );
+        let first_frontier = coordinator.reserve_frontier(1)?;
+        {
+            let state = coordinator.inner.state.lock();
+            assert!(!handle.try_apply_during_frontier(&(1..2))?);
+            assert!(!state.tickets[1].data_complete);
+        }
+        assert!(handle.try_apply_during_frontier(&(2..3))?);
+        assert_eq!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .ready_cursor
+                .unwrap()
+                .ticket_end,
+            1
+        );
+        assert!(handle.try_apply_during_frontier(&(1..2))?);
+        {
+            let state = coordinator.inner.state.lock();
+            assert_eq!(state.ready_cursor.unwrap().ticket_end, 3);
+            assert_eq!(state.durable_ticket_end, 0);
+            assert_eq!(state.pending_frontier, Some(first_frontier));
+        }
+
+        coordinator.publish_durable_frontier(first_frontier)?;
+        first.disarm_after_durable();
+        let next = coordinator.advance_and_snapshot(&driver, &[], false)?;
+        assert_eq!(next.durable_ticket_end, 1);
+        assert_eq!(next.ready_prefix.len(), 2);
+        coordinator.publish_durable_frontier(coordinator.reserve_frontier(3)?)?;
+        second.disarm_after_durable();
+        third.disarm_after_durable();
+        driver.complete();
+        Ok(())
     }
 
     #[test]
