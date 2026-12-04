@@ -277,7 +277,7 @@ pub(crate) struct WalV8ParallelWriter {
     io: Arc<WalV8ParallelIo>,
     reservation_owner: Option<Arc<WalV8ReservationOwner>>,
     frontier: Mutex<WalV8ParallelFrontier>,
-    ticket_resources: Arc<Mutex<BTreeMap<u64, WalV8TicketResources>>>,
+    ticket_resources: Arc<Mutex<WalV8TicketResourceSlots<WalV8TicketResources>>>,
     max_file_size: u64,
     installed_dev: u64,
     installed_ino: u64,
@@ -300,9 +300,73 @@ pub(crate) struct WalV8ParallelWriter {
     profile: arc_swap::ArcSwapOption<crate::mem_table::WriteProfile>,
 }
 
+#[derive(Default)]
 struct WalV8TicketResources {
     reservation: Option<WalV7OwnedBatchReservation>,
     guard: Option<WalV8DurabilityGuard<WalV8ParallelAdmissionGuard>>,
+}
+
+// Publishing a durable prefix frees coordinator slots before its guards are
+// retired. The sole durability driver can leave at most one window of these
+// guards live alongside a full newly admitted window.
+const TICKET_RESOURCE_SLOT_COUNT: usize = 2 * MAX_PARALLEL_INFLIGHT_TICKETS;
+
+struct WalV8TicketResourceSlots<T> {
+    slots: [Option<(u64, T)>; TICKET_RESOURCE_SLOT_COUNT],
+}
+
+impl<T> WalV8TicketResourceSlots<T> {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| None),
+        }
+    }
+
+    fn index(ticket: u64) -> usize {
+        (ticket % TICKET_RESOURCE_SLOT_COUNT as u64) as usize
+    }
+
+    fn get_or_insert_with(&mut self, ticket: u64, create: impl FnOnce() -> T) -> Result<&mut T> {
+        let slot = &mut self.slots[Self::index(ticket)];
+        ensure!(
+            slot.as_ref().is_none_or(|(owner, _)| *owner == ticket),
+            "v8 ticket resource slot collision for ticket {ticket}"
+        );
+        Ok(&mut slot.get_or_insert_with(|| (ticket, create())).1)
+    }
+
+    fn get(&self, ticket: &u64) -> Option<&T> {
+        let (owner, entry) = self.slots[Self::index(*ticket)].as_ref()?;
+        (*owner == *ticket).then_some(entry)
+    }
+
+    fn get_mut(&mut self, ticket: &u64) -> Option<&mut T> {
+        let (owner, entry) = self.slots[Self::index(*ticket)].as_mut()?;
+        (*owner == *ticket).then_some(entry)
+    }
+
+    fn remove(&mut self, ticket: &u64) -> Option<T> {
+        let slot = &mut self.slots[Self::index(*ticket)];
+        if slot.as_ref()?.0 != *ticket {
+            return None;
+        }
+        slot.take().map(|(_, entry)| entry)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, ticket: &u64) -> bool {
+        self.get(ticket).is_some()
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> impl Iterator<Item = &u64> {
+        self.slots.iter().flatten().map(|(ticket, _)| ticket)
+    }
 }
 
 #[cfg(feature = "bench")]
@@ -8215,7 +8279,7 @@ pub(crate) struct WalV8FrameJob<'a> {
     expected_frame_bytes: usize,
     execution_mode: WalV8ExecutionMode,
     coordinator: WalV8ParallelCoordinator,
-    ticket_resources: Arc<Mutex<BTreeMap<u64, WalV8TicketResources>>>,
+    ticket_resources: Arc<Mutex<WalV8TicketResourceSlots<WalV8TicketResources>>>,
     io: Arc<WalV8ParallelIo>,
     data_buffer: Option<DirectBufAllocation>,
     reservation: Option<WalV7OwnedBatchReservation>,
@@ -8447,29 +8511,21 @@ impl WalV8FrameJob<'_> {
         let reservation = self.reservation.take();
         {
             let mut ticket_resources = self.ticket_resources.lock();
-            match ticket_resources.entry(ticket) {
-                std::collections::btree_map::Entry::Occupied(mut occupied) => {
-                    let entry = occupied.get_mut();
-                    if entry.guard.is_some() {
-                        self.coordinator.poison();
-                        anyhow::bail!("v8 Parallel ticket already owns a producer guard");
-                    }
-                    if reservation.is_some() {
-                        if entry.reservation.is_some() {
-                            self.coordinator.poison();
-                            anyhow::bail!("v8 Parallel ticket already owns a resource reservation");
-                        }
-                        entry.reservation = reservation;
-                    }
-                    entry.guard = Some(guard);
-                }
-                std::collections::btree_map::Entry::Vacant(vacant) => {
-                    vacant.insert(WalV8TicketResources {
-                        reservation,
-                        guard: Some(guard),
-                    });
-                }
+            let entry = ticket_resources
+                .get_or_insert_with(ticket, WalV8TicketResources::default)
+                .inspect_err(|_| self.coordinator.poison())?;
+            if entry.guard.is_some() {
+                self.coordinator.poison();
+                anyhow::bail!("v8 Parallel ticket already owns a producer guard");
             }
+            if reservation.is_some() {
+                if entry.reservation.is_some() {
+                    self.coordinator.poison();
+                    anyhow::bail!("v8 Parallel ticket already owns a resource reservation");
+                }
+                entry.reservation = reservation;
+            }
+            entry.guard = Some(guard);
         }
         let write_result = self.io.publish_data_with_expected_range(
             ticket,
@@ -9125,7 +9181,7 @@ impl WalV8LeaderWriter {
                 digest: self.frontier_digest,
                 last_sync_latency: None,
             }),
-            ticket_resources: Arc::new(Mutex::new(BTreeMap::new())),
+            ticket_resources: Arc::new(Mutex::new(WalV8TicketResourceSlots::new())),
             max_file_size: self.max_file_size,
             installed_dev: self.installed_dev,
             installed_ino: self.installed_ino,
@@ -10328,22 +10384,14 @@ impl WalV8ParallelWriter {
         } else {
             if let Some(reservation) = resources.reservation.take() {
                 let mut ticket_resources = self.ticket_resources.lock();
-                match ticket_resources.entry(assignment.segment_ticket) {
-                    std::collections::btree_map::Entry::Occupied(mut occupied) => {
-                        let entry = occupied.get_mut();
-                        if entry.reservation.is_some() {
-                            self.coordinator.poison();
-                            anyhow::bail!("v8 Parallel ticket already owns a resource reservation");
-                        }
-                        entry.reservation = Some(reservation);
-                    }
-                    std::collections::btree_map::Entry::Vacant(vacant) => {
-                        vacant.insert(WalV8TicketResources {
-                            reservation: Some(reservation),
-                            guard: None,
-                        });
-                    }
+                let entry = ticket_resources
+                    .get_or_insert_with(assignment.segment_ticket, WalV8TicketResources::default)
+                    .inspect_err(|_| self.coordinator.poison())?;
+                if entry.reservation.is_some() {
+                    self.coordinator.poison();
+                    anyhow::bail!("v8 Parallel ticket already owns a resource reservation");
                 }
+                entry.reservation = Some(reservation);
             }
             None
         };
@@ -11186,7 +11234,7 @@ impl WalV8ParallelWriter {
 
     #[allow(clippy::too_many_arguments)]
     fn drain_ticket_prefix<V, P, F>(
-        map: &mut BTreeMap<u64, V>,
+        slots: &mut WalV8TicketResourceSlots<V>,
         first_ticket: u64,
         ticket_end: u64,
         missing_msg: &'static str,
@@ -11209,11 +11257,8 @@ impl WalV8ParallelWriter {
         }
         #[cfg(feature = "bench")]
         let collect_started = sample.then(digest::thread_cpu_time_ns);
-        let first_key = map.first_key_value().map(|(&k, _)| k);
-        let mut present = 0usize;
-        for (_, value) in map.range(first_ticket..ticket_end) {
-            validate_entry(value)?;
-            present += 1;
+        for ticket in first_ticket..ticket_end {
+            validate_entry(slots.get(&ticket).context(missing_msg)?)?;
         }
         #[cfg(feature = "bench")]
         let collect_cpu_ns = collect_started
@@ -11221,25 +11266,16 @@ impl WalV8ParallelWriter {
             .unwrap_or_default();
         #[cfg(not(feature = "bench"))]
         let collect_cpu_ns = 0u64;
-        ensure!(present == expected, "{missing_msg}");
 
         #[cfg(feature = "bench")]
         let (mut remove_cpu_ns, mut finish_cpu_ns) = (0u64, 0u64);
         #[cfg(not(feature = "bench"))]
         let (remove_cpu_ns, finish_cpu_ns) = (0u64, 0u64);
 
-        let drain_from_front = first_key == Some(first_ticket);
-        for index in 0..expected {
-            let expected_ticket = first_ticket + u64::try_from(index)?;
+        for (index, ticket) in (first_ticket..ticket_end).enumerate() {
             #[cfg(feature = "bench")]
             let step_started = sample.then(digest::thread_cpu_time_ns);
-            let (ticket, value) = if drain_from_front {
-                map.pop_first().context(disappeared_msg)?
-            } else {
-                let value = map.remove(&expected_ticket).context(disappeared_msg)?;
-                (expected_ticket, value)
-            };
-            ensure!(ticket == expected_ticket, "{disappeared_msg}");
+            let value = slots.remove(&ticket).context(disappeared_msg)?;
             #[cfg(feature = "bench")]
             {
                 remove_cpu_ns = remove_cpu_ns.saturating_add(
@@ -11305,27 +11341,27 @@ impl WalV8ParallelWriter {
         let lock_hold_cpu_started = sample.then(digest::thread_cpu_time_ns);
         #[cfg(feature = "bench")]
         let collect_started = sample.then(digest::thread_cpu_time_ns);
-        let mut present = 0usize;
-        for (_, entry) in resources.range(first_ticket..ticket_end) {
+        for ticket in first_ticket..ticket_end {
+            let entry = resources
+                .get(&ticket)
+                .context("v8 Parallel durable prefix is missing resource reservations")?;
             ensure!(
                 entry.reservation.is_some() && entry.guard.is_some(),
                 "incomplete v8 ticket resources in durable prefix"
             );
-            present += 1;
         }
         #[cfg(feature = "bench")]
         let collect_cpu_ns = collect_started
             .map(|t| digest::thread_cpu_time_ns().saturating_sub(t))
             .unwrap_or_default();
-        ensure!(
-            present == expected,
-            "v8 Parallel durable prefix is missing resource reservations"
-        );
         #[cfg(feature = "bench")]
         let mut finish_cpu_ns = 0u64;
         #[cfg(feature = "bench")]
         let (mut fast_path_count, mut pinned_fallback_count) = (0u64, 0u64);
-        for (index, (_ticket, entry)) in resources.range_mut(first_ticket..ticket_end).enumerate() {
+        for (index, ticket) in (first_ticket..ticket_end).enumerate() {
+            let entry = resources
+                .get_mut(&ticket)
+                .context("v8 Parallel resource reservation disappeared")?;
             let reservation = entry
                 .reservation
                 .take()
@@ -23452,9 +23488,32 @@ mod tests {
     }
 
     #[test]
+    fn resource_slots_cover_both_windows_and_reject_stale_aliases() -> Result<()> {
+        let mut slots = WalV8TicketResourceSlots::new();
+        let first = u64::from(u32::MAX) - 4;
+        let wrapped = first + TICKET_RESOURCE_SLOT_COUNT as u64;
+        for ticket in first..wrapped {
+            assert_eq!(*slots.get_or_insert_with(ticket, || ticket)?, ticket);
+        }
+        assert!(slots.get_or_insert_with(wrapped, || wrapped).is_err());
+        assert_eq!(slots.remove(&first), Some(first));
+        assert_eq!(*slots.get_or_insert_with(wrapped, || wrapped)?, wrapped);
+        assert!(slots.get(&first).is_none());
+        assert!(slots.get_mut(&first).is_none());
+        assert!(slots.remove(&first).is_none());
+        assert_eq!(slots.get(&wrapped), Some(&wrapped));
+        Ok(())
+    }
+
+    #[test]
     fn drain_ticket_prefix_handles_exact_partial_non_front_missing_and_fail_stop() -> Result<()> {
-        let make_map =
-            |keys: &[u64]| -> BTreeMap<u64, u64> { keys.iter().map(|&k| (k, k * 10)).collect() };
+        let make_map = |tickets: &[u64]| {
+            let mut slots = WalV8TicketResourceSlots::new();
+            for &ticket in tickets {
+                slots.get_or_insert_with(ticket, || ticket * 10).unwrap();
+            }
+            slots
+        };
 
         // 1. Exact prefix [1, 4) from [1, 2, 3].
         let mut m1 = make_map(&[1, 2, 3]);
@@ -23546,7 +23605,7 @@ mod tests {
         assert_eq!(m5.keys().copied().collect::<Vec<_>>(), vec![2, 3, 4]);
 
         // 6. Empty range [1, 1) on empty map is a no-op.
-        let mut m6 = BTreeMap::<u64, u64>::new();
+        let mut m6 = WalV8TicketResourceSlots::<u64>::new();
         let (count, _, _, _) = WalV8ParallelWriter::drain_ticket_prefix(
             &mut m6,
             1,
