@@ -173,6 +173,9 @@ impl DerefMut for DurabilityStateGuard<'_> {
 impl Drop for DurabilityStateGuard<'_> {
     fn drop(&mut self) {
         let mut state = self.0.take().unwrap();
+        if state.async_waiters.is_empty() {
+            return;
+        }
         let mut waking = Vec::new();
         if state.poisoned {
             waking.extend(std::mem::take(&mut state.async_waiters).into_values());
@@ -197,6 +200,8 @@ pub(crate) struct WalV8AsyncDurabilityWaiter {
     coordinator: WalV8ParallelCoordinator,
     ticket_end: u64,
     id: Option<u64>,
+    #[cfg(test)]
+    before_registration: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl Future for WalV8AsyncDurabilityWaiter {
@@ -242,6 +247,10 @@ impl Future for WalV8AsyncDurabilityWaiter {
         // Waker clone/drop may execute user-supplied code.
         drop(state);
         let waker = cx.waker().clone();
+        #[cfg(test)]
+        if let Some(hook) = this.before_registration.take() {
+            hook();
+        }
         let mut state = this.coordinator.inner.state.lock();
         if state.poisoned {
             return Poll::Ready(Err(anyhow::anyhow!("v8 Parallel coordinator is poisoned")));
@@ -3198,6 +3207,8 @@ impl WalV8ParallelCoordinator {
             coordinator: self.clone(),
             ticket_end,
             id: None,
+            #[cfg(test)]
+            before_registration: None,
         }
     }
 
@@ -7100,6 +7111,55 @@ mod tests {
         fn count(&self) -> usize {
             self.wakes.load(Ordering::Relaxed)
         }
+    }
+
+    #[test]
+    fn async_durability_rechecks_publication_before_registering() -> Result<()> {
+        let coordinator = coordinator(8)?;
+        let first = batch(10);
+        let mut encoded = admit(&first, &coordinator)?.encode()?;
+        mark_producer_ready(&mut encoded, &coordinator, true)?;
+
+        let frontier = coordinator.reserve_frontier(1)?;
+        let publisher = coordinator.clone();
+        let mut waiter = coordinator.wait_durable_async(1);
+        waiter.before_registration = Some(Box::new(move || {
+            assert!(publisher.inner.state.try_lock().is_some());
+            publisher
+                .publish_durable_frontier(frontier)
+                .expect("publish while the waiter is unlocked");
+        }));
+
+        let probe = AsyncWakeProbe::new(&coordinator);
+        assert!(matches!(probe.poll(&mut waiter), Poll::Ready(Ok(()))));
+        assert!(waiter.before_registration.is_none());
+        assert_eq!(probe.count(), 0);
+        assert!(coordinator.inner.state.lock().async_waiters.is_empty());
+        encoded.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn async_durability_rechecks_poison_before_registering() -> Result<()> {
+        let coordinator = coordinator(8)?;
+        let first = batch(10);
+        let _admitted = admit(&first, &coordinator)?;
+        let poisoner = coordinator.clone();
+        let mut waiter = coordinator.wait_durable_async(1);
+        waiter.before_registration = Some(Box::new(move || {
+            assert!(poisoner.inner.state.try_lock().is_some());
+            poisoner.poison();
+        }));
+
+        let probe = AsyncWakeProbe::new(&coordinator);
+        let Poll::Ready(Err(error)) = probe.poll(&mut waiter) else {
+            panic!("the waiter must return the poison error without registering");
+        };
+        assert!(error.to_string().contains("coordinator is poisoned"));
+        assert!(waiter.before_registration.is_none());
+        assert_eq!(probe.count(), 0);
+        assert!(coordinator.inner.state.lock().async_waiters.is_empty());
+        Ok(())
     }
 
     #[test]
