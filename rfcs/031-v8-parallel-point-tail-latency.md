@@ -1,6 +1,28 @@
 # RFC 031 — V8 Parallel Point Tail Latency Optimization
 
-**Status**: Proposed
+**Status**: Closed / No production change
+
+## Closure Decision
+
+RFC 031 closed after 129 GCP runs across T1, T1.1, T1.2, T1.3, T2, and T3
+(34, 24, 23, 16, 6, and 26 runs, respectively). No candidate passed
+qualification. The original Point2/4/8 P99 and Point8 CPU/put targets were
+not achieved. T4–T6 will not run under this RFC.
+
+In T3, inline completion reduced the slow cohort's median CQE-to-ready
+interval from 199.70 µs to 2.10 µs. Scored Point8 P99 increased by 1.45%
+on the paired median, missing the 15% reduction gate. The offline analysis
+found about 100 µs between the later of ticket readiness and previous
+durable publish and the next group selection. This interval includes
+coalescing and progress waits, so the trace cannot isolate driver handoff
+cost. The candidate is retained on the experiment branch.
+[T3 qualification and offline analysis](../docs/wal/benchmarks/rfc-031-t3-inline-worker-completion.md)
+
+V8 Worker remains the default and Adaptive remains opt-in. The production
+path retains the progress ring, single-flight activation, the 50 ms
+demotion cooldown, the 64-Point streak, dynamic 100/400 µs coalescing,
+ticket-prefix DATA submission, and the existing FRONTIER durability
+protocol. Medium-concurrency Point tail latency remains a known gap.
 
 ## Targets
 
