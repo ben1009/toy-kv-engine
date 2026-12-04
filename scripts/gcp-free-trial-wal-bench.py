@@ -1328,6 +1328,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Retired historical suite; archived results are verifiable but cannot be rerun",
     )
     parser.add_argument("--baseline-commit", help="Full source commit used as the source A/B baseline")
+    parser.add_argument("--source-patch", type=Path,
+                        help="Local git diff patch file to upload and apply on the remote VM")
     parser.add_argument("--source-patch-sha256",
                         help="SHA-256 of the exact source patch used for a commit-order trace run")
     parser.add_argument("--network", help="VPC network (legacy suites default to default; Cursor qualification requires isolated VPC)")
@@ -1678,8 +1680,27 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         not args.source_patch_sha256 or not re.fullmatch(r"[0-9a-f]{64}", args.source_patch_sha256)
     ):
         parser.error("source A/B suites require --source-patch-sha256 with 64 lowercase hex characters")
-    if not (args.commit_order_trace or args.v8_point_borrowed_input_ab or point_ack_d1_suite) and args.source_patch_sha256:
-        parser.error("--source-patch-sha256 is only valid with trace or source A/B suites")
+    if not (
+        args.commit_order_trace
+        or args.v8_point_borrowed_input_ab
+        or point_ack_d1_suite
+        or v8_a25_async_point_screening_suite
+    ) and args.source_patch_sha256:
+        parser.error("--source-patch-sha256 is only valid with trace, source A/B, or A2.5 screening suites")
+    if args.source_patch is not None:
+        if not v8_a25_async_point_screening_suite:
+            parser.error("--source-patch is only valid with --v8-a25-async-point-screening")
+        if not args.source_patch_sha256 or not re.fullmatch(r"[0-9a-f]{64}", args.source_patch_sha256):
+            parser.error("--source-patch requires --source-patch-sha256 with 64 lowercase hex characters")
+        if not args.source_patch.is_file():
+            parser.error(f"--source-patch file does not exist: {args.source_patch}")
+        actual_patch_sha = hashlib.sha256(args.source_patch.read_bytes()).hexdigest()
+        if actual_patch_sha != args.source_patch_sha256:
+            parser.error(
+                f"--source-patch SHA-256 {actual_patch_sha} does not match --source-patch-sha256 {args.source_patch_sha256}"
+            )
+    if v8_a25_async_point_screening_suite and args.source_patch_sha256 and args.source_patch is None:
+        parser.error("--v8-a25-async-point-screening with --source-patch-sha256 requires --source-patch")
     if not MIN_RUNTIME_MINUTES <= args.max_runtime_minutes <= MAX_RUNTIME_MINUTES:
         parser.error(f"--max-runtime-minutes must be between {MIN_RUNTIME_MINUTES} and {MAX_RUNTIME_MINUTES}")
     if (args.estimated_hourly_cost_usd is None) != (args.max_estimated_spend_usd is None):
@@ -3528,6 +3549,11 @@ def provision_and_run(
             append_local_log(key_log, matrix_copy.stdout + matrix_copy.stderr)
             if matrix_copy.returncode:
                 raise BenchError(f"Could not copy benchmark matrix module: {matrix_copy.stderr.strip()}")
+            if getattr(args, "source_patch", None) is not None:
+                patch_copy = upload_to_vm(args.source_patch, "/tmp/source.patch")
+                append_local_log(key_log, patch_copy.stdout + patch_copy.stderr)
+                if patch_copy.returncode:
+                    raise BenchError(f"Could not copy source patch: {patch_copy.stderr.strip()}")
             if profile_suite:
                 if not PROFILE_RUNNER.is_file():
                     raise BenchError(f"Profiling helper is not present in this checkout: {PROFILE_RUNNER}")
