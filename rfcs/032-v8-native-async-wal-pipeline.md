@@ -4,13 +4,13 @@ Status: Proposed
 
 ## Scope
 
-Enable native `put_async()` for non-serializable Point Put on V8 Parallel with the Worker DATA backend. Sync and async callers share admission, MVCC sequencing, DATA encoding, the io_uring Worker, the progress ring, and the durability protocol. Preserve V8 bytes, recovery, PITR, and the public API. Batch, transactions, and other backends keep their current dispatch until separately qualified.
+Enable native `put_async()` for non-serializable Point Put on V8 Parallel with the Worker DATA backend. Sync and async callers share admission, MVCC sequencing, DATA encoding, the io_uring Worker, the progress ring, and the durability protocol. Preserve V8 bytes, recovery, PITR, and the public API. Gate the first V8 path at the `put_async()` entry point before it delegates to `write_batch_async()`. Carry the Point Put origin into the owned task and recheck the active WAL format and Worker backend at admission, including after a retry. Batch, transactions, and other backends keep their current dispatch until separately qualified. A one-entry call to `write_batch_async()` retains its batch dispatch.
 
-Build on [RFC 014](014-async-operations.md), [RFC 024](024-dedicated-wal-pipeline.md), and the V8 progress ring in [RFC 027](027-v8-point-progress-ring.md). Revisit the ownership model from [RFC 028](028-v8-dedicated-durability-driver.md) for async workloads. Its dedicated driver did not become the synchronous default. Keep the [direct DATA screening](../docs/wal/experiments/v8-concurrent-direct-data-gcp-20261204.md) as historical context. The bounded pwrite follow-up is paused.
+Build on [RFC 014](014-async-operations.md), [RFC 024](024-dedicated-wal-pipeline.md), and the V8 progress ring in [RFC 027](027-v8-point-progress-ring.md). Revisit the ownership model from [RFC 028](028-v8-dedicated-durability-driver.md) for async workloads. Its dedicated driver did not become the synchronous default. Keep the [direct DATA screening](../docs/wal/experiments/v8-concurrent-direct-data-gcp-20261204.md) as historical context. The experiment records the subsequent decision to pause bounded `pwrite` screening while RFC 032 proceeds.
 
 ## Current path
 
-- [Engine native write dispatch](../kv-engine/src/lsm_storage/native_write.rs) routes V8 PITR writes through the bounded blocking executor, which executes the synchronous MVCC write through completion. V7 Parallel uses blocking preparation and admission, then awaits WAL durability. Ordinary V4 Parallel supports native buffer and durability waits.
+- [Engine native write dispatch](../kv-engine/src/lsm_storage/native_write.rs) can enter `write_entries_native()` through the general Parallel selector. That selector checks Parallel I/O, MVCC, and non-serializable mode. The active memtable check then takes the blocking fallback for a PITR batch WAL that is outside the V7 branch. V8 satisfies that condition, so the bounded blocking executor runs the full synchronous MVCC write. A0 measures this effective V8 Worker path and verifies the active format and backend. V7 Parallel uses blocking preparation and admission, then awaits WAL durability. Ordinary V4 Parallel supports native buffer and durability waits.
 - [Parallel WAL runtime](../kv-engine/src/wal/parallel/runtime.rs) already provides `wait_durable_async`. Use its waiter pattern and the existing admitted commit guard and ordered async MVCC publication as precedents. V8 ticket identity and progress remain with the [V8 coordinator](../kv-engine/src/wal/v8/parallel.rs).
 - The [V8 leader](../kv-engine/src/wal/v8/leader.rs) currently drives durability from callers. Registering a Future for notification alone would leave progress dependent on another caller when every async writer goes pending.
 
@@ -22,7 +22,7 @@ Reserve resources before assigning a timestamp or WAL ticket, and revalidate the
 
 DATA completion feeds the existing progress ring. Maintain digest and ready-prefix ordering. A single owner drives each segment's FRONTIER write, sync, and durable-prefix publication. A2 must establish progress when every caller is pending or cancelled. Evaluate the RFC 028 segment-owned driver for the async candidate before changing synchronous driver routing. Blocking FRONTIER I/O runs outside executor threads. Any handoff between caller-driven and segment-owned execution must drain or transfer ownership without overlapping FRONTIER operations.
 
-The same durable prefix releases synchronous Condvar waiters and asynchronous Future waiters. Key waiter identity by segment and ticket. Register and recheck prefix or terminal state under a common synchronization protocol to avoid a lost notification. Wake outside coordinator critical sections and retire waiters on cancellation, poison, and close. A successful DATA CQE advances eligibility only. Complete the API call after durable-prefix coverage, memtable publication, and ordered MVCC publication.
+The same durable prefix releases synchronous Condvar waiters and asynchronous Future waiters. Identify the durability target by segment and ticket. Give each waiter registration a separate identity so cancelling one Future removes only its own registration. Wake every remaining registration covered by the durable prefix or a terminal state. Register and recheck prefix or terminal state under a common synchronization protocol to avoid a lost notification. Wake outside coordinator critical sections and retire waiters on cancellation, poison, and close. A successful DATA CQE advances eligibility only. Complete the API call after durable-prefix coverage, memtable publication, and ordered MVCC publication.
 
 ## Cancellation, rotation, and shutdown
 
@@ -36,7 +36,7 @@ The same durable prefix releases synchronous Condvar waiters and asynchronous Fu
 | Stage | Deliverable |
 | --- | --- |
 | A0 | RFC, source audit, and same-host baseline for blocking async and synchronous Worker |
-| A1 | V8 async durability waiter with deterministic publish/register race, poison, and close tests |
+| A1 | V8 async durability waiter with deterministic publish/register race, same-ticket waiter cancellation, poison, and close tests |
 | A2 | Engine-owned durability progress and single-driver ownership tests with no active caller |
 | A3 | Async quota and ticket admission, plus nonblocking submission backpressure |
 | A4 | Native V8 Point Put dispatch, deferred memtable publication, and ordered async MVCC publication |

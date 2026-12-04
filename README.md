@@ -484,6 +484,7 @@ requires both p95 and p99 to pass, and allows at most 5% regression per metric.
 - [RFC 029: V8 Solo Direct DATA](rfcs/029-v8-solo-direct-data.md)
 - [RFC 030: Adaptive V8 DATA Backend](rfcs/030-v8-adaptive-data-backend.md)
 - [RFC 031: V8 Parallel Point Tail Latency Optimization (closed)](rfcs/031-v8-parallel-point-tail-latency.md)
+- [RFC 032: V8 Native Async WAL Pipeline (proposed)](rfcs/032-v8-native-async-wal-pipeline.md)
 
 ## License
 

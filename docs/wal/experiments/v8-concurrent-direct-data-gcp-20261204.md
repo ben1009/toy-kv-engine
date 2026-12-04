@@ -32,6 +32,8 @@ Each pair of values lists Worker then pwrite. Queue depth is a time-weighted est
 
 ## Bounded concurrency follow-up
 
+Status update: Screening is paused while [RFC 032](../../../rfcs/032-v8-native-async-wal-pipeline.md) proceeds. The plan below records the proposed follow-up.
+
 Limit outstanding physical writes with a permit held only during `pwrite`. Keep the logical writer count and the one-outstanding-request-per-writer rule from the first screening. Acquire the permit after starting the writer latency timer and report permit wait separately from time inside `pwrite`.
 
 | Writers | Maximum concurrent `pwrite` calls | Repetitions per cap |
