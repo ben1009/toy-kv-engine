@@ -167,6 +167,21 @@ def _summary_fields(schedule: list[dict[str, Any]]) -> tuple[str, ...]:
         "progress_ring_start", "progress_ring_end", "extent_scan_diagnostics_start",
         "extent_scan_diagnostics_end", "initialized_bytes", "duration_seconds",
     )
+    if any(row.get("bench") == "wal_async_point" for row in schedule):
+        fields += (
+            "p999_ms",
+            "native_preparation_wait_ns",
+            "native_preparation_wait_count",
+            "voluntary_ctx_switches",
+            "involuntary_ctx_switches",
+            "blocking_max_blocking",
+            "blocking_peak_active",
+            "blocking_acquisitions",
+            "blocking_avg_active_on_acquire",
+            "async_point_blocking_batch_count",
+            "async_point_blocking_point_count",
+            "async_point_native_count",
+        )
     if any("progress_cursor_enabled" in row for row in schedule):
         fields += ("progress_cursor_start", "progress_cursor_end")
     if any("cursor_direct_completion_enabled" in row for row in schedule):
@@ -1265,6 +1280,7 @@ def _run_one(
         if completed.returncode != 0:
             raise ValueError(f"write-perf exited with status {completed.returncode}")
         validator = (
+            _validate_v8_a25_screening_record if a25_screening_suite else
             _validate_equal_throughput_record if equal_throughput_suite else
             _validate_point_preallocation_record
             if preallocation_suite or ready_target_final_suite or d2_qualification_suite else
@@ -2147,6 +2163,145 @@ def _validate_equal_throughput_record(record: dict[str, Any], row: dict[str, Any
     return metrics
 
 
+def _validate_v8_a25_screening_record(record: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+    record = _require_object(record, "benchmark record")
+    result = _require_object(record.get("result"), "benchmark result")
+    params = _require_object(record.get("params"), "benchmark parameters")
+    expected_num = int(row["num"])
+    expected_params = {
+        "bench": "wal_async_point",
+        "num": expected_num,
+        "threads": int(row["writer"]),
+        "tokio_threads": int(row["tokio_threads"]),
+        "value_size": 1024,
+        "wal_format_version": 8,
+        "wal_io_mode": "parallel",
+    }
+    if result.get("ops") != expected_num or any(
+        params.get(key) != value for key, value in expected_params.items()
+    ):
+        raise ValueError("benchmark parameters do not match the A2.5 screening plan")
+
+    pipeline = _require_object(result.get("wal_pipeline"), "WAL pipeline metadata")
+    if pipeline.get("wal_io_stable") is not True:
+        raise ValueError("WAL I/O metadata changed during the run")
+    io_by_boundary: dict[str, dict[str, Any]] = {}
+    for boundary in ("wal_io_start", "wal_io_end"):
+        snapshot = _require_object(pipeline.get(boundary), f"{boundary} WAL I/O snapshot")
+        handles: dict[str, Any] = {}
+        for name in ("data", "frontier", "sync"):
+            handle = snapshot.get(name)
+            if not isinstance(handle, dict):
+                raise ValueError(f"{boundary} is missing {name} I/O metadata")
+            if type(handle.get("o_direct")) is not bool or any(
+                type(handle.get(key)) is not int or handle[key] <= 0 for key in ("device", "inode")
+            ):
+                raise ValueError(f"{boundary} {name} I/O metadata is invalid")
+            handles[name] = handle
+        io_by_boundary[boundary] = handles
+    if io_by_boundary["wal_io_start"] != io_by_boundary["wal_io_end"]:
+        raise ValueError("DATA, FRONTIER, or sync descriptor metadata changed during the run")
+
+    start_prep = _require_object(
+        pipeline["wal_io_start"].get("sliding_extent_preparation"), "wal_io_start extent preparation",
+    )
+    end_prep = _require_object(
+        pipeline["wal_io_end"].get("sliding_extent_preparation"), "wal_io_end extent preparation",
+    )
+    initialized = end_prep.get("initialized_bytes", 0) - start_prep.get("initialized_bytes", 0)
+    if type(initialized) is not int or initialized < 0:
+        raise ValueError("Lookahead initialized_bytes must be a non-negative integer")
+
+    digest = _require_object(result.get("wal_v8_digest"), "V8 digest metadata")
+    hash_cpu = digest.get("ordered_link_hash_cpu_ns")
+    if type(hash_cpu) is not int or hash_cpu < 0:
+        raise ValueError("ordered_link_hash_cpu_ns is invalid")
+
+    cpu_ms = float(result["process_cpu_user_ms"]) + float(result["process_cpu_system_ms"])
+    ops_per_second = float(result["ops_per_sec"])
+    if not math.isfinite(cpu_ms) or cpu_ms < 0 or not math.isfinite(ops_per_second) or ops_per_second <= 0:
+        raise ValueError("process CPU or throughput metric is invalid")
+    sync_count = pipeline.get("sync_count")
+    if type(sync_count) is not int or sync_count <= 0:
+        raise ValueError("WAL sync count is invalid")
+
+    arm = str(row["arm"])
+    batch_count = int(pipeline["async_point_blocking_batch_count"])
+    point_count = int(pipeline["async_point_blocking_point_count"])
+    native_count = int(pipeline["async_point_native_count"])
+    if arm == "arm_a_blocking_batch":
+        if batch_count != expected_num or point_count != 0 or native_count != 0:
+            raise ValueError(f"{arm} path counts mismatch: {batch_count}/{point_count}/{native_count}")
+    elif arm in ("arm_b_blocking_point_caller", "arm_c_blocking_point_segment"):
+        if point_count != expected_num or batch_count != 0 or native_count != 0:
+            raise ValueError(f"{arm} path counts mismatch: {batch_count}/{point_count}/{native_count}")
+    elif arm == "arm_d_native_async_point":
+        if native_count != expected_num or batch_count != 0 or point_count != 0:
+            raise ValueError(f"{arm} path counts mismatch: {batch_count}/{point_count}/{native_count}")
+    else:
+        raise ValueError(f"unsupported A2.5 arm: {arm}")
+
+    prep_wait_ns = int(pipeline["native_preparation_wait_ns"])
+    prep_wait_count = int(pipeline["native_preparation_wait_count"])
+    blocking = _require_object(pipeline.get("blocking_executor"), "blocking_executor stats")
+    max_blocking = int(blocking["max_blocking"])
+    peak_active = int(blocking["peak_active"])
+    acquisitions = int(blocking["acquisitions"])
+    avg_active_on_acquire = float(blocking["avg_active_on_acquire"])
+
+    latency = _require_object(record.get("latency"), "latency samples")
+    sample_every = int(row["sample_every"])
+    samples = latency.get("samples")
+    unsampled = latency.get("unsampled_completed_operations")
+    if (
+        latency.get("sample_every") != sample_every
+        or type(samples) is not int
+        or samples != expected_num // sample_every
+        or type(unsampled) is not int
+        or unsampled + samples != expected_num
+    ):
+        raise ValueError("latency sample count does not match the 1-in-10 plan")
+    latency_metrics = {key: float(latency[key]) for key in ("p50_ms", "p95_ms", "p99_ms", "p999_ms")}
+    if any(not math.isfinite(value) or value <= 0 for value in latency_metrics.values()):
+        raise ValueError("latency percentiles are invalid")
+
+    voluntary_ctx = int(result["voluntary_ctx_switches"])
+    involuntary_ctx = int(result["involuntary_ctx_switches"])
+
+    return {
+        "ops": int(result["ops"]),
+        "puts_per_second": ops_per_second,
+        "cpu_seconds": cpu_ms / 1000,
+        "cpu_us_per_put": cpu_ms * 1000 / expected_num,
+        **latency_metrics,
+        "latency_sample_every": sample_every,
+        "latency_samples": samples,
+        "latency_unsampled_operations": unsampled,
+        "sync_count": sync_count,
+        "puts_per_sync": expected_num / sync_count,
+        "ordered_link_hash_cpu_ns": hash_cpu,
+        "data_o_direct": io_by_boundary["wal_io_end"]["data"]["o_direct"],
+        "frontier_o_direct": io_by_boundary["wal_io_end"]["frontier"]["o_direct"],
+        "sync_o_direct": io_by_boundary["wal_io_end"]["sync"]["o_direct"],
+        "progress_ring_start": pipeline["wal_io_start"]["progress_ring_enabled"],
+        "progress_ring_end": pipeline["wal_io_end"]["progress_ring_enabled"],
+        "extent_scan_diagnostics_start": start_prep["extent_policy_scan_diagnostics_enabled"],
+        "extent_scan_diagnostics_end": end_prep["extent_policy_scan_diagnostics_enabled"],
+        "initialized_bytes": initialized,
+        "native_preparation_wait_ns": prep_wait_ns,
+        "native_preparation_wait_count": prep_wait_count,
+        "voluntary_ctx_switches": voluntary_ctx,
+        "involuntary_ctx_switches": involuntary_ctx,
+        "blocking_max_blocking": max_blocking,
+        "blocking_peak_active": peak_active,
+        "blocking_acquisitions": acquisitions,
+        "blocking_avg_active_on_acquire": avg_active_on_acquire,
+        "async_point_blocking_batch_count": batch_count,
+        "async_point_blocking_point_count": point_count,
+        "async_point_native_count": native_count,
+    }
+
+
 def _v8_a25_screening_summary(rows: list[dict[str, Any]], planned: int) -> dict[str, Any]:
     schedule = build_v8_a25_async_point_screening_schedule()
     return {
@@ -2167,13 +2322,14 @@ def _v8_a25_screening_summary(rows: list[dict[str, Any]], planned: int) -> dict[
 def verify_v8_a25_async_point_screening_results_directory(results: Path) -> dict[str, Any]:
     """Verify the 36-run A2.5 A/B/C/D screening archive before cleanup."""
     errors: list[str] = []
+    schedule = build_v8_a25_async_point_screening_schedule()
+    observed = 0
     try:
         summary = json.loads((results / "summary.json").read_text(encoding="utf-8"))
         remote_exit = json.loads((results / "remote-exit.json").read_text(encoding="utf-8"))
         plan = json.loads((results / "benchmark-plan.json").read_text(encoding="utf-8"))
         commit = (results / "commit.txt").read_text(encoding="utf-8").strip()
         binary_sha = (results / "write-perf.sha256").read_text(encoding="utf-8").strip()
-        schedule = build_v8_a25_async_point_screening_schedule()
         expected_plan = build_v8_a25_async_point_screening_plan(
             machine_type="c4-standard-16-lssd",
             machine_spec={"vcpus": 16, "ssd_count": 2, "ssd_gib": 750},
@@ -2200,11 +2356,19 @@ def verify_v8_a25_async_point_screening_results_directory(results: Path) -> dict
             errors.append("remote-exit.json indicates incomplete or failed runs")
         for row in schedule:
             run_dir = results / _run_id(row)
-            if not (run_dir / "result.json").is_file() or not (run_dir / "run-metadata.json").is_file():
+            result_path = run_dir / "result.json"
+            meta_path = run_dir / "run-metadata.json"
+            if not result_path.is_file() or not meta_path.is_file():
                 errors.append(f"missing result/metadata in {run_dir.name}")
+                continue
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if meta.get("exit_code") != 0:
+                errors.append(f"run {run_dir.name} exited with {meta.get('exit_code')}")
+                continue
+            observed += 1
     except (OSError, json.JSONDecodeError, ValueError) as error:
         errors.append(str(error))
-    return {"valid": not errors, "errors": errors}
+    return {"verified": not errors, "planned": len(schedule), "observed": observed, "errors": errors}
 
 
 def _v8_equal_throughput_summary(rows: list[dict[str, Any]], planned: int) -> dict[str, Any]:
@@ -3746,6 +3910,7 @@ def run_suite(args: argparse.Namespace) -> int:
         raise ValueError("Cursor qualification requires c4-standard-16-lssd and two Local SSDs")
     writers = tuple(int(value) for value in args.writers.split(","))
     expected_writers = (
+        V8_A25_SCREENING_CONCURRENCY if candidate_mode == "v8-a25-async-point-screening" else
         V8_EQUAL_THROUGHPUT_WRITERS if candidate_mode == "v8-equal-throughput" else
         V7_V8_READY_TARGET_FINAL_WRITERS if candidate_mode == "v7-v8-ready-target-final" else
         POINT_PREALLOCATION_WRITERS if candidate_mode == "v7-v8-point-preallocation" else

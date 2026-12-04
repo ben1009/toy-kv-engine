@@ -7201,6 +7201,113 @@ print('[hotpath] diagnostic report follows')
         self.assertEqual(plan["runs_planned"], 36)
         self.assertEqual(plan["tokio_threads"], 4)
 
+    def test_v8_a25_async_point_screening_end_to_end_runner_and_verifier(self) -> None:
+        import gcp_v8_point_progress_ring_runner as ring_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "write-perf"
+            fake_bin.write_text(
+                """#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+def arg(name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+num = int(arg("--num"))
+threads = int(arg("--threads"))
+tokio_threads = int(arg("--tokio-threads"))
+sample_every = int(arg("--latency-sample-every", "10"))
+seg_driver = os.environ.get("TOYKV_BENCH_V8_SEGMENT_DURABILITY_DRIVER", "0") == "1"
+point_mode = os.environ.get("TOYKV_BENCH_V8_ASYNC_POINT_MODE", "default")
+batch_cnt = num if (not seg_driver and point_mode == "default") else 0
+point_cnt = num if (point_mode == "blocking_point") else 0
+native_cnt = num if (seg_driver and point_mode == "default") else 0
+handle = {"o_direct": True, "device": 1, "inode": 2}
+snapshot = {
+    "data": handle,
+    "frontier": handle,
+    "sync": handle,
+    "progress_ring_enabled": False,
+    "sliding_extent_preparation": {
+        "mode": "sliding-point-lookahead",
+        "window_bytes": 1048576,
+        "extent_policy_storage": "vec",
+        "extent_policy_scan_diagnostics_enabled": False,
+        "initialized_bytes": 0,
+    },
+}
+print(json.dumps({
+    "params": {
+        "bench": "wal_async_point",
+        "num": num,
+        "threads": threads,
+        "tokio_threads": tokio_threads,
+        "value_size": 1024,
+        "wal_format_version": 8,
+        "wal_io_mode": "parallel",
+    },
+    "result": {
+        "ops": num,
+        "ops_per_sec": 25000.0,
+        "process_cpu_user_ms": 1200.0,
+        "process_cpu_system_ms": 800.0,
+        "voluntary_ctx_switches": 10000,
+        "involuntary_ctx_switches": 100,
+        "wal_v8_digest": {"ordered_link_hash_cpu_ns": 50000},
+        "wal_pipeline": {
+            "wal_io_stable": True,
+            "wal_io_start": snapshot,
+            "wal_io_end": snapshot,
+            "sync_count": 2000,
+            "native_preparation_wait_ns": 4000000,
+            "native_preparation_wait_count": 500,
+            "async_point_blocking_batch_count": batch_cnt,
+            "async_point_blocking_point_count": point_cnt,
+            "async_point_native_count": native_cnt,
+            "blocking_executor": {
+                "max_blocking": 512,
+                "peak_active": 16,
+                "acquisitions": num,
+                "avg_active_on_acquire": 2.5,
+            },
+        },
+    },
+    "latency": {
+        "sample_every": sample_every,
+        "samples": num // sample_every,
+        "unsampled_completed_operations": num - (num // sample_every),
+        "p50_ms": 0.25,
+        "p95_ms": 0.45,
+        "p99_ms": 0.85,
+        "p999_ms": 1.25,
+    },
+}))
+""",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+            bin_sha = hashlib.sha256(fake_bin.read_bytes()).hexdigest()
+            results_dir = root / "results"
+            db_root = root / "dbs"
+            rc = ring_runner.main([
+                "--binary", str(fake_bin),
+                "--results-dir", str(results_dir),
+                "--db-root", str(db_root),
+                "--writers", "1,16,64",
+                "--safe-deadline-epoch", "4102444800",
+                "--commit", "a" * 40,
+                "--binary-sha256", bin_sha,
+                "--machine-type", "c4-standard-16-lssd",
+                "--ssd-count", "2",
+                "--ssd-gib", "750",
+                "--candidate-mode", "v8-a25-async-point-screening",
+            ])
+            self.assertEqual(rc, 0)
+            verification = BENCH._verify_result_set(results_dir)
+            self.assertTrue(verification["verified"], verification)
+            self.assertEqual(verification["planned"], 36)
+            self.assertEqual(verification["observed"], 36)
+
 
 if __name__ == "__main__":
     unittest.main()
