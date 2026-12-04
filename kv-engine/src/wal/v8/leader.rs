@@ -11305,55 +11305,63 @@ impl WalV8ParallelWriter {
         let lock_hold_cpu_started = sample.then(digest::thread_cpu_time_ns);
         #[cfg(feature = "bench")]
         let collect_started = sample.then(digest::thread_cpu_time_ns);
-        let mut present = 0usize;
-        for (_, entry) in resources.range(first_ticket..ticket_end) {
+        let mut group = smallvec::SmallVec::<
+            [&mut Option<WalV7OwnedBatchReservation>; MAX_PARALLEL_INFLIGHT_TICKETS],
+        >::new();
+        for (_, entry) in resources.range_mut(first_ticket..ticket_end) {
             ensure!(
                 entry.reservation.is_some() && entry.guard.is_some(),
                 "incomplete v8 ticket resources in durable prefix"
             );
-            present += 1;
+            group.push(&mut entry.reservation);
         }
         #[cfg(feature = "bench")]
         let collect_cpu_ns = collect_started
             .map(|t| digest::thread_cpu_time_ns().saturating_sub(t))
             .unwrap_or_default();
         ensure!(
-            present == expected,
+            group.len() == expected,
             "v8 Parallel durable prefix is missing resource reservations"
         );
         #[cfg(feature = "bench")]
-        let mut finish_cpu_ns = 0u64;
+        let finish_started = sample.then(digest::thread_cpu_time_ns);
         #[cfg(feature = "bench")]
         let (mut fast_path_count, mut pinned_fallback_count) = (0u64, 0u64);
-        for (index, (_ticket, entry)) in resources.range_mut(first_ticket..ticket_end).enumerate() {
-            let reservation = entry
-                .reservation
-                .take()
-                .context("v8 Parallel resource reservation disappeared")?;
-            #[cfg(feature = "bench")]
-            let step_started = sample.then(digest::thread_cpu_time_ns);
-            let outcome = reservation
-                .retire_durable(index > 0)
-                .context("retire durable v8 batch resources")?;
+        let notification = WalV7OwnedBatchReservation::try_retire_durable_group(&mut group)
+            .context("retire durable v8 resource group")?;
+        if notification.is_some() {
             #[cfg(feature = "bench")]
             {
-                match outcome {
-                    crate::wal::v7::admission::WalV7DurableRetirementPath::ConsolidatedFastPath => {
-                        fast_path_count += 1;
-                    }
-                    crate::wal::v7::admission::WalV7DurableRetirementPath::PinnedFallback => {
-                        pinned_fallback_count += 1;
+                fast_path_count = expected as u64;
+            }
+        } else {
+            for (index, slot) in group.iter_mut().enumerate() {
+                let reservation = slot
+                    .take()
+                    .context("v8 Parallel resource reservation disappeared")?;
+                let outcome = reservation
+                    .retire_durable(index > 0)
+                    .context("retire durable v8 batch resources")?;
+                #[cfg(feature = "bench")]
+                {
+                    match outcome {
+                        crate::wal::v7::admission::WalV7DurableRetirementPath::ConsolidatedFastPath => {
+                            fast_path_count += 1;
+                        }
+                        crate::wal::v7::admission::WalV7DurableRetirementPath::PinnedFallback => {
+                            pinned_fallback_count += 1;
+                        }
                     }
                 }
-                finish_cpu_ns = finish_cpu_ns.saturating_add(
-                    step_started
-                        .map(|t| digest::thread_cpu_time_ns().saturating_sub(t))
-                        .unwrap_or_default(),
-                );
+                #[cfg(not(feature = "bench"))]
+                let _ = outcome;
             }
-            #[cfg(not(feature = "bench"))]
-            let _ = outcome;
         }
+        drop(group);
+        #[cfg(feature = "bench")]
+        let finish_cpu_ns = finish_started
+            .map(|t| digest::thread_cpu_time_ns().saturating_sub(t))
+            .unwrap_or_default();
         #[cfg(not(feature = "bench"))]
         let _ = expected;
         #[cfg(feature = "bench")]
@@ -11374,6 +11382,7 @@ impl WalV8ParallelWriter {
             .map(|started| digest::thread_cpu_time_ns().saturating_sub(started))
             .unwrap_or_default();
         drop(resources);
+        drop(notification);
 
         #[allow(unused_mut)]
         let mut observation = WalV8RetirementObservation::default();

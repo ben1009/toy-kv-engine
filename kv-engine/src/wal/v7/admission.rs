@@ -206,6 +206,49 @@ struct LedgerState {
 }
 
 impl LedgerState {
+    fn plan_durable_retirement(
+        &self,
+        reservation: &WalV7Reservation,
+        frontier_source_credit: Option<u64>,
+    ) -> Result<(WalV7ResourceCharge, WalV7ResourceCharge), WalV7ReservationError> {
+        let issued_charge = self
+            .reservations
+            .get(&reservation.id)
+            .copied()
+            .ok_or(WalV7ReservationError::UnknownReservation)?;
+        if !reservation.active || issued_charge != reservation.charge {
+            return Err(WalV7ReservationError::ReservationMismatch);
+        }
+        let (credit_logical, credit_spool) = match frontier_source_credit {
+            Some(source_credit) => (WAL_V7_FRAME_LEN as u64, source_credit),
+            None => (0, 0),
+        };
+        let retired = WalV7ResourceCharge {
+            logical_wal_bytes: credit_logical,
+            source_spool_bytes: credit_spool,
+            buffer_memory_bytes: issued_charge.buffer_memory_bytes,
+            ..WalV7ResourceCharge::default()
+        };
+        let retained = issued_charge
+            .checked_sub(retired)
+            .ok_or(WalV7ReservationError::AccountingUnderflow)?;
+        Ok((retired, retained))
+    }
+
+    fn apply_durable_retirement(
+        &mut self,
+        reservation: &mut WalV7Reservation,
+        retained: WalV7ResourceCharge,
+    ) {
+        if retained.is_empty() {
+            self.reservations.remove(&reservation.id);
+            reservation.active = false;
+        } else {
+            self.reservations.insert(reservation.id, retained);
+        }
+        reservation.charge = retained;
+    }
+
     fn source_spool_progress_changed(&self, generation: u64, work_generation: Option<u64>) -> bool {
         self.source_spool_generation != generation
             || work_generation
@@ -286,6 +329,15 @@ pub(crate) struct WalV7OwnedBatchReservation {
     operation: Arc<WalV7BatchOperation>,
     frontier_credit_held: bool,
     frontier_source_credit: u64,
+}
+
+/// Defers the group notification until the caller releases its resource lock.
+pub(crate) struct WalV7GroupRetirementNotification(Arc<WalV7ReservationOwner>);
+
+impl Drop for WalV7GroupRetirementNotification {
+    fn drop(&mut self) {
+        self.0.ledger.notify_source_spool_waiters();
+    }
 }
 
 struct WalV7BatchOperation {
@@ -748,6 +800,68 @@ impl WalV7ReservationOwner {
         result.and(operation_result)
     }
 
+    /// Validate the full group before changing either owner or ledger state.
+    fn finish_durable_group(
+        &self,
+        group: &[&mut Option<WalV7OwnedBatchReservation>],
+    ) -> Result<bool, WalV7ReservationError> {
+        let (_owner_lock_timer, mut owner) =
+            mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwner);
+        if owner.retired {
+            return Ok(false);
+        }
+        let remaining = owner
+            .active_batch_operations
+            .checked_sub(group.len() as u64)
+            .ok_or(WalV7ReservationError::AccountingUnderflow)?;
+        let (_ledger_lock_timer, mut ledger) =
+            mutex_diagnostics::lock(&self.ledger.inner.state, MutexLockKind::ResourceLedger);
+        let mut updates = smallvec::SmallVec::<[(u64, WalV7ResourceCharge); 32]>::new();
+        let mut charged = ledger.charged;
+        let mut released_credits = 0u64;
+        for (index, entry) in group.iter().enumerate() {
+            let entry = entry
+                .as_ref()
+                .ok_or(WalV7ReservationError::UnknownReservation)?;
+            let id = entry.operation.id;
+            let reservation = owner
+                .reservations
+                .get(&id)
+                .ok_or(WalV7ReservationError::UnknownReservation)?;
+            if reservation.id != id || updates.iter().any(|(seen, _)| *seen == id) {
+                return Err(WalV7ReservationError::ReservationMismatch);
+            }
+            if !Arc::ptr_eq(&reservation.ledger, &self.ledger.inner) {
+                return Err(WalV7ReservationError::ForeignReservation);
+            }
+            let credit =
+                (index > 0 && entry.frontier_credit_held).then_some(entry.frontier_source_credit);
+            let (retired, retained) = ledger.plan_durable_retirement(reservation, credit)?;
+            charged = charged
+                .checked_sub(retired)
+                .ok_or(WalV7ReservationError::AccountingUnderflow)?;
+            released_credits += u64::from(credit.is_some());
+            updates.push((id, retained));
+        }
+
+        for (id, retained) in updates {
+            let reservation = owner
+                .reservations
+                .get_mut(&id)
+                .expect("validated reservation remains under the owner lock");
+            ledger.apply_durable_retirement(reservation, retained);
+        }
+        ledger.charged = charged;
+        ledger.source_spool_generation = ledger
+            .source_spool_generation
+            .wrapping_add(released_credits);
+        ledger.source_spool_work_generation = ledger
+            .source_spool_work_generation
+            .wrapping_add(group.len() as u64);
+        owner.active_batch_operations = remaining;
+        Ok(true)
+    }
+
     fn release_frontier_credit(
         &self,
         id: u64,
@@ -874,6 +988,52 @@ impl WalV7OwnedBatchReservation {
                 Ok(())
             }
         }
+    }
+
+    /// Retire an ordered group of unpinned reservations on one image. The
+    /// first ticket owns the durable FRONTIER credit. On fallback or error,
+    /// every input slot still owns its reservation.
+    pub(crate) fn try_retire_durable_group(
+        group: &mut [&mut Option<Self>],
+    ) -> Result<Option<WalV7GroupRetirementNotification>, WalV7ReservationError> {
+        if group.len() < 2 {
+            return Ok(None);
+        }
+
+        let first = group[0]
+            .as_ref()
+            .ok_or(WalV7ReservationError::UnknownReservation)?;
+        let owner = &first.operation.owner;
+        let mut unpinned = true;
+        for entry in group.iter() {
+            let entry = entry
+                .as_ref()
+                .ok_or(WalV7ReservationError::UnknownReservation)?;
+            let op = &entry.operation;
+            if !Arc::ptr_eq(owner, &op.owner) {
+                return Err(WalV7ReservationError::ForeignReservation);
+            }
+            if op.finished || !op.admitted.load(Ordering::Acquire) {
+                return Err(WalV7ReservationError::ReservationMismatch);
+            }
+            // Only a reservation can create a new pin and this call owns
+            // all the reservations exclusively.
+            unpinned &= Arc::strong_count(op) == 1;
+        }
+        if !unpinned {
+            return Ok(None);
+        }
+        let owner = Arc::clone(owner);
+        if !owner.finish_durable_group(group)? {
+            return Ok(None);
+        }
+        for entry in group {
+            let reservation = entry.take().expect("validated group reservation");
+            let mut operation = Arc::try_unwrap(reservation.operation)
+                .unwrap_or_else(|_| unreachable!("validated unpinned group reservation"));
+            operation.finished = true;
+        }
+        Ok(Some(WalV7GroupRetirementNotification(owner)))
     }
 
     /// Consolidate unused frontier credit release, buffer memory release,
@@ -1362,39 +1522,14 @@ impl WalV7ResourceLedger {
         }
         let (_ledger_lock_timer, mut state) =
             mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedger);
-        let issued_charge = state
-            .reservations
-            .get(&reservation.id)
-            .copied()
-            .ok_or(WalV7ReservationError::UnknownReservation)?;
-        if issued_charge != reservation.charge {
-            return Err(WalV7ReservationError::ReservationMismatch);
-        }
-        let (credit_logical, credit_spool) = match frontier_source_credit {
-            Some(source_credit) => (WAL_V7_FRAME_LEN as u64, source_credit),
-            None => (0, 0),
-        };
-        let retired = WalV7ResourceCharge {
-            logical_wal_bytes: credit_logical,
-            source_spool_bytes: credit_spool,
-            buffer_memory_bytes: issued_charge.buffer_memory_bytes,
-            ..WalV7ResourceCharge::default()
-        };
-        let retained = issued_charge
-            .checked_sub(retired)
-            .ok_or(WalV7ReservationError::AccountingUnderflow)?;
+        let (retired, retained) =
+            state.plan_durable_retirement(reservation, frontier_source_credit)?;
         let next = state
             .charged
             .checked_sub(retired)
             .ok_or(WalV7ReservationError::AccountingUnderflow)?;
-        if retained.is_empty() {
-            state.reservations.remove(&reservation.id);
-            reservation.active = false;
-        } else {
-            state.reservations.insert(reservation.id, retained);
-        }
+        state.apply_durable_retirement(reservation, retained);
         state.charged = next;
-        reservation.charge = retained;
         if frontier_source_credit.is_some() {
             state.source_spool_generation = state.source_spool_generation.wrapping_add(1);
         }
@@ -2557,17 +2692,16 @@ mod tests {
         assert_eq!(ledger.snapshot(), WalV7ResourceCharge::default());
     }
 
-    #[test]
-    fn retire_durable_consolidates_unpinned_and_falls_back_when_pinned() {
+    fn retirement_owner() -> Arc<WalV7ReservationOwner> {
         let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
-            max_logical_wal_bytes: 1024 * 1024,
-            max_source_spool_bytes: 1024 * 1024,
-            max_recovery_workspace_bytes: 1024 * 1024,
-            max_buffer_memory_bytes: 1024 * 1024,
-            max_seal_index_bytes: 1024 * 1024,
+            max_logical_wal_bytes: 64 * 1024 * 1024,
+            max_source_spool_bytes: 64 * 1024 * 1024,
+            max_recovery_workspace_bytes: 64 * 1024 * 1024,
+            max_buffer_memory_bytes: 64 * 1024 * 1024,
+            max_seal_index_bytes: 64 * 1024 * 1024,
         })
         .unwrap();
-        let owner = Arc::new(WalV7ReservationOwner {
+        Arc::new(WalV7ReservationOwner {
             ledger: ledger.clone(),
             retained_resources: None,
             installed_dev: 0,
@@ -2578,8 +2712,182 @@ mod tests {
                 active_source_spool_preparations: 0,
                 reservations: AHashMap::new(),
             }),
-        });
+        })
+    }
 
+    fn admitted_group(
+        owner: &Arc<WalV7ReservationOwner>,
+    ) -> [Option<WalV7OwnedBatchReservation>; 8] {
+        std::array::from_fn(|_| {
+            let mut entry = owner.reserve_batch(1100).unwrap();
+            entry.mark_admitted();
+            Some(entry)
+        })
+    }
+
+    #[test]
+    fn group_retirement_matches_sequential_accounting() {
+        let control = retirement_owner();
+        let batch = retirement_owner();
+        let mut entries = admitted_group(&batch);
+        for (index, entry) in admitted_group(&control).into_iter().enumerate() {
+            entry.unwrap().retire_durable(index != 0).unwrap();
+        }
+        let notification =
+            WalV7OwnedBatchReservation::try_retire_durable_group(&mut entries.each_mut())
+                .unwrap()
+                .expect("all entries are unpinned");
+        assert!(entries.iter().all(Option::is_none));
+        assert_eq!(batch.state.lock().active_batch_operations, 0);
+        assert_eq!(batch.ledger.snapshot(), control.ledger.snapshot());
+        assert_eq!(
+            batch.ledger.source_spool_generation(),
+            control.ledger.source_spool_generation()
+        );
+        assert_eq!(
+            batch.source_spool_work_generation(),
+            control.source_spool_work_generation()
+        );
+        drop(notification);
+    }
+
+    #[test]
+    fn group_retirement_validates_entire_group_before_mutation() {
+        let owner = retirement_owner();
+        let other = retirement_owner();
+        let mut entries = admitted_group(&owner);
+        let before = owner.ledger.snapshot();
+        let last = entries[7].as_mut().unwrap();
+        let operation = Arc::get_mut(&mut last.operation).unwrap();
+        let original_id = operation.id;
+        operation.admitted.store(false, Ordering::Relaxed);
+        assert!(matches!(
+            WalV7OwnedBatchReservation::try_retire_durable_group(&mut entries.each_mut()),
+            Err(WalV7ReservationError::ReservationMismatch)
+        ));
+        entries[7].as_mut().unwrap().mark_admitted();
+        let mut foreign = admitted_group(&other);
+        let mut mixed = [&mut entries[0], &mut foreign[0]];
+        assert!(matches!(
+            WalV7OwnedBatchReservation::try_retire_durable_group(&mut mixed),
+            Err(WalV7ReservationError::ForeignReservation)
+        ));
+
+        let mut ledger = owner.ledger.inner.state.lock();
+        let original_charge = ledger
+            .reservations
+            .insert(original_id, WalV7ResourceCharge::default())
+            .unwrap();
+        drop(ledger);
+        assert!(matches!(
+            WalV7OwnedBatchReservation::try_retire_durable_group(&mut entries.each_mut()),
+            Err(WalV7ReservationError::ReservationMismatch)
+        ));
+        owner
+            .ledger
+            .inner
+            .state
+            .lock()
+            .reservations
+            .insert(original_id, original_charge);
+
+        let first_id = entries[0].as_ref().unwrap().operation.id;
+        Arc::get_mut(&mut entries[7].as_mut().unwrap().operation)
+            .unwrap()
+            .id = first_id;
+        assert!(matches!(
+            WalV7OwnedBatchReservation::try_retire_durable_group(&mut entries.each_mut()),
+            Err(WalV7ReservationError::ReservationMismatch)
+        ));
+        Arc::get_mut(&mut entries[7].as_mut().unwrap().operation)
+            .unwrap()
+            .id = original_id;
+        assert_eq!(owner.ledger.snapshot(), before);
+        assert_eq!(owner.state.lock().active_batch_operations, 8);
+        assert!(entries.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn group_retirement_preserves_pinned_fallback() {
+        let owner = retirement_owner();
+        let mut entries = admitted_group(&owner);
+        let pin = entries[3].as_ref().unwrap().pin_buffer();
+        let before = owner.ledger.snapshot();
+        assert!(
+            WalV7OwnedBatchReservation::try_retire_durable_group(&mut entries.each_mut())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(owner.ledger.snapshot(), before);
+        for (index, entry) in entries.into_iter().enumerate() {
+            let path = entry.unwrap().retire_durable(index != 0).unwrap();
+            assert_eq!(
+                path == WalV7DurableRetirementPath::PinnedFallback,
+                index == 3
+            );
+        }
+        assert!(owner.ledger.snapshot().buffer_memory_bytes > 0);
+        assert_eq!(owner.state.lock().active_batch_operations, 1);
+        drop(pin);
+        assert_eq!(owner.ledger.snapshot().buffer_memory_bytes, 0);
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    #[ignore = "local Group8 resource accounting microbenchmark"]
+    fn group_retirement_microbenchmark() {
+        use crate::wal::v8::digest::thread_cpu_time_ns;
+        let batch = std::env::var("C31_ARM").as_deref() == Ok("group");
+        let count_locks = std::env::var_os("C31_COUNT_LOCKS").is_some();
+        let rounds = if count_locks { 1 } else { 256 };
+        let window = if count_locks { 1 } else { 64 };
+        let mut cpu = 0;
+        for _ in 0..rounds {
+            let owner = retirement_owner();
+            let mut groups: Vec<_> = (0..window).map(|_| admitted_group(&owner)).collect();
+            if count_locks {
+                mutex_diagnostics::configure(1);
+            }
+            let started = thread_cpu_time_ns();
+            for entries in &mut groups {
+                if batch {
+                    let notification = WalV7OwnedBatchReservation::try_retire_durable_group(
+                        &mut entries.each_mut(),
+                    )
+                    .unwrap()
+                    .expect("all entries are unpinned");
+                    drop(notification);
+                } else {
+                    for (index, entry) in entries.iter_mut().enumerate() {
+                        entry.take().unwrap().retire_durable(index != 0).unwrap();
+                    }
+                }
+            }
+            cpu += thread_cpu_time_ns() - started;
+            if count_locks {
+                let snapshot = mutex_diagnostics::snapshot().unwrap();
+                mutex_diagnostics::configure(0);
+                for lock in snapshot
+                    .locks
+                    .iter()
+                    .filter(|lock| matches!(lock.name, "reservation_owner" | "resource_ledger"))
+                {
+                    println!("c31_lock {} {}", lock.name, lock.acquisition_count);
+                    assert_eq!(lock.acquisition_count, if batch { 1 } else { 8 });
+                }
+            }
+            assert_eq!(owner.ledger.snapshot().buffer_memory_bytes, 0);
+        }
+        println!(
+            "c31_ns_per_group {:.3}",
+            cpu as f64 / (rounds * window) as f64
+        );
+    }
+
+    #[test]
+    fn retire_durable_consolidates_unpinned_and_falls_back_when_pinned() {
+        let owner = retirement_owner();
+        let ledger = owner.ledger.clone();
         // 1. Unpinned reservation with unused frontier credit: retires credit, buffer memory, and
         // active operation count, and advances both source_spool_generation and work_generation.
         let mut r1 = owner.reserve_batch(4096).unwrap();
