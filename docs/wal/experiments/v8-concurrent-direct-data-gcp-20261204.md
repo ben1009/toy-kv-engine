@@ -2,7 +2,9 @@
 
 ## Decision
 
-Pause the general-purpose WAL prototype. Direct pwrite passes the CPU screen at all four concurrency levels, but P99 increases in all five pairs at 8 and 16 writers. At 16 writers the IOPS gain is 0.51% alongside a 23.01% P99 increase.
+Pause the unbounded Concurrent Direct DATA WAL prototype and continue screening bounded concurrent `pwrite` in the standalone benchmark. At 1 and 4 writers, direct writes lowered CPU and P99 while raising IOPS. Direct writes passed the CPU screen at all four writer counts. At 8 and 16 writers, P99 increased in all five pairs. At 16 writers, IOPS increased by 0.51% and P99 increased by 23.01%.
+
+Direct-write throughput rose from about 169,000 to 172,000 IOPS between 8 and 16 writers while mean RAID queue depth rose from 6.71 to 14.87. This is consistent with storage saturation on the tested host. The closed-loop comparison also achieved different rates at 8 writers, so it leaves open how the execution models compare at equal throughput.
 
 ## Setup
 
@@ -27,6 +29,19 @@ Values are arm medians and paired median changes. The P99 change ranged from +84
 | 16 | 1.31 → 1.00 | 6.78 → 14.87 | 8.38 → 1.04 |
 
 Each pair of values lists Worker then pwrite. Queue depth is a time-weighted estimate from the RAID block device counters. Syscalls come from separate 16,384-write perf stat runs and include process setup and shutdown. The main archive contains the initial unavailable bpftrace diagnostics. The successful perf logs and checksum are stored beside the archive.
+
+## Bounded concurrency follow-up
+
+Limit outstanding physical writes with a permit held only during `pwrite`. Keep the logical writer count and the one-outstanding-request-per-writer rule from the first screening. Acquire the permit after starting the writer latency timer and report permit wait separately from time inside `pwrite`.
+
+| Writers | Maximum concurrent `pwrite` calls | Repetitions per cap |
+| ---: | --- | ---: |
+| 8 | 2, 4, 6, 8 | 5 |
+| 16 | 2, 4, 6, 8, 16 | 5 |
+
+Run 45 candidate scores plus interleaved Worker controls on the same host. Compare CPU/write, IOPS, writer P99, and observed RAID queue depth. Run a separate matched-throughput A/B with the same pacing for both arms. Record offered and achieved rates and report latency comparisons at comparable achieved rates.
+
+Audit the benchmark's ordered submission and completion relay overhead before using the CPU delta to size a WAL benefit. The harness uses its own submission lock and completion relay. Production V8 uses Cursor Direct completion. Publish the follow-up harness and per-run measurements so those differences can be reviewed.
 
 ## Reproducibility
 
