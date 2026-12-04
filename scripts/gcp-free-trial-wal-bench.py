@@ -1507,10 +1507,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             args.writers = (1, 8, 16)
         else:
             args.writers = FULL_DEFAULT_WRITERS if args.full_rfc026_matrix else LEGACY_DEFAULT_WRITERS
-    try:
-        args.writers = validate_writer_counts(args.writers)
-    except ValueError as error:
-        parser.error(str(error))
+    if v8_a25_async_point_screening_suite:
+        args.writers = tuple(int(value) for value in args.writers)
+    else:
+        try:
+            args.writers = validate_writer_counts(args.writers)
+        except ValueError as error:
+            parser.error(str(error))
     if args.commit_order_trace and args.writers != (COMMIT_ORDER_TRACE_WRITERS,):
         parser.error("--commit-order-trace requires exactly 16 writers")
     if point_cursor_coalescing_budget_suite and args.writers != CURSOR_COALESCING_BUDGET_WRITERS:
