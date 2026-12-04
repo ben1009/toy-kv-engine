@@ -678,9 +678,16 @@ impl<G: WalV8AdmissionGuard> EncodedWalV8Batch<G> {
         self.encode_data_frames_into_with_initialization::<true>(output)
     }
 
-    /// Materialize a single-frame Point into a freshly initialized DATA buffer.
+    /// Materialize a single-frame Point into a DATA buffer whose entire
+    /// frame was zeroed by the caller and has not been written since.
+    /// The encoder leaves reserved bytes and padding at their initialized values.
     pub(crate) fn encode_zeroed_point_frame_into(&mut self, output: &mut [u8]) -> Result<usize> {
-        debug_assert_eq!(self.frame_buffer_bytes, codec::WAL_V8_FRAME_LEN);
+        if self.frame_buffer_bytes != codec::WAL_V8_FRAME_LEN
+            || output.len() != codec::WAL_V8_FRAME_LEN
+        {
+            self.admission_guard.poison();
+            anyhow::bail!("v8 zeroed Point output must be exactly one DATA frame");
+        }
         debug_assert!(output.iter().all(|&byte| byte == 0));
         self.encode_data_frames_into_with_initialization::<false>(output)
     }
