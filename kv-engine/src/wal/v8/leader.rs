@@ -264,11 +264,18 @@ pub(crate) struct WalV8LeaderWriter {
     profile: arc_swap::ArcSwapOption<crate::mem_table::WriteProfile>,
 }
 
+#[cfg(test)]
+type WalV8DriverTestHook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
 /// Shared v8 writer path for concurrent producers. Admission and DATA writes
 /// can overlap across callers; this mutex protects only the one-at-a-time
 /// FRONTIER write and sync cycle.
 pub(crate) struct WalV8ParallelWriter {
     segment_driver_enabled: bool,
+    #[cfg(test)]
+    before_driver_progress_wait: WalV8DriverTestHook,
+    #[cfg(test)]
+    before_driver_sync: WalV8DriverTestHook,
     frontier_file: File,
     sync_file: File,
     header: WalV8Header,
@@ -9220,6 +9227,10 @@ impl WalV8LeaderWriter {
 
         Ok(WalV8ParallelWriter {
             segment_driver_enabled: false,
+            #[cfg(test)]
+            before_driver_progress_wait: Mutex::new(None),
+            #[cfg(test)]
+            before_driver_sync: Mutex::new(None),
             frontier_file,
             sync_file: self.sync_file,
             header: self.header,
@@ -10844,6 +10855,13 @@ impl WalV8ParallelWriter {
                     if snapshot.closed && !self.segment_driver_enabled {
                         anyhow::bail!("v8 Parallel WAL closed before the ticket became durable");
                     }
+                    #[cfg(test)]
+                    {
+                        let hook = self.before_driver_progress_wait.lock().take();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                    }
                     self.io.wait_for_progress(Duration::from_secs(1))?;
                     if self.coordinator.is_poisoned() {
                         anyhow::bail!("v8 Parallel WAL was poisoned while waiting for durability");
@@ -10979,6 +10997,13 @@ impl WalV8ParallelWriter {
             let sync_started = Instant::now();
             #[cfg(feature = "bench")]
             let phase_sync_cpu_started = phase_sample_id.map(|_| digest::thread_cpu_time_ns());
+            #[cfg(test)]
+            {
+                let hook = self.before_driver_sync.lock().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             let sync_result = {
                 #[cfg(test)]
                 {
@@ -15790,6 +15815,13 @@ mod tests {
             task::{Context, Poll, Wake, Waker},
         };
 
+        struct PanicWake;
+        impl Wake for PanicWake {
+            fn wake(self: Arc<Self>) {
+                panic!("injected Waker panic");
+            }
+        }
+
         struct LockProbe {
             writer: Arc<WalV8ParallelWriter>,
             result: mpsc::Sender<(thread::ThreadId, bool)>,
@@ -15823,6 +15855,13 @@ mod tests {
                 result: tx,
             }));
             let mut cx = Context::from_waker(&waker);
+            let mut panicking_waiter = writer.coordinator.wait_durable_async(1);
+            let panic_waker = Waker::from(Arc::new(PanicWake));
+            assert!(
+                Pin::new(&mut panicking_waiter)
+                    .poll(&mut Context::from_waker(&panic_waker))
+                    .is_pending()
+            );
             let mut waiter = writer.coordinator.wait_durable_async(1);
             assert!(Pin::new(&mut waiter).poll(&mut cx).is_pending());
 
@@ -15847,9 +15886,139 @@ mod tests {
                 (poison, result),
                 (false, Poll::Ready(Ok(()))) | (true, Poll::Ready(Err(_)))
             ));
+            if !poison {
+                let second = batch(20);
+                writer
+                    .admit_prepared_batch(
+                        writer.preflight_batch(&second, LIVE_WAL_V5_LIMITS)?,
+                        20,
+                        second.recorded_at,
+                    )?
+                    .finish()?;
+                writer.wait_durable(1)?;
+            }
             assert_eq!(writer.close_segment_driver().is_err(), poison);
         }
         Ok(())
+    }
+
+    #[test]
+    fn segment_driver_poison_while_waiting_for_data_releases_both_waiters() -> Result<()> {
+        assert_segment_driver_failure_releases_waiters(SegmentDriverFailure::PoisonWhileWaiting)
+    }
+
+    #[test]
+    fn segment_driver_fdatasync_failure_never_acknowledges_either_waiter() -> Result<()> {
+        assert_segment_driver_failure_releases_waiters(SegmentDriverFailure::Fdatasync)
+    }
+
+    #[test]
+    fn segment_driver_panic_releases_both_waiters() -> Result<()> {
+        assert_segment_driver_failure_releases_waiters(SegmentDriverFailure::Panic)
+    }
+
+    enum SegmentDriverFailure {
+        PoisonWhileWaiting,
+        Fdatasync,
+        Panic,
+    }
+
+    fn assert_segment_driver_failure_releases_waiters(failure: SegmentDriverFailure) -> Result<()> {
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Poll, Wake, Waker},
+        };
+
+        struct Signal(mpsc::Sender<()>);
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("segment-driver-failure-v8.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = WalV8ParallelOwner::with_driver_mode(
+            open_writer(&path, &installed)?.into_parallel()?,
+            true,
+        )?;
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let expected = match failure {
+            SegmentDriverFailure::PoisonWhileWaiting => {
+                *writer.before_driver_progress_wait.lock() = Some(Box::new(move || {
+                    waiting_tx
+                        .send(())
+                        .expect("test is waiting for DATA progress");
+                }));
+                "poisoned"
+            }
+            SegmentDriverFailure::Fdatasync => {
+                writer.io.fdatasync_fail_once.store(true, Ordering::Release);
+                "fdatasync"
+            }
+            SegmentDriverFailure::Panic => {
+                *writer.before_driver_sync.lock() =
+                    Some(Box::new(|| panic!("injected driver panic")));
+                "driver panicked"
+            }
+        };
+        let first = batch(10);
+        let job = writer.admit_prepared_batch(
+            writer.preflight_batch(&first, LIVE_WAL_V5_LIMITS)?,
+            10,
+            first.recorded_at,
+        )?;
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let waker = Waker::from(Arc::new(Signal(wake_tx)));
+        let mut cx = Context::from_waker(&waker);
+        let mut waiter = writer.coordinator.wait_durable_async(1);
+        ensure!(Pin::new(&mut waiter).poll(&mut cx).is_pending());
+
+        thread::scope(|scope| -> Result<()> {
+            let (sync_tx, sync_rx) = mpsc::channel();
+            let writer_ref = &writer;
+            let sync = scope.spawn(move || sync_tx.send(writer_ref.wait_durable(0)));
+            let result = (|| -> Result<()> {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while writer
+                    .coordinator
+                    .registered_durability_followers_for_test()
+                    != 1
+                {
+                    ensure!(Instant::now() < deadline, "sync follower did not register");
+                    thread::yield_now();
+                }
+
+                if matches!(failure, SegmentDriverFailure::PoisonWhileWaiting) {
+                    waiting_rx.recv_timeout(Duration::from_secs(2))?;
+                    writer.coordinator.poison();
+                    drop(job);
+                } else {
+                    job.finish()?;
+                }
+
+                ensure!(sync_rx.recv_timeout(Duration::from_secs(2))?.is_err());
+                wake_rx.recv_timeout(Duration::from_secs(2))?;
+                ensure!(matches!(
+                    Pin::new(&mut waiter).poll(&mut cx),
+                    Poll::Ready(Err(_))
+                ));
+                ensure!(
+                    writer.published_cursor().0 == 0,
+                    "failed sync published durability"
+                );
+                let error = writer.close_segment_driver().expect_err("driver must fail");
+                ensure!(format!("{error:#}").contains(expected), "{error:#}");
+                Ok(())
+            })();
+            if result.is_err() {
+                writer.coordinator.poison();
+            }
+            let _ = sync.join().expect("sync waiter did not panic");
+            result
+        })
     }
 
     #[test]
@@ -15867,17 +16036,36 @@ mod tests {
             10,
             first.recorded_at,
         )?;
+        let start = std::sync::Barrier::new(4);
         thread::scope(|scope| -> Result<()> {
-            let close = scope.spawn(|| writer.close_segment_driver());
+            let (started_tx, started_rx) = mpsc::channel();
+            let closers: Vec<_> = (0..3)
+                .map(|_| {
+                    let start = &start;
+                    let started = started_tx.clone();
+                    let writer = &writer;
+                    scope.spawn(move || -> Result<()> {
+                        start.wait();
+                        started.send(())?;
+                        writer.close_segment_driver()
+                    })
+                })
+                .collect();
+            start.wait();
             let job = job;
+            for _ in 0..3 {
+                started_rx.recv_timeout(Duration::from_secs(2))?;
+            }
             let deadline = Instant::now() + Duration::from_secs(2);
             while !writer.coordinator.is_closed() {
                 ensure!(Instant::now() < deadline, "close did not fence admission");
                 thread::yield_now();
             }
-            assert!(!close.is_finished());
+            assert!(closers.iter().all(|close| !close.is_finished()));
             job.finish()?;
-            close.join().expect("close should not panic")?;
+            for close in closers {
+                close.join().expect("close should not panic")?;
+            }
             Ok(())
         })?;
         assert_eq!(writer.published_cursor().0, 1);

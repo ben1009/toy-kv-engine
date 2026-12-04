@@ -3179,7 +3179,9 @@ impl WalV8ParallelCoordinator {
                 .fetch_or(COORDINATOR_FLAG_CLOSED, Ordering::Release);
             signal_change(&self.inner, &mut state);
             signal_durability_progress(&self.inner, &mut state);
-            notify_terminal_followers(&self.inner, &mut state, false);
+            if state.segment_driver_wakes.is_none() {
+                notify_terminal_followers(&self.inner, &mut state, false);
+            }
         }
         drop(state);
         self.signal_progress_token();
@@ -3237,6 +3239,9 @@ impl WalV8ParallelCoordinator {
         }
     }
 
+    // The internal async path must register executor wakers that only schedule
+    // their task. A callback must not block or wait for another WAL ticket:
+    // this method runs on the sole durability progress thread.
     pub(crate) fn wake_segment_driver_waiters(&self) {
         let waking = std::mem::take(
             self.inner
@@ -3247,23 +3252,20 @@ impl WalV8ParallelCoordinator {
                 .expect("segment driver must own async wake dispatch"),
         );
         for waker in waking {
-            waker.wake();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake())).is_err() {
+                log::error!("v8 segment durability waiter panicked during wake");
+            }
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn registered_durability_followers_for_test(&self) -> usize {
+        self.inner.state.lock().follower_waiters.len()
+    }
+
     pub(crate) fn wait_durable_without_driving(&self, ticket_end: u64) -> Result<()> {
-        let mut state = self.inner.state.lock();
-        ensure!(
-            ticket_end <= state.next_ticket,
-            "v8 durability waiter names an unassigned ticket"
-        );
-        loop {
-            ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
-            if state.durable_ticket_end >= ticket_end {
-                return Ok(());
-            }
-            self.inner.durability_changed.wait(&mut state);
-        }
+        self.acquire_or_follow_durability_driver(ticket_end, false)?;
+        Ok(())
     }
 
     pub(crate) fn durable_ticket_end(&self) -> u64 {
@@ -3380,6 +3382,14 @@ impl WalV8ParallelCoordinator {
         &self,
         ticket_end: u64,
     ) -> Result<Option<WalV8DurabilityDriver>> {
+        self.acquire_or_follow_durability_driver(ticket_end, true)
+    }
+
+    fn acquire_or_follow_durability_driver(
+        &self,
+        ticket_end: u64,
+        can_drive: bool,
+    ) -> Result<Option<WalV8DurabilityDriver>> {
         #[cfg(feature = "bench")]
         use crate::mem_table::WalV8AcquireCounter as Counter;
         #[cfg(feature = "bench")]
@@ -3456,7 +3466,7 @@ impl WalV8ParallelCoordinator {
             if state.durable_ticket_end >= ticket_end {
                 break None;
             }
-            if !state.durability_driver_active {
+            if can_drive && !state.durability_driver_active {
                 let completion_batch = state.completion_batch.take();
                 if completion_batch.is_none() && self.progress_cursor_enabled() {
                     poison_locked(&self.inner, &mut state);
@@ -3746,7 +3756,7 @@ impl Drop for WalV8DurabilityDriver {
         }
         state.durability_driver_active = false;
         let inner = &self.coordinator.inner;
-        if !state.poisoned {
+        if !state.poisoned && state.segment_driver_wakes.is_none() {
             let _covered = notify_covered_followers(inner, &mut state);
             #[cfg(feature = "bench")]
             if _covered > 0
@@ -7392,6 +7402,70 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn segment_driver_sync_followers_wake_only_when_covered() -> Result<()> {
+        let coordinator = coordinator(8)?;
+        coordinator.enable_segment_driver();
+        let mut first = admit(&batch(10), &coordinator)?.encode()?;
+        let mut second = admit(&batch(20), &coordinator)?.encode()?;
+        mark_producer_ready(&mut first, &coordinator, true)?;
+
+        std::thread::scope(|scope| -> Result<()> {
+            // Poison on any early test exit to release the scoped waiters.
+            let (first_tx, first_rx) = std::sync::mpsc::channel();
+            let (second_tx, second_rx) = std::sync::mpsc::channel();
+            let coordinator_ref = &coordinator;
+            let first_wait =
+                scope.spawn(move || first_tx.send(coordinator_ref.wait_durable_without_driving(1)));
+            let second_wait = scope
+                .spawn(move || second_tx.send(coordinator_ref.wait_durable_without_driving(2)));
+            let result = (|| -> Result<()> {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while coordinator.inner.state.lock().follower_waiters.len() != 2 {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "wait-only callers did not register"
+                    );
+                    std::thread::yield_now();
+                }
+                ensure!(!coordinator.inner.state.lock().durability_driver_active);
+                let mut driver = coordinator
+                    .acquire_durability_driver(1)?
+                    .context("driver should be available")?;
+                let frontier = coordinator.reserve_frontier(1)?;
+                coordinator.publish_durable_frontier(frontier)?;
+                driver.complete();
+                drop(driver);
+
+                first_rx.recv_timeout(Duration::from_secs(2))??;
+                {
+                    let state = coordinator.inner.state.lock();
+                    ensure!(state.follower_wait_returns_for_test == 1);
+                    ensure!(state.driver_drop_notify_one_count == 0);
+                    ensure!(state.follower_waiters.len() == 1);
+                }
+                first.disarm_after_durable();
+                mark_producer_ready(&mut second, &coordinator, true)?;
+                let mut driver = coordinator
+                    .acquire_durability_driver(2)?
+                    .context("driver should be available")?;
+                let frontier = coordinator.reserve_frontier(2)?;
+                coordinator.publish_durable_frontier(frontier)?;
+                driver.complete();
+                drop(driver);
+                second_rx.recv_timeout(Duration::from_secs(2))??;
+                second.disarm_after_durable();
+                Ok(())
+            })();
+            if result.is_err() {
+                coordinator.poison();
+            }
+            first_wait.join().expect("first waiter did not panic")?;
+            second_wait.join().expect("second waiter did not panic")?;
+            result
+        })
     }
 
     #[test]
