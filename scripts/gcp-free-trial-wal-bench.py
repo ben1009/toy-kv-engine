@@ -1617,6 +1617,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         expected_progress_writers = POINT_RESOURCE_RETIREMENT_WRITERS
     if v8_equal_throughput_suite:
         expected_progress_writers = V8_EQUAL_THROUGHPUT_WRITERS
+    if v8_a25_async_point_screening_suite:
+        expected_progress_writers = V8_A25_SCREENING_CONCURRENCY
     if point_ack_d1_suite:
         expected_progress_writers = POINT_ACK_D1_WRITERS
     if dedicated_durability_suite:
