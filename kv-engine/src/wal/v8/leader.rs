@@ -317,11 +317,26 @@ pub(crate) struct WalV8ParallelOwner {
 
 impl WalV8ParallelOwner {
     pub(crate) fn open(writer: WalV8ParallelWriter) -> Result<Self> {
-        #[cfg(feature = "bench")]
-        let segment_owned = std::env::var_os("TOYKV_BENCH_V8_SEGMENT_DURABILITY_DRIVER")
-            .is_some_and(|value| value == "1");
-        #[cfg(not(feature = "bench"))]
-        let segment_owned = false;
+        #[cfg(test)]
+        let test_override = WAL_V8_TEST_SEGMENT_DRIVER_OVERRIDE.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let test_override: Option<bool> = None;
+
+        let segment_owned = match test_override {
+            Some(enabled) => enabled,
+            None => {
+                #[cfg(feature = "bench")]
+                {
+                    std::env::var_os("TOYKV_BENCH_V8_SEGMENT_DURABILITY_DRIVER")
+                        .is_some_and(|value| value == "1")
+                }
+                #[cfg(not(feature = "bench"))]
+                {
+                    false
+                }
+            }
+        };
+
         Self::with_driver_mode(writer, segment_owned)
     }
 
@@ -648,6 +663,25 @@ thread_local! {
     static WAL_V8_TEST_ADAPTIVE_OVERRIDE: std::cell::Cell<Option<bool>> = const {
         std::cell::Cell::new(None)
     };
+    static WAL_V8_TEST_SEGMENT_DRIVER_OVERRIDE: std::cell::Cell<Option<bool>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
+pub(crate) fn with_v8_segment_driver_for_test<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WAL_V8_TEST_SEGMENT_DRIVER_OVERRIDE.with(|current| current.set(self.0));
+        }
+    }
+
+    let previous = WAL_V8_TEST_SEGMENT_DRIVER_OVERRIDE.with(|current| current.replace(Some(true)));
+    let _restore = Restore(previous);
+
+    run()
 }
 
 #[cfg(test)]
@@ -11689,6 +11723,28 @@ impl WalV8ParallelWriter {
 
     pub(crate) fn wait_durable(&self, ticket: u64) -> Result<()> {
         self.advance_frontier_through(ticket)
+    }
+
+    pub(crate) fn segment_driver_enabled(&self) -> bool {
+        self.segment_driver_enabled
+    }
+
+    pub(crate) fn supports_native_async_point_put(&self) -> bool {
+        self.segment_driver_enabled
+            && matches!(self.io.data_backend, WalV8DataBackend::Worker { .. })
+            && self.coordinator.progress_ring_enabled()
+    }
+
+    pub(crate) async fn wait_durable_async(&self, ticket: u64) -> Result<()> {
+        ensure!(
+            self.segment_driver_enabled,
+            "v8 async durability wait requires the segment durability driver"
+        );
+        let ticket_end = ticket
+            .checked_add(1)
+            .context("v8 Parallel durable ticket end overflows")?;
+
+        self.coordinator.wait_durable_async(ticket_end).await
     }
 
     pub(crate) fn validate_guard_for_durability<'a>(

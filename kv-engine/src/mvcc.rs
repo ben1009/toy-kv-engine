@@ -2251,6 +2251,31 @@ impl LsmMvccInner {
         )
     }
 
+    /// Prepare and admit a single Point Put on V8 Parallel (Worker backend),
+    /// returning the admitted commit metadata without waiting for FRONTIER sync.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn write_point_put_wal_only_native_v8(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        memtable: &MemTable,
+        shared_publish_bytes: bool,
+    ) -> Result<(u64, DeferredBatchPublish, Option<u64>), anyhow::Error> {
+        let (commit_ts, encoded_key, prefixed, ticket) =
+            self.write_v8_parallel_wal_only(key, value, memtable, None)?;
+        let entry = (
+            bytes::Bytes::from(encoded_key),
+            bytes::Bytes::from(prefixed),
+        );
+        let publish_data = if shared_publish_bytes {
+            DeferredBatchPublish::from_entries_without_refs(vec![entry])
+        } else {
+            DeferredBatchPublish::from_entries(vec![entry])
+        };
+
+        Ok((commit_ts, publish_data, ticket))
+    }
+
     /// Native async point writes prepare v7 batches while holding the bounded
     /// preparation permit, before waiting for the ordered MVCC sequencer.
     #[allow(clippy::type_complexity)]

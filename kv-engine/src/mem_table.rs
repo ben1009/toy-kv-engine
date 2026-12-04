@@ -5076,6 +5076,12 @@ impl MemTable {
         self.wal_v8_source || self.wal.as_ref().is_some_and(Wal::is_v8)
     }
 
+    pub(crate) fn supports_v8_native_async_point_put(&self) -> bool {
+        self.wal
+            .as_ref()
+            .is_some_and(Wal::supports_v8_native_async_point_put)
+    }
+
     #[cfg(test)]
     pub(crate) fn uses_v8_cursor_direct_completion(&self) -> bool {
         self.wal
