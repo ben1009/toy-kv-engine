@@ -783,7 +783,7 @@ pub struct Wal {
     /// V8 Leader control writer, retained for serialized comparisons.
     v8_leader: Option<Mutex<v8::leader::WalV8LeaderWriter>>,
     /// Concurrent v8 writer for the embedded-frontier Parallel pipeline.
-    v8_parallel: Option<v8::leader::WalV8ParallelWriter>,
+    v8_parallel: Option<v8::leader::WalV8ParallelOwner>,
     /// Whether this WAL uses v3 typed entries (kind prefix).
     /// Only meaningful when `mvcc_format` is true. When false, the WAL uses v2
     /// untyped entries. Preserved from recovery so appended records match the
@@ -1724,7 +1724,7 @@ impl Wal {
             parallel_runtime: None,
             v7_leader: None,
             v8_leader: None,
-            v8_parallel: Some(writer),
+            v8_parallel: Some(v8::leader::WalV8ParallelOwner::open(writer)?),
             is_v3: true,
             direct_file: None,
             ring: Mutex::new(None),
@@ -1859,7 +1859,7 @@ impl Wal {
         let parallel_poisoned = self
             .v8_parallel
             .as_ref()
-            .is_some_and(v8::leader::WalV8ParallelWriter::is_poisoned);
+            .is_some_and(|writer| writer.is_poisoned());
         if leader_poisoned || parallel_poisoned {
             self.poisoned.store(true, Ordering::Release);
         }
@@ -2179,7 +2179,7 @@ impl Wal {
             .or_else(|| {
                 self.v8_parallel
                     .as_ref()
-                    .map(v8::leader::WalV8ParallelWriter::io_diagnostics)
+                    .map(|writer| writer.io_diagnostics())
             })
     }
 
@@ -2234,14 +2234,14 @@ impl Wal {
     pub(crate) fn v8_progress_ring_enabled(&self) -> bool {
         self.v8_parallel
             .as_ref()
-            .is_some_and(v8::leader::WalV8ParallelWriter::progress_ring_enabled)
+            .is_some_and(|writer| writer.progress_ring_enabled())
     }
 
     #[cfg(test)]
     pub(crate) fn uses_v8_cursor_direct_completion(&self) -> bool {
         self.v8_parallel
             .as_ref()
-            .is_some_and(v8::leader::WalV8ParallelWriter::uses_cursor_direct_completion)
+            .is_some_and(|writer| writer.uses_cursor_direct_completion())
     }
 
     pub(crate) fn pitr_rotation_needed(&self) -> bool {
@@ -2813,25 +2813,23 @@ impl Wal {
 
     #[cfg(test)]
     pub(crate) fn v8_point_buffer_preallocation_enabled_for_test(&self) -> bool {
-        self.v8_parallel.as_ref().is_some_and(
-            v8::leader::WalV8ParallelWriter::point_buffer_preallocation_enabled_for_test,
-        )
+        self.v8_parallel
+            .as_ref()
+            .is_some_and(|writer| writer.point_buffer_preallocation_enabled_for_test())
     }
 
     #[cfg(test)]
     pub(crate) fn v8_point_buffer_preallocations_in_flight_for_test(&self) -> usize {
-        self.v8_parallel.as_ref().map_or(
-            0,
-            v8::leader::WalV8ParallelWriter::point_buffer_preallocations_in_flight_for_test,
-        )
+        self.v8_parallel.as_ref().map_or(0, |writer| {
+            writer.point_buffer_preallocations_in_flight_for_test()
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn v8_point_buffer_preallocation_hits_for_test(&self) -> u64 {
-        self.v8_parallel.as_ref().map_or(
-            0,
-            v8::leader::WalV8ParallelWriter::point_buffer_preallocation_hits_for_test,
-        )
+        self.v8_parallel.as_ref().map_or(0, |writer| {
+            writer.point_buffer_preallocation_hits_for_test()
+        })
     }
 
     pub(crate) fn active_v8_data_backend(&self) -> Option<&'static str> {
@@ -2844,7 +2842,7 @@ impl Wal {
     pub(crate) fn v8_effective_config_for_test(&self) -> Option<v8::leader::WalV8EffectiveConfig> {
         self.v8_parallel
             .as_ref()
-            .map(v8::leader::WalV8ParallelWriter::effective_config)
+            .map(|writer| writer.effective_config())
     }
 
     #[cfg(test)]
@@ -2853,22 +2851,21 @@ impl Wal {
     ) -> Option<v8::leader::WalV8AdaptiveLifecycleKind> {
         self.v8_parallel
             .as_ref()
-            .and_then(v8::leader::WalV8ParallelWriter::adaptive_lifecycle_kind_for_test)
+            .and_then(|writer| writer.adaptive_lifecycle_kind_for_test())
     }
 
     #[cfg(test)]
     pub(crate) fn try_demote_v8_parallel_to_solo_idle_for_test(&self) -> Result<bool> {
-        self.v8_parallel.as_ref().map_or(
-            Ok(false),
-            v8::leader::WalV8ParallelWriter::try_demote_parallel_to_solo_idle,
-        )
+        self.v8_parallel.as_ref().map_or(Ok(false), |writer| {
+            writer.try_demote_parallel_to_solo_idle()
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn v8_adaptive_parallel_generation_for_test(&self) -> Option<u64> {
         self.v8_parallel
             .as_ref()
-            .and_then(v8::leader::WalV8ParallelWriter::adaptive_parallel_generation_for_test)
+            .and_then(|writer| writer.adaptive_parallel_generation_for_test())
     }
 
     #[allow(dead_code)]
@@ -4275,9 +4272,10 @@ impl Wal {
         }
         if let Some(writer) = &self.v8_parallel {
             writer.close_solo_writer();
+            let driver_result = writer.close_segment_driver();
             let result = self.wait_for_v8_parallel(writer, None);
             writer.finish_close_parallel_backend();
-            return result;
+            return driver_result.and(result);
         }
         if let Some(writer) = &self.v8_leader {
             return self.wait_for_v8_leader(writer, None);

@@ -189,6 +189,9 @@ impl Drop for DurabilityStateGuard<'_> {
                 waking.push(state.async_waiters.pop_first().unwrap().1);
             }
         }
+        if let Some(deferred) = &mut state.segment_driver_wakes {
+            deferred.append(&mut waking);
+        }
         drop(state);
         for waker in waking {
             waker.wake();
@@ -659,6 +662,7 @@ struct CoordinatorState {
     follower_waiters: FollowerRegistry,
     async_waiters: BTreeMap<(u64, u64), Waker>,
     next_async_waiter_id: u64,
+    segment_driver_wakes: Option<Vec<Waker>>,
     closed: bool,
     poisoned: bool,
     #[cfg(test)]
@@ -1472,6 +1476,7 @@ impl WalV8ParallelCoordinator {
                     follower_waiters: SmallVec::new(),
                     async_waiters: BTreeMap::new(),
                     next_async_waiter_id: 0,
+                    segment_driver_wakes: None,
                     closed: false,
                     poisoned: false,
                     #[cfg(test)]
@@ -3209,6 +3214,55 @@ impl WalV8ParallelCoordinator {
             id: None,
             #[cfg(test)]
             before_registration: None,
+        }
+    }
+
+    pub(crate) fn enable_segment_driver(&self) {
+        self.inner.state.lock().segment_driver_wakes = Some(Vec::new());
+    }
+
+    /// Wait for new admitted work or graceful shutdown. The same state lock
+    /// protects the ticket bound and the predicate used by the idle driver.
+    pub(crate) fn segment_driver_work(&self) -> Result<Option<u64>> {
+        let mut state = self.inner.state.lock();
+        loop {
+            ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+            if state.next_ticket > state.durable_ticket_end {
+                return Ok(Some(state.next_ticket));
+            }
+            if state.closed {
+                return Ok(None);
+            }
+            self.inner.changed.wait(&mut state);
+        }
+    }
+
+    pub(crate) fn wake_segment_driver_waiters(&self) {
+        let waking = std::mem::take(
+            self.inner
+                .state
+                .lock()
+                .segment_driver_wakes
+                .as_mut()
+                .expect("segment driver must own async wake dispatch"),
+        );
+        for waker in waking {
+            waker.wake();
+        }
+    }
+
+    pub(crate) fn wait_durable_without_driving(&self, ticket_end: u64) -> Result<()> {
+        let mut state = self.inner.state.lock();
+        ensure!(
+            ticket_end <= state.next_ticket,
+            "v8 durability waiter names an unassigned ticket"
+        );
+        loop {
+            ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+            if state.durable_ticket_end >= ticket_end {
+                return Ok(());
+            }
+            self.inner.durability_changed.wait(&mut state);
         }
     }
 
