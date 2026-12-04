@@ -3652,38 +3652,100 @@ struct PendingV8DataWrite {
     frame_ready_at: Option<Instant>,
 }
 
-/// V8 accounts DATA frame buffers per admitted ticket, so completed buffers
-/// must be dropped rather than retained in the generic worker's reusable pool.
-struct WalV8DataBuffer(DirectBuf);
+struct WalV8DataBuffer {
+    buffer: DirectBuf,
+    #[cfg(feature = "bench")]
+    reusable_point: bool,
+}
+
+impl WalV8DataBuffer {
+    fn new(buffer: DirectBuf, _reusable_point: bool) -> Self {
+        Self {
+            buffer,
+            #[cfg(feature = "bench")]
+            reusable_point: _reusable_point,
+        }
+    }
+}
+
+#[cfg(feature = "bench")]
+const POINT_DATA_POOL_CAPACITY: usize = 32;
+
+#[cfg(all(test, feature = "bench"))]
+thread_local! {
+    static POINT_DATA_POOL_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "bench")]
+fn point_data_pool_requested() -> bool {
+    #[cfg(test)]
+    if POINT_DATA_POOL_FOR_TEST.get() {
+        return true;
+    }
+    std::env::var_os("TOYKV_BENCH_V8_POINT_DATA_POOL").as_deref() == Some(OsStr::new("1"))
+}
+
+#[cfg(feature = "bench")]
+struct WalV8PointDataPool {
+    buffers: Arc<ArrayQueue<WalV8DataBuffer>>,
+    // Charge the maximum idle capacity independently of admitted tickets.
+    _budget: WalV7OwnedPreparationReservation,
+}
+
+#[cfg(feature = "bench")]
+impl WalV8PointDataPool {
+    fn reserve(owner: &WalV8ReservationOwner) -> Result<Self> {
+        let bytes = POINT_DATA_POOL_CAPACITY as u64 * FRAME_LEN_U64;
+        let budget = owner
+            .image_owner()
+            .reserve_preparation_buffer(bytes)
+            .context("reserve v8 Point DATA buffer cache budget")?
+            .context("missing v8 Point DATA buffer cache reservation")?;
+        Ok(Self {
+            buffers: Arc::new(ArrayQueue::new(POINT_DATA_POOL_CAPACITY)),
+            _budget: budget,
+        })
+    }
+
+    fn take(&self) -> Option<DirectBufAllocation> {
+        // Reinitialize after admission through the existing encoder path.
+        self.buffers.pop().map(|entry| entry.buffer.allocation)
+    }
+}
 
 impl Deref for WalV8DataBuffer {
     type Target = DirectBuf;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.buffer
     }
 }
 
 impl DerefMut for WalV8DataBuffer {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.buffer
     }
 }
 
 impl WorkerBuffer for WalV8DataBuffer {
     fn as_ptr(&self) -> *const u8 {
-        self.0.as_ptr()
+        self.buffer.as_ptr()
     }
 
     fn len(&self) -> usize {
-        self.0.len()
+        self.buffer.len()
     }
 
     fn cap(&self) -> usize {
-        self.0.cap()
+        self.buffer.cap()
     }
 
-    fn retire(self, _pool: &ArrayQueue<Self>) {}
+    fn retire(self, _pool: &ArrayQueue<Self>) {
+        #[cfg(feature = "bench")]
+        if self.reusable_point && self.cap() == WAL_V8_FRAME_LEN {
+            let _ = _pool.push(self);
+        }
+    }
 }
 
 struct WalV8SubmissionState {
@@ -6316,6 +6378,8 @@ impl WalV8DataBackend {
 /// Owns the DATA backend and the coordinator resources shared with durability.
 struct WalV8ParallelIo {
     data_backend: WalV8DataBackend,
+    #[cfg(feature = "bench")]
+    point_data_pool: Option<WalV8PointDataPool>,
     submission: Mutex<WalV8SubmissionState>,
     frames_ready: Condvar,
     #[cfg(test)]
@@ -6373,6 +6437,8 @@ struct WalV8CoalesceOutcome {
 
 struct WalV8ParallelIoConfig {
     data_backend: WalV8DataBackendKind,
+    #[cfg(feature = "bench")]
+    point_data_pool: Option<WalV8PointDataPool>,
     solo_direct_serial_point: bool,
     frontier_mode: WalV8FrontierWriteMode,
     #[cfg(feature = "bench")]
@@ -6497,6 +6563,13 @@ impl WalV8ParallelIo {
                             (None, None)
                         };
                     let worker_file = Arc::new(worker_file);
+                    #[cfg(feature = "bench")]
+                    let buffer_pool = config
+                        .point_data_pool
+                        .as_ref()
+                        .map(|pool| Arc::clone(&pool.buffers))
+                        .unwrap_or_else(|| Arc::new(ArrayQueue::new(1)));
+                    #[cfg(not(feature = "bench"))]
                     let buffer_pool = Arc::new(ArrayQueue::<WalV8DataBuffer>::new(1));
                     let direct_completion_handle = coordinator.worker_completion_handle();
                     let (mut worker, direct_completions) = if direct_completion_enabled {
@@ -6673,6 +6746,8 @@ impl WalV8ParallelIo {
 
         Ok(Arc::new(Self {
             data_backend,
+            #[cfg(feature = "bench")]
+            point_data_pool: config.point_data_pool,
             submission: Mutex::new(WalV8SubmissionState {
                 next_ticket: first_ticket,
                 next_file_offset: None,
@@ -8285,12 +8360,18 @@ impl WalV8FrameJob<'_> {
         // The selector is injectable in unit tests. Production only enables it
         // through the bench-only OnceLock above.
         let direct_point = direct_point_enabled && admitted.can_encode_point_single_frame();
+        #[cfg(feature = "bench")]
+        let reusable_point =
+            self.io.point_data_pool.is_some() && admitted.can_encode_point_single_frame();
+        #[cfg(not(feature = "bench"))]
+        let reusable_point = false;
         let mut early_buffer = if direct_point {
-            Some(WalV8DataBuffer(
+            Some(WalV8DataBuffer::new(
                 self.data_buffer
                     .take()
                     .context("v8 producer job lost its DATA buffer")?
                     .initialize(),
+                reusable_point,
             ))
         } else {
             None
@@ -8355,11 +8436,12 @@ impl WalV8FrameJob<'_> {
         let mut data_buffer = if let Some(buffer) = early_buffer {
             buffer
         } else {
-            WalV8DataBuffer(
+            WalV8DataBuffer::new(
                 self.data_buffer
                     .take()
                     .context("v8 producer job lost its DATA buffer")?
                     .initialize(),
+                reusable_point,
             )
         };
         #[cfg(feature = "bench")]
@@ -9079,6 +9161,18 @@ impl WalV8LeaderWriter {
         {
             io_diagnostics.frontier = WalIoHandleMetadata::from_file(&frontier_file)?;
         }
+        #[cfg(feature = "bench")]
+        let point_data_pool = if effective_config.data_backend == WalV8DataBackendKind::Worker
+            && point_data_pool_requested()
+        {
+            Some(WalV8PointDataPool::reserve(
+                self.reservation_owner
+                    .as_deref()
+                    .context("v8 Point DATA pool requires a WAL memory ledger")?,
+            )?)
+        } else {
+            None
+        };
         let initial_ticket = self.coordinator.next_ticket();
         let io = WalV8ParallelIo::spawn(
             worker_file,
@@ -9087,6 +9181,8 @@ impl WalV8LeaderWriter {
             extent_preallocator,
             WalV8ParallelIoConfig {
                 data_backend: effective_config.data_backend,
+                #[cfg(feature = "bench")]
+                point_data_pool,
                 solo_direct_serial_point: effective_config.solo_direct_serial_point,
                 frontier_mode: effective_config.frontier_mode,
                 #[cfg(feature = "bench")]
@@ -10123,7 +10219,7 @@ impl WalV8ParallelWriter {
 
         // This allocation is bounded to one frame and never charges shared
         // quota. An abandoned attempt drops both the buffer and its permit.
-        let data_buffer = DirectBufAllocation::new(scratch.prepared.frame_buffer_bytes());
+        let data_buffer = self.allocate_data_buffer(&scratch.prepared);
         scratch.set_preallocated_buffer(WalV8PointBufferPreallocation {
             data_buffer,
             _permit: permit,
@@ -10198,7 +10294,7 @@ impl WalV8ParallelWriter {
         let resources = self.reserve_and_allocate_batch_resources(
             logical_bytes,
             frame_bytes,
-            prepared.frame_buffer_bytes(),
+            &prepared,
             preallocated_buffer,
         )?;
 
@@ -10255,12 +10351,8 @@ impl WalV8ParallelWriter {
             self.validate_admission_guard(prepared.write_class(), guard.as_deref())?;
         let logical_bytes = u64::try_from(prepared.logical_batch_bytes())?;
         let frame_bytes = u64::try_from(prepared.frame_buffer_bytes())?;
-        let resources = self.reserve_and_allocate_batch_resources(
-            logical_bytes,
-            frame_bytes,
-            prepared.frame_buffer_bytes(),
-            None,
-        )?;
+        let resources =
+            self.reserve_and_allocate_batch_resources(logical_bytes, frame_bytes, &prepared, None)?;
         self.admit_prepared_batch_with_resources(
             prepared,
             commit_ts,
@@ -10273,17 +10365,29 @@ impl WalV8ParallelWriter {
         )
     }
 
+    fn allocate_data_buffer(&self, prepared: &WalV8PreparedBatch<'_>) -> DirectBufAllocation {
+        #[cfg(feature = "bench")]
+        if let Some(pool) = &self.io.point_data_pool
+            && prepared.write_class() == WalV8WriteClass::Point
+            && prepared.frame_buffer_bytes() == WAL_V8_FRAME_LEN
+            && let Some(allocation) = pool.take()
+        {
+            return allocation;
+        }
+        DirectBufAllocation::new(prepared.frame_buffer_bytes())
+    }
+
     fn reserve_and_allocate_batch_resources(
         &self,
         logical_bytes: u64,
         frame_bytes: u64,
-        buffer_bytes: usize,
+        prepared: &WalV8PreparedBatch<'_>,
         preallocated_buffer: Option<WalV8PointBufferPreallocation>,
     ) -> Result<WalV8AdmissionResources> {
         let reservation = self.reserve_batch_resources(logical_bytes, frame_bytes)?;
         let data_buffer = preallocated_buffer
             .map(WalV8PointBufferPreallocation::into_data_buffer)
-            .unwrap_or_else(|| DirectBufAllocation::new(buffer_bytes));
+            .unwrap_or_else(|| self.allocate_data_buffer(prepared));
         // Own the allocation before publishing the ticket. Initialization is
         // payload-sized work, so defer it to finish after the MVCC sequencer
         // has been released.
@@ -13364,7 +13468,7 @@ mod tests {
     #[test]
     fn v8_data_buffers_are_not_retained_by_the_generic_worker_pool() {
         let pool = ArrayQueue::new(1);
-        let buffer = WalV8DataBuffer(DirectBuf::new(crate::wal::BUFFER_POOL_BUF_SIZE));
+        let buffer = WalV8DataBuffer::new(DirectBuf::new(crate::wal::BUFFER_POOL_BUF_SIZE), false);
 
         buffer.retire(&pool);
 
@@ -14140,6 +14244,115 @@ mod tests {
         writer.point_buffer_preallocation_enabled = true;
 
         Ok((writer, owner))
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn point_data_pool_reuses_worker_retirements_and_releases_quota() -> Result<()> {
+        const SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("point-data-pool.wal");
+        let installed = install_empty(&path, header())?;
+        let previous = POINT_DATA_POOL_FOR_TEST.replace(true);
+        let opened = open_accounted_parallel_writer(
+            &path,
+            &installed,
+            SEGMENT_LIMIT,
+            2 * SEGMENT_LIMIT,
+            FRAME_LEN_U64,
+        );
+        POINT_DATA_POOL_FOR_TEST.set(previous);
+        let (writer, owner) = match opened {
+            Ok(opened) => opened,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let ledger = owner.image_owner();
+        let budget = POINT_DATA_POOL_CAPACITY as u64 * FRAME_LEN_U64;
+        assert_eq!(ledger.snapshot().buffer_memory_bytes, budget);
+        let pool = writer.io.point_data_pool.as_ref().unwrap();
+        assert!(pool.buffers.is_empty());
+
+        for ts in 1..=2 {
+            let point = batch(ts);
+            let prepared = writer.preflight_batch_with_write_class(
+                &point,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let mut scratch = WalV8PointAdmissionScratch::new(prepared);
+            let previous_ptr = pool.buffers.pop().map(|buffer| {
+                let ptr = buffer.as_ptr();
+                assert!(pool.buffers.push(buffer).is_ok());
+                ptr
+            });
+            assert!(writer.try_preallocate_point_buffer(&mut scratch));
+            assert!(pool.buffers.is_empty());
+            if let Some(ptr) = previous_ptr {
+                assert_eq!(
+                    scratch
+                        .preallocated_buffer
+                        .as_ref()
+                        .unwrap()
+                        .data_buffer
+                        .ptr,
+                    ptr.cast_mut()
+                );
+            }
+            let job =
+                writer.admit_prepared_point_batch(scratch, point.commit_ts, point.recorded_at)?;
+            let ticket = job.assignment().segment_ticket;
+            assert!(pool.buffers.is_empty());
+            job.finish()?;
+            writer.wait_durable(ticket)?;
+            assert_eq!(pool.buffers.len(), 1);
+            assert_eq!(ledger.snapshot().buffer_memory_bytes, budget);
+        }
+
+        // A Batch can use a single frame and a Point can span frames.
+        // Neither may consume or replenish the Point cache.
+        for (class, data) in [
+            (WalV8WriteClass::Batch, batch(3)),
+            (WalV8WriteClass::Point, multi_frame_batch(4)),
+        ] {
+            let prepared =
+                writer.preflight_batch_with_write_class(&data, LIVE_WAL_V5_LIMITS, class)?;
+            let job = writer.admit_prepared_batch_with_guard(
+                prepared,
+                data.commit_ts,
+                data.recorded_at,
+                None,
+            )?;
+            assert_eq!(pool.buffers.len(), 1);
+            let ticket = job.assignment().segment_ticket;
+            job.finish()?;
+            writer.wait_durable(ticket)?;
+            assert_eq!(pool.buffers.len(), 1);
+        }
+
+        for _ in 0..POINT_DATA_POOL_CAPACITY {
+            WalV8DataBuffer::new(DirectBuf::new(WAL_V8_FRAME_LEN), true).retire(&pool.buffers);
+        }
+        assert_eq!(pool.buffers.len(), POINT_DATA_POOL_CAPACITY);
+        let (_, boundary) = writer.active_boundaries()?;
+        writer.coordinator.poison();
+        drop(writer);
+        assert_eq!(ledger.snapshot().buffer_memory_bytes, 0);
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary],
+            installed.selection.header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            SEGMENT_LIMIT,
+        )?;
+        assert_eq!(
+            replayed_batches(&path, &recovered)?,
+            [batch(1), batch(2), batch(3), multi_frame_batch(4)]
+        );
+        Ok(())
     }
 
     #[test]
@@ -16736,7 +16949,7 @@ mod tests {
                 Some(&mut guard),
             )?;
             let assignment = job.assignment();
-            let mut buf = WalV8DataBuffer(DirectBuf::new(WAL_V8_FRAME_LEN));
+            let mut buf = WalV8DataBuffer::new(DirectBuf::new(WAL_V8_FRAME_LEN), false);
             buf.set_len(WAL_V8_FRAME_LEN);
             let err = writer
                 .io
@@ -16801,7 +17014,7 @@ mod tests {
                 },
                 completion_observed_at: None,
             });
-            let mut buf = WalV8DataBuffer(DirectBuf::new(WAL_V8_FRAME_LEN));
+            let mut buf = WalV8DataBuffer::new(DirectBuf::new(WAL_V8_FRAME_LEN), false);
             buf.set_len(WAL_V8_FRAME_LEN);
             let err = writer
                 .io
@@ -20720,8 +20933,8 @@ mod tests {
             } else {
                 // Exercise the submission boundary without using the synthetic
                 // offset for durability or recovery.
-                let mut data = WalV8DataBuffer(DirectBuf::new(WAL_V8_FRAME_LEN));
-                data.0.as_mut_slice().fill(0);
+                let mut data = WalV8DataBuffer::new(DirectBuf::new(WAL_V8_FRAME_LEN), false);
+                data.as_mut_slice().fill(0);
                 data.set_len(WAL_V8_FRAME_LEN);
                 writer.io.publish_data(ticket, offset, data, None)?;
                 if !missing_offset {
@@ -23824,8 +24037,8 @@ mod tests {
         }
 
         // 3. Unadmitted ticket at next_ticket is rejected by admission boundary check.
-        let mut data_unadmitted = WalV8DataBuffer(DirectBuf::new(WAL_V8_FRAME_LEN));
-        data_unadmitted.0.as_mut_slice().fill(0);
+        let mut data_unadmitted = WalV8DataBuffer::new(DirectBuf::new(WAL_V8_FRAME_LEN), false);
+        data_unadmitted.as_mut_slice().fill(0);
         data_unadmitted.set_len(WAL_V8_FRAME_LEN);
         let err = writer
             .io
@@ -23843,8 +24056,8 @@ mod tests {
         }
 
         // 4. Stale ticket (< next_ticket) is rejected.
-        let mut data_stale = WalV8DataBuffer(DirectBuf::new(WAL_V8_FRAME_LEN));
-        data_stale.0.as_mut_slice().fill(0);
+        let mut data_stale = WalV8DataBuffer::new(DirectBuf::new(WAL_V8_FRAME_LEN), false);
+        data_stale.as_mut_slice().fill(0);
         data_stale.set_len(WAL_V8_FRAME_LEN);
         assert!(
             writer
