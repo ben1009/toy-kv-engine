@@ -459,11 +459,6 @@ if [[ "$ACTUAL_COMMIT" != "$BENCH_COMMIT" ]]; then
     echo "checked out $ACTUAL_COMMIT instead of requested $BENCH_COMMIT" >&2
     exit 1
 fi
-if [[ ! -r /tmp/gcp_wal_matrix.py ]]; then
-    echo "benchmark matrix module was not uploaded" >&2
-    exit 1
-fi
-cp /tmp/gcp_wal_matrix.py "$REPO/scripts/gcp_wal_matrix.py"
 if [[ "$BENCH_SUITE" == "v8-a25-async-point-screening" && "$BENCH_SOURCE_PATCH_SHA256" != "-" ]]; then
     if [[ ! -r /tmp/source.patch ]]; then
         echo "source patch was not uploaded" >&2
@@ -475,7 +470,7 @@ if [[ "$BENCH_SUITE" == "v8-a25-async-point-screening" && "$BENCH_SOURCE_PATCH_S
         exit 1
     fi
     git -C "$REPO" apply /tmp/source.patch
-    APPLIED_PATCH_SHA256="$(git -C "$REPO" diff --no-ext-diff --no-textconv --full-index --binary | sha256sum | cut -d' ' -f1)"
+    APPLIED_PATCH_SHA256="$(git -C "$REPO" diff --no-ext-diff --no-textconv --full-index --binary -- kv-engine/ | sha256sum | cut -d' ' -f1)"
     if [[ "$APPLIED_PATCH_SHA256" != "$BENCH_SOURCE_PATCH_SHA256" ]]; then
         echo "applied source patch SHA-256 ($APPLIED_PATCH_SHA256) differs from expected ($BENCH_SOURCE_PATCH_SHA256)" >&2
         exit 1
@@ -483,6 +478,11 @@ if [[ "$BENCH_SUITE" == "v8-a25-async-point-screening" && "$BENCH_SOURCE_PATCH_S
     cp /tmp/source.patch "$BENCH_RESULTS/source.patch"
     printf '%s\n' "$BENCH_SOURCE_PATCH_SHA256" >"$BENCH_RESULTS/source-patch.sha256"
 fi
+if [[ ! -r /tmp/gcp_wal_matrix.py ]]; then
+    echo "benchmark matrix module was not uploaded" >&2
+    exit 1
+fi
+cp /tmp/gcp_wal_matrix.py "$REPO/scripts/gcp_wal_matrix.py"
 
 TOOLCHAIN="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$REPO/rust-toolchain")"
 if [[ -z "$TOOLCHAIN" ]]; then
