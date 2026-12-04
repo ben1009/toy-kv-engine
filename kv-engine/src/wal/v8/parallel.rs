@@ -6,21 +6,21 @@
 //! driver and followers.
 
 use std::{
-    collections::VecDeque,
-    ops::Range,
+    collections::{BTreeMap, VecDeque},
+    future::Future,
+    ops::{Deref, DerefMut, Range},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
+    task::{self, Poll, Waker},
     time::{Duration, Instant},
 };
 
-#[cfg(feature = "bench")]
-use std::collections::BTreeMap;
-
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use smallvec::SmallVec;
 
 use crate::{pitr::RecordedAt, wal::MAX_WAL_FILE_SIZE, wal::v8::prepare::WalV8WriteClass};
@@ -143,6 +143,140 @@ impl WalV8WorkerCompletionHandle {
     /// all worker-owned permits, or from its unwind guard after stack cleanup.
     pub(crate) fn worker_failed_after_cleanup(&self) {
         self.coordinator.poison();
+    }
+}
+
+/// Releases the coordinator mutex before waking futures extracted by durability
+/// publication or poison. Closing admission alone leaves uncovered waiters queued.
+struct DurabilityStateGuard<'a>(Option<MutexGuard<'a, CoordinatorState>>);
+
+impl<'a> DurabilityStateGuard<'a> {
+    fn new(state: MutexGuard<'a, CoordinatorState>) -> Self {
+        Self(Some(state))
+    }
+}
+
+impl<'a> Deref for DurabilityStateGuard<'a> {
+    type Target = MutexGuard<'a, CoordinatorState>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for DurabilityStateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for DurabilityStateGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.take().unwrap();
+        if state.async_waiters.is_empty() {
+            return;
+        }
+        let mut waking = Vec::new();
+        if state.poisoned {
+            waking.extend(std::mem::take(&mut state.async_waiters).into_values());
+        } else {
+            let durable_end = state.durable_ticket_end;
+            while state
+                .async_waiters
+                .first_key_value()
+                .is_some_and(|((end, _), _)| *end <= durable_end)
+            {
+                waking.push(state.async_waiters.pop_first().unwrap().1);
+            }
+        }
+        drop(state);
+        for waker in waking {
+            waker.wake();
+        }
+    }
+}
+
+pub(crate) struct WalV8AsyncDurabilityWaiter {
+    coordinator: WalV8ParallelCoordinator,
+    ticket_end: u64,
+    id: Option<u64>,
+    #[cfg(test)]
+    before_registration: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl Future for WalV8AsyncDurabilityWaiter {
+    type Output = Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut state = this.coordinator.inner.state.lock();
+        if state.poisoned {
+            return Poll::Ready(Err(anyhow::anyhow!("v8 Parallel coordinator is poisoned")));
+        }
+        if this.ticket_end > state.next_ticket {
+            return Poll::Ready(Err(anyhow::anyhow!(
+                "v8 durability waiter names an unassigned ticket"
+            )));
+        }
+        if state.durable_ticket_end >= this.ticket_end {
+            return Poll::Ready(Ok(()));
+        }
+
+        let id = match this.id {
+            Some(id) => id,
+            None => {
+                let id = state.next_async_waiter_id;
+                let Some(next) = id.checked_add(1) else {
+                    return Poll::Ready(Err(anyhow::anyhow!(
+                        "v8 async durability waiter ID overflow"
+                    )));
+                };
+                state.next_async_waiter_id = next;
+                this.id = Some(id);
+                id
+            }
+        };
+        let key = (this.ticket_end, id);
+        if state
+            .async_waiters
+            .get(&key)
+            .is_some_and(|old| old.will_wake(cx.waker()))
+        {
+            return Poll::Pending;
+        }
+        // Waker clone/drop may execute user-supplied code.
+        drop(state);
+        let waker = cx.waker().clone();
+        #[cfg(test)]
+        if let Some(hook) = this.before_registration.take() {
+            hook();
+        }
+        let mut state = this.coordinator.inner.state.lock();
+        if state.poisoned {
+            return Poll::Ready(Err(anyhow::anyhow!("v8 Parallel coordinator is poisoned")));
+        }
+        if state.durable_ticket_end >= this.ticket_end {
+            return Poll::Ready(Ok(()));
+        }
+        let old = state.async_waiters.insert(key, waker);
+        drop(state);
+        drop(old);
+        Poll::Pending
+    }
+}
+
+impl Drop for WalV8AsyncDurabilityWaiter {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            let old = self
+                .coordinator
+                .inner
+                .state
+                .lock()
+                .async_waiters
+                .remove(&(self.ticket_end, id));
+            drop(old);
+        }
     }
 }
 
@@ -523,6 +657,8 @@ struct CoordinatorState {
     durability_driver_active: bool,
     durability_driver_waiters: u64,
     follower_waiters: FollowerRegistry,
+    async_waiters: BTreeMap<(u64, u64), Waker>,
+    next_async_waiter_id: u64,
     closed: bool,
     poisoned: bool,
     #[cfg(test)]
@@ -1334,6 +1470,8 @@ impl WalV8ParallelCoordinator {
                     durability_driver_active: false,
                     durability_driver_waiters: 0,
                     follower_waiters: SmallVec::new(),
+                    async_waiters: BTreeMap::new(),
+                    next_async_waiter_id: 0,
                     closed: false,
                     poisoned: false,
                     #[cfg(test)]
@@ -1400,7 +1538,7 @@ impl WalV8ParallelCoordinator {
     /// Return all admitted tickets, including producers that have not finished
     /// encoding. This is the group-visibility source for the Parallel packer.
     pub(crate) fn admitted_window(&self) -> Vec<WalV8TicketProgress> {
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
         match state
             .tickets
             .iter()
@@ -1492,7 +1630,7 @@ impl WalV8ParallelCoordinator {
 
     /// Return the contiguous head prefix whose DATA frames are ready to submit.
     pub(crate) fn frame_ready_prefix(&self) -> Vec<WalV8TicketProgress> {
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
         if state.poisoned {
             return Vec::new();
         }
@@ -1513,7 +1651,7 @@ impl WalV8ParallelCoordinator {
     /// Return the contiguous head prefix whose frames, ordered digest fold,
     /// and DATA completion are ready for an embedded FRONTIER.
     pub(crate) fn frontier_ready_prefix(&self) -> Vec<WalV8TicketProgress> {
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
         if state.poisoned {
             return Vec::new();
         }
@@ -1719,7 +1857,7 @@ impl WalV8ParallelCoordinator {
         #[cfg(not(feature = "bench"))]
         let _ = capture_monotonic_ns;
 
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
         match frontier_ready_snapshot_locked(&self.inner, &state, capture_monotonic_ns) {
             Ok(snapshot) => snapshot,
             Err(_) => {
@@ -1786,7 +1924,7 @@ impl WalV8ParallelCoordinator {
         let coordinator_lock_wait_cpu_started = timing
             .as_ref()
             .map(|_| crate::wal::v8::digest::thread_cpu_time_ns());
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
         #[cfg(feature = "bench")]
         let coordinator_lock_hold_wall_started = timing.as_ref().map(|_| Instant::now());
         #[cfg(feature = "bench")]
@@ -2012,7 +2150,7 @@ impl WalV8ParallelCoordinator {
             return Ok(frame_ready_at);
         }
 
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         let Some(index) = state
             .tickets
@@ -2047,7 +2185,7 @@ impl WalV8ParallelCoordinator {
     /// readiness timestamp.
     #[cfg(feature = "bench")]
     pub(crate) fn mark_data_write_started(&self, ticket: u64) -> Result<()> {
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         let Some(index) = state
             .tickets
@@ -2094,7 +2232,7 @@ impl WalV8ParallelCoordinator {
             return Ok(0);
         }
 
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         let Some(index) = state
             .tickets
@@ -2183,7 +2321,7 @@ impl WalV8ParallelCoordinator {
     /// Publish that a submitted DATA write has completed. Frame readiness must
     /// already have been published, while digest readiness can arrive later.
     pub(crate) fn mark_data_complete(&self, ticket: u64) -> Result<()> {
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         let Some(index) = state
             .tickets
@@ -2271,7 +2409,7 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")]
         let lock_wait_cpu_started =
             timeline_sampled.then(crate::wal::v8::digest::thread_cpu_time_ns);
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
 
         #[cfg(feature = "bench")]
         let lock_acquired_at = timeline_sampled.then(Instant::now);
@@ -2553,7 +2691,7 @@ impl WalV8ParallelCoordinator {
     where
         F: FnOnce(WalV8FrontierReservation) -> Result<()>,
     {
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         ensure!(
             state.pending_frontier.is_none(),
@@ -2663,7 +2801,7 @@ impl WalV8ParallelCoordinator {
         let lock_wait_started = sample.then(Instant::now);
         #[cfg(feature = "bench")]
         let lock_wait_cpu_started = sample.then(super::digest::thread_cpu_time_ns);
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
         #[cfg(feature = "bench")]
         let coordinator_lock_wait_ns = lock_wait_started
             .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
@@ -3044,7 +3182,7 @@ impl WalV8ParallelCoordinator {
 
     /// Poison the admission window after an uncertain write, marker, or sync.
     pub(crate) fn poison(&self) {
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
         poison_locked(&self.inner, &mut state);
     }
 
@@ -3059,6 +3197,19 @@ impl WalV8ParallelCoordinator {
     #[cfg(feature = "bench")]
     pub(crate) fn ordered_link_hash_cpu_ns(&self) -> u64 {
         self.inner.state.lock().ordered_link_hash_cpu_ns
+    }
+
+    /// Wait for a previously admitted ticket without acquiring durability ownership.
+    /// The segment driver remains responsible for progress.
+    #[allow(dead_code)] // Engine dispatch is introduced after the driver is available.
+    pub(crate) fn wait_durable_async(&self, ticket_end: u64) -> WalV8AsyncDurabilityWaiter {
+        WalV8AsyncDurabilityWaiter {
+            coordinator: self.clone(),
+            ticket_end,
+            id: None,
+            #[cfg(test)]
+            before_registration: None,
+        }
     }
 
     pub(crate) fn durable_ticket_end(&self) -> u64 {
@@ -3203,7 +3354,7 @@ impl WalV8ParallelCoordinator {
             .then(super::digest::thread_cpu_time_ns);
         // Declare the lease first so early returns unlock the coordinator before caching it.
         let mut waiter = None;
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
         #[cfg(feature = "bench")]
         let coordinator_lock_wait_ns = lock_wait_started
             .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
@@ -3531,7 +3682,7 @@ impl WalV8DurabilityDriver {
 
 impl Drop for WalV8DurabilityDriver {
     fn drop(&mut self) {
-        let mut state = self.coordinator.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.coordinator.inner.state.lock());
         if !self.completed {
             poison_locked(&self.coordinator.inner, &mut state);
         }
@@ -3642,7 +3793,7 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             "v8 Parallel batch exceeds the configured byte window"
         );
 
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
         while state.tickets.len() >= self.inner.max_inflight_tickets {
             ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
             ensure!(!state.closed, "v8 Parallel coordinator is closed");
@@ -3812,7 +3963,7 @@ impl Drop for WalV8PreparationReservation {
         if self.bytes == 0 {
             return;
         }
-        let mut state = self.coordinator.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.coordinator.inner.state.lock());
         let Some(remaining) = state.reserved_preparation_bytes.checked_sub(self.bytes) else {
             poison_locked(&self.coordinator.inner, &mut state);
             return;
@@ -3857,7 +4008,7 @@ impl Drop for WalV8ParallelAdmissionGuard {
 
 impl WalV8ParallelCoordinator {
     fn poison_ticket_if_pending(&self, ticket: u64) {
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
 
         if ticket >= state.durable_ticket_end {
             poison_locked(&self.inner, &mut state);
@@ -3870,7 +4021,7 @@ impl WalV8ParallelCoordinator {
         &self,
         ticket_end: u64,
     ) -> WalV8DurablePrefixCheck {
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
 
         if ticket_end > state.durable_ticket_end {
             poison_locked(&self.inner, &mut state);
@@ -4533,7 +4684,7 @@ fn try_signal_progress_token(inner: &CoordinatorInner) -> Result<()> {
     }
 }
 
-fn poison_locked(inner: &CoordinatorInner, state: &mut CoordinatorState) {
+fn poison_locked(inner: &CoordinatorInner, state: &mut DurabilityStateGuard<'_>) {
     if !state.poisoned {
         state.poisoned = true;
         inner
@@ -6929,6 +7080,165 @@ mod tests {
         first_encoded.disarm_after_durable();
         second_encoded.disarm_after_durable();
 
+        Ok(())
+    }
+
+    struct AsyncWakeProbe {
+        coordinator: WalV8ParallelCoordinator,
+        wakes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl std::task::Wake for AsyncWakeProbe {
+        fn wake(self: Arc<Self>) {
+            assert!(self.coordinator.inner.state.try_lock().is_some());
+            self.wakes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl AsyncWakeProbe {
+        fn new(coordinator: &WalV8ParallelCoordinator) -> Arc<Self> {
+            Arc::new(Self {
+                coordinator: coordinator.clone(),
+                wakes: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn poll(self: &Arc<Self>, waiter: &mut WalV8AsyncDurabilityWaiter) -> Poll<Result<()>> {
+            let waker = Waker::from(Arc::clone(self));
+            Pin::new(waiter).poll(&mut task::Context::from_waker(&waker))
+        }
+
+        fn count(&self) -> usize {
+            self.wakes.load(Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn async_durability_rechecks_publication_before_registering() -> Result<()> {
+        let coordinator = coordinator(8)?;
+        let first = batch(10);
+        let mut encoded = admit(&first, &coordinator)?.encode()?;
+        mark_producer_ready(&mut encoded, &coordinator, true)?;
+
+        let frontier = coordinator.reserve_frontier(1)?;
+        let publisher = coordinator.clone();
+        let mut waiter = coordinator.wait_durable_async(1);
+        waiter.before_registration = Some(Box::new(move || {
+            assert!(publisher.inner.state.try_lock().is_some());
+            publisher
+                .publish_durable_frontier(frontier)
+                .expect("publish while the waiter is unlocked");
+        }));
+
+        let probe = AsyncWakeProbe::new(&coordinator);
+        assert!(matches!(probe.poll(&mut waiter), Poll::Ready(Ok(()))));
+        assert!(waiter.before_registration.is_none());
+        assert_eq!(probe.count(), 0);
+        assert!(coordinator.inner.state.lock().async_waiters.is_empty());
+        encoded.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn async_durability_rechecks_poison_before_registering() -> Result<()> {
+        let coordinator = coordinator(8)?;
+        let first = batch(10);
+        let _admitted = admit(&first, &coordinator)?;
+        let poisoner = coordinator.clone();
+        let mut waiter = coordinator.wait_durable_async(1);
+        waiter.before_registration = Some(Box::new(move || {
+            assert!(poisoner.inner.state.try_lock().is_some());
+            poisoner.poison();
+        }));
+
+        let probe = AsyncWakeProbe::new(&coordinator);
+        let Poll::Ready(Err(error)) = probe.poll(&mut waiter) else {
+            panic!("the waiter must return the poison error without registering");
+        };
+        assert!(error.to_string().contains("coordinator is poisoned"));
+        assert!(waiter.before_registration.is_none());
+        assert_eq!(probe.count(), 0);
+        assert!(coordinator.inner.state.lock().async_waiters.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn async_durability_replaces_waker_and_cancels_only_its_registration() -> Result<()> {
+        let coordinator = coordinator(8)?;
+        let first = batch(10);
+        let mut encoded = admit(&first, &coordinator)?.encode()?;
+        mark_producer_ready(&mut encoded, &coordinator, true)?;
+
+        let old = AsyncWakeProbe::new(&coordinator);
+        let current = AsyncWakeProbe::new(&coordinator);
+        let cancelled = AsyncWakeProbe::new(&coordinator);
+        let sibling = AsyncWakeProbe::new(&coordinator);
+        let mut waiter = coordinator.wait_durable_async(1);
+        let mut other = coordinator.wait_durable_async(1);
+        let mut dropped = coordinator.wait_durable_async(1);
+
+        assert!(old.poll(&mut waiter).is_pending());
+        for _ in 0..2 {
+            assert!(current.poll(&mut waiter).is_pending());
+        }
+        assert!(sibling.poll(&mut other).is_pending());
+        assert!(cancelled.poll(&mut dropped).is_pending());
+        assert_eq!(coordinator.inner.state.lock().async_waiters.len(), 3);
+        drop(dropped);
+        assert_eq!(coordinator.inner.state.lock().async_waiters.len(), 2);
+
+        coordinator.close();
+        assert!(current.poll(&mut waiter).is_pending());
+        assert_eq!(current.count(), 0);
+        let frontier = coordinator.reserve_frontier(1)?;
+        coordinator.publish_durable_frontier(frontier)?;
+        encoded.disarm_after_durable();
+
+        assert_eq!(
+            (
+                old.count(),
+                current.count(),
+                cancelled.count(),
+                sibling.count()
+            ),
+            (0, 1, 0, 1)
+        );
+        assert!(matches!(current.poll(&mut waiter), Poll::Ready(Ok(()))));
+        assert!(matches!(sibling.poll(&mut other), Poll::Ready(Ok(()))));
+        // Publication before registration also completes immediately.
+        let mut late = coordinator.wait_durable_async(1);
+        assert!(matches!(current.poll(&mut late), Poll::Ready(Ok(()))));
+        assert!(coordinator.inner.state.lock().async_waiters.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn async_durability_wakes_only_covered_waiters_then_wakes_pending_on_poison() -> Result<()> {
+        let coordinator = coordinator(8)?;
+        let first = batch(10);
+        let second = batch(20);
+        let mut encoded = admit(&first, &coordinator)?.encode()?;
+        let _pending = admit(&second, &coordinator)?;
+        mark_producer_ready(&mut encoded, &coordinator, true)?;
+
+        let covered = AsyncWakeProbe::new(&coordinator);
+        let uncovered = AsyncWakeProbe::new(&coordinator);
+        let mut first_wait = coordinator.wait_durable_async(1);
+        let mut second_wait = coordinator.wait_durable_async(2);
+        assert!(covered.poll(&mut first_wait).is_pending());
+        assert!(uncovered.poll(&mut second_wait).is_pending());
+        let frontier = coordinator.reserve_frontier(1)?;
+        coordinator.publish_durable_frontier(frontier)?;
+        encoded.disarm_after_durable();
+        assert_eq!((covered.count(), uncovered.count()), (1, 0));
+
+        coordinator.poison();
+        assert_eq!((covered.count(), uncovered.count()), (1, 1));
+        assert!(matches!(
+            uncovered.poll(&mut second_wait),
+            Poll::Ready(Err(_))
+        ));
+        assert!(coordinator.inner.state.lock().async_waiters.is_empty());
         Ok(())
     }
 
