@@ -23581,7 +23581,7 @@ mod tests {
                         assert_eq!(resources.reservation.is_some(), ticket >= width);
                     }
                 }
-                drop(resume);
+                resume.send(())?;
                 driver.join().unwrap()?;
                 Ok(())
             })?;
