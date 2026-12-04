@@ -2017,6 +2017,8 @@ struct WalIoDiagnosticsRecord {
     extent_preparation: Option<WalExtentPreparationRecord>,
     sliding_extent_preparation: Option<WalV8SlidingExtentPreparationRecord>,
     progress_ring_enabled: bool,
+    #[cfg(feature = "bench")]
+    inline_completion: kv_engine_wrapper::wal::WalInlineCompletionStats,
     progress_cursor_enabled: bool,
     cursor_direct_completion_enabled: bool,
     cursor_direct_completion_select_wake_enabled: bool,
@@ -2197,6 +2199,7 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
             extent_preparation: diagnostics.extent_preparation.map(Into::into),
             sliding_extent_preparation: diagnostics.sliding_extent_preparation.map(Into::into),
             progress_ring_enabled: diagnostics.progress_ring_enabled,
+            inline_completion: diagnostics.inline_completion,
             progress_cursor_enabled: diagnostics.progress_cursor_enabled,
             cursor_direct_completion_enabled: diagnostics.cursor_direct_completion_enabled,
             cursor_direct_completion_select_wake_enabled: diagnostics
@@ -13295,6 +13298,8 @@ mod tests {
                         extent_preparation: None,
                         sliding_extent_preparation: None,
                         progress_ring_enabled: false,
+                        #[cfg(feature = "bench")]
+                        inline_completion: Default::default(),
                         progress_cursor_enabled: false,
                         cursor_direct_completion_enabled: false,
                         cursor_direct_completion_select_wake_enabled: false,
@@ -13372,6 +13377,8 @@ mod tests {
                         extent_preparation: None,
                         sliding_extent_preparation: None,
                         progress_ring_enabled: false,
+                        #[cfg(feature = "bench")]
+                        inline_completion: Default::default(),
                         progress_cursor_enabled: false,
                         cursor_direct_completion_enabled: false,
                         cursor_direct_completion_select_wake_enabled: false,

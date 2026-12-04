@@ -8684,6 +8684,7 @@ impl WalV8LeaderWriter {
             extent_preparation: None,
             sliding_extent_preparation: None,
             progress_ring_enabled: false,
+            inline_completion: Default::default(),
             progress_cursor_enabled: false,
             cursor_direct_completion_enabled: false,
             cursor_direct_completion_select_wake_enabled: false,
@@ -9830,6 +9831,7 @@ impl WalV8ParallelWriter {
         let mut diagnostics = self.io_diagnostics;
         diagnostics.sliding_extent_preparation = self.io.extent_preparation_diagnostics();
         diagnostics.progress_ring_enabled = self.coordinator.progress_ring_enabled();
+        diagnostics.inline_completion = self.coordinator.inline_completion_stats();
         diagnostics.progress_cursor_enabled = self.coordinator.progress_cursor_enabled();
         diagnostics.coalesce_ready_target = self.io.coalesce_ready_target.target_count();
         diagnostics.coalesce_ready_target_hits =

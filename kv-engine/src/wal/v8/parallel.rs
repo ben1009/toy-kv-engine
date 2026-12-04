@@ -126,12 +126,18 @@ impl WalV8WorkerCompletionHandle {
     /// Apply a successor group while the durability driver owns an earlier
     /// reservation. Contention and all other cases retain the queue path.
     #[cfg(feature = "bench")]
-    pub(crate) fn try_apply_during_frontier(&self, tickets: &Range<u64>) -> Result<bool> {
+    pub(crate) fn try_apply_during_frontier(
+        &self,
+        tickets: &Range<u64>,
+        observed: Option<Instant>,
+    ) -> Result<bool> {
         if !self.inline_progress {
             return Ok(false);
         }
         let inner = &self.coordinator.inner;
+        inner.inline_attempts.fetch_add(1, Ordering::Relaxed);
         let Some(mut state) = inner.state.try_lock() else {
+            inner.inline_lock_fallbacks.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         };
         if state.poisoned
@@ -142,10 +148,14 @@ impl WalV8WorkerCompletionHandle {
                 .pending_frontier
                 .is_none_or(|frontier| tickets.start < frontier.ticket_end)
         {
+            inner
+                .inline_ineligible_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }
+        let before = state.ordered_link_hash_cpu_ns;
         let result = (|| -> Result<()> {
-            apply_data_group_completion_locked(inner, &mut state, tickets, false, None)?;
+            apply_data_group_completion_locked(inner, &mut state, tickets, false, observed)?;
             fold_ready_digests(inner, &mut state, None)?;
             advance_ready_cursor(&mut state)
         })();
@@ -153,6 +163,16 @@ impl WalV8WorkerCompletionHandle {
             poison_locked(inner, &mut state);
             return Err(error).context("apply inline v8 DATA completion");
         }
+        let fold_cpu_ns = state.ordered_link_hash_cpu_ns.saturating_sub(before);
+        if fold_cpu_ns != 0
+            && let Some(profile) = inner.profile.load().as_ref()
+        {
+            profile.record_wal_v8_ordered_link_hash_cpu_ns(fold_cpu_ns);
+        }
+        inner.inline_applied_groups.fetch_add(1, Ordering::Relaxed);
+        inner
+            .inline_applied_tickets
+            .fetch_add(tickets.end - tickets.start, Ordering::Relaxed);
         Ok(true)
     }
 
@@ -185,6 +205,16 @@ const COORDINATOR_FLAG_POISONED: u8 = 1 << 0;
 const COORDINATOR_FLAG_CLOSED: u8 = 1 << 1;
 
 struct CoordinatorInner {
+    #[cfg(feature = "bench")]
+    inline_attempts: AtomicU64,
+    #[cfg(feature = "bench")]
+    inline_applied_groups: AtomicU64,
+    #[cfg(feature = "bench")]
+    inline_applied_tickets: AtomicU64,
+    #[cfg(feature = "bench")]
+    inline_lock_fallbacks: AtomicU64,
+    #[cfg(feature = "bench")]
+    inline_ineligible_fallbacks: AtomicU64,
     state: Mutex<CoordinatorState>,
     /// Monotonic lifecycle bits (`POISONED | CLOSED`) mirrored on transition so
     /// lock-free preflight and health checks avoid acquiring `state`.
@@ -1079,6 +1109,20 @@ impl WalV8DurablePrefixCheck {
 }
 
 impl WalV8ParallelCoordinator {
+    #[cfg(feature = "bench")]
+    pub(crate) fn inline_completion_stats(&self) -> crate::wal::WalInlineCompletionStats {
+        crate::wal::WalInlineCompletionStats {
+            inline_attempts: self.inner.inline_attempts.load(Ordering::Relaxed),
+            inline_applied_groups: self.inner.inline_applied_groups.load(Ordering::Relaxed),
+            inline_applied_tickets: self.inner.inline_applied_tickets.load(Ordering::Relaxed),
+            inline_lock_fallbacks: self.inner.inline_lock_fallbacks.load(Ordering::Relaxed),
+            inline_ineligible_fallbacks: self
+                .inner
+                .inline_ineligible_fallbacks
+                .load(Ordering::Relaxed),
+        }
+    }
+
     pub(crate) fn worker_completion_handle(&self) -> WalV8WorkerCompletionHandle {
         WalV8WorkerCompletionHandle {
             coordinator: self.clone(),
@@ -1410,6 +1454,16 @@ impl WalV8ParallelCoordinator {
                 data_completion_timestamps_enabled: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "bench")]
                 progress_counters_enabled: AtomicBool::new(false),
+                #[cfg(feature = "bench")]
+                inline_attempts: AtomicU64::new(0),
+                #[cfg(feature = "bench")]
+                inline_applied_groups: AtomicU64::new(0),
+                #[cfg(feature = "bench")]
+                inline_applied_tickets: AtomicU64::new(0),
+                #[cfg(feature = "bench")]
+                inline_lock_fallbacks: AtomicU64::new(0),
+                #[cfg(feature = "bench")]
+                inline_ineligible_fallbacks: AtomicU64::new(0),
                 #[cfg(feature = "bench")]
                 hol_diagnostics_enabled: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "bench")]
@@ -7972,7 +8026,7 @@ mod tests {
 
         let mut handle = coordinator.worker_completion_handle();
         handle.inline_progress = true;
-        assert!(!handle.try_apply_during_frontier(&(1..2))?);
+        assert!(!handle.try_apply_during_frontier(&(1..2), None)?);
         let mut driver = coordinator
             .acquire_durability_driver(3)?
             .context("missing driver")?;
@@ -7993,10 +8047,10 @@ mod tests {
         let first_frontier = coordinator.reserve_frontier(1)?;
         {
             let state = coordinator.inner.state.lock();
-            assert!(!handle.try_apply_during_frontier(&(1..2))?);
+            assert!(!handle.try_apply_during_frontier(&(1..2), None)?);
             assert!(!state.tickets[1].data_complete);
         }
-        assert!(handle.try_apply_during_frontier(&(2..3))?);
+        assert!(handle.try_apply_during_frontier(&(2..3), None)?);
         assert_eq!(
             coordinator
                 .inner
@@ -8007,7 +8061,26 @@ mod tests {
                 .ticket_end,
             1
         );
-        assert!(handle.try_apply_during_frontier(&(1..2))?);
+        let queued = WalV8CompletedGroupEvent {
+            group_id: 2,
+            tickets: 1..2,
+            write_count: 1,
+            write_bytes: WAL_V8_FRAME_LEN as u64,
+            completion_observed_at: None,
+        };
+        assert_eq!(
+            coordinator
+                .advance_and_snapshot(&driver, &[queued], false)?
+                .ready_prefix
+                .len(),
+            3
+        );
+        let counts = coordinator.inline_completion_stats();
+        assert_eq!(counts.inline_attempts, 3);
+        assert_eq!(counts.inline_lock_fallbacks, 1);
+        assert_eq!(counts.inline_ineligible_fallbacks, 1);
+        assert_eq!(counts.inline_applied_groups, 1);
+        assert_eq!(counts.inline_applied_tickets, 1);
         {
             let state = coordinator.inner.state.lock();
             assert_eq!(state.ready_cursor.unwrap().ticket_end, 3);
@@ -8024,6 +8097,85 @@ mod tests {
         second.disarm_after_durable();
         third.disarm_after_durable();
         driver.complete();
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn inline_completion_races_preceding_frontier_publication() -> Result<()> {
+        let coordinator = cursor_ring_coordinator(4)?;
+        let first_input = batch(10);
+        let second_input = batch(20);
+        let mut first = admit(&first_input, &coordinator)?.encode()?;
+        let mut second = admit(&second_input, &coordinator)?.encode()?;
+        for encoded in [&first, &second] {
+            coordinator
+                .publish_digest_and_frames_ready_before_data(encoded.digest_ready()?, false)?;
+        }
+        let mut driver = coordinator
+            .acquire_durability_driver(2)?
+            .context("missing driver")?;
+        let event = |ticket| WalV8CompletedGroupEvent {
+            group_id: ticket + 1,
+            tickets: ticket..ticket + 1,
+            write_count: 1,
+            write_bytes: WAL_V8_FRAME_LEN as u64,
+            completion_observed_at: None,
+        };
+        coordinator.advance_and_snapshot(&driver, &[event(0)], false)?;
+        let reservation = coordinator.reserve_frontier(1)?;
+        let mut handle = coordinator.worker_completion_handle();
+        handle.inline_progress = true;
+        let barrier = std::sync::Barrier::new(2);
+        let inline_applied = std::thread::scope(|scope| -> Result<bool> {
+            let worker = scope.spawn(|| {
+                barrier.wait();
+                handle.try_apply_during_frontier(&(1..2), None)
+            });
+            barrier.wait();
+            coordinator.publish_durable_frontier(reservation)?;
+            worker.join().expect("inline test worker panicked")
+        })?;
+        first.disarm_after_durable();
+        let queued = if inline_applied { None } else { Some(event(1)) };
+        let snapshot = coordinator.advance_and_snapshot(&driver, queued.as_slice(), false)?;
+        assert_eq!(snapshot.durable_ticket_end, 1);
+        assert_eq!(snapshot.ready_prefix.len(), 1);
+        coordinator.publish_durable_frontier(coordinator.reserve_frontier(2)?)?;
+        second.disarm_after_durable();
+        driver.complete();
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn inline_completion_rejects_unknown_successor_and_poisons() -> Result<()> {
+        let coordinator = cursor_ring_coordinator(4)?;
+        let input = batch(10);
+        let encoded = admit(&input, &coordinator)?.encode()?;
+        coordinator.publish_digest_and_frames_ready_before_data(encoded.digest_ready()?, false)?;
+        let driver = coordinator
+            .acquire_durability_driver(1)?
+            .context("missing driver")?;
+        let event = WalV8CompletedGroupEvent {
+            group_id: 1,
+            tickets: 0..1,
+            write_count: 1,
+            write_bytes: WAL_V8_FRAME_LEN as u64,
+            completion_observed_at: None,
+        };
+        coordinator.advance_and_snapshot(&driver, &[event], false)?;
+        let reservation = coordinator.reserve_frontier(1)?;
+        let mut handle = coordinator.worker_completion_handle();
+        handle.inline_progress = true;
+        let error = handle.try_apply_during_frontier(&(1..2), None).unwrap_err();
+        assert!(format!("{error:#}").contains("unknown ticket"));
+        assert!(coordinator.is_poisoned());
+        assert_eq!(
+            coordinator.inline_completion_stats().inline_applied_groups,
+            0
+        );
+        assert!(coordinator.publish_durable_frontier(reservation).is_err());
         Ok(())
     }
 

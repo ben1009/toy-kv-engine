@@ -40687,6 +40687,20 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", feature = "bench"))]
+    #[test]
+    fn v8_inline_worker_rotation_close_and_reopen() -> anyhow::Result<()> {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "lsm_storage::tests::v8_cursor_direct_completion_mode_is_inherited_across_engine_rotation_and_recovery"])
+            .env("TOYKV_BENCH_V8_INLINE_COMPLETION_PROGRESS", "1")
+            .status()?;
+        anyhow::ensure!(
+            status.success(),
+            "inline completion rotation and recovery test failed"
+        );
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn v8_cursor_direct_completion_mode_is_inherited_across_engine_rotation_and_recovery()
@@ -40751,6 +40765,18 @@ mod tests {
                     )
             );
             engine.put(BEFORE_ROTATION, VALUE)?;
+            #[cfg(feature = "bench")]
+            if std::env::var_os("TOYKV_BENCH_V8_INLINE_COMPLETION_PROGRESS").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                assert!(
+                    first_memtable
+                        .benchmark_wal_io_diagnostics()
+                        .is_some_and(
+                            |diagnostics| diagnostics.inline_completion.inline_attempts > 0
+                        )
+                );
+            }
             assert!(matches!(
                 engine.create_recovery_point()?,
                 crate::pitr::api::RecoveryPointOutcome::Durable(_)
@@ -40769,6 +40795,18 @@ mod tests {
                     )
             );
             engine.put(AFTER_ROTATION, VALUE)?;
+            #[cfg(feature = "bench")]
+            if std::env::var_os("TOYKV_BENCH_V8_INLINE_COMPLETION_PROGRESS").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                assert!(
+                    second_memtable
+                        .benchmark_wal_io_diagnostics()
+                        .is_some_and(
+                            |diagnostics| diagnostics.inline_completion.inline_attempts > 0
+                        )
+                );
+            }
             engine.sync()?;
             assert_eq!(engine.get(BEFORE_ROTATION)?.as_deref(), Some(VALUE));
             assert_eq!(engine.get(AFTER_ROTATION)?.as_deref(), Some(VALUE));

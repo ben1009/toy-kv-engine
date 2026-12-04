@@ -1307,13 +1307,15 @@ impl WorkerCompletionSender {
                 crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_data_write");
 
                 #[cfg(feature = "bench")]
-                if _handle.try_apply_during_frontier(&result.tickets)? {
+                let completion_observed_at = _handle.capture_data_completion_time();
+                #[cfg(feature = "bench")]
+                if _handle.try_apply_during_frontier(&result.tickets, completion_observed_at)? {
                     return Ok(true);
                 }
                 let event = DirectGroupWriteCompletion {
                     result,
                     #[cfg(feature = "bench")]
-                    completion_observed_at: _handle.capture_data_completion_time(),
+                    completion_observed_at,
                 };
                 sender.try_send(event).map_err(|error| {
                     anyhow!("Cursor direct completion queue overflow or disconnect: {error}")

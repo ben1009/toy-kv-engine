@@ -148,6 +148,17 @@ impl WalIoHandleMetadata {
     }
 }
 
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[doc(hidden)]
+pub struct WalInlineCompletionStats {
+    pub inline_attempts: u64,
+    pub inline_applied_groups: u64,
+    pub inline_applied_tickets: u64,
+    pub inline_lock_fallbacks: u64,
+    pub inline_ineligible_fallbacks: u64,
+}
+
 /// V8 WAL handle metadata captured for benchmark diagnostics.
 #[cfg(feature = "bench")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -160,6 +171,7 @@ pub struct WalIoDiagnostics {
     pub sliding_extent_preparation: Option<WalV8SlidingExtentPreparationDiagnostics>,
     /// Whether this opened V8 Parallel writer uses RFC 027's progress ring.
     pub progress_ring_enabled: bool,
+    pub inline_completion: WalInlineCompletionStats,
     /// Whether the ring uses the validated ready prefix cursor.
     pub progress_cursor_enabled: bool,
     /// Whether Cursor DATA completions bypass the benchmark-only reaper relay.
