@@ -3263,6 +3263,12 @@ impl WalV8ParallelCoordinator {
         self.inner.state.lock().follower_waiters.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn force_wake_durability_followers_for_test(&self) {
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        notify_terminal_followers(&self.inner, &mut state, true);
+    }
+
     pub(crate) fn wait_durable_without_driving(&self, ticket_end: u64) -> Result<()> {
         self.acquire_or_follow_durability_driver(ticket_end, false)?;
         Ok(())

@@ -1704,6 +1704,13 @@ impl Wal {
         writer: v8::leader::WalV8ParallelWriter,
         installed: &v8::install::WalV8InstalledRecovery,
     ) -> Result<Self> {
+        Self::from_v8_parallel_owner(v8::leader::WalV8ParallelOwner::open(writer)?, installed)
+    }
+
+    fn from_v8_parallel_owner(
+        writer: v8::leader::WalV8ParallelOwner,
+        installed: &v8::install::WalV8InstalledRecovery,
+    ) -> Result<Self> {
         let (_, active_boundary) = writer.active_boundaries()?;
         ensure!(
             active_boundary == installed.active_boundary
@@ -1724,7 +1731,7 @@ impl Wal {
             parallel_runtime: None,
             v7_leader: None,
             v8_leader: None,
-            v8_parallel: Some(v8::leader::WalV8ParallelOwner::open(writer)?),
+            v8_parallel: Some(writer),
             is_v3: true,
             direct_file: None,
             ring: Mutex::new(None),
@@ -4272,10 +4279,14 @@ impl Wal {
         }
         if let Some(writer) = &self.v8_parallel {
             writer.close_solo_writer();
-            let driver_result = writer.close_segment_driver();
+            if let Err(error) = writer.close_segment_driver() {
+                self.record_v8_parallel_error(writer, &error);
+                writer.finish_close_parallel_backend();
+                return Err(error);
+            }
             let result = self.wait_for_v8_parallel(writer, None);
             writer.finish_close_parallel_backend();
-            return driver_result.and(result);
+            return result;
         }
         if let Some(writer) = &self.v8_leader {
             return self.wait_for_v8_leader(writer, None);
@@ -5087,6 +5098,121 @@ mod v8_wait_tests {
         // Assert
         assert!(waited);
         assert!(sync_called.load(Ordering::Relaxed));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_segment_driver_self_close_returns_error_without_blocking_on_undurable_ticket()
+    -> Result<()> {
+        use std::{
+            fs::OpenOptions,
+            future::Future,
+            pin::Pin,
+            sync::{Arc, mpsc},
+            task::{Context, Wake, Waker},
+            time::Duration,
+        };
+
+        use crate::pitr::{
+            ArchiveEpochId, ChainAnchor, LIVE_WAL_V5_LIMITS, RecordedAt, SegmentId, TimelineId,
+            WalBatch, WalEntry,
+        };
+
+        struct CloseOnWake {
+            wal: Arc<Wal>,
+            result: mpsc::Sender<String>,
+        }
+
+        impl Wake for CloseOnWake {
+            fn wake(self: Arc<Self>) {
+                let error = self
+                    .wal
+                    .close()
+                    .expect_err("driver-thread close must reject self-join");
+                let _ = self.result.send(format!("{error:#}"));
+            }
+        }
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("segment-driver-self-close-v8.wal");
+        let archive_epoch_id = ArchiveEpochId([0x22; 16]);
+        let header = v8::codec::WalV8Header {
+            timeline_id: TimelineId([0x11; 16]),
+            archive_epoch_id,
+            segment_id: SegmentId(7),
+            predecessor: ChainAnchor::Genesis { archive_epoch_id },
+            incarnation: [0x44; 16],
+        };
+        let boundary = v8::install::create_empty_active_image(&path, header)?;
+        let installed = v8::install::recover_and_install_active(
+            &path,
+            &[boundary],
+            header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        let leader = v8::leader::WalV8LeaderWriter::new(
+            OpenOptions::new().read(true).write(true).open(&path)?,
+            OpenOptions::new().read(true).write(true).open(&path)?,
+            &installed,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        let worker_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let parallel = leader.into_parallel_with_worker_file_and_progress_mode(
+            worker_file,
+            v8::parallel::WalV8ProgressMode::Cursor,
+        )?;
+        let owner = v8::leader::WalV8ParallelOwner::with_driver_mode(parallel, true)?;
+        let wal = Arc::new(Wal::from_v8_parallel_owner(owner, &installed)?);
+        let writer = wal
+            .v8_parallel
+            .as_ref()
+            .expect("v8 parallel writer is attached");
+
+        let batch = |commit_ts: u64| WalBatch {
+            commit_ts,
+            entries: vec![WalEntry::Put {
+                key: format!("k-{commit_ts}").into_bytes(),
+                value: format!("v-{commit_ts}").into_bytes(),
+            }],
+            recorded_at: RecordedAt {
+                secs: i64::try_from(commit_ts).unwrap_or(i64::MAX),
+                nanos: 17,
+            },
+        };
+        let first = batch(10);
+        let second = batch(20);
+        let first_job = writer.admit_prepared_batch(
+            writer.preflight_batch(&first, LIVE_WAL_V5_LIMITS)?,
+            first.commit_ts,
+            first.recorded_at,
+        )?;
+        let second_job = writer.admit_prepared_batch(
+            writer.preflight_batch(&second, LIVE_WAL_V5_LIMITS)?,
+            second.commit_ts,
+            second.recorded_at,
+        )?;
+
+        let (close_tx, close_rx) = mpsc::channel();
+        let waker = Waker::from(Arc::new(CloseOnWake {
+            wal: Arc::clone(&wal),
+            result: close_tx,
+        }));
+        let mut cx = Context::from_waker(&waker);
+        let mut waiter = writer.coordinator_for_test().wait_durable_async(1);
+        ensure!(Pin::new(&mut waiter).poll(&mut cx).is_pending());
+
+        first_job.finish()?;
+        let close_error = close_rx.recv_timeout(Duration::from_secs(2))?;
+        ensure!(
+            close_error.contains("cannot join itself"),
+            "unexpected self-close error: {close_error}"
+        );
+
+        second_job.finish()?;
+        wal.close()?;
+
+        Ok(())
     }
 }
 
