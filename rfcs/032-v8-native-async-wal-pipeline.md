@@ -18,17 +18,27 @@ One caller awaiting each Put before submitting the next still has one logical re
 
 ## Shared pipeline and ownership
 
-Reserve resources before assigning a timestamp or WAL ticket, and revalidate the active memtable and segment after any pre-admission wait. An async producer that hits resource or submission backpressure yields and retries through the shared admission and submission machinery. A pending wait holds no sequencer or coordinator guard. After ticket assignment, an engine-owned commit retains the active memtable lease and admission guard through terminal publication or failure.
+### Ordered admission
 
-DATA completion feeds the existing progress ring. Maintain digest and ready-prefix ordering. A single owner drives each segment's FRONTIER write, sync, and durable-prefix publication. A2 must establish progress when every caller is pending or cancelled. Evaluate the RFC 028 segment-owned driver for the async candidate before changing synchronous driver routing. Blocking FRONTIER I/O runs outside executor threads. Any handoff between caller-driven and segment-owned execution must drain or transfer ownership without overlapping FRONTIER operations.
+An independent preparation permit can cover input preflight and private scratch allocation before the MVCC sequencer. Acquire shared WAL admission quota in sequencer order. A producer waiting outside the sequencer holds neither a formal quota reservation nor a sequencer or coordinator guard. After a pre-admission wait, revalidate the active memtable, WAL segment, and backend before attempting admission again.
 
-The same durable prefix releases synchronous Condvar waiters and asynchronous Future waiters. Identify the durability target by segment and ticket. Give each waiter registration a separate identity so cancelling one Future removes only its own registration. Wake every remaining registration covered by the durable prefix or a terminal state. Register and recheck prefix or terminal state under a common synchronization protocol to avoid a lost notification. Wake outside coordinator critical sections and retire waiters on cancellation, poison, and close. A successful DATA CQE advances eligibility only. Complete the API call after durable-prefix coverage, memtable publication, and ordered MVCC publication.
+[The current V8 Point path](../kv-engine/src/mvcc.rs) reserves CommitTS and admits its WAL ticket within the same MVCC write-lock critical section. Preserve that ordering for both sync and async writers. In A3, retryable quota backpressure must yield before consuming a CommitTS or ticket. Keep the sequenced admission step free of suspension points after assigning CommitTS. Once assigned, complete the commit through its engine-owned path or use the existing failure handling to settle the timestamp and any WAL reservation. Caller cancellation cannot abandon the timestamp or turn it into an ordinary retry. Once admitted, the engine-owned commit retains its active memtable lease and admission guard through publication or terminal failure.
+
+### Fixed durability ownership
+
+Select the driver mode when a segment opens. The control uses the existing caller-driven mode. The native async candidate uses a fixed segment-owned driver shared by synchronous and asynchronous writers. Keep that mode for the segment's lifetime. Only the segment driver advances durability and performs FRONTIER writes and syncs in the candidate. DATA completion feeds the existing progress ring and preserves digest and ready-prefix ordering. Blocking FRONTIER I/O runs outside Tokio executor threads. A2 must demonstrate durable progress when every caller is pending or cancelled.
+
+### Waiter lifecycle
+
+The same durable prefix releases synchronous Condvar waiters and asynchronous Future waiters. Identify a durability target by its segment and ticket end. Each Future owns one registration ID and one current Waker. Repeated polls reuse that registration and update its Waker when needed. Register or update the Waker and check the durable prefix and terminal state under the same synchronization protocol so concurrent publication cannot lose a wakeup. Cancelling a Future removes only its registration. On durable-prefix publication, extract all covered registrations as a batch and wake their Wakers after releasing the lock. Use the same extraction and wakeup discipline on terminal failure.
+
+A successful DATA CQE advances eligibility only. Complete the API call after durable-prefix coverage, memtable publication, and ordered MVCC publication.
 
 ## Cancellation, rotation, and shutdown
 
 - Before admission, cancellation releases provisional resources. After admission, cancellation drops the caller's interest while engine-owned work proceeds. Loss of the commit owner must fail-stop the affected path and wake followers without acknowledging an unverified prefix.
 - Rotation and PITR barriers drain the admitted work and seal the old segment in current order. Await drain without occupying a Tokio execution thread. A ticket from the old segment cannot be rebound or acknowledged by its successor.
-- Close stops new admission, wakes blocked producers, and drains admitted commits and background durability work before releasing descriptors. Propagate errors to sync and async callers. Exercise close with a single executor thread, cancelled caller, occupied blocking slots, and a durability failure.
+- Closing stops new admission and wakes blocked producers. Admitted tickets remain eligible for durability and pending waiters continue waiting while the driver drains them. Waiters whose targets become durable complete normally. Poisoned segments wake pending waiters with an error under the existing fail-stop rules. Final close occurs after admitted commits and background durability work drain, then releases descriptors. An unresolved admitted ticket at final close is a failure, never a successful acknowledgement. Exercise graceful drain with a single executor thread, a cancelled caller, and occupied blocking slots. Test poison separately with a durability failure.
 - Recovery tests must cover acknowledged Put visibility and PITR restore around rotation, failure, and cancellation. Preserve the existing distinction between acknowledged writes and writes whose caller cancelled after admission.
 
 ## Stages
@@ -36,9 +46,10 @@ The same durable prefix releases synchronous Condvar waiters and asynchronous Fu
 | Stage | Deliverable |
 | --- | --- |
 | A0 | RFC, source audit, and same-host baseline for blocking async and synchronous Worker |
-| A1 | V8 async durability waiter with deterministic publish/register race, same-ticket waiter cancellation, poison, and close tests |
-| A2 | Engine-owned durability progress and single-driver ownership tests with no active caller |
-| A3 | Async quota and ticket admission, plus nonblocking submission backpressure |
+| A1 | V8 async durability waiter with deterministic publish/register races, replacement Wakers, independent same-ticket cancellation, graceful close drain, and poison tests |
+| A2 | Fixed segment-owned durability progress and single-driver ownership tests with no active caller |
+| A2.5 | Same-host native async durability screening with blocking preparation and admission, followed by async durability wait |
+| A3 | Async admission and nonblocking submission backpressure, guided by A2.5 results |
 | A4 | Native V8 Point Put dispatch, deferred memtable publication, and ordered async MVCC publication |
 | A5 | Cancellation, rotation, close, recovery, and PITR tests with mixed sync and async callers |
 | A6 | Same-host GCP qualification of the complete candidate |
@@ -46,7 +57,9 @@ The same durable prefix releases synchronous Condvar waiters and asynchronous Fu
 
 ## Qualification
 
-Reuse the GCP C4 Local SSD environment. Keep effective V8 Worker settings, workload, value size, durability rules, and blocking-pool limit fixed across the blocking-async and native-async arms. Report executor threads and achieved concurrency separately. For the synchronous Worker control, use synchronous writers equal to the logical concurrency and report its thread count separately. Interleave arms and report paired throughput, process CPU/put, P50/P99/P999, and observed in-flight ticket count. Record blocking-pool occupancy to verify the async path releases executor threads during durability waits.
+A2.5 compares the current blocking-async control with a candidate that keeps preparation and admission on the same bounded blocking executor. The candidate returns the admitted commit to the engine-owned async task and releases the blocking slot before waiting for durability. Report this as a comparison of async waiting plus fixed driver ownership against the current control. Use the result to decide whether to proceed to A3. A4 then integrates the native Point Put path with async admission and the existing async publication machinery.
+
+Reuse the GCP C4 Local SSD environment. Keep effective V8 Worker settings, workload, value size, durability rules, and blocking-pool limit fixed across the blocking-async and native-async arms. Report executor threads and achieved concurrency separately. For the synchronous Worker control, use synchronous writers equal to the logical concurrency and report its thread count separately. Interleave arms and report paired throughput, process CPU/put, P50/P99/P999, and observed in-flight ticket count. Record blocking-pool occupancy to verify the candidate frees blocking slots during durability waits. Also report blocking-worker CPU per completed Put, DATA tickets per Worker submission group, and WAL tickets covered per successful FRONTIER fdatasync. These counters distinguish changes in blocking executor cost, DATA batching, and group commit size.
 
 | Executor threads | Concurrent Futures |
 | ---: | --- |
