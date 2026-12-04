@@ -2257,6 +2257,20 @@ impl Wal {
             .is_some_and(|writer| writer.supports_native_async_point_put())
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_v8_before_driver_sync_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
+        if let Some(writer) = &self.v8_parallel {
+            writer.set_before_driver_sync_for_test(hook);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v8_registered_async_durability_waiters_for_test(&self) -> usize {
+        self.v8_parallel.as_ref().map_or(0, |writer| {
+            writer.registered_async_durability_waiters_for_test()
+        })
+    }
+
     pub(crate) fn pitr_rotation_needed(&self) -> bool {
         self.pitr_rotation_needed.load(Ordering::Acquire)
     }
