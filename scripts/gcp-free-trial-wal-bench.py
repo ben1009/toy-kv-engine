@@ -55,6 +55,8 @@ from gcp_wal_matrix import (
     V8_D2_QUALIFICATION_WRITERS,
     V8_EQUAL_THROUGHPUT_NUM,
     V8_EQUAL_THROUGHPUT_WRITERS,
+    V8_A25_SCREENING_CONCURRENCY,
+    V8_A25_SCREENING_NUM,
     POINT_RESOURCE_RETIREMENT_NUM,
     POINT_RESOURCE_RETIREMENT_WRITERS,
     POINT_ACK_D1_NUM,
@@ -102,6 +104,7 @@ from gcp_wal_matrix import (
     build_v7_v8_ready_target_final_plan,
     build_v8_d2_qualification_plan,
     build_v8_equal_throughput_plan,
+    build_v8_a25_async_point_screening_plan,
     build_point_resource_retirement_plan,
     build_point_ack_d1_plan,
     build_dedicated_durability_driver_plan,
@@ -161,6 +164,9 @@ from gcp_v8_point_progress_ring_runner import (
 )
 from gcp_v8_point_progress_ring_runner import (
     verify_v8_equal_throughput_results_directory as verify_v8_equal_throughput_results,
+)
+from gcp_v8_point_progress_ring_runner import (
+    verify_v8_a25_async_point_screening_results_directory as verify_v8_a25_async_point_screening_results,
 )
 from gcp_v8_point_progress_ring_runner import (
     verify_point_resource_retirement_results_directory as verify_point_resource_retirement_results,
@@ -253,6 +259,7 @@ root_names = {
     "v7-v8-ready-target-final-schedule.tsv",
     "v8-d2-qualification-schedule.tsv",
     "v8-equal-throughput-schedule.tsv",
+    "v8-a25-async-point-screening-schedule.tsv",
     "point-resource-retirement-schedule.tsv",
     "point-ack-d1-schedule.tsv", "dedicated-durability-schedule.tsv", "runner-bundle.sha256",
     "runner-bundle-verification.json",
@@ -1307,6 +1314,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                              help="Run V8 D2 qualification matrix (Legacy, Candidate Dynamic/Target8, V7 Parallel; 80 runs)")
     suite_group.add_argument("--v8-equal-throughput", action="store_true",
                              help="Run V8 equal-throughput offered-load latency comparison (18 runs)")
+    suite_group.add_argument("--v8-a25-async-point-screening", action="store_true",
+                             help="Run the 36-run A2.5 A/B/C/D async Point Put screening suite")
     suite_group.add_argument("--v8-point-resource-retirement-ab", action="store_true",
                              help="Retired historical suite; kept only to provide an explanatory error")
     suite_group.add_argument("--v8-point-resource-retirement-stage-a-ab", action="store_true",
@@ -1319,6 +1328,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Retired historical suite; archived results are verifiable but cannot be rerun",
     )
     parser.add_argument("--baseline-commit", help="Full source commit used as the source A/B baseline")
+    parser.add_argument("--source-patch", type=Path,
+                        help="Local git diff patch file to upload and apply on the remote VM")
     parser.add_argument("--source-patch-sha256",
                         help="SHA-256 of the exact source patch used for a commit-order trace run")
     parser.add_argument("--network", help="VPC network (legacy suites default to default; Cursor qualification requires isolated VPC)")
@@ -1364,6 +1375,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     point_ready_target_final_suite = args.v7_v8_ready_target_final_ab
     v8_d2_qualification_suite = args.v8_d2_qualification
     v8_equal_throughput_suite = args.v8_equal_throughput
+    v8_a25_async_point_screening_suite = args.v8_a25_async_point_screening
     point_resource_retirement_stage_a_suite = args.v8_point_resource_retirement_stage_a_ab
     point_resource_retirement_suite = (
         args.v8_point_resource_retirement_ab or point_resource_retirement_stage_a_suite
@@ -1383,6 +1395,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         or point_ready_target_final_suite
         or v8_d2_qualification_suite
         or v8_equal_throughput_suite
+        or v8_a25_async_point_screening_suite
         or dedicated_durability_suite
     )
     explicit_network = args.network is not None
@@ -1417,6 +1430,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             V7_V8_READY_TARGET_FINAL_NUM if point_ready_target_final_suite else
             V8_D2_QUALIFICATION_NUM if v8_d2_qualification_suite else
             V8_EQUAL_THROUGHPUT_NUM if v8_equal_throughput_suite else
+            V8_A25_SCREENING_NUM if v8_a25_async_point_screening_suite else
             POINT_RESOURCE_RETIREMENT_NUM if point_resource_retirement_suite else
             POINT_ACK_D1_NUM if point_ack_d1_suite else
             DURABILITY_DRIVER_NUM if dedicated_durability_suite else
@@ -1438,6 +1452,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             or point_ready_target_final_suite
             or v8_d2_qualification_suite
         or v8_equal_throughput_suite
+            or v8_a25_async_point_screening_suite
             or point_resource_retirement_suite
             or point_ack_d1_suite
             or dedicated_durability_suite
@@ -1468,6 +1483,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             args.writers = V8_D2_QUALIFICATION_WRITERS
         elif v8_equal_throughput_suite:
             args.writers = V8_EQUAL_THROUGHPUT_WRITERS
+        elif v8_a25_async_point_screening_suite:
+            args.writers = V8_A25_SCREENING_CONCURRENCY
         elif point_resource_retirement_suite:
             args.writers = POINT_RESOURCE_RETIREMENT_WRITERS
         elif point_ack_d1_suite:
@@ -1490,10 +1507,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             args.writers = (1, 8, 16)
         else:
             args.writers = FULL_DEFAULT_WRITERS if args.full_rfc026_matrix else LEGACY_DEFAULT_WRITERS
-    try:
-        args.writers = validate_writer_counts(args.writers)
-    except ValueError as error:
-        parser.error(str(error))
+    if v8_a25_async_point_screening_suite:
+        args.writers = tuple(int(value) for value in args.writers)
+    else:
+        try:
+            args.writers = validate_writer_counts(args.writers)
+        except ValueError as error:
+            parser.error(str(error))
     if args.commit_order_trace and args.writers != (COMMIT_ORDER_TRACE_WRITERS,):
         parser.error("--commit-order-trace requires exactly 16 writers")
     if point_cursor_coalescing_budget_suite and args.writers != CURSOR_COALESCING_BUDGET_WRITERS:
@@ -1563,6 +1583,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error(f"--v8-equal-throughput requires writers {V8_EQUAL_THROUGHPUT_WRITERS}")
     if v8_equal_throughput_suite and args.machine_type != "c4-standard-16-lssd":
         parser.error("--v8-equal-throughput requires c4-standard-16-lssd")
+    if v8_a25_async_point_screening_suite and args.writers != V8_A25_SCREENING_CONCURRENCY:
+        parser.error(
+            f"--v8-a25-async-point-screening requires writers {V8_A25_SCREENING_CONCURRENCY}"
+        )
+    if v8_a25_async_point_screening_suite and args.machine_type != "c4-standard-16-lssd":
+        parser.error("--v8-a25-async-point-screening requires c4-standard-16-lssd")
     if point_resource_retirement_suite and args.writers != POINT_RESOURCE_RETIREMENT_WRITERS:
         parser.error(f"--v8-point-resource-retirement-ab requires writers {POINT_RESOURCE_RETIREMENT_WRITERS}")
     if point_resource_retirement_suite and args.machine_type != "c4-standard-16-lssd":
@@ -1591,6 +1617,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         expected_progress_writers = POINT_RESOURCE_RETIREMENT_WRITERS
     if v8_equal_throughput_suite:
         expected_progress_writers = V8_EQUAL_THROUGHPUT_WRITERS
+    if v8_a25_async_point_screening_suite:
+        expected_progress_writers = V8_A25_SCREENING_CONCURRENCY
     if point_ack_d1_suite:
         expected_progress_writers = POINT_ACK_D1_WRITERS
     if dedicated_durability_suite:
@@ -1619,6 +1647,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error(f"--v8-d2-qualification uses a fixed {V8_D2_QUALIFICATION_NUM}-put workload")
     if v8_equal_throughput_suite and args.num != V8_EQUAL_THROUGHPUT_NUM:
         parser.error(f"--v8-equal-throughput uses a fixed {V8_EQUAL_THROUGHPUT_NUM}-put workload")
+    if v8_a25_async_point_screening_suite and args.num != V8_A25_SCREENING_NUM:
+        parser.error(
+            f"--v8-a25-async-point-screening uses a fixed {V8_A25_SCREENING_NUM}-put workload"
+        )
     if point_preallocation_suite and args.num != POINT_PREALLOCATION_NUM:
         parser.error(f"--v7-v8-point-preallocation-ab uses a fixed {POINT_PREALLOCATION_NUM}-put workload")
     if point_resource_retirement_suite and args.num != POINT_RESOURCE_RETIREMENT_NUM:
@@ -1653,8 +1685,27 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         not args.source_patch_sha256 or not re.fullmatch(r"[0-9a-f]{64}", args.source_patch_sha256)
     ):
         parser.error("source A/B suites require --source-patch-sha256 with 64 lowercase hex characters")
-    if not (args.commit_order_trace or args.v8_point_borrowed_input_ab or point_ack_d1_suite) and args.source_patch_sha256:
-        parser.error("--source-patch-sha256 is only valid with trace or source A/B suites")
+    if not (
+        args.commit_order_trace
+        or args.v8_point_borrowed_input_ab
+        or point_ack_d1_suite
+        or v8_a25_async_point_screening_suite
+    ) and args.source_patch_sha256:
+        parser.error("--source-patch-sha256 is only valid with trace, source A/B, or A2.5 screening suites")
+    if args.source_patch is not None:
+        if not v8_a25_async_point_screening_suite:
+            parser.error("--source-patch is only valid with --v8-a25-async-point-screening")
+        if not args.source_patch_sha256 or not re.fullmatch(r"[0-9a-f]{64}", args.source_patch_sha256):
+            parser.error("--source-patch requires --source-patch-sha256 with 64 lowercase hex characters")
+        if not args.source_patch.is_file():
+            parser.error(f"--source-patch file does not exist: {args.source_patch}")
+        actual_patch_sha = hashlib.sha256(args.source_patch.read_bytes()).hexdigest()
+        if actual_patch_sha != args.source_patch_sha256:
+            parser.error(
+                f"--source-patch SHA-256 {actual_patch_sha} does not match --source-patch-sha256 {args.source_patch_sha256}"
+            )
+    if v8_a25_async_point_screening_suite and args.source_patch_sha256 and args.source_patch is None:
+        parser.error("--v8-a25-async-point-screening with --source-patch-sha256 requires --source-patch")
     if not MIN_RUNTIME_MINUTES <= args.max_runtime_minutes <= MAX_RUNTIME_MINUTES:
         parser.error(f"--max-runtime-minutes must be between {MIN_RUNTIME_MINUTES} and {MAX_RUNTIME_MINUTES}")
     if (args.estimated_hourly_cost_usd is None) != (args.max_estimated_spend_usd is None):
@@ -1776,6 +1827,7 @@ def _run_identifier(row: dict[str, Any], suite: str) -> str:
         "v7-v8-ready-target-final",
         "v8-d2-qualification",
         "v8-equal-throughput",
+        "v8-a25-async-point-screening",
         "v8-point-resource-retirement", "v8-cursor-publication",
     ):
         return f"r{row['repetition']}-w{row['writer']}-{row['workload']}-{row['arm']}"
@@ -1811,6 +1863,7 @@ def _summary_row_identifier(row: dict[str, Any], suite: str) -> str:
         "v7-v8-ready-target-final",
         "v8-d2-qualification",
         "v8-equal-throughput",
+        "v8-a25-async-point-screening",
         "v8-point-resource-retirement", "v8-cursor-publication",
     ):
         return f"r{int(row['repetition'])}-w{int(row['writer'])}-{row['workload']}-{row['arm']}"
@@ -2006,6 +2059,8 @@ def _verify_result_set(results: Path) -> dict[str, Any]:
             return verify_v8_d2_qualification_results(results)
         if suite == "v8-equal-throughput":
             return verify_v8_equal_throughput_results(results)
+        if suite == "v8-a25-async-point-screening":
+            return verify_v8_a25_async_point_screening_results(results)
         if suite == "v8-point-resource-retirement":
             return verify_point_resource_retirement_results(results)
         if suite == "v8-point-ack-d1":
@@ -3234,6 +3289,7 @@ def provision_and_run(
     point_ready_target_final_suite = getattr(args, "v7_v8_ready_target_final_ab", False)
     v8_d2_qualification_suite = getattr(args, "v8_d2_qualification", False)
     v8_equal_throughput_suite = getattr(args, "v8_equal_throughput", False)
+    v8_a25_async_point_screening_suite = getattr(args, "v8_a25_async_point_screening", False)
     point_resource_retirement_stage_a_suite = getattr(args, "v8_point_resource_retirement_stage_a_ab", False)
     point_resource_retirement_suite = (
         getattr(args, "v8_point_resource_retirement_ab", False) or point_resource_retirement_stage_a_suite
@@ -3253,6 +3309,7 @@ def provision_and_run(
         or point_ready_target_final_suite
         or v8_d2_qualification_suite
         or v8_equal_throughput_suite
+        or v8_a25_async_point_screening_suite
         or dedicated_durability_suite
     )
     extent_policy_storage_suite = getattr(args, "v8_extent_policy_storage_ab", False)
@@ -3497,6 +3554,11 @@ def provision_and_run(
             append_local_log(key_log, matrix_copy.stdout + matrix_copy.stderr)
             if matrix_copy.returncode:
                 raise BenchError(f"Could not copy benchmark matrix module: {matrix_copy.stderr.strip()}")
+            if getattr(args, "source_patch", None) is not None:
+                patch_copy = upload_to_vm(args.source_patch, "/tmp/source.patch")
+                append_local_log(key_log, patch_copy.stdout + patch_copy.stderr)
+                if patch_copy.returncode:
+                    raise BenchError(f"Could not copy source patch: {patch_copy.stderr.strip()}")
             if profile_suite:
                 if not PROFILE_RUNNER.is_file():
                     raise BenchError(f"Profiling helper is not present in this checkout: {PROFILE_RUNNER}")
@@ -3622,6 +3684,8 @@ def provision_and_run(
                 remote_suite = "v8-d2-qualification"
             elif v8_equal_throughput_suite:
                 remote_suite = "v8-equal-throughput"
+            elif v8_a25_async_point_screening_suite:
+                remote_suite = "v8-a25-async-point-screening"
             elif point_resource_retirement_suite:
                 remote_suite = (
                     "v8-point-resource-retirement-stage-a"
@@ -3826,6 +3890,7 @@ def main(argv: list[str] | None = None) -> int:
     point_ready_target_final_suite = args.v7_v8_ready_target_final_ab
     v8_d2_qualification_suite = args.v8_d2_qualification
     v8_equal_throughput_suite = args.v8_equal_throughput
+    v8_a25_async_point_screening_suite = args.v8_a25_async_point_screening
     point_resource_retirement_stage_a_suite = args.v8_point_resource_retirement_stage_a_ab
     point_resource_retirement_suite = (
         args.v8_point_resource_retirement_ab or point_resource_retirement_stage_a_suite
@@ -3844,6 +3909,7 @@ def main(argv: list[str] | None = None) -> int:
         or point_ready_target_final_suite
         or v8_d2_qualification_suite
         or v8_equal_throughput_suite
+        or v8_a25_async_point_screening_suite
         or dedicated_durability_suite
     )
     if point_progress_suite:
@@ -4036,6 +4102,13 @@ def main(argv: list[str] | None = None) -> int:
         elif v8_equal_throughput_suite:
             report["benchmark_suite"] = "v8-equal-throughput"
             report["benchmark_plan"] = build_v8_equal_throughput_plan(
+                machine_type=args.machine_type,
+                machine_spec=MACHINE_SPECS[args.machine_type],
+                commit=args.commit.lower(),
+            )
+        elif v8_a25_async_point_screening_suite:
+            report["benchmark_suite"] = "v8-a25-async-point-screening"
+            report["benchmark_plan"] = build_v8_a25_async_point_screening_plan(
                 machine_type=args.machine_type,
                 machine_spec=MACHINE_SPECS[args.machine_type],
                 commit=args.commit.lower(),

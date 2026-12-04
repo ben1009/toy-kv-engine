@@ -10107,6 +10107,18 @@ impl KvEngine {
     }
 
     #[cfg(feature = "bench")]
+    pub fn reset_blocking_executor_stats(&self) {
+        self.inner.blocking.reset_benchmark_stats();
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn benchmark_blocking_executor_stats(
+        &self,
+    ) -> crate::blocking_executor::BlockingExecutorStats {
+        self.inner.blocking.benchmark_stats()
+    }
+
+    #[cfg(feature = "bench")]
     /// Discard warmup measurements while preserving the active sampling settings.
     pub fn reset_write_profile_measurements(&self) {
         self.inner.write_profile.reset_measurements();
@@ -10812,7 +10824,10 @@ impl KvEngine {
                 "value must not be the tombstone marker byte (0x02)"
             );
             return self
-                .write_batch_async(&[WriteBatchRecord::Put(key, value)])
+                .write_batch_async_with_origin(
+                    &[WriteBatchRecord::Put(key, value)],
+                    native_write::NativeWriteOrigin::PointPut,
+                )
                 .await;
         }
         let guard = self.inner.lifecycle.admit_write()?;
@@ -10909,6 +10924,15 @@ impl KvEngine {
         &self,
         batch: &[WriteBatchRecord<T>],
     ) -> Result<()> {
+        self.write_batch_async_with_origin(batch, native_write::NativeWriteOrigin::Batch)
+            .await
+    }
+
+    async fn write_batch_async_with_origin<T: AsRef<[u8]>>(
+        &self,
+        batch: &[WriteBatchRecord<T>],
+        origin: native_write::NativeWriteOrigin,
+    ) -> Result<()> {
         let guard = self.inner.lifecycle.admit_write()?;
         let inner = self.inner.clone();
         let (has_range, _) = LsmStorageInner::validate_and_classify_write_batch(batch)?;
@@ -10937,7 +10961,7 @@ impl KvEngine {
                     .spawn(async move {
                         owner
                             .inner
-                            .write_entries_native(entries, shared, guard)
+                            .write_entries_native_with_origin(entries, shared, guard, origin)
                             .await
                     })
                     .await
@@ -19198,6 +19222,22 @@ impl LsmStorageInner {
                 drop(state);
                 self.force_freeze_memtable(lock)?;
             }
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn try_queue_pitr_maintenance_after_write(&self) -> Result<()> {
+        let state = self.state.load();
+        if state.memtable.uses_pitr_batch_wal() {
+            if !state.memtable.is_empty() {
+                self.pitr_active_started_at
+                    .lock()
+                    .get_or_insert_with(std::time::Instant::now);
+            }
+            drop(state);
+
+            return self.maybe_queue_pitr_maintenance(true);
         }
 
         Ok(())

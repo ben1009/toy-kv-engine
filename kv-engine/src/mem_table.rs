@@ -107,6 +107,16 @@ fn open_v8_worker_file(
 pub struct WriteProfile {
     /// Time building point-batch entries before the MVCC/WAL phase.
     pub batch_build_ns: AtomicU64,
+    /// Time waiting for the native preparation permit before MVCC/WAL admission.
+    pub native_preparation_wait_ns: AtomicU64,
+    /// Count of native preparation permit waits recorded.
+    pub native_preparation_wait_count: AtomicU64,
+    /// Count of `put_async` calls routed to blocking batch fallback.
+    pub async_point_blocking_batch_count: AtomicU64,
+    /// Count of `put_async` calls routed to blocking Point Put (`blocking_point`).
+    pub async_point_blocking_point_count: AtomicU64,
+    /// Count of `put_async` calls routed to native V8 async Point Put.
+    pub async_point_native_count: AtomicU64,
     /// Time in MVCC `write_batch_wal_only`, including internal-key encoding and WAL append.
     pub mvcc_wal_only_ns: AtomicU64,
     /// Time in `Wal::put_batch` / `Wal::put_key_batch`.
@@ -1327,6 +1337,11 @@ impl WriteProfile {
         self.wal_data_submit_selected.store(0, o);
         self.wal_data_submit_dropped.store(0, o);
         self.batch_build_ns.store(0, o);
+        self.native_preparation_wait_ns.store(0, o);
+        self.native_preparation_wait_count.store(0, o);
+        self.async_point_blocking_batch_count.store(0, o);
+        self.async_point_blocking_point_count.store(0, o);
+        self.async_point_native_count.store(0, o);
         self.mvcc_wal_only_ns.store(0, o);
         self.wal_write_ns.store(0, o);
         self.wal_validate_ns.store(0, o);
@@ -1469,6 +1484,11 @@ impl WriteProfile {
 
         WriteProfileSnapshot {
             batch_build_ns: self.batch_build_ns.load(o),
+            native_preparation_wait_ns: self.native_preparation_wait_ns.load(o),
+            native_preparation_wait_count: self.native_preparation_wait_count.load(o),
+            async_point_blocking_batch_count: self.async_point_blocking_batch_count.load(o),
+            async_point_blocking_point_count: self.async_point_blocking_point_count.load(o),
+            async_point_native_count: self.async_point_native_count.load(o),
             mvcc_wal_only_ns: self.mvcc_wal_only_ns.load(o),
             wal_write_ns: self.wal_write_ns.load(o),
             wal_validate_ns: self.wal_validate_ns.load(o),
@@ -2214,6 +2234,32 @@ impl WriteProfile {
     }
 
     #[cfg(feature = "bench")]
+    pub(crate) fn record_native_preparation_wait_ns(&self, nanos: u64) {
+        self.native_preparation_wait_ns
+            .fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+        self.native_preparation_wait_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_async_point_blocking_batch(&self) {
+        self.async_point_blocking_batch_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_async_point_blocking_point(&self) {
+        self.async_point_blocking_point_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_async_point_native(&self) {
+        self.async_point_native_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
     pub(crate) fn record_mvcc_wal_only_ns(&self, nanos: u64) {
         self.mvcc_wal_only_ns
             .fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
@@ -2647,6 +2693,11 @@ pub struct WalWorkerCompletionSnapshot {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WriteProfileSnapshot {
     pub batch_build_ns: u64,
+    pub native_preparation_wait_ns: u64,
+    pub native_preparation_wait_count: u64,
+    pub async_point_blocking_batch_count: u64,
+    pub async_point_blocking_point_count: u64,
+    pub async_point_native_count: u64,
     pub mvcc_wal_only_ns: u64,
     pub wal_write_ns: u64,
     pub wal_validate_ns: u64,
@@ -2745,6 +2796,21 @@ impl WriteProfileSnapshot {
     pub fn saturating_sub(self, before: Self) -> Self {
         Self {
             batch_build_ns: self.batch_build_ns.saturating_sub(before.batch_build_ns),
+            native_preparation_wait_ns: self
+                .native_preparation_wait_ns
+                .saturating_sub(before.native_preparation_wait_ns),
+            native_preparation_wait_count: self
+                .native_preparation_wait_count
+                .saturating_sub(before.native_preparation_wait_count),
+            async_point_blocking_batch_count: self
+                .async_point_blocking_batch_count
+                .saturating_sub(before.async_point_blocking_batch_count),
+            async_point_blocking_point_count: self
+                .async_point_blocking_point_count
+                .saturating_sub(before.async_point_blocking_point_count),
+            async_point_native_count: self
+                .async_point_native_count
+                .saturating_sub(before.async_point_native_count),
             mvcc_wal_only_ns: self
                 .mvcc_wal_only_ns
                 .saturating_sub(before.mvcc_wal_only_ns),
@@ -5074,6 +5140,26 @@ impl MemTable {
 
     pub(crate) fn uses_v8_wal(&self) -> bool {
         self.wal_v8_source || self.wal.as_ref().is_some_and(Wal::is_v8)
+    }
+
+    pub(crate) fn supports_v8_native_async_point_put(&self) -> bool {
+        self.wal
+            .as_ref()
+            .is_some_and(Wal::supports_v8_native_async_point_put)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_v8_before_driver_sync_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
+        if let Some(wal) = &self.wal {
+            wal.set_v8_before_driver_sync_for_test(hook);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v8_registered_async_durability_waiters_for_test(&self) -> usize {
+        self.wal
+            .as_ref()
+            .map_or(0, Wal::v8_registered_async_durability_waiters_for_test)
     }
 
     #[cfg(test)]

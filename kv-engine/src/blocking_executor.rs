@@ -7,7 +7,19 @@
 //! This is the engine-owned blocking boundary required by RFC 014 section 8.4.
 
 use std::sync::Arc;
+#[cfg(feature = "bench")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Snapshot of bounded blocking executor occupancy for benchmark diagnostics.
+#[cfg(feature = "bench")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BlockingExecutorStats {
+    pub max_blocking: usize,
+    pub peak_active: usize,
+    pub acquisitions: u64,
+    pub active_sum: u64,
+}
 
 /// Default maximum number of concurrent blocking operations.
 pub(crate) const DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
@@ -21,6 +33,12 @@ pub(crate) const DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
 pub(crate) struct BlockingExecutor {
     max_blocking: usize,
     active: Arc<AtomicUsize>,
+    #[cfg(feature = "bench")]
+    peak_active: Arc<AtomicUsize>,
+    #[cfg(feature = "bench")]
+    acquisitions: Arc<AtomicU64>,
+    #[cfg(feature = "bench")]
+    active_sum: Arc<AtomicU64>,
 }
 
 /// RAII guard that decrements the active count on drop.
@@ -38,6 +56,30 @@ impl BlockingExecutor {
         Self {
             max_blocking,
             active: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "bench")]
+            peak_active: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "bench")]
+            acquisitions: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "bench")]
+            active_sum: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn reset_benchmark_stats(&self) {
+        self.peak_active
+            .store(self.active.load(Ordering::Acquire), Ordering::Release);
+        self.acquisitions.store(0, Ordering::Release);
+        self.active_sum.store(0, Ordering::Release);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn benchmark_stats(&self) -> BlockingExecutorStats {
+        BlockingExecutorStats {
+            max_blocking: self.max_blocking,
+            peak_active: self.peak_active.load(Ordering::Acquire),
+            acquisitions: self.acquisitions.load(Ordering::Acquire),
+            active_sum: self.active_sum.load(Ordering::Acquire),
         }
     }
 
@@ -164,6 +206,15 @@ impl BlockingExecutor {
                     .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
             {
+                #[cfg(feature = "bench")]
+                {
+                    let new_active = current + 1;
+                    self.peak_active.fetch_max(new_active, Ordering::Relaxed);
+                    self.acquisitions.fetch_add(1, Ordering::Relaxed);
+                    self.active_sum
+                        .fetch_add(new_active as u64, Ordering::Relaxed);
+                }
+
                 return;
             }
             tokio::task::yield_now().await;

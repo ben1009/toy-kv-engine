@@ -2251,6 +2251,26 @@ impl Wal {
             .is_some_and(|writer| writer.uses_cursor_direct_completion())
     }
 
+    pub(crate) fn supports_v8_native_async_point_put(&self) -> bool {
+        self.v8_parallel
+            .as_ref()
+            .is_some_and(|writer| writer.supports_native_async_point_put())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_v8_before_driver_sync_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
+        if let Some(writer) = &self.v8_parallel {
+            writer.set_before_driver_sync_for_test(hook);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v8_registered_async_durability_waiters_for_test(&self) -> usize {
+        self.v8_parallel.as_ref().map_or(0, |writer| {
+            writer.registered_async_durability_waiters_for_test()
+        })
+    }
+
     pub(crate) fn pitr_rotation_needed(&self) -> bool {
         self.pitr_rotation_needed.load(Ordering::Acquire)
     }
@@ -4089,7 +4109,25 @@ impl Wal {
             return runtime.wait_durable_async(ticket).await;
         }
         if let Some(writer) = &self.v8_parallel {
-            return self.wait_for_v8_parallel(writer, Some(ticket));
+            ensure!(
+                writer.segment_driver_enabled(),
+                "native v8 durability waits require the segment durability driver"
+            );
+            if self.completion_state.durable_ticket.load(Ordering::Acquire) > ticket {
+                return Ok(());
+            }
+            ensure!(
+                !self.poisoned.load(Ordering::Acquire),
+                "WAL is poisoned due to a previous I/O error"
+            );
+            if let Err(error) = writer.wait_durable_async(ticket).await {
+                self.record_v8_parallel_error(writer, &error);
+
+                return Err(error);
+            }
+            self.refresh_v8_parallel_cursor(writer);
+
+            return Ok(());
         }
         if let Some(writer) = &self.v8_leader {
             return self.wait_for_v8_leader(writer, Some(ticket));

@@ -31,6 +31,8 @@ pub use backup::{BackupCancellationHandle, BackupTask};
 pub use backup::{
     BackupId, BackupInfo, BackupOptions, BackupOutcome, CreateBackupOutcome, RestoreOutcome,
 };
+#[cfg(feature = "bench")]
+pub use blocking_executor::BlockingExecutorStats;
 pub use future_ext::block_on;
 pub use pitr::api as pitr_api;
 pub use pitr::api::*;

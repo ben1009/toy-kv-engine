@@ -33,16 +33,64 @@ impl Drop for AdmittedCommit {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NativeWriteOrigin {
+    PointPut,
+    Batch,
+}
+
+#[cfg(feature = "bench")]
+fn v8_async_point_blocking_mode_enabled() -> bool {
+    std::env::var_os("TOYKV_BENCH_V8_ASYNC_POINT_MODE")
+        .is_some_and(|value| value == "blocking_point")
+}
+
+#[cfg(not(feature = "bench"))]
+fn v8_async_point_blocking_mode_enabled() -> bool {
+    false
+}
+
+fn extract_inline_point_put_entry(
+    entries: &[(Bytes, Bytes, BatchEntryKind)],
+) -> Result<(Bytes, Bytes)> {
+    match entries {
+        [(key, value, BatchEntryKind::PutRaw)] => Ok((key.clone(), value.clone())),
+        [(key, value, BatchEntryKind::PutPrefixed)]
+            if value.first() == Some(&(crate::vlog::KvKind::Inline as u8)) =>
+        {
+            Ok((key.clone(), value.slice(1..)))
+        }
+        _ => anyhow::bail!("native V8 async Point Put requires a single inline Put entry"),
+    }
+}
+
 impl LsmStorageInner {
     pub(super) fn uses_native_async_writes(&self) -> bool {
         self.selects_parallel_wal_io() && self.mvcc.is_some() && !self.options.serializable
     }
 
+    #[cfg(test)]
     pub(super) async fn write_entries_native(
         self: &Arc<Self>,
         entries: Vec<(Bytes, Bytes, BatchEntryKind)>,
         shared_publish_bytes: bool,
         admission: AdmissionGuard,
+    ) -> Result<()> {
+        self.write_entries_native_with_origin(
+            entries,
+            shared_publish_bytes,
+            admission,
+            NativeWriteOrigin::Batch,
+        )
+        .await
+    }
+
+    pub(super) async fn write_entries_native_with_origin(
+        self: &Arc<Self>,
+        entries: Vec<(Bytes, Bytes, BatchEntryKind)>,
+        shared_publish_bytes: bool,
+        admission: AdmissionGuard,
+        origin: NativeWriteOrigin,
     ) -> Result<()> {
         let admission = Arc::new(admission);
         if entries.is_empty() {
@@ -56,11 +104,27 @@ impl LsmStorageInner {
             // Queue native preparers fairly. Unrestricted try-lock retries
             // repeatedly discard prepared buffers and can starve individual
             // tasks, even when aggregate throughput is high.
+            #[cfg(feature = "bench")]
+            let prep_started = std::time::Instant::now();
             let preparation = mvcc.native_preparation_permit().await?;
+            #[cfg(feature = "bench")]
+            self.write_profile
+                .record_native_preparation_wait_ns(prep_started.elapsed().as_nanos() as u64);
             let lease = self.active_memtable_lock.read_async().await;
             let memtable = self.state.load().memtable.clone();
+            let blocking_point_mode = origin == NativeWriteOrigin::PointPut
+                && memtable.uses_v8_wal()
+                && memtable.uses_parallel_wal()
+                && v8_async_point_blocking_mode_enabled();
+            let native_v8_point_put = origin == NativeWriteOrigin::PointPut
+                && !blocking_point_mode
+                && memtable.uses_v8_wal()
+                && memtable.uses_parallel_wal()
+                && memtable.supports_v8_native_async_point_put();
             if !memtable.uses_parallel_wal()
-                || (memtable.uses_pitr_batch_wal() && !memtable.uses_v7_wal())
+                || (memtable.uses_pitr_batch_wal()
+                    && !memtable.uses_v7_wal()
+                    && !native_v8_point_put)
             {
                 // v5/v6 use their blocking Leader barrier; v7 Leader also has
                 // no async durability waiter. V7 Parallel uses the common
@@ -70,6 +134,23 @@ impl LsmStorageInner {
                 drop(lease);
                 drop(preparation);
                 let inner = Arc::clone(self);
+                if blocking_point_mode {
+                    let (key, value) = extract_inline_point_put_entry(&entries)?;
+                    #[cfg(feature = "bench")]
+                    self.write_profile.record_async_point_blocking_point();
+                    return self
+                        .blocking
+                        .run_result(move || {
+                            let _admission = admission;
+
+                            inner.put_admitted(&key, &value)
+                        })
+                        .await;
+                }
+                #[cfg(feature = "bench")]
+                if origin == NativeWriteOrigin::PointPut {
+                    self.write_profile.record_async_point_blocking_batch();
+                }
                 return self
                     .blocking
                     .run_result(move || {
@@ -81,7 +162,37 @@ impl LsmStorageInner {
             }
             #[cfg(feature = "bench")]
             let started = std::time::Instant::now();
-            let result = if memtable.uses_v7_wal() {
+            let result = if native_v8_point_put {
+                let (key, value) = extract_inline_point_put_entry(&entries)?;
+                let append_mvcc = Arc::clone(mvcc);
+                let append_memtable = Arc::clone(&memtable);
+                let append_admission = Arc::clone(&admission);
+                self.blocking
+                    .run_result(move || {
+                        let _admission = append_admission;
+
+                        append_mvcc
+                            .write_point_put_wal_only_native_v8(
+                                &key,
+                                &value,
+                                &append_memtable,
+                                shared_publish_bytes,
+                            )
+                            .map(|(timestamp, data, ticket)| {
+                                (
+                                    AdmittedCommit {
+                                        mvcc: Arc::clone(&append_mvcc),
+                                        timestamp,
+                                        finished: false,
+                                    },
+                                    data,
+                                    ticket,
+                                )
+                            })
+                    })
+                    .await
+                    .map(Some)
+            } else if memtable.uses_v7_wal() {
                 let append_mvcc = Arc::clone(mvcc);
                 let append_memtable = Arc::clone(&memtable);
                 let append_entries = entries.clone();
@@ -160,6 +271,25 @@ impl LsmStorageInner {
                     if let Some(generation) =
                         crate::wal::Wal::v7_source_spool_wait_generation(&error)
                     {
+                        if memtable.uses_v8_wal() {
+                            let inner = Arc::clone(self);
+                            let retry_admission = Arc::clone(&admission);
+                            retries = self
+                                .blocking
+                                .run_result(move || {
+                                    let _admission = retry_admission;
+                                    let _preparation = preparation;
+                                    inner.retry_after_capacity_error_admitted(
+                                        error,
+                                        &memtable,
+                                        &mut retries,
+                                    )?;
+
+                                    Ok::<_, anyhow::Error>(retries)
+                                })
+                                .await?;
+                            continue;
+                        }
                         drop(preparation);
                         let owner = memtable
                             .wal_v7_reservation_owner()
@@ -276,6 +406,11 @@ impl LsmStorageInner {
 
             // PITR uses this hook to start/check active-segment maintenance after
             // every write. Ordinary WALs only need a freeze check at the size threshold.
+            if native_v8_point_put {
+                #[cfg(feature = "bench")]
+                self.write_profile.record_async_point_native();
+                return self.try_queue_pitr_maintenance_after_write();
+            }
             if memtable.uses_pitr_batch_wal()
                 || self.state.load().memtable.approximate_size() >= self.options.target_sst_size
             {
@@ -1687,5 +1822,441 @@ mod tests {
             engine.inner.state.load().memtable.parallel_wal_is_closed(),
             Some(true)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_v8_pitr_engine(
+        root: &std::path::Path,
+        segment_driver: bool,
+    ) -> Result<Option<Arc<KvEngine>>> {
+        use crate::{
+            pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions},
+            tests::harness::is_io_uring_unavailable_error,
+            wal::v8::leader::with_v8_segment_driver_for_test,
+        };
+
+        let database = root.join("db");
+        let repository = root.join("repository");
+        let open_inner = || -> Result<Option<Arc<KvEngine>>> {
+            let engine =
+                match KvEngine::open_with_wal_io_mode(&database, options(), WalIoMode::Parallel) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+            engine.enable_pitr(PitrOptions {
+                repository: repository.clone(),
+                config: PersistedPitrConfig {
+                    archive_interval: Duration::from_secs(60),
+                    max_segment_bytes: 16 * 1024 * 1024,
+                    max_unarchived_bytes: 64 * 1024 * 1024,
+                    max_source_spool_bytes: 128 * 1024 * 1024,
+                },
+                runtime: PitrRuntimeOptions::default(),
+            })?;
+
+            Ok(Some(engine))
+        };
+
+        if segment_driver {
+            with_v8_segment_driver_for_test(open_inner)
+        } else {
+            open_inner()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn v8_native_async_point_put_releases_blocking_slots_during_durability_wait_and_recovers()
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let Some(engine) = open_v8_pitr_engine(directory.path(), true).unwrap() else {
+            return;
+        };
+        assert!(
+            engine
+                .inner
+                .state
+                .load()
+                .memtable
+                .supports_v8_native_async_point_put()
+        );
+
+        let pause = NativeWritePause::new(NativeWriteStage::Admitted);
+        *engine.inner.native_write_pause.lock() = Some(Arc::clone(&pause));
+
+        let writer_engine = Arc::clone(&engine);
+        let writer = tokio::spawn(async move {
+            writer_engine
+                .put_async(b"v8-native-key", b"v8-native-value")
+                .await
+        });
+
+        pause.reached.notified().await;
+        // Admission and DATA submission are done; the blocking slot is released
+        // before awaiting durability and completing publication.
+        let blocked_slots = engine.inner.blocking.hold_all_slots_for_test();
+        pause.release.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("native V8 Point Put must finish without a blocking slot after admission")
+            .unwrap()
+            .unwrap();
+        drop(blocked_slots);
+
+        assert_eq!(
+            engine.get(b"v8-native-key").unwrap().as_deref(),
+            Some(b"v8-native-value".as_slice())
+        );
+        engine.close_async().await.unwrap();
+        drop(engine);
+
+        let reopened = open(&directory.path().join("db"));
+        assert_eq!(
+            reopened.get(b"v8-native-key").unwrap().as_deref(),
+            Some(b"v8-native-value".as_slice())
+        );
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn v8_native_async_single_entry_write_batch_retains_batch_dispatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let Some(engine) = open_v8_pitr_engine(directory.path(), true).unwrap() else {
+            return;
+        };
+        let pause = NativeWritePause::new(NativeWriteStage::Admitted);
+        *engine.inner.native_write_pause.lock() = Some(Arc::clone(&pause));
+
+        engine
+            .write_batch_async(&[WriteBatchRecord::Put(
+                b"batch-put".as_slice(),
+                b"v1".as_slice(),
+            )])
+            .await
+            .unwrap();
+        assert_eq!(pause.timestamp.load(Ordering::Acquire), 0);
+
+        engine.delete_async(b"batch-put").await.unwrap();
+        assert_eq!(pause.timestamp.load(Ordering::Acquire), 0);
+
+        engine.close_async().await.unwrap();
+        drop(engine);
+
+        let reopened = open(&directory.path().join("db"));
+        assert_eq!(reopened.get(b"batch-put").unwrap(), None);
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn v8_native_async_point_put_without_segment_driver_falls_back_to_blocking() {
+        let directory = tempfile::tempdir().unwrap();
+        let Some(engine) = open_v8_pitr_engine(directory.path(), false).unwrap() else {
+            return;
+        };
+        assert!(
+            !engine
+                .inner
+                .state
+                .load()
+                .memtable
+                .supports_v8_native_async_point_put()
+        );
+        let pause = NativeWritePause::new(NativeWriteStage::Admitted);
+        *engine.inner.native_write_pause.lock() = Some(Arc::clone(&pause));
+
+        engine.put_async(b"fallback-key", b"v1").await.unwrap();
+        assert_eq!(pause.timestamp.load(Ordering::Acquire), 0);
+
+        engine.close_async().await.unwrap();
+        drop(engine);
+
+        let reopened = open(&directory.path().join("db"));
+        assert_eq!(
+            reopened.get(b"fallback-key").unwrap().as_deref(),
+            Some(b"v1".as_slice())
+        );
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn v8_native_async_concurrent_point_puts_and_mixed_sync_recover() {
+        let directory = tempfile::tempdir().unwrap();
+        let Some(engine) = open_v8_pitr_engine(directory.path(), true).unwrap() else {
+            return;
+        };
+
+        let sync_engine = Arc::clone(&engine);
+        let sync_thread = std::thread::spawn(move || -> Result<()> {
+            for idx in 0..16u32 {
+                sync_engine.put(
+                    format!("sync-{idx:02}").as_bytes(),
+                    format!("sync-val-{idx:02}").as_bytes(),
+                )?;
+            }
+
+            Ok(())
+        });
+
+        let mut writers = tokio::task::JoinSet::new();
+        for writer in 0..16u32 {
+            let engine = Arc::clone(&engine);
+            writers.spawn(async move {
+                for idx in 0..4u32 {
+                    engine
+                        .put_async(
+                            format!("async-{writer:02}-{idx:02}").as_bytes(),
+                            vec![writer as u8; 256].as_slice(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            });
+        }
+
+        while let Some(result) = writers.join_next().await {
+            result.unwrap();
+        }
+        sync_thread.join().unwrap().unwrap();
+        engine.close_async().await.unwrap();
+        drop(engine);
+
+        let reopened = open(&directory.path().join("db"));
+        for idx in 0..16u32 {
+            assert_eq!(
+                reopened
+                    .get(format!("sync-{idx:02}").as_bytes())
+                    .unwrap()
+                    .as_deref(),
+                Some(format!("sync-val-{idx:02}").as_bytes())
+            );
+        }
+        for writer in 0..16u32 {
+            assert_eq!(
+                reopened
+                    .get(format!("async-{writer:02}-03").as_bytes())
+                    .unwrap(),
+                Some(Bytes::from(vec![writer as u8; 256]))
+            );
+        }
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn v8_native_async_cancelled_point_put_finishes_via_owned_task_and_close_drains() {
+        let directory = tempfile::tempdir().unwrap();
+        let Some(engine) = open_v8_pitr_engine(directory.path(), true).unwrap() else {
+            return;
+        };
+        let pause = NativeWritePause::new(NativeWriteStage::Admitted);
+        *engine.inner.native_write_pause.lock() = Some(Arc::clone(&pause));
+
+        let writer_engine = Arc::clone(&engine);
+        let writer = tokio::spawn(async move {
+            writer_engine
+                .put_async(b"v8-cancelled", b"owned-value")
+                .await
+        });
+        pause.reached.notified().await;
+        assert_eq!(engine.get(b"v8-cancelled").unwrap(), None);
+
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+
+        let close_engine = Arc::clone(&engine);
+        let close = tokio::spawn(async move { close_engine.close_async().await });
+        until(|| engine.inner.lifecycle.ensure_open().is_err()).await;
+        assert!(!close.is_finished());
+
+        pause.release.notify_one();
+        close.await.unwrap().unwrap();
+        assert_eq!(
+            engine.get(b"v8-cancelled").unwrap().as_deref(),
+            Some(b"owned-value".as_slice())
+        );
+        drop(engine);
+
+        let reopened = open(&directory.path().join("db"));
+        assert_eq!(
+            reopened.get(b"v8-cancelled").unwrap().as_deref(),
+            Some(b"owned-value".as_slice())
+        );
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn v8_native_async_point_put_suspends_pending_while_driver_sync_paused_and_frees_executor_and_blocking_slots()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let Some(engine) = open_v8_pitr_engine(directory.path(), true).unwrap() else {
+            return;
+        };
+        let memtable = engine.inner.state.load().memtable.clone();
+        assert!(memtable.supports_v8_native_async_point_put());
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        memtable.set_v8_before_driver_sync_for_test(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        }));
+
+        let writer_engine = Arc::clone(&engine);
+        let writer = tokio::spawn(async move {
+            writer_engine
+                .put_async(b"pending-key", b"pending-val")
+                .await
+        });
+
+        until(|| memtable.v8_registered_async_durability_waiters_for_test() == 1).await;
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("segment driver should reach fdatasync hook");
+        assert!(!writer.is_finished());
+        assert_eq!(engine.get(b"pending-key").unwrap(), None);
+
+        let blocked_slots = engine.inner.blocking.hold_all_slots_for_test();
+        let independent = tokio::spawn(async { 42usize });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), independent)
+                .await
+                .expect("Tokio executor must remain responsive while Put is Pending")
+                .unwrap(),
+            42
+        );
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("Pending Put must complete after fdatasync resumes with blocking slots held")
+            .unwrap()
+            .unwrap();
+        drop(blocked_slots);
+
+        assert_eq!(
+            engine.get(b"pending-key").unwrap().as_deref(),
+            Some(b"pending-val".as_slice())
+        );
+        engine.close_async().await.unwrap();
+        drop(engine);
+
+        let reopened = open(&directory.path().join("db"));
+        assert_eq!(
+            reopened.get(b"pending-key").unwrap().as_deref(),
+            Some(b"pending-val".as_slice())
+        );
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn v8_native_async_point_put_preserves_segment_driver_and_native_path_across_pitr_rotation()
+     {
+        use crate::{
+            pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions},
+            tests::harness::is_io_uring_unavailable_error,
+            wal::v8::leader::with_v8_segment_driver_for_test,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let engine = match with_v8_segment_driver_for_test(|| -> Result<Option<Arc<KvEngine>>> {
+            let engine =
+                match KvEngine::open_with_wal_io_mode(&database, options(), WalIoMode::Parallel) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+            engine.enable_pitr(PitrOptions {
+                repository: repository.clone(),
+                config: PersistedPitrConfig {
+                    archive_interval: Duration::from_millis(50),
+                    max_segment_bytes: 4 * 1024 * 1024,
+                    max_unarchived_bytes: 16 * 1024 * 1024,
+                    max_source_spool_bytes: 64 * 1024 * 1024,
+                },
+                runtime: PitrRuntimeOptions::default(),
+            })?;
+
+            Ok(Some(engine))
+        })
+        .unwrap()
+        {
+            Some(engine) => engine,
+            None => return,
+        };
+
+        let initial_memtable = engine.inner.state.load().memtable.clone();
+        assert!(initial_memtable.supports_v8_native_async_point_put());
+
+        for idx in 0..8u32 {
+            engine
+                .put_async(
+                    format!("rot-k-{idx:02}").as_bytes(),
+                    format!("rot-v-{idx:02}").as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+
+        until(|| {
+            let current = engine.inner.state.load().memtable.clone();
+            !Arc::ptr_eq(&current, &initial_memtable)
+        })
+        .await;
+
+        let rotated_memtable = engine.inner.state.load().memtable.clone();
+        assert!(
+            rotated_memtable.supports_v8_native_async_point_put(),
+            "rotated successor segment must retain the V8 segment durability driver"
+        );
+
+        let pause = NativeWritePause::new(NativeWriteStage::Admitted);
+        *engine.inner.native_write_pause.lock() = Some(Arc::clone(&pause));
+
+        let writer_engine = Arc::clone(&engine);
+        let writer = tokio::spawn(async move {
+            writer_engine
+                .put_async(b"rot-successor-key", b"rot-successor-val")
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), pause.reached.notified())
+            .await
+            .expect("rotated successor Put must take the native async path");
+
+        let blocked_slots = engine.inner.blocking.hold_all_slots_for_test();
+        pause.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("rotated successor native Put must finish with blocking slots held")
+            .unwrap()
+            .unwrap();
+        drop(blocked_slots);
+
+        engine.close_async().await.unwrap();
+        drop(engine);
+
+        let reopened = open(&database);
+        for idx in 0..8u32 {
+            assert_eq!(
+                reopened
+                    .get(format!("rot-k-{idx:02}").as_bytes())
+                    .unwrap()
+                    .as_deref(),
+                Some(format!("rot-v-{idx:02}").as_bytes())
+            );
+        }
+        assert_eq!(
+            reopened.get(b"rot-successor-key").unwrap().as_deref(),
+            Some(b"rot-successor-val".as_slice())
+        );
+        reopened.close_async().await.unwrap();
     }
 }

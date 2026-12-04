@@ -3264,6 +3264,11 @@ impl WalV8ParallelCoordinator {
     }
 
     #[cfg(test)]
+    pub(crate) fn registered_async_durability_waiters_for_test(&self) -> usize {
+        self.inner.state.lock().async_waiters.len()
+    }
+
+    #[cfg(test)]
     pub(crate) fn force_wake_durability_followers_for_test(&self) {
         let mut state = DurabilityStateGuard::new(self.inner.state.lock());
         notify_terminal_followers(&self.inner, &mut state, true);

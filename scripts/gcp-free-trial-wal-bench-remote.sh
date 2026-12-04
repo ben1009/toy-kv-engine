@@ -46,7 +46,7 @@ if (( ${#WRITERS[@]} == 0 )); then
 fi
 declare -A SEEN_WRITERS=()
 for writer in "${WRITERS[@]}"; do
-    if [[ ! "$writer" =~ ^(1|2|4|8|16)$ ]]; then
+    if [[ ! "$writer" =~ ^(1|2|4|8|16|64)$ ]]; then
         echo "unsupported writer count: $writer" >&2
         exit 64
     fi
@@ -74,6 +74,7 @@ if [[ "$SUITE" != "batch64" && "$SUITE" != "rfc026-full" \
      && "$SUITE" != "v7-v8-ready-target-final" \
      && "$SUITE" != "v8-d2-qualification" \
      && "$SUITE" != "v8-equal-throughput" \
+     && "$SUITE" != "v8-a25-async-point-screening" \
      && "$SUITE" != "v8-point-ack-d1" \
      && "$SUITE" != "v8-dedicated-durability-driver" ]]; then
     echo "unsupported benchmark suite: $SUITE" >&2
@@ -190,6 +191,12 @@ if [[ "$SUITE" == "v8-equal-throughput" ]] \
     echo "v8-equal-throughput requires c4-standard-16-lssd, writers 8,16, and 100000 operations" >&2
     exit 64
 fi
+if [[ "$SUITE" == "v8-a25-async-point-screening" ]] \
+    && { [[ "$NUM" != "100000" ]] || [[ "$MACHINE_TYPE" != "c4-standard-16-lssd" ]] \
+        || [[ "$WRITERS_CSV" != "1,16,64" ]]; }; then
+    echo "v8-a25-async-point-screening requires c4-standard-16-lssd, writers 1,16,64, and 100000 operations" >&2
+    exit 64
+fi
 if [[ "$SUITE" == "v8-point-resource-retirement" || "$SUITE" == "v8-point-resource-retirement-stage-a" ]] \
     && { [[ "$NUM" != "100000" ]] || [[ "$MACHINE_TYPE" != "c4-standard-16-lssd" ]] \
         || [[ "$WRITERS_CSV" != "8,16" ]]; }; then
@@ -233,10 +240,15 @@ elif [[ "$RUNNER_BUNDLE_SHA256" != "-" ]]; then
     echo "runner bundle SHA-256 is only valid for D3b" >&2
     exit 64
 fi
+if [[ "$SUITE" == "v8-a25-async-point-screening" && "$SOURCE_PATCH_SHA256" != "-" ]] \
+    && [[ ! "$SOURCE_PATCH_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "$SUITE source patch SHA-256 must be 64 lowercase hex characters" >&2
+    exit 64
+fi
 if [[ "$SUITE" != "commit-order-trace" && "$SUITE" != "v8-point-borrowed-input" \
-    && "$SUITE" != "v8-point-ack-d1" ]] \
+    && "$SUITE" != "v8-point-ack-d1" && "$SUITE" != "v8-a25-async-point-screening" ]] \
     && [[ "$SOURCE_PATCH_SHA256" != "-" ]]; then
-    echo "source patch SHA-256 is only valid for commit-order-trace and v8-point-borrowed-input" >&2
+    echo "source patch SHA-256 is only valid for commit-order-trace, v8-point-borrowed-input, v8-point-ack-d1, and v8-a25-async-point-screening" >&2
     exit 64
 fi
 if [[ "$SUITE" == "v8-point-borrowed-input" || "$SUITE" == "v8-point-ack-d1" ]]; then
@@ -446,6 +458,25 @@ ACTUAL_COMMIT="$(git -C "$REPO" rev-parse HEAD)"
 if [[ "$ACTUAL_COMMIT" != "$BENCH_COMMIT" ]]; then
     echo "checked out $ACTUAL_COMMIT instead of requested $BENCH_COMMIT" >&2
     exit 1
+fi
+if [[ "$BENCH_SUITE" == "v8-a25-async-point-screening" && "$BENCH_SOURCE_PATCH_SHA256" != "-" ]]; then
+    if [[ ! -r /tmp/source.patch ]]; then
+        echo "source patch was not uploaded" >&2
+        exit 1
+    fi
+    UPLOADED_PATCH_SHA256="$(sha256sum /tmp/source.patch | cut -d' ' -f1)"
+    if [[ "$UPLOADED_PATCH_SHA256" != "$BENCH_SOURCE_PATCH_SHA256" ]]; then
+        echo "uploaded source patch SHA-256 ($UPLOADED_PATCH_SHA256) differs from expected ($BENCH_SOURCE_PATCH_SHA256)" >&2
+        exit 1
+    fi
+    git -C "$REPO" apply /tmp/source.patch
+    APPLIED_PATCH_SHA256="$(git -C "$REPO" diff --no-ext-diff --no-textconv --full-index --binary -- kv-engine/ | sha256sum | cut -d' ' -f1)"
+    if [[ "$APPLIED_PATCH_SHA256" != "$BENCH_SOURCE_PATCH_SHA256" ]]; then
+        echo "applied source patch SHA-256 ($APPLIED_PATCH_SHA256) differs from expected ($BENCH_SOURCE_PATCH_SHA256)" >&2
+        exit 1
+    fi
+    cp /tmp/source.patch "$BENCH_RESULTS/source.patch"
+    printf '%s\n' "$BENCH_SOURCE_PATCH_SHA256" >"$BENCH_RESULTS/source-patch.sha256"
 fi
 if [[ ! -r /tmp/gcp_wal_matrix.py ]]; then
     echo "benchmark matrix module was not uploaded" >&2
@@ -666,7 +697,7 @@ if [[ "$BENCH_SUITE" == "v7-v8-point-preallocation" ]]; then
     exit $?
 fi
 
-if [[ "$BENCH_SUITE" == "v7-v8-ready-target-final" || "$BENCH_SUITE" == "v8-d2-qualification" || "$BENCH_SUITE" == "v8-equal-throughput" ]]; then
+if [[ "$BENCH_SUITE" == "v7-v8-ready-target-final" || "$BENCH_SUITE" == "v8-d2-qualification" || "$BENCH_SUITE" == "v8-equal-throughput" || "$BENCH_SUITE" == "v8-a25-async-point-screening" ]]; then
     if [[ ! -r /tmp/gcp-v8-point-progress-ring-runner.py ]]; then
         echo "V7/V8 qualification runner was not uploaded" >&2
         exit 1
