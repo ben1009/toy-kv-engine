@@ -377,9 +377,11 @@ the October 6 batch64 rerun. V8 was selected as the PITR default by maintainer
 decision and now defaults to Candidate Target8 per the
 [RFC 028 closeout](docs/wal/rfc-028-v8-candidate-target8-default-20261126.md). The
 [V7/V8 calibration report](docs/wal/benchmarks/rfc-026-v8-calibrated-states-20261103.md)
-records why the local SSD results do not establish parity. Dated benchmark
-reports describe their measured revisions; their format defaults and candidate
-decisions must be read with the [current adoption note](docs/wal/rfc-026-v8-default-20261103.md).
+records the storage-state limits of the earlier comparison. The
+[RFC 030 B9 qualification](docs/wal/benchmarks/rfc-030-v8-b9-final-qualification.md)
+kept V8 Worker as the default DATA backend and Adaptive as an explicit option.
+Medium-concurrency Point P99 remains a known gap after the
+[RFC 031 closeout](rfcs/031-v8-parallel-point-tail-latency.md).
 
 The current benchmark reports compare ToyKV with Fjall, RocksDB, Redb, and
 SurrealKV through `crud-bench` using roughly matched embedded adapter settings.
@@ -479,6 +481,9 @@ requires both p95 and p99 to pass, and allows at most 5% regression per metric.
 - [026: Composable WAL Prefix Digests (implemented; default for new PITR WALs)](rfcs/026-composable-wal-prefix-digest.md)
 - [RFC 027: V8 Point Progress Ring](rfcs/027-v8-point-progress-ring.md)
 - [RFC 028: V8 Dedicated Durability Driver](rfcs/028-v8-dedicated-durability-driver.md)
+- [RFC 029: V8 Solo Direct DATA](rfcs/029-v8-solo-direct-data.md)
+- [RFC 030: Adaptive V8 DATA Backend](rfcs/030-v8-adaptive-data-backend.md)
+- [RFC 031: V8 Parallel Point Tail Latency Optimization (closed)](rfcs/031-v8-parallel-point-tail-latency.md)
 
 ## License
 
