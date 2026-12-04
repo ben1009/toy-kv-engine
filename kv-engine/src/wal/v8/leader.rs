@@ -584,6 +584,8 @@ struct WalV8TestModeOverride {
 
 #[cfg(test)]
 thread_local! {
+    static AFTER_DURABLE_PUBLISH_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
     static WAL_V8_TEST_MODE_OVERRIDE: std::cell::Cell<Option<WalV8TestModeOverride>> = const {
         std::cell::Cell::new(None)
     };
@@ -11034,6 +11036,10 @@ impl WalV8ParallelWriter {
             self.io.progress.mark_durable(frontier_ticket_end);
             #[cfg(feature = "chaos-testing")]
             crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_durable_publish");
+            #[cfg(test)]
+            if let Some(hook) = AFTER_DURABLE_PUBLISH_FOR_TEST.with(|slot| slot.take()) {
+                hook();
+            }
             #[cfg(not(feature = "bench"))]
             let _ = self.retire_frontier_guards(first_ticket, frontier_ticket_end, false)?;
             #[cfg(feature = "bench")]
@@ -23485,6 +23491,150 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    fn with_accounted_resource_slot_writer(
+        run: impl FnOnce(&WalV8ParallelWriter) -> Result<()>,
+    ) -> Result<()> {
+        const SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("resource-slots.wal");
+        let installed = install_empty(&path, header())?;
+        match open_accounted_parallel_writer(
+            &path,
+            &installed,
+            SEGMENT_LIMIT,
+            2 * SEGMENT_LIMIT,
+            FRAME_LEN_U64,
+        ) {
+            Ok((writer, _owner)) => run(&writer),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn admit_resource_slot_batch<'a>(
+        writer: &WalV8ParallelWriter,
+        batch: &'a WalBatch,
+    ) -> Result<WalV8FrameJob<'a>> {
+        writer.admit_prepared_batch_with_guard(
+            writer.preflight_batch(batch, LIVE_WAL_V5_LIMITS)?,
+            batch.commit_ts,
+            batch.recorded_at,
+            None,
+        )
+    }
+
+    #[test]
+    fn resource_slots_hold_two_windows_during_real_durable_publication() -> Result<()> {
+        with_accounted_resource_slot_writer(|writer| {
+            let width = MAX_PARALLEL_INFLIGHT_TICKETS as u64;
+            for ticket in 0..width {
+                let data = batch(ticket + 1);
+                let job = admit_resource_slot_batch(writer, &data)?;
+                assert_eq!(job.assignment().segment_ticket, ticket);
+                job.finish()?;
+            }
+            let timeout = Duration::from_secs(10);
+            let deadline = Instant::now() + timeout;
+            while writer.coordinator.frontier_ready_prefix().len() < width as usize {
+                ensure!(
+                    Instant::now() < deadline,
+                    "first resource window did not become ready"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            thread::scope(|scope| -> Result<()> {
+                let (published, publication_seen) = std::sync::mpsc::channel();
+                let (resume, resume_driver) = std::sync::mpsc::channel::<()>();
+                let driver = scope.spawn(move || {
+                    AFTER_DURABLE_PUBLISH_FOR_TEST.with(|slot| {
+                        slot.replace(Some(Box::new(move || {
+                            if published.send(()).is_ok() {
+                                resume_driver
+                                    .recv_timeout(timeout)
+                                    .expect("second resource window did not finish registering");
+                            }
+                        })));
+                    });
+                    writer.wait_durable(width - 1)
+                });
+                publication_seen.recv_timeout(timeout)?;
+                assert_eq!(writer.coordinator.durable_ticket_end(), width);
+                for ticket in width..2 * width {
+                    let data = batch(ticket + 1);
+                    let job = admit_resource_slot_batch(writer, &data)?;
+                    assert_eq!(job.assignment().segment_ticket, ticket);
+                    job.finish()?;
+                }
+                {
+                    let slots = writer.ticket_resources.lock();
+                    assert_eq!(slots.keys().count(), TICKET_RESOURCE_SLOT_COUNT);
+                    for ticket in 0..2 * width {
+                        let resources = slots
+                            .get(&ticket)
+                            .expect("both resource windows must be live");
+                        assert!(resources.guard.is_some());
+                        assert_eq!(resources.reservation.is_some(), ticket >= width);
+                    }
+                }
+                drop(resume);
+                driver.join().unwrap()?;
+                Ok(())
+            })?;
+
+            let slots = writer.ticket_resources.lock();
+            assert_eq!(slots.keys().count(), width as usize);
+            for ticket in width..2 * width {
+                assert!(slots.contains_key(&ticket));
+            }
+            drop(slots);
+            writer.wait_durable(2 * width - 1)?;
+            assert!(writer.ticket_resources.lock().is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn resource_slots_retire_a_real_prefix_across_wrap() -> Result<()> {
+        with_accounted_resource_slot_writer(|writer| {
+            let boundary = TICKET_RESOURCE_SLOT_COUNT as u64;
+            for ticket in 0..boundary - 4 {
+                let data = batch(ticket + 1);
+                admit_resource_slot_batch(writer, &data)?.finish()?;
+                writer.wait_durable(ticket)?;
+            }
+            for ticket in boundary - 4..boundary + 4 {
+                let data = batch(ticket + 1);
+                admit_resource_slot_batch(writer, &data)?.finish()?;
+            }
+            let data = batch(boundary + 5);
+            let later = admit_resource_slot_batch(writer, &data)?;
+            assert_eq!(later.assignment().segment_ticket, boundary + 4);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while writer.coordinator.frontier_ready_prefix().len() < 8 {
+                ensure!(
+                    Instant::now() < deadline,
+                    "cross-wrap prefix did not become ready"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            writer.wait_durable(boundary + 3)?;
+            assert_eq!(writer.coordinator.durable_ticket_end(), boundary + 4);
+            {
+                let slots = writer.ticket_resources.lock();
+                assert_eq!(slots.keys().copied().collect::<Vec<_>>(), [boundary + 4]);
+                let survivor = slots.get(&(boundary + 4)).unwrap();
+                assert!(survivor.reservation.is_some() && survivor.guard.is_none());
+            }
+            later.finish()?;
+            writer.wait_durable(boundary + 4)?;
+            assert!(writer.ticket_resources.lock().is_empty());
+            Ok(())
+        })
     }
 
     #[test]
