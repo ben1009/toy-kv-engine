@@ -7237,14 +7237,14 @@ snapshot = {
     },
 }
 print(json.dumps({
+    "workload": "wal_async_point",
     "params": {
-        "bench": "wal_async_point",
         "num": num,
         "threads": threads,
-        "tokio_threads": tokio_threads,
         "value_size": 1024,
         "wal_format_version": 8,
         "wal_io_mode": "parallel",
+        "v8_data_backend": "worker",
     },
     "result": {
         "ops": num,

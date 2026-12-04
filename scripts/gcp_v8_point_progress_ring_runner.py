@@ -2169,16 +2169,17 @@ def _validate_v8_a25_screening_record(record: dict[str, Any], row: dict[str, Any
     params = _require_object(record.get("params"), "benchmark parameters")
     expected_num = int(row["num"])
     expected_params = {
-        "bench": "wal_async_point",
         "num": expected_num,
         "threads": int(row["writer"]),
-        "tokio_threads": int(row["tokio_threads"]),
         "value_size": 1024,
         "wal_format_version": 8,
         "wal_io_mode": "parallel",
+        "v8_data_backend": "worker",
     }
-    if result.get("ops") != expected_num or any(
-        params.get(key) != value for key, value in expected_params.items()
+    if (
+        record.get("workload") != "wal_async_point"
+        or result.get("ops") != expected_num
+        or any(params.get(key) != value for key, value in expected_params.items())
     ):
         raise ValueError("benchmark parameters do not match the A2.5 screening plan")
 
