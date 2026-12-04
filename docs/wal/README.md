@@ -4,8 +4,12 @@ Ordinary V4 WALs and new PITR V8 WALs default to Parallel I/O by maintainer
 decision. Start with the [V8 default adoption note](rfc-026-v8-default-20261103.md)
 for selection, migration, capacity, and compatibility behavior. The
 [V4 adoption note](rfc-024-parallel-wal-default-20261005.md) covers ordinary WALs.
-The performance qualification matrices remain unqualified; default adoption
-is not a performance parity claim.
+[RFC 030 B9](benchmarks/rfc-030-v8-b9-final-qualification.md) records the final
+same-host V7 Parallel, V8 Worker, and V8 Adaptive comparison. Worker remains
+the default DATA backend. To select Adaptive on an eligible V8 Parallel WAL,
+build with `--features bench` and set `TOYKV_WAL_V8_DATA_BACKEND=adaptive`.
+Builds without `bench` use Worker regardless of this variable.
+Medium-concurrency Point P99 remains above V7 in B9.
 
 [RFC 025](../../rfcs/025-parallel-wal-embedded-frontiers.md) defines V7's
 embedded DATA/FRONTIER frames and single-sync durability protocol.
@@ -58,7 +62,22 @@ See the [notification rerun](benchmarks/rfc-026-v8-notification-rerun-20261102.m
 for the evidence and the [implementation plan](rfc-026-implementation-plan.md)
 for the current runtime.
 
-## Current Point experiment status
+## Parallel WAL performance closeout
+
+[RFC 031](../../rfcs/031-v8-parallel-point-tail-latency.md) closed after 129
+GCP runs. The Point2/4/8 P99 and Point8 CPU/Put goals were unmet, and T4–T6 were
+canceled. [T3 qualification](benchmarks/rfc-031-t3-inline-worker-completion.md)
+records the failed inline-completion P99 gate and the offline follow-up.
+
+### RFC 031 experiment reports
+
+- [T1 Point8 tail attribution](benchmarks/rfc-031-t1-point8-tail-attribution.md)
+- [T1.1 submission attribution](benchmarks/rfc-031-t11-point8-submission-attribution.md)
+- [T1.2 coalescing budget](benchmarks/rfc-031-t12-point8-coalescing-budget.md)
+- [T1.3 same-ticket attribution](benchmarks/rfc-031-t13-point8-ticket-attribution.md)
+- [T2 DATA completion progress](benchmarks/rfc-031-t2-data-completion-progress.md)
+
+### Retained profile
 
 `WalV8Profile` and `WalV8RequestedConfig::default()` now default to **Candidate
 Target8** (`Cursor` progress, `Direct` DATA completion, `Direct` FRONTIER with
@@ -86,17 +105,17 @@ The [V8 Worker Completion Cycle GCP A/B](benchmarks/v8-worker-completion-cycle-g
 found about three finished groups per Point8 completion cycle and 2.3 per
 Point16 cycle. The modeled reduction in GroupSlots mutex acquisitions exceeds
 30% for both workloads, so a separate Batch GroupPermit Retirement experiment
-is justified. The current A/B shows only small CPU/Put and throughput changes;
-the modeled lock reduction is not an observed performance gain.
+was motivated by those observations. The A/B measured only small CPU/Put and
+throughput changes. The modeled lock reduction was a separate estimate.
 
 ## RFC 027 qualification result
 
 The [V8 Point Progress Ring](../../rfcs/027-v8-point-progress-ring.md) proposed
 moving producer readiness to a bounded ring and having the elected driver apply
 queued completions in batches. Ring did not pass its Point8/Point16 throughput
-promotion gates. Cursor remains opt-in and is not the default: the latest
-qualification did not pass the throughput gate, and non-bench production-path
-qualification is still required. See the [Ring qualification](benchmarks/rfc-027-v8-point-progress-ring-gcp-20261121.md),
+promotion gates. Cursor initially remained opt-in after its early throughput
+qualification. Candidate Target8 later made Cursor the default as part of the
+[RFC 028 promotion](rfc-028-v8-candidate-target8-default-20261126.md). See the [Ring qualification](benchmarks/rfc-027-v8-point-progress-ring-gcp-20261121.md),
 [archived three-arm Cursor qualification](benchmarks/rfc-027-v8-point-progress-cursor-gcp-20261122.md),
 [Cursor direct-completion comparison](benchmarks/rfc-027-v8-cursor-direct-completion-gcp-20261122.md),
 [Cursor singleton-submission comparison](benchmarks/rfc-027-v8-cursor-singleton-submission-gcp-20261122.md),

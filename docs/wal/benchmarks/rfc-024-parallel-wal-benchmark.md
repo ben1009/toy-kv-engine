@@ -11,10 +11,19 @@ remains **UNQUALIFIED**.
 Current PITR defaults have since changed: new PITR WALs use V8 Parallel by
 maintainer decision, while ordinary WALs remain V4 Parallel. The
 [V8 adoption note](../rfc-026-v8-default-20261103.md) records the change and
-the still-unqualified performance matrix. The results below preserve the
+the format and compatibility policy. The results below preserve the
 V4/V7/V8 implementations and defaults measured in each report.
 
-## Current V8 evidence
+## Final V8 qualification
+
+[RFC 030 B9](rfc-030-v8-b9-final-qualification.md) compares V7 Parallel,
+V8 Worker, and V8 Adaptive on one host. Worker remains the default DATA
+backend and Adaptive is opt-in in builds with the `bench` feature. [RFC 031](../../../rfcs/031-v8-parallel-point-tail-latency.md)
+closed with the mid-concurrency Point tail-latency targets unmet.
+The [T3 report](rfc-031-t3-inline-worker-completion.md) records the inline
+completion intervention and offline analysis.
+
+## Earlier V8 evidence
 
 The [notification rerun](rfc-026-v8-notification-rerun-20261102.md) records
 separate notifications, one durability driver and the published cursor path.
@@ -32,7 +41,8 @@ Point16 and lost 0.81% at Point8. Both candidates were reverted.
 
 The [V8 Point Progress Ring proposal](../../../rfcs/027-v8-point-progress-ring.md)
 defines a coordination experiment with its own correctness, throughput and
-tail latency gates. F0 measurement is pending.
+tail latency gates. The [WAL index](../README.md) links the results and the later
+Candidate Target8 promotion.
 
 ## V4 Leader/Parallel direct comparisons
 

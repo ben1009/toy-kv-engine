@@ -1,6 +1,15 @@
 # RFC 030 — Adaptive V8 DATA Backend
 
-**Status**: Proposed
+**Status**: Implemented as an opt-in backend in builds with the `bench` feature
+
+## Qualification decision
+
+The [B9 final qualification](../docs/wal/benchmarks/rfc-030-v8-b9-final-qualification.md)
+retained Worker as the default and Adaptive as an explicit option. B9 used
+a 50 ms cooldown and a 64-Point streak. Adaptive improved Point1 and mixed
+throughput, while mixed Batch P99 regressed versus Worker.
+[RFC 031](031-v8-parallel-point-tail-latency.md) closed the subsequent
+V8 Worker tail-latency investigation without a production change.
 
 ## Motivation
 
