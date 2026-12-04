@@ -1,6 +1,6 @@
 # RFC 030 — Adaptive V8 DATA Backend
 
-**Status**: Implemented as an opt-in backend
+**Status**: Implemented as an opt-in backend in builds with the `bench` feature
 
 ## Qualification decision
 

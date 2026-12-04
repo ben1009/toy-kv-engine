@@ -18,8 +18,8 @@ coalescing and progress waits, so the trace cannot isolate driver handoff
 cost. The candidate is retained on the experiment branch.
 [T3 qualification and offline analysis](../docs/wal/benchmarks/rfc-031-t3-inline-worker-completion.md)
 
-V8 Worker remains the default and Adaptive remains opt-in. The production
-path retains the progress ring, single-flight activation, the 50 ms
+V8 Worker remains the default and Adaptive remains opt-in in builds with
+the `bench` feature. The production path retains the progress ring, single-flight activation, the 50 ms
 demotion cooldown, the 64-Point streak, dynamic 100/400 µs coalescing,
 ticket-prefix DATA submission, and the existing FRONTIER durability
 protocol. Medium-concurrency Point tail latency remains a known gap.

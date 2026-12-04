@@ -328,7 +328,8 @@ an older preference never downgrades V8. V5/V6 retain Leader I/O until migration
 and legacy unframed WALs remain buffered. See the
 [V8 adoption note](docs/wal/rfc-026-v8-default-20261103.md), including the existing
 V7/V8 PITR-disable limitation. The [B9 qualification](docs/wal/benchmarks/rfc-030-v8-b9-final-qualification.md)
-retains Worker as the default V8 DATA backend and Adaptive as opt-in.
+retains Worker as the default V8 DATA backend and Adaptive as opt-in in
+builds with the `bench` feature.
 [RFC 031](rfcs/031-v8-parallel-point-tail-latency.md) closed with the Point
 tail-latency targets unmet.
 V7/V8 embed DATA/FRONTIER frames with one WAL sync per durability advance.

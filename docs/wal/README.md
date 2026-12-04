@@ -6,8 +6,9 @@ for selection, migration, capacity, and compatibility behavior. The
 [V4 adoption note](rfc-024-parallel-wal-default-20261005.md) covers ordinary WALs.
 [RFC 030 B9](benchmarks/rfc-030-v8-b9-final-qualification.md) records the final
 same-host V7 Parallel, V8 Worker, and V8 Adaptive comparison. Worker remains
-the default DATA backend. Enable Adaptive explicitly with
-`TOYKV_WAL_V8_DATA_BACKEND=adaptive` on eligible V8 Parallel WALs.
+the default DATA backend. To select Adaptive on an eligible V8 Parallel WAL,
+build with `--features bench` and set `TOYKV_WAL_V8_DATA_BACKEND=adaptive`.
+Builds without `bench` use Worker regardless of this variable.
 Medium-concurrency Point P99 remains above V7 in B9.
 
 [RFC 025](../../rfcs/025-parallel-wal-embedded-frontiers.md) defines V7's

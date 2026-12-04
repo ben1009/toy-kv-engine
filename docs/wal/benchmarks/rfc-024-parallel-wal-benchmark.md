@@ -18,7 +18,7 @@ V4/V7/V8 implementations and defaults measured in each report.
 
 [RFC 030 B9](rfc-030-v8-b9-final-qualification.md) compares V7 Parallel,
 V8 Worker, and V8 Adaptive on one host. Worker remains the default DATA
-backend and Adaptive is opt-in. [RFC 031](../../../rfcs/031-v8-parallel-point-tail-latency.md)
+backend and Adaptive is opt-in in builds with the `bench` feature. [RFC 031](../../../rfcs/031-v8-parallel-point-tail-latency.md)
 closed with the mid-concurrency Point tail-latency targets unmet.
 The [T3 report](rfc-031-t3-inline-worker-completion.md) records the inline
 completion intervention and offline analysis.

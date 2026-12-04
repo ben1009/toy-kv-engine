@@ -379,7 +379,7 @@ decision and now defaults to Candidate Target8 per the
 [V7/V8 calibration report](docs/wal/benchmarks/rfc-026-v8-calibrated-states-20261103.md)
 records the storage-state limits of the earlier comparison. The
 [RFC 030 B9 qualification](docs/wal/benchmarks/rfc-030-v8-b9-final-qualification.md)
-kept V8 Worker as the default DATA backend and Adaptive as an explicit option.
+kept V8 Worker as the default DATA backend and Adaptive as an explicit option in builds with the `bench` feature.
 Medium-concurrency Point P99 remains a known gap after the
 [RFC 031 closeout](rfcs/031-v8-parallel-point-tail-latency.md).
 

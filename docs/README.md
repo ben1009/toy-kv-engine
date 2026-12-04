@@ -19,7 +19,8 @@ parallel WAL policy and its measured results. Ordinary WALs use V4 Parallel;
 new PITR WALs use V8 Parallel (defaulting to Candidate Target8 per the
 [RFC 028 closeout](wal/rfc-028-v8-candidate-target8-default-20261126.md)), with
 V6/V7 available as explicit compatibility preferences. V8 Worker remains the
-default DATA backend and Adaptive is opt-in. Dated reports describe their
+default DATA backend. Adaptive is opt-in in builds with the `bench` feature.
+Dated reports describe their
 measured revisions. See the [RFC 031 closeout](../rfcs/031-v8-parallel-point-tail-latency.md)
 for the final Point tail-latency decision.
 

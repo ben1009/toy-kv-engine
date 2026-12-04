@@ -31,8 +31,10 @@ the repository root examples, tests, benchmarks, and RFCs.
   BLAKE3 during producer encoding and a fixed-size ordered prefix link. V8
   Parallel normally uses `O_DIRECT`, with buffered worker I/O on filesystems
   that reject direct I/O. Both paths publish durability after the same single
-  WAL sync. V8 Worker remains the default DATA backend. Adaptive is opt-in
-  via `TOYKV_WAL_V8_DATA_BACKEND=adaptive` on eligible V8 Parallel WALs.
+  WAL sync. V8 Worker remains the default DATA backend. On eligible V8
+  Parallel WALs, build with `--features bench` and set
+  `TOYKV_WAL_V8_DATA_BACKEND=adaptive` to select Adaptive. Builds without
+  `bench` use Worker regardless of this variable.
   See the [final V7/V8 qualification](../docs/wal/benchmarks/rfc-030-v8-b9-final-qualification.md)
   and the [Point tail-latency closeout](../rfcs/031-v8-parallel-point-tail-latency.md).
 - `src/vlog/` contains value-separation storage, indexing, and GC.
