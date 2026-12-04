@@ -40764,7 +40764,55 @@ mod tests {
                         |diagnostics| !diagnostics.cursor_direct_completion_select_wake_enabled
                     )
             );
-            engine.put(BEFORE_ROTATION, VALUE)?;
+            const INLINE_SUCCESSOR: &[u8] = b"inline-successor-before-rotation";
+            let inline_enabled = cfg!(feature = "bench")
+                && std::env::var_os("TOYKV_BENCH_V8_INLINE_COMPLETION_PROGRESS").as_deref()
+                    == Some(std::ffi::OsStr::new("1"));
+            if inline_enabled {
+                #[cfg(feature = "bench")]
+                std::thread::scope(|scope| -> anyhow::Result<()> {
+                    use std::sync::mpsc;
+                    use std::time::{Duration, Instant};
+
+                    let timeout = Duration::from_secs(10);
+                    let (reserved, reservation_seen) = mpsc::channel();
+                    let (release, released) = mpsc::channel::<()>();
+                    let engine = &engine;
+                    let earlier = scope.spawn(move || {
+                        crate::wal::v8::leader::before_parallel_frontier_write_for_test(
+                            move || {
+                                if reserved.send(()).is_ok() {
+                                    let _ = released.recv();
+                                }
+                            },
+                        );
+                        engine.put(BEFORE_ROTATION, VALUE)
+                    });
+                    reservation_seen.recv_timeout(timeout)?;
+                    let successor = scope.spawn(|| engine.put(INLINE_SUCCESSOR, VALUE));
+                    let deadline = Instant::now() + timeout;
+                    let applied_inline = loop {
+                        let counts = first_memtable
+                            .benchmark_wal_io_diagnostics()
+                            .unwrap()
+                            .inline_completion;
+                        if counts.inline_applied_groups > 0 {
+                            break true;
+                        }
+                        if counts.inline_lock_fallbacks > 0 || Instant::now() >= deadline {
+                            break false;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    };
+                    drop(release);
+                    earlier.join().unwrap()?;
+                    successor.join().unwrap()?;
+                    anyhow::ensure!(applied_inline, "successor did not apply inline");
+                    Ok(())
+                })?;
+            } else {
+                engine.put(BEFORE_ROTATION, VALUE)?;
+            }
             #[cfg(feature = "bench")]
             if std::env::var_os("TOYKV_BENCH_V8_INLINE_COMPLETION_PROGRESS").as_deref()
                 == Some(std::ffi::OsStr::new("1"))
@@ -40840,6 +40888,9 @@ mod tests {
                     )
             );
             assert_eq!(reopened.get(BEFORE_ROTATION)?.as_deref(), Some(VALUE));
+            if inline_enabled {
+                assert_eq!(reopened.get(INLINE_SUCCESSOR)?.as_deref(), Some(VALUE));
+            }
             assert_eq!(reopened.get(AFTER_ROTATION)?.as_deref(), Some(VALUE));
             reopened.close()?;
 

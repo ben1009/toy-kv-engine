@@ -534,6 +534,17 @@ thread_local! {
     };
 }
 
+#[cfg(all(test, feature = "bench"))]
+thread_local! {
+    static BEFORE_PARALLEL_FRONTIER_WRITE_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(all(test, feature = "bench"))]
+pub(crate) fn before_parallel_frontier_write_for_test(hook: impl FnOnce() + 'static) {
+    BEFORE_PARALLEL_FRONTIER_WRITE_FOR_TEST.with(|slot| slot.replace(Some(Box::new(hook))));
+}
+
 #[cfg(test)]
 pub(crate) fn with_v8_solo_direct_for_test<T>(run: impl FnOnce() -> T) -> T {
     struct Restore(Option<bool>);
@@ -10819,6 +10830,10 @@ impl WalV8ParallelWriter {
                 .swap(false, Ordering::AcqRel)
             {
                 return Err(anyhow::anyhow!("injected v8 FRONTIER write failure"));
+            }
+            #[cfg(all(test, feature = "bench"))]
+            if let Some(hook) = BEFORE_PARALLEL_FRONTIER_WRITE_FOR_TEST.with(|slot| slot.take()) {
+                hook();
             }
             write_aligned_once(
                 &self.frontier_file,

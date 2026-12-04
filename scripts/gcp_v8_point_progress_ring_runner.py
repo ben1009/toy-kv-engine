@@ -166,6 +166,8 @@ def _summary_fields(schedule: list[dict[str, Any]]) -> tuple[str, ...]:
         fields += ("progress_cursor_start", "progress_cursor_end")
     if any("cursor_direct_completion_enabled" in row for row in schedule):
         fields += ("cursor_direct_completion_start", "cursor_direct_completion_end")
+    if any("inline_completion_enabled" in row for row in schedule):
+        fields += ("inline_completion",)
     if any("cursor_direct_completion_wake_mode" in row for row in schedule):
         fields += (
             "cursor_direct_completion_select_wake_enabled_start",
@@ -240,6 +242,7 @@ def _environment(
     independent_ack_waiter_enabled: bool | None = None,
     cursor_direct_completion_wake_mode: str | None = None,
     coalescing_ready_target: int | None = None,
+    inline_completion_enabled: bool | None = None,
 ) -> dict[str, str]:
     # An allowlist makes the selected experiment switches the only inherited variables.
     if progress_ring_enabled is not progress_cursor_enabled:
@@ -259,6 +262,10 @@ def _environment(
         environment["TOYKV_BENCH_V8_CURSOR_DIRECT_COMPLETION"] = (
             "1" if cursor_direct_completion_enabled else "0"
         )
+    if inline_completion_enabled is not None:
+        if inline_completion_enabled and not (progress_cursor_enabled and cursor_direct_completion_enabled):
+            raise ValueError("inline completion requires Cursor direct completion")
+        environment["TOYKV_BENCH_V8_INLINE_COMPLETION_PROGRESS"] = "1" if inline_completion_enabled else "0"
     if cursor_direct_completion_wake_mode is not None:
         if cursor_direct_completion_wake_mode not in ("token", "select"):
             raise ValueError("direct-completion wake mode must be token or select")
@@ -431,6 +438,7 @@ def _expected_environment_text(
     independent_ack_waiter_enabled: bool | None = None,
     cursor_direct_completion_wake_mode: str | None = None,
     coalescing_ready_target: int | None = None,
+    inline_completion_enabled: bool | None = None,
 ) -> str:
     if progress_ring_enabled and not progress_cursor_enabled:
         # Historical F0.5 archives used the now-retired mode 1. Keep their
@@ -453,6 +461,7 @@ def _expected_environment_text(
             independent_ack_waiter_enabled=independent_ack_waiter_enabled,
             cursor_direct_completion_wake_mode=cursor_direct_completion_wake_mode,
             coalescing_ready_target=coalescing_ready_target,
+            inline_completion_enabled=inline_completion_enabled,
         ).items()
         if key not in ("PATH", "HOME", "TMPDIR", "LC_ALL")
     }
@@ -642,6 +651,26 @@ def _validate_record(record: dict[str, Any], row: dict[str, Any]) -> dict[str, A
         metrics["cursor_direct_completion_end"] = pipeline["wal_io_end"][
             "cursor_direct_completion_enabled"
         ]
+    if "inline_completion_enabled" in row:
+        counters = {
+            key: pipeline["wal_io_end"]["inline_completion"][key] -
+            pipeline["wal_io_start"]["inline_completion"][key]
+            for key in ("inline_attempts", "inline_applied_groups", "inline_applied_tickets",
+                        "inline_lock_fallbacks", "inline_ineligible_fallbacks")
+        }
+        attempts = counters["inline_attempts"]
+        groups = counters["inline_applied_groups"]
+        tickets = counters["inline_applied_tickets"]
+        if (
+            any(count < 0 for count in counters.values())
+            or attempts != groups + counters["inline_lock_fallbacks"] + counters["inline_ineligible_fallbacks"]
+            or not groups <= tickets
+            or bool(attempts) != row["inline_completion_enabled"]
+            or (row["inline_completion_enabled"] and (groups == 0 or tickets == 0))
+            or (not row["inline_completion_enabled"] and tickets != 0)
+        ):
+            raise ValueError("inline completion counters differ from the planned arm")
+        metrics["inline_completion"] = counters
     if "cursor_direct_completion_wake_mode" in row:
         metrics["cursor_direct_completion_select_wake_enabled_start"] = pipeline["wal_io_start"][
             "cursor_direct_completion_select_wake_enabled"
@@ -1137,6 +1166,7 @@ def _run_one(
                 str(row["cursor_direct_completion_wake_mode"])
                 if candidate_mode == "completion-wake" else None
             ),
+            inline_completion_enabled=row.get("inline_completion_enabled"),
             coalescing_ready_target=(
                 row["coalescing_ready_target"]
                 if candidate_mode in (
@@ -1180,6 +1210,7 @@ def _run_one(
                 str(row["cursor_direct_completion_wake_mode"])
                 if candidate_mode == "completion-wake" else None
             ),
+            inline_completion_enabled=row.get("inline_completion_enabled"),
             coalescing_ready_target=(
                 row["coalescing_ready_target"]
                 if candidate_mode in (
@@ -3625,6 +3656,13 @@ RETIRED_CANDIDATE_MODES = frozenset({
 })
 
 
+def _inline_completion_schedule(schedule: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {**row, "inline_completion_enabled": bool(row["cursor_direct_completion_enabled"])}
+        for row in schedule
+    ]
+
+
 def run_suite(args: argparse.Namespace) -> int:
     candidate_mode = getattr(args, "candidate_mode", "cursor")
     if candidate_mode in RETIRED_CANDIDATE_MODES:
@@ -3814,6 +3852,11 @@ def run_suite(args: argparse.Namespace) -> int:
         )
     else:
         raise ValueError("unsupported Cursor candidate mode")
+    if getattr(args, "inline_completion", False):
+        if candidate_mode != "direct-completion":
+            raise ValueError("--inline-completion requires --candidate-mode direct-completion")
+        plan["inline_completion"] = True
+        schedule = _inline_completion_schedule(schedule)
     (results_dir / "benchmark-plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     (results_dir / "commit.txt").write_text(args.commit + "\n", encoding="utf-8")
     (results_dir / "write-perf.sha256").write_text(args.binary_sha256 + "\n", encoding="utf-8")
@@ -4216,6 +4259,9 @@ def verify_direct_completion_results_directory(results: Path) -> dict[str, Any]:
             commit=commit,
             binary_sha256=binary_sha,
         )
+        if plan.get("inline_completion") is True:
+            expected_plan["inline_completion"] = True
+            schedule = _inline_completion_schedule(schedule)
         if plan != expected_plan:
             errors.append("benchmark plan differs from the fixed direct-completion suite")
         if (
@@ -4278,6 +4324,7 @@ def verify_direct_completion_results_directory(results: Path) -> dict[str, Any]:
                 errors.append(f"{run_id} metadata identity differs from the schedule")
             expected_environment = _expected_environment_text(
                 True, True, False, bool(row["cursor_direct_completion_enabled"]),
+                inline_completion_enabled=row.get("inline_completion_enabled"),
             )
             environment_path = run_dir / "environment.txt"
             if not environment_path.is_file() or environment_path.read_text(encoding="utf-8") != expected_environment:
@@ -4894,6 +4941,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "v8-equal-throughput",
         ),
         default="cursor",
+    )
+    parser.add_argument(
+        "--inline-completion", action="store_true",
+        help="enable inline Worker progress in the direct-completion arm and verify that it applied completions",
     )
     return parser.parse_args(argv)
 

@@ -1150,6 +1150,39 @@ class PointProgressRingQualificationTests(unittest.TestCase):
             self.assertFalse(verification["verified"])
             self.assertTrue(any("metadata" in error or "matrix" in error for error in verification["errors"]))
 
+    def test_direct_completion_inline_opt_in_requires_observed_applies(self) -> None:
+        runner = progress_ring_runner
+        schedule = runner._inline_completion_schedule(
+            build_cursor_direct_completion_schedule(POINT_PROGRESS_RING_WRITERS)
+        )
+        direct = next(row for row in schedule if row["arm"] == "cursor_direct")
+        relay = next(row for row in schedule if row["arm"] == "cursor_relay")
+        for row, value in ((direct, "1"), (relay, "0")):
+            environment = runner._environment(
+                True, True, False, row["cursor_direct_completion_enabled"],
+                inline_completion_enabled=row["inline_completion_enabled"],
+            )
+            self.assertEqual(environment["TOYKV_BENCH_V8_INLINE_COMPLETION_PROGRESS"], value)
+            recorded = runner._expected_environment_text(
+                True, True, False, row["cursor_direct_completion_enabled"],
+                inline_completion_enabled=row["inline_completion_enabled"],
+            )
+            self.assertIn(f"TOYKV_BENCH_V8_INLINE_COMPLETION_PROGRESS={value}\n", recorded)
+
+        raw = self._raw_record(direct)
+        pipeline = raw["result"]["wal_pipeline"]
+        counts = dict(inline_attempts=0, inline_applied_groups=0, inline_applied_tickets=0,
+                      inline_lock_fallbacks=0, inline_ineligible_fallbacks=0)
+        pipeline["wal_io_start"]["inline_completion"] = counts
+        pipeline["wal_io_end"]["inline_completion"] = counts.copy()
+        with self.assertRaisesRegex(ValueError, "inline completion counters"):
+            runner._validate_record(raw, direct)
+        pipeline["wal_io_end"]["inline_completion"].update(
+            inline_attempts=4, inline_applied_groups=1, inline_applied_tickets=2,
+            inline_lock_fallbacks=1, inline_ineligible_fallbacks=2,
+        )
+        self.assertEqual(runner._validate_record(raw, direct)["inline_completion"]["inline_applied_tickets"], 2)
+
     def test_cursor_direct_completion_wake_fixture_verifies_token_select_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             results = self._make_fixture(Path(temporary), completion_wake=True)

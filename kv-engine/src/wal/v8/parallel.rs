@@ -140,7 +140,10 @@ impl WalV8WorkerCompletionHandle {
             inner.inline_lock_fallbacks.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         };
-        if state.poisoned
+        // Bound both the digest fold and ready cursor scan under the Worker-held lock.
+        const INLINE_MAX_RETAINED_TICKETS: usize = 16;
+        if state.tickets.len() > INLINE_MAX_RETAINED_TICKETS
+            || state.poisoned
             || state.closed
             || !state.durability_driver_active
             || state.ready_cursor.is_none()
