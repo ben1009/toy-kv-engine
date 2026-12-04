@@ -8279,12 +8279,13 @@ impl WalV8FrameJob<'_> {
             .admitted
             .take()
             .context("v8 producer job lost its admitted batch")?;
+        let single_frame_point = admitted.can_encode_point_single_frame();
         let merge_digest_and_frames_ready = self.coordinator.progress_ring_enabled()
             && self.coordinator.progress_cursor_enabled()
-            && admitted.can_encode_point_single_frame();
+            && single_frame_point;
         // The selector is injectable in unit tests. Production only enables it
         // through the bench-only OnceLock above.
-        let direct_point = direct_point_enabled && admitted.can_encode_point_single_frame();
+        let direct_point = direct_point_enabled && single_frame_point;
         let mut early_buffer = if direct_point {
             Some(WalV8DataBuffer(
                 self.data_buffer
@@ -8378,6 +8379,9 @@ impl WalV8FrameJob<'_> {
         }
         let data_len = if direct_point {
             encoded.frame_buffer_bytes()
+        } else if single_frame_point {
+            // The DATA allocation was just zeroed by initialize().
+            encoded.encode_zeroed_point_frame_into(data_buffer.as_mut_slice())?
         } else {
             encoded.encode_data_frames_into(data_buffer.as_mut_slice())?
         };

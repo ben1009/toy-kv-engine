@@ -675,7 +675,21 @@ impl<G: WalV8AdmissionGuard> EncodedWalV8Batch<G> {
     /// The output is separately owned so a runtime can publish frame readiness
     /// and digest readiness as independent coordinator events.
     pub(crate) fn encode_data_frames_into(&mut self, output: &mut [u8]) -> Result<usize> {
-        let result = self.encode_data_frames(output);
+        self.encode_data_frames_into_with_initialization::<true>(output)
+    }
+
+    /// Materialize a single-frame Point into a freshly initialized DATA buffer.
+    pub(crate) fn encode_zeroed_point_frame_into(&mut self, output: &mut [u8]) -> Result<usize> {
+        debug_assert_eq!(self.frame_buffer_bytes, codec::WAL_V8_FRAME_LEN);
+        debug_assert!(output.iter().all(|&byte| byte == 0));
+        self.encode_data_frames_into_with_initialization::<false>(output)
+    }
+
+    fn encode_data_frames_into_with_initialization<const CLEAR_OUTPUT: bool>(
+        &mut self,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        let result = self.encode_data_frames::<CLEAR_OUTPUT>(output);
         if result.is_err() {
             self.admission_guard.poison();
         }
@@ -683,7 +697,7 @@ impl<G: WalV8AdmissionGuard> EncodedWalV8Batch<G> {
         result
     }
 
-    fn encode_data_frames(&self, output: &mut [u8]) -> Result<usize> {
+    fn encode_data_frames<const CLEAR_OUTPUT: bool>(&self, output: &mut [u8]) -> Result<usize> {
         ensure!(
             matches!(&self.storage, EncodedWalV8BatchStorage::Logical(_)),
             "direct DATA frame is already materialized"
@@ -732,7 +746,7 @@ impl<G: WalV8AdmissionGuard> EncodedWalV8Batch<G> {
             let output_end = output_start
                 .checked_add(codec::WAL_V8_FRAME_LEN)
                 .context("v8 DATA frame output end overflows")?;
-            codec::encode_data_fragment_frame_into(
+            codec::encode_data_fragment_frame_into::<CLEAR_OUTPUT>(
                 self.assignment.physical_header_digest,
                 self.assignment.initial_prefix_digest,
                 frame_offset,
@@ -987,7 +1001,7 @@ mod tests {
             secs: 123,
             nanos: 456,
         };
-        let mut cases = [0_usize, 1024, 3900]
+        let mut cases = [0_usize, 64, 256, 1024, 3072, 3900]
             .into_iter()
             .map(|value_len| {
                 let mut value = vec![0x5a; value_len + 1];
@@ -1070,12 +1084,18 @@ mod tests {
             let mut normal = reference
                 .admit_with_metadata(batch.commit_ts, batch.recorded_at, &publisher)?
                 .encode()?;
-            let mut expected = vec![0; codec::WAL_V8_FRAME_LEN];
+            let mut expected = vec![0xa5; codec::WAL_V8_FRAME_LEN];
             assert_eq!(
                 normal.encode_data_frames_into(&mut expected)?,
                 expected.len(),
                 "unexpected encoded length for {case_name}"
             );
+            let mut zeroed = [0; codec::WAL_V8_FRAME_LEN];
+            assert_eq!(
+                normal.encode_zeroed_point_frame_into(&mut zeroed)?,
+                zeroed.len()
+            );
+            assert_eq!(zeroed.as_slice(), expected.as_slice(), "{case_name}");
             assert_eq!(
                 direct.digest_ready()?,
                 normal.digest_ready()?,

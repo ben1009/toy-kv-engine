@@ -447,7 +447,7 @@ fn encode_frame(
     body: &[u8],
 ) -> Result<[u8; WAL_V8_FRAME_LEN]> {
     let mut output = [0_u8; WAL_V8_FRAME_LEN];
-    encode_frame_into(
+    encode_frame_into::<true, _>(
         kind,
         physical_header_digest,
         initial_prefix_digest,
@@ -467,7 +467,7 @@ fn encode_frame(
 /// Encode a complete frame directly into a caller-owned aligned frame buffer.
 /// The body closure fills only the advertised body bytes; remaining frame bytes
 /// are zero padding and are included in the frame CRC.
-fn encode_frame_into<F>(
+fn encode_frame_into<const CLEAR_OUTPUT: bool, F>(
     kind: WalV8FrameKind,
     physical_header_digest: [u8; 32],
     initial_prefix_digest: digest::WalV8Digest,
@@ -487,7 +487,9 @@ where
     );
     let body_len_u32 = u32::try_from(body_len)?;
 
-    output.fill(0);
+    if CLEAR_OUTPUT {
+        output.fill(0);
+    }
     output[..8].copy_from_slice(&WAL_V8_FRAME_MAGIC);
     output[8..10].copy_from_slice(&WAL_V8_FRAME_VERSION.to_be_bytes());
     output[10..12].copy_from_slice(&kind.to_wire().to_be_bytes());
@@ -525,8 +527,9 @@ pub(crate) fn encode_data_frame(
 }
 
 /// Encode a DATA fragment directly into its final frame, avoiding temporary
-/// fragment-body and full-frame allocations.
-pub(crate) fn encode_data_fragment_frame_into(
+/// fragment-body and full-frame allocations. With `CLEAR_OUTPUT` false,
+/// the caller must supply a fully zeroed frame.
+pub(crate) fn encode_data_fragment_frame_into<const CLEAR_OUTPUT: bool>(
     physical_header_digest: [u8; 32],
     initial_prefix_digest: digest::WalV8Digest,
     frame_offset: u64,
@@ -539,7 +542,7 @@ pub(crate) fn encode_data_fragment_frame_into(
         .checked_add(payload.len())
         .context("v8 DATA fragment body length overflows")?;
 
-    encode_frame_into(
+    encode_frame_into::<CLEAR_OUTPUT, _>(
         WalV8FrameKind::Data,
         physical_header_digest,
         initial_prefix_digest,
