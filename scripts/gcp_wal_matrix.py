@@ -154,6 +154,42 @@ V8_EQUAL_THROUGHPUT_CASES = (
     (8, "point", 20_000),
     (16, "point", 28_000),
 )
+V8_A25_SCREENING_CONCURRENCY = (1, 16, 64)
+V8_A25_SCREENING_TOKIO_THREADS = 4
+V8_A25_SCREENING_REPETITIONS = 3
+V8_A25_SCREENING_NUM = 100_000
+V8_A25_SCREENING_ARMS = (
+    "arm_a_blocking_batch",
+    "arm_b_blocking_point_caller",
+    "arm_c_blocking_point_segment",
+    "arm_d_native_async_point",
+)
+V8_A25_SCREENING_ORDERS = (
+    (
+        "arm_a_blocking_batch",
+        "arm_b_blocking_point_caller",
+        "arm_c_blocking_point_segment",
+        "arm_d_native_async_point",
+    ),
+    (
+        "arm_b_blocking_point_caller",
+        "arm_c_blocking_point_segment",
+        "arm_d_native_async_point",
+        "arm_a_blocking_batch",
+    ),
+    (
+        "arm_c_blocking_point_segment",
+        "arm_d_native_async_point",
+        "arm_a_blocking_batch",
+        "arm_b_blocking_point_caller",
+    ),
+    (
+        "arm_d_native_async_point",
+        "arm_a_blocking_batch",
+        "arm_b_blocking_point_caller",
+        "arm_c_blocking_point_segment",
+    ),
+)
 POINT_PROGRESS_PLAN_SCHEMA_V1 = 1
 POINT_PROGRESS_PLAN_SCHEMA_V2 = 2
 POINT_PROGRESS_PLAN_SCHEMA_V3 = 3
@@ -1074,6 +1110,84 @@ def build_v8_equal_throughput_schedule() -> list[dict[str, object]]:
                     "frontier_mode": "buffered" if is_legacy else "direct",
                 })
     return schedule
+
+
+def build_v8_a25_async_point_screening_schedule() -> list[dict[str, object]]:
+    """Build the 36-run A2.5 A/B/C/D async point screening schedule."""
+    schedule: list[dict[str, object]] = []
+    for repetition in range(1, V8_A25_SCREENING_REPETITIONS + 1):
+        concurrency_order = (
+            V8_A25_SCREENING_CONCURRENCY[repetition % len(V8_A25_SCREENING_CONCURRENCY):]
+            + V8_A25_SCREENING_CONCURRENCY[:repetition % len(V8_A25_SCREENING_CONCURRENCY)]
+        )
+        for concurrency_idx, concurrency in enumerate(concurrency_order):
+            arm_order = V8_A25_SCREENING_ORDERS[
+                (repetition - 1 + concurrency_idx) % len(V8_A25_SCREENING_ORDERS)
+            ]
+            for arm in arm_order:
+                segment_driver = arm in (
+                    "arm_c_blocking_point_segment",
+                    "arm_d_native_async_point",
+                )
+                blocking_point = arm in (
+                    "arm_b_blocking_point_caller",
+                    "arm_c_blocking_point_segment",
+                )
+                schedule.append({
+                    "run_index": len(schedule) + 1,
+                    "writer": concurrency,
+                    "workload": f"async_point_c{concurrency}",
+                    "repetition": repetition,
+                    "arm": arm,
+                    "bench": "wal_async_point",
+                    "tokio_threads": V8_A25_SCREENING_TOKIO_THREADS,
+                    "batch_entries": 1,
+                    "batch_size": None,
+                    "num": V8_A25_SCREENING_NUM,
+                    "sample_every": 10,
+                    "format_version": 8,
+                    "v8_profile": "candidate",
+                    "segment_durability_driver_enabled": segment_driver,
+                    "async_point_mode": "blocking_point" if blocking_point else "default",
+                })
+    return schedule
+
+
+def build_v8_a25_async_point_screening_plan(
+    *, machine_type: str, machine_spec: Mapping[str, int], commit: str,
+    binary_sha256: str | None = None,
+) -> dict[str, object]:
+    schedule = build_v8_a25_async_point_screening_schedule()
+    return {
+        "plan_schema_version": 1,
+        "suite": "v8-a25-async-point-screening",
+        "writers": list(V8_A25_SCREENING_CONCURRENCY),
+        "tokio_threads": V8_A25_SCREENING_TOKIO_THREADS,
+        "workloads": [
+            {
+                "writer": concurrency,
+                "name": f"async_point_c{concurrency}",
+                "bench": "wal_async_point",
+                "num": V8_A25_SCREENING_NUM,
+                "latency_sample_every": 10,
+            }
+            for concurrency in V8_A25_SCREENING_CONCURRENCY
+        ],
+        "arms": list(V8_A25_SCREENING_ARMS),
+        "repetitions_per_cell": V8_A25_SCREENING_REPETITIONS,
+        "arm_orders": [list(order) for order in V8_A25_SCREENING_ORDERS],
+        "runs_planned": len(schedule),
+        "score_runs_planned": len(schedule),
+        "counterbalanced": True,
+        "machine_type": machine_type,
+        "vcpus": int(machine_spec["vcpus"]),
+        "local_ssd_count": int(machine_spec["ssd_count"]),
+        "local_ssd_total_gib": int(machine_spec["ssd_gib"]),
+        "value_bytes": 1024,
+        "compaction": "none",
+        "commit": commit,
+        "binary_sha256": binary_sha256,
+    }
 
 
 def build_v8_equal_throughput_plan(

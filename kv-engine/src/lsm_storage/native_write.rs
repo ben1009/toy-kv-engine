@@ -136,6 +136,8 @@ impl LsmStorageInner {
                 let inner = Arc::clone(self);
                 if blocking_point_mode {
                     let (key, value) = extract_inline_point_put_entry(&entries)?;
+                    #[cfg(feature = "bench")]
+                    self.write_profile.record_async_point_blocking_point();
                     return self
                         .blocking
                         .run_result(move || {
@@ -144,6 +146,10 @@ impl LsmStorageInner {
                             inner.put_admitted(&key, &value)
                         })
                         .await;
+                }
+                #[cfg(feature = "bench")]
+                if origin == NativeWriteOrigin::PointPut {
+                    self.write_profile.record_async_point_blocking_batch();
                 }
                 return self
                     .blocking
@@ -401,6 +407,8 @@ impl LsmStorageInner {
             // PITR uses this hook to start/check active-segment maintenance after
             // every write. Ordinary WALs only need a freeze check at the size threshold.
             if native_v8_point_put {
+                #[cfg(feature = "bench")]
+                self.write_profile.record_async_point_native();
                 return self.try_queue_pitr_maintenance_after_write();
             }
             if memtable.uses_pitr_batch_wal()

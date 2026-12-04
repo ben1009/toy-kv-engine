@@ -7173,6 +7173,34 @@ print('[hotpath] diagnostic report follows')
             self.assertEqual(rows[-1]["workload"], "batch64")
             self.assertEqual(rows[-1]["batch_size"], "64")
 
+    def test_v8_a25_async_point_screening_schedule_and_plan(self) -> None:
+        from gcp_wal_matrix import (
+            V8_A25_SCREENING_ARMS,
+            V8_A25_SCREENING_CONCURRENCY,
+            build_v8_a25_async_point_screening_plan,
+            build_v8_a25_async_point_screening_schedule,
+        )
+
+        schedule = build_v8_a25_async_point_screening_schedule()
+        self.assertEqual(len(schedule), 36)
+        self.assertEqual(
+            {row["writer"] for row in schedule},
+            set(V8_A25_SCREENING_CONCURRENCY),
+        )
+        self.assertEqual(
+            {row["arm"] for row in schedule},
+            set(V8_A25_SCREENING_ARMS),
+        )
+        self.assertTrue(all(row["tokio_threads"] == 4 for row in schedule))
+        self.assertTrue(all(row["num"] == 100_000 for row in schedule))
+        plan = build_v8_a25_async_point_screening_plan(
+            machine_type="c4-standard-16-lssd",
+            machine_spec={"vcpus": 16, "ssd_count": 2, "ssd_gib": 750},
+            commit="0" * 40,
+        )
+        self.assertEqual(plan["runs_planned"], 36)
+        self.assertEqual(plan["tokio_threads"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

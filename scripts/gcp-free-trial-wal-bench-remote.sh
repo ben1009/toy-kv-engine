@@ -74,6 +74,7 @@ if [[ "$SUITE" != "batch64" && "$SUITE" != "rfc026-full" \
      && "$SUITE" != "v7-v8-ready-target-final" \
      && "$SUITE" != "v8-d2-qualification" \
      && "$SUITE" != "v8-equal-throughput" \
+     && "$SUITE" != "v8-a25-async-point-screening" \
      && "$SUITE" != "v8-point-ack-d1" \
      && "$SUITE" != "v8-dedicated-durability-driver" ]]; then
     echo "unsupported benchmark suite: $SUITE" >&2
@@ -188,6 +189,12 @@ if [[ "$SUITE" == "v8-equal-throughput" ]] \
     && { [[ "$NUM" != "100000" ]] || [[ "$MACHINE_TYPE" != "c4-standard-16-lssd" ]] \
         || [[ "$WRITERS_CSV" != "8,16" ]]; }; then
     echo "v8-equal-throughput requires c4-standard-16-lssd, writers 8,16, and 100000 operations" >&2
+    exit 64
+fi
+if [[ "$SUITE" == "v8-a25-async-point-screening" ]] \
+    && { [[ "$NUM" != "100000" ]] || [[ "$MACHINE_TYPE" != "c4-standard-16-lssd" ]] \
+        || [[ "$WRITERS_CSV" != "1,16,64" ]]; }; then
+    echo "v8-a25-async-point-screening requires c4-standard-16-lssd, writers 1,16,64, and 100000 operations" >&2
     exit 64
 fi
 if [[ "$SUITE" == "v8-point-resource-retirement" || "$SUITE" == "v8-point-resource-retirement-stage-a" ]] \
@@ -666,7 +673,7 @@ if [[ "$BENCH_SUITE" == "v7-v8-point-preallocation" ]]; then
     exit $?
 fi
 
-if [[ "$BENCH_SUITE" == "v7-v8-ready-target-final" || "$BENCH_SUITE" == "v8-d2-qualification" || "$BENCH_SUITE" == "v8-equal-throughput" ]]; then
+if [[ "$BENCH_SUITE" == "v7-v8-ready-target-final" || "$BENCH_SUITE" == "v8-d2-qualification" || "$BENCH_SUITE" == "v8-equal-throughput" || "$BENCH_SUITE" == "v8-a25-async-point-screening" ]]; then
     if [[ ! -r /tmp/gcp-v8-point-progress-ring-runner.py ]]; then
         echo "V7/V8 qualification runner was not uploaded" >&2
         exit 1

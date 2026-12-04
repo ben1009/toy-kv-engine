@@ -10107,6 +10107,18 @@ impl KvEngine {
     }
 
     #[cfg(feature = "bench")]
+    pub fn reset_blocking_executor_stats(&self) {
+        self.inner.blocking.reset_benchmark_stats();
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn benchmark_blocking_executor_stats(
+        &self,
+    ) -> crate::blocking_executor::BlockingExecutorStats {
+        self.inner.blocking.benchmark_stats()
+    }
+
+    #[cfg(feature = "bench")]
     /// Discard warmup measurements while preserving the active sampling settings.
     pub fn reset_write_profile_measurements(&self) {
         self.inner.write_profile.reset_measurements();

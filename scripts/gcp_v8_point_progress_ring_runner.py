@@ -50,6 +50,11 @@ from gcp_wal_matrix import (
     V7_V8_READY_TARGET_FINAL_NUM,
     V7_V8_READY_TARGET_FINAL_REPETITIONS,
     V7_V8_READY_TARGET_FINAL_WRITERS,
+    V8_A25_SCREENING_ARMS,
+    V8_A25_SCREENING_CONCURRENCY,
+    V8_A25_SCREENING_TOKIO_THREADS,
+    build_v8_a25_async_point_screening_plan,
+    build_v8_a25_async_point_screening_schedule,
     POINT_RESOURCE_RETIREMENT_NUM,
     POINT_RESOURCE_RETIREMENT_WRITERS,
     build_cursor_direct_completion_plan,
@@ -403,6 +408,34 @@ def _v8_d2_qualification_environment(row: dict[str, Any]) -> dict[str, str]:
         "TOYKV_BENCH_V8_PROGRESS_COUNTERS": "0",
         "TOYKV_BENCH_V8_CURSOR_SINGLETON_SUBMISSION": "0",
     }
+
+
+def _v8_a25_screening_environment(row: dict[str, Any]) -> dict[str, str]:
+    base_env = {
+        "PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+        "HOME": os.environ.get("HOME", "/home/bench"),
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+        "LC_ALL": "C",
+    }
+    env = {
+        **base_env,
+        "TOYKV_WAL_V8_PROFILE": "candidate",
+        "TOYKV_BENCH_V8_SEGMENT_DURABILITY_DRIVER": (
+            "1" if row["segment_durability_driver_enabled"] else "0"
+        ),
+    }
+    if row["async_point_mode"] == "blocking_point":
+        env["TOYKV_BENCH_V8_ASYNC_POINT_MODE"] = "blocking_point"
+    return env
+
+
+def _v8_a25_screening_environment_text(row: dict[str, Any]) -> str:
+    env = _v8_a25_screening_environment(row)
+    controlled = {
+        key: value for key, value in env.items()
+        if key not in ("PATH", "HOME", "TMPDIR", "LC_ALL")
+    }
+    return "".join(f"{key}={value}\n" for key, value in sorted(controlled.items()))
 
 
 def _v8_d2_qualification_environment_text(row: dict[str, Any]) -> str:
@@ -1072,7 +1105,13 @@ def _run_one(
         "--value-size", "1024", "--target-sst-size", "2147483648", "--compaction", "none",
         "--output", "json", "--path", str(db_root / name),
     ]
-    if row["workload"] == "point":
+    if row["bench"] == "wal_async_point":
+        command.extend((
+            "--tokio-threads", str(row["tokio_threads"]),
+            "--latency-sample-every", str(row["sample_every"]),
+            "--wal-sync-diagnostics",
+        ))
+    elif row["workload"] == "point":
         command.extend(("--latency-sample-every", str(row["sample_every"])))
         if row.get("offered_rate_ops_per_sec") is not None:
             command.extend((
@@ -1081,6 +1120,7 @@ def _run_one(
             ))
     else:
         command.extend(("--wal-batch-size", str(row["batch_entries"])))
+    a25_screening_suite = candidate_mode == "v8-a25-async-point-screening"
     preallocation_suite = candidate_mode == "v7-v8-point-preallocation"
     ready_target_final_suite = candidate_mode == "v7-v8-ready-target-final"
     equal_throughput_suite = candidate_mode == "v8-equal-throughput"
@@ -1101,6 +1141,8 @@ def _run_one(
         ) else None
     )
     environment = (
+        _v8_a25_screening_environment(row)
+        if a25_screening_suite else
         _v8_d2_qualification_environment(row)
         if d2_qualification_suite else
         _v7_v8_ready_target_final_environment(row)
@@ -1148,6 +1190,7 @@ def _run_one(
     )
     (run_dir / "command.sh").write_text(shlex.join(command) + "\n", encoding="utf-8")
     (run_dir / "environment.txt").write_text(
+        _v8_a25_screening_environment_text(row) if a25_screening_suite else
         _v8_d2_qualification_environment_text(row) if d2_qualification_suite else
         _v7_v8_ready_target_final_environment_text(row) if ready_target_final_suite else
         _point_preallocation_environment_text(row) if preallocation_suite else _expected_environment_text(
@@ -2102,6 +2145,66 @@ def _validate_equal_throughput_record(record: dict[str, Any], row: dict[str, Any
         "median_coalescing_wait_ns": median(coalesce_ns) if coalesce_ns else None,
     })
     return metrics
+
+
+def _v8_a25_screening_summary(rows: list[dict[str, Any]], planned: int) -> dict[str, Any]:
+    schedule = build_v8_a25_async_point_screening_schedule()
+    return {
+        "suite": "v8-a25-async-point-screening",
+        "complete": len(rows) == planned == len(schedule) and all(
+            row.get("exit_code") == 0 for row in rows
+        ),
+        "runs_started": len(rows),
+        "runs_completed": sum(row.get("exit_code") == 0 for row in rows),
+        "runs_planned": planned,
+        "writers": list(V8_A25_SCREENING_CONCURRENCY),
+        "tokio_threads": V8_A25_SCREENING_TOKIO_THREADS,
+        "arms": list(V8_A25_SCREENING_ARMS),
+        "results": rows,
+    }
+
+
+def verify_v8_a25_async_point_screening_results_directory(results: Path) -> dict[str, Any]:
+    """Verify the 36-run A2.5 A/B/C/D screening archive before cleanup."""
+    errors: list[str] = []
+    try:
+        summary = json.loads((results / "summary.json").read_text(encoding="utf-8"))
+        remote_exit = json.loads((results / "remote-exit.json").read_text(encoding="utf-8"))
+        plan = json.loads((results / "benchmark-plan.json").read_text(encoding="utf-8"))
+        commit = (results / "commit.txt").read_text(encoding="utf-8").strip()
+        binary_sha = (results / "write-perf.sha256").read_text(encoding="utf-8").strip()
+        schedule = build_v8_a25_async_point_screening_schedule()
+        expected_plan = build_v8_a25_async_point_screening_plan(
+            machine_type="c4-standard-16-lssd",
+            machine_spec={"vcpus": 16, "ssd_count": 2, "ssd_gib": 750},
+            commit=commit,
+            binary_sha256=binary_sha,
+        )
+        if plan != expected_plan:
+            errors.append("benchmark plan differs from the fixed A2.5 screening suite")
+        if (
+            summary.get("suite") != "v8-a25-async-point-screening"
+            or summary.get("source_commit") != commit
+            or summary.get("binary_sha256") != binary_sha
+            or summary.get("complete") is not True
+            or summary.get("runs_started") != len(schedule)
+            or summary.get("runs_attempted") != len(schedule)
+            or summary.get("runs_completed") != len(schedule)
+            or summary.get("runs_planned") != len(schedule)
+        ):
+            errors.append("summary identity or 36-run completion counts are invalid")
+        if (
+            remote_exit.get("failed") is not False
+            or remote_exit.get("runs_started") != len(schedule)
+        ):
+            errors.append("remote-exit.json indicates incomplete or failed runs")
+        for row in schedule:
+            run_dir = results / _run_id(row)
+            if not (run_dir / "result.json").is_file() or not (run_dir / "run-metadata.json").is_file():
+                errors.append(f"missing result/metadata in {run_dir.name}")
+    except (OSError, json.JSONDecodeError, ValueError) as error:
+        errors.append(str(error))
+    return {"valid": not errors, "errors": errors}
 
 
 def _v8_equal_throughput_summary(rows: list[dict[str, Any]], planned: int) -> dict[str, Any]:
@@ -3784,6 +3887,16 @@ def run_suite(args: argparse.Namespace) -> int:
         )
         schedule_filename = "v8-d2-qualification-schedule.tsv"
         summarize = lambda rows, _writers, planned: _v8_d2_qualification_summary(rows, planned)
+    elif candidate_mode == "v8-a25-async-point-screening":
+        schedule = build_v8_a25_async_point_screening_schedule()
+        plan = build_v8_a25_async_point_screening_plan(
+            machine_type=args.machine_type,
+            machine_spec={"vcpus": 16, "ssd_count": args.ssd_count, "ssd_gib": args.ssd_gib},
+            commit=args.commit,
+            binary_sha256=args.binary_sha256,
+        )
+        schedule_filename = "v8-a25-async-point-screening-schedule.tsv"
+        summarize = lambda rows, _writers, planned: _v8_a25_screening_summary(rows, planned)
     elif candidate_mode == "v8-equal-throughput":
         schedule = build_v8_equal_throughput_schedule()
         plan = build_v8_equal_throughput_plan(
@@ -4892,6 +5005,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "v7-v8-ready-target-final",
             "v8-d2-qualification",
             "v8-equal-throughput",
+            "v8-a25-async-point-screening",
         ),
         default="cursor",
     )

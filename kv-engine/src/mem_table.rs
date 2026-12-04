@@ -111,6 +111,12 @@ pub struct WriteProfile {
     pub native_preparation_wait_ns: AtomicU64,
     /// Count of native preparation permit waits recorded.
     pub native_preparation_wait_count: AtomicU64,
+    /// Count of `put_async` calls routed to blocking batch fallback.
+    pub async_point_blocking_batch_count: AtomicU64,
+    /// Count of `put_async` calls routed to blocking Point Put (`blocking_point`).
+    pub async_point_blocking_point_count: AtomicU64,
+    /// Count of `put_async` calls routed to native V8 async Point Put.
+    pub async_point_native_count: AtomicU64,
     /// Time in MVCC `write_batch_wal_only`, including internal-key encoding and WAL append.
     pub mvcc_wal_only_ns: AtomicU64,
     /// Time in `Wal::put_batch` / `Wal::put_key_batch`.
@@ -1333,6 +1339,9 @@ impl WriteProfile {
         self.batch_build_ns.store(0, o);
         self.native_preparation_wait_ns.store(0, o);
         self.native_preparation_wait_count.store(0, o);
+        self.async_point_blocking_batch_count.store(0, o);
+        self.async_point_blocking_point_count.store(0, o);
+        self.async_point_native_count.store(0, o);
         self.mvcc_wal_only_ns.store(0, o);
         self.wal_write_ns.store(0, o);
         self.wal_validate_ns.store(0, o);
@@ -1477,6 +1486,9 @@ impl WriteProfile {
             batch_build_ns: self.batch_build_ns.load(o),
             native_preparation_wait_ns: self.native_preparation_wait_ns.load(o),
             native_preparation_wait_count: self.native_preparation_wait_count.load(o),
+            async_point_blocking_batch_count: self.async_point_blocking_batch_count.load(o),
+            async_point_blocking_point_count: self.async_point_blocking_point_count.load(o),
+            async_point_native_count: self.async_point_native_count.load(o),
             mvcc_wal_only_ns: self.mvcc_wal_only_ns.load(o),
             wal_write_ns: self.wal_write_ns.load(o),
             wal_validate_ns: self.wal_validate_ns.load(o),
@@ -2230,6 +2242,24 @@ impl WriteProfile {
     }
 
     #[cfg(feature = "bench")]
+    pub(crate) fn record_async_point_blocking_batch(&self) {
+        self.async_point_blocking_batch_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_async_point_blocking_point(&self) {
+        self.async_point_blocking_point_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_async_point_native(&self) {
+        self.async_point_native_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
     pub(crate) fn record_mvcc_wal_only_ns(&self, nanos: u64) {
         self.mvcc_wal_only_ns
             .fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
@@ -2665,6 +2695,9 @@ pub struct WriteProfileSnapshot {
     pub batch_build_ns: u64,
     pub native_preparation_wait_ns: u64,
     pub native_preparation_wait_count: u64,
+    pub async_point_blocking_batch_count: u64,
+    pub async_point_blocking_point_count: u64,
+    pub async_point_native_count: u64,
     pub mvcc_wal_only_ns: u64,
     pub wal_write_ns: u64,
     pub wal_validate_ns: u64,
@@ -2769,6 +2802,15 @@ impl WriteProfileSnapshot {
             native_preparation_wait_count: self
                 .native_preparation_wait_count
                 .saturating_sub(before.native_preparation_wait_count),
+            async_point_blocking_batch_count: self
+                .async_point_blocking_batch_count
+                .saturating_sub(before.async_point_blocking_batch_count),
+            async_point_blocking_point_count: self
+                .async_point_blocking_point_count
+                .saturating_sub(before.async_point_blocking_point_count),
+            async_point_native_count: self
+                .async_point_native_count
+                .saturating_sub(before.async_point_native_count),
             mvcc_wal_only_ns: self
                 .mvcc_wal_only_ns
                 .saturating_sub(before.mvcc_wal_only_ns),
