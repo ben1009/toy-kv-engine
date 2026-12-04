@@ -725,6 +725,16 @@ impl WalV7OpenLock {
     }
 }
 
+impl Drop for WalV7OpenLock {
+    fn drop(&mut self) {
+        // Release the OS lock explicitly before closing the descriptor. On
+        // Unix, `flock(2)` attaches to the open file description, so a
+        // concurrent `fork()` before `exec()` in another thread can keep the
+        // lock held past `close()` unless `LOCK_UN` is issued first.
+        let _ = self._file.unlock();
+    }
+}
+
 impl ManifestRecoveryState<'_> {
     /// Replay a single manifest record, updating the recovery state.
     fn replay_manifest_record(&mut self, record: ManifestRecord) -> Result<()> {
@@ -41892,6 +41902,21 @@ mod tests {
             assert_eq!(reopened.get(key)?.as_deref(), Some(val.as_slice()));
         }
         reopened.close()?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn wal_v7_open_lock_drop_unlocks_shared_open_file_description() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let lock = super::WalV7OpenLock::acquire(directory.path())?;
+        // Simulate a concurrent fork() before exec() retaining a duplicate
+        // descriptor for the same open file description.
+        let duplicated_fd = lock._file.try_clone()?;
+        drop(lock);
+        let reacquired = super::WalV7OpenLock::acquire(directory.path())?;
+        drop(duplicated_fd);
+        drop(reacquired);
 
         Ok(())
     }

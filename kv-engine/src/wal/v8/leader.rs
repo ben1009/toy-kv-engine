@@ -264,10 +264,18 @@ pub(crate) struct WalV8LeaderWriter {
     profile: arc_swap::ArcSwapOption<crate::mem_table::WriteProfile>,
 }
 
+#[cfg(test)]
+type WalV8DriverTestHook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
 /// Shared v8 writer path for concurrent producers. Admission and DATA writes
 /// can overlap across callers; this mutex protects only the one-at-a-time
 /// FRONTIER write and sync cycle.
 pub(crate) struct WalV8ParallelWriter {
+    segment_driver_enabled: bool,
+    #[cfg(test)]
+    before_driver_progress_wait: WalV8DriverTestHook,
+    #[cfg(test)]
+    before_driver_sync: WalV8DriverTestHook,
     frontier_file: File,
     sync_file: File,
     header: WalV8Header,
@@ -298,6 +306,114 @@ pub(crate) struct WalV8ParallelWriter {
     point_buffer_preallocations_in_flight: Arc<AtomicUsize>,
     #[cfg(feature = "bench")]
     profile: arc_swap::ArcSwapOption<crate::mem_table::WriteProfile>,
+}
+
+/// Holds the thread owner outside the shared writer to avoid an Arc cycle.
+pub(crate) struct WalV8ParallelOwner {
+    writer: Arc<WalV8ParallelWriter>,
+    driver: Mutex<Option<thread::JoinHandle<Result<()>>>>,
+    driver_thread: Option<thread::ThreadId>,
+}
+
+impl WalV8ParallelOwner {
+    pub(crate) fn open(writer: WalV8ParallelWriter) -> Result<Self> {
+        #[cfg(feature = "bench")]
+        let segment_owned = std::env::var_os("TOYKV_BENCH_V8_SEGMENT_DURABILITY_DRIVER")
+            .is_some_and(|value| value == "1");
+        #[cfg(not(feature = "bench"))]
+        let segment_owned = false;
+        Self::with_driver_mode(writer, segment_owned)
+    }
+
+    pub(crate) fn with_driver_mode(
+        mut writer: WalV8ParallelWriter,
+        segment_owned: bool,
+    ) -> Result<Self> {
+        if segment_owned {
+            ensure!(
+                matches!(writer.io.data_backend, WalV8DataBackend::Worker { .. }),
+                "segment-owned v8 durability requires the Worker DATA backend"
+            );
+            ensure!(
+                writer.coordinator.progress_ring_enabled(),
+                "segment-owned v8 durability requires the progress ring"
+            );
+            writer.segment_driver_enabled = true;
+            writer.coordinator.enable_segment_driver();
+        }
+        let writer = Arc::new(writer);
+        let driver = if segment_owned {
+            let owner = Arc::clone(&writer);
+            Some(
+                thread::Builder::new()
+                    .name("wal-v8-durability".into())
+                    .spawn(move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            owner.run_segment_durability_driver()
+                        }))
+                        .unwrap_or_else(|_| {
+                            Err(anyhow::anyhow!("v8 segment durability driver panicked"))
+                        });
+                        if result.is_err() {
+                            owner.coordinator.poison();
+                            owner.coordinator.wake_segment_driver_waiters();
+                        }
+                        result
+                    })?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            writer,
+            driver_thread: driver.as_ref().map(|handle| handle.thread().id()),
+            driver: Mutex::new(driver),
+        })
+    }
+
+    /// Fence admission, let the driver drain every admitted ticket, then join.
+    pub(crate) fn close_segment_driver(&self) -> Result<()> {
+        if self.segment_driver_enabled {
+            ensure!(
+                self.driver_thread != Some(thread::current().id()),
+                "v8 segment durability driver cannot join itself"
+            );
+            self.coordinator.close();
+            let mut driver = self.driver.lock();
+            if let Some(handle) = driver.take() {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("v8 segment durability driver panicked"))??;
+            }
+            ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+        }
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for WalV8ParallelOwner {
+    type Target = WalV8ParallelWriter;
+
+    fn deref(&self) -> &Self::Target {
+        &self.writer
+    }
+}
+
+impl Drop for WalV8ParallelOwner {
+    fn drop(&mut self) {
+        if self.driver.get_mut().is_some() {
+            self.coordinator.close();
+            // An unfinished frame job can outlive this owner. Explicit close
+            // drains with producers still alive. Owner loss must fail-stop
+            // rather than wait indefinitely for work that may never arrive.
+            if self.coordinator.durable_ticket_end() < self.coordinator.next_ticket() {
+                self.coordinator.poison();
+            }
+            if let Err(error) = self.close_segment_driver() {
+                log::warn!("v8 segment durability driver stopped during drop: {error:#}");
+            }
+        }
+    }
 }
 
 struct WalV8TicketResources {
@@ -8451,11 +8567,13 @@ impl WalV8FrameJob<'_> {
                 std::collections::btree_map::Entry::Occupied(mut occupied) => {
                     let entry = occupied.get_mut();
                     if entry.guard.is_some() {
+                        drop(ticket_resources);
                         self.coordinator.poison();
                         anyhow::bail!("v8 Parallel ticket already owns a producer guard");
                     }
                     if reservation.is_some() {
                         if entry.reservation.is_some() {
+                            drop(ticket_resources);
                             self.coordinator.poison();
                             anyhow::bail!("v8 Parallel ticket already owns a resource reservation");
                         }
@@ -8833,7 +8951,7 @@ impl WalV8LeaderWriter {
         )
     }
 
-    fn into_parallel_with_worker_file_and_progress_mode(
+    pub(crate) fn into_parallel_with_worker_file_and_progress_mode(
         self,
         worker_file: File,
         progress_mode: WalV8ProgressMode,
@@ -9111,6 +9229,11 @@ impl WalV8LeaderWriter {
         }
 
         Ok(WalV8ParallelWriter {
+            segment_driver_enabled: false,
+            #[cfg(test)]
+            before_driver_progress_wait: Mutex::new(None),
+            #[cfg(test)]
+            before_driver_sync: Mutex::new(None),
             frontier_file,
             sync_file: self.sync_file,
             header: self.header,
@@ -9746,6 +9869,11 @@ impl WalV8ParallelWriter {
         self.io.data_backend.finish_close_parallel_backend();
     }
 
+    #[cfg(test)]
+    pub(crate) fn coordinator_for_test(&self) -> &WalV8ParallelCoordinator {
+        &self.coordinator
+    }
+
     #[cfg(feature = "bench")]
     pub(crate) fn benchmark_adaptive_solo_state(&self) -> Option<(bool, bool)> {
         let WalV8DataBackend::Adaptive(adaptive) = &self.io.data_backend else {
@@ -9823,6 +9951,7 @@ impl WalV8ParallelWriter {
     pub(crate) fn io_diagnostics(&self) -> WalIoDiagnostics {
         let mut diagnostics = self.io_diagnostics;
         diagnostics.sliding_extent_preparation = self.io.extent_preparation_diagnostics();
+        diagnostics.dedicated_durability_driver_enabled = self.segment_driver_enabled;
         diagnostics.progress_ring_enabled = self.coordinator.progress_ring_enabled();
         diagnostics.progress_cursor_enabled = self.coordinator.progress_cursor_enabled();
         diagnostics.coalesce_ready_target = self.io.coalesce_ready_target.target_count();
@@ -10332,6 +10461,7 @@ impl WalV8ParallelWriter {
                     std::collections::btree_map::Entry::Occupied(mut occupied) => {
                         let entry = occupied.get_mut();
                         if entry.reservation.is_some() {
+                            drop(ticket_resources);
                             self.coordinator.poison();
                             anyhow::bail!("v8 Parallel ticket already owns a resource reservation");
                         }
@@ -10460,6 +10590,17 @@ impl WalV8ParallelWriter {
         let ticket_end = ticket
             .checked_add(1)
             .context("v8 Parallel durable ticket end overflows")?;
+        if self.segment_driver_enabled {
+            return self.coordinator.wait_durable_without_driving(ticket_end);
+        }
+        self.drive_admitted_ticket_end(ticket_end, durability_context)
+    }
+
+    fn drive_admitted_ticket_end(
+        &self,
+        ticket_end: u64,
+        durability_context: WalV8DurabilityContext,
+    ) -> Result<()> {
         let Some(mut driver) = self.coordinator.acquire_durability_driver(ticket_end)? else {
             return Ok(());
         };
@@ -10469,6 +10610,19 @@ impl WalV8ParallelWriter {
         }
 
         result
+    }
+
+    fn run_segment_durability_driver(&self) -> Result<()> {
+        let WalV8DataBackend::Worker { generation, .. } = &self.io.data_backend else {
+            anyhow::bail!("segment-owned v8 durability requires the Worker DATA backend");
+        };
+        let context = WalV8DurabilityContext::Parallel {
+            generation: generation.load(Ordering::Acquire),
+        };
+        while let Some(ticket_end) = self.coordinator.segment_driver_work()? {
+            self.drive_admitted_ticket_end(ticket_end, context)?;
+        }
+        Ok(())
     }
 
     fn drive_frontier_through(
@@ -10706,8 +10860,15 @@ impl WalV8ParallelWriter {
                         anyhow::bail!("v8 Parallel WAL closed before the ticket became durable");
                     }
                 } else {
-                    if snapshot.closed {
+                    if snapshot.closed && !self.segment_driver_enabled {
                         anyhow::bail!("v8 Parallel WAL closed before the ticket became durable");
+                    }
+                    #[cfg(test)]
+                    {
+                        let hook = self.before_driver_progress_wait.lock().take();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
                     }
                     self.io.wait_for_progress(Duration::from_secs(1))?;
                     if self.coordinator.is_poisoned() {
@@ -10844,6 +11005,13 @@ impl WalV8ParallelWriter {
             let sync_started = Instant::now();
             #[cfg(feature = "bench")]
             let phase_sync_cpu_started = phase_sample_id.map(|_| digest::thread_cpu_time_ns());
+            #[cfg(test)]
+            {
+                let hook = self.before_driver_sync.lock().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             let sync_result = {
                 #[cfg(test)]
                 {
@@ -11174,6 +11342,12 @@ impl WalV8ParallelWriter {
                         followers_waiting_at_publish: publish_metrics.followers_waiting,
                     });
             }
+            if self.segment_driver_enabled {
+                // A candidate wakes Futures only after its frontier cycle
+                // has released the outer WAL locks and retired the resources.
+                drop(previous);
+                self.coordinator.wake_segment_driver_waiters();
+            }
             if frontier_ticket_end >= ticket_end {
                 ensure!(
                     !self.coordinator.is_poisoned(),
@@ -11499,6 +11673,14 @@ impl WalV8ParallelWriter {
     pub(crate) fn sync(&self) -> Result<()> {
         ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
         let ticket_end = self.coordinator.next_ticket();
+        if self.segment_driver_enabled {
+            self.coordinator.wait_durable_without_driving(ticket_end)?;
+            // Whole-WAL barriers also wait for the covering frontier cycle
+            // to finish post-publication retirement.
+            drop(self.frontier.lock());
+            ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+            return Ok(());
+        }
         if ticket_end == 0 || self.coordinator.durable_ticket_end() >= ticket_end {
             return Ok(());
         }
@@ -13382,6 +13564,23 @@ mod tests {
             installed,
             MAX_WAL_FILE_SIZE,
         )
+    }
+
+    fn open_segment_driver_writer(
+        path: &Path,
+        installed: &WalV8InstalledRecovery,
+    ) -> Result<WalV8ParallelOwner> {
+        let leader = open_writer(path, installed)?;
+        let worker_file = leader
+            .write_file
+            .try_clone()
+            .context("clone v8 WAL handle for segment-driver test")?;
+        let parallel = leader.into_parallel_with_worker_file_and_progress_mode(
+            worker_file,
+            WalV8ProgressMode::Cursor,
+        )?;
+
+        WalV8ParallelOwner::with_driver_mode(parallel, true)
     }
 
     #[cfg(feature = "bench")]
@@ -15586,6 +15785,321 @@ mod tests {
             assert_eq!(writer.io.submission.lock().next_ticket, u64::from(!poison));
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn segment_driver_makes_progress_after_every_waiter_cancels() -> Result<()> {
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Waker},
+        };
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("segment-driver-v8.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = open_segment_driver_writer(&path, &installed)?;
+        let first = batch(10);
+        let job = writer.admit_prepared_batch(
+            writer.preflight_batch(&first, LIVE_WAL_V5_LIMITS)?,
+            10,
+            first.recorded_at,
+        )?;
+        let mut one = writer.coordinator.wait_durable_async(1);
+        let mut two = writer.coordinator.wait_durable_async(1);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut one).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut two).poll(&mut cx).is_pending());
+        drop((one, two));
+        job.finish()?;
+
+        // Reading the published cursor never drives the frontier.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while writer.published_cursor().0 < 1 {
+            ensure!(
+                Instant::now() < deadline,
+                "segment driver did not publish durability"
+            );
+            thread::yield_now();
+        }
+        writer.close_segment_driver()?;
+        assert!(writer.ticket_resources.lock().is_empty());
+        assert!(writer.driver.lock().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn segment_driver_wakes_after_releasing_wal_locks() -> Result<()> {
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Poll, Wake, Waker},
+        };
+
+        struct PanicWake;
+        impl Wake for PanicWake {
+            fn wake(self: Arc<Self>) {
+                panic!("injected Waker panic");
+            }
+        }
+
+        struct LockProbe {
+            writer: Arc<WalV8ParallelWriter>,
+            result: mpsc::Sender<(thread::ThreadId, bool)>,
+        }
+
+        impl Wake for LockProbe {
+            fn wake(self: Arc<Self>) {
+                let unlocked = self.writer.frontier.try_lock().is_some()
+                    && self.writer.ticket_resources.try_lock().is_some();
+                let _ = self.result.send((thread::current().id(), unlocked));
+            }
+        }
+
+        for poison in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("segment-driver-wake-v8.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = open_segment_driver_writer(&path, &installed)?;
+            let first = batch(10);
+            let job = writer.admit_prepared_batch(
+                writer.preflight_batch(&first, LIVE_WAL_V5_LIMITS)?,
+                10,
+                first.recorded_at,
+            )?;
+            let (tx, rx) = mpsc::channel();
+            let waker = Waker::from(Arc::new(LockProbe {
+                writer: Arc::clone(&writer.writer),
+                result: tx,
+            }));
+            let mut cx = Context::from_waker(&waker);
+            let mut panicking_waiter = writer.coordinator.wait_durable_async(1);
+            let panic_waker = Waker::from(Arc::new(PanicWake));
+            assert!(
+                Pin::new(&mut panicking_waiter)
+                    .poll(&mut Context::from_waker(&panic_waker))
+                    .is_pending()
+            );
+            let mut waiter = writer.coordinator.wait_durable_async(1);
+            assert!(Pin::new(&mut waiter).poll(&mut cx).is_pending());
+
+            if poison {
+                let resources = writer.ticket_resources.lock();
+                writer.coordinator.poison();
+                // Any callback on the poisoning thread would run under
+                // this lock. Release it before checking the driver wake.
+                drop(resources);
+                drop(job);
+            } else {
+                job.finish()?;
+                writer.wait_durable(0)?;
+            }
+            let (wake_thread, unlocked) = rx.recv_timeout(Duration::from_secs(2))?;
+            assert_ne!(wake_thread, thread::current().id());
+            if !poison {
+                assert!(unlocked, "publish woke while a WAL lock was held");
+            }
+            let result = Pin::new(&mut waiter).poll(&mut cx);
+            assert!(matches!(
+                (poison, result),
+                (false, Poll::Ready(Ok(()))) | (true, Poll::Ready(Err(_)))
+            ));
+            if !poison {
+                let second = batch(20);
+                writer
+                    .admit_prepared_batch(
+                        writer.preflight_batch(&second, LIVE_WAL_V5_LIMITS)?,
+                        20,
+                        second.recorded_at,
+                    )?
+                    .finish()?;
+                writer.wait_durable(1)?;
+            }
+            assert_eq!(writer.close_segment_driver().is_err(), poison);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn segment_driver_poison_while_waiting_for_data_releases_both_waiters() -> Result<()> {
+        assert_segment_driver_failure_releases_waiters(SegmentDriverFailure::PoisonWhileWaiting)
+    }
+
+    #[test]
+    fn segment_driver_fdatasync_failure_never_acknowledges_either_waiter() -> Result<()> {
+        assert_segment_driver_failure_releases_waiters(SegmentDriverFailure::Fdatasync)
+    }
+
+    #[test]
+    fn segment_driver_panic_releases_both_waiters() -> Result<()> {
+        assert_segment_driver_failure_releases_waiters(SegmentDriverFailure::Panic)
+    }
+
+    enum SegmentDriverFailure {
+        PoisonWhileWaiting,
+        Fdatasync,
+        Panic,
+    }
+
+    fn assert_segment_driver_failure_releases_waiters(failure: SegmentDriverFailure) -> Result<()> {
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Poll, Wake, Waker},
+        };
+
+        struct Signal(mpsc::Sender<()>);
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("segment-driver-failure-v8.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = open_segment_driver_writer(&path, &installed)?;
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let expected = match failure {
+            SegmentDriverFailure::PoisonWhileWaiting => {
+                *writer.before_driver_progress_wait.lock() = Some(Box::new(move || {
+                    waiting_tx
+                        .send(())
+                        .expect("test is waiting for DATA progress");
+                }));
+                "poisoned"
+            }
+            SegmentDriverFailure::Fdatasync => {
+                writer.io.fdatasync_fail_once.store(true, Ordering::Release);
+                "fdatasync"
+            }
+            SegmentDriverFailure::Panic => {
+                *writer.before_driver_sync.lock() =
+                    Some(Box::new(|| panic!("injected driver panic")));
+                "driver panicked"
+            }
+        };
+        let first = batch(10);
+        let job = writer.admit_prepared_batch(
+            writer.preflight_batch(&first, LIVE_WAL_V5_LIMITS)?,
+            10,
+            first.recorded_at,
+        )?;
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let waker = Waker::from(Arc::new(Signal(wake_tx)));
+        let mut cx = Context::from_waker(&waker);
+        let mut waiter = writer.coordinator.wait_durable_async(1);
+        ensure!(Pin::new(&mut waiter).poll(&mut cx).is_pending());
+
+        let (sync_tx, sync_rx) = mpsc::channel();
+        let waiter_writer = Arc::clone(&writer.writer);
+        let sync = thread::spawn(move || sync_tx.send(waiter_writer.wait_durable(0)));
+        let result = (|| -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while writer
+                .coordinator
+                .registered_durability_followers_for_test()
+                != 1
+            {
+                ensure!(Instant::now() < deadline, "sync follower did not register");
+                thread::yield_now();
+            }
+
+            if matches!(failure, SegmentDriverFailure::PoisonWhileWaiting) {
+                waiting_rx.recv_timeout(Duration::from_secs(2))?;
+                writer.coordinator.poison();
+                drop(job);
+            } else {
+                job.finish()?;
+            }
+
+            ensure!(sync_rx.recv_timeout(Duration::from_secs(2))?.is_err());
+            wake_rx.recv_timeout(Duration::from_secs(2))?;
+            ensure!(matches!(
+                Pin::new(&mut waiter).poll(&mut cx),
+                Poll::Ready(Err(_))
+            ));
+            ensure!(
+                writer.published_cursor().0 == 0,
+                "failed sync published durability"
+            );
+            let error = writer.close_segment_driver().expect_err("driver must fail");
+            ensure!(format!("{error:#}").contains(expected), "{error:#}");
+            Ok(())
+        })();
+        if let Err(error) = result {
+            writer.coordinator.poison();
+            let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+            while !sync.is_finished() && Instant::now() < cleanup_deadline {
+                writer
+                    .coordinator
+                    .force_wake_durability_followers_for_test();
+                thread::sleep(Duration::from_millis(5));
+            }
+            if !sync.is_finished() {
+                return Err(
+                    error.context("sync follower did not exit after bounded poison-wake cleanup")
+                );
+            }
+            let _ = sync.join();
+
+            return Err(error);
+        }
+        sync.join()
+            .map_err(|_| anyhow::anyhow!("sync waiter panicked"))?
+            .map_err(|_| anyhow::anyhow!("sync waiter failed to send result"))?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn segment_driver_close_fences_admission_and_drains_unfinished_job() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("segment-driver-close-v8.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = open_segment_driver_writer(&path, &installed)?;
+        let first = batch(10);
+        let job = writer.admit_prepared_batch(
+            writer.preflight_batch(&first, LIVE_WAL_V5_LIMITS)?,
+            10,
+            first.recorded_at,
+        )?;
+        let start = std::sync::Barrier::new(4);
+        thread::scope(|scope| -> Result<()> {
+            let (started_tx, started_rx) = mpsc::channel();
+            let closers: Vec<_> = (0..3)
+                .map(|_| {
+                    let start = &start;
+                    let started = started_tx.clone();
+                    let writer = &writer;
+                    scope.spawn(move || -> Result<()> {
+                        start.wait();
+                        started.send(())?;
+                        writer.close_segment_driver()
+                    })
+                })
+                .collect();
+            start.wait();
+            let job = job;
+            for _ in 0..3 {
+                started_rx.recv_timeout(Duration::from_secs(2))?;
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !writer.coordinator.is_closed() {
+                ensure!(Instant::now() < deadline, "close did not fence admission");
+                thread::yield_now();
+            }
+            assert!(closers.iter().all(|close| !close.is_finished()));
+            job.finish()?;
+            for close in closers {
+                close.join().expect("close should not panic")?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(writer.published_cursor().0, 1);
+        assert!(writer.ticket_resources.lock().is_empty());
+        assert!(writer.driver.lock().is_none());
         Ok(())
     }
 
