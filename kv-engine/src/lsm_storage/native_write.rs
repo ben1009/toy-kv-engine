@@ -72,6 +72,7 @@ enum NativeV8PointAttempt {
         lease: super::write_gate::MemtableLease,
         memtable: Arc<crate::mem_table::MemTable>,
     },
+    ExclusivePending,
     RetryableOrErr(anyhow::Error, Arc<crate::mem_table::MemTable>),
     FatalErr(anyhow::Error),
     FallbackToLegacy,
@@ -111,10 +112,13 @@ impl LsmStorageInner {
                 .blocking
                 .run(move || {
                     let _admission = append_admission;
-                    // Acquire the memtable read lease only after holding a
-                    // blocking slot so concurrent exclusive freezes never wait
-                    // on a queued task holding a lease without a blocking slot.
-                    let lease = inner.active_memtable_lock.read_lease();
+                    // Acquire the memtable read lease without blocking a pool slot
+                    // behind an exclusive freeze/rotation so max_blocking == 1
+                    // cannot deadlock against maintenance.
+                    let Some(lease) = inner.active_memtable_lock.try_read_lease() else {
+                        drop(preparation);
+                        return NativeV8PointAttempt::ExclusivePending;
+                    };
                     let memtable = inner.state.load().memtable.clone();
                     if !memtable.uses_v8_wal()
                         || !memtable.uses_parallel_wal()
@@ -185,6 +189,14 @@ impl LsmStorageInner {
                     lease,
                     memtable,
                 } => (commit, data, ticket, lease, memtable),
+                NativeV8PointAttempt::ExclusivePending => {
+                    #[cfg(test)]
+                    self.v8_exclusive_pending_retries
+                        .fetch_add(1, std::sync::atomic::Ordering::Release);
+                    let lease = self.active_memtable_lock.read_async().await;
+                    drop(lease);
+                    continue;
+                }
                 NativeV8PointAttempt::FallbackToLegacy => return Ok(false),
                 NativeV8PointAttempt::FatalErr(error) => return Err(error),
                 NativeV8PointAttempt::RetryableOrErr(error, memtable) => {
@@ -298,29 +310,27 @@ impl LsmStorageInner {
                 .record_native_preparation_wait_ns(prep_started.elapsed().as_nanos() as u64);
             let lease = self.active_memtable_lock.read_async().await;
             let memtable = self.state.load().memtable.clone();
-            let blocking_point_mode = origin == NativeWriteOrigin::PointPut
-                && memtable.uses_v8_wal()
-                && memtable.uses_parallel_wal()
-                && v8_async_point_blocking_mode_enabled();
-            let native_v8_point_put = origin == NativeWriteOrigin::PointPut
-                && !blocking_point_mode
-                && memtable.uses_v8_wal()
-                && memtable.uses_parallel_wal()
-                && memtable.supports_v8_native_async_point_put();
-            if !memtable.uses_parallel_wal()
-                || (memtable.uses_pitr_batch_wal()
-                    && !memtable.uses_v7_wal()
-                    && !native_v8_point_put)
-            {
-                // v5/v6 use their blocking Leader barrier; v7 Leader also has
-                // no async durability waiter. V7 Parallel uses the common
-                // async completion path below, with canonical preparation and
-                // resource admission on the bounded blocking executor before
-                // the MVCC write lock is acquired.
+            if memtable.uses_v8_wal() {
                 drop(lease);
                 drop(preparation);
+                if origin == NativeWriteOrigin::PointPut
+                    && !v8_async_point_blocking_mode_enabled()
+                    && memtable.uses_parallel_wal()
+                    && memtable.supports_v8_native_async_point_put()
+                {
+                    if self
+                        .write_point_put_native_v8(mvcc, &entries, shared_publish_bytes, &admission)
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 let inner = Arc::clone(self);
-                if blocking_point_mode {
+                if origin == NativeWriteOrigin::PointPut
+                    && memtable.uses_parallel_wal()
+                    && v8_async_point_blocking_mode_enabled()
+                {
                     let (key, value) = extract_inline_point_put_entry(&entries)?;
                     #[cfg(feature = "bench")]
                     self.write_profile.record_async_point_blocking_point();
@@ -333,6 +343,30 @@ impl LsmStorageInner {
                         })
                         .await;
                 }
+                #[cfg(feature = "bench")]
+                if origin == NativeWriteOrigin::PointPut {
+                    self.write_profile.record_async_point_blocking_batch();
+                }
+                return self
+                    .blocking
+                    .run_result(move || {
+                        let _admission = admission;
+
+                        inner.mvcc_write_batch(&entries)
+                    })
+                    .await;
+            }
+            if !memtable.uses_parallel_wal()
+                || (memtable.uses_pitr_batch_wal() && !memtable.uses_v7_wal())
+            {
+                // v5/v6 use their blocking Leader barrier; v7 Leader also has
+                // no async durability waiter. V7 Parallel uses the common
+                // async completion path below, with canonical preparation and
+                // resource admission on the bounded blocking executor before
+                // the MVCC write lock is acquired.
+                drop(lease);
+                drop(preparation);
+                let inner = Arc::clone(self);
                 #[cfg(feature = "bench")]
                 if origin == NativeWriteOrigin::PointPut {
                     self.write_profile.record_async_point_blocking_batch();
@@ -562,11 +596,6 @@ impl LsmStorageInner {
 
             // PITR uses this hook to start/check active-segment maintenance after
             // every write. Ordinary WALs only need a freeze check at the size threshold.
-            if native_v8_point_put {
-                #[cfg(feature = "bench")]
-                self.write_profile.record_async_point_native();
-                return self.try_queue_pitr_maintenance_after_write();
-            }
             if memtable.uses_pitr_batch_wal()
                 || self.state.load().memtable.approximate_size() >= self.options.target_sst_size
             {
@@ -2419,13 +2448,39 @@ mod tests {
     #[tokio::test]
     async fn v8_native_async_point_put_parallel_preparers_complete_concurrently_and_preserve_visibility()
      {
+        struct ActivePrepGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for ActivePrepGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let _prep_guard = crate::mvcc::V8NativePrepPermitsTestGuard::set(4);
         let Some(engine) = open_v8_pitr_engine(dir.path(), true).unwrap() else {
             return;
         };
-        let mvcc = engine.inner.mvcc.as_ref().unwrap();
+        let mvcc = Arc::clone(engine.inner.mvcc.as_ref().unwrap());
         assert_eq!(mvcc.v8_native_preparation_available_permits(), 4);
+
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        *mvcc.v8_point_stage1_hook.lock() = Some(Arc::new({
+            let entered = Arc::clone(&entered);
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let barrier = Arc::clone(&barrier);
+            move || {
+                let current = active.fetch_add(1, Ordering::AcqRel) + 1;
+                max_active.fetch_max(current, Ordering::AcqRel);
+                let _guard = ActivePrepGuard(&active);
+                if entered.fetch_add(1, Ordering::AcqRel) < 2 {
+                    barrier.wait();
+                }
+            }
+        }));
 
         let mut tasks = tokio::task::JoinSet::new();
         for idx in 0..16u32 {
@@ -2439,9 +2494,20 @@ mod tests {
                     .unwrap();
             });
         }
-        while let Some(joined) = tasks.join_next().await {
-            joined.unwrap();
-        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(joined) = tasks.join_next().await {
+                joined.unwrap();
+            }
+        })
+        .await
+        .expect("parallel preparers must clear Stage 1 barrier and complete");
+        *mvcc.v8_point_stage1_hook.lock() = None;
+
+        assert!(
+            max_active.load(Ordering::Acquire) >= 2,
+            "expected at least 2 concurrent Stage 1 preparations, got {}",
+            max_active.load(Ordering::Acquire)
+        );
         assert_eq!(mvcc.v8_native_preparation_available_permits(), 4);
 
         #[cfg(feature = "bench")]
@@ -2460,6 +2526,97 @@ mod tests {
         engine.close_async().await.unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v8_native_async_point_put_releases_permit_after_stage2_while_stage3_is_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let _prep_guard = crate::mvcc::V8NativePrepPermitsTestGuard::set(1);
+        let Some(engine) = open_v8_pitr_engine(dir.path(), true).unwrap() else {
+            return;
+        };
+        let mvcc = Arc::clone(engine.inner.mvcc.as_ref().unwrap());
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), 1);
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ts1 = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let ts2 = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let p1_entered = Arc::new(tokio::sync::Notify::new());
+        let p2_entered = Arc::new(tokio::sync::Notify::new());
+        let p1_release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+
+        *mvcc.v8_point_stage3_hook.lock() = Some(Arc::new({
+            let calls = Arc::clone(&calls);
+            let ts1 = Arc::clone(&ts1);
+            let ts2 = Arc::clone(&ts2);
+            let p1_entered = Arc::clone(&p1_entered);
+            let p2_entered = Arc::clone(&p2_entered);
+            let p1_release = Arc::clone(&p1_release);
+            move |commit_ts| match calls.fetch_add(1, Ordering::AcqRel) {
+                0 => {
+                    ts1.store(commit_ts, Ordering::Release);
+                    p1_entered.notify_one();
+                    let (locked, cvar) = &*p1_release;
+                    let mut released = locked.lock().unwrap();
+                    while !*released {
+                        released = cvar.wait(released).unwrap();
+                    }
+                }
+                1 => {
+                    ts2.store(commit_ts, Ordering::Release);
+                    p2_entered.notify_one();
+                }
+                _ => {}
+            }
+        }));
+
+        let p1_engine = Arc::clone(&engine);
+        let p1 = tokio::spawn(async move { p1_engine.put_async(b"s3-p1", b"v1").await });
+        tokio::time::timeout(Duration::from_secs(5), p1_entered.notified())
+            .await
+            .expect("producer 1 must reach Stage 3");
+
+        assert_eq!(
+            mvcc.v8_native_preparation_available_permits(),
+            1,
+            "single preparation permit must be released before Stage 3"
+        );
+
+        let p2_engine = Arc::clone(&engine);
+        let p2 = tokio::spawn(async move { p2_engine.put_async(b"s3-p2", b"v2").await });
+        tokio::time::timeout(Duration::from_secs(5), p2_entered.notified())
+            .await
+            .expect("producer 2 must admit and enter Stage 3 while producer 1 is paused");
+
+        assert!(
+            ts2.load(Ordering::Acquire) > ts1.load(Ordering::Acquire),
+            "producer 2 must receive a strictly later commit_ts"
+        );
+
+        {
+            let (locked, cvar) = &*p1_release;
+            *locked.lock().unwrap() = true;
+            cvar.notify_one();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            p1.await.unwrap().unwrap();
+            p2.await.unwrap().unwrap();
+        })
+        .await
+        .expect("both producers must finish after Stage 3 resumes");
+        *mvcc.v8_point_stage3_hook.lock() = None;
+
+        assert_eq!(
+            engine.get(b"s3-p1").unwrap().as_deref(),
+            Some(b"v1".as_slice())
+        );
+        assert_eq!(
+            engine.get(b"s3-p2").unwrap().as_deref(),
+            Some(b"v2".as_slice())
+        );
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), 1);
+        engine.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn v8_native_async_point_put_parallel_preparers_rotate_without_deadlock_when_permits_exceed_blocking_slots()
      {
@@ -2508,24 +2665,48 @@ mod tests {
         .unwrap();
 
         let initial_memtable = engine.inner.state.load().memtable.clone();
+
         // Leave only 1 ordinary blocking slot (plus the 1 reserved maintenance
-        // slot) while 4 V8 prep permits exist. Rotation still succeeds without
-        // deadlocking queued preparers.
+        // slot) while 4 V8 prep permits exist.
         let held_slots = engine.inner.blocking.hold_slots_leaving_for_test(2);
+
+        // Hold the exclusive memtable gate and verify queued preparers yield
+        // via ExclusivePending rather than deadlocking the sole ordinary slot.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let exclusive_engine = Arc::clone(&engine);
+        let exclusive_thread = std::thread::spawn(move || {
+            let _guard = exclusive_engine.inner.active_memtable_lock.write();
+            locked_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
         let mut tasks = tokio::task::JoinSet::new();
         let value = vec![b'r'; 32 * 1024];
-        for idx in 0..8u32 {
+        for idx in 0..4u32 {
             let writer_engine = Arc::clone(&engine);
             let value = value.clone();
             tasks.spawn(async move {
-                if idx >= 4 {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                }
                 let key = format!("a3-rot-{idx:02}");
                 writer_engine.put_async(key.as_bytes(), &value).await
             });
         }
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            until(|| {
+                engine
+                    .inner
+                    .v8_exclusive_pending_retries
+                    .load(Ordering::Acquire)
+                    > 0
+            }),
+        )
+        .await
+        .expect("parallel preparers must retry via ExclusivePending under exclusive gate");
+
+        release_tx.send(()).unwrap();
+        exclusive_thread.join().unwrap();
 
         tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(joined) = tasks.join_next().await {
@@ -2533,7 +2714,33 @@ mod tests {
             }
         })
         .await
-        .expect("parallel preparers must rotate without deadlocking when permits > blocking slots");
+        .expect("initial parallel preparers must complete after exclusive gate releases");
+
+        // Deterministically wait for V8 PITR maintenance to rotate the active
+        // segment while ordinary blocking slots remain constrained.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            until(|| !Arc::ptr_eq(&engine.inner.state.load().memtable, &initial_memtable)),
+        )
+        .await
+        .expect("V8 PITR maintenance must rotate the active segment without deadlocking");
+
+        let mut rotated_tasks = tokio::task::JoinSet::new();
+        for idx in 4..8u32 {
+            let writer_engine = Arc::clone(&engine);
+            let value = value.clone();
+            rotated_tasks.spawn(async move {
+                let key = format!("a3-rot-{idx:02}");
+                writer_engine.put_async(key.as_bytes(), &value).await
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(joined) = rotated_tasks.join_next().await {
+                joined.unwrap().unwrap();
+            }
+        })
+        .await
+        .expect("post-rotation parallel preparers must complete with constrained blocking slots");
         drop(held_slots);
 
         let rotated_memtable = engine.inner.state.load().memtable.clone();
@@ -2555,6 +2762,156 @@ mod tests {
                 Some(value.as_slice())
             );
         }
+        reopened.close_async().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v8_sync_point_put_panic_after_admission_poisons_mvcc_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(engine) = open_v8_pitr_engine(dir.path(), true).unwrap() else {
+            return;
+        };
+        let mvcc = Arc::clone(engine.inner.mvcc.as_ref().unwrap());
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *mvcc.v8_point_stage3_hook.lock() = Some(Arc::new({
+            let fired = Arc::clone(&fired);
+            move |_commit_ts| {
+                if !fired.swap(true, Ordering::AcqRel) {
+                    panic!("injected stage3 panic");
+                }
+            }
+        }));
+
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.put(b"panic-k", b"panic-v")
+        }));
+        assert!(
+            panic_res.is_err(),
+            "sync Point Put must unwind on Stage 3 panic"
+        );
+        *mvcc.v8_point_stage3_hook.lock() = None;
+
+        let after_err = engine.put(b"after-panic", b"v");
+        assert!(
+            after_err.is_err(),
+            "MVCC publication must be poisoned after Stage 3 panic"
+        );
+        drop(engine);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v8_native_async_point_put_mixed_sync_and_async_writers_preserve_order_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let _prep_guard = crate::mvcc::V8NativePrepPermitsTestGuard::set(4);
+        let Some(engine) = open_v8_pitr_engine(dir.path(), true).unwrap() else {
+            return;
+        };
+        let mvcc = Arc::clone(engine.inner.mvcc.as_ref().unwrap());
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for writer in 0..4u32 {
+            let writer_engine = Arc::clone(&engine);
+            tasks.spawn_blocking(move || {
+                for step in 0..8u32 {
+                    if step == 7 {
+                        writer_engine
+                            .put(b"shared-key", format!("sync-{writer}").as_bytes())
+                            .unwrap();
+                    } else {
+                        writer_engine
+                            .put(
+                                format!("mix-s-{writer}-{step}").as_bytes(),
+                                format!("sv-{writer}-{step}").as_bytes(),
+                            )
+                            .unwrap();
+                    }
+                }
+            });
+        }
+        for writer in 0..8u32 {
+            let writer_engine = Arc::clone(&engine);
+            tasks.spawn(async move {
+                for step in 0..8u32 {
+                    if step == 7 {
+                        writer_engine
+                            .put_async(b"shared-key", format!("async-{writer}").as_bytes())
+                            .await
+                            .unwrap();
+                    } else {
+                        writer_engine
+                            .put_async(
+                                format!("mix-a-{writer}-{step}").as_bytes(),
+                                format!("av-{writer}-{step}").as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+        }
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(joined) = tasks.join_next().await {
+                joined.unwrap();
+            }
+        })
+        .await
+        .expect("mixed sync and async V8 Point Put writers must complete");
+
+        assert_eq!(mvcc.latest_commit_ts(), 96);
+        for writer in 0..4u32 {
+            for step in 0..7u32 {
+                assert_eq!(
+                    engine
+                        .get(format!("mix-s-{writer}-{step}").as_bytes())
+                        .unwrap()
+                        .as_deref(),
+                    Some(format!("sv-{writer}-{step}").as_bytes())
+                );
+            }
+        }
+        for writer in 0..8u32 {
+            for step in 0..7u32 {
+                assert_eq!(
+                    engine
+                        .get(format!("mix-a-{writer}-{step}").as_bytes())
+                        .unwrap()
+                        .as_deref(),
+                    Some(format!("av-{writer}-{step}").as_bytes())
+                );
+            }
+        }
+        let shared_before = engine.get(b"shared-key").unwrap();
+        assert!(shared_before.is_some());
+
+        engine.close_async().await.unwrap();
+        drop(engine);
+
+        let reopened = open(&dir.path().join("db"));
+        for writer in 0..4u32 {
+            for step in 0..7u32 {
+                assert_eq!(
+                    reopened
+                        .get(format!("mix-s-{writer}-{step}").as_bytes())
+                        .unwrap()
+                        .as_deref(),
+                    Some(format!("sv-{writer}-{step}").as_bytes())
+                );
+            }
+        }
+        for writer in 0..8u32 {
+            for step in 0..7u32 {
+                assert_eq!(
+                    reopened
+                        .get(format!("mix-a-{writer}-{step}").as_bytes())
+                        .unwrap()
+                        .as_deref(),
+                    Some(format!("av-{writer}-{step}").as_bytes())
+                );
+            }
+        }
+        assert_eq!(reopened.get(b"shared-key").unwrap(), shared_before);
         reopened.close_async().await.unwrap();
     }
 

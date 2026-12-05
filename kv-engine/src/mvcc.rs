@@ -88,13 +88,12 @@ struct PreparedV8PointPut<'a> {
     point_buffer_preallocated: bool,
 }
 
-struct AdmittedV8PointPut<'a> {
+struct AdmittedV8PointPut<'mvcc, 'mem> {
     commit_ts: u64,
     prefixed: Vec<u8>,
     ticket: Option<u64>,
-    frame_job: Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
-    #[cfg(feature = "bench")]
-    hold_timer: WalCpuPhaseTimer,
+    frame_job: Option<crate::wal::v8::leader::WalV8FrameJob<'mem>>,
+    _unwind_guard: VersionedCommitUnwindGuard<'mvcc>,
 }
 
 enum VersionedWalFrameJob<'a> {
@@ -215,6 +214,11 @@ impl DeferredBatchPublish {
     }
 }
 
+#[cfg(test)]
+type V8PointStage1Hook = Arc<dyn Fn() + Send + Sync>;
+#[cfg(test)]
+type V8PointStage3Hook = Arc<dyn Fn(u64) + Send + Sync>;
+
 pub(crate) struct LsmMvccInner {
     instance_id: u64,
     pub(crate) write_lock: Mutex<()>,
@@ -260,6 +264,10 @@ pub(crate) struct LsmMvccInner {
     publication_diagnostics: PublicationDiagnostics,
     pub(crate) watermark: Watermark,
     pub(crate) committed_txns: Arc<Mutex<BTreeMap<u64, CommittedTxnData>>>,
+    #[cfg(test)]
+    pub(crate) v8_point_stage1_hook: Mutex<Option<V8PointStage1Hook>>,
+    #[cfg(test)]
+    pub(crate) v8_point_stage3_hook: Mutex<Option<V8PointStage3Hook>>,
 }
 
 struct PublicationState {
@@ -737,6 +745,10 @@ impl LsmMvccInner {
             publication_diagnostics: PublicationDiagnostics::default(),
             watermark: Watermark::new(),
             committed_txns: Arc::new(Mutex::new(BTreeMap::new())),
+            #[cfg(test)]
+            v8_point_stage1_hook: Mutex::new(None),
+            #[cfg(test)]
+            v8_point_stage3_hook: Mutex::new(None),
         }
     }
 
@@ -1600,6 +1612,7 @@ impl LsmMvccInner {
     }
 
     fn prepare_v8_point_put<'a>(
+        &self,
         batch: &'a crate::pitr::WalBatch,
         prefixed: Vec<u8>,
         memtable: &MemTable,
@@ -1633,6 +1646,13 @@ impl LsmMvccInner {
             sample.observation.point_buffer_preallocation_wall_ns = wall_ns;
             sample.observation.point_buffer_preallocation_cpu_ns = cpu_ns;
         }
+        #[cfg(test)]
+        {
+            let hook = self.v8_point_stage1_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
 
         Ok(PreparedV8PointPut {
             prefixed,
@@ -1641,15 +1661,15 @@ impl LsmMvccInner {
         })
     }
 
-    fn admit_v8_point_put<'a>(
-        &self,
-        prepared: PreparedV8PointPut<'a>,
-        memtable: &'a MemTable,
+    fn admit_v8_point_put<'mvcc, 'mem>(
+        &'mvcc self,
+        prepared: PreparedV8PointPut<'mem>,
+        memtable: &'mem MemTable,
         guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
         #[cfg(feature = "bench")] cpu_attribution: &mut Option<
             crate::mem_table::WalCpuAttributionSample<'_>,
         >,
-    ) -> Result<AdmittedV8PointPut<'a>, anyhow::Error> {
+    ) -> Result<AdmittedV8PointPut<'mvcc, 'mem>, anyhow::Error> {
         let PreparedV8PointPut {
             prefixed,
             point_scratch,
@@ -1679,7 +1699,7 @@ impl LsmMvccInner {
         memtable
             .write_profile()
             .record_commit_order_timestamp_reserved(commit_ts);
-        let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
+        let unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
         let recorded_at = self.pitr_recorded_at_for_commit(commit_ts)?;
         #[cfg(feature = "bench")]
         if let Some(sample) = cpu_attribution.as_mut() {
@@ -1723,6 +1743,12 @@ impl LsmMvccInner {
         if let Some(sample) = cpu_attribution.as_mut() {
             sample.observation.ticket = ticket;
         }
+        #[cfg(feature = "bench")]
+        if let Some(sample) = cpu_attribution.as_mut() {
+            let (wall_ns, cpu_ns) = hold_timer.finish();
+            sample.observation.sequencer_hold_wall_ns = wall_ns;
+            sample.observation.sequencer_hold_cpu_ns = cpu_ns;
+        }
         drop(write_guard);
 
         Ok(AdmittedV8PointPut {
@@ -1730,15 +1756,14 @@ impl LsmMvccInner {
             prefixed,
             ticket,
             frame_job,
-            #[cfg(feature = "bench")]
-            hold_timer,
+            _unwind_guard: unwind_guard,
         })
     }
 
     fn finish_v8_point_put_submission(
         &self,
         user_key: &[u8],
-        admitted: AdmittedV8PointPut<'_>,
+        admitted: AdmittedV8PointPut<'_, '_>,
         memtable: &MemTable,
         #[cfg(feature = "bench")] cpu_attribution: &mut Option<
             crate::mem_table::WalCpuAttributionSample<'_>,
@@ -1749,14 +1774,14 @@ impl LsmMvccInner {
             prefixed,
             ticket,
             frame_job,
-            #[cfg(feature = "bench")]
-            hold_timer,
+            _unwind_guard,
         } = admitted;
-        #[cfg(feature = "bench")]
-        if let Some(sample) = cpu_attribution.as_mut() {
-            let (wall_ns, cpu_ns) = hold_timer.finish();
-            sample.observation.sequencer_hold_wall_ns = wall_ns;
-            sample.observation.sequencer_hold_cpu_ns = cpu_ns;
+        #[cfg(test)]
+        {
+            let hook = self.v8_point_stage3_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook(commit_ts);
+            }
         }
         let encoded_key = encode_internal_key(user_key, commit_ts);
         if let Some(frame_job) = frame_job {
@@ -1838,7 +1863,7 @@ impl LsmMvccInner {
             sample.observation.input_build_cpu_ns = cpu_ns;
         }
 
-        let prepared = Self::prepare_v8_point_put(
+        let prepared = self.prepare_v8_point_put(
             &batch,
             prefixed,
             memtable,
