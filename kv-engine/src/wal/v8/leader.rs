@@ -24678,6 +24678,7 @@ mod tests {
             .coordinator
             .acquire_durability_driver(ticket_end)?
             .context("expected durability driver")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
         let snapshot = loop {
             let snap = {
                 let _frontier = writer.frontier.lock();
@@ -24690,7 +24691,19 @@ mod tests {
             if !snap.ready_prefix.is_empty() {
                 break snap;
             }
-            writer.io.wait_for_progress(Duration::from_secs(1))?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!(
+                    "timed out waiting for ready prefix: durable_ticket_end={}, admitted_ticket_count={}, poisoned={}, closed={}",
+                    snap.durable_ticket_end,
+                    snap.admitted_ticket_count,
+                    snap.poisoned,
+                    snap.closed,
+                );
+            }
+            writer
+                .io
+                .wait_for_progress(remaining.min(Duration::from_secs(1)))?;
         };
         assert_eq!(snapshot.durable_ticket_end, 0);
         let cycle = {
@@ -24707,9 +24720,9 @@ mod tests {
         assert_eq!(cycle.ticket_end, ticket_end);
         assert!(!writer.is_poisoned());
         drop(cycle);
-        drop(driver);
         assert!(writer.is_poisoned());
         assert_eq!(writer.coordinator.durable_ticket_end(), 0);
+        drop(driver);
         Ok(())
     }
 
@@ -24751,18 +24764,36 @@ mod tests {
                 .coordinator
                 .acquire_durability_driver(ticket_end)?
                 .context("expected durability driver")?;
-            assert!(
-                writer
-                    .drive_frontier_through(
-                        ticket_end,
-                        &mut driver,
-                        WalV8DurabilityContext::Parallel { generation: 0 },
-                    )
-                    .is_err()
-            );
-            drop(driver);
+            let err = writer
+                .drive_frontier_through(
+                    ticket_end,
+                    &mut driver,
+                    WalV8DurabilityContext::Parallel { generation: 0 },
+                )
+                .expect_err("expected injected durability failure");
+            let err_msg = format!("{err:#}");
+            if fail_frontier {
+                assert!(
+                    err_msg.contains("injected v8 FRONTIER write failure"),
+                    "unexpected error chain: {err_msg}"
+                );
+                assert!(
+                    !writer.io.frontier_write_fail_once.load(Ordering::Acquire),
+                    "frontier_write_fail_once must be consumed"
+                );
+            } else {
+                assert!(
+                    err_msg.contains("injected v8 WAL fdatasync failure"),
+                    "unexpected error chain: {err_msg}"
+                );
+                assert!(
+                    !writer.io.fdatasync_fail_once.load(Ordering::Acquire),
+                    "fdatasync_fail_once must be consumed"
+                );
+            }
             assert!(writer.is_poisoned());
             assert_eq!(writer.coordinator.durable_ticket_end(), 0);
+            drop(driver);
             let previous = writer.frontier.lock();
             assert_eq!(previous.offset, initial_offset);
             assert_eq!(previous.frontier.generation, initial_generation);
