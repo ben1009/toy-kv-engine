@@ -8417,6 +8417,16 @@ type CoalescingObservationTuple = (u64, bool, u64, u64, u64, u64, u64, u64);
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DurabilitySqePushOutcome {
+    /// SQE was pushed into the ring SQ (or push outcome is ambiguous after
+    /// touching the ring); buffer ownership remains conservatively retained.
+    Enqueued,
+    /// Push did not touch the ring SQ (e.g. SQ full); safe to restore `Prepared`.
+    NotEnqueued,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IoSubmissionState {
     Prepared,
     Enqueued,
@@ -8640,12 +8650,43 @@ impl WalV8DurabilityStateMachine {
         }
     }
 
-    /// Pushes the currently staged (`Prepared`) SQE via `push` and records
-    /// `Enqueued` ownership immediately on success, before checking external
-    /// poison.
-    fn enqueue_staged_sqe<F>(&mut self, push: F) -> Result<DurabilitySqeDescriptor>
+    /// Outcome of attempting to push a `Prepared` durability SQE into the
+    /// submission queue.
+    fn restore_prepared_after_unpushed(&mut self, kind: DurabilityIoKind, token: u64) {
+        match &mut self.phase {
+            DurabilityPhase::FrontierWritePending {
+                submission,
+                token: expected_token,
+                ..
+            } if kind == DurabilityIoKind::FrontierWrite
+                && *expected_token == token
+                && *submission == IoSubmissionState::Enqueued =>
+            {
+                *submission = IoSubmissionState::Prepared;
+            }
+            DurabilityPhase::FsyncPending {
+                submission,
+                token: expected_token,
+                ..
+            } if kind == DurabilityIoKind::Fsync
+                && *expected_token == token
+                && *submission == IoSubmissionState::Enqueued =>
+            {
+                *submission = IoSubmissionState::Prepared;
+            }
+            _ => {}
+        }
+    }
+
+    /// Pushes the currently staged (`Prepared`) SQE via `push`.
+    ///
+    /// Conservatively transitions `Prepared -> Enqueued` before invoking
+    /// `push` so an unwind or ambiguous error never leaves a potentially
+    /// ring-owned buffer in `Prepared`. Only `Ok(NotEnqueued)` restores
+    /// `Prepared`.
+    fn enqueue_staged_sqe<F>(&mut self, push: F) -> Result<bool>
     where
-        F: FnOnce(DurabilitySqeDescriptor, Option<&[u8]>) -> Result<()>,
+        F: FnOnce(DurabilitySqeDescriptor, Option<&[u8]>) -> Result<DurabilitySqePushOutcome>,
     {
         if self.sync_external_poison() {
             anyhow::bail!("cannot push durability SQE while coordinator is poisoned");
@@ -8653,12 +8694,32 @@ impl WalV8DurabilityStateMachine {
         let desc = self
             .staged_sqe()
             .context("no Prepared durability SQE to enqueue")?;
-        push(desc, self.frontier_buffer_slice())?;
-        self.mark_enqueued(desc.kind, desc.token)?;
-        Ok(desc)
+        // Grab slice before mutating state; slice borrows `self.phase`, so copy
+        // or call `mark_enqueued_before_push` first.
+        self.mark_enqueued_before_push(desc.kind, desc.token)?;
+        let push_result = push(desc, self.frontier_buffer_slice());
+        match push_result {
+            Ok(DurabilitySqePushOutcome::Enqueued) => {
+                if self.sync_external_poison() {
+                    anyhow::bail!("coordinator poisoned while enqueuing durability SQE");
+                }
+                Ok(true)
+            }
+            Ok(DurabilitySqePushOutcome::NotEnqueued) => {
+                self.restore_prepared_after_unpushed(desc.kind, desc.token);
+                if self.sync_external_poison() {
+                    anyhow::bail!("coordinator poisoned while durability SQE was not enqueued");
+                }
+                Ok(false)
+            }
+            Err(err) => {
+                self.poison();
+                Err(err)
+            }
+        }
     }
 
-    fn mark_enqueued(&mut self, kind: DurabilityIoKind, token: u64) -> Result<()> {
+    fn mark_enqueued_before_push(&mut self, kind: DurabilityIoKind, token: u64) -> Result<()> {
         match &mut self.phase {
             DurabilityPhase::FrontierWritePending {
                 submission,
@@ -8686,6 +8747,11 @@ impl WalV8DurabilityStateMachine {
                 anyhow::bail!("cannot mark durability SQE enqueued for kind={kind:?} token={token}")
             }
         }
+        Ok(())
+    }
+
+    fn mark_enqueued(&mut self, kind: DurabilityIoKind, token: u64) -> Result<()> {
+        self.mark_enqueued_before_push(kind, token)?;
         if self.sync_external_poison() {
             anyhow::bail!("coordinator poisoned while enqueuing durability SQE");
         }
@@ -8798,18 +8864,6 @@ impl WalV8DurabilityStateMachine {
                     "cannot reclaim unsubmitted durability SQE for kind={kind:?} token={token}"
                 );
             }
-        }
-    }
-
-    /// Extracts any retained in-flight `PendingDurabilityCycle` after poisoning
-    /// so the caller can drop the `io_uring` ring before dropping the buffer.
-    fn take_pending_io_for_ring_teardown(&mut self) -> Option<PendingDurabilityCycle> {
-        self.poison();
-        match &mut self.phase {
-            DurabilityPhase::Poisoned { pending_io } => {
-                pending_io.take().map(|pending| pending.cycle)
-            }
-            _ => None,
         }
     }
 
@@ -26016,9 +26070,9 @@ mod tests {
                 assert_eq!(desc, write_sqe);
                 assert_eq!(buf.map(|b| b.len()), Some(WAL_V8_FRAME_LEN));
                 // Simulate another thread poisoning the coordinator after SQ push but before
-                // mark_enqueued() completes.
+                // enqueue_staged_sqe() returns.
                 writer.coordinator.poison();
-                Ok(())
+                Ok(DurabilitySqePushOutcome::Enqueued)
             })
             .expect_err("external poison after SQ push must return Err");
         assert!(err.to_string().contains("poisoned"));
@@ -26104,24 +26158,76 @@ mod tests {
     }
 
     #[test]
-    fn u1_2_durability_state_machine_teardown_extracts_pending_io_for_ring_drop() -> Result<()> {
+    fn u1_2_durability_state_machine_push_panic_keeps_enqueued_ownership() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
         let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
 
         let write_sqe = sm.begin_cycle(cycle)?;
-        sm.mark_enqueued(write_sqe.kind, write_sqe.token)?;
-        sm.mark_submitted(write_sqe.kind, write_sqe.token)?;
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = sm.enqueue_staged_sqe(|_desc, _buf| -> Result<DurabilitySqePushOutcome> {
+                panic!("simulated SQ push panic");
+            });
+        }));
+        assert!(panicked.is_err());
+        // Even across unwind, state is conservatively Enqueued so Drop would never free
+        // `DirectBuf`.
+        assert_eq!(sm.submission_state(), Some(IoSubmissionState::Enqueued));
+        assert!(sm.has_outstanding_io());
+        assert!(!sm.durability_cycle_is_drained());
+        assert_eq!(sm.staged_sqe(), None);
 
-        let retained = sm.take_pending_io_for_ring_teardown();
-        assert!(retained.is_some());
-        assert!(writer.is_poisoned());
-        assert!(sm.is_poisoned());
+        // Clean up via poison + confirmed unsubmitted reclaim so test leaks zero memory.
+        sm.poison();
+        sm.reclaim_unsubmitted_after_poison(write_sqe.kind, write_sqe.token)?;
         assert!(!sm.has_outstanding_io());
         assert!(sm.durability_cycle_is_drained());
-        // Caller drops the simulated ring first, then drops `retained`.
-        drop(retained);
         drop(driver);
+        Ok(())
+    }
+
+    #[test]
+    fn u1_2_durability_state_machine_push_not_enqueued_and_ambiguous_error() -> Result<()> {
+        // 1. NotEnqueued restores Prepared without poisoning.
+        {
+            let dir = tempfile::tempdir()?;
+            let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+            let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+            let write_sqe = sm.begin_cycle(cycle)?;
+
+            let enqueued =
+                sm.enqueue_staged_sqe(|_desc, _buf| Ok(DurabilitySqePushOutcome::NotEnqueued))?;
+            assert!(!enqueued);
+            assert!(!sm.is_poisoned());
+            assert_eq!(sm.submission_state(), Some(IoSubmissionState::Prepared));
+            assert_eq!(sm.staged_sqe(), Some(write_sqe));
+
+            sm.poison();
+            assert!(sm.durability_cycle_is_drained());
+            drop(driver);
+        }
+
+        // 2. Ambiguous push Err poisons while retaining Enqueued ownership.
+        {
+            let dir = tempfile::tempdir()?;
+            let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+            let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+            let write_sqe = sm.begin_cycle(cycle)?;
+
+            assert!(
+                sm.enqueue_staged_sqe(|_desc, _buf| { anyhow::bail!("ambiguous push failure") })
+                    .is_err()
+            );
+            assert!(sm.is_poisoned());
+            assert!(sm.has_outstanding_io());
+            assert!(!sm.durability_cycle_is_drained());
+            assert!(writer.is_poisoned());
+
+            sm.reclaim_unsubmitted_after_poison(write_sqe.kind, write_sqe.token)?;
+            assert!(!sm.has_outstanding_io());
+            assert!(sm.durability_cycle_is_drained());
+            drop(driver);
+        }
         Ok(())
     }
 }
