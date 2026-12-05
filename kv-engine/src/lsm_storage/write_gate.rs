@@ -37,6 +37,16 @@ impl ActiveMemtableGate {
         self.lock.read()
     }
 
+    pub(crate) fn read_lease(&self) -> MemtableLease {
+        let _guard = self.lock.read();
+        let mut count = self.leases.count.lock();
+        *count = count.checked_add(1).expect("memtable lease count overflow");
+
+        MemtableLease {
+            leases: Arc::clone(&self.leases),
+        }
+    }
+
     pub(crate) async fn read_async(&self) -> MemtableLease {
         let notification = self.available.notified();
         tokio::pin!(notification);

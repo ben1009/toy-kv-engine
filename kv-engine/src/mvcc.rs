@@ -33,7 +33,69 @@ const PUBLICATION_DISTANCE_THRESHOLD: u64 = 16;
 /// signal missed by the lock-free publication path costs a bounded delay
 /// rather than a hang.
 const DRAIN_RECHECK: std::time::Duration = std::time::Duration::from_millis(1);
+pub(crate) const DEFAULT_V8_NATIVE_PREP_PERMITS: usize = 4;
+#[cfg(any(test, feature = "bench"))]
+const MAX_V8_NATIVE_PREP_PERMITS: usize = 64;
 type WalPublish = (u64, Vec<u8>, Vec<u8>, Option<u64>);
+
+#[cfg(test)]
+thread_local! {
+    static V8_NATIVE_PREP_PERMITS_TEST_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct V8NativePrepPermitsTestGuard {
+    previous: Option<usize>,
+}
+
+#[cfg(test)]
+impl V8NativePrepPermitsTestGuard {
+    pub(crate) fn set(permits: usize) -> Self {
+        let clamped = permits.clamp(1, MAX_V8_NATIVE_PREP_PERMITS);
+        let previous =
+            V8_NATIVE_PREP_PERMITS_TEST_OVERRIDE.with(|cell| cell.replace(Some(clamped)));
+
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for V8NativePrepPermitsTestGuard {
+    fn drop(&mut self) {
+        V8_NATIVE_PREP_PERMITS_TEST_OVERRIDE.with(|cell| cell.set(self.previous));
+    }
+}
+
+fn v8_native_preparation_permits_from_env() -> usize {
+    #[cfg(test)]
+    if let Some(permits) = V8_NATIVE_PREP_PERMITS_TEST_OVERRIDE.with(std::cell::Cell::get) {
+        return permits.clamp(1, MAX_V8_NATIVE_PREP_PERMITS);
+    }
+    #[cfg(feature = "bench")]
+    if let Some(raw) = std::env::var_os("TOYKV_BENCH_V8_NATIVE_PREP_PERMITS")
+        && let Ok(parsed) = raw.to_string_lossy().trim().parse::<usize>()
+    {
+        return parsed.clamp(1, MAX_V8_NATIVE_PREP_PERMITS);
+    }
+
+    DEFAULT_V8_NATIVE_PREP_PERMITS
+}
+
+struct PreparedV8PointPut<'a> {
+    prefixed: Vec<u8>,
+    point_scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,
+    point_buffer_preallocated: bool,
+}
+
+struct AdmittedV8PointPut<'a> {
+    commit_ts: u64,
+    prefixed: Vec<u8>,
+    ticket: Option<u64>,
+    frame_job: Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
+    #[cfg(feature = "bench")]
+    hold_timer: WalCpuPhaseTimer,
+}
 
 enum VersionedWalFrameJob<'a> {
     V7(Box<crate::wal::WalV7FrameJob>),
@@ -160,6 +222,10 @@ pub(crate) struct LsmMvccInner {
     /// across buffer backpressure. Release before durability or publication so
     /// multiple admitted groups remain in flight.
     native_preparation: Arc<tokio::sync::Semaphore>,
+    /// Bounded parallel preparation permits for V8 native async Point Put.
+    /// Held only across Stage 1 (prepare) and Stage 2 (ordered admission),
+    /// then released before Stage 3 (encoding/DATA submission) and durability.
+    v8_native_preparation: Arc<tokio::sync::Semaphore>,
     pub(crate) commit_lock: Mutex<()>,
     pub(crate) reader_lock: RwLock<()>,
     pub(crate) current_ts: AtomicU64,
@@ -477,6 +543,19 @@ impl LsmMvccInner {
         Ok(Arc::clone(&self.native_preparation).acquire_owned().await?)
     }
 
+    pub(crate) async fn v8_native_preparation_permit(
+        &self,
+    ) -> anyhow::Result<tokio::sync::OwnedSemaphorePermit> {
+        Ok(Arc::clone(&self.v8_native_preparation)
+            .acquire_owned()
+            .await?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v8_native_preparation_available_permits(&self) -> usize {
+        self.v8_native_preparation.available_permits()
+    }
+
     pub(crate) fn instance_id(&self) -> u64 {
         self.instance_id
     }
@@ -631,6 +710,9 @@ impl LsmMvccInner {
             instance_id,
             write_lock: Mutex::new(()),
             native_preparation: Arc::new(tokio::sync::Semaphore::new(1)),
+            v8_native_preparation: Arc::new(tokio::sync::Semaphore::new(
+                v8_native_preparation_permits_from_env(),
+            )),
             commit_lock: Mutex::new(()),
             reader_lock: RwLock::new(()),
             current_ts: AtomicU64::new(initial_ts),
@@ -1501,19 +1583,7 @@ impl LsmMvccInner {
     /// Preflight v8 canonical bytes before taking the sequencer, then release
     /// it immediately after ticket admission so producer hashing and DATA I/O
     /// can overlap with later commits.
-    fn write_v8_parallel_wal_only(
-        &self,
-        user_key: &[u8],
-        value: &[u8],
-        memtable: &MemTable,
-        guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
-    ) -> Result<WalPublish, anyhow::Error> {
-        #[cfg(feature = "bench")]
-        let profile = memtable.write_profile();
-        #[cfg(feature = "bench")]
-        let mut cpu_attribution = profile.begin_wal_cpu_attribution_sample(8, 1);
-        #[cfg(feature = "bench")]
-        let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
+    fn build_v8_point_batch(user_key: &[u8], value: &[u8]) -> (Vec<u8>, crate::pitr::WalBatch) {
         let mut prefixed = Vec::with_capacity(1 + value.len());
         prefixed.push(crate::vlog::KvKind::Inline as u8);
         prefixed.extend_from_slice(value);
@@ -1525,17 +1595,22 @@ impl LsmMvccInner {
                 value: prefixed.clone(),
             }],
         };
-        #[cfg(feature = "bench")]
-        if let Some(sample) = cpu_attribution.as_mut() {
-            let (wall_ns, cpu_ns) = phase_timer.finish();
-            sample.observation.input_build_wall_ns = wall_ns;
-            sample.observation.input_build_cpu_ns = cpu_ns;
-        }
 
+        (prefixed, batch)
+    }
+
+    fn prepare_v8_point_put<'a>(
+        batch: &'a crate::pitr::WalBatch,
+        prefixed: Vec<u8>,
+        memtable: &MemTable,
+        #[cfg(feature = "bench")] cpu_attribution: &mut Option<
+            crate::mem_table::WalCpuAttributionSample<'_>,
+        >,
+    ) -> Result<PreparedV8PointPut<'a>, anyhow::Error> {
         #[cfg(feature = "bench")]
         let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
         let prepared_result = memtable.prepare_v8_pitr_wal_batch_with_write_class(
-            &batch,
+            batch,
             crate::pitr::LIVE_WAL_V5_LIMITS,
             crate::wal::v8::prepare::WalV8WriteClass::Point,
         );
@@ -1558,6 +1633,28 @@ impl LsmMvccInner {
             sample.observation.point_buffer_preallocation_wall_ns = wall_ns;
             sample.observation.point_buffer_preallocation_cpu_ns = cpu_ns;
         }
+
+        Ok(PreparedV8PointPut {
+            prefixed,
+            point_scratch,
+            point_buffer_preallocated,
+        })
+    }
+
+    fn admit_v8_point_put<'a>(
+        &self,
+        prepared: PreparedV8PointPut<'a>,
+        memtable: &'a MemTable,
+        guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
+        #[cfg(feature = "bench")] cpu_attribution: &mut Option<
+            crate::mem_table::WalCpuAttributionSample<'_>,
+        >,
+    ) -> Result<AdmittedV8PointPut<'a>, anyhow::Error> {
+        let PreparedV8PointPut {
+            prefixed,
+            point_scratch,
+            point_buffer_preallocated,
+        } = prepared;
 
         #[cfg(feature = "bench")]
         let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
@@ -1626,13 +1723,41 @@ impl LsmMvccInner {
         if let Some(sample) = cpu_attribution.as_mut() {
             sample.observation.ticket = ticket;
         }
+        drop(write_guard);
+
+        Ok(AdmittedV8PointPut {
+            commit_ts,
+            prefixed,
+            ticket,
+            frame_job,
+            #[cfg(feature = "bench")]
+            hold_timer,
+        })
+    }
+
+    fn finish_v8_point_put_submission(
+        &self,
+        user_key: &[u8],
+        admitted: AdmittedV8PointPut<'_>,
+        memtable: &MemTable,
+        #[cfg(feature = "bench")] cpu_attribution: &mut Option<
+            crate::mem_table::WalCpuAttributionSample<'_>,
+        >,
+    ) -> Result<WalPublish, anyhow::Error> {
+        let AdmittedV8PointPut {
+            commit_ts,
+            prefixed,
+            ticket,
+            frame_job,
+            #[cfg(feature = "bench")]
+            hold_timer,
+        } = admitted;
         #[cfg(feature = "bench")]
         if let Some(sample) = cpu_attribution.as_mut() {
             let (wall_ns, cpu_ns) = hold_timer.finish();
             sample.observation.sequencer_hold_wall_ns = wall_ns;
             sample.observation.sequencer_hold_cpu_ns = cpu_ns;
         }
-        drop(write_guard);
         let encoded_key = encode_internal_key(user_key, commit_ts);
         if let Some(frame_job) = frame_job {
             #[cfg(feature = "bench")]
@@ -1673,6 +1798,79 @@ impl LsmMvccInner {
         }
 
         Ok((commit_ts, encoded_key, prefixed, ticket))
+    }
+
+    pub(crate) fn build_deferred_point_publish(
+        encoded_key: Vec<u8>,
+        prefixed: Vec<u8>,
+        shared_publish_bytes: bool,
+    ) -> DeferredBatchPublish {
+        let entry = (
+            bytes::Bytes::from(encoded_key),
+            bytes::Bytes::from(prefixed),
+        );
+        if shared_publish_bytes {
+            DeferredBatchPublish::from_entries_without_refs(vec![entry])
+        } else {
+            DeferredBatchPublish::from_entries(vec![entry])
+        }
+    }
+
+    pub(crate) fn write_v8_parallel_wal_only_staged(
+        &self,
+        user_key: &[u8],
+        value: &[u8],
+        memtable: &MemTable,
+        guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
+        on_admitted: impl FnOnce(u64),
+    ) -> Result<WalPublish, anyhow::Error> {
+        #[cfg(feature = "bench")]
+        let profile = memtable.write_profile();
+        #[cfg(feature = "bench")]
+        let mut cpu_attribution = profile.begin_wal_cpu_attribution_sample(8, 1);
+        #[cfg(feature = "bench")]
+        let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
+        let (prefixed, batch) = Self::build_v8_point_batch(user_key, value);
+        #[cfg(feature = "bench")]
+        if let Some(sample) = cpu_attribution.as_mut() {
+            let (wall_ns, cpu_ns) = phase_timer.finish();
+            sample.observation.input_build_wall_ns = wall_ns;
+            sample.observation.input_build_cpu_ns = cpu_ns;
+        }
+
+        let prepared = Self::prepare_v8_point_put(
+            &batch,
+            prefixed,
+            memtable,
+            #[cfg(feature = "bench")]
+            &mut cpu_attribution,
+        )?;
+        let admitted = self.admit_v8_point_put(
+            prepared,
+            memtable,
+            guard,
+            #[cfg(feature = "bench")]
+            &mut cpu_attribution,
+        )?;
+        on_admitted(admitted.commit_ts);
+
+        self.finish_v8_point_put_submission(
+            user_key,
+            admitted,
+            memtable,
+            #[cfg(feature = "bench")]
+            &mut cpu_attribution,
+        )
+    }
+
+    fn write_v8_parallel_wal_only(
+        &self,
+        user_key: &[u8],
+        value: &[u8],
+        memtable: &MemTable,
+        guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
+    ) -> Result<WalPublish, anyhow::Error> {
+        self.write_v8_parallel_wal_only_staged(user_key, value, memtable, guard, |_| {})
     }
 
     /// Prepare owned v7 bytes and buffer reservations before taking the MVCC
@@ -2249,31 +2447,6 @@ impl LsmMvccInner {
             Some(write_guard),
             None,
         )
-    }
-
-    /// Prepare and admit a single Point Put on V8 Parallel (Worker backend),
-    /// returning the admitted commit metadata without waiting for FRONTIER sync.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn write_point_put_wal_only_native_v8(
-        &self,
-        key: &[u8],
-        value: &[u8],
-        memtable: &MemTable,
-        shared_publish_bytes: bool,
-    ) -> Result<(u64, DeferredBatchPublish, Option<u64>), anyhow::Error> {
-        let (commit_ts, encoded_key, prefixed, ticket) =
-            self.write_v8_parallel_wal_only(key, value, memtable, None)?;
-        let entry = (
-            bytes::Bytes::from(encoded_key),
-            bytes::Bytes::from(prefixed),
-        );
-        let publish_data = if shared_publish_bytes {
-            DeferredBatchPublish::from_entries_without_refs(vec![entry])
-        } else {
-            DeferredBatchPublish::from_entries(vec![entry])
-        };
-
-        Ok((commit_ts, publish_data, ticket))
     }
 
     /// Native async point writes prepare v7 batches while holding the bounded
