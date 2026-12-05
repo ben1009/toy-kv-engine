@@ -46,8 +46,8 @@ use crate::{
         DirectBuf, DirectBufAllocation, MAX_WAL_FILE_SIZE,
         parallel_worker::{
             CompletedDurabilityOp, DurabilityCqeHandler, DurabilityNextOp, DurabilitySqeKind,
-            GroupWriteResult, IoWorker, IoWorkerClient, SQE_TOKEN_MASK, WorkerBuffer, WorkerCore,
-            WriteBuffer, WriteGroup, WriteGroupBuffers,
+            DurabilityTerminal, GroupWriteResult, IoWorker, IoWorkerClient, SQE_TOKEN_MASK,
+            WorkerBuffer, WorkerCore, WriteBuffer, WriteGroup, WriteGroupBuffers,
         },
         v7::admission::{
             WalV7OwnedBatchReservation, WalV7OwnedPreparationReservation, WalV7ReservationError,
@@ -8558,11 +8558,94 @@ impl WalV8DurabilityStateMachine {
         core: &mut WorkerCore<DirectBuf>,
     ) -> Result<()> {
         let next_op = self.begin_cycle(cycle)?;
+        let op_id = next_op.identity();
         if let Err(error) = core.apply_durability_next_op(next_op) {
-            self.poison();
+            if let Some((kind, token)) = op_id {
+                self.on_enqueue_failed(kind, token);
+            } else {
+                self.poison();
+            }
             anyhow::bail!("failed to enqueue FRONTIER write on WAL worker: {error:?}");
         }
         Ok(())
+    }
+
+    fn on_enqueue_failed(&mut self, kind: DurabilitySqeKind, token: u64) {
+        self.coordinator.poison();
+        let prev = std::mem::replace(
+            &mut self.phase,
+            DurabilityPhase::Poisoned {
+                pending_token: None,
+            },
+        );
+        match prev {
+            DurabilityPhase::FrontierWritePending {
+                cycle,
+                token: expected_token,
+            } if kind == DurabilitySqeKind::FrontierWrite && token == expected_token => {
+                drop(cycle);
+            }
+            DurabilityPhase::FsyncPending {
+                cycle,
+                token: expected_token,
+            } if kind == DurabilitySqeKind::Fsync && token == expected_token => {
+                drop(cycle);
+            }
+            DurabilityPhase::Poisoned {
+                pending_token: Some((pending_kind, pending_token)),
+            } if pending_kind == kind && pending_token == token => {}
+            other => {
+                self.phase = other;
+                self.poison();
+            }
+        }
+    }
+
+    fn on_terminal(
+        &mut self,
+        terminal: DurabilityTerminal<DirectBuf>,
+    ) -> Result<DurabilityNextOp<DirectBuf>> {
+        match terminal {
+            DurabilityTerminal::Completed(completed) => self.on_cqe(completed),
+            DurabilityTerminal::Cancelled { kind, token } => {
+                let prev = std::mem::replace(
+                    &mut self.phase,
+                    DurabilityPhase::Poisoned {
+                        pending_token: None,
+                    },
+                );
+                match prev {
+                    DurabilityPhase::FrontierWritePending {
+                        cycle,
+                        token: expected_token,
+                    } if kind == DurabilitySqeKind::FrontierWrite && token == expected_token => {
+                        self.coordinator.poison();
+                        drop(cycle);
+                        Ok(DurabilityNextOp::None)
+                    }
+                    DurabilityPhase::FsyncPending {
+                        cycle,
+                        token: expected_token,
+                    } if kind == DurabilitySqeKind::Fsync && token == expected_token => {
+                        self.coordinator.poison();
+                        drop(cycle);
+                        Ok(DurabilityNextOp::None)
+                    }
+                    DurabilityPhase::Poisoned {
+                        pending_token: Some((pending_kind, pending_token)),
+                    } if pending_kind == kind && pending_token == token => {
+                        Ok(DurabilityNextOp::None)
+                    }
+                    other => {
+                        self.phase = other;
+                        self.poison();
+                        anyhow::bail!(
+                            "unexpected durability cancellation: kind={kind:?} token={token}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn poison(&mut self) {
@@ -8729,11 +8812,15 @@ impl WalV8DurabilityStateMachine {
 }
 
 impl DurabilityCqeHandler<DirectBuf> for WalV8DurabilityStateMachine {
-    fn on_durability_cqe(
+    fn on_durability_terminal(
         &mut self,
-        completed: CompletedDurabilityOp<DirectBuf>,
+        terminal: DurabilityTerminal<DirectBuf>,
     ) -> Result<DurabilityNextOp<DirectBuf>> {
-        self.on_cqe(completed)
+        self.on_terminal(terminal)
+    }
+
+    fn on_durability_enqueue_failed(&mut self, kind: DurabilitySqeKind, token: u64) {
+        self.on_enqueue_failed(kind, token);
     }
 }
 
@@ -25802,6 +25889,129 @@ mod tests {
         )?;
         assert!(core.is_idle());
         assert!(core.close().is_ok());
+        drop(driver);
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2a_durability_enqueue_failure_leaves_no_phantom_pending_token() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+        let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+        let mut core = WorkerCore::<DirectBuf>::new();
+
+        // Occupy WorkerCore's single active durability slot so begin_cycle_on_worker is rejected.
+        core.enqueue_durability_fsync(999)
+            .map_err(|e| anyhow::anyhow!("pre-occupy worker durability slot: {e:?}"))?;
+
+        let err = sm
+            .begin_cycle_on_worker(cycle, &mut core)
+            .expect_err("occupied worker slot must reject FRONTIER enqueue");
+        assert!(err.to_string().contains("failed to enqueue FRONTIER write"));
+        assert!(sm.is_poisoned());
+        assert!(
+            sm.durability_cycle_is_drained(),
+            "rejected enqueue must not leave a phantom pending_token"
+        );
+        assert!(writer.is_poisoned());
+        assert_eq!(writer.coordinator.durable_ticket_end(), 0);
+        drop(driver);
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2a_ready_durability_cancellation_settles_state_machine() -> Result<()> {
+        // 1. Ready FrontierWrite cancelled by WorkerCore::close() retires buffer and drains SM.
+        {
+            let dir = tempfile::tempdir()?;
+            let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+            let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+            let mut core = WorkerCore::<DirectBuf>::new();
+
+            sm.begin_cycle_on_worker(cycle, &mut core)?;
+            let events = core
+                .close()
+                .map_err(|e| anyhow::anyhow!("close ready frontier: {e:?}"))?;
+            crate::wal::parallel_worker::settle_durability_events(&events, &mut sm)?;
+            assert!(sm.is_poisoned());
+            assert!(sm.durability_cycle_is_drained());
+            assert!(core.is_idle());
+            assert!(writer.is_poisoned());
+            drop(events);
+            drop(driver);
+        }
+
+        // 2. Ready Fsync cancelled by WorkerCore::close() after sm.poison() clears pending_token.
+        {
+            let dir = tempfile::tempdir()?;
+            let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+            let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+            let mut core = WorkerCore::<DirectBuf>::new();
+            let sync_progress = crate::wal::parallel_worker::WalSyncProgress::default();
+
+            sm.begin_cycle_on_worker(cycle, &mut core)?;
+            let write_tag = stage_and_submit_one_durability_sqe(&mut core, &sync_progress)?;
+            dispatch_durability_cqe(
+                &mut core,
+                &mut sm,
+                write_tag,
+                WAL_V8_FRAME_LEN as i32,
+                &sync_progress,
+            )?;
+
+            // Fsync is currently Ready in WorkerCore; poison SM first, then close WorkerCore.
+            sm.poison();
+            assert!(!sm.durability_cycle_is_drained());
+            let events = core
+                .close()
+                .map_err(|e| anyhow::anyhow!("close ready fsync: {e:?}"))?;
+            crate::wal::parallel_worker::settle_durability_events(&events, &mut sm)?;
+            assert!(sm.is_poisoned());
+            assert!(sm.durability_cycle_is_drained());
+            assert!(core.is_idle());
+            assert_eq!(writer.coordinator.durable_ticket_end(), 0);
+            drop(driver);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2a_ambiguous_durability_submission_retains_buffer_until_cqe() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+        let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+        let mut core = WorkerCore::<DirectBuf>::new();
+        let sync_progress = crate::wal::parallel_worker::WalSyncProgress::default();
+
+        sm.begin_cycle_on_worker(cycle, &mut core)?;
+        let mut staged = Vec::new();
+        core.stage_sqes_into(4, &mut staged)
+            .map_err(|e| anyhow::anyhow!("stage ambiguous frontier: {e:?}"))?;
+        let crate::wal::parallel_worker::StagedSqe::Durability(sub) = staged.pop().unwrap() else {
+            anyhow::bail!("expected StagedSqe::Durability");
+        };
+        let tag = crate::wal::parallel_worker::WorkerSqeTag {
+            kind: sub.kind,
+            token: sub.token,
+        };
+        core.mark_staged_tags_ambiguous(&[tag])
+            .map_err(|e| anyhow::anyhow!("mark ambiguous: {e:?}"))?;
+        sm.poison();
+
+        assert!(core.close().is_err());
+        assert!(!sm.durability_cycle_is_drained());
+
+        dispatch_durability_cqe(
+            &mut core,
+            &mut sm,
+            tag,
+            WAL_V8_FRAME_LEN as i32,
+            &sync_progress,
+        )?;
+        assert!(core.is_idle());
+        assert!(core.close().is_ok());
+        assert!(sm.durability_cycle_is_drained());
+        assert_eq!(writer.coordinator.durable_ticket_end(), 0);
         drop(driver);
         Ok(())
     }
