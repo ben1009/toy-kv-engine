@@ -9662,6 +9662,7 @@ impl WalV8WorkerDurabilityHandler {
 
     fn poison_and_wake(&mut self) {
         self.state_machine.poison();
+        self.pending_data_completions.clear();
         self.state_machine.coordinator.wake_segment_driver_waiters();
     }
 
@@ -9747,14 +9748,18 @@ impl WalV8WorkerDurabilityHandler {
                 previous.last_sync_latency = Some(latency);
             }
             cycle.cycle_guard.complete();
-            drop(previous);
             #[cfg(feature = "bench")]
             if let Some(profile) = progress.profile() {
                 let groups = cycle.ticket_end.saturating_sub(cycle.first_ticket);
                 profile.record_wal_commit_group(groups, cycle.data_bytes);
                 profile.record_wal_frontier_write(WAL_V8_FRAME_LEN as u64, frontier_write_ns);
                 profile.record_wal_sync(groups);
+                if let Some(latency) = sync_latency {
+                    profile
+                        .record_wal_fdatasync_ns(latency.as_nanos().min(u64::MAX as u128) as u64);
+                }
             }
+            drop(previous);
             coordinator.wake_segment_driver_waiters();
             Ok(())
         });
@@ -9797,6 +9802,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
 
     fn on_durability_enqueue_failed(&mut self, kind: DurabilitySqeKind, token: u64) {
         self.state_machine.on_enqueue_failed(kind, token);
+        self.pending_data_completions.clear();
         self.state_machine.coordinator.wake_segment_driver_waiters();
     }
 
@@ -9804,6 +9810,10 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         if let Some(error) = &result.error {
             self.poison_and_wake();
             anyhow::bail!("WAL DATA worker reported terminal failure: {error}");
+        }
+        if self.state_machine.is_poisoned() || self.state_machine.coordinator.is_poisoned() {
+            self.poison_and_wake();
+            return Ok(());
         }
         self.pending_data_completions.push(result.tickets.clone());
         Ok(())
@@ -29187,6 +29197,144 @@ mod tests {
         assert_eq!(snap.wal_frontier_bytes, WAL_V8_FRAME_LEN as u64);
         assert_eq!(snap.wal_sync_count, 1);
         assert_eq!(snap.wal_sync_groups_total, 1);
+        assert!(snap.wal_fdatasync_ns > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2c_external_poison_clears_pending_data_completions_and_worker_shuts_down() -> Result<()> {
+        // 1. Handler-level check: pending DATA completions are cleared on external poison,
+        //    `durability_is_idle()` becomes true, and post-poison DATA completions are ignored.
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("u2-2c-poison-pending-handler.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = Arc::new(open_parallel_with_progress_mode(
+                &path,
+                &installed,
+                WalV8ProgressMode::Cursor,
+            )?);
+            writer.coordinator.enable_segment_driver();
+
+            let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+                coordinator: writer.coordinator.clone(),
+                pending_frontier_offsets: Arc::clone(&writer.io.pending_frontier_offsets),
+                frames_ready: Arc::clone(&writer.io.frames_ready),
+                extent_preallocator: writer.io.extent_preallocator.clone(),
+                #[cfg(feature = "bench")]
+                extent_preparation: writer.io.extent_preparation.clone(),
+                progress: Arc::clone(&writer.io.progress),
+                ticket_resources: Arc::clone(&writer.ticket_resources),
+                frontier: Arc::clone(&writer.frontier),
+                has_reservation_owner: writer.reservation_owner.is_some(),
+                physical_header_digest: writer.physical_header_digest,
+                initial_prefix_digest: writer.initial_prefix_digest,
+                max_file_size: writer.max_file_size,
+                coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+                #[cfg(test)]
+                after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+                #[cfg(test)]
+                on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+            });
+
+            handler.on_data_group_finished(&GroupWriteResult {
+                group_id: 0,
+                tickets: 0..1,
+                write_count: 1,
+                write_bytes: WAL_V8_FRAME_LEN as u64,
+                error: None,
+            })?;
+            assert_eq!(handler.pending_data_completions.len(), 1);
+            assert!(!handler.durability_is_idle());
+
+            writer.coordinator.poison();
+            let op = handler.poll_durability(Instant::now())?;
+            assert!(matches!(op, DurabilityNextOp::None));
+            assert!(handler.pending_data_completions.is_empty());
+            assert!(handler.durability_is_idle());
+
+            handler.on_data_group_finished(&GroupWriteResult {
+                group_id: 1,
+                tickets: 1..2,
+                write_count: 1,
+                write_bytes: WAL_V8_FRAME_LEN as u64,
+                error: None,
+            })?;
+            assert!(handler.pending_data_completions.is_empty());
+            assert!(handler.durability_is_idle());
+        }
+
+        // 2. Live IoWorker check: defer a DATA completion so `pending_data_completions` is
+        //    non-empty, externally poison while in retry backoff, then drop `owner` and verify
+        //    `IoWorker` shuts down and joins promptly instead of spinning forever.
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("u2-2c-poison-pending-worker.wal");
+            let installed = install_empty(&path, header())?;
+            let owner = match open_parallel_with_worker_durability(
+                &path,
+                &installed,
+                WalV8RequestedConfig::candidate(),
+            ) {
+                Ok(owner) => owner,
+                Err(error) if is_io_uring_unavailable_error(&error) => {
+                    eprintln!("skipping test (io_uring unavailable): {error:#}");
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+
+            let b0 = batch(10);
+            let p0 = owner.preflight_batch_with_write_class(
+                &b0,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job0 = owner.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p0),
+                10,
+                b0.recorded_at,
+            )?;
+
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (deferred_tx, deferred_rx) = std::sync::mpsc::channel();
+            *owner.on_data_completion_deferred_hook.lock() = Some(Box::new(move || {
+                let _ = deferred_tx.send(());
+            }));
+            let coord = owner.coordinator.clone();
+            let holder = thread::spawn(move || -> Result<()> {
+                coord.with_allocation_tail(|_| {
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                })
+            });
+            locked_rx
+                .recv_timeout(Duration::from_secs(2))
+                .context("lock holder did not enter with_allocation_tail")?;
+
+            job0.finish()?;
+            deferred_rx
+                .recv_timeout(Duration::from_secs(2))
+                .context("worker did not defer DATA completion while coordinator lock was held")?;
+
+            // Release the coordinator lock, externally poison while `pending_data_completions` is
+            // non-empty, then drop `owner` (which shuts down and joins the IoWorker).
+            let _ = release_tx.send(());
+            holder.join().expect("lock holder joins")?;
+            owner.coordinator.poison();
+
+            let (drop_tx, drop_rx) = std::sync::mpsc::channel();
+            let drop_handle = thread::spawn(move || {
+                drop(owner);
+                let _ = drop_tx.send(());
+            });
+            drop_rx.recv_timeout(Duration::from_secs(2)).context(
+                "IoWorker hung on shutdown after external poison with pending DATA completion",
+            )?;
+            drop_handle.join().expect("drop thread joins");
+        }
         Ok(())
     }
 
