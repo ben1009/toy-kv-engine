@@ -8415,6 +8415,414 @@ type FrontierObservationTuple = (
 #[cfg(feature = "bench")]
 type CoalescingObservationTuple = (u64, bool, u64, u64, u64, u64, u64, u64);
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IoSubmissionState {
+    Staged,
+    Submitted,
+    Completed,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DurabilityIoKind {
+    FrontierWrite,
+    Fsync,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DurabilitySqeDescriptor {
+    kind: DurabilityIoKind,
+    token: u64,
+    offset: u64,
+    len: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DurabilityCqe {
+    kind: DurabilityIoKind,
+    token: u64,
+    result: i32,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DurabilityCqeOutcome {
+    StagedNext(DurabilitySqeDescriptor),
+    ReadyToPublish,
+    ReclaimedAfterPoison,
+}
+
+#[allow(dead_code)]
+enum DurabilityPhase {
+    Idle,
+    Coalescing {
+        deadline: Instant,
+    },
+    FrontierWritePending {
+        cycle: PendingDurabilityCycle,
+        submission: IoSubmissionState,
+        token: u64,
+    },
+    FsyncPending {
+        cycle: PendingDurabilityCycle,
+        submission: IoSubmissionState,
+        token: u64,
+    },
+    Publishing {
+        cycle: PendingDurabilityCycle,
+    },
+    Poisoned {
+        in_flight_cycle: Option<PendingDurabilityCycle>,
+        in_flight_kind: Option<DurabilityIoKind>,
+        in_flight_token: Option<u64>,
+    },
+}
+
+/// Event-driven state machine for a single V8 FRONTIER write, fsync, and
+/// durable-prefix publication cycle (RFC 033 U1.2).
+#[allow(dead_code)]
+struct WalV8DurabilityStateMachine {
+    phase: DurabilityPhase,
+    next_token: u64,
+    coordinator: WalV8ParallelCoordinator,
+}
+
+#[allow(dead_code)]
+impl WalV8DurabilityStateMachine {
+    fn new(coordinator: WalV8ParallelCoordinator) -> Self {
+        Self {
+            phase: DurabilityPhase::Idle,
+            next_token: 1,
+            coordinator,
+        }
+    }
+
+    fn alloc_token(&mut self) -> u64 {
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        token
+    }
+
+    fn is_idle(&self) -> bool {
+        matches!(self.phase, DurabilityPhase::Idle)
+    }
+
+    fn is_poisoned(&self) -> bool {
+        matches!(self.phase, DurabilityPhase::Poisoned { .. })
+    }
+
+    fn has_outstanding_io(&self) -> bool {
+        matches!(
+            self.phase,
+            DurabilityPhase::FrontierWritePending {
+                submission: IoSubmissionState::Submitted,
+                ..
+            } | DurabilityPhase::FsyncPending {
+                submission: IoSubmissionState::Submitted,
+                ..
+            } | DurabilityPhase::Poisoned {
+                in_flight_cycle: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn can_shutdown(&self) -> bool {
+        matches!(
+            self.phase,
+            DurabilityPhase::Idle
+                | DurabilityPhase::Poisoned {
+                    in_flight_cycle: None,
+                    ..
+                }
+        )
+    }
+
+    fn coalescing_deadline(&self) -> Option<Instant> {
+        match self.phase {
+            DurabilityPhase::Coalescing { deadline } => Some(deadline),
+            _ => None,
+        }
+    }
+
+    fn submission_state(&self) -> Option<IoSubmissionState> {
+        match self.phase {
+            DurabilityPhase::FrontierWritePending { submission, .. }
+            | DurabilityPhase::FsyncPending { submission, .. } => Some(submission),
+            _ => None,
+        }
+    }
+
+    fn enter_coalescing(&mut self, deadline: Instant) -> Result<()> {
+        ensure!(
+            matches!(self.phase, DurabilityPhase::Idle),
+            "cannot enter durability coalescing from non-Idle phase"
+        );
+        self.phase = DurabilityPhase::Coalescing { deadline };
+        Ok(())
+    }
+
+    fn begin_cycle(&mut self, cycle: PendingDurabilityCycle) -> Result<DurabilitySqeDescriptor> {
+        if !matches!(
+            self.phase,
+            DurabilityPhase::Idle | DurabilityPhase::Coalescing { .. }
+        ) {
+            self.poison();
+            anyhow::bail!("cannot begin durability cycle when phase is busy or poisoned");
+        }
+        let token = self.alloc_token();
+        let desc = DurabilitySqeDescriptor {
+            kind: DurabilityIoKind::FrontierWrite,
+            token,
+            offset: cycle.reservation.frame_offset,
+            len: WAL_V8_FRAME_LEN,
+        };
+        self.phase = DurabilityPhase::FrontierWritePending {
+            cycle,
+            submission: IoSubmissionState::Staged,
+            token,
+        };
+        Ok(desc)
+    }
+
+    fn staged_sqe(&self) -> Option<DurabilitySqeDescriptor> {
+        match &self.phase {
+            DurabilityPhase::FrontierWritePending {
+                cycle,
+                submission: IoSubmissionState::Staged,
+                token,
+            } => Some(DurabilitySqeDescriptor {
+                kind: DurabilityIoKind::FrontierWrite,
+                token: *token,
+                offset: cycle.reservation.frame_offset,
+                len: WAL_V8_FRAME_LEN,
+            }),
+            DurabilityPhase::FsyncPending {
+                submission: IoSubmissionState::Staged,
+                token,
+                ..
+            } => Some(DurabilitySqeDescriptor {
+                kind: DurabilityIoKind::Fsync,
+                token: *token,
+                offset: 0,
+                len: 0,
+            }),
+            _ => None,
+        }
+    }
+
+    fn frontier_buffer_slice(&self) -> Option<&[u8]> {
+        match &self.phase {
+            DurabilityPhase::FrontierWritePending { cycle, .. } => {
+                Some(cycle.frontier_buffer.initialized_slice(0, WAL_V8_FRAME_LEN))
+            }
+            _ => None,
+        }
+    }
+
+    fn mark_submitted(&mut self, kind: DurabilityIoKind, token: u64) -> Result<()> {
+        match &mut self.phase {
+            DurabilityPhase::FrontierWritePending {
+                submission,
+                token: expected_token,
+                ..
+            } if kind == DurabilityIoKind::FrontierWrite && *expected_token == token => {
+                ensure!(
+                    *submission == IoSubmissionState::Staged,
+                    "duplicate FRONTIER write submission for token {token}"
+                );
+                *submission = IoSubmissionState::Submitted;
+                Ok(())
+            }
+            DurabilityPhase::FsyncPending {
+                submission,
+                token: expected_token,
+                ..
+            } if kind == DurabilityIoKind::Fsync && *expected_token == token => {
+                ensure!(
+                    *submission == IoSubmissionState::Staged,
+                    "duplicate Fsync submission for token {token}"
+                );
+                *submission = IoSubmissionState::Submitted;
+                Ok(())
+            }
+            _ => anyhow::bail!(
+                "cannot mark durability SQE submitted for kind={kind:?} token={token}"
+            ),
+        }
+    }
+
+    fn poison(&mut self) {
+        self.coordinator.poison();
+        let prev = std::mem::replace(
+            &mut self.phase,
+            DurabilityPhase::Poisoned {
+                in_flight_cycle: None,
+                in_flight_kind: None,
+                in_flight_token: None,
+            },
+        );
+        self.phase = match prev {
+            DurabilityPhase::FrontierWritePending {
+                cycle,
+                submission: IoSubmissionState::Submitted,
+                token,
+            } => DurabilityPhase::Poisoned {
+                in_flight_cycle: Some(cycle),
+                in_flight_kind: Some(DurabilityIoKind::FrontierWrite),
+                in_flight_token: Some(token),
+            },
+            DurabilityPhase::FsyncPending {
+                cycle,
+                submission: IoSubmissionState::Submitted,
+                token,
+            } => DurabilityPhase::Poisoned {
+                in_flight_cycle: Some(cycle),
+                in_flight_kind: Some(DurabilityIoKind::Fsync),
+                in_flight_token: Some(token),
+            },
+            DurabilityPhase::Poisoned {
+                in_flight_cycle,
+                in_flight_kind,
+                in_flight_token,
+            } => DurabilityPhase::Poisoned {
+                in_flight_cycle,
+                in_flight_kind,
+                in_flight_token,
+            },
+            _ => DurabilityPhase::Poisoned {
+                in_flight_cycle: None,
+                in_flight_kind: None,
+                in_flight_token: None,
+            },
+        };
+    }
+
+    fn on_cqe(&mut self, cqe: DurabilityCqe) -> Result<DurabilityCqeOutcome> {
+        let prev = std::mem::replace(
+            &mut self.phase,
+            DurabilityPhase::Poisoned {
+                in_flight_cycle: None,
+                in_flight_kind: None,
+                in_flight_token: None,
+            },
+        );
+        match prev {
+            DurabilityPhase::FrontierWritePending {
+                cycle,
+                submission: IoSubmissionState::Submitted,
+                token,
+            } if cqe.kind == DurabilityIoKind::FrontierWrite && cqe.token == token => {
+                if cqe.result == WAL_V8_FRAME_LEN as i32 {
+                    let next_token = self.alloc_token();
+                    self.phase = DurabilityPhase::FsyncPending {
+                        cycle,
+                        submission: IoSubmissionState::Staged,
+                        token: next_token,
+                    };
+                    Ok(DurabilityCqeOutcome::StagedNext(DurabilitySqeDescriptor {
+                        kind: DurabilityIoKind::Fsync,
+                        token: next_token,
+                        offset: 0,
+                        len: 0,
+                    }))
+                } else if cqe.result == -libc::EINTR {
+                    let next_token = self.alloc_token();
+                    let offset = cycle.reservation.frame_offset;
+                    self.phase = DurabilityPhase::FrontierWritePending {
+                        cycle,
+                        submission: IoSubmissionState::Staged,
+                        token: next_token,
+                    };
+                    Ok(DurabilityCqeOutcome::StagedNext(DurabilitySqeDescriptor {
+                        kind: DurabilityIoKind::FrontierWrite,
+                        token: next_token,
+                        offset,
+                        len: WAL_V8_FRAME_LEN,
+                    }))
+                } else {
+                    self.coordinator.poison();
+                    drop(cycle);
+                    anyhow::bail!(
+                        "v8 Parallel FRONTIER write CQE failed or short-wrote: result={}",
+                        cqe.result
+                    );
+                }
+            }
+            DurabilityPhase::FsyncPending {
+                cycle,
+                submission: IoSubmissionState::Submitted,
+                token,
+            } if cqe.kind == DurabilityIoKind::Fsync && cqe.token == token => {
+                if cqe.result == 0 {
+                    self.phase = DurabilityPhase::Publishing { cycle };
+                    Ok(DurabilityCqeOutcome::ReadyToPublish)
+                } else if cqe.result == -libc::EINTR {
+                    let next_token = self.alloc_token();
+                    self.phase = DurabilityPhase::FsyncPending {
+                        cycle,
+                        submission: IoSubmissionState::Staged,
+                        token: next_token,
+                    };
+                    Ok(DurabilityCqeOutcome::StagedNext(DurabilitySqeDescriptor {
+                        kind: DurabilityIoKind::Fsync,
+                        token: next_token,
+                        offset: 0,
+                        len: 0,
+                    }))
+                } else {
+                    self.coordinator.poison();
+                    drop(cycle);
+                    anyhow::bail!("v8 Parallel Fsync CQE failed: result={}", cqe.result);
+                }
+            }
+            DurabilityPhase::Poisoned {
+                in_flight_cycle: Some(cycle),
+                in_flight_kind: Some(expected_kind),
+                in_flight_token: Some(expected_token),
+            } if cqe.kind == expected_kind && cqe.token == expected_token => {
+                drop(cycle);
+                Ok(DurabilityCqeOutcome::ReclaimedAfterPoison)
+            }
+            other => {
+                self.phase = other;
+                self.poison();
+                anyhow::bail!(
+                    "unexpected or duplicate durability CQE: kind={:?} token={} result={}",
+                    cqe.kind,
+                    cqe.token,
+                    cqe.result
+                );
+            }
+        }
+    }
+
+    fn finish_publish<F, T>(&mut self, publish: F) -> Result<T>
+    where
+        F: FnOnce(PendingDurabilityCycle) -> Result<T>,
+    {
+        let prev = std::mem::replace(
+            &mut self.phase,
+            DurabilityPhase::Poisoned {
+                in_flight_cycle: None,
+                in_flight_kind: None,
+                in_flight_token: None,
+            },
+        );
+        let DurabilityPhase::Publishing { cycle } = prev else {
+            self.phase = prev;
+            self.poison();
+            anyhow::bail!("cannot finish durability publish when phase is not Publishing");
+        };
+        let result = publish(cycle)?;
+        self.phase = DurabilityPhase::Idle;
+        Ok(result)
+    }
+}
+
 struct ProducerCompletion {
     assignment: WalV8BatchAssignment,
     digest_ready: WalV8DigestReady,
@@ -24797,6 +25205,397 @@ mod tests {
             let previous = writer.frontier.lock();
             assert_eq!(previous.offset, initial_offset);
             assert_eq!(previous.frontier.generation, initial_generation);
+        }
+        Ok(())
+    }
+
+    fn prepare_test_durability_cycle(
+        dir: &Path,
+    ) -> Result<(
+        WalV8ParallelWriter,
+        WalV8DurabilityDriver,
+        PendingDurabilityCycle,
+        u64,
+    )> {
+        let path = dir.join("u1-2-state-machine.wal");
+        let installed = install_empty(&path, header())?;
+        let writer =
+            open_parallel_with_progress_mode(&path, &installed, WalV8ProgressMode::Cursor)?;
+        let b = batch(10);
+        let prepared = writer.preflight_batch_with_write_class(
+            &b,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job = writer.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(prepared),
+            10,
+            b.recorded_at,
+        )?;
+        let ticket_end = job.assignment().segment_ticket + 1;
+        job.finish()?;
+
+        let mut driver = writer
+            .coordinator
+            .acquire_durability_driver(ticket_end)?
+            .context("expected durability driver")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let snapshot = loop {
+            let snap = {
+                let _frontier = writer.frontier.lock();
+                writer.io.advance_and_snapshot_with_context(
+                    &mut driver,
+                    false,
+                    WalV8DurabilityContext::Parallel { generation: 0 },
+                )?
+            };
+            if !snap.ready_prefix.is_empty() {
+                break snap;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!(
+                    "timed out waiting for ready prefix: durable_ticket_end={}, admitted_ticket_count={}, poisoned={}, closed={}",
+                    snap.durable_ticket_end,
+                    snap.admitted_ticket_count,
+                    snap.poisoned,
+                    snap.closed,
+                );
+            }
+            writer
+                .io
+                .wait_for_progress(remaining.min(Duration::from_secs(1)))?;
+        };
+        let cycle = {
+            let previous = writer.frontier.lock();
+            writer.prepare_durability_cycle(
+                &previous,
+                snapshot.durable_ticket_end,
+                &snapshot.ready_prefix,
+                false,
+                #[cfg(feature = "bench")]
+                None,
+            )?
+        };
+        Ok((writer, driver, cycle, ticket_end))
+    }
+
+    #[test]
+    fn u1_2_durability_state_machine_happy_path_and_publish() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (writer, driver, cycle, ticket_end) = prepare_test_durability_cycle(dir.path())?;
+        let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+        assert!(sm.is_idle());
+        assert!(sm.can_shutdown());
+
+        let deadline = Instant::now() + Duration::from_micros(100);
+        sm.enter_coalescing(deadline)?;
+        assert_eq!(sm.coalescing_deadline(), Some(deadline));
+
+        let write_sqe = sm.begin_cycle(cycle)?;
+        assert_eq!(write_sqe.kind, DurabilityIoKind::FrontierWrite);
+        assert_eq!(write_sqe.len, WAL_V8_FRAME_LEN);
+        assert_eq!(sm.submission_state(), Some(IoSubmissionState::Staged));
+        assert_eq!(
+            sm.frontier_buffer_slice().map(|s| s.len()),
+            Some(WAL_V8_FRAME_LEN)
+        );
+
+        sm.mark_submitted(write_sqe.kind, write_sqe.token)?;
+        assert_eq!(sm.submission_state(), Some(IoSubmissionState::Submitted));
+        assert!(sm.has_outstanding_io());
+        assert!(!sm.can_shutdown());
+
+        let outcome = sm.on_cqe(DurabilityCqe {
+            kind: DurabilityIoKind::FrontierWrite,
+            token: write_sqe.token,
+            result: WAL_V8_FRAME_LEN as i32,
+        })?;
+        let DurabilityCqeOutcome::StagedNext(fsync_sqe) = outcome else {
+            anyhow::bail!("expected StagedNext(Fsync)");
+        };
+        assert_eq!(fsync_sqe.kind, DurabilityIoKind::Fsync);
+        assert_eq!(sm.submission_state(), Some(IoSubmissionState::Staged));
+
+        sm.mark_submitted(fsync_sqe.kind, fsync_sqe.token)?;
+        let outcome = sm.on_cqe(DurabilityCqe {
+            kind: DurabilityIoKind::Fsync,
+            token: fsync_sqe.token,
+            result: 0,
+        })?;
+        assert_eq!(outcome, DurabilityCqeOutcome::ReadyToPublish);
+        assert!(!sm.has_outstanding_io());
+
+        sm.finish_publish(|cycle| {
+            let mut previous = writer.frontier.lock();
+            writer.publish_durability_cycle(
+                cycle,
+                &mut previous,
+                #[cfg(feature = "bench")]
+                None,
+                #[cfg(feature = "bench")]
+                None,
+                #[cfg(feature = "bench")]
+                None,
+            )
+        })?;
+        assert!(sm.is_idle());
+        assert!(sm.can_shutdown());
+        assert!(!writer.is_poisoned());
+        assert_eq!(writer.coordinator.durable_ticket_end(), ticket_end);
+        drop(driver);
+        Ok(())
+    }
+
+    #[test]
+    fn u1_2_durability_state_machine_eintr_retries_write_and_fsync() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+        let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+
+        let write_sqe1 = sm.begin_cycle(cycle)?;
+        sm.mark_submitted(write_sqe1.kind, write_sqe1.token)?;
+        let DurabilityCqeOutcome::StagedNext(write_sqe2) = sm.on_cqe(DurabilityCqe {
+            kind: DurabilityIoKind::FrontierWrite,
+            token: write_sqe1.token,
+            result: -libc::EINTR,
+        })?
+        else {
+            anyhow::bail!("expected retry SQE after write EINTR");
+        };
+        assert_eq!(write_sqe2.kind, DurabilityIoKind::FrontierWrite);
+        assert_ne!(write_sqe2.token, write_sqe1.token);
+        assert_eq!(sm.staged_sqe(), Some(write_sqe2));
+
+        sm.mark_submitted(write_sqe2.kind, write_sqe2.token)?;
+        let DurabilityCqeOutcome::StagedNext(fsync_sqe1) = sm.on_cqe(DurabilityCqe {
+            kind: DurabilityIoKind::FrontierWrite,
+            token: write_sqe2.token,
+            result: WAL_V8_FRAME_LEN as i32,
+        })?
+        else {
+            anyhow::bail!("expected Fsync SQE after write success");
+        };
+
+        sm.mark_submitted(fsync_sqe1.kind, fsync_sqe1.token)?;
+        let DurabilityCqeOutcome::StagedNext(fsync_sqe2) = sm.on_cqe(DurabilityCqe {
+            kind: DurabilityIoKind::Fsync,
+            token: fsync_sqe1.token,
+            result: -libc::EINTR,
+        })?
+        else {
+            anyhow::bail!("expected retry SQE after fsync EINTR");
+        };
+        assert_eq!(fsync_sqe2.kind, DurabilityIoKind::Fsync);
+        assert_ne!(fsync_sqe2.token, fsync_sqe1.token);
+
+        sm.mark_submitted(fsync_sqe2.kind, fsync_sqe2.token)?;
+        let outcome = sm.on_cqe(DurabilityCqe {
+            kind: DurabilityIoKind::Fsync,
+            token: fsync_sqe2.token,
+            result: 0,
+        })?;
+        assert_eq!(outcome, DurabilityCqeOutcome::ReadyToPublish);
+        assert!(!writer.is_poisoned());
+        sm.finish_publish(|cycle| {
+            let mut previous = writer.frontier.lock();
+            writer.publish_durability_cycle(
+                cycle,
+                &mut previous,
+                #[cfg(feature = "bench")]
+                None,
+                #[cfg(feature = "bench")]
+                None,
+                #[cfg(feature = "bench")]
+                None,
+            )
+        })?;
+        drop(driver);
+        Ok(())
+    }
+
+    #[test]
+    fn u1_2_durability_state_machine_short_write_and_io_error_poison() -> Result<()> {
+        for (fail_at_fsync, cqe_result) in [
+            (false, (WAL_V8_FRAME_LEN - 1) as i32),
+            (false, 0),
+            (false, -libc::EIO),
+            (true, -libc::EIO),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+            let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+            let write_sqe = sm.begin_cycle(cycle)?;
+            sm.mark_submitted(write_sqe.kind, write_sqe.token)?;
+            let err = if !fail_at_fsync {
+                sm.on_cqe(DurabilityCqe {
+                    kind: DurabilityIoKind::FrontierWrite,
+                    token: write_sqe.token,
+                    result: cqe_result,
+                })
+                .expect_err("short write or write error must poison")
+            } else {
+                let DurabilityCqeOutcome::StagedNext(fsync_sqe) = sm.on_cqe(DurabilityCqe {
+                    kind: DurabilityIoKind::FrontierWrite,
+                    token: write_sqe.token,
+                    result: WAL_V8_FRAME_LEN as i32,
+                })?
+                else {
+                    anyhow::bail!("expected Fsync SQE");
+                };
+                sm.mark_submitted(fsync_sqe.kind, fsync_sqe.token)?;
+                sm.on_cqe(DurabilityCqe {
+                    kind: DurabilityIoKind::Fsync,
+                    token: fsync_sqe.token,
+                    result: cqe_result,
+                })
+                .expect_err("fsync error must poison")
+            };
+            assert!(!err.to_string().is_empty());
+            assert!(sm.is_poisoned());
+            assert!(!sm.has_outstanding_io());
+            assert!(sm.can_shutdown());
+            assert!(writer.is_poisoned());
+            assert_eq!(writer.coordinator.durable_ticket_end(), 0);
+            drop(driver);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn u1_2_durability_state_machine_partial_submission_prevents_duplicate() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+        let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+
+        let write_sqe = sm.begin_cycle(cycle)?;
+        // Partial submission retry: staged_sqe() returns the same descriptor until submitted.
+        assert_eq!(sm.staged_sqe(), Some(write_sqe));
+        assert_eq!(sm.staged_sqe(), Some(write_sqe));
+        sm.mark_submitted(write_sqe.kind, write_sqe.token)?;
+        assert_eq!(sm.staged_sqe(), None);
+        assert!(sm.mark_submitted(write_sqe.kind, write_sqe.token).is_err());
+
+        sm.poison();
+        let reclaimed = sm.on_cqe(DurabilityCqe {
+            kind: write_sqe.kind,
+            token: write_sqe.token,
+            result: WAL_V8_FRAME_LEN as i32,
+        })?;
+        assert_eq!(reclaimed, DurabilityCqeOutcome::ReclaimedAfterPoison);
+        drop(driver);
+        Ok(())
+    }
+
+    #[test]
+    fn u1_2_durability_state_machine_duplicate_and_illegal_cqes_poison() -> Result<()> {
+        // 1. CQE while Staged (never submitted) poisons and reclaims immediately.
+        {
+            let dir = tempfile::tempdir()?;
+            let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+            let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+            let write_sqe = sm.begin_cycle(cycle)?;
+            assert!(
+                sm.on_cqe(DurabilityCqe {
+                    kind: write_sqe.kind,
+                    token: write_sqe.token,
+                    result: WAL_V8_FRAME_LEN as i32,
+                })
+                .is_err()
+            );
+            assert!(sm.is_poisoned());
+            assert!(sm.can_shutdown());
+            assert!(writer.is_poisoned());
+            drop(driver);
+        }
+
+        // 2. Wrong kind or wrong token while Submitted poisons and retains in-flight buffer until
+        //    real CQE.
+        {
+            let dir = tempfile::tempdir()?;
+            let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+            let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+            let write_sqe = sm.begin_cycle(cycle)?;
+            sm.mark_submitted(write_sqe.kind, write_sqe.token)?;
+
+            assert!(
+                sm.on_cqe(DurabilityCqe {
+                    kind: DurabilityIoKind::Fsync,
+                    token: write_sqe.token,
+                    result: 0,
+                })
+                .is_err()
+            );
+            assert!(sm.is_poisoned());
+            assert!(sm.has_outstanding_io());
+            assert!(!sm.can_shutdown());
+            assert!(writer.is_poisoned());
+
+            // Real CQE arrives later and reclaims the buffer.
+            assert_eq!(
+                sm.on_cqe(DurabilityCqe {
+                    kind: write_sqe.kind,
+                    token: write_sqe.token,
+                    result: WAL_V8_FRAME_LEN as i32,
+                })?,
+                DurabilityCqeOutcome::ReclaimedAfterPoison
+            );
+            assert!(!sm.has_outstanding_io());
+            assert!(sm.can_shutdown());
+
+            // Duplicate CQE after reclaim fails cleanly.
+            assert!(
+                sm.on_cqe(DurabilityCqe {
+                    kind: write_sqe.kind,
+                    token: write_sqe.token,
+                    result: WAL_V8_FRAME_LEN as i32,
+                })
+                .is_err()
+            );
+            drop(driver);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn u1_2_durability_state_machine_poison_retains_submitted_buffer_until_cqe_reaped() -> Result<()>
+    {
+        // Submitted -> poison() retains buffer until CQE is reaped.
+        {
+            let dir = tempfile::tempdir()?;
+            let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+            let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+            let write_sqe = sm.begin_cycle(cycle)?;
+            sm.mark_submitted(write_sqe.kind, write_sqe.token)?;
+            sm.poison();
+            assert!(writer.is_poisoned());
+            assert!(sm.is_poisoned());
+            assert!(sm.has_outstanding_io());
+            assert!(!sm.can_shutdown());
+
+            let outcome = sm.on_cqe(DurabilityCqe {
+                kind: write_sqe.kind,
+                token: write_sqe.token,
+                result: WAL_V8_FRAME_LEN as i32,
+            })?;
+            assert_eq!(outcome, DurabilityCqeOutcome::ReclaimedAfterPoison);
+            assert!(!sm.has_outstanding_io());
+            assert!(sm.can_shutdown());
+            drop(driver);
+        }
+
+        // Staged -> poison() reclaims immediately.
+        {
+            let dir = tempfile::tempdir()?;
+            let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+            let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+            let _write_sqe = sm.begin_cycle(cycle)?;
+            sm.poison();
+            assert!(writer.is_poisoned());
+            assert!(sm.is_poisoned());
+            assert!(!sm.has_outstanding_io());
+            assert!(sm.can_shutdown());
+            drop(driver);
         }
         Ok(())
     }
