@@ -1899,25 +1899,36 @@ impl WalV8SlidingExtentPreparation {
     }
 
     #[allow(dead_code)]
-    fn try_check_prepared_through(&self, required_end: u64) -> Result<bool> {
+    fn try_check_prepared_through(&self, required_end: u64) -> Result<ExtentReadiness> {
         ensure!(
             required_end <= self.max_file_size,
             "sliding V8 extent preparation exceeds the WAL segment limit"
         );
         if self.mode == WalExtentPreparationMode::SlidingInitialize {
-            let state = self.state.lock();
+            let Some(state) = self.state.try_lock() else {
+                return Ok(ExtentReadiness::BackgroundPending);
+            };
             if let Some(failure) = &state.failure {
                 anyhow::bail!("V8 sliding extent preparation failed: {failure}");
             }
             if required_end <= state.prepared_end {
-                return Ok(true);
+                return Ok(ExtentReadiness::Ready);
             }
             drop(state);
             self.queue_background_preparation(required_end)?;
-            return Ok(false);
+            return Ok(ExtentReadiness::BackgroundPending);
         }
-        self.ensure_prepared_through(required_end)?;
-        Ok(true)
+        let Some(state) = self.state.try_lock() else {
+            return Ok(ExtentReadiness::BackgroundPending);
+        };
+        if let Some(failure) = &state.failure {
+            anyhow::bail!("V8 sliding extent preparation failed: {failure}");
+        }
+        if required_end <= state.prepared_end {
+            Ok(ExtentReadiness::Ready)
+        } else {
+            Ok(ExtentReadiness::NeedsPreparation)
+        }
     }
 
     fn ensure_prepared_through(&self, required_end: u64) -> Result<()> {
@@ -2874,25 +2885,40 @@ impl WalV8ExtentPreallocator {
     }
 
     #[allow(dead_code)]
-    fn try_check_prepared_through(&self, required_end: u64) -> Result<bool> {
+    fn try_check_prepared_through(&self, required_end: u64) -> Result<ExtentReadiness> {
         ensure!(
             required_end <= self.max_file_size,
             "V8 sliding extent preparation exceeds the WAL segment limit"
         );
-        if self.strategy.uses_lookahead() {
-            let state = self.state.lock();
-            if let Some(failure) = &state.failure {
-                anyhow::bail!("V8 extent preparation failed: {failure}");
-            }
-            if required_end <= state.prepared_end {
-                return Ok(true);
-            }
-            drop(state);
-            self.queue_background_preparation(required_end)?;
-            return Ok(false);
+        let Some(mut state) = self.state.try_lock() else {
+            return Ok(ExtentReadiness::BackgroundPending);
+        };
+        if let Some(failure) = &state.failure {
+            anyhow::bail!("V8 extent preparation failed: {failure}");
         }
-        self.ensure_prepared_through(required_end)?;
-        Ok(true)
+        if required_end <= state.prepared_end {
+            return Ok(ExtentReadiness::Ready);
+        }
+        if self.strategy.uses_lookahead() {
+            if self.strategy.is_point_only()
+                && !self.has_unprepared_lookahead_extent(&mut state, required_end)
+            {
+                return Ok(ExtentReadiness::NeedsPreparation);
+            }
+            if required_end > state.requested_end {
+                if !state.background_request_pending {
+                    self.worker_handle.send(
+                        (),
+                        "V8 extent lookahead worker is unavailable",
+                        "V8 extent lookahead worker stopped unexpectedly",
+                    )?;
+                    state.background_request_pending = true;
+                }
+                state.requested_end = required_end;
+            }
+            return Ok(ExtentReadiness::BackgroundPending);
+        }
+        Ok(ExtentReadiness::NeedsPreparation)
     }
 
     fn ensure_prepared_through(&self, required_end: u64) -> Result<()> {
@@ -6518,6 +6544,7 @@ impl WalV8DataBackend {
 struct WalV8ParallelIo {
     data_backend: WalV8DataBackend,
     submission: Mutex<WalV8SubmissionState>,
+    pending_frontier_offsets: crossbeam_queue::SegQueue<u64>,
     frames_ready: Condvar,
     #[cfg(test)]
     group_join_micros: std::sync::atomic::AtomicU64,
@@ -6890,6 +6917,7 @@ impl WalV8ParallelIo {
                 #[cfg(feature = "bench")]
                 data_submit_hol: None,
             }),
+            pending_frontier_offsets: crossbeam_queue::SegQueue::new(),
             frames_ready: Condvar::new(),
             #[cfg(test)]
             group_join_micros: std::sync::atomic::AtomicU64::new(
@@ -7386,21 +7414,30 @@ impl WalV8ParallelIo {
     }
 
     #[allow(dead_code)]
-    fn try_check_extent_prepared_through(&self, required_end: u64) -> Result<bool> {
-        if let Some(preallocator) = &self.extent_preallocator
-            && !preallocator.try_check_prepared_through(required_end)?
-        {
-            return Ok(false);
+    fn try_check_extent_prepared_through(&self, required_end: u64) -> Result<ExtentReadiness> {
+        let mut readiness = ExtentReadiness::Ready;
+        if let Some(preallocator) = &self.extent_preallocator {
+            match preallocator.try_check_prepared_through(required_end)? {
+                ExtentReadiness::Ready => {}
+                ExtentReadiness::NeedsPreparation => return Ok(ExtentReadiness::NeedsPreparation),
+                ExtentReadiness::BackgroundPending => {
+                    readiness = ExtentReadiness::BackgroundPending;
+                }
+            }
         }
 
         #[cfg(feature = "bench")]
-        if let Some(preparation) = &self.extent_preparation
-            && !preparation.try_check_prepared_through(required_end)?
-        {
-            return Ok(false);
+        if let Some(preparation) = &self.extent_preparation {
+            match preparation.try_check_prepared_through(required_end)? {
+                ExtentReadiness::Ready => {}
+                ExtentReadiness::NeedsPreparation => return Ok(ExtentReadiness::NeedsPreparation),
+                ExtentReadiness::BackgroundPending => {
+                    readiness = ExtentReadiness::BackgroundPending;
+                }
+            }
         }
 
-        Ok(true)
+        Ok(readiness)
     }
 
     fn ensure_extent_prepared_through(&self, required_end: u64) -> Result<()> {
@@ -7477,35 +7514,41 @@ impl WalV8ParallelIo {
             .store(enabled, std::sync::atomic::Ordering::Release);
     }
 
+    fn absorb_pending_frontier_offsets(&self, submission: &mut WalV8SubmissionState) -> Result<()> {
+        while let Some(offset) = self.pending_frontier_offsets.pop() {
+            ensure!(
+                submission
+                    .next_file_offset
+                    .is_none_or(|next_offset| offset >= next_offset),
+                "v8 FRONTIER worker offset precedes submitted DATA"
+            );
+            if !submission.submit_any_ready_ticket
+                || matches!(self.data_backend, WalV8DataBackend::SoloDirect { .. })
+                || matches!(
+                    &self.data_backend,
+                    WalV8DataBackend::Adaptive(adaptive)
+                        if adaptive.atomic_parallel_active_generation().is_none()
+                )
+            {
+                ensure!(
+                    submission.frontier_offsets.insert(offset),
+                    "v8 FRONTIER worker offset was registered twice"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Non-blocking variant of `register_frontier_offset` for the Worker thread
-    /// (RFC 033 U2.2b): records the FRONTIER physical gap and wakes producers
-    /// without draining or acquiring `GroupSlots` permits.
+    /// (RFC 033 U2.2b): records the FRONTIER physical gap in a lock-free queue
+    /// and wakes producers without acquiring `self.submission` or `GroupSlots`.
     #[allow(dead_code)]
     fn register_frontier_offset_nonblocking(&self, offset: u64) -> Result<()> {
         ensure!(
             offset.is_multiple_of(FRAME_LEN_U64),
             "v8 FRONTIER worker offset is not frame aligned"
         );
-        let mut submission = self.submission.lock();
-        ensure!(
-            submission
-                .next_file_offset
-                .is_none_or(|next_offset| offset >= next_offset),
-            "v8 FRONTIER worker offset precedes submitted DATA"
-        );
-        if !submission.submit_any_ready_ticket
-            || matches!(self.data_backend, WalV8DataBackend::SoloDirect { .. })
-            || matches!(
-                &self.data_backend,
-                WalV8DataBackend::Adaptive(adaptive)
-                    if adaptive.atomic_parallel_active_generation().is_none()
-            )
-        {
-            ensure!(
-                submission.frontier_offsets.insert(offset),
-                "v8 FRONTIER worker offset was registered twice"
-            );
-        }
+        self.pending_frontier_offsets.push(offset);
         self.frames_ready.notify_all();
         Ok(())
     }
@@ -7516,6 +7559,7 @@ impl WalV8ParallelIo {
             "v8 FRONTIER worker offset is not frame aligned"
         );
         let mut submission = self.submission.lock();
+        self.absorb_pending_frontier_offsets(&mut submission)?;
         ensure!(
             submission
                 .next_file_offset
@@ -7646,6 +7690,7 @@ impl WalV8ParallelIo {
 
         let mut submission =
             crate::wal::data_submit_cpu::measure!(SubmissionWait, self.submission.lock());
+        self.absorb_pending_frontier_offsets(&mut submission)?;
         #[cfg(feature = "bench")]
         let hold = crate::wal::data_submit_cpu::Timer::new(
             crate::wal::data_submit_cpu::Phase::SubmissionHold,
@@ -8029,6 +8074,7 @@ impl WalV8ParallelIo {
     /// admission-assigned offset while allowing later tickets to pass a
     /// producer whose DATA buffer is not ready yet.
     fn drain_ready_tickets_locked(&self, state: &mut WalV8SubmissionState) -> Result<()> {
+        self.absorb_pending_frontier_offsets(state)?;
         let admitted_end = self.coordinator.admitted_ticket_end();
         while let Some((&ticket, _)) = state.pending.first_key_value() {
             ensure!(
@@ -8156,6 +8202,7 @@ impl WalV8ParallelIo {
     }
 
     fn drain_ready_locked(&self, state: &mut WalV8SubmissionState) -> Result<()> {
+        self.absorb_pending_frontier_offsets(state)?;
         let admitted_end = self.coordinator.admitted_ticket_end();
 
         loop {
@@ -8451,6 +8498,14 @@ impl Drop for WalV8FrontierCycleGuard {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtentReadiness {
+    Ready,
+    BackgroundPending,
+    NeedsPreparation,
+}
+
 /// Owns all per-cycle state and guards for one V8 FRONTIER write, fsync, and
 /// durable-prefix publication cycle.
 struct PendingDurabilityCycle {
@@ -8461,6 +8516,7 @@ struct PendingDurabilityCycle {
     frontier_buffer: Option<DirectBuf>,
     frontier_digest: [u8; 32],
     cycle_guard: WalV8FrontierCycleGuard,
+    extent_credit_consumed: bool,
     #[cfg(feature = "bench")]
     preparation_wall_ns: u64,
     #[cfg(feature = "bench")]
@@ -8518,6 +8574,10 @@ enum NonblockingPrepareOutcome {
         cycle: PendingDurabilityCycle,
         required_end: u64,
         retry_after: Instant,
+    },
+    NeedsPreparation {
+        cycle: PendingDurabilityCycle,
+        required_end: u64,
     },
 }
 
@@ -8664,7 +8724,10 @@ impl WalV8DurabilityStateMachine {
         Ok(())
     }
 
-    fn resume_from_extent_pending(&mut self) -> Result<DurabilityNextOp<DirectBuf>> {
+    fn resume_from_extent_pending(
+        &mut self,
+        consume_credit: impl FnOnce(u64, u64) -> Result<()>,
+    ) -> Result<DurabilityNextOp<DirectBuf>> {
         if self.sync_external_poison() {
             anyhow::bail!("cannot resume durability cycle while coordinator is poisoned");
         }
@@ -8674,11 +8737,27 @@ impl WalV8DurabilityStateMachine {
                 pending_token: None,
             },
         );
-        let DurabilityPhase::ExtentPending { mut cycle, .. } = prev else {
+        let DurabilityPhase::ExtentPending {
+            mut cycle,
+            required_end,
+            ..
+        } = prev
+        else {
             self.phase = prev;
             self.poison();
             anyhow::bail!("cannot resume extent pending when phase is not ExtentPending");
         };
+        if cycle.extent_credit_consumed {
+            self.coordinator.poison();
+            drop(cycle);
+            anyhow::bail!("ExtentPending cycle already consumed extent source credit");
+        }
+        if let Err(error) = consume_credit(cycle.reservation.frame_offset, required_end) {
+            self.coordinator.poison();
+            drop(cycle);
+            return Err(error);
+        }
+        cycle.extent_credit_consumed = true;
         let buffer = cycle
             .frontier_buffer
             .take()
@@ -8693,16 +8772,18 @@ impl WalV8DurabilityStateMachine {
         })
     }
 
-    fn poll_schedule<P, E>(
+    fn poll_schedule<P, E, C>(
         &mut self,
         now: Instant,
         coalesce_budget: Duration,
         prepare: P,
         check_extent: E,
+        consume_credit: C,
     ) -> Result<DurabilityNextOp<DirectBuf>>
     where
         P: FnOnce(u64, &WalV8ReadyPrefix, Instant) -> Result<NonblockingPrepareOutcome>,
-        E: FnOnce(u64, u64) -> Result<bool>,
+        E: FnOnce(u64, u64) -> Result<ExtentReadiness>,
+        C: FnOnce(u64, u64) -> Result<()>,
     {
         if self.sync_external_poison() {
             return Ok(DurabilityNextOp::None);
@@ -8733,6 +8814,16 @@ impl WalV8DurabilityStateMachine {
                         self.enter_extent_pending(cycle, required_end, retry_after)?;
                         Ok(DurabilityNextOp::None)
                     }
+                    NonblockingPrepareOutcome::NeedsPreparation {
+                        cycle,
+                        required_end,
+                    } => {
+                        self.poison();
+                        drop(cycle);
+                        anyhow::bail!(
+                            "non-blocking FRONTIER cycle requires synchronous extent preparation through {required_end}"
+                        );
+                    }
                 }
             }
             DurabilityPhase::Coalescing { deadline } => {
@@ -8759,6 +8850,16 @@ impl WalV8DurabilityStateMachine {
                         self.enter_extent_pending(cycle, required_end, retry_after)?;
                         Ok(DurabilityNextOp::None)
                     }
+                    NonblockingPrepareOutcome::NeedsPreparation {
+                        cycle,
+                        required_end,
+                    } => {
+                        self.poison();
+                        drop(cycle);
+                        anyhow::bail!(
+                            "non-blocking FRONTIER cycle requires synchronous extent preparation through {required_end}"
+                        );
+                    }
                 }
             }
             DurabilityPhase::ExtentPending {
@@ -8771,13 +8872,21 @@ impl WalV8DurabilityStateMachine {
                 }
                 let frame_offset = cycle.reservation.frame_offset;
                 let required_end = *required_end;
-                if check_extent(frame_offset, required_end)? {
-                    self.resume_from_extent_pending()
-                } else {
-                    if let DurabilityPhase::ExtentPending { retry_after, .. } = &mut self.phase {
-                        *retry_after = now + Duration::from_micros(200);
+                match check_extent(frame_offset, required_end)? {
+                    ExtentReadiness::Ready => self.resume_from_extent_pending(consume_credit),
+                    ExtentReadiness::BackgroundPending => {
+                        if let DurabilityPhase::ExtentPending { retry_after, .. } = &mut self.phase
+                        {
+                            *retry_after = now + Duration::from_micros(200);
+                        }
+                        Ok(DurabilityNextOp::None)
                     }
-                    Ok(DurabilityNextOp::None)
+                    ExtentReadiness::NeedsPreparation => {
+                        self.poison();
+                        anyhow::bail!(
+                            "ExtentPending cycle requires synchronous extent preparation through {required_end}"
+                        );
+                    }
                 }
             }
             DurabilityPhase::FrontierWritePending { .. }
@@ -8803,6 +8912,11 @@ impl WalV8DurabilityStateMachine {
         ) {
             self.poison();
             anyhow::bail!("cannot begin durability cycle when phase is busy or poisoned");
+        }
+        if !cycle.extent_credit_consumed {
+            self.poison();
+            drop(cycle);
+            anyhow::bail!("FRONTIER cycle must consume extent source credit before submission");
         }
         let buffer = cycle
             .frontier_buffer
@@ -9087,6 +9201,10 @@ impl DurabilityCqeHandler<DirectBuf> for WalV8DurabilityStateMachine {
 
     fn on_durability_enqueue_failed(&mut self, kind: DurabilitySqeKind, token: u64) {
         self.on_enqueue_failed(kind, token);
+    }
+
+    fn is_durability_poisoned(&self) -> bool {
+        self.is_poisoned()
     }
 }
 
@@ -11970,8 +12088,9 @@ impl WalV8ParallelWriter {
         {
             preallocator.register_solo_point_frontier(reservation.frame_offset, frontier_end)?;
         }
-        let extent_ready = self.io.try_check_extent_prepared_through(frontier_end)?;
-        if extent_ready {
+        let extent_readiness = self.io.try_check_extent_prepared_through(frontier_end)?;
+        let extent_credit_consumed = extent_readiness == ExtentReadiness::Ready;
+        if extent_credit_consumed {
             self.io
                 .consume_extent_source_credit(reservation.frame_offset, frontier_end)?;
         }
@@ -12009,19 +12128,23 @@ impl WalV8ParallelWriter {
             frontier_buffer: Some(frontier_buffer),
             frontier_digest,
             cycle_guard,
+            extent_credit_consumed,
             #[cfg(feature = "bench")]
             preparation_wall_ns: 0,
             #[cfg(feature = "bench")]
             preparation_cpu_ns: 0,
         };
-        if extent_ready {
-            Ok(NonblockingPrepareOutcome::Prepared(cycle))
-        } else {
-            Ok(NonblockingPrepareOutcome::ExtentPending {
+        match extent_readiness {
+            ExtentReadiness::Ready => Ok(NonblockingPrepareOutcome::Prepared(cycle)),
+            ExtentReadiness::BackgroundPending => Ok(NonblockingPrepareOutcome::ExtentPending {
                 cycle,
                 required_end: frontier_end,
                 retry_after: now + Duration::from_micros(200),
-            })
+            }),
+            ExtentReadiness::NeedsPreparation => Ok(NonblockingPrepareOutcome::NeedsPreparation {
+                cycle,
+                required_end: frontier_end,
+            }),
         }
     }
 
@@ -12119,6 +12242,7 @@ impl WalV8ParallelWriter {
             frontier_buffer: Some(frontier_buffer),
             frontier_digest,
             cycle_guard,
+            extent_credit_consumed: true,
             #[cfg(feature = "bench")]
             preparation_wall_ns,
             #[cfg(feature = "bench")]
@@ -26386,89 +26510,152 @@ mod tests {
 
     #[test]
     fn u2_2b_nonblocking_ready_prefix_and_coalescing_deadline() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("u2-2b-coalesce.wal");
-        let installed = install_empty(&path, header())?;
-        let writer =
-            open_parallel_with_progress_mode(&path, &installed, WalV8ProgressMode::Cursor)?;
-        let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+        // 1. Early flush when ready_prefix.len() reaches admitted_ticket_count.
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("u2-2b-coalesce-early.wal");
+            let installed = install_empty(&path, header())?;
+            let writer =
+                open_parallel_with_progress_mode(&path, &installed, WalV8ProgressMode::Cursor)?;
+            let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
 
-        for seq in 0_u64..2 {
-            let b = batch((seq + 1) * 10);
-            let prepared = writer.preflight_batch_with_write_class(
-                &b,
-                LIVE_WAL_V5_LIMITS,
-                WalV8WriteClass::Point,
+            for seq in 0_u64..2 {
+                let b = batch((seq + 1) * 10);
+                let prepared = writer.preflight_batch_with_write_class(
+                    &b,
+                    LIVE_WAL_V5_LIMITS,
+                    WalV8WriteClass::Point,
+                )?;
+                let job = writer.admit_prepared_point_batch(
+                    WalV8PointAdmissionScratch::new(prepared),
+                    (seq + 1) * 10,
+                    b.recorded_at,
+                )?;
+                job.finish()?;
+            }
+
+            let snapshot = writer
+                .coordinator
+                .apply_worker_data_group_and_snapshot(&(0..1))?;
+            assert_eq!(snapshot.ready_prefix.len(), 1);
+            assert_eq!(snapshot.admitted_ticket_count, 2);
+
+            let t0 = Instant::now();
+            let budget = Duration::from_micros(500);
+            let op = sm.poll_schedule(
+                t0,
+                budget,
+                |first_ticket, ready, now| {
+                    let previous = writer.frontier.lock();
+                    writer.prepare_durability_cycle_nonblocking(
+                        &previous,
+                        first_ticket,
+                        ready,
+                        false,
+                        now,
+                    )
+                },
+                |_, _| Ok(ExtentReadiness::Ready),
+                |_, _| Ok(()),
             )?;
-            let job = writer.admit_prepared_point_batch(
-                WalV8PointAdmissionScratch::new(prepared),
-                (seq + 1) * 10,
-                b.recorded_at,
+            assert!(matches!(op, DurabilityNextOp::None));
+            assert_eq!(sm.next_durability_deadline(), Some(t0 + budget));
+
+            let op = sm.poll_schedule(
+                t0 + Duration::from_micros(100),
+                budget,
+                |_, _, _| anyhow::bail!("must not prepare before coalescing deadline"),
+                |_, _| Ok(ExtentReadiness::Ready),
+                |_, _| Ok(()),
             )?;
-            job.finish()?;
+            assert!(matches!(op, DurabilityNextOp::None));
+
+            let snapshot2 = writer
+                .coordinator
+                .apply_worker_data_group_and_snapshot(&(1..2))?;
+            assert_eq!(snapshot2.ready_prefix.len(), 2);
+
+            let op = sm.poll_schedule(
+                t0 + Duration::from_micros(150),
+                budget,
+                |first_ticket, ready, now| {
+                    let previous = writer.frontier.lock();
+                    writer.prepare_durability_cycle_nonblocking(
+                        &previous,
+                        first_ticket,
+                        ready,
+                        false,
+                        now,
+                    )
+                },
+                |_, _| Ok(ExtentReadiness::Ready),
+                |_, _| Ok(()),
+            )?;
+            assert!(matches!(op, DurabilityNextOp::EnqueueFrontierWrite { .. }));
+            assert_eq!(sm.next_durability_deadline(), None);
+            sm.poison();
         }
 
-        // Complete only ticket 0; ticket 1 remains in flight.
-        let snapshot = writer
-            .coordinator
-            .apply_worker_data_group_and_snapshot(&(0..1))?;
-        assert_eq!(snapshot.ready_prefix.len(), 1);
-        assert_eq!(snapshot.admitted_ticket_count, 2);
+        // 2. Coalescing timeout forced submit when ticket 1 is still uncompleted.
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("u2-2b-coalesce-timeout.wal");
+            let installed = install_empty(&path, header())?;
+            let writer =
+                open_parallel_with_progress_mode(&path, &installed, WalV8ProgressMode::Cursor)?;
+            let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
 
-        let t0 = Instant::now();
-        let budget = Duration::from_micros(500);
-        let op = sm.poll_schedule(
-            t0,
-            budget,
-            |first_ticket, ready, now| {
-                let previous = writer.frontier.lock();
-                writer.prepare_durability_cycle_nonblocking(
-                    &previous,
-                    first_ticket,
-                    ready,
-                    false,
-                    now,
-                )
-            },
-            |_, _| Ok(true),
-        )?;
-        assert!(matches!(op, DurabilityNextOp::None));
-        assert_eq!(sm.next_durability_deadline(), Some(t0 + budget));
+            for seq in 0_u64..2 {
+                let b = batch((seq + 1) * 10);
+                let prepared = writer.preflight_batch_with_write_class(
+                    &b,
+                    LIVE_WAL_V5_LIMITS,
+                    WalV8WriteClass::Point,
+                )?;
+                let job = writer.admit_prepared_point_batch(
+                    WalV8PointAdmissionScratch::new(prepared),
+                    (seq + 1) * 10,
+                    b.recorded_at,
+                )?;
+                job.finish()?;
+            }
+            let _snapshot = writer
+                .coordinator
+                .apply_worker_data_group_and_snapshot(&(0..1))?;
 
-        // Before deadline while ticket 1 is still uncompleted: remain in Coalescing.
-        let op = sm.poll_schedule(
-            t0 + Duration::from_micros(100),
-            budget,
-            |_, _, _| anyhow::bail!("must not prepare before coalescing deadline"),
-            |_, _| Ok(true),
-        )?;
-        assert!(matches!(op, DurabilityNextOp::None));
-        assert_eq!(sm.next_durability_deadline(), Some(t0 + budget));
+            let t0 = Instant::now();
+            let budget = Duration::from_micros(500);
+            let op = sm.poll_schedule(
+                t0,
+                budget,
+                |_, _, _| anyhow::bail!("must enter coalescing"),
+                |_, _| Ok(ExtentReadiness::Ready),
+                |_, _| Ok(()),
+            )?;
+            assert!(matches!(op, DurabilityNextOp::None));
 
-        // Complete ticket 1: ready_prefix.len() == admitted_ticket_count triggers early flush.
-        let snapshot2 = writer
-            .coordinator
-            .apply_worker_data_group_and_snapshot(&(1..2))?;
-        assert_eq!(snapshot2.ready_prefix.len(), 2);
-
-        let op = sm.poll_schedule(
-            t0 + Duration::from_micros(150),
-            budget,
-            |first_ticket, ready, now| {
-                let previous = writer.frontier.lock();
-                writer.prepare_durability_cycle_nonblocking(
-                    &previous,
-                    first_ticket,
-                    ready,
-                    false,
-                    now,
-                )
-            },
-            |_, _| Ok(true),
-        )?;
-        assert!(matches!(op, DurabilityNextOp::EnqueueFrontierWrite { .. }));
-        assert_eq!(sm.next_durability_deadline(), None);
-        sm.poison();
+            // Advance now >= deadline with ticket 1 still uncompleted -> forced flush of ticket 0.
+            let op = sm.poll_schedule(
+                t0 + budget,
+                budget,
+                |first_ticket, ready, now| {
+                    assert_eq!(ready.len(), 1);
+                    let previous = writer.frontier.lock();
+                    writer.prepare_durability_cycle_nonblocking(
+                        &previous,
+                        first_ticket,
+                        ready,
+                        false,
+                        now,
+                    )
+                },
+                |_, _| Ok(ExtentReadiness::Ready),
+                |_, _| Ok(()),
+            )?;
+            assert!(matches!(op, DurabilityNextOp::EnqueueFrontierWrite { .. }));
+            assert_eq!(sm.next_durability_deadline(), None);
+            sm.poison();
+        }
         Ok(())
     }
 
@@ -26477,8 +26664,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2b-nonblock-reserve.wal");
         let installed = install_empty(&path, header())?;
-        let writer =
-            open_parallel_with_progress_mode(&path, &installed, WalV8ProgressMode::Cursor)?;
+        let writer = Arc::new(open_parallel_with_progress_mode(
+            &path,
+            &installed,
+            WalV8ProgressMode::Cursor,
+        )?);
 
         let b = batch(10);
         let prepared = writer.preflight_batch_with_write_class(
@@ -26496,19 +26686,46 @@ mod tests {
         let snapshot = writer
             .coordinator
             .apply_worker_data_group_and_snapshot(&(0..1))?;
-        let previous = writer.frontier.lock();
-        let outcome = writer.prepare_durability_cycle_nonblocking(
-            &previous,
-            snapshot.durable_ticket_end,
-            &snapshot.ready_prefix,
-            false,
-            Instant::now(),
-        )?;
-        let NonblockingPrepareOutcome::Prepared(cycle) = outcome else {
-            anyhow::bail!("expected Prepared outcome");
-        };
-        assert_eq!(cycle.ticket_end, 1);
-        drop(cycle);
+
+        // Hold writer.io.submission.lock() on Thread 1 (simulating a Producer blocked on full
+        // GroupSlots while holding submission lock) and prove Thread 2's non-blocking FRONTIER
+        // reservation completes without waiting for Thread 1.
+        let mut submission_guard = writer.io.submission.lock();
+        let writer2 = Arc::clone(&writer);
+        let durable_ticket_end = snapshot.durable_ticket_end;
+        let ready = snapshot.ready_prefix;
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let handle = thread::spawn(move || -> Result<u64> {
+            let previous = writer2.frontier.lock();
+            let outcome = writer2.prepare_durability_cycle_nonblocking(
+                &previous,
+                durable_ticket_end,
+                &ready,
+                false,
+                Instant::now(),
+            )?;
+            let NonblockingPrepareOutcome::Prepared(cycle) = outcome else {
+                anyhow::bail!("expected Prepared outcome");
+            };
+            let offset = cycle.reservation.frame_offset;
+            drop(cycle);
+            let _ = done_tx.send(offset);
+            Ok(offset)
+        });
+
+        let registered_offset = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("nonblocking frontier reservation blocked on submission.lock()")?;
+        writer
+            .io
+            .absorb_pending_frontier_offsets(&mut submission_guard)?;
+        assert!(
+            submission_guard
+                .frontier_offsets
+                .contains(&registered_offset)
+        );
+        drop(submission_guard);
+        handle.join().expect("thread joins")?;
         Ok(())
     }
 
@@ -26538,12 +26755,13 @@ mod tests {
             .coordinator
             .apply_worker_data_group_and_snapshot(&(0..1))?;
         let t0 = Instant::now();
+        let credit_consumptions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let op = sm.poll_schedule(
             t0,
             Duration::ZERO,
             |first_ticket, ready, now| {
                 let previous = writer.frontier.lock();
-                let NonblockingPrepareOutcome::Prepared(cycle) = writer
+                let NonblockingPrepareOutcome::Prepared(mut cycle) = writer
                     .prepare_durability_cycle_nonblocking(
                         &previous,
                         first_ticket,
@@ -26554,6 +26772,7 @@ mod tests {
                 else {
                     anyhow::bail!("expected Prepared");
                 };
+                cycle.extent_credit_consumed = false;
                 let required_end = cycle.reservation.frame_offset + FRAME_LEN_U64;
                 Ok(NonblockingPrepareOutcome::ExtentPending {
                     cycle,
@@ -26561,59 +26780,196 @@ mod tests {
                     retry_after: now + Duration::from_micros(200),
                 })
             },
-            |_, _| Ok(false),
+            |_, _| Ok(ExtentReadiness::BackgroundPending),
+            |_, _| Ok(()),
         )?;
         assert!(matches!(op, DurabilityNextOp::None));
         let retry_deadline = sm
             .next_durability_deadline()
             .context("ExtentPending must expose retry deadline")?;
 
-        // Still not ready at retry_deadline -> stays in ExtentPending with bumped deadline.
+        // Still not ready at retry_deadline -> stays in ExtentPending, credit not consumed.
         let op2 = sm.poll_schedule(
             retry_deadline,
             Duration::ZERO,
             |_, _, _| anyhow::bail!("must not re-prepare while ExtentPending"),
-            |_, _| Ok(false),
+            |_, _| Ok(ExtentReadiness::BackgroundPending),
+            |_, _| {
+                credit_consumptions.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            },
         )?;
         assert!(matches!(op2, DurabilityNextOp::None));
+        assert_eq!(credit_consumptions.load(Ordering::Acquire), 0);
         let retry_deadline2 = sm
             .next_durability_deadline()
             .context("ExtentPending must bump retry deadline")?;
         assert!(retry_deadline2 > retry_deadline);
 
-        // Once extent becomes ready at retry_deadline2, resumes into FrontierWritePending.
+        // Once extent becomes Ready at retry_deadline2, consumes credit exactly once and resumes.
         let op3 = sm.poll_schedule(
             retry_deadline2,
             Duration::ZERO,
             |_, _, _| anyhow::bail!("must not re-prepare while ExtentPending"),
-            |_, _| Ok(true),
+            |_, _| Ok(ExtentReadiness::Ready),
+            |_, _| {
+                credit_consumptions.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            },
         )?;
         assert!(matches!(op3, DurabilityNextOp::EnqueueFrontierWrite { .. }));
+        assert_eq!(credit_consumptions.load(Ordering::Acquire), 1);
         assert_eq!(sm.next_durability_deadline(), None);
         sm.poison();
+
+        // NeedsPreparation must fail fast instead of stalling in ExtentPending.
+        let dir2 = tempfile::tempdir()?;
+        let path2 = dir2.path().join("u2-2b-needs-prep.wal");
+        let installed2 = install_empty(&path2, header())?;
+        let writer2 =
+            open_parallel_with_progress_mode(&path2, &installed2, WalV8ProgressMode::Cursor)?;
+        let mut sm2 = WalV8DurabilityStateMachine::new(writer2.coordinator.clone());
+        let b2 = batch(20);
+        let prepared2 = writer2.preflight_batch_with_write_class(
+            &b2,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job2 = writer2.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(prepared2),
+            20,
+            b2.recorded_at,
+        )?;
+        job2.finish()?;
+        let _snap2 = writer2
+            .coordinator
+            .apply_worker_data_group_and_snapshot(&(0..1))?;
+        let Err(err) = sm2.poll_schedule(
+            Instant::now(),
+            Duration::ZERO,
+            |first_ticket, ready, now| {
+                let previous = writer2.frontier.lock();
+                let NonblockingPrepareOutcome::Prepared(mut cycle) = writer2
+                    .prepare_durability_cycle_nonblocking(
+                        &previous,
+                        first_ticket,
+                        ready,
+                        false,
+                        now,
+                    )?
+                else {
+                    anyhow::bail!("expected Prepared");
+                };
+                cycle.extent_credit_consumed = false;
+                let required_end = cycle.reservation.frame_offset + FRAME_LEN_U64;
+                Ok(NonblockingPrepareOutcome::NeedsPreparation {
+                    cycle,
+                    required_end,
+                })
+            },
+            |_, _| Ok(ExtentReadiness::NeedsPreparation),
+            |_, _| Ok(()),
+        ) else {
+            anyhow::bail!("NeedsPreparation must fail fast instead of stalling");
+        };
+        assert!(err.to_string().contains("synchronous extent preparation"));
+        assert!(sm2.is_poisoned());
+        assert!(sm2.durability_cycle_is_drained());
         Ok(())
     }
 
     #[test]
     fn u2_2b_external_poison_stops_coalescing_and_extent_pending_cleanly() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("u2-2b-ext-poison.wal");
-        let installed = install_empty(&path, header())?;
-        let writer =
-            open_parallel_with_progress_mode(&path, &installed, WalV8ProgressMode::Cursor)?;
-        let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+        // 1. External poison during Coalescing.
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("u2-2b-ext-poison-coalesce.wal");
+            let installed = install_empty(&path, header())?;
+            let writer =
+                open_parallel_with_progress_mode(&path, &installed, WalV8ProgressMode::Cursor)?;
+            let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
 
-        sm.enter_coalescing(Instant::now() + Duration::from_millis(10))?;
-        writer.coordinator.poison();
-        let op = sm.poll_schedule(
-            Instant::now(),
-            Duration::from_millis(10),
-            |_, _, _| anyhow::bail!("must not prepare when poisoned"),
-            |_, _| Ok(true),
-        )?;
-        assert!(matches!(op, DurabilityNextOp::None));
-        assert!(sm.is_poisoned());
-        assert!(sm.durability_cycle_is_drained());
+            sm.enter_coalescing(Instant::now() + Duration::from_millis(10))?;
+            writer.coordinator.poison();
+            let op = sm.poll_schedule(
+                Instant::now(),
+                Duration::from_millis(10),
+                |_, _, _| anyhow::bail!("must not prepare when poisoned"),
+                |_, _| Ok(ExtentReadiness::Ready),
+                |_, _| Ok(()),
+            )?;
+            assert!(matches!(op, DurabilityNextOp::None));
+            assert!(sm.is_poisoned());
+            assert!(sm.durability_cycle_is_drained());
+        }
+
+        // 2. External poison while in actual ExtentPending state.
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("u2-2b-ext-poison-extent.wal");
+            let installed = install_empty(&path, header())?;
+            let writer =
+                open_parallel_with_progress_mode(&path, &installed, WalV8ProgressMode::Cursor)?;
+            let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+
+            let b = batch(10);
+            let prepared = writer.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(prepared),
+                10,
+                b.recorded_at,
+            )?;
+            job.finish()?;
+            let _snap = writer
+                .coordinator
+                .apply_worker_data_group_and_snapshot(&(0..1))?;
+
+            let t0 = Instant::now();
+            let _ = sm.poll_schedule(
+                t0,
+                Duration::ZERO,
+                |first_ticket, ready, now| {
+                    let previous = writer.frontier.lock();
+                    let NonblockingPrepareOutcome::Prepared(mut cycle) = writer
+                        .prepare_durability_cycle_nonblocking(
+                            &previous,
+                            first_ticket,
+                            ready,
+                            false,
+                            now,
+                        )?
+                    else {
+                        anyhow::bail!("expected Prepared");
+                    };
+                    cycle.extent_credit_consumed = false;
+                    let required_end = cycle.reservation.frame_offset + FRAME_LEN_U64;
+                    Ok(NonblockingPrepareOutcome::ExtentPending {
+                        cycle,
+                        required_end,
+                        retry_after: now + Duration::from_micros(200),
+                    })
+                },
+                |_, _| Ok(ExtentReadiness::BackgroundPending),
+                |_, _| Ok(()),
+            )?;
+            assert!(sm.next_durability_deadline().is_some());
+
+            writer.coordinator.poison();
+            let op = sm.poll_schedule(
+                t0 + Duration::from_micros(250),
+                Duration::ZERO,
+                |_, _, _| anyhow::bail!("must not prepare when poisoned"),
+                |_, _| Ok(ExtentReadiness::Ready),
+                |_, _| Ok(()),
+            )?;
+            assert!(matches!(op, DurabilityNextOp::None));
+            assert!(sm.is_poisoned());
+            assert!(sm.durability_cycle_is_drained());
+        }
         Ok(())
     }
 }

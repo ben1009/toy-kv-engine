@@ -1286,6 +1286,10 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
     fn durability_is_idle(&self) -> bool {
         true
     }
+
+    fn is_durability_poisoned(&self) -> bool {
+        false
+    }
 }
 
 struct GroupState {
@@ -3774,8 +3778,11 @@ fn run_worker_loop<B: WorkerBuffer>(
             && ring_staged.is_empty()
             && !durability_idle
             && let Some(handler) = durability_handler.as_deref_mut()
+            && handler.is_durability_poisoned()
             && let Ok(events) = core.close()
         {
+            // Fatal abort / poisoned path: cancel any Ready unsubmitted op and settle
+            // its token before exiting. Graceful shutdown drains active cycles above.
             settle_durability_events(&events, handler)?;
             let io_event = sync_progress.begin_io_event();
             let mut batch = CompletionBatch::default();
@@ -4038,20 +4045,35 @@ fn wait_for_worker_progress(
         },
     ];
     let ready = loop {
-        let timeout_ms: libc::c_int = match deadline {
+        let timeout = match deadline {
             Some(deadline) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break Ok(());
                 }
-                remaining.as_millis().clamp(1, 1000) as libc::c_int
+                let capped = remaining.min(std::time::Duration::from_secs(1));
+                libc::timespec {
+                    tv_sec: capped.as_secs() as libc::time_t,
+                    tv_nsec: capped.subsec_nanos() as libc::c_long,
+                }
             }
-            None => 1000,
+            None => libc::timespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            },
         };
         // A timeout is only a fallback if eventfd signaling fails after a
         // command was queued; normal progress is driven by readiness.
-        // SAFETY: fds points to initialized pollfd entries and poll does not retain the pointer.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        // SAFETY: fds points to initialized pollfd entries, timeout is a valid
+        // timespec, and ppoll does not retain either pointer.
+        let ready = unsafe {
+            libc::ppoll(
+                fds.as_mut_ptr(),
+                fds.len() as libc::nfds_t,
+                &timeout,
+                std::ptr::null(),
+            )
+        };
         if ready >= 0 {
             break Ok(());
         }
@@ -7995,5 +8017,151 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(5));
         assert!(started.elapsed() < Duration::from_millis(500));
         assert!(!wake.waiting_for_progress.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn u2_2b_worker_graceful_shutdown_drains_ready_durability_op_instead_of_cancelling()
+    -> Result<()> {
+        struct GracefulShutdownHandler {
+            completed: Vec<(super::DurabilitySqeKind, u64, i32)>,
+            cancelled: usize,
+            idle: bool,
+        }
+
+        impl super::DurabilityCqeHandler<DirectBuf> for GracefulShutdownHandler {
+            fn on_durability_terminal(
+                &mut self,
+                terminal: super::DurabilityTerminal<DirectBuf>,
+            ) -> Result<super::DurabilityNextOp<DirectBuf>> {
+                match terminal {
+                    super::DurabilityTerminal::Completed(completed) => {
+                        self.completed
+                            .push((completed.kind, completed.token, completed.result));
+                        match completed.kind {
+                            super::DurabilitySqeKind::FrontierWrite => {
+                                assert_eq!(completed.result, DIRECT_IO_ALIGNMENT as i32);
+                                Ok(super::DurabilityNextOp::EnqueueFsync {
+                                    token: completed.token + 1,
+                                })
+                            }
+                            super::DurabilitySqeKind::Fsync => {
+                                assert_eq!(completed.result, 0);
+                                self.idle = true;
+                                Ok(super::DurabilityNextOp::None)
+                            }
+                        }
+                    }
+                    super::DurabilityTerminal::Cancelled { .. } => {
+                        self.cancelled += 1;
+                        self.idle = true;
+                        Ok(super::DurabilityNextOp::None)
+                    }
+                }
+            }
+
+            fn on_durability_enqueue_failed(
+                &mut self,
+                _kind: super::DurabilitySqeKind,
+                _token: u64,
+            ) {
+                panic!("unexpected enqueue failure");
+            }
+
+            fn durability_is_idle(&self) -> bool {
+                self.idle
+            }
+        }
+
+        let base =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-opt/u2-2b-shutdown-tests");
+        std::fs::create_dir_all(&base).context("create shutdown test base directory")?;
+        let directory = tempfile::tempdir_in(base).context("create shutdown test tempdir")?;
+        let path = directory.path().join("u2-2b-shutdown.wal");
+        File::create(&path)?
+            .set_len(16_384)
+            .context("pre-size WAL file")?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+            .context("open O_DIRECT WAL file")?;
+
+        let mut ring = match io_uring::IoUring::new(16) {
+            Ok(ring) => ring,
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                if io_uring_unavailable(&error) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        ring.submitter()
+            .register_files(&[file.as_raw_fd()])
+            .context("register WAL fd")?;
+
+        let mut core = WorkerCore::<DirectBuf>::new();
+        let mut frontier_buf = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        frontier_buf.as_mut_slice().fill(0x5C);
+        frontier_buf.set_len(DIRECT_IO_ALIGNMENT);
+        core.enqueue_durability_frontier_write(1, 4096, frontier_buf)
+            .map_err(|e| anyhow!("enqueue Ready FrontierWrite: {e:?}"))?;
+
+        let buffer_pool = ArrayQueue::new(1);
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (comp_tx, _comp_rx) = crossbeam_channel::unbounded();
+        let completions = WorkerCompletionSender::Relay(comp_tx);
+        let slots = GroupSlots::new();
+        let wake = WorkerWake::new()?;
+        let sync_progress = WalSyncProgress::default();
+        let mut group_permits = std::collections::HashMap::new();
+        let mut ring_staged = VecDeque::new();
+        let (shutdown_tx, shutdown_rx) = bounded(1);
+        cmd_tx
+            .send(WorkerCommand::Shutdown(shutdown_tx))
+            .map_err(|_| anyhow!("send shutdown"))?;
+
+        let mut shutdown_reply = None;
+        let mut stopping = false;
+        let mut handler = GracefulShutdownHandler {
+            completed: Vec::new(),
+            cancelled: 0,
+            idle: false,
+        };
+
+        super::run_worker_loop(
+            &mut ring,
+            &buffer_pool,
+            &cmd_rx,
+            &completions,
+            &slots,
+            &wake,
+            &sync_progress,
+            None,
+            &mut core,
+            &mut group_permits,
+            &mut ring_staged,
+            &mut shutdown_reply,
+            &mut stopping,
+            Some(&mut handler),
+        )?;
+
+        assert_eq!(handler.cancelled, 0);
+        assert!(handler.idle);
+        assert_eq!(
+            handler.completed,
+            vec![
+                (
+                    super::DurabilitySqeKind::FrontierWrite,
+                    1,
+                    DIRECT_IO_ALIGNMENT as i32
+                ),
+                (super::DurabilitySqeKind::Fsync, 2, 0),
+            ]
+        );
+        assert!(shutdown_rx.try_recv()?.is_ok());
+        assert!(core.is_idle());
+        Ok(())
     }
 }
