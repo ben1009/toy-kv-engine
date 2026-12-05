@@ -79,6 +79,12 @@ enum DurabilityPhase {
     Poisoned,
 }
 
+enum IoSubmissionState {
+    Staged,
+    Submitted,
+    Completed,
+}
+
 // Illustrative structure; concrete field types match leader.rs / parallel.rs.
 struct PendingDurabilityCycle {
     reservation: FrontierReservation,
@@ -90,6 +96,7 @@ struct PendingDurabilityCycle {
 }
 ```
 
+- **Submission-state tracking (U1.2)**: `FrontierWritePending` and `FsyncPending` internally track `IoSubmissionState` (`Staged`, `Submitted`, `Completed`) to prevent duplicate submission after partial ring submission, premature buffer release, or miscounting outstanding I/O.
 - **Full-lifecycle resource ownership**: `PendingDurabilityCycle` owns every resource required across the multi-CQE durability cycle. `WalV8FrontierCycleGuard` (`leader.rs:8331`), whose `Drop` poisons the coordinator if dropped unfinished, must remain held inside `PendingDurabilityCycle` across `FrontierWritePending`, `FsyncPending`, and `Publishing` until the cycle settles cleanly or transitions to `Poisoned`.
 - **Buffer lifetime guarantee**: `frontier_buffer` is owned by `PendingDurabilityCycle` and must never be dropped, freed, or reused until its `FRONTIER` write CQE is reaped — including under `Poisoned`, close, or caller cancellation — so the kernel never reads freed or overwritten memory.
 
@@ -111,7 +118,7 @@ struct PendingDurabilityCycle {
 
 `run_worker_loop()` currently assumes staged queues, idle checks, and completions belong only to `DATA`. Unifying durability requires:
 - **Disjoint `user_data` tagging**: `DATA`, `FRONTIER` write, `Fsync`, and eventfd/wake events use non-overlapping `user_data` tags.
-- **Partial submission & short write handling**: handle partial SQE ring submissions cleanly; if a `FRONTIER` `opcode::Write` CQE returns a short write (`< WAL_V8_FRAME_LEN`), resubmit the remainder or fail-stop rather than advancing to `FsyncPending`.
+- **Partial submission & short write handling**: handle partial SQE ring submissions cleanly via `IoSubmissionState`; match `write_aligned_once_with()` (`leader.rs:11947`) semantics for `FRONTIER` `opcode::Write` CQEs: full write (`WAL_V8_FRAME_LEN` bytes) succeeds, `-EINTR` retries, and any short write (`< WAL_V8_FRAME_LEN`) fails-stop (`Poisoned`) directly without resubmitting a remainder (avoiding `O_DIRECT` alignment violations).
 - **Reserved durability SQE capacity**: reserve SQE submission capacity (or submit durability SQEs with priority) so heavy `DATA` traffic cannot starve `FRONTIER` or `Fsync` SQEs.
 - **Alignment, offset, and inode invariants**: preserve existing `DATA` alignment and `FRONTIER` offset allocation rules, and require the `FRONTIER` file descriptor and `sync` file descriptor to reference the same WAL inode.
 - **`-EINTR` retry for `Fsync` CQEs**: if an async `opcode::Fsync` (`DATASYNC`) CQE returns `-EINTR`, retry the `Fsync` SQE rather than poisoning the segment (matching existing blocking `fdatasync_once()` retry behavior); treat other errors as fatal `Poisoned`.
@@ -142,7 +149,7 @@ During U0–U3, do **not** modify producer dispatch (`native_write.rs`), MVCC pu
 | Stage | Deliverable |
 | --- | --- |
 | U0 | RFC 033 design specification and fixed-cost attribution baseline |
-| U1.1 | Extract `DurabilityPhase` and `PendingDurabilityCycle` resource ownership in `leader.rs` without changing execution behavior |
+| U1.1 | Decompose `drive_frontier_through()` into `prepare_durability_cycle()`, `write_frontier()`, `sync_frontier()`, and `publish_durability_cycle()` with `PendingDurabilityCycle` resource ownership in `leader.rs`, without changing any I/O execution behavior |
 | U1.2 | Implement `FRONTIER` / `Fsync` CQE state transitions (`-EINTR` retry, short-write, `Poisoned`, close drain) and fault-injection tests |
 | U2 | Integrate `FRONTIER` `Write` and `Fsync` SQE/CQE handling into `IoWorker` (`worker.rs`), removing the separate `SegmentDurabilityDriver` thread |
 | U3 | End-to-end correctness tests (poison, rotation, close drain, recovery) and same-host GCP screening |
@@ -159,7 +166,10 @@ Because `spawn_blocking` remains on the Point Put hot path until U4–U5, U3 scr
 | Metric | U3 Stage Target | Final Target (post U4–U5) |
 | --- | --- | --- |
 | `Sync Point1` CPU/put | ≥ 20% lower than independent `SegmentDriver` | ≤ 57 µs |
+| `Sync Point1` throughput | ≤ 5% regression vs Caller Driver | ≥ 8,000 puts/s |
 | `Async C1` CPU/put | ≥ 15% lower than A3 (`123.31 µs` reference) | ≤ 89 µs |
+| `Async C1` throughput | No regression vs A3 (`5,497 puts/s` reference) | ≥ 5,900 puts/s |
 | `Async C64` throughput | ≤ 3% regression vs A3 (`77,920 puts/s` reference) | Continue improving |
 | `Async C64` CPU/put | No regression vs A3 (`69.53 µs` reference) | Continue lowering |
-| `Batch64` | No material regression | No material regression |
+| `Async C64` P99 | ≤ 5% regression vs A3 | Continue lowering |
+| `Batch64` (tput, CPU/put, P99) | ≤ 5% regression vs existing Worker | No material regression |
