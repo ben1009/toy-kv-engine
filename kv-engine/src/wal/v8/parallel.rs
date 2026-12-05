@@ -144,15 +144,28 @@ impl WalV8WorkerCompletionHandle {
     pub(crate) fn worker_failed_after_cleanup(&self) {
         self.coordinator.poison();
     }
+
+    /// Embedded durability owns deferred async wake dispatch, so a worker
+    /// failure before any DATA completion must also flush `segment_driver_wakes`.
+    pub(crate) fn embedded_worker_failed_after_cleanup(&self) {
+        self.coordinator.poison();
+        self.coordinator.wake_segment_driver_waiters_if_enabled();
+    }
 }
 
 /// Releases the coordinator mutex before waking futures extracted by durability
 /// publication or poison. Closing admission alone leaves uncovered waiters queued.
-struct DurabilityStateGuard<'a>(Option<MutexGuard<'a, CoordinatorState>>);
+struct DurabilityStateGuard<'a> {
+    state: Option<MutexGuard<'a, CoordinatorState>>,
+    post_drop_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 impl<'a> DurabilityStateGuard<'a> {
     fn new(state: MutexGuard<'a, CoordinatorState>) -> Self {
-        Self(Some(state))
+        Self {
+            state: Some(state),
+            post_drop_wake: None,
+        }
     }
 }
 
@@ -160,41 +173,43 @@ impl<'a> Deref for DurabilityStateGuard<'a> {
     type Target = MutexGuard<'a, CoordinatorState>;
 
     fn deref(&self) -> &Self::Target {
-        self.0.as_ref().unwrap()
+        self.state.as_ref().unwrap()
     }
 }
 
 impl DerefMut for DurabilityStateGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0.as_mut().unwrap()
+        self.state.as_mut().unwrap()
     }
 }
 
 impl Drop for DurabilityStateGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.take().unwrap();
-        if state.async_waiters.is_empty() {
-            return;
-        }
+        let mut state = self.state.take().unwrap();
         let mut waking = Vec::new();
-        if state.poisoned {
-            waking.extend(std::mem::take(&mut state.async_waiters).into_values());
-        } else {
-            let durable_end = state.durable_ticket_end;
-            while state
-                .async_waiters
-                .first_key_value()
-                .is_some_and(|((end, _), _)| *end <= durable_end)
-            {
-                waking.push(state.async_waiters.pop_first().unwrap().1);
+        if !state.async_waiters.is_empty() {
+            if state.poisoned {
+                waking.extend(std::mem::take(&mut state.async_waiters).into_values());
+            } else {
+                let durable_end = state.durable_ticket_end;
+                while state
+                    .async_waiters
+                    .first_key_value()
+                    .is_some_and(|((end, _), _)| *end <= durable_end)
+                {
+                    waking.push(state.async_waiters.pop_first().unwrap().1);
+                }
             }
-        }
-        if let Some(deferred) = &mut state.segment_driver_wakes {
-            deferred.append(&mut waking);
+            if let Some(deferred) = &mut state.segment_driver_wakes {
+                deferred.append(&mut waking);
+            }
         }
         drop(state);
         for waker in waking {
             waker.wake();
+        }
+        if let Some(wake) = self.post_drop_wake.take() {
+            wake();
         }
     }
 }
@@ -323,6 +338,7 @@ struct CoordinatorInner {
     progress_ring: Option<TicketProgressRing>,
     progress_token_sender: Option<Sender<()>>,
     progress_token_receiver: Mutex<Option<Receiver<()>>>,
+    embedded_worker_wake: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(feature = "bench")]
     progress_token_attempts: AtomicU64,
     #[cfg(feature = "bench")]
@@ -1530,6 +1546,7 @@ impl WalV8ParallelCoordinator {
                 progress_ring,
                 progress_token_sender,
                 progress_token_receiver: Mutex::new(progress_token_receiver),
+                embedded_worker_wake: std::sync::OnceLock::new(),
                 #[cfg(feature = "bench")]
                 progress_token_attempts: AtomicU64::new(0),
                 #[cfg(feature = "bench")]
@@ -1897,6 +1914,64 @@ impl WalV8ParallelCoordinator {
         }
     }
 
+    /// Apply a batch of Worker DATA group completions non-blockingly under
+    /// `try_lock()`, folding ready digests and advancing the ready-prefix
+    /// cursor once (RFC 033 U2.2c). Returns `Ok(None)` when the coordinator
+    /// state lock is contended so the Worker can defer and keep reaping CQEs.
+    pub(crate) fn try_apply_worker_data_groups(
+        &self,
+        groups: &[Range<u64>],
+    ) -> Result<Option<WalV8FrontierReadySnapshot>> {
+        if groups.is_empty() {
+            return Ok(self.try_frontier_ready_snapshot());
+        }
+        let Some(guard) = self.inner.state.try_lock() else {
+            return Ok(None);
+        };
+        let mut state = DurabilityStateGuard::new(guard);
+        self.apply_worker_data_groups_locked(&mut state, groups)
+            .map(Some)
+    }
+
+    fn apply_worker_data_groups_locked(
+        &self,
+        state: &mut DurabilityStateGuard<'_>,
+        groups: &[Range<u64>],
+    ) -> Result<WalV8FrontierReadySnapshot> {
+        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+
+        for tickets in groups {
+            let applied = apply_data_group_completion_locked(
+                &self.inner,
+                state,
+                tickets,
+                #[cfg(feature = "bench")]
+                false,
+                #[cfg(feature = "bench")]
+                None,
+            );
+            if let Err(error) = applied {
+                poison_locked(&self.inner, state);
+                return Err(error).context("apply worker v8 DATA completion group");
+            }
+        }
+        if let Err(error) = fold_ready_digests(&self.inner, state, None) {
+            poison_locked(&self.inner, state);
+            return Err(error).context("fold v8 worker ready digests");
+        }
+        if let Err(error) = advance_ready_cursor(state) {
+            poison_locked(&self.inner, state);
+            return Err(error).context("advance v8 worker ready prefix cursor");
+        }
+        match frontier_ready_snapshot_locked(&self.inner, state, false) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(error) => {
+                poison_locked(&self.inner, state);
+                Err(error).context("snapshot v8 worker ready prefix")
+            }
+        }
+    }
+
     /// Apply one Worker DATA group completion, fold ready digests, advance the
     /// ready-prefix cursor, and return a snapshot without blocking or requiring
     /// an external `WalV8DurabilityDriver` (RFC 033 U2.2b).
@@ -1906,36 +1981,7 @@ impl WalV8ParallelCoordinator {
         tickets: &Range<u64>,
     ) -> Result<WalV8FrontierReadySnapshot> {
         let mut state = DurabilityStateGuard::new(self.inner.state.lock());
-        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
-
-        let applied = apply_data_group_completion_locked(
-            &self.inner,
-            &mut state,
-            tickets,
-            #[cfg(feature = "bench")]
-            false,
-            #[cfg(feature = "bench")]
-            None,
-        );
-        if let Err(error) = applied {
-            poison_locked(&self.inner, &mut state);
-            return Err(error).context("apply worker v8 DATA completion group");
-        }
-        if let Err(error) = fold_ready_digests(&self.inner, &mut state, None) {
-            poison_locked(&self.inner, &mut state);
-            return Err(error).context("fold v8 worker ready digests");
-        }
-        if let Err(error) = advance_ready_cursor(&mut state) {
-            poison_locked(&self.inner, &mut state);
-            return Err(error).context("advance v8 worker ready prefix cursor");
-        }
-        match frontier_ready_snapshot_locked(&self.inner, &state, false) {
-            Ok(snapshot) => Ok(snapshot),
-            Err(error) => {
-                poison_locked(&self.inner, &mut state);
-                Err(error).context("snapshot v8 worker ready prefix")
-            }
-        }
+        self.apply_worker_data_groups_locked(&mut state, std::slice::from_ref(tickets))
     }
 
     /// Apply queued DATA completions and fold producer digests before taking a
@@ -3318,6 +3364,13 @@ impl WalV8ParallelCoordinator {
         self.inner.state.lock().segment_driver_wakes = Some(Vec::new());
     }
 
+    pub(crate) fn set_embedded_worker_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.inner.embedded_worker_wake.set(Arc::clone(&wake));
+        if self.is_poisoned() {
+            wake();
+        }
+    }
+
     /// Wait for new admitted work or graceful shutdown. The same state lock
     /// protects the ticket bound and the predicate used by the idle driver.
     pub(crate) fn segment_driver_work(&self) -> Result<Option<u64>> {
@@ -3346,6 +3399,24 @@ impl WalV8ParallelCoordinator {
                 .as_mut()
                 .expect("segment driver must own async wake dispatch"),
         );
+        for waker in waking {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake())).is_err() {
+                log::error!("v8 segment durability waiter panicked during wake");
+            }
+        }
+    }
+
+    pub(crate) fn wake_segment_driver_waiters_if_enabled(&self) {
+        let Some(waking) = self
+            .inner
+            .state
+            .lock()
+            .segment_driver_wakes
+            .as_mut()
+            .map(std::mem::take)
+        else {
+            return;
+        };
         for waker in waking {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake())).is_err() {
                 log::error!("v8 segment durability waiter panicked during wake");
@@ -4867,6 +4938,9 @@ fn poison_locked(inner: &CoordinatorInner, state: &mut DurabilityStateGuard<'_>)
         signal_change(inner, state);
         signal_durability_progress(inner, state);
         notify_terminal_followers(inner, state, true);
+        if let Some(wake) = inner.embedded_worker_wake.get() {
+            state.post_drop_wake = Some(Arc::clone(wake));
+        }
     }
 }
 
