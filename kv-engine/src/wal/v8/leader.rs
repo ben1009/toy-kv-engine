@@ -8456,6 +8456,14 @@ enum DurabilityCqeOutcome {
 }
 
 #[allow(dead_code)]
+struct PoisonedPendingIo {
+    cycle: PendingDurabilityCycle,
+    kind: DurabilityIoKind,
+    token: u64,
+    submission: IoSubmissionState,
+}
+
+#[allow(dead_code)]
 enum DurabilityPhase {
     Idle,
     Coalescing {
@@ -8475,9 +8483,7 @@ enum DurabilityPhase {
         cycle: PendingDurabilityCycle,
     },
     Poisoned {
-        in_flight_cycle: Option<PendingDurabilityCycle>,
-        in_flight_kind: Option<DurabilityIoKind>,
-        in_flight_token: Option<u64>,
+        pending_io: Option<PoisonedPendingIo>,
     },
 }
 
@@ -8524,8 +8530,7 @@ impl WalV8DurabilityStateMachine {
                 submission: IoSubmissionState::Enqueued | IoSubmissionState::Submitted,
                 ..
             } | DurabilityPhase::Poisoned {
-                in_flight_cycle: Some(_),
-                ..
+                pending_io: Some(_),
             }
         )
     }
@@ -8533,11 +8538,7 @@ impl WalV8DurabilityStateMachine {
     fn durability_cycle_is_drained(&self) -> bool {
         matches!(
             self.phase,
-            DurabilityPhase::Idle
-                | DurabilityPhase::Poisoned {
-                    in_flight_cycle: None,
-                    ..
-                }
+            DurabilityPhase::Idle | DurabilityPhase::Poisoned { pending_io: None }
         )
     }
 
@@ -8639,10 +8640,25 @@ impl WalV8DurabilityStateMachine {
         }
     }
 
-    fn mark_enqueued(&mut self, kind: DurabilityIoKind, token: u64) -> Result<()> {
+    /// Pushes the currently staged (`Prepared`) SQE via `push` and records
+    /// `Enqueued` ownership immediately on success, before checking external
+    /// poison.
+    fn enqueue_staged_sqe<F>(&mut self, push: F) -> Result<DurabilitySqeDescriptor>
+    where
+        F: FnOnce(DurabilitySqeDescriptor, Option<&[u8]>) -> Result<()>,
+    {
         if self.sync_external_poison() {
-            anyhow::bail!("cannot enqueue durability SQE while coordinator is poisoned");
+            anyhow::bail!("cannot push durability SQE while coordinator is poisoned");
         }
+        let desc = self
+            .staged_sqe()
+            .context("no Prepared durability SQE to enqueue")?;
+        push(desc, self.frontier_buffer_slice())?;
+        self.mark_enqueued(desc.kind, desc.token)?;
+        Ok(desc)
+    }
+
+    fn mark_enqueued(&mut self, kind: DurabilityIoKind, token: u64) -> Result<()> {
         match &mut self.phase {
             DurabilityPhase::FrontierWritePending {
                 submission,
@@ -8654,7 +8670,6 @@ impl WalV8DurabilityStateMachine {
                     "cannot enqueue FRONTIER write in state {submission:?} for token {token}"
                 );
                 *submission = IoSubmissionState::Enqueued;
-                Ok(())
             }
             DurabilityPhase::FsyncPending {
                 submission,
@@ -8666,12 +8681,15 @@ impl WalV8DurabilityStateMachine {
                     "cannot enqueue Fsync in state {submission:?} for token {token}"
                 );
                 *submission = IoSubmissionState::Enqueued;
-                Ok(())
             }
             _ => {
                 anyhow::bail!("cannot mark durability SQE enqueued for kind={kind:?} token={token}")
             }
         }
+        if self.sync_external_poison() {
+            anyhow::bail!("coordinator poisoned while enqueuing durability SQE");
+        }
+        Ok(())
     }
 
     fn mark_submitted(&mut self, kind: DurabilityIoKind, token: u64) -> Result<()> {
@@ -8698,6 +8716,15 @@ impl WalV8DurabilityStateMachine {
                 );
                 *submission = IoSubmissionState::Submitted;
             }
+            DurabilityPhase::Poisoned {
+                pending_io: Some(pending),
+            } if pending.kind == kind
+                && pending.token == token
+                && pending.submission == IoSubmissionState::Enqueued =>
+            {
+                pending.submission = IoSubmissionState::Submitted;
+                return Ok(());
+            }
             _ => anyhow::bail!(
                 "cannot mark durability SQE submitted for kind={kind:?} token={token}"
             ),
@@ -8712,45 +8739,37 @@ impl WalV8DurabilityStateMachine {
         self.coordinator.poison();
         let prev = std::mem::replace(
             &mut self.phase,
-            DurabilityPhase::Poisoned {
-                in_flight_cycle: None,
-                in_flight_kind: None,
-                in_flight_token: None,
-            },
+            DurabilityPhase::Poisoned { pending_io: None },
         );
         self.phase = match prev {
             DurabilityPhase::FrontierWritePending {
                 cycle,
-                submission: IoSubmissionState::Enqueued | IoSubmissionState::Submitted,
+                submission:
+                    submission @ (IoSubmissionState::Enqueued | IoSubmissionState::Submitted),
                 token,
             } => DurabilityPhase::Poisoned {
-                in_flight_cycle: Some(cycle),
-                in_flight_kind: Some(DurabilityIoKind::FrontierWrite),
-                in_flight_token: Some(token),
+                pending_io: Some(PoisonedPendingIo {
+                    cycle,
+                    kind: DurabilityIoKind::FrontierWrite,
+                    token,
+                    submission,
+                }),
             },
             DurabilityPhase::FsyncPending {
                 cycle,
-                submission: IoSubmissionState::Enqueued | IoSubmissionState::Submitted,
+                submission:
+                    submission @ (IoSubmissionState::Enqueued | IoSubmissionState::Submitted),
                 token,
             } => DurabilityPhase::Poisoned {
-                in_flight_cycle: Some(cycle),
-                in_flight_kind: Some(DurabilityIoKind::Fsync),
-                in_flight_token: Some(token),
+                pending_io: Some(PoisonedPendingIo {
+                    cycle,
+                    kind: DurabilityIoKind::Fsync,
+                    token,
+                    submission,
+                }),
             },
-            DurabilityPhase::Poisoned {
-                in_flight_cycle,
-                in_flight_kind,
-                in_flight_token,
-            } => DurabilityPhase::Poisoned {
-                in_flight_cycle,
-                in_flight_kind,
-                in_flight_token,
-            },
-            _ => DurabilityPhase::Poisoned {
-                in_flight_cycle: None,
-                in_flight_kind: None,
-                in_flight_token: None,
-            },
+            DurabilityPhase::Poisoned { pending_io } => DurabilityPhase::Poisoned { pending_io },
+            _ => DurabilityPhase::Poisoned { pending_io: None },
         };
     }
 
@@ -8761,19 +8780,16 @@ impl WalV8DurabilityStateMachine {
     ) -> Result<()> {
         let prev = std::mem::replace(
             &mut self.phase,
-            DurabilityPhase::Poisoned {
-                in_flight_cycle: None,
-                in_flight_kind: None,
-                in_flight_token: None,
-            },
+            DurabilityPhase::Poisoned { pending_io: None },
         );
         match prev {
             DurabilityPhase::Poisoned {
-                in_flight_cycle: Some(cycle),
-                in_flight_kind: Some(expected_kind),
-                in_flight_token: Some(expected_token),
-            } if kind == expected_kind && token == expected_token => {
-                drop(cycle);
+                pending_io: Some(pending),
+            } if pending.kind == kind
+                && pending.token == token
+                && pending.submission == IoSubmissionState::Enqueued =>
+            {
+                drop(pending.cycle);
                 Ok(())
             }
             other => {
@@ -8785,14 +8801,22 @@ impl WalV8DurabilityStateMachine {
         }
     }
 
+    /// Extracts any retained in-flight `PendingDurabilityCycle` after poisoning
+    /// so the caller can drop the `io_uring` ring before dropping the buffer.
+    fn take_pending_io_for_ring_teardown(&mut self) -> Option<PendingDurabilityCycle> {
+        self.poison();
+        match &mut self.phase {
+            DurabilityPhase::Poisoned { pending_io } => {
+                pending_io.take().map(|pending| pending.cycle)
+            }
+            _ => None,
+        }
+    }
+
     fn on_cqe(&mut self, cqe: DurabilityCqe) -> Result<DurabilityCqeOutcome> {
         let prev = std::mem::replace(
             &mut self.phase,
-            DurabilityPhase::Poisoned {
-                in_flight_cycle: None,
-                in_flight_kind: None,
-                in_flight_token: None,
-            },
+            DurabilityPhase::Poisoned { pending_io: None },
         );
         match prev {
             DurabilityPhase::FrontierWritePending {
@@ -8876,11 +8900,9 @@ impl WalV8DurabilityStateMachine {
                 }
             }
             DurabilityPhase::Poisoned {
-                in_flight_cycle: Some(cycle),
-                in_flight_kind: Some(expected_kind),
-                in_flight_token: Some(expected_token),
-            } if cqe.kind == expected_kind && cqe.token == expected_token => {
-                drop(cycle);
+                pending_io: Some(pending),
+            } if cqe.kind == pending.kind && cqe.token == pending.token => {
+                drop(pending.cycle);
                 Ok(DurabilityCqeOutcome::ReclaimedAfterPoison)
             }
             other => {
@@ -8902,11 +8924,7 @@ impl WalV8DurabilityStateMachine {
     {
         let prev = std::mem::replace(
             &mut self.phase,
-            DurabilityPhase::Poisoned {
-                in_flight_cycle: None,
-                in_flight_kind: None,
-                in_flight_token: None,
-            },
+            DurabilityPhase::Poisoned { pending_io: None },
         );
         let DurabilityPhase::Publishing { cycle } = prev else {
             self.phase = prev;
@@ -8920,6 +8938,14 @@ impl WalV8DurabilityStateMachine {
         let result = publish(cycle)?;
         self.phase = DurabilityPhase::Idle;
         Ok(result)
+    }
+}
+
+impl Drop for WalV8DurabilityStateMachine {
+    fn drop(&mut self) {
+        if !self.durability_cycle_is_drained() {
+            self.coordinator.poison();
+        }
     }
 }
 
@@ -25939,6 +25965,128 @@ mod tests {
             drop(driver);
             assert!(!writer.is_poisoned());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn u1_2_durability_state_machine_external_poison_between_push_and_mark_enqueued() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+        let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+
+        let write_sqe = sm.begin_cycle(cycle)?;
+        let err = sm
+            .enqueue_staged_sqe(|desc, buf| {
+                assert_eq!(desc, write_sqe);
+                assert_eq!(buf.map(|b| b.len()), Some(WAL_V8_FRAME_LEN));
+                // Simulate another thread poisoning the coordinator after SQ push but before
+                // mark_enqueued() completes.
+                writer.coordinator.poison();
+                Ok(())
+            })
+            .expect_err("external poison after SQ push must return Err");
+        assert!(err.to_string().contains("poisoned"));
+        assert!(sm.is_poisoned());
+        assert!(sm.has_outstanding_io());
+        assert!(!sm.durability_cycle_is_drained());
+        assert_eq!(sm.staged_sqe(), None);
+
+        sm.reclaim_unsubmitted_after_poison(write_sqe.kind, write_sqe.token)?;
+        assert!(!sm.has_outstanding_io());
+        assert!(sm.durability_cycle_is_drained());
+        drop(driver);
+        Ok(())
+    }
+
+    #[test]
+    fn u1_2_durability_state_machine_submitted_poison_rejects_unsubmitted_reclaim() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+        let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+
+        let write_sqe = sm.begin_cycle(cycle)?;
+        sm.mark_enqueued(write_sqe.kind, write_sqe.token)?;
+        sm.mark_submitted(write_sqe.kind, write_sqe.token)?;
+        sm.poison();
+
+        // Submitted SQE must NOT be reclaimable via reclaim_unsubmitted_after_poison.
+        assert!(
+            sm.reclaim_unsubmitted_after_poison(write_sqe.kind, write_sqe.token)
+                .is_err()
+        );
+        assert!(sm.has_outstanding_io());
+        assert!(!sm.durability_cycle_is_drained());
+
+        assert_eq!(
+            sm.on_cqe(DurabilityCqe {
+                kind: write_sqe.kind,
+                token: write_sqe.token,
+                result: WAL_V8_FRAME_LEN as i32,
+            })?,
+            DurabilityCqeOutcome::ReclaimedAfterPoison
+        );
+        assert!(!sm.has_outstanding_io());
+        assert!(sm.durability_cycle_is_drained());
+        drop(driver);
+        Ok(())
+    }
+
+    #[test]
+    fn u1_2_durability_state_machine_enqueued_poison_then_submitted_and_cqe() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+        let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+
+        let write_sqe = sm.begin_cycle(cycle)?;
+        sm.mark_enqueued(write_sqe.kind, write_sqe.token)?;
+        sm.poison();
+        assert!(sm.has_outstanding_io());
+        assert!(!sm.durability_cycle_is_drained());
+
+        // Ring actually submits the already-enqueued SQE after poison.
+        sm.mark_submitted(write_sqe.kind, write_sqe.token)?;
+        // Once upgraded to Submitted, unsubmitted reclaim must be rejected.
+        assert!(
+            sm.reclaim_unsubmitted_after_poison(write_sqe.kind, write_sqe.token)
+                .is_err()
+        );
+        assert!(sm.has_outstanding_io());
+
+        // CQE arrives and reclaims the buffer cleanly.
+        assert_eq!(
+            sm.on_cqe(DurabilityCqe {
+                kind: write_sqe.kind,
+                token: write_sqe.token,
+                result: WAL_V8_FRAME_LEN as i32,
+            })?,
+            DurabilityCqeOutcome::ReclaimedAfterPoison
+        );
+        assert!(!sm.has_outstanding_io());
+        assert!(sm.durability_cycle_is_drained());
+        drop(driver);
+        Ok(())
+    }
+
+    #[test]
+    fn u1_2_durability_state_machine_teardown_extracts_pending_io_for_ring_drop() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
+        let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+
+        let write_sqe = sm.begin_cycle(cycle)?;
+        sm.mark_enqueued(write_sqe.kind, write_sqe.token)?;
+        sm.mark_submitted(write_sqe.kind, write_sqe.token)?;
+
+        let retained = sm.take_pending_io_for_ring_teardown();
+        assert!(retained.is_some());
+        assert!(writer.is_poisoned());
+        assert!(sm.is_poisoned());
+        assert!(!sm.has_outstanding_io());
+        assert!(sm.durability_cycle_is_drained());
+        // Caller drops the simulated ring first, then drops `retained`.
+        drop(retained);
+        drop(driver);
         Ok(())
     }
 }
