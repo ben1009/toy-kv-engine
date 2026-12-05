@@ -1876,6 +1876,47 @@ impl WalV8ParallelCoordinator {
         }
     }
 
+    /// Apply one Worker DATA group completion, fold ready digests, advance the
+    /// ready-prefix cursor, and return a snapshot without blocking or requiring
+    /// an external `WalV8DurabilityDriver` (RFC 033 U2.2b).
+    #[allow(dead_code)]
+    pub(crate) fn apply_worker_data_group_and_snapshot(
+        &self,
+        tickets: &Range<u64>,
+    ) -> Result<WalV8FrontierReadySnapshot> {
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+
+        let applied = apply_data_group_completion_locked(
+            &self.inner,
+            &mut state,
+            tickets,
+            #[cfg(feature = "bench")]
+            false,
+            #[cfg(feature = "bench")]
+            None,
+        );
+        if let Err(error) = applied {
+            poison_locked(&self.inner, &mut state);
+            return Err(error).context("apply worker v8 DATA completion group");
+        }
+        if let Err(error) = fold_ready_digests(&self.inner, &mut state, None) {
+            poison_locked(&self.inner, &mut state);
+            return Err(error).context("fold v8 worker ready digests");
+        }
+        if let Err(error) = advance_ready_cursor(&mut state) {
+            poison_locked(&self.inner, &mut state);
+            return Err(error).context("advance v8 worker ready prefix cursor");
+        }
+        match frontier_ready_snapshot_locked(&self.inner, &state, false) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(error) => {
+                poison_locked(&self.inner, &mut state);
+                Err(error).context("snapshot v8 worker ready prefix")
+            }
+        }
+    }
+
     /// Apply queued DATA completions and fold producer digests before taking a
     /// single owner-consistent readiness snapshot. Only the active durability
     /// driver may consume the completion queue or advance the ordered digest.
