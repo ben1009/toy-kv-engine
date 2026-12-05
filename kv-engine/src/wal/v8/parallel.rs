@@ -1876,6 +1876,68 @@ impl WalV8ParallelCoordinator {
         }
     }
 
+    /// Non-blocking variant of `frontier_ready_snapshot` for Worker-embedded
+    /// durability scheduling (RFC 033 U2.2b): returns `None` if the coordinator
+    /// state lock is currently held (e.g. during `with_allocation_tail` disk
+    /// reclamation) so the Worker never blocks CQE reaping.
+    #[allow(dead_code)]
+    pub(crate) fn try_frontier_ready_snapshot(&self) -> Option<WalV8FrontierReadySnapshot> {
+        let guard = self.inner.state.try_lock()?;
+        let mut state = DurabilityStateGuard::new(guard);
+        match frontier_ready_snapshot_locked(&self.inner, &state, false) {
+            Ok(snapshot) => Some(snapshot),
+            Err(_) => {
+                let durable_ticket_end = state.durable_ticket_end;
+                poison_locked(&self.inner, &mut state);
+                let mut snapshot = empty_frontier_ready_snapshot();
+                snapshot.durable_ticket_end = durable_ticket_end;
+                snapshot.poisoned = true;
+                Some(snapshot)
+            }
+        }
+    }
+
+    /// Apply one Worker DATA group completion, fold ready digests, advance the
+    /// ready-prefix cursor, and return a snapshot without blocking or requiring
+    /// an external `WalV8DurabilityDriver` (RFC 033 U2.2b).
+    #[allow(dead_code)]
+    pub(crate) fn apply_worker_data_group_and_snapshot(
+        &self,
+        tickets: &Range<u64>,
+    ) -> Result<WalV8FrontierReadySnapshot> {
+        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+
+        let applied = apply_data_group_completion_locked(
+            &self.inner,
+            &mut state,
+            tickets,
+            #[cfg(feature = "bench")]
+            false,
+            #[cfg(feature = "bench")]
+            None,
+        );
+        if let Err(error) = applied {
+            poison_locked(&self.inner, &mut state);
+            return Err(error).context("apply worker v8 DATA completion group");
+        }
+        if let Err(error) = fold_ready_digests(&self.inner, &mut state, None) {
+            poison_locked(&self.inner, &mut state);
+            return Err(error).context("fold v8 worker ready digests");
+        }
+        if let Err(error) = advance_ready_cursor(&mut state) {
+            poison_locked(&self.inner, &mut state);
+            return Err(error).context("advance v8 worker ready prefix cursor");
+        }
+        match frontier_ready_snapshot_locked(&self.inner, &state, false) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(error) => {
+                poison_locked(&self.inner, &mut state);
+                Err(error).context("snapshot v8 worker ready prefix")
+            }
+        }
+    }
+
     /// Apply queued DATA completions and fold producer digests before taking a
     /// single owner-consistent readiness snapshot. Only the active durability
     /// driver may consume the completion queue or advance the ordered digest.
@@ -2697,6 +2759,39 @@ impl WalV8ParallelCoordinator {
         F: FnOnce(WalV8FrontierReservation) -> Result<()>,
     {
         let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        self.reserve_frontier_with_locked(&mut state, ticket_end, publish)
+    }
+
+    /// Non-blocking variant of `reserve_frontier_with` for Worker-embedded
+    /// durability scheduling (RFC 033 U2.2b): returns `Ok(None)` if the
+    /// coordinator state lock is contended so the Worker never blocks CQE
+    /// reaping.
+    #[allow(dead_code)]
+    pub(crate) fn try_reserve_frontier_with<F>(
+        &self,
+        ticket_end: u64,
+        publish: F,
+    ) -> Result<Option<WalV8FrontierReservation>>
+    where
+        F: FnOnce(WalV8FrontierReservation) -> Result<()>,
+    {
+        let Some(guard) = self.inner.state.try_lock() else {
+            return Ok(None);
+        };
+        let mut state = DurabilityStateGuard::new(guard);
+        self.reserve_frontier_with_locked(&mut state, ticket_end, publish)
+            .map(Some)
+    }
+
+    fn reserve_frontier_with_locked<F>(
+        &self,
+        state: &mut DurabilityStateGuard<'_>,
+        ticket_end: u64,
+        publish: F,
+    ) -> Result<WalV8FrontierReservation>
+    where
+        F: FnOnce(WalV8FrontierReservation) -> Result<()>,
+    {
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         ensure!(
             state.pending_frontier.is_none(),
@@ -2720,7 +2815,7 @@ impl WalV8ParallelCoordinator {
                     .get(ticket_count - 1)
                     .is_some_and(|entry| entry.assignment.segment_ticket == ticket_end - 1)
             {
-                poison_locked(&self.inner, &mut state);
+                poison_locked(&self.inner, state);
                 anyhow::bail!("v8 FRONTIER ticket does not match the validated prefix");
             }
             within_cursor
@@ -2731,7 +2826,7 @@ impl WalV8ParallelCoordinator {
                     Ok(true) => ready_count += 1,
                     Ok(false) => break,
                     Err(error) => {
-                        poison_locked(&self.inner, &mut state);
+                        poison_locked(&self.inner, state);
                         return Err(error).context("validate v8 FRONTIER readiness");
                     }
                 }
@@ -2747,7 +2842,7 @@ impl WalV8ParallelCoordinator {
             .get(ticket_count - 1)
             .and_then(|ticket| ticket.prefix_digest_after)
         else {
-            poison_locked(&self.inner, &mut state);
+            poison_locked(&self.inner, state);
             anyhow::bail!("v8 FRONTIER prefix digest was not folded in ticket order");
         };
         let frame_offset = state.next_data_offset;
@@ -2767,10 +2862,10 @@ impl WalV8ParallelCoordinator {
         state.next_data_offset = frontier_end;
         state.pending_frontier = Some(reservation);
         if let Err(error) = publish(reservation) {
-            poison_locked(&self.inner, &mut state);
+            poison_locked(&self.inner, state);
             return Err(error).context("publish v8 FRONTIER offset to DATA submitter");
         }
-        signal_change(&self.inner, &mut state);
+        signal_change(&self.inner, state);
 
         Ok(reservation)
     }

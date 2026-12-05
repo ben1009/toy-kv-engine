@@ -19,7 +19,6 @@ use std::{
 
 #[cfg(feature = "bench")]
 use std::collections::BTreeMap;
-#[cfg(feature = "bench")]
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -1269,6 +1268,28 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
     ) -> Result<DurabilityNextOp<B>>;
 
     fn on_durability_enqueue_failed(&mut self, kind: DurabilitySqeKind, token: u64);
+
+    fn on_data_group_finished(&mut self, result: &GroupWriteResult) -> Result<()> {
+        let _ = result;
+        Ok(())
+    }
+
+    fn poll_durability(&mut self, now: Instant) -> Result<DurabilityNextOp<B>> {
+        let _ = now;
+        Ok(DurabilityNextOp::None)
+    }
+
+    fn next_durability_deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    fn durability_is_idle(&self) -> bool {
+        true
+    }
+
+    fn is_durability_poisoned(&self) -> bool {
+        false
+    }
 }
 
 struct GroupState {
@@ -2430,6 +2451,16 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             .any(|write| write.state == WriteState::Ready)
     }
 
+    fn has_active_durability_op(&self) -> bool {
+        self.durability_op.is_some()
+    }
+
+    fn has_ready_durability_op(&self) -> bool {
+        self.durability_op
+            .as_ref()
+            .is_some_and(|op| op.state == WriteState::Ready)
+    }
+
     fn group_count(&self) -> usize {
         self.groups.len()
     }
@@ -3378,6 +3409,19 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
         state.active_groups == 0 && !state.closed
     }
 
+    #[cfg(test)]
+    pub(crate) fn acquire_group_permit_for_test(&self) -> Result<GroupPermit> {
+        let mut state = self.slots.state.lock();
+        while state.active_groups >= self.slots.limit() && !state.closed {
+            self.slots.available.wait(&mut state);
+        }
+        ensure!(!state.closed, "WAL I/O worker is closed");
+        state.active_groups += 1;
+        Ok(GroupPermit {
+            slots: Arc::clone(&self.slots),
+        })
+    }
+
     pub(crate) fn rebase_cursor(&self, cursor: WorkerRebaseCursor) -> Result<u64> {
         ensure!(
             cursor.generation > 0,
@@ -3459,6 +3503,7 @@ fn run_worker<B: WorkerBuffer>(
         &mut ring_staged,
         &mut shutdown_reply,
         &mut stopping,
+        None,
     );
     if let Err(error) = &result {
         close_group_admission(&slots);
@@ -3474,6 +3519,7 @@ fn run_worker<B: WorkerBuffer>(
                     &completions,
                     &io_event,
                     &mut batch,
+                    None,
                 );
                 let _ = batch.flush(&completions);
             }
@@ -3525,6 +3571,7 @@ fn run_worker_loop<B: WorkerBuffer>(
     ring_staged: &mut VecDeque<WorkerSqeTag>,
     shutdown_reply: &mut Option<Sender<Result<(), String>>>,
     stopping: &mut bool,
+    mut durability_handler: Option<&mut dyn DurabilityCqeHandler<B>>,
 ) -> Result<()> {
     #[cfg(feature = "chaos-testing")]
     let mut deferred_lowest_group_completions = Vec::new();
@@ -3654,7 +3701,7 @@ fn run_worker_loop<B: WorkerBuffer>(
                 completions,
                 slots,
                 &completion_event,
-                None,
+                durability_handler.as_deref_mut(),
             );
             #[cfg(feature = "bench")]
             if let Some(sample) = cpu_sample.as_mut()
@@ -3666,7 +3713,33 @@ fn run_worker_loop<B: WorkerBuffer>(
             completion_count
         };
 
-        if core.is_idle() && ring_staged.is_empty() {
+        if let Some(handler) = durability_handler.as_deref_mut()
+            && !core.has_active_durability_op()
+        {
+            let next_op = handler.poll_durability(Instant::now())?;
+            let op_id = next_op.identity();
+            if let Err(error) = core.apply_durability_next_op(next_op) {
+                if let Some((kind, token)) = op_id {
+                    handler.on_durability_enqueue_failed(kind, token);
+                }
+                return Err(anyhow!(
+                    "failed to enqueue scheduled WAL durability SQE: {error:?}"
+                ));
+            }
+        }
+
+        let durability_idle = durability_handler
+            .as_deref()
+            .is_none_or(|handler| handler.durability_is_idle());
+        let durability_deadline = durability_handler
+            .as_deref()
+            .and_then(|handler| handler.next_durability_deadline());
+
+        if core.is_idle()
+            && ring_staged.is_empty()
+            && durability_idle
+            && durability_deadline.is_none()
+        {
             if *stopping {
                 if let Some(reply) = shutdown_reply.take() {
                     let _ = reply.send(Ok(()));
@@ -3714,10 +3787,44 @@ fn run_worker_loop<B: WorkerBuffer>(
             continue;
         }
 
-        if completion_count == 0 && core.outstanding_sqe_count() > 0 && ring_staged.is_empty() {
-            // Wake on either a later group or a CQE. Waiting only for a CQE
-            // would serialize a group admitted after this wait begins.
-            wait_for_worker_progress(ring.as_raw_fd(), wake, || {
+        if *stopping
+            && ring_staged.is_empty()
+            && !durability_idle
+            && let Some(handler) = durability_handler.as_deref_mut()
+            && handler.is_durability_poisoned()
+            && let Ok(events) = core.close()
+        {
+            // Fatal abort / poisoned path: cancel any Ready unsubmitted op and settle
+            // its token before exiting. Graceful shutdown drains active cycles above.
+            settle_durability_events(&events, handler)?;
+            let io_event = sync_progress.begin_io_event();
+            let mut batch = CompletionBatch::default();
+            process_worker_events(
+                events,
+                buffer_pool,
+                group_permits,
+                completions,
+                &io_event,
+                &mut batch,
+                None,
+            )?;
+            batch.flush(completions)?;
+            if handler.durability_is_idle()
+                && core.is_idle()
+                && let Some(reply) = shutdown_reply.take()
+            {
+                let _ = reply.send(Ok(()));
+                return Ok(());
+            }
+        }
+
+        if completion_count == 0
+            && ring_staged.is_empty()
+            && !core.has_ready_durability_op()
+            && (core.outstanding_sqe_count() > 0 || durability_deadline.is_some())
+        {
+            // Wake on either a later group, a CQE, or the next durability deadline.
+            wait_for_worker_progress(ring.as_raw_fd(), wake, durability_deadline, || {
                 core.can_receive_command(*stopping) && !commands.is_empty()
             })
             .context("failed while waiting for WAL I/O progress")?;
@@ -3923,12 +4030,19 @@ fn submit_staged_writes<B: WorkerBuffer>(
 fn wait_for_worker_progress(
     ring_fd: RawFd,
     wake: &WorkerWake,
+    deadline: Option<Instant>,
     commands_pending: impl FnOnce() -> bool,
 ) -> io::Result<bool> {
     wake.waiting_for_progress.store(true, Ordering::SeqCst);
     if commands_pending() {
         wake.waiting_for_progress.store(false, Ordering::SeqCst);
         return Ok(true);
+    }
+    if let Some(deadline) = deadline
+        && deadline <= Instant::now()
+    {
+        wake.waiting_for_progress.store(false, Ordering::SeqCst);
+        return Ok(false);
     }
 
     let mut fds = [
@@ -3944,10 +4058,35 @@ fn wait_for_worker_progress(
         },
     ];
     let ready = loop {
+        let timeout = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break Ok(());
+                }
+                let capped = remaining.min(std::time::Duration::from_secs(1));
+                libc::timespec {
+                    tv_sec: capped.as_secs() as libc::time_t,
+                    tv_nsec: capped.subsec_nanos() as libc::c_long,
+                }
+            }
+            None => libc::timespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            },
+        };
         // A timeout is only a fallback if eventfd signaling fails after a
         // command was queued; normal progress is driven by readiness.
-        // SAFETY: fds points to initialized pollfd entries and poll does not retain the pointer.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 1000) };
+        // SAFETY: fds points to initialized pollfd entries, timeout is a valid
+        // timespec, and ppoll does not retain either pointer.
+        let ready = unsafe {
+            libc::ppoll(
+                fds.as_mut_ptr(),
+                fds.len() as libc::nfds_t,
+                &timeout,
+                std::ptr::null(),
+            )
+        };
         if ready >= 0 {
             break Ok(());
         }
@@ -3999,7 +4138,7 @@ pub(crate) fn drain_completions(ring: &mut io_uring::IoUring) -> Vec<(u64, i32)>
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn process_completions<B: WorkerBuffer>(
+pub(crate) fn process_completions<'h, B: WorkerBuffer>(
     completed: Vec<(u64, i32)>,
     core: &mut WorkerCore<B>,
     buffer_pool: &ArrayQueue<B>,
@@ -4007,7 +4146,7 @@ pub(crate) fn process_completions<B: WorkerBuffer>(
     completion_tx: &WorkerCompletionSender,
     slots: &GroupSlots,
     io_event: &WalIoEvent<'_>,
-    mut durability_handler: Option<&mut dyn DurabilityCqeHandler<B>>,
+    mut durability_handler: Option<&mut (dyn DurabilityCqeHandler<B> + 'h)>,
 ) -> Result<()> {
     #[cfg(feature = "bench")]
     let cqe_count = completed.len() as u64;
@@ -4058,6 +4197,7 @@ pub(crate) fn process_completions<B: WorkerBuffer>(
                         completion_tx,
                         io_event,
                         &mut batch,
+                        durability_handler.as_deref_mut(),
                     )?;
                 }
                 WorkerSqeKind::FrontierWrite | WorkerSqeKind::Fsync => {
@@ -4170,13 +4310,14 @@ pub(crate) fn settle_durability_events<B: WorkerBuffer>(
     Ok(())
 }
 
-fn process_worker_events<B: WorkerBuffer>(
+fn process_worker_events<'h, B: WorkerBuffer>(
     events: Vec<WorkerEvent<B>>,
     buffer_pool: &ArrayQueue<B>,
     group_permits: &mut HashMap<GroupId, GroupPermit>,
     completion_tx: &WorkerCompletionSender,
     io_event: &WalIoEvent<'_>,
     batch: &mut CompletionBatch,
+    mut durability_handler: Option<&mut (dyn DurabilityCqeHandler<B> + 'h)>,
 ) -> Result<()> {
     #[cfg(feature = "bench")]
     let mut pending_timeline = None;
@@ -4213,6 +4354,9 @@ fn process_worker_events<B: WorkerBuffer>(
                     || !completion_tx.fail_stop_after_delivery_error();
                 if !deliver {
                     continue;
+                }
+                if let Some(handler) = durability_handler.as_deref_mut() {
+                    handler.on_data_group_finished(&result)?;
                 }
                 let delivery_result = completion_tx.enqueue(result).map(|needs_notification| {
                     batch.needs_notification |= needs_notification;
@@ -4379,6 +4523,7 @@ mod tests {
             completion_sender,
             &io_event,
             &mut batch,
+            None,
         );
         result.and(batch.flush(completion_sender))
     }
@@ -5708,13 +5853,14 @@ mod tests {
         assert!(wake.signal().expect("write first wakeup"));
         assert!(!wake.signal().expect("coalesce second wakeup"));
         assert!(
-            wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, || false).expect("worker wakes")
+            wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, None, || false)
+                .expect("worker wakes")
         );
         assert!(!wake.pending.load(Ordering::Acquire));
 
         assert!(wake.signal().expect("write wakeup after drain"));
         assert!(
-            wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, || false)
+            wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, None, || false)
                 .expect("worker wakes again")
         );
     }
@@ -5747,7 +5893,7 @@ mod tests {
         command_tx.send(()).expect("queue command");
 
         assert!(
-            wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, || !command_rx.is_empty())
+            wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, None, || !command_rx.is_empty())
                 .expect("queued command avoids polling")
         );
         assert!(!wake.waiting_for_progress.load(Ordering::SeqCst));
@@ -5781,7 +5927,7 @@ mod tests {
             .expect("queue shutdown");
 
         assert!(
-            !wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, || {
+            !wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, None, || {
                 core.can_receive_command(false) && !command_rx.is_empty()
             })
             .expect("full worker polls for CQ readiness")
@@ -5791,13 +5937,13 @@ mod tests {
                 .expect("complete a group to restore intake capacity"),
         );
         assert!(
-            wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, || {
+            wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, None, || {
                 core.can_receive_command(false) && !command_rx.is_empty()
             })
             .expect("worker with capacity observes queued shutdown")
         );
         assert!(
-            !wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, || {
+            !wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, None, || {
                 core.can_receive_command(true) && !command_rx.is_empty()
             })
             .expect("stopping worker polls instead of consuming new commands")
@@ -5842,7 +5988,7 @@ mod tests {
         });
 
         assert!(
-            wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, || !group_rx.is_empty())
+            wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, None, || !group_rx.is_empty())
                 .expect("worker wakes or observes queued group")
         );
         producer.join().expect("producer joins");
@@ -7867,6 +8013,168 @@ mod tests {
         );
         assert!(core.is_idle());
         assert_eq!(drops.load(Ordering::Acquire), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2b_wait_for_worker_progress_wakes_on_deadline() {
+        let (fake_cq, _peer) = UnixStream::pair().expect("fake CQ socket");
+        let wake = WorkerWake::new().expect("eventfd");
+        let started = std::time::Instant::now();
+        let deadline = started + Duration::from_millis(10);
+
+        let command_ready =
+            wait_for_worker_progress(fake_cq.as_raw_fd(), &wake, Some(deadline), || false)
+                .expect("wait_for_worker_progress returns on deadline");
+        assert!(!command_ready);
+        assert!(started.elapsed() >= Duration::from_millis(5));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(!wake.waiting_for_progress.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn u2_2b_worker_graceful_shutdown_drains_ready_durability_op_instead_of_cancelling()
+    -> Result<()> {
+        struct GracefulShutdownHandler {
+            completed: Vec<(super::DurabilitySqeKind, u64, i32)>,
+            cancelled: usize,
+            idle: bool,
+        }
+
+        impl super::DurabilityCqeHandler<DirectBuf> for GracefulShutdownHandler {
+            fn on_durability_terminal(
+                &mut self,
+                terminal: super::DurabilityTerminal<DirectBuf>,
+            ) -> Result<super::DurabilityNextOp<DirectBuf>> {
+                match terminal {
+                    super::DurabilityTerminal::Completed(completed) => {
+                        self.completed
+                            .push((completed.kind, completed.token, completed.result));
+                        match completed.kind {
+                            super::DurabilitySqeKind::FrontierWrite => {
+                                assert_eq!(completed.result, DIRECT_IO_ALIGNMENT as i32);
+                                Ok(super::DurabilityNextOp::EnqueueFsync {
+                                    token: completed.token + 1,
+                                })
+                            }
+                            super::DurabilitySqeKind::Fsync => {
+                                assert_eq!(completed.result, 0);
+                                self.idle = true;
+                                Ok(super::DurabilityNextOp::None)
+                            }
+                        }
+                    }
+                    super::DurabilityTerminal::Cancelled { .. } => {
+                        self.cancelled += 1;
+                        self.idle = true;
+                        Ok(super::DurabilityNextOp::None)
+                    }
+                }
+            }
+
+            fn on_durability_enqueue_failed(
+                &mut self,
+                _kind: super::DurabilitySqeKind,
+                _token: u64,
+            ) {
+                panic!("unexpected enqueue failure");
+            }
+
+            fn durability_is_idle(&self) -> bool {
+                self.idle
+            }
+        }
+
+        let base =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-opt/u2-2b-shutdown-tests");
+        std::fs::create_dir_all(&base).context("create shutdown test base directory")?;
+        let directory = tempfile::tempdir_in(base).context("create shutdown test tempdir")?;
+        let path = directory.path().join("u2-2b-shutdown.wal");
+        File::create(&path)?
+            .set_len(16_384)
+            .context("pre-size WAL file")?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+            .context("open O_DIRECT WAL file")?;
+
+        let mut ring = match io_uring::IoUring::new(16) {
+            Ok(ring) => ring,
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                if io_uring_unavailable(&error) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        ring.submitter()
+            .register_files(&[file.as_raw_fd()])
+            .context("register WAL fd")?;
+
+        let mut core = WorkerCore::<DirectBuf>::new();
+        let mut frontier_buf = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        frontier_buf.as_mut_slice().fill(0x5C);
+        frontier_buf.set_len(DIRECT_IO_ALIGNMENT);
+        core.enqueue_durability_frontier_write(1, 4096, frontier_buf)
+            .map_err(|e| anyhow!("enqueue Ready FrontierWrite: {e:?}"))?;
+
+        let buffer_pool = ArrayQueue::new(1);
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (comp_tx, _comp_rx) = crossbeam_channel::unbounded();
+        let completions = WorkerCompletionSender::Relay(comp_tx);
+        let slots = GroupSlots::new();
+        let wake = WorkerWake::new()?;
+        let sync_progress = WalSyncProgress::default();
+        let mut group_permits = std::collections::HashMap::new();
+        let mut ring_staged = VecDeque::new();
+        let (shutdown_tx, shutdown_rx) = bounded(1);
+        cmd_tx
+            .send(WorkerCommand::Shutdown(shutdown_tx))
+            .map_err(|_| anyhow!("send shutdown"))?;
+
+        let mut shutdown_reply = None;
+        let mut stopping = false;
+        let mut handler = GracefulShutdownHandler {
+            completed: Vec::new(),
+            cancelled: 0,
+            idle: false,
+        };
+
+        super::run_worker_loop(
+            &mut ring,
+            &buffer_pool,
+            &cmd_rx,
+            &completions,
+            &slots,
+            &wake,
+            &sync_progress,
+            None,
+            &mut core,
+            &mut group_permits,
+            &mut ring_staged,
+            &mut shutdown_reply,
+            &mut stopping,
+            Some(&mut handler),
+        )?;
+
+        assert_eq!(handler.cancelled, 0);
+        assert!(handler.idle);
+        assert_eq!(
+            handler.completed,
+            vec![
+                (
+                    super::DurabilitySqeKind::FrontierWrite,
+                    1,
+                    DIRECT_IO_ALIGNMENT as i32
+                ),
+                (super::DurabilitySqeKind::Fsync, 2, 0),
+            ]
+        );
+        assert!(shutdown_rx.try_recv()?.is_ok());
+        assert!(core.is_idle());
         Ok(())
     }
 }
