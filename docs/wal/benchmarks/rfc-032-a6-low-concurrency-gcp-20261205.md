@@ -76,6 +76,11 @@ This 60-run follow-up isolates the **Segment Durability Driver** overhead at low
 
 ## Verification & Cleanup
 
-- All 60 runs completed with `exit_code == 0`, `wal_io_stable == True`, `data_o_direct == True`, `frontier_o_direct == True`, `sync_o_direct == False`, and `progress_ring_start == True && progress_ring_end == True`.
-- Local archive SHA-256 (`e4c2a04968e34656d813d532f0bffea452a47696b66a91b16065f48546d33717`) and `verify_v8_a6_qualification_results_directory` (`verified: True`, `planned: 60`, `observed: 60`, `errors: []`) passed before teardown.
-- The benchmark VM, temporary SSH firewall rule, and temporary isolated Terraform VPC/subnet were destroyed and verified absent (`instances`, `disks`, `firewalls`, `subnets`, `networks` all empty).
+- **Local archive retention & checksum**: The transferred archive and checksum metadata are retained locally (untracked) at `bench-results/rfc032-a6-lowc-us-central1-a-20261205T051800Z/collected/results.tar.gz` and `results.tar.gz.sha256` (`e4c2a04968e34656d813d532f0bffea452a47696b66a91b16065f48546d33717`); `sha256sum -c results.tar.gz.sha256` passed (`OK`) before teardown.
+- **Suite & run-level verification** (executed using an isolated scratch runner kept out of the PR branch; reproducible directly against the retained archive via `sha256sum -c` and the JSON checks below):
+  - `summary.json`: `complete: true`, `runs_planned: 60`, `runs_completed: 60`.
+  - `remote-exit.json`: `failed: false`, `runs_started: 60`, `runs_attempted: 60`.
+  - `benchmark-plan.json`: `suite: "v8-a6-qualification"`, `runs_planned: 60`, `writers: [1, 2, 4, 8]`, `tokio_threads: 4`, `async_arms: ["blocking_point_caller", "blocking_point_segment", "a3_native_p4"]`.
+  - **Per-run files**: All 60 planned run directories (`r{1..5}-w{1,2,4,8}-async_point_c{1,2,4,8}-{blocking_point_caller,blocking_point_segment,a3_native_p4}`) contain both a successful `result.json` (`exit_code == 0`, `ops == 100000`, matching `async_point_blocking_point_count` / `async_point_native_count`) and a matching `run-metadata.json`.
+  - **I/O & pipeline invariants**: All 60 runs recorded `wal_io_stable == True`, `data_o_direct == True`, `frontier_o_direct == True`, `sync_o_direct == False`, and `progress_ring_start == True && progress_ring_end == True`.
+- **Cloud teardown**: The benchmark VM, temporary SSH firewall rule, and temporary isolated Terraform VPC/subnet were destroyed and verified absent (`instances`, `disks`, `firewalls`, `subnets`, `networks` all empty; recorded in `cleanup-verified.txt`).
