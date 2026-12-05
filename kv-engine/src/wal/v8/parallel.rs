@@ -1897,6 +1897,64 @@ impl WalV8ParallelCoordinator {
         }
     }
 
+    /// Apply a batch of Worker DATA group completions non-blockingly under
+    /// `try_lock()`, folding ready digests and advancing the ready-prefix
+    /// cursor once (RFC 033 U2.2c). Returns `Ok(None)` when the coordinator
+    /// state lock is contended so the Worker can defer and keep reaping CQEs.
+    pub(crate) fn try_apply_worker_data_groups(
+        &self,
+        groups: &[Range<u64>],
+    ) -> Result<Option<WalV8FrontierReadySnapshot>> {
+        if groups.is_empty() {
+            return Ok(self.try_frontier_ready_snapshot());
+        }
+        let Some(guard) = self.inner.state.try_lock() else {
+            return Ok(None);
+        };
+        let mut state = DurabilityStateGuard::new(guard);
+        self.apply_worker_data_groups_locked(&mut state, groups)
+            .map(Some)
+    }
+
+    fn apply_worker_data_groups_locked(
+        &self,
+        state: &mut DurabilityStateGuard<'_>,
+        groups: &[Range<u64>],
+    ) -> Result<WalV8FrontierReadySnapshot> {
+        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+
+        for tickets in groups {
+            let applied = apply_data_group_completion_locked(
+                &self.inner,
+                state,
+                tickets,
+                #[cfg(feature = "bench")]
+                false,
+                #[cfg(feature = "bench")]
+                None,
+            );
+            if let Err(error) = applied {
+                poison_locked(&self.inner, state);
+                return Err(error).context("apply worker v8 DATA completion group");
+            }
+        }
+        if let Err(error) = fold_ready_digests(&self.inner, state, None) {
+            poison_locked(&self.inner, state);
+            return Err(error).context("fold v8 worker ready digests");
+        }
+        if let Err(error) = advance_ready_cursor(state) {
+            poison_locked(&self.inner, state);
+            return Err(error).context("advance v8 worker ready prefix cursor");
+        }
+        match frontier_ready_snapshot_locked(&self.inner, state, false) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(error) => {
+                poison_locked(&self.inner, state);
+                Err(error).context("snapshot v8 worker ready prefix")
+            }
+        }
+    }
+
     /// Apply one Worker DATA group completion, fold ready digests, advance the
     /// ready-prefix cursor, and return a snapshot without blocking or requiring
     /// an external `WalV8DurabilityDriver` (RFC 033 U2.2b).
@@ -1906,36 +1964,7 @@ impl WalV8ParallelCoordinator {
         tickets: &Range<u64>,
     ) -> Result<WalV8FrontierReadySnapshot> {
         let mut state = DurabilityStateGuard::new(self.inner.state.lock());
-        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
-
-        let applied = apply_data_group_completion_locked(
-            &self.inner,
-            &mut state,
-            tickets,
-            #[cfg(feature = "bench")]
-            false,
-            #[cfg(feature = "bench")]
-            None,
-        );
-        if let Err(error) = applied {
-            poison_locked(&self.inner, &mut state);
-            return Err(error).context("apply worker v8 DATA completion group");
-        }
-        if let Err(error) = fold_ready_digests(&self.inner, &mut state, None) {
-            poison_locked(&self.inner, &mut state);
-            return Err(error).context("fold v8 worker ready digests");
-        }
-        if let Err(error) = advance_ready_cursor(&mut state) {
-            poison_locked(&self.inner, &mut state);
-            return Err(error).context("advance v8 worker ready prefix cursor");
-        }
-        match frontier_ready_snapshot_locked(&self.inner, &state, false) {
-            Ok(snapshot) => Ok(snapshot),
-            Err(error) => {
-                poison_locked(&self.inner, &mut state);
-                Err(error).context("snapshot v8 worker ready prefix")
-            }
-        }
+        self.apply_worker_data_groups_locked(&mut state, std::slice::from_ref(tickets))
     }
 
     /// Apply queued DATA completions and fold producer digests before taking a

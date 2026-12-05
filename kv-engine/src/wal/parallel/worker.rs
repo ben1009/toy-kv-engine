@@ -1431,29 +1431,34 @@ pub(crate) enum WorkerCompletionSender {
         sender: Sender<DirectGroupWriteCompletion>,
         handle: WalV8WorkerCompletionHandle,
     },
+    EmbeddedDurability {
+        handle: WalV8WorkerCompletionHandle,
+    },
 }
 
-struct WorkerCompletionConfig {
+struct WorkerCompletionConfig<B: WorkerBuffer> {
     sender: WorkerCompletionSender,
     receiver: Option<Receiver<GroupWriteResult>>,
     failure_events: Option<Sender<GroupWriteResult>>,
+    durability_handler: Option<Box<dyn DurabilityCqeHandler<B> + Send>>,
     #[cfg(test)]
     group_limit: Option<usize>,
 }
 
 impl WorkerCompletionSender {
     fn supports_completion_timeline(&self) -> bool {
-        !matches!(self, Self::CursorDirect { .. })
+        matches!(self, Self::Relay(_))
     }
 
     fn fail_stop_after_delivery_error(&self) -> bool {
-        matches!(self, Self::CursorDirect { .. })
+        !matches!(self, Self::Relay(_))
     }
 
     fn is_empty(&self) -> bool {
         match self {
             Self::Relay(sender) => sender.is_empty(),
             Self::CursorDirect { sender, .. } => sender.is_empty(),
+            Self::EmbeddedDurability { .. } => true,
         }
     }
 
@@ -1466,7 +1471,7 @@ impl WorkerCompletionSender {
 
     fn notify_completion_queued(&self) -> Result<()> {
         match self {
-            Self::Relay(_) => Ok(()),
+            Self::Relay(_) | Self::EmbeddedDurability { .. } => Ok(()),
             Self::CursorDirect { handle, .. } => handle.notify_completion_queued(),
         }
     }
@@ -1498,25 +1503,36 @@ impl WorkerCompletionSender {
                 })?;
                 Ok(true)
             }
+            Self::EmbeddedDurability { .. } => {
+                if let Some(error) = &result.error {
+                    bail!("WAL DATA worker reported terminal failure: {error}");
+                }
+                #[cfg(feature = "chaos-testing")]
+                crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_data_write");
+                Ok(false)
+            }
         }
     }
 
     /// Terminal cleanup runs after a failure has already stopped normal
     /// delivery. Relay users retain the historical error events; Cursor direct
-    /// delivery relies on the worker exit guard to poison after cleanup.
+    /// and embedded-durability delivery rely on the worker exit guard to poison
+    /// after cleanup.
     fn send_terminal(&self, result: GroupWriteResult) {
         match self {
             Self::Relay(sender) => {
                 let _ = sender.send(result);
             }
-            Self::CursorDirect { .. } => {}
+            Self::CursorDirect { .. } | Self::EmbeddedDurability { .. } => {}
         }
     }
 
     fn failure_handle(&self) -> Option<WalV8WorkerCompletionHandle> {
         match self {
             Self::Relay(_) => None,
-            Self::CursorDirect { handle, .. } => Some(handle.clone()),
+            Self::CursorDirect { handle, .. } | Self::EmbeddedDurability { handle } => {
+                Some(handle.clone())
+            }
         }
     }
 }
@@ -3009,8 +3025,89 @@ impl<B: WorkerBuffer> IoWorker<B> {
                 sender: WorkerCompletionSender::Relay(completion_tx),
                 receiver: Some(completion_rx),
                 failure_events: Some(failure_events),
+                durability_handler: None,
                 #[cfg(test)]
                 group_limit: None,
+            },
+        )
+    }
+
+    pub(crate) fn spawn_embedded_durability<F>(
+        wal_file: Arc<File>,
+        buffer_pool: Arc<ArrayQueue<B>>,
+        async_write_min_bytes: Option<usize>,
+        allow_out_of_order_groups: bool,
+        completion_handle: WalV8WorkerCompletionHandle,
+        make_handler: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(Arc<WalSyncProgress>) -> Box<dyn DurabilityCqeHandler<B> + Send>,
+    {
+        Self::spawn_embedded_durability_inner(
+            wal_file,
+            buffer_pool,
+            async_write_min_bytes,
+            allow_out_of_order_groups,
+            completion_handle,
+            make_handler,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_embedded_durability_with_group_limit<F>(
+        wal_file: Arc<File>,
+        buffer_pool: Arc<ArrayQueue<B>>,
+        async_write_min_bytes: Option<usize>,
+        allow_out_of_order_groups: bool,
+        completion_handle: WalV8WorkerCompletionHandle,
+        make_handler: F,
+        group_limit: usize,
+    ) -> Result<Self>
+    where
+        F: FnOnce(Arc<WalSyncProgress>) -> Box<dyn DurabilityCqeHandler<B> + Send>,
+    {
+        Self::spawn_embedded_durability_inner(
+            wal_file,
+            buffer_pool,
+            async_write_min_bytes,
+            allow_out_of_order_groups,
+            completion_handle,
+            make_handler,
+            Some(group_limit),
+        )
+    }
+
+    fn spawn_embedded_durability_inner<F>(
+        wal_file: Arc<File>,
+        buffer_pool: Arc<ArrayQueue<B>>,
+        async_write_min_bytes: Option<usize>,
+        allow_out_of_order_groups: bool,
+        completion_handle: WalV8WorkerCompletionHandle,
+        make_handler: F,
+        #[cfg(test)] group_limit: Option<usize>,
+    ) -> Result<Self>
+    where
+        F: FnOnce(Arc<WalSyncProgress>) -> Box<dyn DurabilityCqeHandler<B> + Send>,
+    {
+        let sync_progress = Arc::new(WalSyncProgress::default());
+        let handler = make_handler(Arc::clone(&sync_progress));
+        Self::spawn_with_completion_sender_and_progress(
+            wal_file,
+            buffer_pool,
+            async_write_min_bytes,
+            allow_out_of_order_groups,
+            sync_progress,
+            WorkerCompletionConfig {
+                sender: WorkerCompletionSender::EmbeddedDurability {
+                    handle: completion_handle,
+                },
+                receiver: None,
+                failure_events: None,
+                durability_handler: Some(handler),
+                #[cfg(test)]
+                group_limit,
             },
         )
     }
@@ -3035,6 +3132,7 @@ impl<B: WorkerBuffer> IoWorker<B> {
                 },
                 receiver: None,
                 failure_events: None,
+                durability_handler: None,
                 #[cfg(test)]
                 group_limit: None,
             },
@@ -3063,6 +3161,7 @@ impl<B: WorkerBuffer> IoWorker<B> {
                 },
                 receiver: None,
                 failure_events: None,
+                durability_handler: None,
                 group_limit: Some(group_limit),
             },
         )
@@ -3073,11 +3172,30 @@ impl<B: WorkerBuffer> IoWorker<B> {
         buffer_pool: Arc<ArrayQueue<B>>,
         async_write_min_bytes: Option<usize>,
         allow_out_of_order_groups: bool,
-        completion: WorkerCompletionConfig,
+        completion: WorkerCompletionConfig<B>,
+    ) -> Result<Self> {
+        Self::spawn_with_completion_sender_and_progress(
+            wal_file,
+            buffer_pool,
+            async_write_min_bytes,
+            allow_out_of_order_groups,
+            Arc::new(WalSyncProgress::default()),
+            completion,
+        )
+    }
+
+    fn spawn_with_completion_sender_and_progress(
+        wal_file: Arc<File>,
+        buffer_pool: Arc<ArrayQueue<B>>,
+        async_write_min_bytes: Option<usize>,
+        allow_out_of_order_groups: bool,
+        sync_progress: Arc<WalSyncProgress>,
+        completion: WorkerCompletionConfig<B>,
     ) -> Result<Self> {
         let completion_sender = completion.sender;
         let completion_receiver = completion.receiver;
         let failure_events = completion.failure_events;
+        let durability_handler = completion.durability_handler;
         #[cfg(test)]
         let group_limit = completion.group_limit;
 
@@ -3088,7 +3206,6 @@ impl<B: WorkerBuffer> IoWorker<B> {
         #[cfg(not(test))]
         let slots = Arc::new(GroupSlots::new());
         let worker_slots = Arc::clone(&slots);
-        let sync_progress = Arc::new(WalSyncProgress::default());
         let worker_sync_progress = Arc::clone(&sync_progress);
         let worker_file = Arc::clone(&wal_file);
         let wake = Arc::new(WorkerWake::new().context("failed to create WAL worker wakeup")?);
@@ -3170,6 +3287,7 @@ impl<B: WorkerBuffer> IoWorker<B> {
                     worker_sync_progress,
                     async_write_min_bytes,
                     allow_out_of_order_groups,
+                    durability_handler,
                 );
                 match &result {
                     Ok(()) => exit_guard.complete(),
@@ -3482,6 +3600,7 @@ fn run_worker<B: WorkerBuffer>(
     sync_progress: Arc<WalSyncProgress>,
     async_write_min_bytes: Option<usize>,
     allow_out_of_order_groups: bool,
+    mut durability_handler: Option<Box<dyn DurabilityCqeHandler<B> + Send>>,
 ) -> Result<()> {
     let mut core = WorkerCore::<B>::with_ordering(allow_out_of_order_groups);
     let mut group_permits = HashMap::<GroupId, GroupPermit>::new();
@@ -3503,7 +3622,9 @@ fn run_worker<B: WorkerBuffer>(
         &mut ring_staged,
         &mut shutdown_reply,
         &mut stopping,
-        None,
+        durability_handler
+            .as_deref_mut()
+            .map(|handler| handler as &mut dyn DurabilityCqeHandler<B>),
     );
     if let Err(error) = &result {
         close_group_admission(&slots);
@@ -3519,7 +3640,9 @@ fn run_worker<B: WorkerBuffer>(
                     &completions,
                     &io_event,
                     &mut batch,
-                    None,
+                    durability_handler
+                        .as_deref_mut()
+                        .map(|handler| handler as &mut dyn DurabilityCqeHandler<B>),
                 );
                 let _ = batch.flush(&completions);
             }
