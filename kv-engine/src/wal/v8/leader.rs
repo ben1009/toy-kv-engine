@@ -28531,8 +28531,8 @@ mod tests {
         rt.block_on(owner.wait_durable_async(t1))?;
         rt.block_on(owner.wait_durable_async(t2))?;
 
-        assert!(owner.ticket_resources.lock().is_empty());
         owner.close_segment_driver()?;
+        assert!(owner.ticket_resources.lock().is_empty());
         let durable_frontier = owner.frontier.lock().frontier;
         drop(owner);
 
