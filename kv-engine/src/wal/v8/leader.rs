@@ -281,6 +281,10 @@ pub(crate) struct WalV8ParallelWriter {
     #[cfg(test)]
     before_driver_sync: WalV8DriverTestHook,
     #[cfg(test)]
+    before_sync_frontier_barrier: WalV8DriverTestHook,
+    #[cfg(test)]
+    before_close_frontier_barrier: WalV8DriverTestHook,
+    #[cfg(test)]
     after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
     on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
@@ -394,6 +398,10 @@ impl WalV8ParallelOwner {
             let target_end = self.coordinator.admitted_ticket_end();
             if target_end > 0 {
                 self.coordinator.wait_durable_without_driving(target_end)?;
+            }
+            #[cfg(test)]
+            if let Some(hook) = self.before_close_frontier_barrier.lock().take() {
+                hook();
             }
             // Also wait for any covering frontier cycle to finish post-publication
             // guard retirement and FRONTIER metadata update before returning.
@@ -8693,6 +8701,8 @@ struct PendingDurabilityCycle {
     cycle_guard: WalV8FrontierCycleGuard,
     extent_credit_consumed: bool,
     #[cfg(feature = "bench")]
+    data_bytes: u64,
+    #[cfg(feature = "bench")]
     preparation_wall_ns: u64,
     #[cfg(feature = "bench")]
     preparation_cpu_ns: u64,
@@ -9603,6 +9613,10 @@ struct WalV8WorkerDurabilityHandler {
     max_file_size: u64,
     fsync_started: Option<Instant>,
     last_sync_latency: Option<Duration>,
+    #[cfg(feature = "bench")]
+    frontier_write_started: Option<Instant>,
+    #[cfg(feature = "bench")]
+    frontier_write_ns: u64,
     coalesce_policy: WalV8CoalesceTargetPolicy,
     #[cfg(test)]
     after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
@@ -9631,6 +9645,10 @@ impl WalV8WorkerDurabilityHandler {
             max_file_size: config.max_file_size,
             fsync_started: None,
             last_sync_latency: None,
+            #[cfg(feature = "bench")]
+            frontier_write_started: None,
+            #[cfg(feature = "bench")]
+            frontier_write_ns: 0,
             coalesce_policy: config.coalesce_policy,
             #[cfg(test)]
             after_publish_before_frontier_update_hook: config
@@ -9691,6 +9709,8 @@ impl WalV8WorkerDurabilityHandler {
         if let Some(latency) = sync_latency {
             self.last_sync_latency = Some(latency);
         }
+        #[cfg(feature = "bench")]
+        let frontier_write_ns = std::mem::take(&mut self.frontier_write_ns);
         let result = self.state_machine.finish_publish(|mut cycle| {
             // Hold `frontier.lock()` across the entire publication cycle so
             // `sync()` / `close_segment_driver()` barriers and readers never
@@ -9728,6 +9748,13 @@ impl WalV8WorkerDurabilityHandler {
             }
             cycle.cycle_guard.complete();
             drop(previous);
+            #[cfg(feature = "bench")]
+            if let Some(profile) = progress.profile() {
+                let groups = cycle.ticket_end.saturating_sub(cycle.first_ticket);
+                profile.record_wal_commit_group(groups, cycle.data_bytes);
+                profile.record_wal_frontier_write(WAL_V8_FRAME_LEN as u64, frontier_write_ns);
+                profile.record_wal_sync(groups);
+            }
             coordinator.wake_segment_driver_waiters();
             Ok(())
         });
@@ -9757,7 +9784,13 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             self.finish_publish()?;
         }
         if matches!(next_op, DurabilityNextOp::EnqueueFsync { .. }) {
-            self.fsync_started = Some(Instant::now());
+            #[cfg(feature = "bench")]
+            if let Some(started) = self.frontier_write_started.take() {
+                self.frontier_write_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            }
+            if self.fsync_started.is_none() {
+                self.fsync_started = Some(Instant::now());
+            }
         }
         Ok(map_durability_next_op(next_op))
     }
@@ -9842,6 +9875,11 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             Ok(next_op) => {
                 if self.state_machine.is_poisoned() {
                     self.state_machine.coordinator.wake_segment_driver_waiters();
+                }
+                #[cfg(feature = "bench")]
+                if matches!(next_op, DurabilityNextOp::EnqueueFrontierWrite { .. }) {
+                    self.frontier_write_started = Some(Instant::now());
+                    self.frontier_write_ns = 0;
                 }
                 Ok(map_durability_next_op(next_op))
             }
@@ -10604,6 +10642,50 @@ impl WalV8LeaderWriter {
         }
         #[cfg(feature = "bench")]
         let mut io_diagnostics = self.io_diagnostics;
+        let worker_durability_enabled = requested.worker_durability_enabled;
+        if worker_durability_enabled {
+            ensure!(
+                !requested.segment_durability_driver_enabled,
+                "v8 embedded worker durability cannot be enabled together with segment_durability_driver_enabled"
+            );
+            ensure!(
+                effective_config.data_backend == WalV8DataBackendKind::Worker,
+                "v8 embedded worker durability requires the Worker DATA backend"
+            );
+            ensure!(
+                effective_config.direct_completion_enabled
+                    && self.coordinator.progress_ring_enabled(),
+                "v8 embedded worker durability requires Cursor progress mode and direct completion"
+            );
+            ensure!(
+                requested.frontier_mode == WalV8FrontierWriteMode::Direct,
+                "v8 embedded worker durability requires Direct FRONTIER mode"
+            );
+            let extent_policy_ok = match effective_config.extent_policy {
+                WalV8ExtentPreparationPolicy::Disabled => true,
+                WalV8ExtentPreparationPolicy::Lookahead
+                | WalV8ExtentPreparationPolicy::PointOnlyLookahead => {
+                    #[cfg(feature = "bench")]
+                    {
+                        self.reservation_owner.is_some()
+                    }
+                    #[cfg(not(feature = "bench"))]
+                    {
+                        true
+                    }
+                }
+                #[cfg(feature = "bench")]
+                WalV8ExtentPreparationPolicy::SlidingInitialize => true,
+                WalV8ExtentPreparationPolicy::FallocateOnly => false,
+                #[cfg(feature = "bench")]
+                WalV8ExtentPreparationPolicy::OneShotFallocate
+                | WalV8ExtentPreparationPolicy::OneShotInitialize => false,
+            };
+            ensure!(
+                extent_policy_ok,
+                "v8 embedded worker durability requires non-blocking extent preparation"
+            );
+        }
         let coalesce_ready_target = effective_config.coalesce_policy;
         let point_buffer_preallocation_enabled =
             effective_config.point_buffer_preallocation_enabled;
@@ -10775,39 +10857,8 @@ impl WalV8LeaderWriter {
             Arc::new(Mutex::new(None));
         #[cfg(test)]
         let on_data_completion_deferred_hook: Arc<WalV8DriverTestHook> = Arc::new(Mutex::new(None));
-        let worker_durability_enabled = requested.worker_durability_enabled;
         let worker_durability_factory: Option<WalV8WorkerDurabilityFactory> =
             if worker_durability_enabled {
-                ensure!(
-                    !requested.segment_durability_driver_enabled,
-                    "v8 embedded worker durability cannot be enabled together with segment_durability_driver_enabled"
-                );
-                ensure!(
-                    effective_config.data_backend == WalV8DataBackendKind::Worker,
-                    "v8 embedded worker durability requires the Worker DATA backend"
-                );
-                ensure!(
-                    effective_config.direct_completion_enabled
-                        && self.coordinator.progress_ring_enabled(),
-                    "v8 embedded worker durability requires Cursor progress mode and direct completion"
-                );
-                ensure!(
-                    requested.frontier_mode == WalV8FrontierWriteMode::Direct,
-                    "v8 embedded worker durability requires Direct FRONTIER mode"
-                );
-                let preallocator_ok = extent_preallocator
-                    .as_ref()
-                    .is_none_or(|preallocator| preallocator.strategy.uses_lookahead());
-                #[cfg(feature = "bench")]
-                let preparation_ok = _extent_preparation.as_ref().is_none_or(|preparation| {
-                    preparation.mode == WalExtentPreparationMode::SlidingInitialize
-                });
-                #[cfg(not(feature = "bench"))]
-                let preparation_ok = true;
-                ensure!(
-                    preallocator_ok && preparation_ok,
-                    "v8 embedded worker durability requires non-blocking extent preparation"
-                );
                 self.coordinator.enable_segment_driver();
                 let coordinator_for_handler = self.coordinator.clone();
                 let extent_preallocator_for_handler = extent_preallocator.clone();
@@ -10889,6 +10940,10 @@ impl WalV8LeaderWriter {
             before_driver_progress_wait: Mutex::new(None),
             #[cfg(test)]
             before_driver_sync: Mutex::new(None),
+            #[cfg(test)]
+            before_sync_frontier_barrier: Mutex::new(None),
+            #[cfg(test)]
+            before_close_frontier_barrier: Mutex::new(None),
             #[cfg(test)]
             after_publish_before_frontier_update_hook,
             #[cfg(test)]
@@ -12897,6 +12952,8 @@ fn prepare_durability_cycle_nonblocking_with(
         cycle_guard,
         extent_credit_consumed,
         #[cfg(feature = "bench")]
+        data_bytes: ready.data_bytes(),
+        #[cfg(feature = "bench")]
         preparation_wall_ns: 0,
         #[cfg(feature = "bench")]
         preparation_cpu_ns: 0,
@@ -13038,6 +13095,8 @@ impl WalV8ParallelWriter {
             frontier_digest,
             cycle_guard,
             extent_credit_consumed: true,
+            #[cfg(feature = "bench")]
+            data_bytes: ready.data_bytes(),
             #[cfg(feature = "bench")]
             preparation_wall_ns,
             #[cfg(feature = "bench")]
@@ -13665,6 +13724,10 @@ impl WalV8ParallelWriter {
         let ticket_end = self.coordinator.next_ticket();
         if self.segment_driver_enabled || self.worker_durability_enabled {
             self.coordinator.wait_durable_without_driving(ticket_end)?;
+            #[cfg(test)]
+            if let Some(hook) = self.before_sync_frontier_barrier.lock().take() {
+                hook();
+            }
             // Whole-WAL barriers also wait for the covering frontier cycle
             // to finish post-publication retirement.
             drop(self.frontier.lock());
@@ -29054,6 +29117,76 @@ mod tests {
             assert!(err.to_string().contains("Direct FRONTIER mode"));
         }
 
+        // 7. One-shot extent preparation rejected before modifying the WAL file.
+        #[cfg(feature = "bench")]
+        for (name, mode) in [
+            ("oneshot-init", WalExtentPreparationMode::Initialize),
+            ("oneshot-fallocate", WalExtentPreparationMode::Fallocate),
+        ] {
+            let path = dir.path().join(format!("u2-2c-{name}.wal"));
+            let installed = install_empty(&path, header())?;
+            let initial_len = std::fs::metadata(&path)?.len();
+            let mut cfg = WalV8RequestedConfig::candidate();
+            cfg.extent_preparation = Some(WalV8BenchExtentOverride::Mode(mode, 64 * 1024));
+            let err = open_parallel_with_worker_durability(&path, &installed, cfg)
+                .err()
+                .with_context(|| format!("{name} must be rejected"))?;
+            assert!(err.to_string().contains("non-blocking extent preparation"));
+            assert_eq!(
+                std::fs::metadata(&path)?.len(),
+                initial_len,
+                "{name} rejection must not modify the WAL file"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn u2_2c_worker_durability_records_profile_counters_per_cycle() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u2-2c-profile-counters.wal");
+        let installed = install_empty(&path, header())?;
+        let owner = match open_parallel_with_worker_durability(
+            &path,
+            &installed,
+            WalV8RequestedConfig::candidate(),
+        ) {
+            Ok(owner) => owner,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let profile = Arc::new(crate::mem_table::WriteProfile::default());
+        owner.set_write_profile(Arc::clone(&profile))?;
+
+        let b = batch(10);
+        let p = owner.preflight_batch_with_write_class(
+            &b,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p),
+            10,
+            b.recorded_at,
+        )?;
+        let ticket = job.assignment().segment_ticket;
+        job.finish()?;
+        owner.wait_durable(ticket)?;
+        owner.close_segment_driver()?;
+
+        let snap = profile.snapshot();
+        assert_eq!(snap.wal_commit_groups, 1);
+        assert_eq!(snap.wal_commit_buffers, 1);
+        assert!(snap.wal_commit_bytes > 0);
+        assert_eq!(snap.wal_frontier_writes, 1);
+        assert_eq!(snap.wal_frontier_bytes, WAL_V8_FRAME_LEN as u64);
+        assert_eq!(snap.wal_sync_count, 1);
+        assert_eq!(snap.wal_sync_groups_total, 1);
         Ok(())
     }
 
@@ -29118,7 +29251,17 @@ mod tests {
 
         // Coordinator has already published durable_ticket_end == 1, but `frontier.lock()` is
         // still held before updating `frontier` metadata and retiring guards.
-        // Both `sync()` and `close_segment_driver()` must block on `frontier.lock()`.
+        // Signal from each caller right after its coordinator wait and before it acquires
+        // `frontier.lock()` so we prove both actually reached the barrier.
+        let (sync_at_barrier_tx, sync_at_barrier_rx) = std::sync::mpsc::channel();
+        *owner.before_sync_frontier_barrier.lock() = Some(Box::new(move || {
+            let _ = sync_at_barrier_tx.send(());
+        }));
+        let (close_at_barrier_tx, close_at_barrier_rx) = std::sync::mpsc::channel();
+        *owner.before_close_frontier_barrier.lock() = Some(Box::new(move || {
+            let _ = close_at_barrier_tx.send(());
+        }));
+
         let (sync_done_tx, sync_done_rx) = std::sync::mpsc::channel();
         let sync_owner = Arc::clone(&owner);
         let sync_handle = thread::spawn(move || {
@@ -29130,6 +29273,13 @@ mod tests {
         let close_handle = thread::spawn(move || {
             let _ = close_done_tx.send(close_owner.close_segment_driver());
         });
+
+        sync_at_barrier_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("sync() did not reach FRONTIER barrier")?;
+        close_at_barrier_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("close_segment_driver() did not reach FRONTIER barrier")?;
 
         assert!(
             matches!(
