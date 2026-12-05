@@ -818,6 +818,68 @@ struct RequestId(u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct BufferId(u64);
 
+const SQE_KIND_SHIFT: u32 = 62;
+const SQE_TOKEN_MASK: u64 = (1_u64 << SQE_KIND_SHIFT) - 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum WorkerSqeKind {
+    Data = 0,
+    FrontierWrite = 1,
+    Fsync = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkerSqeTag {
+    kind: WorkerSqeKind,
+    token: u64,
+}
+
+impl WorkerSqeTag {
+    fn data(request_id: RequestId) -> Self {
+        Self {
+            kind: WorkerSqeKind::Data,
+            token: request_id.0,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn frontier_write(token: u64) -> Self {
+        Self {
+            kind: WorkerSqeKind::FrontierWrite,
+            token,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn fsync(token: u64) -> Self {
+        Self {
+            kind: WorkerSqeKind::Fsync,
+            token,
+        }
+    }
+
+    fn encode(self) -> Result<u64, WorkerError> {
+        if self.token > SQE_TOKEN_MASK {
+            return Err(WorkerError::InvalidSqeTag);
+        }
+        Ok(((self.kind as u64) << SQE_KIND_SHIFT) | self.token)
+    }
+
+    fn decode(raw: u64) -> Result<Self, WorkerError> {
+        let kind = match raw >> SQE_KIND_SHIFT {
+            0 => WorkerSqeKind::Data,
+            1 => WorkerSqeKind::FrontierWrite,
+            2 => WorkerSqeKind::Fsync,
+            _ => return Err(WorkerError::InvalidSqeTag),
+        };
+        Ok(Self {
+            kind,
+            token: raw & SQE_TOKEN_MASK,
+        })
+    }
+}
+
 /// An owned buffer and its already-reserved location in the WAL file.
 pub(crate) struct WriteBuffer<B = DirectBuf> {
     buffer: B,
@@ -1117,6 +1179,40 @@ struct OwnedWrite<B> {
     ticket_timeline: Option<WalWorkerTicketTimelineSeed>,
 }
 
+struct OwnedDurabilityOp<B> {
+    kind: WorkerSqeKind,
+    token: u64,
+    buffer: Option<B>,
+    file_offset: u64,
+    write_len: usize,
+    state: WriteState,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DurabilitySqeSubmission {
+    kind: WorkerSqeKind,
+    token: u64,
+    buffer_ptr: *const u8,
+    file_offset: u64,
+    write_len: usize,
+}
+
+enum StagedSqe {
+    Data(WriteSubmission),
+    Durability(DurabilitySqeSubmission),
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+struct CompletedDurabilityOp<B> {
+    kind: WorkerSqeKind,
+    token: u64,
+    result: i32,
+    write_len: usize,
+    buffer: Option<B>,
+}
+
 struct GroupState {
     tickets: Range<u64>,
     file_range: Range<u64>,
@@ -1194,6 +1290,9 @@ pub(crate) enum WorkerError {
     NotQuiescent,
     InvalidRebaseCursor,
     StaleRebaseGeneration,
+    InvalidSqeTag,
+    DurabilityOpAlreadyActive,
+    UnknownDurabilityOp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1397,6 +1496,7 @@ struct WorkerCore<B: WorkerBuffer> {
     groups: HashMap<GroupId, GroupState>,
     group_order: VecDeque<GroupId>,
     writes: HashMap<RequestId, OwnedWrite<B>>,
+    durability_op: Option<OwnedDurabilityOp<B>>,
     allow_out_of_order_groups: bool,
     next_ticket: Option<u64>,
     next_file_offset: Option<u64>,
@@ -1420,6 +1520,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             groups: HashMap::new(),
             group_order: VecDeque::new(),
             writes: HashMap::new(),
+            durability_op: None,
             allow_out_of_order_groups,
             next_ticket: None,
             next_file_offset: None,
@@ -1612,15 +1713,19 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     }
 
     /// Stage SQEs across groups in round-robin order without waiting for any
-    /// group's completions.
-    fn stage_writes(&mut self, available: usize) -> Result<Vec<WriteSubmission>, WorkerError> {
+    /// group's completions, appending directly into `staged`.
+    fn stage_data_writes_into(
+        &mut self,
+        available: usize,
+        staged: &mut Vec<StagedSqe>,
+    ) -> Result<(), WorkerError> {
         let free_slots = MAX_OUTSTANDING_SQES
             .checked_sub(self.staged_sqes + self.outstanding_sqes)
             .ok_or(WorkerError::TooManySqes)?;
         let limit = available.min(free_slots);
-        let mut submissions = Vec::with_capacity(limit);
+        let mut count = 0;
 
-        while submissions.len() < limit && !self.group_order.is_empty() {
+        while count < limit && !self.group_order.is_empty() {
             let group_count = self.group_order.len();
             let start = self.stage_cursor % group_count;
             let mut selected = None;
@@ -1675,12 +1780,198 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             write.state = WriteState::Staged;
             self.staged_sqes += 1;
             self.stage_cursor = (index + 1) % group_count;
-            submissions.push(submission);
+            staged.push(StagedSqe::Data(submission));
+            count += 1;
         }
 
-        self.assert_invariants();
+        Ok(())
+    }
 
-        Ok(submissions)
+    #[cfg(test)]
+    fn stage_writes(&mut self, available: usize) -> Result<Vec<WriteSubmission>, WorkerError> {
+        let mut staged = Vec::new();
+        self.stage_data_writes_into(available, &mut staged)?;
+        self.assert_invariants();
+        Ok(staged
+            .into_iter()
+            .map(|item| match item {
+                StagedSqe::Data(submission) => submission,
+                StagedSqe::Durability(_) => {
+                    unreachable!("stage_data_writes_into only produces Data submissions")
+                }
+            })
+            .collect())
+    }
+
+    /// Enqueue a FRONTIER write for the current durability cycle.
+    ///
+    /// Precondition: the caller must only enqueue a `FrontierWrite` after all
+    /// DATA writes covered by this frontier have already completed (their CQEs
+    /// have been observed). Under this RFC 033 invariant, prioritizing the
+    /// `Ready` durability SQE ahead of newer DATA writes prevents starvation
+    /// without ever advancing durability before its covered DATA.
+    #[allow(dead_code)]
+    fn enqueue_durability_frontier_write(
+        &mut self,
+        token: u64,
+        file_offset: u64,
+        buffer: B,
+    ) -> Result<(), WorkerError> {
+        if self.durability_op.is_some() {
+            return Err(WorkerError::DurabilityOpAlreadyActive);
+        }
+        if token > SQE_TOKEN_MASK {
+            return Err(WorkerError::InvalidSqeTag);
+        }
+        let write_len = buffer.len();
+        if write_len != DIRECT_IO_ALIGNMENT
+            || write_len > buffer.cap()
+            || !file_offset.is_multiple_of(DIRECT_IO_ALIGNMENT as u64)
+        {
+            return Err(WorkerError::InvalidWriteRange);
+        }
+        self.durability_op = Some(OwnedDurabilityOp {
+            kind: WorkerSqeKind::FrontierWrite,
+            token,
+            buffer: Some(buffer),
+            file_offset,
+            write_len,
+            state: WriteState::Ready,
+        });
+        self.assert_invariants();
+        Ok(())
+    }
+
+    /// Enqueue a `DATASYNC` fsync for the current durability cycle.
+    ///
+    /// Precondition: the caller must only enqueue `Fsync` after the
+    /// corresponding `FrontierWrite` CQE has already completed. Under this
+    /// RFC 033 invariant, prioritizing the `Ready` `Fsync` SQE ahead of newer
+    /// DATA writes prevents starvation without ever syncing ahead of covered
+    /// DATA or FRONTIER writes.
+    #[allow(dead_code)]
+    fn enqueue_durability_fsync(&mut self, token: u64) -> Result<(), WorkerError> {
+        if self.durability_op.is_some() {
+            return Err(WorkerError::DurabilityOpAlreadyActive);
+        }
+        if token > SQE_TOKEN_MASK {
+            return Err(WorkerError::InvalidSqeTag);
+        }
+        self.durability_op = Some(OwnedDurabilityOp {
+            kind: WorkerSqeKind::Fsync,
+            token,
+            buffer: None,
+            file_offset: 0,
+            write_len: 0,
+            state: WriteState::Ready,
+        });
+        self.assert_invariants();
+        Ok(())
+    }
+
+    /// Stage up to `available` SQEs into `staged`, prioritizing any `Ready`
+    /// durability operation ahead of DATA writes so heavy DATA traffic cannot
+    /// starve FRONTIER or Fsync progress.
+    ///
+    /// Safety/ordering relies on the caller precondition that `FrontierWrite`
+    /// is only enqueued after its covered DATA CQEs have completed, and `Fsync`
+    /// is only enqueued after its `FrontierWrite` CQE has completed.
+    fn stage_sqes_into(
+        &mut self,
+        available: usize,
+        staged: &mut Vec<StagedSqe>,
+    ) -> Result<(), WorkerError> {
+        staged.clear();
+        let free_slots = MAX_OUTSTANDING_SQES
+            .checked_sub(self.staged_sqes + self.outstanding_sqes)
+            .ok_or(WorkerError::TooManySqes)?;
+        let limit = available.min(free_slots);
+        if limit == 0 {
+            return Ok(());
+        }
+        if let Some(op) = self.durability_op.as_mut()
+            && op.state == WriteState::Ready
+        {
+            let buffer_ptr = op
+                .buffer
+                .as_ref()
+                .map_or(std::ptr::null(), |buffer| buffer.as_ptr());
+            op.state = WriteState::Staged;
+            self.staged_sqes += 1;
+            staged.push(StagedSqe::Durability(DurabilitySqeSubmission {
+                kind: op.kind,
+                token: op.token,
+                buffer_ptr,
+                file_offset: op.file_offset,
+                write_len: op.write_len,
+            }));
+        }
+        let remaining = limit.saturating_sub(staged.len());
+        if remaining > 0 {
+            self.stage_data_writes_into(remaining, staged)?;
+        }
+        self.assert_invariants();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn stage_sqes(&mut self, available: usize) -> Result<Vec<StagedSqe>, WorkerError> {
+        let mut staged = Vec::new();
+        self.stage_sqes_into(available, &mut staged)?;
+        Ok(staged)
+    }
+
+    fn mark_tag_submitted(&mut self, tag: WorkerSqeTag) -> Result<(), WorkerError> {
+        match tag.kind {
+            WorkerSqeKind::Data => self.mark_submitted(RequestId(tag.token)),
+            WorkerSqeKind::FrontierWrite | WorkerSqeKind::Fsync => {
+                let op = self
+                    .durability_op
+                    .as_mut()
+                    .ok_or(WorkerError::UnknownDurabilityOp)?;
+                if op.kind != tag.kind || op.token != tag.token {
+                    return Err(WorkerError::UnknownDurabilityOp);
+                }
+                if op.state != WriteState::Staged {
+                    return Err(WorkerError::RequestNotStaged);
+                }
+                op.state = WriteState::Submitted;
+                self.staged_sqes -= 1;
+                self.outstanding_sqes += 1;
+                self.assert_invariants();
+                Ok(())
+            }
+        }
+    }
+
+    fn complete_durability_op(
+        &mut self,
+        tag: WorkerSqeTag,
+        result: i32,
+    ) -> Result<CompletedDurabilityOp<B>, WorkerError> {
+        let Some(op) = self.durability_op.as_ref() else {
+            return Err(WorkerError::UnknownDurabilityOp);
+        };
+        if op.kind != tag.kind || op.token != tag.token {
+            return Err(WorkerError::UnknownDurabilityOp);
+        }
+        if !matches!(op.state, WriteState::Submitted | WriteState::Ambiguous) {
+            return Err(WorkerError::RequestNotOutstanding);
+        }
+        let mut op = self
+            .durability_op
+            .take()
+            .expect("validated durability op exists");
+        self.outstanding_sqes -= 1;
+        op.state = WriteState::Completed;
+        self.assert_invariants();
+        Ok(CompletedDurabilityOp {
+            kind: op.kind,
+            token: op.token,
+            result,
+            write_len: op.write_len,
+            buffer: op.buffer.take(),
+        })
     }
 
     fn mark_submitted(&mut self, request_id: RequestId) -> Result<(), WorkerError> {
@@ -1710,6 +2001,36 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         self.assert_invariants();
 
         Ok(())
+    }
+
+    fn mark_staged_tags_ambiguous(
+        &mut self,
+        tags: &[WorkerSqeTag],
+    ) -> Result<Vec<WorkerEvent<B>>, WorkerError> {
+        let mut data_requests = Vec::with_capacity(tags.len());
+        for &tag in tags {
+            match tag.kind {
+                WorkerSqeKind::Data => data_requests.push(RequestId(tag.token)),
+                WorkerSqeKind::FrontierWrite | WorkerSqeKind::Fsync => {
+                    let op = self
+                        .durability_op
+                        .as_mut()
+                        .ok_or(WorkerError::UnknownDurabilityOp)?;
+                    if op.kind != tag.kind || op.token != tag.token {
+                        return Err(WorkerError::UnknownDurabilityOp);
+                    }
+                    if op.state != WriteState::Staged {
+                        return Err(WorkerError::RequestNotStaged);
+                    }
+                    op.state = WriteState::Ambiguous;
+                    self.staged_sqes -= 1;
+                    self.outstanding_sqes += 1;
+                }
+            }
+        }
+        let events = self.mark_ambiguous(&data_requests)?;
+        self.assert_invariants();
+        Ok(events)
     }
 
     /// Conservatively mark SQEs as potentially kernel-owned after an
@@ -1974,6 +2295,10 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             .writes
             .values()
             .any(|write| write.state.may_be_kernel_owned())
+            || self
+                .durability_op
+                .as_ref()
+                .is_some_and(|op| op.state.may_be_kernel_owned())
         {
             return Err(WorkerError::RequestNotOutstanding);
         }
@@ -1996,7 +2321,13 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 .checked_sub(cancelled_writes)
                 .expect("cancelled writes contribute to group count");
         }
-        let events = self.finish_completed_groups();
+        let mut events = self.finish_completed_groups();
+        if let Some(op) = self.durability_op.take() {
+            debug_assert_eq!(op.state, WriteState::Ready);
+            if let Some(buffer) = op.buffer {
+                events.push(WorkerEvent::BufferRetired(buffer));
+            }
+        }
         self.assert_invariants();
 
         Ok(events)
@@ -2048,7 +2379,10 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     }
 
     fn is_idle(&self) -> bool {
-        self.groups.is_empty() && self.staged_sqes == 0 && self.outstanding_sqes == 0
+        self.groups.is_empty()
+            && self.durability_op.is_none()
+            && self.staged_sqes == 0
+            && self.outstanding_sqes == 0
     }
 
     fn failed_group_results(&self, reason: &str) -> Vec<GroupWriteResult> {
@@ -2149,9 +2483,11 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 }
             }
         } else {
-            for pair in self.group_order.iter().collect::<Vec<_>>().windows(2) {
-                let first = self.groups.get(pair[0]).expect("ordered group exists");
-                let second = self.groups.get(pair[1]).expect("ordered group exists");
+            for (first_id, second_id) in
+                self.group_order.iter().zip(self.group_order.iter().skip(1))
+            {
+                let first = self.groups.get(first_id).expect("ordered group exists");
+                let second = self.groups.get(second_id).expect("ordered group exists");
                 debug_assert!(first.tickets.end <= second.tickets.start);
                 debug_assert!(first.file_range.end <= second.file_range.start);
             }
@@ -2170,6 +2506,13 @@ impl<B: WorkerBuffer> Drop for WorkerCore<B> {
                 // required to prevent DirectBuf::drop from freeing it early.
                 std::mem::forget(buffer);
             }
+        }
+        if let Some(op) = self.durability_op.as_mut()
+            && op.state.may_be_kernel_owned()
+            && let Some(buffer) = op.buffer.take()
+        {
+            // SAFETY: same kernel-ownership protection for FRONTIER buffers.
+            std::mem::forget(buffer);
         }
     }
 }
@@ -3007,7 +3350,7 @@ fn run_worker<B: WorkerBuffer>(
 ) -> Result<()> {
     let mut core = WorkerCore::<B>::with_ordering(allow_out_of_order_groups);
     let mut group_permits = HashMap::<GroupId, GroupPermit>::new();
-    let mut ring_staged = VecDeque::<RequestId>::new();
+    let mut ring_staged = VecDeque::<WorkerSqeTag>::new();
     let mut shutdown_reply = None;
     let mut stopping = false;
 
@@ -3030,7 +3373,7 @@ fn run_worker<B: WorkerBuffer>(
         close_group_admission(&slots);
         if !ring_staged.is_empty() {
             let staged = ring_staged.iter().copied().collect::<Vec<_>>();
-            if let Ok(events) = core.mark_ambiguous(&staged) {
+            if let Ok(events) = core.mark_staged_tags_ambiguous(&staged) {
                 let io_event = sync_progress.begin_io_event();
                 let mut batch = CompletionBatch::default();
                 let _ = process_worker_events(
@@ -3088,12 +3431,13 @@ fn run_worker_loop<B: WorkerBuffer>(
     async_write_min_bytes: Option<usize>,
     core: &mut WorkerCore<B>,
     group_permits: &mut HashMap<GroupId, GroupPermit>,
-    ring_staged: &mut VecDeque<RequestId>,
+    ring_staged: &mut VecDeque<WorkerSqeTag>,
     shutdown_reply: &mut Option<Sender<Result<(), String>>>,
     stopping: &mut bool,
 ) -> Result<()> {
     #[cfg(feature = "chaos-testing")]
     let mut deferred_lowest_group_completions = Vec::new();
+    let mut staged_sqes = Vec::<StagedSqe>::with_capacity(RING_SIZE);
 
     loop {
         if !*stopping {
@@ -3149,28 +3493,10 @@ fn run_worker_loop<B: WorkerBuffer>(
             let submission_queue = ring.submission();
             let available = submission_queue.capacity() - submission_queue.len();
             drop(submission_queue);
-            let submissions = core
-                .stage_writes(available)
+            core.stage_sqes_into(available, &mut staged_sqes)
                 .map_err(|error| anyhow!("invalid WAL worker scheduling state: {error:?}"))?;
-            for submission in submissions {
-                let sqe = io_uring::opcode::Write::new(
-                    io_uring::types::Fixed(WAL_FD_INDEX),
-                    submission.buffer_ptr,
-                    submission.write_len as u32,
-                )
-                .offset(submission.file_offset)
-                .build()
-                // Keep large v7 extent conversion off this issuing thread.
-                // Small writes and other runtimes retain ordinary dispatch.
-                .flags(
-                    if async_write_min_bytes.is_some_and(|minimum| submission.write_len >= minimum)
-                    {
-                        io_uring::squeue::Flags::ASYNC
-                    } else {
-                        io_uring::squeue::Flags::empty()
-                    },
-                )
-                .user_data(submission.request_id.0);
+            for staged in staged_sqes.drain(..) {
+                let (tag, sqe) = build_staged_sqe(staged, async_write_min_bytes)?;
                 // SAFETY: `core` owns the DirectBuf and retains it until its CQE is
                 // consumed. The ring is private to this worker thread and has no
                 // SQPOLL mode, so a pushed SQE cannot outlive this ownership path.
@@ -3179,7 +3505,7 @@ fn run_worker_loop<B: WorkerBuffer>(
                         .push(&sqe)
                         .map_err(|_| anyhow!("WAL io_uring submission queue unexpectedly full"))?;
                 }
-                ring_staged.push_back(submission.request_id);
+                ring_staged.push_back(tag);
             }
         }
 
@@ -3204,8 +3530,10 @@ fn run_worker_loop<B: WorkerBuffer>(
             {
                 let mut ready = Vec::with_capacity(completed.len());
                 for completion in completed.drain(..) {
-                    let request_id = RequestId(completion.0);
-                    if core.request_ticket_start(request_id) == Some(lowest_ticket) {
+                    if let Ok(tag) = WorkerSqeTag::decode(completion.0)
+                        && tag.kind == WorkerSqeKind::Data
+                        && core.request_ticket_start(RequestId(tag.token)) == Some(lowest_ticket)
+                    {
                         deferred_lowest_group_completions.push(completion);
                     } else {
                         ready.push(completion);
@@ -3305,10 +3633,69 @@ fn run_worker_loop<B: WorkerBuffer>(
     }
 }
 
+fn build_staged_sqe(
+    staged: StagedSqe,
+    async_write_min_bytes: Option<usize>,
+) -> Result<(WorkerSqeTag, io_uring::squeue::Entry)> {
+    match staged {
+        StagedSqe::Data(submission) => {
+            let tag = WorkerSqeTag::data(submission.request_id);
+            let user_data = tag
+                .encode()
+                .map_err(|error| anyhow!("invalid WAL DATA SQE tag: {error:?}"))?;
+            let sqe = io_uring::opcode::Write::new(
+                io_uring::types::Fixed(WAL_FD_INDEX),
+                submission.buffer_ptr,
+                submission.write_len as u32,
+            )
+            .offset(submission.file_offset)
+            .build()
+            // Keep large v7 extent conversion off this issuing thread.
+            // Small writes and other runtimes retain ordinary dispatch.
+            .flags(
+                if async_write_min_bytes.is_some_and(|minimum| submission.write_len >= minimum) {
+                    io_uring::squeue::Flags::ASYNC
+                } else {
+                    io_uring::squeue::Flags::empty()
+                },
+            )
+            .user_data(user_data);
+            Ok((tag, sqe))
+        }
+        StagedSqe::Durability(submission) => {
+            let tag = WorkerSqeTag {
+                kind: submission.kind,
+                token: submission.token,
+            };
+            let user_data = tag
+                .encode()
+                .map_err(|error| anyhow!("invalid WAL durability SQE tag: {error:?}"))?;
+            let sqe = match submission.kind {
+                WorkerSqeKind::FrontierWrite => io_uring::opcode::Write::new(
+                    io_uring::types::Fixed(WAL_FD_INDEX),
+                    submission.buffer_ptr,
+                    submission.write_len as u32,
+                )
+                .offset(submission.file_offset)
+                .build()
+                .user_data(user_data),
+                WorkerSqeKind::Fsync => {
+                    io_uring::opcode::Fsync::new(io_uring::types::Fixed(WAL_FD_INDEX))
+                        .flags(io_uring::types::FsyncFlags::DATASYNC)
+                        .build()
+                        .user_data(user_data)
+                }
+                WorkerSqeKind::Data => unreachable!("durability SQE cannot be Data"),
+            };
+            Ok((tag, sqe))
+        }
+    }
+}
+
 fn handle_rebase_command<B: WorkerBuffer>(
     cursor: WorkerRebaseCursor,
     core: &mut WorkerCore<B>,
-    ring_staged: &VecDeque<RequestId>,
+    ring_staged: &VecDeque<WorkerSqeTag>,
     group_permits: &HashMap<GroupId, GroupPermit>,
     completions: &WorkerCompletionSender,
     sync_progress: &WalSyncProgress,
@@ -3396,7 +3783,7 @@ fn close_group_admission(slots: &GroupSlots) {
 }
 
 fn flush_staged_writes<B: WorkerBuffer>(
-    staged: &mut VecDeque<RequestId>,
+    staged: &mut VecDeque<WorkerSqeTag>,
     core: &mut WorkerCore<B>,
     sync_progress: &WalSyncProgress,
     mut submit: impl FnMut() -> io::Result<usize>,
@@ -3421,7 +3808,7 @@ fn flush_staged_writes<B: WorkerBuffer>(
 }
 
 fn submit_staged_writes<B: WorkerBuffer>(
-    staged: &mut VecDeque<RequestId>,
+    staged: &mut VecDeque<WorkerSqeTag>,
     core: &mut WorkerCore<B>,
     mut submit: impl FnMut() -> io::Result<usize>,
     mut timestamp: impl FnMut() -> Option<std::time::Instant>,
@@ -3495,7 +3882,7 @@ fn wait_for_worker_progress(
 
 fn mark_submitted_prefix<B: WorkerBuffer>(
     submitted: usize,
-    staged: &mut VecDeque<RequestId>,
+    staged: &mut VecDeque<WorkerSqeTag>,
     core: &mut WorkerCore<B>,
 ) -> Result<()> {
     ensure!(
@@ -3503,10 +3890,10 @@ fn mark_submitted_prefix<B: WorkerBuffer>(
         "io_uring submitted more WAL writes than the worker staged"
     );
     for _ in 0..submitted {
-        let request_id = staged
+        let tag = staged
             .pop_front()
             .expect("validated submitted prefix remains staged");
-        core.mark_submitted(request_id)
+        core.mark_tag_submitted(tag)
             .map_err(|error| anyhow!("invalid WAL worker submission state: {error:?}"))?;
     }
 
@@ -3537,39 +3924,78 @@ fn process_completions<B: WorkerBuffer>(
     };
     let result = (|| {
         for (user_data, cqe_result) in completed {
-            let request_id = RequestId(user_data);
-            #[cfg(all(test, feature = "chaos-testing"))]
-            let cqe_result = if cqe_result >= 0 {
-                core.request_ticket_start(request_id)
-                    .and_then(|ticket_start| {
-                        crate::chaos::failpoint::parallel_wal_negative_cqe_result(ticket_start)
-                            .or_else(|| {
-                                crate::chaos::failpoint::parallel_wal_short_cqe_result(ticket_start)
+            let tag = WorkerSqeTag::decode(user_data)
+                .map_err(|error| anyhow!("invalid WAL io_uring completion tag: {error:?}"))?;
+            match tag.kind {
+                WorkerSqeKind::Data => {
+                    let request_id = RequestId(tag.token);
+                    #[cfg(all(test, feature = "chaos-testing"))]
+                    let cqe_result = if cqe_result >= 0 {
+                        core.request_ticket_start(request_id)
+                            .and_then(|ticket_start| {
+                                crate::chaos::failpoint::parallel_wal_negative_cqe_result(
+                                    ticket_start,
+                                )
+                                .or_else(|| {
+                                    crate::chaos::failpoint::parallel_wal_short_cqe_result(
+                                        ticket_start,
+                                    )
+                                })
                             })
-                    })
-                    .unwrap_or(cqe_result)
-            } else {
-                cqe_result
-            };
-            let events = match core.complete_write(request_id, cqe_result) {
-                Ok(events) => events,
-                Err(error) => {
-                    return Err(anyhow!(
-                        "invalid or stale WAL io_uring completion: {error:?}"
-                    ));
+                            .unwrap_or(cqe_result)
+                    } else {
+                        cqe_result
+                    };
+                    let events = match core.complete_write(request_id, cqe_result) {
+                        Ok(events) => events,
+                        Err(error) => {
+                            return Err(anyhow!(
+                                "invalid or stale WAL io_uring completion: {error:?}"
+                            ));
+                        }
+                    };
+                    if core.poison_ticket.is_some() {
+                        close_group_admission(slots);
+                    }
+                    process_worker_events(
+                        events,
+                        buffer_pool,
+                        group_permits,
+                        completion_tx,
+                        io_event,
+                        &mut batch,
+                    )?;
                 }
-            };
-            if core.poison_ticket.is_some() {
-                close_group_admission(slots);
+                WorkerSqeKind::FrontierWrite | WorkerSqeKind::Fsync => {
+                    let completed_durability = core
+                        .complete_durability_op(tag, cqe_result)
+                        .map_err(|error| {
+                            anyhow!("invalid or stale WAL durability completion: {error:?}")
+                        })?;
+                    // U2.2 will route `completed_durability` to
+                    // `WalV8DurabilityStateMachine` (for EINTR retry and
+                    // coordinator poison/fail-stop); in U2.1, fail fast rather
+                    // than silently discarding errors or short FRONTIER writes.
+                    if completed_durability.result < 0 {
+                        return Err(anyhow!(
+                            "WAL durability {:?} (token {}) failed: {}",
+                            completed_durability.kind,
+                            completed_durability.token,
+                            io::Error::from_raw_os_error(-completed_durability.result)
+                        ));
+                    }
+                    if completed_durability.kind == WorkerSqeKind::FrontierWrite
+                        && completed_durability.result as usize != completed_durability.write_len
+                    {
+                        return Err(anyhow!(
+                            "WAL FRONTIER short write (token {}): expected {} bytes, wrote {}",
+                            completed_durability.token,
+                            completed_durability.write_len,
+                            completed_durability.result
+                        ));
+                    }
+                }
             }
-            process_worker_events(
-                events,
-                buffer_pool,
-                group_permits,
-                completion_tx,
-                io_event,
-                &mut batch,
-            )?;
         }
 
         Ok(())
@@ -3716,7 +4142,8 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use std::{
-        fs::File,
+        collections::VecDeque,
+        fs::{File, OpenOptions},
         os::{
             fd::AsRawFd,
             unix::{fs::OpenOptionsExt, net::UnixStream},
@@ -3730,12 +4157,15 @@ mod tests {
     use super::SyncProgressSnapshot;
     use super::{
         DIRECT_IO_ALIGNMENT, DirectBuf, GroupId, GroupPermit, GroupSlots, GroupWriteResult,
-        IoWorker, MAX_INFLIGHT_GROUPS, RequestId, SlotState, WalSyncProgress, WorkerCommand,
-        WorkerCompletionExitGuard, WorkerCompletionSender, WorkerCore, WorkerError, WorkerEvent,
-        WorkerRebaseCursor, WorkerWake, WriteBuffer, WriteGroup, WriteGroupBuffers,
-        close_group_admission, enqueue_group_command, fail_shutdown_reply, flush_staged_writes,
-        process_completions, process_worker_events, retry_interrupted, wait_for_worker_progress,
+        IoWorker, MAX_INFLIGHT_GROUPS, RequestId, SQE_KIND_SHIFT, SQE_TOKEN_MASK, SlotState,
+        StagedSqe, WalSyncProgress, WorkerCommand, WorkerCompletionExitGuard,
+        WorkerCompletionSender, WorkerCore, WorkerError, WorkerEvent, WorkerRebaseCursor,
+        WorkerSqeKind, WorkerSqeTag, WorkerWake, WriteBuffer, WriteGroup, WriteGroupBuffers,
+        close_group_admission, drain_completions, enqueue_group_command, fail_shutdown_reply,
+        flush_staged_writes, process_completions, process_worker_events, retry_interrupted,
+        wait_for_worker_progress,
     };
+    use anyhow::{Context, Result, anyhow};
     use crossbeam_channel::bounded;
     use crossbeam_queue::ArrayQueue;
     use parking_lot::{Condvar, Mutex};
@@ -3849,6 +4279,13 @@ mod tests {
         fn new(len: usize, drops: Arc<AtomicUsize>) -> Self {
             Self {
                 bytes: vec![0; len].into_boxed_slice(),
+                drops,
+            }
+        }
+
+        fn new_filled(len: usize, fill: u8, drops: Arc<AtomicUsize>) -> Self {
+            Self {
+                bytes: vec![fill; len].into_boxed_slice(),
                 drops,
             }
         }
@@ -5000,7 +5437,11 @@ mod tests {
             .iter()
             .map(|submission| submission.request_id)
             .collect::<Vec<_>>();
-        let mut ring_staged = requests.iter().copied().collect();
+        let mut ring_staged = requests
+            .iter()
+            .copied()
+            .map(WorkerSqeTag::data)
+            .collect::<VecDeque<_>>();
         let mut submission_counts = [2, 1].into_iter();
         let mut submit_attempts = 0;
 
@@ -6323,6 +6764,715 @@ mod tests {
             });
             assert!(post_close.is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn u2_1_sqe_tag_isolation_and_overflow() {
+        let data = WorkerSqeTag::data(RequestId(42));
+        let frontier = WorkerSqeTag::frontier_write(99);
+        let fsync = WorkerSqeTag::fsync(100);
+
+        let data_raw = data.encode().expect("data tag encodes");
+        let frontier_raw = frontier.encode().expect("frontier tag encodes");
+        let fsync_raw = fsync.encode().expect("fsync tag encodes");
+
+        assert_ne!(data_raw, frontier_raw);
+        assert_ne!(frontier_raw, fsync_raw);
+        assert_eq!(WorkerSqeTag::decode(data_raw), Ok(data));
+        assert_eq!(WorkerSqeTag::decode(frontier_raw), Ok(frontier));
+        assert_eq!(WorkerSqeTag::decode(fsync_raw), Ok(fsync));
+
+        // Reserved kind 3 must fail decode.
+        assert_eq!(
+            WorkerSqeTag::decode(3_u64 << SQE_KIND_SHIFT),
+            Err(WorkerError::InvalidSqeTag)
+        );
+        // Token overflow beyond 62 bits must fail encode.
+        assert_eq!(
+            WorkerSqeTag::frontier_write(SQE_TOKEN_MASK + 1).encode(),
+            Err(WorkerError::InvalidSqeTag)
+        );
+
+        // FrontierWrite validation: reject length != DIRECT_IO_ALIGNMENT, length > cap, and
+        // unaligned offset.
+        let mut core = WorkerCore::<DirectBuf>::new();
+        let mut oversized_len = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        oversized_len.set_len(DIRECT_IO_ALIGNMENT * 2);
+        assert_eq!(
+            core.enqueue_durability_frontier_write(1, 4096, oversized_len),
+            Err(WorkerError::InvalidWriteRange)
+        );
+        let mut short_len = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        short_len.set_len(512);
+        assert_eq!(
+            core.enqueue_durability_frontier_write(2, 4096, short_len),
+            Err(WorkerError::InvalidWriteRange)
+        );
+        let mut unaligned_offset = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        unaligned_offset.set_len(DIRECT_IO_ALIGNMENT);
+        assert_eq!(
+            core.enqueue_durability_frontier_write(3, 4097, unaligned_offset),
+            Err(WorkerError::InvalidWriteRange)
+        );
+    }
+
+    #[test]
+    fn u2_1_unified_fifo_partial_submission_and_durability_priority() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::new();
+        core.enqueue(make_group(0..1, 0, 1, 4096, &drops))
+            .expect("enqueue data group");
+        let frontier_buf = DropProbe::new_filled(4096, 0xAB, Arc::clone(&drops));
+        core.enqueue_durability_frontier_write(7, 4096, frontier_buf)
+            .expect("enqueue frontier write");
+
+        // With capacity 1, durability op is prioritized ahead of DATA so DATA cannot starve it.
+        let staged1 = core.stage_sqes(1).expect("stage 1 sqe");
+        assert_eq!(staged1.len(), 1);
+        let StagedSqe::Durability(sub) = staged1[0] else {
+            panic!("expected durability SQE to be prioritized first");
+        };
+        assert_eq!(sub.kind, WorkerSqeKind::FrontierWrite);
+        assert_eq!(sub.token, 7);
+
+        // Now stage DATA too, then do partial submit of prefix 1 (only FrontierWrite submitted).
+        let staged2 = core.stage_sqes(2).expect("stage remaining data sqe");
+        assert_eq!(staged2.len(), 1);
+        let StagedSqe::Data(data_sub) = staged2[0] else {
+            panic!("expected DATA SQE second");
+        };
+
+        let mut ring_staged = VecDeque::from([
+            WorkerSqeTag::frontier_write(7),
+            WorkerSqeTag::data(data_sub.request_id),
+        ]);
+        let sync_progress = WalSyncProgress::default();
+        let mut counts = [1_usize, 1_usize].into_iter();
+        flush_staged_writes(&mut ring_staged, &mut core, &sync_progress, || {
+            Ok(counts.next().expect("partial submit count"))
+        })
+        .expect("partial FIFO submission succeeds");
+
+        assert!(ring_staged.is_empty());
+        assert_eq!(core.outstanding_sqe_count(), 2);
+
+        let completed_frontier = core
+            .complete_durability_op(WorkerSqeTag::frontier_write(7), 4096)
+            .expect("complete frontier");
+        assert_eq!(completed_frontier.result, 4096);
+        drop(completed_frontier);
+
+        let _ = take_group_result(
+            core.complete_write(data_sub.request_id, 4096)
+                .expect("complete data"),
+        );
+        assert!(core.is_idle());
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn u2_1_unified_ambiguous_submission_protects_both_data_and_frontier() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::new();
+        core.enqueue(make_group(0..1, 0, 1, 4096, &drops))
+            .expect("enqueue data group");
+        core.enqueue_durability_frontier_write(
+            11,
+            4096,
+            DropProbe::new_filled(4096, 0xCD, Arc::clone(&drops)),
+        )
+        .expect("enqueue frontier write");
+
+        let staged = core.stage_sqes(4).expect("stage both SQEs");
+        assert_eq!(staged.len(), 2);
+        let tags: Vec<WorkerSqeTag> = staged
+            .iter()
+            .map(|entry| match entry {
+                StagedSqe::Durability(d) => WorkerSqeTag {
+                    kind: d.kind,
+                    token: d.token,
+                },
+                StagedSqe::Data(w) => WorkerSqeTag::data(w.request_id),
+            })
+            .collect();
+
+        let events = core
+            .mark_staged_tags_ambiguous(&tags)
+            .expect("mark both ambiguous");
+        assert!(events.is_empty());
+        assert_eq!(core.outstanding_sqe_count(), 2);
+        assert!(!core.is_idle());
+        // Neither buffer has been dropped yet.
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Complete both so LSan sees zero leaks.
+        let completed_f = core
+            .complete_durability_op(WorkerSqeTag::frontier_write(11), 4096)
+            .expect("complete ambiguous frontier");
+        drop(completed_f);
+        let StagedSqe::Data(data_sub) = staged[1] else {
+            panic!("expected second staged SQE to be Data");
+        };
+        let _ = take_group_result(
+            core.complete_write(data_sub.request_id, -libc::EIO)
+                .expect("complete ambiguous data"),
+        );
+        assert!(core.is_idle());
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn u2_1_unified_cqe_dispatch_routes_data_frontier_and_fsync() -> Result<()> {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::new();
+        let buffer_pool = ArrayQueue::new(4);
+        let slots = Arc::new(GroupSlots::new());
+        let mut group_permits = std::collections::HashMap::new();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let completion_tx = WorkerCompletionSender::Relay(tx);
+        let sync_progress = WalSyncProgress::default();
+
+        let group_id = core
+            .enqueue(make_group(0..1, 0, 1, 4096, &drops))
+            .expect("enqueue data");
+        slots.state.lock().active_groups += 1;
+        group_permits.insert(
+            group_id,
+            GroupPermit {
+                slots: Arc::clone(&slots),
+            },
+        );
+        core.enqueue_durability_frontier_write(
+            21,
+            4096,
+            DropProbe::new_filled(4096, 0xEF, Arc::clone(&drops)),
+        )
+        .expect("enqueue frontier");
+
+        let staged = core.stage_sqes(4).expect("stage both");
+        let mut ring_staged: VecDeque<WorkerSqeTag> = staged
+            .iter()
+            .map(|entry| match entry {
+                StagedSqe::Durability(d) => WorkerSqeTag {
+                    kind: d.kind,
+                    token: d.token,
+                },
+                StagedSqe::Data(w) => WorkerSqeTag::data(w.request_id),
+            })
+            .collect();
+        flush_staged_writes(&mut ring_staged, &mut core, &sync_progress, || Ok(2))?;
+
+        let io_event = sync_progress.begin_io_event();
+        // Wrong kind or wrong token must fail via process_completions.
+        assert!(
+            process_completions(
+                vec![(WorkerSqeTag::fsync(21).encode().unwrap(), 0)],
+                &mut core,
+                &buffer_pool,
+                &mut group_permits,
+                &completion_tx,
+                &slots,
+                &io_event,
+            )
+            .is_err()
+        );
+        assert!(
+            process_completions(
+                vec![(WorkerSqeTag::frontier_write(22).encode().unwrap(), 4096)],
+                &mut core,
+                &buffer_pool,
+                &mut group_permits,
+                &completion_tx,
+                &slots,
+                &io_event,
+            )
+            .is_err()
+        );
+
+        // Route FrontierWrite + Data CQEs through process_completions.
+        let StagedSqe::Data(data_sub) = staged[1] else {
+            panic!("expected second staged SQE to be Data");
+        };
+        process_completions(
+            vec![
+                (WorkerSqeTag::frontier_write(21).encode().unwrap(), 4096),
+                (
+                    WorkerSqeTag::data(data_sub.request_id).encode().unwrap(),
+                    4096,
+                ),
+            ],
+            &mut core,
+            &buffer_pool,
+            &mut group_permits,
+            &completion_tx,
+            &slots,
+            &io_event,
+        )?;
+        let group_result = rx.try_recv().context("receive DATA group completion")?;
+        assert!(group_result.error.is_none());
+        assert_eq!(group_result.write_count, 1);
+        assert_eq!(group_result.write_bytes, 4096);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+        // Duplicate CQE must fail via process_completions.
+        assert!(
+            process_completions(
+                vec![(WorkerSqeTag::frontier_write(21).encode().unwrap(), 4096)],
+                &mut core,
+                &buffer_pool,
+                &mut group_permits,
+                &completion_tx,
+                &slots,
+                &io_event,
+            )
+            .is_err()
+        );
+
+        // Enqueue and route Fsync CQE through process_completions.
+        core.enqueue_durability_fsync(22).expect("enqueue fsync");
+        let staged_fsync = core.stage_sqes(4).expect("stage fsync");
+        assert_eq!(staged_fsync.len(), 1);
+        core.mark_tag_submitted(WorkerSqeTag::fsync(22))
+            .expect("submit fsync");
+        process_completions(
+            vec![(WorkerSqeTag::fsync(22).encode().unwrap(), 0)],
+            &mut core,
+            &buffer_pool,
+            &mut group_permits,
+            &completion_tx,
+            &slots,
+            &io_event,
+        )?;
+        assert!(core.is_idle());
+
+        // Short FrontierWrite and negative Fsync CQEs must fail fast in process_completions.
+        core.enqueue_durability_frontier_write(
+            23,
+            8192,
+            DropProbe::new_filled(4096, 0xAB, Arc::clone(&drops)),
+        )
+        .expect("enqueue short frontier");
+        let _ = core.stage_sqes(4).expect("stage short frontier");
+        core.mark_tag_submitted(WorkerSqeTag::frontier_write(23))
+            .expect("submit short frontier");
+        assert!(
+            process_completions(
+                vec![(WorkerSqeTag::frontier_write(23).encode().unwrap(), 2048)],
+                &mut core,
+                &buffer_pool,
+                &mut group_permits,
+                &completion_tx,
+                &slots,
+                &io_event,
+            )
+            .is_err()
+        );
+
+        core.enqueue_durability_fsync(24)
+            .expect("enqueue failing fsync");
+        let _ = core.stage_sqes(4).expect("stage failing fsync");
+        core.mark_tag_submitted(WorkerSqeTag::fsync(24))
+            .expect("submit failing fsync");
+        assert!(
+            process_completions(
+                vec![(WorkerSqeTag::fsync(24).encode().unwrap(), -libc::EIO)],
+                &mut core,
+                &buffer_pool,
+                &mut group_permits,
+                &completion_tx,
+                &slots,
+                &io_event,
+            )
+            .is_err()
+        );
+        assert!(core.is_idle());
+        Ok(())
+    }
+
+    #[test]
+    fn u2_1_real_io_uring_frontier_write_and_datasync_roundtrip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u2-1-ring.wal");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        file.set_len(16_384)?;
+
+        let mut ring = match io_uring::IoUring::new(16) {
+            Ok(ring) => ring,
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                if io_uring_unavailable(&error) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        ring.submitter()
+            .register_files(&[file.as_raw_fd()])
+            .context("register WAL fd")?;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::new();
+        core.enqueue_durability_frontier_write(
+            31,
+            4096,
+            DropProbe::new_filled(4096, 0x5A, Arc::clone(&drops)),
+        )
+        .map_err(|e| anyhow!("enqueue frontier: {e:?}"))?;
+        let mut staged = core
+            .stage_sqes(4)
+            .map_err(|e| anyhow!("stage frontier: {e:?}"))?;
+        assert_eq!(staged.len(), 1);
+        let (tag, sqe) = super::build_staged_sqe(staged.pop().expect("staged frontier"), None)?;
+        // SAFETY: `core` owns the aligned buffer until `complete_durability_op` or `core` drop.
+        unsafe {
+            ring.submission()
+                .push(&sqe)
+                .map_err(|_| anyhow!("push frontier sqe"))?;
+        }
+        let mut ring_staged = VecDeque::from([tag]);
+        let sync_progress = WalSyncProgress::default();
+        flush_staged_writes(&mut ring_staged, &mut core, &sync_progress, || {
+            ring.submit()
+        })?;
+        ring.submit_and_wait(1)?;
+        let cqes = drain_completions(&mut ring);
+        assert_eq!(cqes.len(), 1);
+        assert_eq!(WorkerSqeTag::decode(cqes[0].0).unwrap(), tag);
+        let completed_write = core
+            .complete_durability_op(tag, cqes[0].1)
+            .map_err(|e| anyhow!("complete frontier write: {e:?}"))?;
+        assert_eq!(completed_write.result, 4096);
+        drop(completed_write);
+
+        // Now submit Fsync (DATASYNC) through the same unified path.
+        core.enqueue_durability_fsync(32)
+            .map_err(|e| anyhow!("enqueue fsync: {e:?}"))?;
+        let mut staged = core
+            .stage_sqes(4)
+            .map_err(|e| anyhow!("stage fsync: {e:?}"))?;
+        assert_eq!(staged.len(), 1);
+        let (fsync_tag, fsync_sqe) =
+            super::build_staged_sqe(staged.pop().expect("staged fsync"), None)?;
+        // SAFETY: `WAL_FD_INDEX` is registered on `ring` and remains valid for the test's lifetime.
+        unsafe {
+            ring.submission()
+                .push(&fsync_sqe)
+                .map_err(|_| anyhow!("push fsync sqe"))?;
+        }
+        ring_staged.push_back(fsync_tag);
+        flush_staged_writes(&mut ring_staged, &mut core, &sync_progress, || {
+            ring.submit()
+        })?;
+        ring.submit_and_wait(1)?;
+        let cqes = drain_completions(&mut ring);
+        assert_eq!(cqes.len(), 1);
+        assert_eq!(WorkerSqeTag::decode(cqes[0].0).unwrap(), fsync_tag);
+        let completed_fsync = core
+            .complete_durability_op(fsync_tag, cqes[0].1)
+            .map_err(|e| anyhow!("complete fsync: {e:?}"))?;
+        assert_eq!(completed_fsync.result, 0);
+        assert!(core.is_idle());
+
+        let on_disk = std::fs::read(&path)?;
+        assert!(on_disk[4096..8192].iter().all(|&b| b == 0x5A));
+        Ok(())
+    }
+
+    #[test]
+    fn u2_1_close_rejects_kernel_owned_durability_and_cancels_ready_op() {
+        // 1. Ready FrontierWrite cancels and retires its buffer cleanly.
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::new();
+        core.enqueue_durability_frontier_write(1, 4096, DropProbe::new(4096, Arc::clone(&drops)))
+            .expect("enqueue ready frontier");
+        let events = core.close().expect("close with ready frontier succeeds");
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], WorkerEvent::BufferRetired(_)));
+        assert!(core.is_idle());
+        assert_eq!(drops.load(Ordering::Acquire), 0);
+        drop(events);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+
+        // 2. Ready Fsync cancels cleanly with no buffer retirement.
+        core.enqueue_durability_fsync(2)
+            .expect("enqueue ready fsync");
+        let events = core.close().expect("close with ready fsync succeeds");
+        assert!(events.is_empty());
+        assert!(core.is_idle());
+
+        // 3. Staged FrontierWrite rejects close and preserves buffer.
+        let drops_staged = Arc::new(AtomicUsize::new(0));
+        let mut core_staged = WorkerCore::new();
+        core_staged
+            .enqueue_durability_frontier_write(
+                3,
+                4096,
+                DropProbe::new(4096, Arc::clone(&drops_staged)),
+            )
+            .expect("enqueue staged frontier");
+        let staged = core_staged.stage_sqes(4).expect("stage frontier");
+        assert_eq!(staged.len(), 1);
+        assert!(matches!(
+            core_staged.close(),
+            Err(WorkerError::RequestNotOutstanding)
+        ));
+        assert_eq!(drops_staged.load(Ordering::Acquire), 0);
+        let tag = WorkerSqeTag::frontier_write(3);
+        core_staged
+            .mark_tag_submitted(tag)
+            .expect("submit staged frontier");
+        assert!(matches!(
+            core_staged.close(),
+            Err(WorkerError::RequestNotOutstanding)
+        ));
+        let completed = core_staged
+            .complete_durability_op(tag, 4096)
+            .expect("complete submitted frontier");
+        drop(completed);
+        assert_eq!(drops_staged.load(Ordering::Acquire), 1);
+        assert!(core_staged.close().is_ok());
+
+        // 4. Staged and Submitted Fsync reject close until completion.
+        let mut core_fsync = WorkerCore::<DropProbe>::new();
+        core_fsync
+            .enqueue_durability_fsync(4)
+            .expect("enqueue fsync");
+        let staged_fsync = core_fsync.stage_sqes(4).expect("stage fsync");
+        assert_eq!(staged_fsync.len(), 1);
+        assert!(matches!(
+            core_fsync.close(),
+            Err(WorkerError::RequestNotOutstanding)
+        ));
+        let fsync_tag = WorkerSqeTag::fsync(4);
+        core_fsync
+            .mark_tag_submitted(fsync_tag)
+            .expect("submit fsync");
+        assert!(matches!(
+            core_fsync.close(),
+            Err(WorkerError::RequestNotOutstanding)
+        ));
+        core_fsync
+            .complete_durability_op(fsync_tag, 0)
+            .expect("complete fsync");
+        assert!(core_fsync.is_idle());
+        assert!(core_fsync.close().is_ok());
+
+        // 5. Ambiguous FrontierWrite rejects close and retains buffer until CQE arrives.
+        let drops_ambig = Arc::new(AtomicUsize::new(0));
+        let mut core_ambig = WorkerCore::new();
+        core_ambig
+            .enqueue_durability_frontier_write(
+                5,
+                4096,
+                DropProbe::new(4096, Arc::clone(&drops_ambig)),
+            )
+            .expect("enqueue ambiguous frontier");
+        let _ = core_ambig.stage_sqes(4).expect("stage ambiguous frontier");
+        let ambig_tag = WorkerSqeTag::frontier_write(5);
+        let events = core_ambig
+            .mark_staged_tags_ambiguous(&[ambig_tag])
+            .expect("mark ambiguous");
+        assert!(events.is_empty());
+        assert!(matches!(
+            core_ambig.close(),
+            Err(WorkerError::RequestNotOutstanding)
+        ));
+        assert_eq!(drops_ambig.load(Ordering::Acquire), 0);
+        let completed_ambig = core_ambig
+            .complete_durability_op(ambig_tag, 4096)
+            .expect("complete ambiguous frontier");
+        assert_eq!(drops_ambig.load(Ordering::Acquire), 0);
+        drop(completed_ambig);
+        assert_eq!(drops_ambig.load(Ordering::Acquire), 1);
+        assert!(core_ambig.is_idle());
+        assert!(core_ambig.close().is_ok());
+    }
+
+    #[test]
+    fn u2_1_real_io_uring_o_direct_mixed_data_frontier_and_datasync_dispatch() -> Result<()> {
+        let base =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-opt/u2-1-direct-tests");
+        std::fs::create_dir_all(&base).context("create direct test base directory")?;
+        let directory = tempfile::tempdir_in(base).context("create direct test tempdir")?;
+        let path = directory.path().join("u2-1-direct.wal");
+        File::create(&path)?
+            .set_len(16_384)
+            .context("pre-size direct WAL file")?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+            .context("open O_DIRECT WAL file")?;
+
+        let mut ring = match io_uring::IoUring::new(16) {
+            Ok(ring) => ring,
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                if io_uring_unavailable(&error) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        ring.submitter()
+            .register_files(&[file.as_raw_fd()])
+            .context("register O_DIRECT WAL fd")?;
+
+        let mut core = WorkerCore::<DirectBuf>::new();
+        let buffer_pool = ArrayQueue::<DirectBuf>::new(4);
+        let slots = Arc::new(GroupSlots::new());
+        let mut group_permits = std::collections::HashMap::new();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let completion_tx = WorkerCompletionSender::Relay(tx);
+        let sync_progress = WalSyncProgress::default();
+
+        let mut data_buf = DirectBuf::new(super::BUFFER_POOL_BUF_SIZE);
+        data_buf.as_mut_slice()[..DIRECT_IO_ALIGNMENT].fill(0xA1);
+        data_buf.set_len(DIRECT_IO_ALIGNMENT);
+        let mut frontier_buf = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        frontier_buf.as_mut_slice().fill(0x5A);
+        frontier_buf.set_len(DIRECT_IO_ALIGNMENT);
+
+        let group_id = core
+            .enqueue(
+                WriteGroup::new(
+                    0..1,
+                    vec![WriteBuffer::new(data_buf, 0, DIRECT_IO_ALIGNMENT)],
+                )
+                .map_err(|e| anyhow!("build DATA group: {e:?}"))?,
+            )
+            .map_err(|e| anyhow!("enqueue DATA group: {e:?}"))?;
+        slots.state.lock().active_groups += 1;
+        group_permits.insert(
+            group_id,
+            GroupPermit {
+                slots: Arc::clone(&slots),
+            },
+        );
+        core.enqueue_durability_frontier_write(41, DIRECT_IO_ALIGNMENT as u64, frontier_buf)
+            .map_err(|e| anyhow!("enqueue FRONTIER write: {e:?}"))?;
+
+        let staged = core
+            .stage_sqes(4)
+            .map_err(|e| anyhow!("stage mixed SQEs: {e:?}"))?;
+        assert_eq!(staged.len(), 2);
+        let mut ring_staged = VecDeque::new();
+        let mut frontier_user_data = None;
+        let mut data_user_data = None;
+        for item in staged {
+            let (tag, sqe) = super::build_staged_sqe(item, None)?;
+            let user_data = tag.encode().expect("encode tag");
+            match tag.kind {
+                WorkerSqeKind::FrontierWrite => frontier_user_data = Some(user_data),
+                WorkerSqeKind::Data => data_user_data = Some(user_data),
+                WorkerSqeKind::Fsync => unreachable!("unexpected fsync SQE"),
+            }
+            // SAFETY: `core` owns both DirectBufs until `process_completions` drains their CQEs.
+            unsafe {
+                ring.submission()
+                    .push(&sqe)
+                    .map_err(|_| anyhow!("push mixed SQE"))?;
+            }
+            ring_staged.push_back(tag);
+        }
+        flush_staged_writes(&mut ring_staged, &mut core, &sync_progress, || {
+            ring.submit()
+        })?;
+
+        let mut cqes = Vec::new();
+        while cqes.len() < 2 {
+            ring.submit_and_wait(1)?;
+            cqes.extend(drain_completions(&mut ring));
+        }
+        assert_eq!(cqes.len(), 2);
+        let frontier_user_data = frontier_user_data.expect("frontier SQE staged");
+        let data_user_data = data_user_data.expect("data SQE staged");
+        assert_eq!(
+            cqes.iter()
+                .find(|(user_data, _)| *user_data == frontier_user_data)
+                .map(|(_, res)| *res),
+            Some(DIRECT_IO_ALIGNMENT as i32)
+        );
+        assert_eq!(
+            cqes.iter()
+                .find(|(user_data, _)| *user_data == data_user_data)
+                .map(|(_, res)| *res),
+            Some(DIRECT_IO_ALIGNMENT as i32)
+        );
+        let io_event = sync_progress.begin_io_event();
+        process_completions(
+            cqes,
+            &mut core,
+            &buffer_pool,
+            &mut group_permits,
+            &completion_tx,
+            &slots,
+            &io_event,
+        )?;
+
+        let group_result = rx.try_recv().context("receive DATA group completion")?;
+        assert!(group_result.error.is_none());
+        assert_eq!(group_result.write_count, 1);
+        assert_eq!(group_result.write_bytes, DIRECT_IO_ALIGNMENT as u64);
+        assert_eq!(buffer_pool.len(), 1);
+        assert!(core.is_idle());
+
+        // Submit Fsync (DATASYNC) on the same registered O_DIRECT fd and dispatch via
+        // process_completions.
+        core.enqueue_durability_fsync(42)
+            .map_err(|e| anyhow!("enqueue fsync: {e:?}"))?;
+        let mut staged_fsync = core
+            .stage_sqes(4)
+            .map_err(|e| anyhow!("stage fsync: {e:?}"))?;
+        assert_eq!(staged_fsync.len(), 1);
+        let (fsync_tag, fsync_sqe) =
+            super::build_staged_sqe(staged_fsync.pop().expect("staged fsync"), None)?;
+        assert_eq!(fsync_tag.kind, WorkerSqeKind::Fsync);
+        // SAFETY: `WAL_FD_INDEX` is registered on `ring` and remains valid for the test's lifetime.
+        unsafe {
+            ring.submission()
+                .push(&fsync_sqe)
+                .map_err(|_| anyhow!("push fsync SQE"))?;
+        }
+        ring_staged.push_back(fsync_tag);
+        flush_staged_writes(&mut ring_staged, &mut core, &sync_progress, || {
+            ring.submit()
+        })?;
+        ring.submit_and_wait(1)?;
+        let fsync_cqes = drain_completions(&mut ring);
+        assert_eq!(fsync_cqes.len(), 1);
+        assert_eq!(
+            fsync_cqes[0].0,
+            fsync_tag.encode().expect("encode fsync tag")
+        );
+        assert_eq!(fsync_cqes[0].1, 0);
+        let fsync_io_event = sync_progress.begin_io_event();
+        process_completions(
+            fsync_cqes,
+            &mut core,
+            &buffer_pool,
+            &mut group_permits,
+            &completion_tx,
+            &slots,
+            &fsync_io_event,
+        )?;
+        assert!(core.is_idle());
+        assert!(core.close().is_ok());
+
+        let on_disk = std::fs::read(&path)?;
+        assert!(on_disk[0..DIRECT_IO_ALIGNMENT].iter().all(|&b| b == 0xA1));
+        assert!(
+            on_disk[DIRECT_IO_ALIGNMENT..2 * DIRECT_IO_ALIGNMENT]
+                .iter()
+                .all(|&b| b == 0x5A)
+        );
         Ok(())
     }
 }
