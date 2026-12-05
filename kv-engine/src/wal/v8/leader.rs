@@ -8946,6 +8946,41 @@ impl Drop for WalV8DurabilityStateMachine {
         if !self.durability_cycle_is_drained() {
             self.coordinator.poison();
         }
+        let prev = std::mem::replace(
+            &mut self.phase,
+            DurabilityPhase::Poisoned { pending_io: None },
+        );
+        let retained_cycle = match prev {
+            DurabilityPhase::FrontierWritePending {
+                cycle,
+                submission: IoSubmissionState::Enqueued | IoSubmissionState::Submitted,
+                ..
+            }
+            | DurabilityPhase::FsyncPending {
+                cycle,
+                submission: IoSubmissionState::Enqueued | IoSubmissionState::Submitted,
+                ..
+            }
+            | DurabilityPhase::Poisoned {
+                pending_io: Some(PoisonedPendingIo { cycle, .. }),
+            } => Some(cycle),
+            other => {
+                drop(other);
+                None
+            }
+        };
+        if let Some(cycle) = retained_cycle {
+            // Normal shutdown reaps CQEs or calls `take_pending_io_for_ring_teardown()`.
+            // On an abnormal drop while an SQE may still be live in the kernel,
+            // intentionally leak `frontier_buffer` rather than risking a UAF.
+            let PendingDurabilityCycle {
+                frontier_buffer,
+                cycle_guard,
+                ..
+            } = cycle;
+            std::mem::forget(frontier_buffer);
+            drop(cycle_guard);
+        }
     }
 }
 
