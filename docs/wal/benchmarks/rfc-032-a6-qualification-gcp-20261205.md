@@ -2,14 +2,14 @@
 
 ## Decision
 
-At moderate-to-high async concurrency (`C = 16..128`, 4 Tokio executor threads), **Native Async Point Put (`a3_native_p4`)** exceeds all RFC 032 Stage A6 performance targets:
+At moderate-to-high async concurrency (`C = 32..128`, 4 Tokio executor threads), **Native Async Point Put (`a3_native_p4`)** meets or exceeds all RFC 032 Stage A6 performance targets (with `C = 16` achieving **+16.72%** vs `blocking_point_segment`, **+64.86%** vs `blocking_batch`, and **-28.14%** CPU/put):
 
-- **Throughput**: Sustains **~78,000 puts/s** across `C = 32..128` (**+23.95% to +33.65%** vs `blocking_point_segment`, **+61.39% to +65.16%** vs `blocking_batch`).
+- **Throughput**: Sustains **~78,000 puts/s** across `C = 32..128` (**+23.95% to +33.65%** vs `blocking_point_segment`, **+61.39% to +65.16%** vs `blocking_batch`); at `C = 16`, reaches **+16.72%** vs `blocking_point_segment` (**+64.86%** vs `blocking_batch`).
 - **CPU efficiency**: Cuts CPU/put by **-28.14% to -33.88%** vs `blocking_point_segment` (`104.69 → 69.82 µs` at `C = 128`) and **-30.31% to -30.97%** vs `blocking_batch`.
 - **Tail latency**: Cuts P99 by **-49.95%** at `C = 64` (`3,309.1 → 1,631.2 µs`) and **-60.58%** at `C = 128` (`7,793.8 → 3,014.4 µs`).
 - **Blocking pool occupancy**: Holds acquire-time active blocking slots flat at **~3.9–5.2 / 33** across `C = 16..128` (vs **122.2 / 130** for `blocking_point_segment` at `C = 128`).
 
-**Policy recommendation**: **Do not enable the Segment Durability Driver globally by default yet.** While `Batch64` (`w=8/16`) and `Sync Point w=16` show zero regression, low-concurrency single-ticket workloads still pay fixed driver-wakeup overhead:
+**Policy recommendation**: **Do not enable the Segment Durability Driver globally by default yet.** While `Batch64` (`w=8/16`) stays within **-0.29% to +0.16%** throughput and **-0.55% to +0.47%** CPU/put (P99 not sampled) and `Sync Point w=16` shows **+2.03%** throughput and **+0.61%** CPU/put with **+6.58%** P99, low-concurrency single-ticket workloads still pay fixed driver-wakeup overhead:
 
 - `Sync Point w=1` (`sync_segment` vs `sync_caller`): **-14.59%** throughput (`8,145.3 → 6,893.2 puts/s`), **+45.98%** CPU/put (`54.07 → 78.93 µs`).
 - `Sync Point w=8`: **-6.03%** throughput, **+10.62%** CPU/put.
