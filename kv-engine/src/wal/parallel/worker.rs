@@ -3409,6 +3409,19 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
         state.active_groups == 0 && !state.closed
     }
 
+    #[cfg(test)]
+    pub(crate) fn acquire_group_permit_for_test(&self) -> Result<GroupPermit> {
+        let mut state = self.slots.state.lock();
+        while state.active_groups >= self.slots.limit() && !state.closed {
+            self.slots.available.wait(&mut state);
+        }
+        ensure!(!state.closed, "WAL I/O worker is closed");
+        state.active_groups += 1;
+        Ok(GroupPermit {
+            slots: Arc::clone(&self.slots),
+        })
+    }
+
     pub(crate) fn rebase_cursor(&self, cursor: WorkerRebaseCursor) -> Result<u64> {
         ensure!(
             cursor.generation > 0,
