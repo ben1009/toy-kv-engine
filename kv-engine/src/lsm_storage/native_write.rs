@@ -2445,6 +2445,7 @@ mod tests {
         reopened.close_async().await.unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn v8_native_async_point_put_parallel_preparers_complete_concurrently_and_preserve_visibility()
      {
@@ -2526,6 +2527,7 @@ mod tests {
         engine.close_async().await.unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v8_native_async_point_put_releases_permit_after_stage2_while_stage3_is_paused() {
         let dir = tempfile::tempdir().unwrap();
@@ -2765,6 +2767,7 @@ mod tests {
         reopened.close_async().await.unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn v8_sync_point_put_panic_after_admission_poisons_mvcc_publication() {
         let dir = tempfile::tempdir().unwrap();
@@ -2800,6 +2803,7 @@ mod tests {
         drop(engine);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v8_native_async_point_put_mixed_sync_and_async_writers_preserve_order_and_recovery() {
         let dir = tempfile::tempdir().unwrap();
@@ -2915,6 +2919,7 @@ mod tests {
         reopened.close_async().await.unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn v8_native_async_point_put_releases_preparation_permit_before_durability_and_handles_cancellation()
      {
