@@ -5149,6 +5149,13 @@ impl MemTable {
     }
 
     #[cfg(test)]
+    pub(crate) fn v8_worker_durability_enabled(&self) -> bool {
+        self.wal
+            .as_ref()
+            .is_some_and(Wal::v8_worker_durability_enabled)
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_v8_before_driver_sync_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
         if let Some(wal) = &self.wal {
             wal.set_v8_before_driver_sync_for_test(hook);

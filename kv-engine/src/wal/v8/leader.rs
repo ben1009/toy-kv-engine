@@ -9593,6 +9593,8 @@ struct WalV8WorkerDurabilityHandler {
     coalesce_policy: WalV8CoalesceTargetPolicy,
     #[cfg(test)]
     after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    data_completion_deferred_count: usize,
 }
 
 impl WalV8WorkerDurabilityHandler {
@@ -9617,6 +9619,8 @@ impl WalV8WorkerDurabilityHandler {
             #[cfg(test)]
             after_publish_before_frontier_update_hook: config
                 .after_publish_before_frontier_update_hook,
+            #[cfg(test)]
+            data_completion_deferred_count: 0,
         }
     }
 
@@ -9639,6 +9643,10 @@ impl WalV8WorkerDurabilityHandler {
                 Ok(())
             }
             Ok(None) => {
+                #[cfg(test)]
+                {
+                    self.data_completion_deferred_count += 1;
+                }
                 self.state_machine
                     .set_coordinator_retry_after(now + Duration::from_micros(200));
                 Ok(())
@@ -28677,6 +28685,110 @@ mod tests {
 
         owner.wait_durable(ticket)?;
         owner.close_segment_driver()?;
+
+        // Deterministic handler-level verification: deliver DATA completions while
+        // `with_allocation_tail` holds the coordinator lock, confirm `try_apply_worker_data_groups`
+        // returns `Ok(None)` (`data_completion_deferred_count == 1`), confirm additional DATA
+        // completions still queue without blocking, and confirm both tickets flush together once
+        // the lock is released.
+        {
+            let dir2 = tempfile::tempdir()?;
+            let path2 = dir2.path().join("u2-2c-contention-deterministic.wal");
+            let installed2 = install_empty(&path2, header())?;
+            let writer2 = Arc::new(open_parallel_with_progress_mode(
+                &path2,
+                &installed2,
+                WalV8ProgressMode::Cursor,
+            )?);
+            writer2.coordinator.enable_segment_driver();
+
+            for seq in 0_u64..2 {
+                let b = batch((seq + 1) * 10);
+                let p = writer2.preflight_batch_with_write_class(
+                    &b,
+                    LIVE_WAL_V5_LIMITS,
+                    WalV8WriteClass::Point,
+                )?;
+                let j = writer2.admit_prepared_point_batch(
+                    WalV8PointAdmissionScratch::new(p),
+                    (seq + 1) * 10,
+                    b.recorded_at,
+                )?;
+                j.finish()?;
+            }
+
+            let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+                coordinator: writer2.coordinator.clone(),
+                pending_frontier_offsets: Arc::clone(&writer2.io.pending_frontier_offsets),
+                frames_ready: Arc::clone(&writer2.io.frames_ready),
+                extent_preallocator: writer2.io.extent_preallocator.clone(),
+                #[cfg(feature = "bench")]
+                extent_preparation: writer2.io.extent_preparation.clone(),
+                progress: Arc::clone(&writer2.io.progress),
+                ticket_resources: Arc::clone(&writer2.ticket_resources),
+                frontier: Arc::clone(&writer2.frontier),
+                has_reservation_owner: writer2.reservation_owner.is_some(),
+                physical_header_digest: writer2.physical_header_digest,
+                initial_prefix_digest: writer2.initial_prefix_digest,
+                max_file_size: writer2.max_file_size,
+                coalesce_budget: Duration::ZERO,
+                coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+                #[cfg(test)]
+                after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            });
+
+            handler.on_data_group_finished(&GroupWriteResult {
+                group_id: 0,
+                tickets: 0..1,
+                write_count: 1,
+                write_bytes: WAL_V8_FRAME_LEN as u64,
+                error: None,
+            })?;
+
+            let (locked_tx2, locked_rx2) = std::sync::mpsc::channel();
+            let (release_tx2, release_rx2) = std::sync::mpsc::channel();
+            let coord2 = writer2.coordinator.clone();
+            let holder2 = thread::spawn(move || -> Result<()> {
+                coord2.with_allocation_tail(|_| {
+                    let _ = locked_tx2.send(());
+                    let _ = release_rx2.recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                })
+            });
+            locked_rx2
+                .recv_timeout(Duration::from_secs(2))
+                .context("lock holder did not enter with_allocation_tail")?;
+
+            let t0 = Instant::now();
+            let op = handler.poll_durability(t0)?;
+            assert!(matches!(op, DurabilityNextOp::None));
+            assert_eq!(handler.data_completion_deferred_count, 1);
+            assert_eq!(handler.pending_data_completions.len(), 1);
+            assert!(!handler.durability_is_idle());
+            let retry_at = handler
+                .next_durability_deadline()
+                .context("missing retry deadline after deferred DATA completion")?;
+
+            // Second DATA completion arrives while coordinator lock is still held -> queues
+            // cleanly.
+            handler.on_data_group_finished(&GroupWriteResult {
+                group_id: 1,
+                tickets: 1..2,
+                write_count: 1,
+                write_bytes: WAL_V8_FRAME_LEN as u64,
+                error: None,
+            })?;
+            assert_eq!(handler.pending_data_completions.len(), 2);
+
+            let _ = release_tx2.send(());
+            holder2.join().expect("lock holder joins")?;
+
+            let op2 = handler.poll_durability(retry_at)?;
+            assert!(handler.pending_data_completions.is_empty());
+            assert!(matches!(op2, DurabilityNextOp::EnqueueFrontierWrite { .. }));
+            assert_eq!(writer2.coordinator.frontier_ready_prefix().len(), 2);
+            handler.poison_and_wake();
+        }
         Ok(())
     }
 
@@ -29205,27 +29317,36 @@ mod tests {
                 }
             };
 
-        with_v8_worker_durability_for_test(|| -> Result<()> {
-            let initial_memtable = Arc::clone(&engine.inner.state.load().memtable);
-            engine.put(b"k1", b"v1")?;
-            engine.put(b"k2", b"v2")?;
-            let rotate_deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                let current = Arc::clone(&engine.inner.state.load().memtable);
-                if !Arc::ptr_eq(&current, &initial_memtable) {
-                    break;
-                }
-                ensure!(
-                    Instant::now() < rotate_deadline,
-                    "V8 PITR archiver did not rotate the active WAL segment in time"
-                );
-                thread::sleep(Duration::from_millis(10));
+        let initial_memtable = Arc::clone(&engine.inner.state.load().memtable);
+        assert!(
+            initial_memtable.v8_worker_durability_enabled(),
+            "initial V8 PITR WAL must use Worker durability"
+        );
+        engine.put(b"k1", b"v1")?;
+        engine.put(b"k2", b"v2")?;
+
+        // Wait for background PITR rotation and write post-rotation keys *outside*
+        // `with_v8_worker_durability_for_test` so thread-local override cannot mask
+        // config inheritance on the background rotation thread.
+        let rotate_deadline = Instant::now() + Duration::from_secs(5);
+        let rotated_memtable = loop {
+            let current = Arc::clone(&engine.inner.state.load().memtable);
+            if !Arc::ptr_eq(&current, &initial_memtable) {
+                break current;
             }
-            engine.put(b"k3", b"v3")?;
-            engine.put(b"k4", b"v4")?;
-            engine.sync()?;
-            Ok(())
-        })?;
+            ensure!(
+                Instant::now() < rotate_deadline,
+                "V8 PITR archiver did not rotate the active WAL segment in time"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            rotated_memtable.v8_worker_durability_enabled(),
+            "rotated successor V8 PITR WAL must inherit Worker durability"
+        );
+        engine.put(b"k3", b"v3")?;
+        engine.put(b"k4", b"v4")?;
+        engine.sync()?;
         engine.close()?;
 
         let reopened = KvEngine::open_with_wal_io_mode(&db, options(), WalIoMode::Parallel)?;
@@ -29234,6 +29355,180 @@ mod tests {
         assert_eq!(reopened.get(b"k3")?.as_deref(), Some(&b"v3"[..]));
         assert_eq!(reopened.get(b"k4")?.as_deref(), Some(&b"v4"[..]));
         reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "chaos-testing")]
+    #[test]
+    fn failpoint_u2_2c_worker_durability_crashes_at_durability_boundaries() -> Result<()> {
+        const CHILD_WAL_ENV: &str = "TOY_KV_V8_U22C_CRASH_CHILD_WAL";
+        const CHILD_ACK_ENV: &str = "TOY_KV_V8_U22C_CRASH_CHILD_ACK";
+        const TEST_NAME: &str = "wal::v8::leader::tests::failpoint_u2_2c_worker_durability_crashes_at_durability_boundaries";
+        const CRASH_POINTS: [(&str, u64, u64); 4] = [
+            ("wal_v8.parallel.after_data_write", 0, 0),
+            ("wal_v8.parallel.after_frontier_write", 0, 1),
+            ("wal_v8.parallel.after_fdatasync", 1, 1),
+            ("wal_v8.parallel.after_durable_publish", 1, 1),
+        ];
+
+        if let (Some(wal_path), Some(ack_path)) = (
+            std::env::var_os(CHILD_WAL_ENV),
+            std::env::var_os(CHILD_ACK_ENV),
+        ) {
+            let wal_path = Path::new(&wal_path);
+            let scratch_path = wal_path.with_extension("empty-fixture.wal");
+            let boundary = create_empty_active(&scratch_path, header())?;
+            std::fs::remove_file(&scratch_path)?;
+            let installed = super::super::install::recover_and_install_active(
+                wal_path,
+                &[boundary],
+                header().predecessor,
+                LIVE_WAL_V5_LIMITS,
+                MAX_WAL_FILE_SIZE,
+            )?;
+            let worker_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(wal_path)?;
+            let sync_file = OpenOptions::new().read(true).write(true).open(wal_path)?;
+            let (leader, _quota_owner) = open_accounted_writer(
+                wal_path,
+                &installed,
+                MAX_WAL_FILE_SIZE,
+                2 * MAX_WAL_FILE_SIZE,
+                FRAME_LEN_U64,
+                sync_file,
+            )?;
+            let writer = leader.into_parallel_with_worker_file(worker_file)?;
+            let owner = WalV8ParallelOwner::open(writer)?;
+            assert!(owner.worker_durability_enabled());
+            assert!(!owner.segment_driver_enabled());
+            assert!(owner.io.direct_completions.is_none());
+
+            let value = batch(10);
+            let prepared = owner.preflight_batch_with_write_class(
+                &value,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = owner.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(prepared),
+                10,
+                value.recorded_at,
+            )?;
+            let ticket = job.assignment().segment_ticket;
+            job.finish()?;
+            owner.wait_durable(ticket)?;
+            std::fs::write(ack_path, b"acknowledged")?;
+            anyhow::bail!("configured V8 worker-durability crash point did not stop the child")
+        }
+
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        'crash_points: for (crash_point, expected_min_ticket_end, expected_max_ticket_end) in
+            CRASH_POINTS
+        {
+            let directory = tempfile::tempdir_in(&parent)?;
+            let wal_path = directory.path().join("active-v8.wal");
+            let ack_path = directory.path().join("acknowledged");
+            let marker_path = directory.path().join("crash.marker");
+            let anchor = create_empty_active(&wal_path, header())?;
+            if let Err(error) = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(&wal_path)
+            {
+                if error.raw_os_error() == Some(libc::EINVAL) {
+                    eprintln!(
+                        "skipping {crash_point} in worker durability mode (O_DIRECT unsupported on test fs): {error}"
+                    );
+                    continue;
+                }
+                return Err(error.into());
+            }
+
+            let mut child = Command::new(std::env::current_exe()?);
+            child
+                .arg("--exact")
+                .arg(TEST_NAME)
+                .arg("--nocapture")
+                .env(CHILD_WAL_ENV, &wal_path)
+                .env(CHILD_ACK_ENV, &ack_path)
+                .env("TOYKV_WAL_V8_PROFILE", "candidate")
+                .env("TOYKV_WAL_V8_WORKER_DURABILITY", "1")
+                .env(
+                    crate::chaos::failpoint::PARALLEL_WAL_CRASH_POINT_ENV,
+                    crash_point,
+                )
+                .env(
+                    crate::chaos::failpoint::PARALLEL_WAL_CRASH_MARKER_ENV,
+                    &marker_path,
+                )
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+
+            let mut child = child.spawn()?;
+            let marker_deadline = Instant::now() + Duration::from_secs(10);
+            while !marker_path.exists() {
+                if let Some(status) = child.try_wait()? {
+                    let output = child.wait_with_output()?;
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if stderr.contains("io_uring")
+                        && (stderr.contains("Function not implemented")
+                            || stderr.contains("Operation not permitted"))
+                    {
+                        eprintln!(
+                            "skipping {crash_point} in worker durability mode (io_uring unavailable)"
+                        );
+                        continue 'crash_points;
+                    }
+                    anyhow::bail!(
+                        "worker durability crash child exited early at {crash_point}: {status}\nstderr: {stderr}"
+                    );
+                }
+                ensure!(
+                    Instant::now() < marker_deadline,
+                    "worker durability crash child did not reach {crash_point} in time"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !marker_path.exists() {
+                continue;
+            }
+
+            child.kill()?;
+            let status = child.wait()?;
+            ensure!(
+                status.signal() == Some(libc::SIGKILL),
+                "worker durability child was not killed at {crash_point}: {status}"
+            );
+            assert_eq!(std::fs::read_to_string(&marker_path)?.trim(), crash_point);
+            if crash_point != "wal_v8.parallel.after_durable_publish" {
+                assert!(!ack_path.exists(), "crashed write was acknowledged");
+            }
+
+            let recovered = super::super::install::recover_and_install_active(
+                &wal_path,
+                &[anchor],
+                header().predecessor,
+                LIVE_WAL_V5_LIMITS,
+                MAX_WAL_FILE_SIZE,
+            )?;
+            assert!(
+                (expected_min_ticket_end..=expected_max_ticket_end)
+                    .contains(&recovered.active_boundary.ticket_end),
+                "unexpected durable ticket_end {} after crash at {crash_point}",
+                recovered.active_boundary.ticket_end
+            );
+            let expected_batches = if recovered.active_boundary.ticket_end == 0 {
+                Vec::new()
+            } else {
+                vec![batch(10)]
+            };
+            assert_eq!(replayed_batches(&wal_path, &recovered)?, expected_batches);
+        }
         Ok(())
     }
 }
