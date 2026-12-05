@@ -1894,6 +1894,8 @@ pub(crate) struct LsmStorageInner {
     #[cfg(test)]
     native_write_pause: Mutex<Option<Arc<native_write::NativeWritePause>>>,
     #[cfg(test)]
+    pub(crate) v8_exclusive_pending_retries: AtomicUsize,
+    #[cfg(test)]
     point_buffer_preallocation_test_override: AtomicBool,
     path: PathBuf,
     /// Held from before manifest replay through Active V7/V8 installation, then
@@ -15435,6 +15437,8 @@ impl LsmStorageInner {
             active_memtable_lock: ActiveMemtableGate::default(),
             #[cfg(test)]
             native_write_pause: Mutex::new(None),
+            #[cfg(test)]
+            v8_exclusive_pending_retries: AtomicUsize::new(0),
             #[cfg(test)]
             point_buffer_preallocation_test_override: AtomicBool::new(false),
             path: plan.path,

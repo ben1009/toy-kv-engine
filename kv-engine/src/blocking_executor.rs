@@ -247,11 +247,17 @@ impl BlockingExecutor {
 
     #[cfg(test)]
     pub(crate) fn hold_all_slots_for_test(&self) -> HeldBlockingSlots {
-        self.active.fetch_add(self.max_blocking, Ordering::AcqRel);
+        self.hold_slots_leaving_for_test(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_slots_leaving_for_test(&self, remaining: usize) -> HeldBlockingSlots {
+        let slots = self.max_blocking.saturating_sub(remaining);
+        self.active.fetch_add(slots, Ordering::AcqRel);
 
         HeldBlockingSlots {
             active: Arc::clone(&self.active),
-            slots: self.max_blocking,
+            slots,
         }
     }
 
