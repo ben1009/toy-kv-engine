@@ -1784,8 +1784,6 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             count += 1;
         }
 
-        self.assert_invariants();
-
         Ok(())
     }
 
@@ -1793,6 +1791,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     fn stage_writes(&mut self, available: usize) -> Result<Vec<WriteSubmission>, WorkerError> {
         let mut staged = Vec::new();
         self.stage_data_writes_into(available, &mut staged)?;
+        self.assert_invariants();
         Ok(staged
             .into_iter()
             .map(|item| match item {
@@ -1825,6 +1824,12 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             return Err(WorkerError::InvalidSqeTag);
         }
         let write_len = buffer.len();
+        if write_len != DIRECT_IO_ALIGNMENT
+            || write_len > buffer.cap()
+            || !file_offset.is_multiple_of(DIRECT_IO_ALIGNMENT as u64)
+        {
+            return Err(WorkerError::InvalidWriteRange);
+        }
         self.durability_op = Some(OwnedDurabilityOp {
             kind: WorkerSqeKind::FrontierWrite,
             token,
@@ -2478,9 +2483,11 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 }
             }
         } else {
-            for pair in self.group_order.iter().collect::<Vec<_>>().windows(2) {
-                let first = self.groups.get(pair[0]).expect("ordered group exists");
-                let second = self.groups.get(pair[1]).expect("ordered group exists");
+            for (first_id, second_id) in
+                self.group_order.iter().zip(self.group_order.iter().skip(1))
+            {
+                let first = self.groups.get(first_id).expect("ordered group exists");
+                let second = self.groups.get(second_id).expect("ordered group exists");
                 debug_assert!(first.tickets.end <= second.tickets.start);
                 debug_assert!(first.file_range.end <= second.file_range.start);
             }
@@ -3489,61 +3496,7 @@ fn run_worker_loop<B: WorkerBuffer>(
             core.stage_sqes_into(available, &mut staged_sqes)
                 .map_err(|error| anyhow!("invalid WAL worker scheduling state: {error:?}"))?;
             for staged in staged_sqes.drain(..) {
-                let (tag, sqe) = match staged {
-                    StagedSqe::Data(submission) => {
-                        let tag = WorkerSqeTag::data(submission.request_id);
-                        let user_data = tag
-                            .encode()
-                            .map_err(|error| anyhow!("invalid WAL DATA SQE tag: {error:?}"))?;
-                        let sqe = io_uring::opcode::Write::new(
-                            io_uring::types::Fixed(WAL_FD_INDEX),
-                            submission.buffer_ptr,
-                            submission.write_len as u32,
-                        )
-                        .offset(submission.file_offset)
-                        .build()
-                        // Keep large v7 extent conversion off this issuing thread.
-                        // Small writes and other runtimes retain ordinary dispatch.
-                        .flags(
-                            if async_write_min_bytes
-                                .is_some_and(|minimum| submission.write_len >= minimum)
-                            {
-                                io_uring::squeue::Flags::ASYNC
-                            } else {
-                                io_uring::squeue::Flags::empty()
-                            },
-                        )
-                        .user_data(user_data);
-                        (tag, sqe)
-                    }
-                    StagedSqe::Durability(submission) => {
-                        let tag = WorkerSqeTag {
-                            kind: submission.kind,
-                            token: submission.token,
-                        };
-                        let user_data = tag.encode().map_err(|error| {
-                            anyhow!("invalid WAL durability SQE tag: {error:?}")
-                        })?;
-                        let sqe = match submission.kind {
-                            WorkerSqeKind::FrontierWrite => io_uring::opcode::Write::new(
-                                io_uring::types::Fixed(WAL_FD_INDEX),
-                                submission.buffer_ptr,
-                                submission.write_len as u32,
-                            )
-                            .offset(submission.file_offset)
-                            .build()
-                            .user_data(user_data),
-                            WorkerSqeKind::Fsync => {
-                                io_uring::opcode::Fsync::new(io_uring::types::Fixed(WAL_FD_INDEX))
-                                    .flags(io_uring::types::FsyncFlags::DATASYNC)
-                                    .build()
-                                    .user_data(user_data)
-                            }
-                            WorkerSqeKind::Data => unreachable!("durability SQE cannot be Data"),
-                        };
-                        (tag, sqe)
-                    }
-                };
+                let (tag, sqe) = build_staged_sqe(staged, async_write_min_bytes)?;
                 // SAFETY: `core` owns the DirectBuf and retains it until its CQE is
                 // consumed. The ring is private to this worker thread and has no
                 // SQPOLL mode, so a pushed SQE cannot outlive this ownership path.
@@ -3676,6 +3629,65 @@ fn run_worker_loop<B: WorkerBuffer>(
                 core.can_receive_command(*stopping) && !commands.is_empty()
             })
             .context("failed while waiting for WAL I/O progress")?;
+        }
+    }
+}
+
+fn build_staged_sqe(
+    staged: StagedSqe,
+    async_write_min_bytes: Option<usize>,
+) -> Result<(WorkerSqeTag, io_uring::squeue::Entry)> {
+    match staged {
+        StagedSqe::Data(submission) => {
+            let tag = WorkerSqeTag::data(submission.request_id);
+            let user_data = tag
+                .encode()
+                .map_err(|error| anyhow!("invalid WAL DATA SQE tag: {error:?}"))?;
+            let sqe = io_uring::opcode::Write::new(
+                io_uring::types::Fixed(WAL_FD_INDEX),
+                submission.buffer_ptr,
+                submission.write_len as u32,
+            )
+            .offset(submission.file_offset)
+            .build()
+            // Keep large v7 extent conversion off this issuing thread.
+            // Small writes and other runtimes retain ordinary dispatch.
+            .flags(
+                if async_write_min_bytes.is_some_and(|minimum| submission.write_len >= minimum) {
+                    io_uring::squeue::Flags::ASYNC
+                } else {
+                    io_uring::squeue::Flags::empty()
+                },
+            )
+            .user_data(user_data);
+            Ok((tag, sqe))
+        }
+        StagedSqe::Durability(submission) => {
+            let tag = WorkerSqeTag {
+                kind: submission.kind,
+                token: submission.token,
+            };
+            let user_data = tag
+                .encode()
+                .map_err(|error| anyhow!("invalid WAL durability SQE tag: {error:?}"))?;
+            let sqe = match submission.kind {
+                WorkerSqeKind::FrontierWrite => io_uring::opcode::Write::new(
+                    io_uring::types::Fixed(WAL_FD_INDEX),
+                    submission.buffer_ptr,
+                    submission.write_len as u32,
+                )
+                .offset(submission.file_offset)
+                .build()
+                .user_data(user_data),
+                WorkerSqeKind::Fsync => {
+                    io_uring::opcode::Fsync::new(io_uring::types::Fixed(WAL_FD_INDEX))
+                        .flags(io_uring::types::FsyncFlags::DATASYNC)
+                        .build()
+                        .user_data(user_data)
+                }
+                WorkerSqeKind::Data => unreachable!("durability SQE cannot be Data"),
+            };
+            Ok((tag, sqe))
         }
     }
 }
@@ -4146,7 +4158,7 @@ mod tests {
     use super::{
         DIRECT_IO_ALIGNMENT, DirectBuf, GroupId, GroupPermit, GroupSlots, GroupWriteResult,
         IoWorker, MAX_INFLIGHT_GROUPS, RequestId, SQE_KIND_SHIFT, SQE_TOKEN_MASK, SlotState,
-        StagedSqe, WAL_FD_INDEX, WalSyncProgress, WorkerCommand, WorkerCompletionExitGuard,
+        StagedSqe, WalSyncProgress, WorkerCommand, WorkerCompletionExitGuard,
         WorkerCompletionSender, WorkerCore, WorkerError, WorkerEvent, WorkerRebaseCursor,
         WorkerSqeKind, WorkerSqeTag, WorkerWake, WriteBuffer, WriteGroup, WriteGroupBuffers,
         close_group_admission, drain_completions, enqueue_group_command, fail_shutdown_reply,
@@ -6781,6 +6793,28 @@ mod tests {
             WorkerSqeTag::frontier_write(SQE_TOKEN_MASK + 1).encode(),
             Err(WorkerError::InvalidSqeTag)
         );
+
+        // FrontierWrite validation: reject length != DIRECT_IO_ALIGNMENT, length > cap, and
+        // unaligned offset.
+        let mut core = WorkerCore::<DirectBuf>::new();
+        let mut oversized_len = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        oversized_len.set_len(DIRECT_IO_ALIGNMENT * 2);
+        assert_eq!(
+            core.enqueue_durability_frontier_write(1, 4096, oversized_len),
+            Err(WorkerError::InvalidWriteRange)
+        );
+        let mut short_len = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        short_len.set_len(512);
+        assert_eq!(
+            core.enqueue_durability_frontier_write(2, 4096, short_len),
+            Err(WorkerError::InvalidWriteRange)
+        );
+        let mut unaligned_offset = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        unaligned_offset.set_len(DIRECT_IO_ALIGNMENT);
+        assert_eq!(
+            core.enqueue_durability_frontier_write(3, 4097, unaligned_offset),
+            Err(WorkerError::InvalidWriteRange)
+        );
     }
 
     #[test]
@@ -7090,22 +7124,11 @@ mod tests {
             DropProbe::new_filled(4096, 0x5A, Arc::clone(&drops)),
         )
         .map_err(|e| anyhow!("enqueue frontier: {e:?}"))?;
-        let staged = core
+        let mut staged = core
             .stage_sqes(4)
             .map_err(|e| anyhow!("stage frontier: {e:?}"))?;
         assert_eq!(staged.len(), 1);
-        let StagedSqe::Durability(sub) = staged[0] else {
-            unreachable!();
-        };
-        let tag = WorkerSqeTag::frontier_write(31);
-        let sqe = io_uring::opcode::Write::new(
-            io_uring::types::Fixed(WAL_FD_INDEX),
-            sub.buffer_ptr,
-            sub.write_len as u32,
-        )
-        .offset(sub.file_offset)
-        .build()
-        .user_data(tag.encode().expect("encode tag"));
+        let (tag, sqe) = super::build_staged_sqe(staged.pop().expect("staged frontier"), None)?;
         // SAFETY: `core` owns the aligned buffer until `complete_durability_op` or `core` drop.
         unsafe {
             ring.submission()
@@ -7130,15 +7153,12 @@ mod tests {
         // Now submit Fsync (DATASYNC) through the same unified path.
         core.enqueue_durability_fsync(32)
             .map_err(|e| anyhow!("enqueue fsync: {e:?}"))?;
-        let staged = core
+        let mut staged = core
             .stage_sqes(4)
             .map_err(|e| anyhow!("stage fsync: {e:?}"))?;
         assert_eq!(staged.len(), 1);
-        let fsync_tag = WorkerSqeTag::fsync(32);
-        let fsync_sqe = io_uring::opcode::Fsync::new(io_uring::types::Fixed(WAL_FD_INDEX))
-            .flags(io_uring::types::FsyncFlags::DATASYNC)
-            .build()
-            .user_data(fsync_tag.encode().expect("encode fsync tag"));
+        let (fsync_tag, fsync_sqe) =
+            super::build_staged_sqe(staged.pop().expect("staged fsync"), None)?;
         // SAFETY: `WAL_FD_INDEX` is registered on `ring` and remains valid for the test's lifetime.
         unsafe {
             ring.submission()
@@ -7344,37 +7364,16 @@ mod tests {
             .map_err(|e| anyhow!("stage mixed SQEs: {e:?}"))?;
         assert_eq!(staged.len(), 2);
         let mut ring_staged = VecDeque::new();
+        let mut frontier_user_data = None;
+        let mut data_user_data = None;
         for item in staged {
-            let (tag, sqe) = match item {
-                StagedSqe::Durability(sub) => {
-                    assert_eq!(sub.kind, WorkerSqeKind::FrontierWrite);
-                    let tag = WorkerSqeTag {
-                        kind: sub.kind,
-                        token: sub.token,
-                    };
-                    let sqe = io_uring::opcode::Write::new(
-                        io_uring::types::Fixed(WAL_FD_INDEX),
-                        sub.buffer_ptr,
-                        sub.write_len as u32,
-                    )
-                    .offset(sub.file_offset)
-                    .build()
-                    .user_data(tag.encode().expect("encode frontier tag"));
-                    (tag, sqe)
-                }
-                StagedSqe::Data(sub) => {
-                    let tag = WorkerSqeTag::data(sub.request_id);
-                    let sqe = io_uring::opcode::Write::new(
-                        io_uring::types::Fixed(WAL_FD_INDEX),
-                        sub.buffer_ptr,
-                        sub.write_len as u32,
-                    )
-                    .offset(sub.file_offset)
-                    .build()
-                    .user_data(tag.encode().expect("encode data tag"));
-                    (tag, sqe)
-                }
-            };
+            let (tag, sqe) = super::build_staged_sqe(item, None)?;
+            let user_data = tag.encode().expect("encode tag");
+            match tag.kind {
+                WorkerSqeKind::FrontierWrite => frontier_user_data = Some(user_data),
+                WorkerSqeKind::Data => data_user_data = Some(user_data),
+                WorkerSqeKind::Fsync => unreachable!("unexpected fsync SQE"),
+            }
             // SAFETY: `core` owns both DirectBufs until `process_completions` drains their CQEs.
             unsafe {
                 ring.submission()
@@ -7393,6 +7392,20 @@ mod tests {
             cqes.extend(drain_completions(&mut ring));
         }
         assert_eq!(cqes.len(), 2);
+        let frontier_user_data = frontier_user_data.expect("frontier SQE staged");
+        let data_user_data = data_user_data.expect("data SQE staged");
+        assert_eq!(
+            cqes.iter()
+                .find(|(user_data, _)| *user_data == frontier_user_data)
+                .map(|(_, res)| *res),
+            Some(DIRECT_IO_ALIGNMENT as i32)
+        );
+        assert_eq!(
+            cqes.iter()
+                .find(|(user_data, _)| *user_data == data_user_data)
+                .map(|(_, res)| *res),
+            Some(DIRECT_IO_ALIGNMENT as i32)
+        );
         let io_event = sync_progress.begin_io_event();
         process_completions(
             cqes,
@@ -7415,19 +7428,13 @@ mod tests {
         // process_completions.
         core.enqueue_durability_fsync(42)
             .map_err(|e| anyhow!("enqueue fsync: {e:?}"))?;
-        let staged_fsync = core
+        let mut staged_fsync = core
             .stage_sqes(4)
             .map_err(|e| anyhow!("stage fsync: {e:?}"))?;
         assert_eq!(staged_fsync.len(), 1);
-        let StagedSqe::Durability(fsync_sub) = staged_fsync[0] else {
-            unreachable!();
-        };
-        assert_eq!(fsync_sub.kind, WorkerSqeKind::Fsync);
-        let fsync_tag = WorkerSqeTag::fsync(fsync_sub.token);
-        let fsync_sqe = io_uring::opcode::Fsync::new(io_uring::types::Fixed(WAL_FD_INDEX))
-            .flags(io_uring::types::FsyncFlags::DATASYNC)
-            .build()
-            .user_data(fsync_tag.encode().expect("encode fsync tag"));
+        let (fsync_tag, fsync_sqe) =
+            super::build_staged_sqe(staged_fsync.pop().expect("staged fsync"), None)?;
+        assert_eq!(fsync_tag.kind, WorkerSqeKind::Fsync);
         // SAFETY: `WAL_FD_INDEX` is registered on `ring` and remains valid for the test's lifetime.
         unsafe {
             ring.submission()
@@ -7441,6 +7448,11 @@ mod tests {
         ring.submit_and_wait(1)?;
         let fsync_cqes = drain_completions(&mut ring);
         assert_eq!(fsync_cqes.len(), 1);
+        assert_eq!(
+            fsync_cqes[0].0,
+            fsync_tag.encode().expect("encode fsync tag")
+        );
+        assert_eq!(fsync_cqes[0].1, 0);
         let fsync_io_event = sync_progress.begin_io_event();
         process_completions(
             fsync_cqes,
