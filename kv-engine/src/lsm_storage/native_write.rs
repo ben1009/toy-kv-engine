@@ -130,29 +130,24 @@ impl LsmStorageInner {
                     }
 
                     let mut preparation = Some(preparation);
-                    let mut admitted_commit: Option<AdmittedCommit> = None;
+                    let mut admitted = false;
                     let published = append_mvcc.write_v8_parallel_wal_only_staged(
                         &append_key,
                         &append_value,
                         &memtable,
                         None,
-                        |commit_ts| {
-                            admitted_commit = Some(AdmittedCommit {
-                                mvcc: Arc::clone(&append_mvcc),
-                                timestamp: commit_ts,
-                                finished: false,
-                            });
+                        |_commit_ts| {
+                            admitted = true;
                             // Release the V8 preparation permit immediately
                             // after ordered admission (Stage 2), before Stage 3
                             // encoding and io_uring DATA submission.
                             drop(preparation.take());
                         },
                     );
-                    let (_commit_ts, encoded_key, prefixed, ticket) = match published {
+                    let (commit_ts, encoded_key, prefixed, ticket) = match published {
                         Ok(published) => published,
                         Err(error) => {
-                            if admitted_commit.is_some() {
-                                drop(admitted_commit);
+                            if admitted {
                                 drop(lease);
                                 return NativeV8PointAttempt::FatalErr(error);
                             }
@@ -161,7 +156,14 @@ impl LsmStorageInner {
                             return NativeV8PointAttempt::RetryableOrErr(error, memtable);
                         }
                     };
-                    let commit = admitted_commit.expect("staged V8 write must admit commit");
+                    // Construct AdmittedCommit only after staged WAL submission
+                    // returns Ok; Stage 3 Err paths already retired the
+                    // reservation via record_wal_append_failure.
+                    let commit = AdmittedCommit {
+                        mvcc: Arc::clone(&append_mvcc),
+                        timestamp: commit_ts,
+                        finished: false,
+                    };
                     let data = LsmMvccInner::build_deferred_point_publish(
                         encoded_key,
                         prefixed,
@@ -2467,18 +2469,34 @@ mod tests {
         let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let rendezvous = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
         *mvcc.v8_point_stage1_hook.lock() = Some(Arc::new({
             let entered = Arc::clone(&entered);
             let active = Arc::clone(&active);
             let max_active = Arc::clone(&max_active);
-            let barrier = Arc::clone(&barrier);
+            let rendezvous = Arc::clone(&rendezvous);
             move || {
                 let current = active.fetch_add(1, Ordering::AcqRel) + 1;
                 max_active.fetch_max(current, Ordering::AcqRel);
                 let _guard = ActivePrepGuard(&active);
                 if entered.fetch_add(1, Ordering::AcqRel) < 2 {
-                    barrier.wait();
+                    let (arrived, cvar) = &*rendezvous;
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    let mut count = arrived.lock().unwrap();
+                    *count += 1;
+                    if *count >= 2 {
+                        cvar.notify_all();
+                    } else {
+                        while *count < 2 {
+                            let Some(remaining) =
+                                deadline.checked_duration_since(std::time::Instant::now())
+                            else {
+                                break;
+                            };
+                            let (next, _) = cvar.wait_timeout(count, remaining).unwrap();
+                            count = next;
+                        }
+                    }
                 }
             }
         }));
@@ -2543,7 +2561,17 @@ mod tests {
         let ts2 = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let p1_entered = Arc::new(tokio::sync::Notify::new());
         let p2_entered = Arc::new(tokio::sync::Notify::new());
+        struct Stage3ReleaseGuard(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl Drop for Stage3ReleaseGuard {
+            fn drop(&mut self) {
+                let (locked, cvar) = &*self.0;
+                *locked.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+        }
+
         let p1_release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let _p1_release_guard = Stage3ReleaseGuard(Arc::clone(&p1_release));
 
         *mvcc.v8_point_stage3_hook.lock() = Some(Arc::new({
             let calls = Arc::clone(&calls);
@@ -2557,9 +2585,16 @@ mod tests {
                     ts1.store(commit_ts, Ordering::Release);
                     p1_entered.notify_one();
                     let (locked, cvar) = &*p1_release;
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
                     let mut released = locked.lock().unwrap();
                     while !*released {
-                        released = cvar.wait(released).unwrap();
+                        let Some(remaining) =
+                            deadline.checked_duration_since(std::time::Instant::now())
+                        else {
+                            break;
+                        };
+                        let (next, _) = cvar.wait_timeout(released, remaining).unwrap();
+                        released = next;
                     }
                 }
                 1 => {
@@ -2795,6 +2830,10 @@ mod tests {
         );
         *mvcc.v8_point_stage3_hook.lock() = None;
 
+        assert!(
+            mvcc.ensure_publication_healthy().is_err(),
+            "MVCC publication must be poisoned after Stage 3 panic"
+        );
         let after_err = engine.put(b"after-panic", b"v");
         assert!(
             after_err.is_err(),
