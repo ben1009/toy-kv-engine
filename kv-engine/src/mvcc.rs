@@ -218,6 +218,8 @@ impl DeferredBatchPublish {
 type V8PointStage1Hook = Arc<dyn Fn() + Send + Sync>;
 #[cfg(test)]
 type V8PointStage3Hook = Arc<dyn Fn(u64) + Send + Sync>;
+#[cfg(test)]
+type V8PointStage3ErrorHook = Arc<dyn Fn(u64) -> Option<String> + Send + Sync>;
 
 pub(crate) struct LsmMvccInner {
     instance_id: u64,
@@ -268,6 +270,8 @@ pub(crate) struct LsmMvccInner {
     pub(crate) v8_point_stage1_hook: Mutex<Option<V8PointStage1Hook>>,
     #[cfg(test)]
     pub(crate) v8_point_stage3_hook: Mutex<Option<V8PointStage3Hook>>,
+    #[cfg(test)]
+    pub(crate) v8_point_stage3_error_hook: Mutex<Option<V8PointStage3ErrorHook>>,
 }
 
 struct PublicationState {
@@ -749,6 +753,8 @@ impl LsmMvccInner {
             v8_point_stage1_hook: Mutex::new(None),
             #[cfg(test)]
             v8_point_stage3_hook: Mutex::new(None),
+            #[cfg(test)]
+            v8_point_stage3_error_hook: Mutex::new(None),
         }
     }
 
@@ -1109,6 +1115,11 @@ impl LsmMvccInner {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn in_flight_count_for_test(&self) -> u64 {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
     fn finish_v8_frame_job(
         &self,
         memtable: &MemTable,
@@ -1116,6 +1127,15 @@ impl LsmMvccInner {
         frame_job: crate::wal::v8::leader::WalV8FrameJob<'_>,
         cpu_attribution_sampled: bool,
     ) -> anyhow::Result<Option<crate::wal::v8::leader::WalV8ProducerCpuPhases>> {
+        #[cfg(test)]
+        {
+            let hook = self.v8_point_stage3_error_hook.lock().clone();
+            if let Some(err_msg) = hook.and_then(|hook| hook(commit_ts)) {
+                self.record_wal_append_failure(memtable, commit_ts);
+                drop(frame_job);
+                return Err(anyhow::anyhow!(err_msg));
+            }
+        }
         match memtable.finish_v8_frame_job(frame_job, cpu_attribution_sampled) {
             Ok(phases) => Ok(phases),
             Err(error) => {

@@ -2843,6 +2843,56 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v8_native_async_point_put_stage3_error_retires_once_and_releases_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let _prep_guard = crate::mvcc::V8NativePrepPermitsTestGuard::set(4);
+        let Some(engine) = open_v8_pitr_engine(dir.path(), true).unwrap() else {
+            return;
+        };
+        let mvcc = Arc::clone(engine.inner.mvcc.as_ref().unwrap());
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *mvcc.v8_point_stage3_error_hook.lock() = Some(Arc::new({
+            let fired = Arc::clone(&fired);
+            move |_commit_ts| {
+                (!fired.swap(true, Ordering::AcqRel))
+                    .then(|| "injected stage3 frame error".to_string())
+            }
+        }));
+
+        let err = engine
+            .put_async(b"s3-err-k", b"s3-err-v")
+            .await
+            .expect_err("Stage 3 frame error must propagate");
+        assert!(
+            format!("{err:#}").contains("injected stage3 frame error"),
+            "unexpected error: {err:#}"
+        );
+        *mvcc.v8_point_stage3_error_hook.lock() = None;
+
+        assert_eq!(
+            mvcc.in_flight_count_for_test(),
+            0,
+            "failed Stage 3 commit must retire once without in_flight underflow"
+        );
+        assert!(
+            mvcc.ensure_publication_healthy().is_ok(),
+            "Stage 3 non-recovery Err must not poison MVCC publication"
+        );
+        assert_eq!(
+            mvcc.v8_native_preparation_available_permits(),
+            4,
+            "preparation permit must be released after Stage 2"
+        );
+        assert!(
+            engine.inner.active_memtable_lock.try_write().is_some(),
+            "memtable lease must be released on Stage 3 error"
+        );
+        drop(engine);
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v8_native_async_point_put_mixed_sync_and_async_writers_preserve_order_and_recovery() {
         let dir = tempfile::tempdir().unwrap();
