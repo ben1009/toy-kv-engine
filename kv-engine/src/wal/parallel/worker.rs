@@ -1446,6 +1446,10 @@ struct WorkerCompletionConfig<B: WorkerBuffer> {
 }
 
 impl WorkerCompletionSender {
+    fn is_embedded_durability(&self) -> bool {
+        matches!(self, Self::EmbeddedDurability { .. })
+    }
+
     fn supports_completion_timeline(&self) -> bool {
         matches!(self, Self::Relay(_))
     }
@@ -1581,7 +1585,15 @@ impl Drop for WorkerCompletionExitGuard {
         if !self.failure_reported
             && let Some(handle) = &self.failure_handle
         {
-            handle.worker_failed_after_cleanup();
+            if self
+                ._completion_sender_keepalive
+                .as_ref()
+                .is_some_and(WorkerCompletionSender::is_embedded_durability)
+            {
+                handle.embedded_worker_failed_after_cleanup();
+            } else {
+                handle.worker_failed_after_cleanup();
+            }
         }
     }
 }
@@ -2734,6 +2746,7 @@ enum WorkerCommand<B = DirectBuf> {
         cursor: WorkerRebaseCursor,
         reply: Sender<std::result::Result<u64, String>>,
     },
+    Wake,
     Shutdown(Sender<Result<(), String>>),
 }
 
@@ -3277,6 +3290,7 @@ impl<B: WorkerBuffer> IoWorker<B> {
                     .send(Ok(()))
                     .map_err(|_| anyhow!("WAL worker startup receiver was dropped"))?;
 
+                let embedded_durability = completion_sender.is_embedded_durability();
                 let result = run_worker(
                     &mut ring,
                     buffer_pool,
@@ -3293,7 +3307,11 @@ impl<B: WorkerBuffer> IoWorker<B> {
                     Ok(()) => exit_guard.complete(),
                     Err(_) => {
                         if let Some(handle) = &worker_failure_handle {
-                            handle.worker_failed_after_cleanup();
+                            if embedded_durability {
+                                handle.embedded_worker_failed_after_cleanup();
+                            } else {
+                                handle.worker_failed_after_cleanup();
+                            }
                             exit_guard.failure_reported();
                         }
                     }
@@ -3381,6 +3399,15 @@ impl<B: WorkerBuffer> IoWorker<B> {
     #[cfg(test)]
     pub(crate) fn close_group_admission_for_test(&self) {
         close_group_admission(&self.slots);
+    }
+
+    pub(crate) fn wake_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let commands = self.commands.clone();
+        let wake = Arc::clone(&self.wake);
+        Arc::new(move || {
+            let _ = commands.send(WorkerCommand::Wake);
+            let _ = wake.signal_if_waiting();
+        })
     }
 
     pub(crate) fn close(mut self) -> Result<()> {
@@ -3669,6 +3696,7 @@ fn run_worker<B: WorkerBuffer>(
                 WorkerCommand::Rebase { reply, .. } => {
                     let _ = reply.send(Err(reason.clone()));
                 }
+                WorkerCommand::Wake => {}
                 WorkerCommand::Shutdown(reply) => {
                     let _ = reply.send(Err(reason.clone()));
                 }
@@ -3736,6 +3764,7 @@ fn run_worker_loop<B: WorkerBuffer>(
                             *stopping,
                         ));
                     }
+                    Ok(WorkerCommand::Wake) => {}
                     Ok(WorkerCommand::Shutdown(reply)) => {
                         *shutdown_reply = Some(reply);
                         *stopping = true;
@@ -3900,6 +3929,7 @@ fn run_worker_loop<B: WorkerBuffer>(
                         *stopping,
                     ));
                 }
+                Ok(WorkerCommand::Wake) => {}
                 Ok(WorkerCommand::Shutdown(reply)) => {
                     *shutdown_reply = Some(reply);
                     *stopping = true;

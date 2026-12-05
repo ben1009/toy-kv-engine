@@ -282,6 +282,8 @@ pub(crate) struct WalV8ParallelWriter {
     before_driver_sync: WalV8DriverTestHook,
     #[cfg(test)]
     after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
     frontier_file: File,
     sync_file: File,
     header: WalV8Header,
@@ -6878,6 +6880,7 @@ impl WalV8ParallelIo {
                                 direct_completion_handle,
                                 move |progress| factory(progress, offsets, ready_cv),
                             )?;
+                            coordinator.set_embedded_worker_wake(worker.wake_handle());
                             (worker, None)
                         } else if direct_completion_enabled {
                             // Each queued group covers at least one distinct admitted ticket.
@@ -9475,6 +9478,14 @@ impl Drop for WalV8DurabilityStateMachine {
     }
 }
 
+fn coalesce_budget_from_last_sync(last_sync_latency: Option<Duration>) -> Duration {
+    match last_sync_latency {
+        None => Duration::ZERO,
+        Some(latency) if latency >= Duration::from_micros(100) => Duration::from_micros(400),
+        Some(_) => Duration::from_micros(100),
+    }
+}
+
 struct WalV8WorkerDurabilityConfig {
     coordinator: WalV8ParallelCoordinator,
     pending_frontier_offsets: Arc<crossbeam_queue::SegQueue<u64>>,
@@ -9489,10 +9500,11 @@ struct WalV8WorkerDurabilityConfig {
     physical_header_digest: [u8; 32],
     initial_prefix_digest: digest::WalV8Digest,
     max_file_size: u64,
-    coalesce_budget: Duration,
     coalesce_policy: WalV8CoalesceTargetPolicy,
     #[cfg(test)]
     after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
 }
 
 fn try_check_extent_prepared_and_consume_credit_with(
@@ -9589,10 +9601,13 @@ struct WalV8WorkerDurabilityHandler {
     physical_header_digest: [u8; 32],
     initial_prefix_digest: digest::WalV8Digest,
     max_file_size: u64,
-    coalesce_budget: Duration,
+    fsync_started: Option<Instant>,
+    last_sync_latency: Option<Duration>,
     coalesce_policy: WalV8CoalesceTargetPolicy,
     #[cfg(test)]
     after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
     data_completion_deferred_count: usize,
 }
@@ -9614,11 +9629,14 @@ impl WalV8WorkerDurabilityHandler {
             physical_header_digest: config.physical_header_digest,
             initial_prefix_digest: config.initial_prefix_digest,
             max_file_size: config.max_file_size,
-            coalesce_budget: config.coalesce_budget,
+            fsync_started: None,
+            last_sync_latency: None,
             coalesce_policy: config.coalesce_policy,
             #[cfg(test)]
             after_publish_before_frontier_update_hook: config
                 .after_publish_before_frontier_update_hook,
+            #[cfg(test)]
+            on_data_completion_deferred_hook: config.on_data_completion_deferred_hook,
             #[cfg(test)]
             data_completion_deferred_count: 0,
         }
@@ -9646,6 +9664,9 @@ impl WalV8WorkerDurabilityHandler {
                 #[cfg(test)]
                 {
                     self.data_completion_deferred_count += 1;
+                    if let Some(hook) = self.on_data_completion_deferred_hook.lock().take() {
+                        hook();
+                    }
                 }
                 self.state_machine
                     .set_coordinator_retry_after(now + Duration::from_micros(200));
@@ -9666,6 +9687,10 @@ impl WalV8WorkerDurabilityHandler {
         let frontier = Arc::clone(&self.frontier);
         #[cfg(test)]
         let after_publish_hook = Arc::clone(&self.after_publish_before_frontier_update_hook);
+        let sync_latency = self.fsync_started.take().map(|started| started.elapsed());
+        if let Some(latency) = sync_latency {
+            self.last_sync_latency = Some(latency);
+        }
         let result = self.state_machine.finish_publish(|mut cycle| {
             // Hold `frontier.lock()` across the entire publication cycle so
             // `sync()` / `close_segment_driver()` barriers and readers never
@@ -9698,6 +9723,9 @@ impl WalV8WorkerDurabilityHandler {
             previous.frontier = cycle.frontier;
             previous.offset = cycle.reservation.frame_offset;
             previous.digest = cycle.frontier_digest;
+            if let Some(latency) = sync_latency {
+                previous.last_sync_latency = Some(latency);
+            }
             cycle.cycle_guard.complete();
             drop(previous);
             coordinator.wake_segment_driver_waiters();
@@ -9728,6 +9756,9 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         if self.state_machine.is_ready_to_publish() {
             self.finish_publish()?;
         }
+        if matches!(next_op, DurabilityNextOp::EnqueueFsync { .. }) {
+            self.fsync_started = Some(Instant::now());
+        }
         Ok(map_durability_next_op(next_op))
     }
 
@@ -9746,6 +9777,10 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
     }
 
     fn poll_durability(&mut self, now: Instant) -> Result<DurabilityNextOp<WalV8DataBuffer>> {
+        if self.state_machine.coordinator.is_poisoned() {
+            self.poison_and_wake();
+            return Ok(DurabilityNextOp::None);
+        }
         self.try_flush_pending_data_completions(now)?;
         if self.state_machine.is_ready_to_publish() {
             self.finish_publish()?;
@@ -9760,9 +9795,10 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         let physical_header_digest = self.physical_header_digest;
         let initial_prefix_digest = self.initial_prefix_digest;
         let max_file_size = self.max_file_size;
+        let coalesce_budget = coalesce_budget_from_last_sync(self.last_sync_latency);
         let result = self.state_machine.poll_schedule(
             now,
-            self.coalesce_budget,
+            coalesce_budget,
             self.coalesce_policy,
             |first_ticket, ready, now| {
                 let previous = frontier.lock();
@@ -9803,7 +9839,12 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             },
         );
         match result {
-            Ok(next_op) => Ok(map_durability_next_op(next_op)),
+            Ok(next_op) => {
+                if self.state_machine.is_poisoned() {
+                    self.state_machine.coordinator.wake_segment_driver_waiters();
+                }
+                Ok(map_durability_next_op(next_op))
+            }
             Err(error) => {
                 self.poison_and_wake();
                 Err(error)
@@ -10732,6 +10773,8 @@ impl WalV8LeaderWriter {
         #[cfg(test)]
         let after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook> =
             Arc::new(Mutex::new(None));
+        #[cfg(test)]
+        let on_data_completion_deferred_hook: Arc<WalV8DriverTestHook> = Arc::new(Mutex::new(None));
         let worker_durability_enabled = requested.worker_durability_enabled;
         let worker_durability_factory: Option<WalV8WorkerDurabilityFactory> =
             if worker_durability_enabled {
@@ -10747,6 +10790,10 @@ impl WalV8LeaderWriter {
                     effective_config.direct_completion_enabled
                         && self.coordinator.progress_ring_enabled(),
                     "v8 embedded worker durability requires Cursor progress mode and direct completion"
+                );
+                ensure!(
+                    requested.frontier_mode == WalV8FrontierWriteMode::Direct,
+                    "v8 embedded worker durability requires Direct FRONTIER mode"
                 );
                 let preallocator_ok = extent_preallocator
                     .as_ref()
@@ -10775,6 +10822,8 @@ impl WalV8LeaderWriter {
                 #[cfg(test)]
                 let after_publish_hook_for_handler =
                     Arc::clone(&after_publish_before_frontier_update_hook);
+                #[cfg(test)]
+                let on_deferred_hook_for_handler = Arc::clone(&on_data_completion_deferred_hook);
                 Some(Box::new(
                     move |progress, pending_frontier_offsets, frames_ready| {
                         Box::new(WalV8WorkerDurabilityHandler::new(
@@ -10792,11 +10841,12 @@ impl WalV8LeaderWriter {
                                 physical_header_digest,
                                 initial_prefix_digest,
                                 max_file_size,
-                                coalesce_budget: Duration::from_micros(100),
                                 coalesce_policy: coalesce_ready_target,
                                 #[cfg(test)]
                                 after_publish_before_frontier_update_hook:
                                     after_publish_hook_for_handler,
+                                #[cfg(test)]
+                                on_data_completion_deferred_hook: on_deferred_hook_for_handler,
                             },
                         ))
                     },
@@ -10841,6 +10891,8 @@ impl WalV8LeaderWriter {
             before_driver_sync: Mutex::new(None),
             #[cfg(test)]
             after_publish_before_frontier_update_hook,
+            #[cfg(test)]
+            on_data_completion_deferred_hook,
             frontier_file,
             sync_file: self.sync_file,
             header: self.header,
@@ -28666,6 +28718,10 @@ mod tests {
         // to the Worker; Worker must defer completion application without deadlocking.
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (deferred_tx, deferred_rx) = std::sync::mpsc::channel();
+        *owner.on_data_completion_deferred_hook.lock() = Some(Box::new(move || {
+            let _ = deferred_tx.send(());
+        }));
         let coordinator = owner.coordinator.clone();
         let holder = thread::spawn(move || -> Result<()> {
             coordinator.with_allocation_tail(|_| {
@@ -28679,7 +28735,9 @@ mod tests {
             .context("lock holder did not enter with_allocation_tail")?;
 
         job.finish()?;
-        thread::sleep(Duration::from_millis(20));
+        deferred_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("worker did not defer DATA completion while coordinator lock was held")?;
         let _ = release_tx.send(());
         holder.join().expect("lock holder joins")?;
 
@@ -28731,10 +28789,11 @@ mod tests {
                 physical_header_digest: writer2.physical_header_digest,
                 initial_prefix_digest: writer2.initial_prefix_digest,
                 max_file_size: writer2.max_file_size,
-                coalesce_budget: Duration::ZERO,
                 coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
                 #[cfg(test)]
                 after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+                #[cfg(test)]
+                on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
             });
 
             handler.on_data_group_finished(&GroupWriteResult {
@@ -28844,29 +28903,53 @@ mod tests {
             let _ = sync_tx.send(owner_sync.wait_durable(t1));
         });
 
-        let owner_async = Arc::clone(&owner);
-        let (async_tx, async_rx) = std::sync::mpsc::channel();
-        let async_waiter = thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
-            let _ = async_tx.send(rt.block_on(owner_async.wait_durable_async(t1)));
-        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while owner.coordinator.registered_durability_followers_for_test() == 0 {
+            assert!(
+                Instant::now() < wait_deadline,
+                "sync waiter did not register before poison"
+            );
+            thread::yield_now();
+        }
 
-        // Drop job0 unfinished -> poisons coordinator and wakes all waiters.
+        struct SignalWake(std::sync::mpsc::Sender<()>);
+        impl std::task::Wake for SignalWake {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let waker = std::task::Waker::from(Arc::new(SignalWake(wake_tx)));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut async_fut = std::pin::pin!(owner.wait_durable_async(t1));
+        assert!(
+            async_fut.as_mut().poll(&mut cx).is_pending(),
+            "async waiter should park as Pending before poison"
+        );
+        assert_eq!(
+            owner
+                .coordinator
+                .registered_async_durability_waiters_for_test(),
+            1
+        );
+
+        // Drop job0 unfinished -> poisons coordinator and wakes all waiters without another
+        // DATA submission.
         drop(job0);
 
         let sync_res = sync_rx
             .recv_timeout(Duration::from_secs(2))
             .context("sync waiter hung on poison")?;
-        let async_res = async_rx
+        wake_rx
             .recv_timeout(Duration::from_secs(2))
-            .context("async waiter hung on poison")?;
+            .context("async waiter did not receive wake on poison")?;
+        let async_res = match async_fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(res) => res,
+            std::task::Poll::Pending => anyhow::bail!("async waiter remained Pending after wake"),
+        };
         assert!(sync_res.is_err());
         assert!(async_res.is_err());
         sync_waiter.join().expect("sync waiter joins");
-        async_waiter.join().expect("async waiter joins");
         assert!(owner.close_segment_driver().is_err());
         Ok(())
     }
@@ -28959,7 +29042,36 @@ mod tests {
             assert!(err.to_string().contains("non-blocking extent preparation"));
         }
 
+        // 6. Buffered FRONTIER mode rejected.
+        {
+            let path = dir.path().join("u2-2c-buffered-frontier.wal");
+            let installed = install_empty(&path, header())?;
+            let mut cfg = WalV8RequestedConfig::candidate();
+            cfg.frontier_mode = WalV8FrontierWriteMode::Buffered;
+            let err = open_parallel_with_worker_durability(&path, &installed, cfg)
+                .err()
+                .context("Buffered FRONTIER mode must be rejected")?;
+            assert!(err.to_string().contains("Direct FRONTIER mode"));
+        }
+
         Ok(())
+    }
+
+    #[test]
+    fn u2_2c_coalesce_budget_from_last_sync_matches_policy() {
+        assert_eq!(coalesce_budget_from_last_sync(None), Duration::ZERO);
+        assert_eq!(
+            coalesce_budget_from_last_sync(Some(Duration::from_micros(50))),
+            Duration::from_micros(100)
+        );
+        assert_eq!(
+            coalesce_budget_from_last_sync(Some(Duration::from_micros(100))),
+            Duration::from_micros(400)
+        );
+        assert_eq!(
+            coalesce_budget_from_last_sync(Some(Duration::from_micros(500))),
+            Duration::from_micros(400)
+        );
     }
 
     #[test]
@@ -29181,10 +29293,11 @@ mod tests {
                 physical_header_digest: writer.physical_header_digest,
                 initial_prefix_digest: writer.initial_prefix_digest,
                 max_file_size: writer.max_file_size,
-                coalesce_budget: Duration::ZERO,
                 coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
                 #[cfg(test)]
                 after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+                #[cfg(test)]
+                on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
             });
 
             let DurabilityNextOp::EnqueueFrontierWrite {

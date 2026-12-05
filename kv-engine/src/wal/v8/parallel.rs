@@ -144,15 +144,28 @@ impl WalV8WorkerCompletionHandle {
     pub(crate) fn worker_failed_after_cleanup(&self) {
         self.coordinator.poison();
     }
+
+    /// Embedded durability owns deferred async wake dispatch, so a worker
+    /// failure before any DATA completion must also flush `segment_driver_wakes`.
+    pub(crate) fn embedded_worker_failed_after_cleanup(&self) {
+        self.coordinator.poison();
+        self.coordinator.wake_segment_driver_waiters_if_enabled();
+    }
 }
 
 /// Releases the coordinator mutex before waking futures extracted by durability
 /// publication or poison. Closing admission alone leaves uncovered waiters queued.
-struct DurabilityStateGuard<'a>(Option<MutexGuard<'a, CoordinatorState>>);
+struct DurabilityStateGuard<'a> {
+    state: Option<MutexGuard<'a, CoordinatorState>>,
+    post_drop_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 impl<'a> DurabilityStateGuard<'a> {
     fn new(state: MutexGuard<'a, CoordinatorState>) -> Self {
-        Self(Some(state))
+        Self {
+            state: Some(state),
+            post_drop_wake: None,
+        }
     }
 }
 
@@ -160,41 +173,43 @@ impl<'a> Deref for DurabilityStateGuard<'a> {
     type Target = MutexGuard<'a, CoordinatorState>;
 
     fn deref(&self) -> &Self::Target {
-        self.0.as_ref().unwrap()
+        self.state.as_ref().unwrap()
     }
 }
 
 impl DerefMut for DurabilityStateGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0.as_mut().unwrap()
+        self.state.as_mut().unwrap()
     }
 }
 
 impl Drop for DurabilityStateGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.take().unwrap();
-        if state.async_waiters.is_empty() {
-            return;
-        }
+        let mut state = self.state.take().unwrap();
         let mut waking = Vec::new();
-        if state.poisoned {
-            waking.extend(std::mem::take(&mut state.async_waiters).into_values());
-        } else {
-            let durable_end = state.durable_ticket_end;
-            while state
-                .async_waiters
-                .first_key_value()
-                .is_some_and(|((end, _), _)| *end <= durable_end)
-            {
-                waking.push(state.async_waiters.pop_first().unwrap().1);
+        if !state.async_waiters.is_empty() {
+            if state.poisoned {
+                waking.extend(std::mem::take(&mut state.async_waiters).into_values());
+            } else {
+                let durable_end = state.durable_ticket_end;
+                while state
+                    .async_waiters
+                    .first_key_value()
+                    .is_some_and(|((end, _), _)| *end <= durable_end)
+                {
+                    waking.push(state.async_waiters.pop_first().unwrap().1);
+                }
             }
-        }
-        if let Some(deferred) = &mut state.segment_driver_wakes {
-            deferred.append(&mut waking);
+            if let Some(deferred) = &mut state.segment_driver_wakes {
+                deferred.append(&mut waking);
+            }
         }
         drop(state);
         for waker in waking {
             waker.wake();
+        }
+        if let Some(wake) = self.post_drop_wake.take() {
+            wake();
         }
     }
 }
@@ -323,6 +338,7 @@ struct CoordinatorInner {
     progress_ring: Option<TicketProgressRing>,
     progress_token_sender: Option<Sender<()>>,
     progress_token_receiver: Mutex<Option<Receiver<()>>>,
+    embedded_worker_wake: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(feature = "bench")]
     progress_token_attempts: AtomicU64,
     #[cfg(feature = "bench")]
@@ -1530,6 +1546,7 @@ impl WalV8ParallelCoordinator {
                 progress_ring,
                 progress_token_sender,
                 progress_token_receiver: Mutex::new(progress_token_receiver),
+                embedded_worker_wake: std::sync::OnceLock::new(),
                 #[cfg(feature = "bench")]
                 progress_token_attempts: AtomicU64::new(0),
                 #[cfg(feature = "bench")]
@@ -3347,6 +3364,13 @@ impl WalV8ParallelCoordinator {
         self.inner.state.lock().segment_driver_wakes = Some(Vec::new());
     }
 
+    pub(crate) fn set_embedded_worker_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.inner.embedded_worker_wake.set(Arc::clone(&wake));
+        if self.is_poisoned() {
+            wake();
+        }
+    }
+
     /// Wait for new admitted work or graceful shutdown. The same state lock
     /// protects the ticket bound and the predicate used by the idle driver.
     pub(crate) fn segment_driver_work(&self) -> Result<Option<u64>> {
@@ -3375,6 +3399,24 @@ impl WalV8ParallelCoordinator {
                 .as_mut()
                 .expect("segment driver must own async wake dispatch"),
         );
+        for waker in waking {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake())).is_err() {
+                log::error!("v8 segment durability waiter panicked during wake");
+            }
+        }
+    }
+
+    pub(crate) fn wake_segment_driver_waiters_if_enabled(&self) {
+        let Some(waking) = self
+            .inner
+            .state
+            .lock()
+            .segment_driver_wakes
+            .as_mut()
+            .map(std::mem::take)
+        else {
+            return;
+        };
         for waker in waking {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake())).is_err() {
                 log::error!("v8 segment durability waiter panicked during wake");
@@ -4896,6 +4938,9 @@ fn poison_locked(inner: &CoordinatorInner, state: &mut DurabilityStateGuard<'_>)
         signal_change(inner, state);
         signal_durability_progress(inner, state);
         notify_terminal_followers(inner, state, true);
+        if let Some(wake) = inner.embedded_worker_wake.get() {
+            state.post_drop_wake = Some(Arc::clone(wake));
+        }
     }
 }
 
