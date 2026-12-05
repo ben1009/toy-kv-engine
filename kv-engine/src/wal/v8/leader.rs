@@ -63,9 +63,9 @@ use crate::wal::{
 use crate::wal::parallel_worker::DirectGroupWriteCompletion;
 
 #[cfg(feature = "bench")]
-use super::parallel::WalV8ProgressAdvanceTiming;
-#[cfg(feature = "bench")]
-use super::parallel::{WalV8ReadyPrefix, WalV8TicketProgress};
+use super::parallel::{
+    WalV8DurabilityPublishMetrics, WalV8ProgressAdvanceTiming, WalV8TicketProgress,
+};
 
 use super::{
     WAL_V8_HEADER_LEN,
@@ -77,9 +77,10 @@ use super::{
     install::WalV8InstalledRecovery,
     parallel::{
         MAX_PARALLEL_INFLIGHT_TICKETS, WalV8CompletedGroupEvent, WalV8DurabilityDriver,
-        WalV8FrontierReadySnapshot, WalV8ParallelAdmissionGuard, WalV8ParallelConfig,
-        WalV8ParallelCoordinator, WalV8PreparationReservation, WalV8ProgressMode,
-        WalV8ProgressTokenWait, consume_progress_token_before_scan, wait_for_progress_token,
+        WalV8FrontierReadySnapshot, WalV8FrontierReservation, WalV8ParallelAdmissionGuard,
+        WalV8ParallelConfig, WalV8ParallelCoordinator, WalV8PreparationReservation,
+        WalV8ProgressMode, WalV8ProgressTokenWait, WalV8ReadyPrefix,
+        consume_progress_token_before_scan, wait_for_progress_token,
     },
     prepare::{
         AdmittedWalV8Batch, EncodedWalV8Batch, PreparedWalV8Batch, WalV8AdmissionPlan,
@@ -8354,6 +8355,66 @@ impl Drop for WalV8FrontierCycleGuard {
     }
 }
 
+/// Owns all per-cycle state and guards for one V8 FRONTIER write, fsync, and
+/// durable-prefix publication cycle.
+struct PendingDurabilityCycle {
+    reservation: WalV8FrontierReservation,
+    first_ticket: u64,
+    ticket_end: u64,
+    frontier: WalV8Frontier,
+    frontier_buffer: DirectBuf,
+    frontier_digest: [u8; 32],
+    cycle_guard: WalV8FrontierCycleGuard,
+    #[cfg(feature = "bench")]
+    preparation_wall_ns: u64,
+    #[cfg(feature = "bench")]
+    preparation_cpu_ns: u64,
+}
+
+struct FrontierWriteOutcome {
+    #[cfg(feature = "bench")]
+    phase_wall_ns: u64,
+    #[cfg(feature = "bench")]
+    phase_cpu_ns: u64,
+    #[cfg(feature = "bench")]
+    frontier_write_started: Option<Instant>,
+    #[cfg(feature = "bench")]
+    frontier_write_ns: Option<u64>,
+}
+
+struct FrontierSyncOutcome {
+    #[cfg(feature = "bench")]
+    phase_wall_ns: u64,
+    #[cfg(feature = "bench")]
+    phase_cpu_ns: u64,
+}
+
+struct DurabilityPublishOutcome {
+    #[cfg(feature = "bench")]
+    resource_retire_before_publish: WalV8RetirementObservation,
+    #[cfg(feature = "bench")]
+    resource_retire_after_publish: WalV8RetirementObservation,
+    #[cfg(feature = "bench")]
+    publish_metrics: Option<WalV8DurabilityPublishMetrics>,
+    #[cfg(feature = "bench")]
+    advance_sequence: Option<u64>,
+}
+
+#[cfg(feature = "bench")]
+type FrontierObservationTuple = (
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    Option<WalV8TicketProgress>,
+    u64,
+    Option<WalV8TicketProgress>,
+);
+
+#[cfg(feature = "bench")]
+type CoalescingObservationTuple = (u64, bool, u64, u64, u64, u64, u64, u64);
+
 struct ProducerCompletion {
     assignment: WalV8BatchAssignment,
     digest_ready: WalV8DigestReady,
@@ -10919,293 +10980,72 @@ impl WalV8ParallelWriter {
             }
 
             let first_ticket = snapshot.durable_ticket_end;
-            let frontier_ticket_end = first_ticket
-                .checked_add(u64::try_from(ready.len())?)
-                .context("v8 Parallel frontier ticket end overflows")?;
-            let last = ready
-                .tail()
-                .context("v8 Parallel ready prefix unexpectedly empty")?;
-            let last_data_end = last
-                .first_data_offset
-                .checked_add(u64::try_from(last.frame_buffer_bytes)?)
-                .context("v8 Parallel durable DATA end overflows")?;
-            let previous_frontier_end = previous
-                .offset
-                .checked_add(FRAME_LEN_U64)
-                .context("v8 previous FRONTIER end overflows")?;
+            let cycle = self.prepare_durability_cycle(
+                &previous,
+                first_ticket,
+                &ready,
+                is_solo,
+                #[cfg(feature = "bench")]
+                phase_sample_id,
+            )?;
+            let frontier_ticket_end = cycle.ticket_end;
+            let write_outcome = self.write_frontier(
+                &cycle,
+                &ready,
+                #[cfg(feature = "bench")]
+                profile.as_ref(),
+                #[cfg(feature = "bench")]
+                phase_sample_id,
+            )?;
+            let sync_outcome = self.sync_frontier(
+                &cycle,
+                &mut previous,
+                &ready,
+                &write_outcome,
+                #[cfg(feature = "bench")]
+                profile.as_ref(),
+                #[cfg(feature = "bench")]
+                phase_sample_id,
+                #[cfg(feature = "bench")]
+                diagnostics_enabled,
+                #[cfg(feature = "bench")]
+                frontier_observation,
+                #[cfg(feature = "bench")]
+                coalescing_observation,
+            )?;
             #[cfg(feature = "bench")]
-            let preparation_started = phase_sample_id.map(|_| Instant::now());
+            let (preparation_wall_ns, preparation_cpu_ns) =
+                (cycle.preparation_wall_ns, cycle.preparation_cpu_ns);
             #[cfg(feature = "bench")]
-            let preparation_cpu_started = phase_sample_id.map(|_| digest::thread_cpu_time_ns());
-            let reservation = self
-                .coordinator
-                .reserve_frontier_with(frontier_ticket_end, |reservation| {
-                    self.io.register_frontier_offset(reservation.frame_offset)
-                })?;
-            let mut cycle_guard = WalV8FrontierCycleGuard::new(&self.coordinator);
-            let durable_end = last_data_end.max(previous_frontier_end);
-            ensure!(
-                previous_frontier_end <= durable_end
-                    && durable_end <= reservation.frame_offset
-                    && reservation.frame_offset + FRAME_LEN_U64 <= self.max_file_size,
-                "v8 Parallel FRONTIER physical boundaries are invalid"
+            let (phase_frontier_write_wall_ns, phase_frontier_write_cpu_ns) =
+                (write_outcome.phase_wall_ns, write_outcome.phase_cpu_ns);
+            #[cfg(feature = "bench")]
+            let (phase_fdatasync_wall_ns, phase_fdatasync_cpu_ns) =
+                (sync_outcome.phase_wall_ns, sync_outcome.phase_cpu_ns);
+            let publish_outcome = self.publish_durability_cycle(
+                cycle,
+                &mut previous,
+                #[cfg(feature = "bench")]
+                profile.as_ref(),
+                #[cfg(feature = "bench")]
+                driver_attempt_sequence,
+                #[cfg(feature = "bench")]
+                phase_sample_id,
+            )?;
+            #[cfg(not(feature = "bench"))]
+            let _ = (&write_outcome, &sync_outcome, &publish_outcome);
+            #[cfg(feature = "bench")]
+            let (
+                advance_sequence,
+                publish_metrics,
+                resource_retire_before_publish,
+                resource_retire_after_publish,
+            ) = (
+                publish_outcome.advance_sequence,
+                publish_outcome.publish_metrics,
+                publish_outcome.resource_retire_before_publish,
+                publish_outcome.resource_retire_after_publish,
             );
-            let frontier_end = reservation
-                .frame_offset
-                .checked_add(FRAME_LEN_U64)
-                .context("v8 Parallel FRONTIER extent end overflows")?;
-            if is_solo
-                && last.frame_buffer_bytes == WAL_V8_FRAME_LEN
-                && let Some(preallocator) = &self.io.extent_preallocator
-            {
-                preallocator
-                    .register_solo_point_frontier(reservation.frame_offset, frontier_end)?;
-            }
-            self.io.ensure_extent_prepared_through(frontier_end)?;
-            self.io
-                .consume_extent_source_credit(reservation.frame_offset, frontier_end)?;
-            let frontier = WalV8Frontier {
-                generation: previous
-                    .frontier
-                    .generation
-                    .checked_add(1)
-                    .context("v8 FRONTIER generation overflows")?,
-                ticket_end: frontier_ticket_end,
-                durable_end,
-                last_commit_ts: last.commit_ts,
-                prefix_digest: reservation.prefix_digest,
-                previous_frontier_offset: previous.offset,
-                previous_frontier_digest: previous.digest,
-            };
-            let frontier_frame = encode_frontier_successor(
-                frontier,
-                previous.frontier,
-                previous.offset,
-                &previous.digest,
-                reservation.frame_offset,
-                self.physical_header_digest,
-                self.initial_prefix_digest,
-            )?;
-            let frontier_digest = frame_record_digest(&frontier_frame)?;
-            let mut frontier_buffer = DirectBuf::new(WAL_V8_FRAME_LEN);
-            frontier_buffer.as_mut_slice()[..WAL_V8_FRAME_LEN].copy_from_slice(&frontier_frame);
-            frontier_buffer.set_len(WAL_V8_FRAME_LEN);
-            #[cfg(feature = "bench")]
-            let preparation_wall_ns = preparation_started
-                .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
-                .unwrap_or_default();
-            #[cfg(feature = "bench")]
-            let preparation_cpu_ns = preparation_cpu_started
-                .map(|started| digest::thread_cpu_time_ns().saturating_sub(started))
-                .unwrap_or_default();
-            #[cfg(feature = "bench")]
-            let frontier_write_started = profile.as_ref().map(|_| Instant::now());
-            #[cfg(feature = "bench")]
-            let phase_frontier_write_started = phase_sample_id.map(|_| Instant::now());
-            #[cfg(feature = "bench")]
-            let phase_frontier_write_cpu_started =
-                phase_sample_id.map(|_| digest::thread_cpu_time_ns());
-            #[cfg(test)]
-            if self
-                .io
-                .frontier_write_fail_once
-                .swap(false, Ordering::AcqRel)
-            {
-                return Err(anyhow::anyhow!("injected v8 FRONTIER write failure"));
-            }
-            write_aligned_once(
-                &self.frontier_file,
-                frontier_buffer.initialized_slice(0, WAL_V8_FRAME_LEN),
-                reservation.frame_offset,
-            )
-            .context("write v8 Parallel FRONTIER")?;
-            #[cfg(feature = "bench")]
-            let phase_frontier_write_wall_ns = phase_frontier_write_started
-                .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
-                .unwrap_or_default();
-            #[cfg(feature = "bench")]
-            let phase_frontier_write_cpu_ns = phase_frontier_write_cpu_started
-                .map(|started| digest::thread_cpu_time_ns().saturating_sub(started))
-                .unwrap_or_default();
-            #[cfg(feature = "chaos-testing")]
-            crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_frontier_write");
-            #[cfg(feature = "bench")]
-            let frontier_write_ns = if let (Some(profile), Some(started)) =
-                (&profile, frontier_write_started)
-            {
-                let data_bytes = ready.data_bytes();
-                let groups = ready.len() as u64;
-                let frontier_write_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                profile.record_wal_commit_group(groups, data_bytes);
-                profile.record_wal_frontier_write(WAL_V8_FRAME_LEN as u64, frontier_write_ns);
-                Some(frontier_write_ns)
-            } else {
-                None
-            };
-            let sync_started = Instant::now();
-            #[cfg(feature = "bench")]
-            let phase_sync_cpu_started = phase_sample_id.map(|_| digest::thread_cpu_time_ns());
-            #[cfg(test)]
-            {
-                let hook = self.before_driver_sync.lock().take();
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
-            let sync_result = {
-                #[cfg(test)]
-                {
-                    if self.io.fdatasync_fail_once.swap(false, Ordering::AcqRel) {
-                        Err(io::Error::other("injected v8 WAL fdatasync failure"))
-                    } else {
-                        fdatasync_once(&self.sync_file)
-                    }
-                }
-                #[cfg(not(test))]
-                {
-                    fdatasync_once(&self.sync_file)
-                }
-            };
-            previous.last_sync_latency = Some(sync_started.elapsed());
-            #[cfg(feature = "bench")]
-            let phase_fdatasync_wall_ns =
-                sync_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            #[cfg(feature = "bench")]
-            let phase_fdatasync_cpu_ns = phase_sync_cpu_started
-                .map(|started| digest::thread_cpu_time_ns().saturating_sub(started))
-                .unwrap_or_default();
-            #[cfg(feature = "bench")]
-            if let Some(profile) = &profile {
-                let duration_ns = sync_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                let groups = ready.len() as u64;
-                profile.record_wal_sync(groups);
-                profile.record_wal_fdatasync_ns(duration_ns);
-                if diagnostics_enabled {
-                    let (
-                        admitted_ticket_count,
-                        v8_preparation_reserved_bytes,
-                        frames_ready_prefix_tickets,
-                        data_complete_prefix_tickets,
-                        durability_ready_prefix_tickets,
-                        next_ticket,
-                        sync_decision_monotonic_ns,
-                        data_hol_blocker,
-                    ) = frontier_observation
-                        .expect("detailed v8 sync diagnostics capture a frontier snapshot");
-                    profile.record_wal_sync_observation(crate::mem_table::WalSyncObservation {
-                        captured_target: frontier_ticket_end,
-                        decision_ticket_start: Some(first_ticket),
-                        sync_decision_monotonic_ns: Some(sync_decision_monotonic_ns),
-                        written_frontier_start: first_ticket,
-                        written_frontier_end: frontier_ticket_end,
-                        admitted_ticket_count,
-                        frames_ready_prefix_tickets: Some(frames_ready_prefix_tickets),
-                        data_complete_prefix_tickets: Some(data_complete_prefix_tickets),
-                        data_hol_blocker_ticket: data_hol_blocker
-                            .map(|ticket| ticket.assignment.segment_ticket),
-                        data_hol_blocker_frames_ready: data_hol_blocker
-                            .map(|ticket| ticket.frames_ready),
-                        data_hol_blocker_digest_folded: data_hol_blocker
-                            .map(|ticket| ticket.prefix_digest_after.is_some()),
-                        data_hol_blocker_data_write_elapsed_ns: data_hol_blocker
-                            .and_then(|ticket| ticket.data_write_elapsed_ns),
-                        durability_ready_prefix_tickets: Some(durability_ready_prefix_tickets),
-                        v8_preparation_reserved_bytes,
-                        next_ticket_present: next_ticket.is_some(),
-                        next_ticket_frames_ready: next_ticket
-                            .is_some_and(|ticket| ticket.frames_ready),
-                        next_ticket_digest_folded: next_ticket
-                            .is_some_and(|ticket| ticket.prefix_digest_after.is_some()),
-                        next_ticket_data_complete: next_ticket
-                            .is_some_and(|ticket| ticket.data_complete),
-                        next_ticket_data_write_elapsed_ns: next_ticket
-                            .and_then(|ticket| ticket.data_write_elapsed_ns),
-                        groups_completed: groups,
-                        groups_covered: groups,
-                        tickets_covered: Some(frontier_ticket_end - first_ticket),
-                        frontier_write_ns: frontier_write_ns.unwrap_or(0),
-                        data_completion_to_frontier_start_ns: match &ready {
-                            WalV8ReadyPrefix::Tickets(tickets) => {
-                                data_completion_to_frontier_start_ns(
-                                    tickets,
-                                    frontier_write_started,
-                                )
-                            }
-                            WalV8ReadyPrefix::Cursor { .. } => None,
-                        },
-                        coalescing_budget_us: coalescing_observation.map(|value| value.0),
-                        coalescing_waited: coalescing_observation.map(|value| value.1),
-                        coalescing_wait_ns: coalescing_observation.map(|value| value.2),
-                        ready_tickets_before_coalescing: coalescing_observation
-                            .map(|value| value.3),
-                        ready_tickets_after_coalescing: coalescing_observation.map(|value| value.4),
-                        ready_tickets_gained_during_coalescing: coalescing_observation
-                            .map(|value| value.5),
-                        admitted_tickets_before_coalescing: coalescing_observation
-                            .map(|value| value.6),
-                        admitted_tickets_after_coalescing: coalescing_observation
-                            .map(|value| value.7),
-                        duration_ns,
-                        succeeded: sync_result.is_ok(),
-                        ..crate::mem_table::WalSyncObservation::default()
-                    });
-                }
-            }
-            sync_result.context("fdatasync v8 Parallel WAL")?;
-            #[cfg(feature = "chaos-testing")]
-            crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_fdatasync");
-
-            #[cfg(feature = "bench")]
-            let resource_retire_before_publish = self.retire_frontier_resources(
-                first_ticket,
-                frontier_ticket_end,
-                phase_sample_id.is_some(),
-            )?;
-            #[cfg(not(feature = "bench"))]
-            let _ = self.retire_frontier_resources(first_ticket, frontier_ticket_end, false)?;
-            #[cfg(feature = "bench")]
-            let publish_metrics = if phase_sample_id.is_some() {
-                Some(
-                    self.coordinator
-                        .publish_durable_frontier_sampled(reservation)?,
-                )
-            } else {
-                self.coordinator.publish_durable_frontier(reservation)?;
-                None
-            };
-            #[cfg(not(feature = "bench"))]
-            self.coordinator.publish_durable_frontier(reservation)?;
-            #[cfg(feature = "bench")]
-            let advance_sequence = if driver_attempt_sequence.is_some() {
-                Some(
-                    profile
-                        .as_ref()
-                        .expect("sampled durability driver has a write profile")
-                        .complete_wal_v8_durability_advance(),
-                )
-            } else {
-                None
-            };
-            // The shared worker tracks completed groups for its diagnostics.
-            // Retire the physical DATA groups covered by this V8 durability
-            // boundary so long-running diagnostic runs keep that map bounded.
-            #[cfg(feature = "bench")]
-            let sample_guard_retirement = phase_sample_id.is_some();
-            self.io.progress.mark_durable(frontier_ticket_end);
-            #[cfg(feature = "chaos-testing")]
-            crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_durable_publish");
-            #[cfg(not(feature = "bench"))]
-            let _ = self.retire_frontier_guards(first_ticket, frontier_ticket_end, false)?;
-            #[cfg(feature = "bench")]
-            let resource_retire_after_publish = self.retire_frontier_guards(
-                first_ticket,
-                frontier_ticket_end,
-                sample_guard_retirement,
-            )?;
-            previous.frontier = frontier;
-            previous.offset = reservation.frame_offset;
-            previous.digest = frontier_digest;
-            cycle_guard.complete();
             #[cfg(feature = "bench")]
             if let (
                 Some(sample_id),
@@ -11396,6 +11236,371 @@ impl WalV8ParallelWriter {
                 return Ok(());
             }
         }
+    }
+
+    fn prepare_durability_cycle(
+        &self,
+        previous: &WalV8ParallelFrontier,
+        first_ticket: u64,
+        ready: &WalV8ReadyPrefix,
+        is_solo: bool,
+        #[cfg(feature = "bench")] phase_sample_id: Option<u64>,
+    ) -> Result<PendingDurabilityCycle> {
+        let frontier_ticket_end = first_ticket
+            .checked_add(u64::try_from(ready.len())?)
+            .context("v8 Parallel frontier ticket end overflows")?;
+        let last = ready
+            .tail()
+            .context("v8 Parallel ready prefix unexpectedly empty")?;
+        let last_data_end = last
+            .first_data_offset
+            .checked_add(u64::try_from(last.frame_buffer_bytes)?)
+            .context("v8 Parallel durable DATA end overflows")?;
+        let previous_frontier_end = previous
+            .offset
+            .checked_add(FRAME_LEN_U64)
+            .context("v8 previous FRONTIER end overflows")?;
+        #[cfg(feature = "bench")]
+        let preparation_started = phase_sample_id.map(|_| Instant::now());
+        #[cfg(feature = "bench")]
+        let preparation_cpu_started = phase_sample_id.map(|_| digest::thread_cpu_time_ns());
+        let reservation = self
+            .coordinator
+            .reserve_frontier_with(frontier_ticket_end, |reservation| {
+                self.io.register_frontier_offset(reservation.frame_offset)
+            })?;
+        let cycle_guard = WalV8FrontierCycleGuard::new(&self.coordinator);
+        let durable_end = last_data_end.max(previous_frontier_end);
+        ensure!(
+            previous_frontier_end <= durable_end
+                && durable_end <= reservation.frame_offset
+                && reservation.frame_offset + FRAME_LEN_U64 <= self.max_file_size,
+            "v8 Parallel FRONTIER physical boundaries are invalid"
+        );
+        let frontier_end = reservation
+            .frame_offset
+            .checked_add(FRAME_LEN_U64)
+            .context("v8 Parallel FRONTIER extent end overflows")?;
+        if is_solo
+            && last.frame_buffer_bytes == WAL_V8_FRAME_LEN
+            && let Some(preallocator) = &self.io.extent_preallocator
+        {
+            preallocator.register_solo_point_frontier(reservation.frame_offset, frontier_end)?;
+        }
+        self.io.ensure_extent_prepared_through(frontier_end)?;
+        self.io
+            .consume_extent_source_credit(reservation.frame_offset, frontier_end)?;
+        let frontier = WalV8Frontier {
+            generation: previous
+                .frontier
+                .generation
+                .checked_add(1)
+                .context("v8 FRONTIER generation overflows")?,
+            ticket_end: frontier_ticket_end,
+            durable_end,
+            last_commit_ts: last.commit_ts,
+            prefix_digest: reservation.prefix_digest,
+            previous_frontier_offset: previous.offset,
+            previous_frontier_digest: previous.digest,
+        };
+        let frontier_frame = encode_frontier_successor(
+            frontier,
+            previous.frontier,
+            previous.offset,
+            &previous.digest,
+            reservation.frame_offset,
+            self.physical_header_digest,
+            self.initial_prefix_digest,
+        )?;
+        let frontier_digest = frame_record_digest(&frontier_frame)?;
+        let mut frontier_buffer = DirectBuf::new(WAL_V8_FRAME_LEN);
+        frontier_buffer.as_mut_slice()[..WAL_V8_FRAME_LEN].copy_from_slice(&frontier_frame);
+        frontier_buffer.set_len(WAL_V8_FRAME_LEN);
+        #[cfg(feature = "bench")]
+        let preparation_wall_ns = preparation_started
+            .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+            .unwrap_or_default();
+        #[cfg(feature = "bench")]
+        let preparation_cpu_ns = preparation_cpu_started
+            .map(|started| digest::thread_cpu_time_ns().saturating_sub(started))
+            .unwrap_or_default();
+        Ok(PendingDurabilityCycle {
+            reservation,
+            first_ticket,
+            ticket_end: frontier_ticket_end,
+            frontier,
+            frontier_buffer,
+            frontier_digest,
+            cycle_guard,
+            #[cfg(feature = "bench")]
+            preparation_wall_ns,
+            #[cfg(feature = "bench")]
+            preparation_cpu_ns,
+        })
+    }
+
+    fn write_frontier(
+        &self,
+        cycle: &PendingDurabilityCycle,
+        ready: &WalV8ReadyPrefix,
+        #[cfg(feature = "bench")] profile: Option<&Arc<crate::mem_table::WriteProfile>>,
+        #[cfg(feature = "bench")] phase_sample_id: Option<u64>,
+    ) -> Result<FrontierWriteOutcome> {
+        #[cfg(not(feature = "bench"))]
+        let _ = ready;
+        #[cfg(feature = "bench")]
+        let frontier_write_started = profile.map(|_| Instant::now());
+        #[cfg(feature = "bench")]
+        let phase_frontier_write_started = phase_sample_id.map(|_| Instant::now());
+        #[cfg(feature = "bench")]
+        let phase_frontier_write_cpu_started =
+            phase_sample_id.map(|_| digest::thread_cpu_time_ns());
+        #[cfg(test)]
+        if self
+            .io
+            .frontier_write_fail_once
+            .swap(false, Ordering::AcqRel)
+        {
+            return Err(anyhow::anyhow!("injected v8 FRONTIER write failure"));
+        }
+        write_aligned_once(
+            &self.frontier_file,
+            cycle.frontier_buffer.initialized_slice(0, WAL_V8_FRAME_LEN),
+            cycle.reservation.frame_offset,
+        )
+        .context("write v8 Parallel FRONTIER")?;
+        #[cfg(feature = "bench")]
+        let phase_wall_ns = phase_frontier_write_started
+            .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+            .unwrap_or_default();
+        #[cfg(feature = "bench")]
+        let phase_cpu_ns = phase_frontier_write_cpu_started
+            .map(|started| digest::thread_cpu_time_ns().saturating_sub(started))
+            .unwrap_or_default();
+        #[cfg(feature = "chaos-testing")]
+        crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_frontier_write");
+        #[cfg(feature = "bench")]
+        let frontier_write_ns =
+            if let (Some(profile), Some(started)) = (profile, frontier_write_started) {
+                let data_bytes = ready.data_bytes();
+                let groups = ready.len() as u64;
+                let frontier_write_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                profile.record_wal_commit_group(groups, data_bytes);
+                profile.record_wal_frontier_write(WAL_V8_FRAME_LEN as u64, frontier_write_ns);
+                Some(frontier_write_ns)
+            } else {
+                None
+            };
+        Ok(FrontierWriteOutcome {
+            #[cfg(feature = "bench")]
+            phase_wall_ns,
+            #[cfg(feature = "bench")]
+            phase_cpu_ns,
+            #[cfg(feature = "bench")]
+            frontier_write_started,
+            #[cfg(feature = "bench")]
+            frontier_write_ns,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_frontier(
+        &self,
+        cycle: &PendingDurabilityCycle,
+        previous: &mut WalV8ParallelFrontier,
+        ready: &WalV8ReadyPrefix,
+        write_outcome: &FrontierWriteOutcome,
+        #[cfg(feature = "bench")] profile: Option<&Arc<crate::mem_table::WriteProfile>>,
+        #[cfg(feature = "bench")] phase_sample_id: Option<u64>,
+        #[cfg(feature = "bench")] diagnostics_enabled: bool,
+        #[cfg(feature = "bench")] frontier_observation: Option<FrontierObservationTuple>,
+        #[cfg(feature = "bench")] coalescing_observation: Option<CoalescingObservationTuple>,
+    ) -> Result<FrontierSyncOutcome> {
+        #[cfg(not(feature = "bench"))]
+        let _ = (cycle, ready, write_outcome);
+        let sync_started = Instant::now();
+        #[cfg(feature = "bench")]
+        let phase_sync_cpu_started = phase_sample_id.map(|_| digest::thread_cpu_time_ns());
+        #[cfg(test)]
+        {
+            let hook = self.before_driver_sync.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let sync_result = {
+            #[cfg(test)]
+            {
+                if self.io.fdatasync_fail_once.swap(false, Ordering::AcqRel) {
+                    Err(io::Error::other("injected v8 WAL fdatasync failure"))
+                } else {
+                    fdatasync_once(&self.sync_file)
+                }
+            }
+            #[cfg(not(test))]
+            {
+                fdatasync_once(&self.sync_file)
+            }
+        };
+        previous.last_sync_latency = Some(sync_started.elapsed());
+        #[cfg(feature = "bench")]
+        let phase_wall_ns = sync_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        #[cfg(feature = "bench")]
+        let phase_cpu_ns = phase_sync_cpu_started
+            .map(|started| digest::thread_cpu_time_ns().saturating_sub(started))
+            .unwrap_or_default();
+        #[cfg(feature = "bench")]
+        if let Some(profile) = profile {
+            let duration_ns = sync_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            let groups = ready.len() as u64;
+            profile.record_wal_sync(groups);
+            profile.record_wal_fdatasync_ns(duration_ns);
+            if diagnostics_enabled {
+                let (
+                    admitted_ticket_count,
+                    v8_preparation_reserved_bytes,
+                    frames_ready_prefix_tickets,
+                    data_complete_prefix_tickets,
+                    durability_ready_prefix_tickets,
+                    next_ticket,
+                    sync_decision_monotonic_ns,
+                    data_hol_blocker,
+                ) = frontier_observation
+                    .expect("detailed v8 sync diagnostics capture a frontier snapshot");
+                profile.record_wal_sync_observation(crate::mem_table::WalSyncObservation {
+                    captured_target: cycle.ticket_end,
+                    decision_ticket_start: Some(cycle.first_ticket),
+                    sync_decision_monotonic_ns: Some(sync_decision_monotonic_ns),
+                    written_frontier_start: cycle.first_ticket,
+                    written_frontier_end: cycle.ticket_end,
+                    admitted_ticket_count,
+                    frames_ready_prefix_tickets: Some(frames_ready_prefix_tickets),
+                    data_complete_prefix_tickets: Some(data_complete_prefix_tickets),
+                    data_hol_blocker_ticket: data_hol_blocker
+                        .map(|ticket| ticket.assignment.segment_ticket),
+                    data_hol_blocker_frames_ready: data_hol_blocker
+                        .map(|ticket| ticket.frames_ready),
+                    data_hol_blocker_digest_folded: data_hol_blocker
+                        .map(|ticket| ticket.prefix_digest_after.is_some()),
+                    data_hol_blocker_data_write_elapsed_ns: data_hol_blocker
+                        .and_then(|ticket| ticket.data_write_elapsed_ns),
+                    durability_ready_prefix_tickets: Some(durability_ready_prefix_tickets),
+                    v8_preparation_reserved_bytes,
+                    next_ticket_present: next_ticket.is_some(),
+                    next_ticket_frames_ready: next_ticket.is_some_and(|ticket| ticket.frames_ready),
+                    next_ticket_digest_folded: next_ticket
+                        .is_some_and(|ticket| ticket.prefix_digest_after.is_some()),
+                    next_ticket_data_complete: next_ticket
+                        .is_some_and(|ticket| ticket.data_complete),
+                    next_ticket_data_write_elapsed_ns: next_ticket
+                        .and_then(|ticket| ticket.data_write_elapsed_ns),
+                    groups_completed: groups,
+                    groups_covered: groups,
+                    tickets_covered: Some(cycle.ticket_end - cycle.first_ticket),
+                    frontier_write_ns: write_outcome.frontier_write_ns.unwrap_or(0),
+                    data_completion_to_frontier_start_ns: match ready {
+                        WalV8ReadyPrefix::Tickets(tickets) => data_completion_to_frontier_start_ns(
+                            tickets,
+                            write_outcome.frontier_write_started,
+                        ),
+                        WalV8ReadyPrefix::Cursor { .. } => None,
+                    },
+                    coalescing_budget_us: coalescing_observation.map(|value| value.0),
+                    coalescing_waited: coalescing_observation.map(|value| value.1),
+                    coalescing_wait_ns: coalescing_observation.map(|value| value.2),
+                    ready_tickets_before_coalescing: coalescing_observation.map(|value| value.3),
+                    ready_tickets_after_coalescing: coalescing_observation.map(|value| value.4),
+                    ready_tickets_gained_during_coalescing: coalescing_observation
+                        .map(|value| value.5),
+                    admitted_tickets_before_coalescing: coalescing_observation.map(|value| value.6),
+                    admitted_tickets_after_coalescing: coalescing_observation.map(|value| value.7),
+                    duration_ns,
+                    succeeded: sync_result.is_ok(),
+                    ..crate::mem_table::WalSyncObservation::default()
+                });
+            }
+        }
+        sync_result.context("fdatasync v8 Parallel WAL")?;
+        #[cfg(feature = "chaos-testing")]
+        crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_fdatasync");
+        Ok(FrontierSyncOutcome {
+            #[cfg(feature = "bench")]
+            phase_wall_ns,
+            #[cfg(feature = "bench")]
+            phase_cpu_ns,
+        })
+    }
+
+    fn publish_durability_cycle(
+        &self,
+        mut cycle: PendingDurabilityCycle,
+        previous: &mut WalV8ParallelFrontier,
+        #[cfg(feature = "bench")] profile: Option<&Arc<crate::mem_table::WriteProfile>>,
+        #[cfg(feature = "bench")] driver_attempt_sequence: Option<u64>,
+        #[cfg(feature = "bench")] phase_sample_id: Option<u64>,
+    ) -> Result<DurabilityPublishOutcome> {
+        #[cfg(feature = "bench")]
+        let resource_retire_before_publish = self.retire_frontier_resources(
+            cycle.first_ticket,
+            cycle.ticket_end,
+            phase_sample_id.is_some(),
+        )?;
+        #[cfg(not(feature = "bench"))]
+        let _ = self.retire_frontier_resources(cycle.first_ticket, cycle.ticket_end, false)?;
+        #[cfg(feature = "bench")]
+        let publish_metrics = if phase_sample_id.is_some() {
+            Some(
+                self.coordinator
+                    .publish_durable_frontier_sampled(cycle.reservation)?,
+            )
+        } else {
+            self.coordinator
+                .publish_durable_frontier(cycle.reservation)?;
+            None
+        };
+        #[cfg(not(feature = "bench"))]
+        self.coordinator
+            .publish_durable_frontier(cycle.reservation)?;
+        #[cfg(feature = "bench")]
+        let advance_sequence = if driver_attempt_sequence.is_some() {
+            Some(
+                profile
+                    .expect("sampled durability driver has a write profile")
+                    .complete_wal_v8_durability_advance(),
+            )
+        } else {
+            None
+        };
+        // The shared worker tracks completed groups for its diagnostics.
+        // Retire the physical DATA groups covered by this V8 durability
+        // boundary so long-running diagnostic runs keep that map bounded.
+        #[cfg(feature = "bench")]
+        let sample_guard_retirement = phase_sample_id.is_some();
+        self.io.progress.mark_durable(cycle.ticket_end);
+        #[cfg(feature = "chaos-testing")]
+        crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_durable_publish");
+        #[cfg(not(feature = "bench"))]
+        let _ = self.retire_frontier_guards(cycle.first_ticket, cycle.ticket_end, false)?;
+        #[cfg(feature = "bench")]
+        let resource_retire_after_publish = self.retire_frontier_guards(
+            cycle.first_ticket,
+            cycle.ticket_end,
+            sample_guard_retirement,
+        )?;
+        previous.frontier = cycle.frontier;
+        previous.offset = cycle.reservation.frame_offset;
+        previous.digest = cycle.frontier_digest;
+        cycle.cycle_guard.complete();
+        Ok(DurabilityPublishOutcome {
+            #[cfg(feature = "bench")]
+            resource_retire_before_publish,
+            #[cfg(feature = "bench")]
+            resource_retire_after_publish,
+            #[cfg(feature = "bench")]
+            publish_metrics,
+            #[cfg(feature = "bench")]
+            advance_sequence,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -24445,6 +24650,154 @@ mod tests {
         );
 
         writer.sync()?;
+        Ok(())
+    }
+
+    #[test]
+    fn pending_durability_cycle_drop_poisons_coordinator() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pending-cycle-drop.wal");
+        let installed = install_empty(&path, header())?;
+        let writer =
+            open_parallel_with_progress_mode(&path, &installed, WalV8ProgressMode::Cursor)?;
+        let b = batch(10);
+        let prepared = writer.preflight_batch_with_write_class(
+            &b,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job = writer.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(prepared),
+            10,
+            b.recorded_at,
+        )?;
+        let ticket_end = job.assignment().segment_ticket + 1;
+        job.finish()?;
+
+        let mut driver = writer
+            .coordinator
+            .acquire_durability_driver(ticket_end)?
+            .context("expected durability driver")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let snapshot = loop {
+            let snap = {
+                let _frontier = writer.frontier.lock();
+                writer.io.advance_and_snapshot_with_context(
+                    &mut driver,
+                    false,
+                    WalV8DurabilityContext::Parallel { generation: 0 },
+                )?
+            };
+            if !snap.ready_prefix.is_empty() {
+                break snap;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!(
+                    "timed out waiting for ready prefix: durable_ticket_end={}, admitted_ticket_count={}, poisoned={}, closed={}",
+                    snap.durable_ticket_end,
+                    snap.admitted_ticket_count,
+                    snap.poisoned,
+                    snap.closed,
+                );
+            }
+            writer
+                .io
+                .wait_for_progress(remaining.min(Duration::from_secs(1)))?;
+        };
+        assert_eq!(snapshot.durable_ticket_end, 0);
+        let cycle = {
+            let previous = writer.frontier.lock();
+            writer.prepare_durability_cycle(
+                &previous,
+                snapshot.durable_ticket_end,
+                &snapshot.ready_prefix,
+                false,
+                #[cfg(feature = "bench")]
+                None,
+            )?
+        };
+        assert_eq!(cycle.ticket_end, ticket_end);
+        assert!(!writer.is_poisoned());
+        drop(cycle);
+        assert!(writer.is_poisoned());
+        assert_eq!(writer.coordinator.durable_ticket_end(), 0);
+        drop(driver);
+        Ok(())
+    }
+
+    #[test]
+    fn durability_cycle_write_and_sync_failures_poison_and_do_not_advance() -> Result<()> {
+        for fail_frontier in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("cycle-fault.wal");
+            let installed = install_empty(&path, header())?;
+            let writer =
+                open_parallel_with_progress_mode(&path, &installed, WalV8ProgressMode::Cursor)?;
+            let (initial_offset, initial_generation) = {
+                let previous = writer.frontier.lock();
+                (previous.offset, previous.frontier.generation)
+            };
+            let b = batch(10);
+            let prepared = writer.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(prepared),
+                10,
+                b.recorded_at,
+            )?;
+            let ticket_end = job.assignment().segment_ticket + 1;
+            job.finish()?;
+
+            if fail_frontier {
+                writer
+                    .io
+                    .frontier_write_fail_once
+                    .store(true, Ordering::Release);
+            } else {
+                writer.io.fdatasync_fail_once.store(true, Ordering::Release);
+            }
+            let mut driver = writer
+                .coordinator
+                .acquire_durability_driver(ticket_end)?
+                .context("expected durability driver")?;
+            let err = writer
+                .drive_frontier_through(
+                    ticket_end,
+                    &mut driver,
+                    WalV8DurabilityContext::Parallel { generation: 0 },
+                )
+                .expect_err("expected injected durability failure");
+            let err_msg = format!("{err:#}");
+            if fail_frontier {
+                assert!(
+                    err_msg.contains("injected v8 FRONTIER write failure"),
+                    "unexpected error chain: {err_msg}"
+                );
+                assert!(
+                    !writer.io.frontier_write_fail_once.load(Ordering::Acquire),
+                    "frontier_write_fail_once must be consumed"
+                );
+            } else {
+                assert!(
+                    err_msg.contains("injected v8 WAL fdatasync failure"),
+                    "unexpected error chain: {err_msg}"
+                );
+                assert!(
+                    !writer.io.fdatasync_fail_once.load(Ordering::Acquire),
+                    "fdatasync_fail_once must be consumed"
+                );
+            }
+            assert!(writer.is_poisoned());
+            assert_eq!(writer.coordinator.durable_ticket_end(), 0);
+            drop(driver);
+            let previous = writer.frontier.lock();
+            assert_eq!(previous.offset, initial_offset);
+            assert_eq!(previous.frontier.generation, initial_generation);
+        }
         Ok(())
     }
 }
