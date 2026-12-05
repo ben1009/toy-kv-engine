@@ -8744,10 +8744,9 @@ impl WalV8DurabilityStateMachine {
     fn next_durability_deadline(&self) -> Option<Instant> {
         match self.phase {
             DurabilityPhase::Idle => self.coordinator_retry_after,
-            DurabilityPhase::Coalescing { deadline } => Some(match self.coordinator_retry_after {
-                Some(retry) => deadline.min(retry),
-                None => deadline,
-            }),
+            DurabilityPhase::Coalescing { deadline } => {
+                Some(self.coordinator_retry_after.unwrap_or(deadline))
+            }
             DurabilityPhase::ExtentPending { retry_after, .. } => Some(retry_after),
             _ => None,
         }
@@ -9001,6 +9000,7 @@ impl WalV8DurabilityStateMachine {
                                 "cannot handle NeedsPreparation when phase is not ExtentPending"
                             );
                         };
+                        self.phase = DurabilityPhase::Idle;
                         self.finish_needs_preparation(cycle, required_end, prepare_extent_fallback)
                     }
                 }
@@ -27597,6 +27597,181 @@ mod tests {
             assert!(!handler.durability_is_idle());
             assert_eq!(handler.next_durability_deadline(), None);
         }
+        sm.poison();
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2b_extent_pending_needs_preparation_fallback_transitions_without_poisoning() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u2-2b-extent-pending-needs-prep.wal");
+        let installed = install_empty(&path, header())?;
+        let writer =
+            open_parallel_with_progress_mode(&path, &installed, WalV8ProgressMode::Cursor)?;
+        let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+
+        let b = batch(10);
+        let prepared = writer.preflight_batch_with_write_class(
+            &b,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job = writer.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(prepared),
+            10,
+            b.recorded_at,
+        )?;
+        job.finish()?;
+        let _snapshot = writer
+            .coordinator
+            .apply_worker_data_group_and_snapshot(&(0..1))?;
+
+        let t0 = Instant::now();
+        let op = sm.poll_schedule(
+            t0,
+            Duration::ZERO,
+            WalV8CoalesceTargetPolicy::Disabled,
+            |first_ticket, ready, now| {
+                let previous = writer.frontier.lock();
+                let NonblockingPrepareOutcome::Prepared(mut cycle) = writer
+                    .prepare_durability_cycle_nonblocking(
+                        &previous,
+                        first_ticket,
+                        ready,
+                        false,
+                        now,
+                    )?
+                else {
+                    anyhow::bail!("expected Prepared");
+                };
+                cycle.extent_credit_consumed = false;
+                let required_end = cycle.reservation.frame_offset + FRAME_LEN_U64;
+                Ok(NonblockingPrepareOutcome::ExtentPending {
+                    cycle,
+                    required_end,
+                    retry_after: now + Duration::from_micros(200),
+                })
+            },
+            |_, _| Ok(ExtentReadiness::BackgroundPending),
+            |_, _| Ok(()),
+        )?;
+        assert!(matches!(op, DurabilityNextOp::None));
+        let retry_at = sm
+            .next_durability_deadline()
+            .context("ExtentPending must expose retry deadline")?;
+
+        let fallback_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let op2 = sm.poll_schedule(
+            retry_at,
+            Duration::ZERO,
+            WalV8CoalesceTargetPolicy::Disabled,
+            |_, _, _| anyhow::bail!("must not re-prepare while ExtentPending"),
+            |_, _| Ok(ExtentReadiness::NeedsPreparation),
+            |_, _| {
+                fallback_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            },
+        )?;
+        assert!(matches!(op2, DurabilityNextOp::EnqueueFrontierWrite { .. }));
+        assert_eq!(fallback_calls.load(Ordering::Acquire), 1);
+        assert!(!sm.is_poisoned());
+        assert!(!writer.coordinator.is_poisoned());
+        sm.poison();
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2b_coalescing_expired_deadline_with_coordinator_contention_uses_retry_deadline()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u2-2b-coalescing-retry-deadline.wal");
+        let installed = install_empty(&path, header())?;
+        let writer = Arc::new(open_parallel_with_progress_mode(
+            &path,
+            &installed,
+            WalV8ProgressMode::Cursor,
+        )?);
+
+        let b = batch(10);
+        let prepared = writer.preflight_batch_with_write_class(
+            &b,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job = writer.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(prepared),
+            10,
+            b.recorded_at,
+        )?;
+        job.finish()?;
+        let _snapshot = writer
+            .coordinator
+            .apply_worker_data_group_and_snapshot(&(0..1))?;
+
+        let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+        let t0 = Instant::now();
+        let coalesce_deadline = t0 + Duration::from_micros(500);
+        sm.enter_coalescing(coalesce_deadline)?;
+
+        // Hold coordinator lock while coalescing deadline has already expired.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let coordinator = writer.coordinator.clone();
+        let lock_holder = thread::spawn(move || -> Result<()> {
+            coordinator.with_allocation_tail(|_| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("lock holder did not enter with_allocation_tail")?;
+
+        let t1 = t0 + Duration::from_millis(1);
+        let op = sm.poll_schedule(
+            t1,
+            Duration::from_micros(500),
+            WalV8CoalesceTargetPolicy::Disabled,
+            |_, _, _| anyhow::bail!("must not prepare while coordinator is locked"),
+            |_, _| Ok(ExtentReadiness::Ready),
+            |_, _| Ok(()),
+        )?;
+        assert!(matches!(op, DurabilityNextOp::None));
+        let retry_at = sm
+            .next_durability_deadline()
+            .context("missing coordinator retry deadline during Coalescing")?;
+        assert!(
+            retry_at > t1 && retry_at > coalesce_deadline,
+            "expected retry_at ({retry_at:?}) > t1 ({t1:?}) instead of expired coalesce_deadline ({coalesce_deadline:?})"
+        );
+        {
+            let handler: &dyn DurabilityCqeHandler<DirectBuf> = &sm;
+            assert_eq!(handler.next_durability_deadline(), Some(retry_at));
+        }
+
+        let _ = release_tx.send(());
+        lock_holder.join().expect("lock holder joins")?;
+
+        let op2 = sm.poll_schedule(
+            retry_at,
+            Duration::from_micros(500),
+            WalV8CoalesceTargetPolicy::Disabled,
+            |first_ticket, ready, now| {
+                let previous = writer.frontier.lock();
+                writer.prepare_durability_cycle_nonblocking(
+                    &previous,
+                    first_ticket,
+                    ready,
+                    false,
+                    now,
+                )
+            },
+            |_, _| Ok(ExtentReadiness::Ready),
+            |_, _| Ok(()),
+        )?;
+        assert!(matches!(op2, DurabilityNextOp::EnqueueFrontierWrite { .. }));
         sm.poison();
         Ok(())
     }
