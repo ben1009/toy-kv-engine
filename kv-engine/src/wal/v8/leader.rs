@@ -1282,6 +1282,8 @@ const WAL_V8_WORKER_COORDINATOR_RETRY_US_ENV: &str = "TOYKV_BENCH_V8_WORKER_COOR
 const WAL_V8_WORKER_COORDINATOR_RETRY_MODE_ENV: &str =
     "TOYKV_BENCH_V8_WORKER_COORDINATOR_RETRY_MODE";
 #[cfg(feature = "bench")]
+const WAL_V8_WORKER_DURABILITY_STATE_MODE_ENV: &str = "TOYKV_BENCH_V8_WORKER_DURABILITY_STATE_MODE";
+#[cfg(feature = "bench")]
 const WAL_V8_WORKER_CRITICAL_PATH_ENV: &str = "TOYKV_BENCH_V8_WORKER_CRITICAL_PATH";
 
 #[cfg(feature = "bench")]
@@ -1346,6 +1348,44 @@ impl WalV8WorkerCoordinatorRetryMode {
         match self {
             Self::Timer => "timer",
             Self::EventDriven => "event_driven",
+        }
+    }
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum WalV8WorkerDurabilityStateMode {
+    #[default]
+    Coordinator,
+    WorkerLocal,
+}
+
+#[cfg(feature = "bench")]
+impl WalV8WorkerDurabilityStateMode {
+    fn from_value(value: Option<&std::ffi::OsStr>) -> Result<Self> {
+        let Some(raw) = value else {
+            return Ok(Self::default());
+        };
+        let text = raw.to_str().ok_or_else(|| {
+            anyhow::anyhow!("{WAL_V8_WORKER_DURABILITY_STATE_MODE_ENV} must be valid UTF-8")
+        })?;
+        match text {
+            "coordinator" => Ok(Self::Coordinator),
+            "worker_local" => Ok(Self::WorkerLocal),
+            other => anyhow::bail!(
+                "unsupported {WAL_V8_WORKER_DURABILITY_STATE_MODE_ENV}={other:?}; expected coordinator or worker_local"
+            ),
+        }
+    }
+
+    fn from_environment() -> Result<Self> {
+        Self::from_value(std::env::var_os(WAL_V8_WORKER_DURABILITY_STATE_MODE_ENV).as_deref())
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Coordinator => "coordinator",
+            Self::WorkerLocal => "worker_local",
         }
     }
 }
@@ -1457,6 +1497,8 @@ pub(crate) struct WalV8RequestedConfig {
     #[cfg(feature = "bench")]
     worker_coordinator_retry_mode: WalV8WorkerCoordinatorRetryMode,
     #[cfg(feature = "bench")]
+    worker_durability_state_mode: WalV8WorkerDurabilityStateMode,
+    #[cfg(feature = "bench")]
     worker_critical_path_enabled: bool,
 }
 
@@ -1501,6 +1543,8 @@ impl WalV8RequestedConfig {
             worker_coordinator_retry_us: DEFAULT_WORKER_COORDINATOR_RETRY_US,
             #[cfg(feature = "bench")]
             worker_coordinator_retry_mode: WalV8WorkerCoordinatorRetryMode::Timer,
+            #[cfg(feature = "bench")]
+            worker_durability_state_mode: WalV8WorkerDurabilityStateMode::Coordinator,
             #[cfg(feature = "bench")]
             worker_critical_path_enabled: false,
         }
@@ -1654,6 +1698,8 @@ impl WalV8RequestedConfig {
         #[cfg(feature = "bench")]
         let worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::from_environment()?;
         #[cfg(feature = "bench")]
+        let worker_durability_state_mode = WalV8WorkerDurabilityStateMode::from_environment()?;
+        #[cfg(feature = "bench")]
         let worker_critical_path_enabled = worker_critical_path_enabled_from_environment()?;
         let segment_durability_driver_enabled =
             segment_durability_driver_enabled_from_environment();
@@ -1689,6 +1735,8 @@ impl WalV8RequestedConfig {
             worker_coordinator_retry_us,
             #[cfg(feature = "bench")]
             worker_coordinator_retry_mode,
+            #[cfg(feature = "bench")]
+            worker_durability_state_mode,
             #[cfg(feature = "bench")]
             worker_critical_path_enabled,
         })
@@ -1760,6 +1808,8 @@ pub(crate) struct WalV8EffectiveConfig {
     worker_coordinator_retry_us: u64,
     #[cfg(feature = "bench")]
     worker_coordinator_retry_mode: WalV8WorkerCoordinatorRetryMode,
+    #[cfg(feature = "bench")]
+    worker_durability_state_mode: WalV8WorkerDurabilityStateMode,
     #[cfg(feature = "bench")]
     worker_critical_path_enabled: bool,
 }
@@ -1962,6 +2012,8 @@ impl WalV8EffectiveConfig {
             worker_coordinator_retry_us: requested.worker_coordinator_retry_us,
             #[cfg(feature = "bench")]
             worker_coordinator_retry_mode: requested.worker_coordinator_retry_mode,
+            #[cfg(feature = "bench")]
+            worker_durability_state_mode: requested.worker_durability_state_mode,
             #[cfg(feature = "bench")]
             worker_critical_path_enabled: requested.worker_critical_path_enabled,
         })
@@ -8916,6 +8968,8 @@ struct PendingDurabilityCycle {
     cycle_guard: WalV8FrontierCycleGuard,
     extent_credit_consumed: bool,
     #[cfg(feature = "bench")]
+    validated_prefix: Option<super::worker_durability::ValidatedReadyPrefix>,
+    #[cfg(feature = "bench")]
     data_bytes: u64,
     #[cfg(feature = "bench")]
     preparation_wall_ns: u64,
@@ -9312,32 +9366,14 @@ impl WalV8DurabilityStateMachine {
                     self.enter_coalescing(now + coalesce_budget)?;
                     return Ok(DurabilityNextOp::None);
                 }
-                match prepare(snapshot.durable_ticket_end, &snapshot.ready_prefix, now)? {
-                    NonblockingPrepareOutcome::Prepared(cycle) => self.begin_cycle(cycle),
-                    NonblockingPrepareOutcome::CoordinatorBusy => {
-                        #[cfg(feature = "bench")]
-                        if let Some(events) = retry_events.as_mut() {
-                            events.frontier_prepare_busy =
-                                events.frontier_prepare_busy.saturating_add(1);
-                        }
-                        self.coordinator_retry_after = Some(now + self.coordinator_retry_budget);
-                        Ok(DurabilityNextOp::None)
-                    }
-                    NonblockingPrepareOutcome::ExtentPending {
-                        cycle,
-                        required_end,
-                        retry_after,
-                    } => {
-                        self.enter_extent_pending(cycle, required_end, retry_after)?;
-                        Ok(DurabilityNextOp::None)
-                    }
-                    NonblockingPrepareOutcome::NeedsPreparation {
-                        cycle,
-                        required_end,
-                    } => {
-                        self.finish_needs_preparation(cycle, required_end, prepare_extent_fallback)
-                    }
-                }
+                let outcome = prepare(snapshot.durable_ticket_end, &snapshot.ready_prefix, now)?;
+                self.handle_prepare_outcome(
+                    outcome,
+                    now,
+                    prepare_extent_fallback,
+                    #[cfg(feature = "bench")]
+                    retry_events,
+                )
             }
             DurabilityPhase::Coalescing { deadline } => {
                 let deadline = *deadline;
@@ -9367,75 +9403,207 @@ impl WalV8DurabilityStateMachine {
                 {
                     return Ok(DurabilityNextOp::None);
                 }
-                match prepare(snapshot.durable_ticket_end, &snapshot.ready_prefix, now)? {
-                    NonblockingPrepareOutcome::Prepared(cycle) => self.begin_cycle(cycle),
-                    NonblockingPrepareOutcome::CoordinatorBusy => {
-                        #[cfg(feature = "bench")]
-                        if let Some(events) = retry_events.as_mut() {
-                            events.frontier_prepare_busy =
-                                events.frontier_prepare_busy.saturating_add(1);
-                        }
-                        self.coordinator_retry_after = Some(now + self.coordinator_retry_budget);
-                        Ok(DurabilityNextOp::None)
-                    }
-                    NonblockingPrepareOutcome::ExtentPending {
-                        cycle,
-                        required_end,
-                        retry_after,
-                    } => {
-                        self.enter_extent_pending(cycle, required_end, retry_after)?;
-                        Ok(DurabilityNextOp::None)
-                    }
-                    NonblockingPrepareOutcome::NeedsPreparation {
-                        cycle,
-                        required_end,
-                    } => {
-                        self.finish_needs_preparation(cycle, required_end, prepare_extent_fallback)
-                    }
-                }
+                let outcome = prepare(snapshot.durable_ticket_end, &snapshot.ready_prefix, now)?;
+                self.handle_prepare_outcome(
+                    outcome,
+                    now,
+                    prepare_extent_fallback,
+                    #[cfg(feature = "bench")]
+                    retry_events,
+                )
             }
-            DurabilityPhase::ExtentPending {
-                cycle,
-                required_end,
-                retry_after,
-            } => {
-                if now < *retry_after {
-                    return Ok(DurabilityNextOp::None);
-                }
-                let frame_offset = cycle.reservation.frame_offset;
-                let required_end = *required_end;
-                match check_and_consume_extent(frame_offset, required_end)? {
-                    ExtentReadiness::Ready => self.resume_from_extent_pending(),
-                    ExtentReadiness::BackgroundPending => {
-                        if let DurabilityPhase::ExtentPending { retry_after, .. } = &mut self.phase
-                        {
-                            *retry_after = now + Duration::from_micros(200);
-                        }
-                        Ok(DurabilityNextOp::None)
-                    }
-                    ExtentReadiness::NeedsPreparation => {
-                        let prev = std::mem::replace(
-                            &mut self.phase,
-                            DurabilityPhase::Poisoned {
-                                pending_token: None,
-                            },
-                        );
-                        let DurabilityPhase::ExtentPending { cycle, .. } = prev else {
-                            self.phase = prev;
-                            self.poison();
-                            anyhow::bail!(
-                                "cannot handle NeedsPreparation when phase is not ExtentPending"
-                            );
-                        };
-                        self.phase = DurabilityPhase::Idle;
-                        self.finish_needs_preparation(cycle, required_end, prepare_extent_fallback)
-                    }
-                }
+            DurabilityPhase::ExtentPending { .. } => {
+                self.poll_extent_pending(now, check_and_consume_extent, prepare_extent_fallback)
             }
             DurabilityPhase::FrontierWritePending { .. }
             | DurabilityPhase::FsyncPending { .. }
             | DurabilityPhase::Publishing { .. }
             | DurabilityPhase::Poisoned { .. } => Ok(DurabilityNextOp::None),
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    #[allow(clippy::too_many_arguments)]
+    fn poll_schedule_worker_local<P, E, F>(
+        &mut self,
+        now: Instant,
+        coalesce_budget: Duration,
+        coalesce_policy: WalV8CoalesceTargetPolicy,
+        eligible_prefix: Option<super::worker_durability::ValidatedReadyPrefix>,
+        prepare: P,
+        check_and_consume_extent: E,
+        prepare_extent_fallback: F,
+        mut retry_events: Option<&mut PollScheduleRetryEvents>,
+    ) -> Result<DurabilityNextOp<DirectBuf>>
+    where
+        P: FnOnce(
+            super::worker_durability::ValidatedReadyPrefix,
+            Instant,
+        ) -> Result<NonblockingPrepareOutcome>,
+        E: FnOnce(u64, u64) -> Result<ExtentReadiness>,
+        F: FnOnce(u64, u64) -> Result<()>,
+    {
+        if self.sync_external_poison() {
+            return Ok(DurabilityNextOp::None);
+        }
+        if self.coordinator.take_worker_retry_notified() {
+            self.coordinator_retry_after = None;
+        }
+        if matches!(
+            self.phase,
+            DurabilityPhase::Idle | DurabilityPhase::Coalescing { .. }
+        ) && let Some(retry) = self.coordinator_retry_after
+        {
+            if now < retry {
+                return Ok(DurabilityNextOp::None);
+            }
+            if let Some(events) = retry_events.as_mut() {
+                events.retry_deadline_hit = events.retry_deadline_hit.saturating_add(1);
+            }
+        }
+        match &self.phase {
+            DurabilityPhase::Idle => {
+                self.coordinator_retry_after = None;
+                let Some(prefix) = eligible_prefix else {
+                    return Ok(DurabilityNextOp::None);
+                };
+                let ready_len = usize::try_from(prefix.ticket_end - prefix.ticket_start)
+                    .context("worker-local ready prefix length exceeds usize")?;
+                let admitted_ticket_end = self.coordinator.admitted_ticket_end();
+                let has_more_admitted = admitted_ticket_end > prefix.ticket_end;
+                let has_batch = self.coordinator.has_outstanding_batch_tickets_atomic();
+                let target_reached = match coalesce_policy {
+                    WalV8CoalesceTargetPolicy::Disabled => false,
+                    WalV8CoalesceTargetPolicy::Always(target) => ready_len >= target,
+                    WalV8CoalesceTargetPolicy::PointOnly(target) => {
+                        !has_batch && ready_len >= target
+                    }
+                };
+                if !coalesce_budget.is_zero() && !target_reached && has_more_admitted {
+                    self.enter_coalescing(now + coalesce_budget)?;
+                    return Ok(DurabilityNextOp::None);
+                }
+                let outcome = prepare(prefix, now)?;
+                self.handle_prepare_outcome(outcome, now, prepare_extent_fallback, retry_events)
+            }
+            DurabilityPhase::Coalescing { deadline } => {
+                let deadline = *deadline;
+                self.coordinator_retry_after = None;
+                let Some(prefix) = eligible_prefix else {
+                    self.phase = DurabilityPhase::Idle;
+                    return Ok(DurabilityNextOp::None);
+                };
+                let ready_len = usize::try_from(prefix.ticket_end - prefix.ticket_start)
+                    .context("worker-local ready prefix length exceeds usize")?;
+                let admitted_ticket_end = self.coordinator.admitted_ticket_end();
+                let has_more_admitted = admitted_ticket_end > prefix.ticket_end;
+                let has_batch = self.coordinator.has_outstanding_batch_tickets_atomic();
+                let target_reached = match coalesce_policy {
+                    WalV8CoalesceTargetPolicy::Disabled => false,
+                    WalV8CoalesceTargetPolicy::Always(target) => ready_len >= target,
+                    WalV8CoalesceTargetPolicy::PointOnly(target) => {
+                        !has_batch && ready_len >= target
+                    }
+                };
+                if now < deadline && !target_reached && has_more_admitted {
+                    return Ok(DurabilityNextOp::None);
+                }
+                let outcome = prepare(prefix, now)?;
+                self.handle_prepare_outcome(outcome, now, prepare_extent_fallback, retry_events)
+            }
+            DurabilityPhase::ExtentPending { .. } => {
+                self.poll_extent_pending(now, check_and_consume_extent, prepare_extent_fallback)
+            }
+            DurabilityPhase::FrontierWritePending { .. }
+            | DurabilityPhase::FsyncPending { .. }
+            | DurabilityPhase::Publishing { .. }
+            | DurabilityPhase::Poisoned { .. } => Ok(DurabilityNextOp::None),
+        }
+    }
+
+    fn handle_prepare_outcome<F>(
+        &mut self,
+        outcome: NonblockingPrepareOutcome,
+        now: Instant,
+        prepare_extent_fallback: F,
+        #[cfg(feature = "bench")] retry_events: Option<&mut PollScheduleRetryEvents>,
+    ) -> Result<DurabilityNextOp<DirectBuf>>
+    where
+        F: FnOnce(u64, u64) -> Result<()>,
+    {
+        #[cfg(not(feature = "bench"))]
+        let _ = now;
+        match outcome {
+            NonblockingPrepareOutcome::Prepared(cycle) => self.begin_cycle(cycle),
+            NonblockingPrepareOutcome::CoordinatorBusy => {
+                #[cfg(feature = "bench")]
+                if let Some(events) = retry_events {
+                    events.frontier_prepare_busy = events.frontier_prepare_busy.saturating_add(1);
+                }
+                self.coordinator_retry_after = Some(now + self.coordinator_retry_budget);
+                Ok(DurabilityNextOp::None)
+            }
+            NonblockingPrepareOutcome::ExtentPending {
+                cycle,
+                required_end,
+                retry_after,
+            } => {
+                self.enter_extent_pending(cycle, required_end, retry_after)?;
+                Ok(DurabilityNextOp::None)
+            }
+            NonblockingPrepareOutcome::NeedsPreparation {
+                cycle,
+                required_end,
+            } => self.finish_needs_preparation(cycle, required_end, prepare_extent_fallback),
+        }
+    }
+
+    fn poll_extent_pending<E, F>(
+        &mut self,
+        now: Instant,
+        check_and_consume_extent: E,
+        prepare_extent_fallback: F,
+    ) -> Result<DurabilityNextOp<DirectBuf>>
+    where
+        E: FnOnce(u64, u64) -> Result<ExtentReadiness>,
+        F: FnOnce(u64, u64) -> Result<()>,
+    {
+        let DurabilityPhase::ExtentPending {
+            cycle,
+            required_end,
+            retry_after,
+        } = &self.phase
+        else {
+            unreachable!("poll_extent_pending called when phase is not ExtentPending");
+        };
+        if now < *retry_after {
+            return Ok(DurabilityNextOp::None);
+        }
+        let frame_offset = cycle.reservation.frame_offset;
+        let required_end = *required_end;
+        match check_and_consume_extent(frame_offset, required_end)? {
+            ExtentReadiness::Ready => self.resume_from_extent_pending(),
+            ExtentReadiness::BackgroundPending => {
+                if let DurabilityPhase::ExtentPending { retry_after, .. } = &mut self.phase {
+                    *retry_after = now + Duration::from_micros(200);
+                }
+                Ok(DurabilityNextOp::None)
+            }
+            ExtentReadiness::NeedsPreparation => {
+                let prev = std::mem::replace(
+                    &mut self.phase,
+                    DurabilityPhase::Poisoned {
+                        pending_token: None,
+                    },
+                );
+                let DurabilityPhase::ExtentPending { cycle, .. } = prev else {
+                    self.phase = prev;
+                    self.poison();
+                    anyhow::bail!("cannot handle NeedsPreparation when phase is not ExtentPending");
+                };
+                self.phase = DurabilityPhase::Idle;
+                self.finish_needs_preparation(cycle, required_end, prepare_extent_fallback)
+            }
         }
     }
 
@@ -9962,6 +10130,30 @@ impl WorkerCriticalPathCollector {
         }
     }
 
+    fn record_worker_local_data_apply(
+        &mut self,
+        started: Instant,
+        finished: Instant,
+        in_fsync: bool,
+        in_active_durability: bool,
+    ) {
+        let apply_ns = finished
+            .saturating_duration_since(started)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        self.snapshot.data_cqe_to_apply.record(apply_ns);
+        if in_fsync {
+            self.snapshot.data_cqe_during_fsync_count =
+                self.snapshot.data_cqe_during_fsync_count.saturating_add(1);
+        }
+        if in_active_durability {
+            self.snapshot.data_cqe_during_active_durability_count = self
+                .snapshot
+                .data_cqe_during_active_durability_count
+                .saturating_add(1);
+        }
+    }
+
     fn record_data_apply_deferred(&mut self, now: Instant) {
         self.snapshot.data_apply_deferred_count =
             self.snapshot.data_apply_deferred_count.saturating_add(1);
@@ -10308,6 +10500,8 @@ struct WalV8WorkerDurabilityHandler {
     worker_coalesce_mode: WalV8WorkerCoalesceMode,
     #[cfg(feature = "bench")]
     critical_path: Option<WorkerCriticalPathCollector>,
+    #[cfg(feature = "bench")]
+    worker_local: Option<super::worker_durability::WorkerLocalDurabilityState>,
     #[cfg(test)]
     after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
@@ -10362,6 +10556,8 @@ impl WalV8WorkerDurabilityHandler {
             critical_path: config
                 .worker_critical_path
                 .map(WorkerCriticalPathCollector::new),
+            #[cfg(feature = "bench")]
+            worker_local: None,
             #[cfg(test)]
             after_publish_before_frontier_update_hook: config
                 .after_publish_before_frontier_update_hook,
@@ -10372,6 +10568,25 @@ impl WalV8WorkerDurabilityHandler {
             #[cfg(test)]
             shadow_local,
         }
+    }
+
+    #[cfg(feature = "bench")]
+    fn with_worker_durability_state_mode(mut self, mode: WalV8WorkerDurabilityStateMode) -> Self {
+        if mode == WalV8WorkerDurabilityStateMode::WorkerLocal {
+            self.worker_local = Some(super::worker_durability::WorkerLocalDurabilityState::new(
+                self.state_machine.coordinator.segment_incarnation(),
+                self.state_machine.coordinator.durable_ticket_end(),
+                self.state_machine.coordinator.durable_prefix_digest(),
+                self.state_machine.coordinator.max_inflight_tickets(),
+            ));
+            #[cfg(test)]
+            {
+                // Avoid running duplicate shadow validation when WorkerLocal is
+                // already the authoritative durability state machine.
+                self.shadow_local = None;
+            }
+        }
+        self
     }
 
     #[cfg(test)]
@@ -10422,6 +10637,10 @@ impl WalV8WorkerDurabilityHandler {
     fn poison_and_wake(&mut self) {
         self.state_machine.poison();
         self.pending_data_completions.clear();
+        #[cfg(feature = "bench")]
+        if let Some(local) = self.worker_local.as_mut() {
+            local.poison();
+        }
         #[cfg(test)]
         if let Some(shadow) = self.shadow_local.as_mut() {
             shadow.poison();
@@ -10497,6 +10716,8 @@ impl WalV8WorkerDurabilityHandler {
         let mut publish_lock_acquired_at = None;
         #[cfg(feature = "bench")]
         let mut publish_durable_at = None;
+        #[cfg(feature = "bench")]
+        let mut worker_local_published: Option<(u64, u64, super::digest::WalV8Digest)> = None;
         #[cfg(test)]
         let mut shadow_published: Option<(u64, super::digest::WalV8Digest)> = None;
         let result = self.state_machine.finish_publish(|mut cycle| {
@@ -10517,6 +10738,21 @@ impl WalV8WorkerDurabilityHandler {
                 #[cfg(feature = "bench")]
                 None,
             )?;
+            #[cfg(feature = "bench")]
+            if let Some(validated_prefix) = cycle.validated_prefix {
+                coordinator.publish_durable_frontier_with_validated_prefix(
+                    cycle.reservation,
+                    validated_prefix,
+                )?;
+                worker_local_published = Some((
+                    cycle.ticket_end,
+                    cycle.reservation.preceding_ticket_end,
+                    cycle.reservation.prefix_digest,
+                ));
+            } else {
+                coordinator.publish_durable_frontier(cycle.reservation)?;
+            }
+            #[cfg(not(feature = "bench"))]
             coordinator.publish_durable_frontier(cycle.reservation)?;
             #[cfg(test)]
             {
@@ -10565,6 +10801,16 @@ impl WalV8WorkerDurabilityHandler {
         if result.is_err() {
             self.poison_and_wake();
         } else {
+            #[cfg(feature = "bench")]
+            if let (Some(local), Some((new_durable_end, preceding_end, prefix_digest))) =
+                (self.worker_local.as_mut(), worker_local_published)
+            {
+                local.on_durable_published_with_frontier_floor(
+                    new_durable_end,
+                    preceding_end,
+                    prefix_digest,
+                )?;
+            }
             #[cfg(test)]
             if let (Some(shadow), Some((new_durable_end, prefix_digest))) =
                 (self.shadow_local.as_mut(), shadow_published)
@@ -10653,14 +10899,36 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             self.poison_and_wake();
             return Ok(());
         }
-        self.pending_data_completions.push(result.tickets.clone());
-        #[cfg(test)]
-        if let Some(shadow) = self.shadow_local.as_mut() {
-            shadow
-                .on_data_group_completed(&self.state_machine.coordinator, result.tickets.clone())?;
+        #[cfg(feature = "bench")]
+        let worker_local_apply_started =
+            (self.worker_local.is_some() && self.critical_path.is_some()).then(Instant::now);
+        #[cfg(feature = "bench")]
+        let handled_worker_local = if let Some(local) = self.worker_local.as_mut() {
+            if let Err(error) = local
+                .on_data_group_completed(&self.state_machine.coordinator, result.tickets.clone())
+            {
+                self.poison_and_wake();
+                return Err(error);
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(feature = "bench"))]
+        let handled_worker_local = false;
+        if !handled_worker_local {
+            self.pending_data_completions.push(result.tickets.clone());
+            #[cfg(test)]
+            if let Some(shadow) = self.shadow_local.as_mut() {
+                shadow.on_data_group_completed(
+                    &self.state_machine.coordinator,
+                    result.tickets.clone(),
+                )?;
+            }
         }
         #[cfg(feature = "bench")]
         if let Some(collector) = self.critical_path.as_mut() {
+            let now = Instant::now();
             let in_fsync = matches!(
                 self.state_machine.phase,
                 DurabilityPhase::FsyncPending { .. }
@@ -10671,7 +10939,11 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     | DurabilityPhase::FsyncPending { .. }
                     | DurabilityPhase::Publishing { .. }
             );
-            collector.on_data_group_finished(Instant::now(), in_fsync, in_active);
+            if let Some(started) = worker_local_apply_started {
+                collector.record_worker_local_data_apply(started, now, in_fsync, in_active);
+            } else {
+                collector.on_data_group_finished(now, in_fsync, in_active);
+            }
         }
         Ok(())
     }
@@ -10685,6 +10957,19 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         if self.state_machine.coordinator.take_worker_retry_notified() {
             self.state_machine.coordinator_retry_after = None;
         }
+        #[cfg(feature = "bench")]
+        let worker_local_eligible = if let Some(local) = self.worker_local.as_mut() {
+            if let Err(error) = local.advance_from_coordinator_ring(&self.state_machine.coordinator)
+            {
+                self.poison_and_wake();
+                return Err(error);
+            }
+            Some(local.eligible_ready_prefix())
+        } else {
+            self.try_flush_pending_data_completions(now)?;
+            None
+        };
+        #[cfg(not(feature = "bench"))]
         self.try_flush_pending_data_completions(now)?;
         if self.state_machine.is_ready_to_publish() {
             self.finish_publish()?;
@@ -10715,6 +11000,91 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             .critical_path
             .as_ref()
             .map(|_| PollScheduleRetryEvents::default());
+        #[cfg(feature = "bench")]
+        let result = if let Some(eligible_prefix) = worker_local_eligible {
+            self.state_machine.poll_schedule_worker_local(
+                now,
+                coalesce_budget,
+                self.coalesce_policy,
+                eligible_prefix,
+                |prefix, now| {
+                    let previous = frontier.lock();
+                    prepare_durability_cycle_with_validated_prefix(
+                        &coordinator,
+                        pending_frontier_offsets,
+                        frames_ready,
+                        extent_preallocator,
+                        extent_preparation,
+                        physical_header_digest,
+                        initial_prefix_digest,
+                        max_file_size,
+                        &previous,
+                        prefix,
+                        false,
+                        now,
+                    )
+                },
+                |frame_offset, required_end| {
+                    try_check_extent_prepared_and_consume_credit_with(
+                        extent_preallocator,
+                        extent_preparation,
+                        frame_offset,
+                        required_end,
+                    )
+                },
+                |frame_offset, required_end| {
+                    prepare_extent_fallback_with(
+                        extent_preallocator,
+                        extent_preparation,
+                        frame_offset,
+                        required_end,
+                    )
+                },
+                retry_events.as_mut(),
+            )
+        } else {
+            self.state_machine.poll_schedule_with_diagnostics(
+                now,
+                coalesce_budget,
+                self.coalesce_policy,
+                |first_ticket, ready, now| {
+                    let previous = frontier.lock();
+                    prepare_durability_cycle_nonblocking_with(
+                        &coordinator,
+                        pending_frontier_offsets,
+                        frames_ready,
+                        extent_preallocator,
+                        extent_preparation,
+                        physical_header_digest,
+                        initial_prefix_digest,
+                        max_file_size,
+                        &previous,
+                        first_ticket,
+                        ready,
+                        false,
+                        now,
+                    )
+                },
+                |frame_offset, required_end| {
+                    try_check_extent_prepared_and_consume_credit_with(
+                        extent_preallocator,
+                        extent_preparation,
+                        frame_offset,
+                        required_end,
+                    )
+                },
+                |frame_offset, required_end| {
+                    prepare_extent_fallback_with(
+                        extent_preallocator,
+                        extent_preparation,
+                        frame_offset,
+                        required_end,
+                    )
+                },
+                retry_events.as_mut(),
+            )
+        };
+        #[cfg(not(feature = "bench"))]
         let result = self.state_machine.poll_schedule_with_diagnostics(
             now,
             coalesce_budget,
@@ -11389,6 +11759,7 @@ impl WalV8LeaderWriter {
             worker_coalesce_mode: "dynamic",
             worker_coordinator_retry_us: DEFAULT_WORKER_COORDINATOR_RETRY_US,
             worker_coordinator_retry_mode: "timer",
+            worker_durability_state_mode: "coordinator",
             worker_critical_path_enabled: false,
             worker_critical_path_snapshot: None,
             dedicated_durability_diagnostics_enabled: false,
@@ -11672,6 +12043,13 @@ impl WalV8LeaderWriter {
                 extent_policy_ok,
                 "v8 embedded worker durability requires non-blocking extent preparation"
             );
+        } else {
+            #[cfg(feature = "bench")]
+            ensure!(
+                requested.worker_durability_state_mode
+                    == WalV8WorkerDurabilityStateMode::Coordinator,
+                "TOYKV_BENCH_V8_WORKER_DURABILITY_STATE_MODE=worker_local requires worker durability"
+            );
         }
         let coalesce_ready_target = effective_config.coalesce_policy;
         let point_buffer_preallocation_enabled =
@@ -11870,6 +12248,8 @@ impl WalV8LeaderWriter {
                 #[cfg(feature = "bench")]
                 let worker_coordinator_retry_us = requested.worker_coordinator_retry_us;
                 #[cfg(feature = "bench")]
+                let worker_durability_state_mode = requested.worker_durability_state_mode;
+                #[cfg(feature = "bench")]
                 let worker_critical_path_for_handler = worker_critical_path.clone();
                 #[cfg(test)]
                 let after_publish_hook_for_handler =
@@ -11878,8 +12258,8 @@ impl WalV8LeaderWriter {
                 let on_deferred_hook_for_handler = Arc::clone(&on_data_completion_deferred_hook);
                 Some(Box::new(
                     move |progress, pending_frontier_offsets, frames_ready| {
-                        Box::new(WalV8WorkerDurabilityHandler::new(
-                            WalV8WorkerDurabilityConfig {
+                        let handler =
+                            WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
                                 coordinator: coordinator_for_handler,
                                 pending_frontier_offsets,
                                 frames_ready,
@@ -11905,8 +12285,11 @@ impl WalV8LeaderWriter {
                                     after_publish_hook_for_handler,
                                 #[cfg(test)]
                                 on_data_completion_deferred_hook: on_deferred_hook_for_handler,
-                            },
-                        ))
+                            });
+                        #[cfg(feature = "bench")]
+                        let handler =
+                            handler.with_worker_durability_state_mode(worker_durability_state_mode);
+                        Box::new(handler)
                     },
                 ))
             } else {
@@ -12678,6 +13061,8 @@ impl WalV8ParallelWriter {
         diagnostics.worker_coordinator_retry_us = self.effective_config.worker_coordinator_retry_us;
         diagnostics.worker_coordinator_retry_mode =
             self.effective_config.worker_coordinator_retry_mode.as_str();
+        diagnostics.worker_durability_state_mode =
+            self.effective_config.worker_durability_state_mode.as_str();
         diagnostics.worker_critical_path_enabled =
             self.effective_config.worker_critical_path_enabled;
         diagnostics.worker_critical_path_snapshot = self
@@ -13896,10 +14281,6 @@ fn prepare_durability_cycle_nonblocking_with(
         .first_data_offset
         .checked_add(u64::try_from(last.frame_buffer_bytes)?)
         .context("v8 Parallel durable DATA end overflows")?;
-    let previous_frontier_end = previous
-        .offset
-        .checked_add(FRAME_LEN_U64)
-        .context("v8 previous FRONTIER end overflows")?;
     let Some(reservation) =
         coordinator.try_reserve_frontier_with(frontier_ticket_end, |reservation| {
             ensure!(
@@ -13913,6 +14294,111 @@ fn prepare_durability_cycle_nonblocking_with(
     else {
         return Ok(NonblockingPrepareOutcome::CoordinatorBusy);
     };
+    build_pending_durability_cycle_from_reservation(
+        coordinator,
+        extent_preallocator,
+        #[cfg(feature = "bench")]
+        extent_preparation,
+        physical_header_digest,
+        initial_prefix_digest,
+        max_file_size,
+        previous,
+        reservation,
+        first_ticket,
+        frontier_ticket_end,
+        last.commit_ts,
+        last_data_end,
+        last.frame_buffer_bytes,
+        #[cfg(feature = "bench")]
+        ready.data_bytes(),
+        #[cfg(feature = "bench")]
+        None,
+        is_solo,
+        now,
+    )
+}
+
+#[cfg(feature = "bench")]
+#[allow(clippy::too_many_arguments)]
+fn prepare_durability_cycle_with_validated_prefix(
+    coordinator: &WalV8ParallelCoordinator,
+    pending_frontier_offsets: &crossbeam_queue::SegQueue<u64>,
+    frames_ready: &Condvar,
+    extent_preallocator: &Option<Arc<WalV8ExtentPreallocator>>,
+    extent_preparation: &Option<Arc<WalV8SlidingExtentPreparation>>,
+    physical_header_digest: [u8; 32],
+    initial_prefix_digest: digest::WalV8Digest,
+    max_file_size: u64,
+    previous: &WalV8ParallelFrontier,
+    prefix: super::worker_durability::ValidatedReadyPrefix,
+    is_solo: bool,
+    now: Instant,
+) -> Result<NonblockingPrepareOutcome> {
+    let last_data_end = prefix
+        .tail_assignment
+        .first_data_offset
+        .checked_add(u64::try_from(prefix.tail_frame_buffer_bytes)?)
+        .context("v8 Parallel durable DATA end overflows")?;
+    let Some(reservation) =
+        coordinator.try_reserve_frontier_with_validated_prefix(prefix, |reservation| {
+            ensure!(
+                reservation.frame_offset.is_multiple_of(FRAME_LEN_U64),
+                "v8 FRONTIER worker offset is not frame aligned"
+            );
+            pending_frontier_offsets.push(reservation.frame_offset);
+            frames_ready.notify_all();
+            Ok(())
+        })?
+    else {
+        return Ok(NonblockingPrepareOutcome::CoordinatorBusy);
+    };
+    build_pending_durability_cycle_from_reservation(
+        coordinator,
+        extent_preallocator,
+        extent_preparation,
+        physical_header_digest,
+        initial_prefix_digest,
+        max_file_size,
+        previous,
+        reservation,
+        prefix.ticket_start,
+        prefix.ticket_end,
+        prefix.tail_assignment.commit_ts,
+        last_data_end,
+        prefix.tail_frame_buffer_bytes,
+        prefix.data_bytes,
+        Some(prefix),
+        is_solo,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pending_durability_cycle_from_reservation(
+    coordinator: &WalV8ParallelCoordinator,
+    extent_preallocator: &Option<Arc<WalV8ExtentPreallocator>>,
+    #[cfg(feature = "bench")] extent_preparation: &Option<Arc<WalV8SlidingExtentPreparation>>,
+    physical_header_digest: [u8; 32],
+    initial_prefix_digest: digest::WalV8Digest,
+    max_file_size: u64,
+    previous: &WalV8ParallelFrontier,
+    reservation: WalV8FrontierReservation,
+    first_ticket: u64,
+    frontier_ticket_end: u64,
+    last_commit_ts: u64,
+    last_data_end: u64,
+    last_frame_buffer_bytes: usize,
+    #[cfg(feature = "bench")] data_bytes: u64,
+    #[cfg(feature = "bench")] validated_prefix: Option<
+        super::worker_durability::ValidatedReadyPrefix,
+    >,
+    is_solo: bool,
+    now: Instant,
+) -> Result<NonblockingPrepareOutcome> {
+    let previous_frontier_end = previous
+        .offset
+        .checked_add(FRAME_LEN_U64)
+        .context("v8 previous FRONTIER end overflows")?;
     let cycle_guard = WalV8FrontierCycleGuard::new(coordinator);
     let durable_end = last_data_end.max(previous_frontier_end);
     ensure!(
@@ -13926,7 +14412,7 @@ fn prepare_durability_cycle_nonblocking_with(
         .checked_add(FRAME_LEN_U64)
         .context("v8 Parallel FRONTIER extent end overflows")?;
     if is_solo
-        && last.frame_buffer_bytes == WAL_V8_FRAME_LEN
+        && last_frame_buffer_bytes == WAL_V8_FRAME_LEN
         && let Some(preallocator) = extent_preallocator
     {
         preallocator.register_solo_point_frontier(reservation.frame_offset, frontier_end)?;
@@ -13947,7 +14433,7 @@ fn prepare_durability_cycle_nonblocking_with(
             .context("v8 FRONTIER generation overflows")?,
         ticket_end: frontier_ticket_end,
         durable_end,
-        last_commit_ts: last.commit_ts,
+        last_commit_ts,
         prefix_digest: reservation.prefix_digest,
         previous_frontier_offset: previous.offset,
         previous_frontier_digest: previous.digest,
@@ -13975,7 +14461,9 @@ fn prepare_durability_cycle_nonblocking_with(
         cycle_guard,
         extent_credit_consumed,
         #[cfg(feature = "bench")]
-        data_bytes: ready.data_bytes(),
+        validated_prefix,
+        #[cfg(feature = "bench")]
+        data_bytes,
         #[cfg(feature = "bench")]
         preparation_wall_ns: 0,
         #[cfg(feature = "bench")]
@@ -14118,6 +14606,8 @@ impl WalV8ParallelWriter {
             frontier_digest,
             cycle_guard,
             extent_credit_consumed: true,
+            #[cfg(feature = "bench")]
+            validated_prefix: None,
             #[cfg(feature = "bench")]
             data_bytes: ready.data_bytes(),
             #[cfg(feature = "bench")]
@@ -27770,7 +28260,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_happy_path_and_publish() -> Result<()> {
+    fn durability_state_machine_happy_path_and_publish() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (writer, mut driver, cycle, ticket_end) = prepare_test_durability_cycle(dir.path())?;
         let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
@@ -27838,7 +28328,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_eintr_retries_write_and_fsync() -> Result<()> {
+    fn durability_state_machine_eintr_retries_write_and_fsync() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (writer, mut driver, cycle, ticket_end) = prepare_test_durability_cycle(dir.path())?;
         let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
@@ -27898,7 +28388,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_short_write_and_io_error_poison() -> Result<()> {
+    fn durability_state_machine_short_write_and_io_error_poison() -> Result<()> {
         for (fail_at_fsync, cqe_result) in [
             (false, (WAL_V8_FRAME_LEN - 1) as i32),
             (false, 0),
@@ -27941,7 +28431,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_duplicate_and_illegal_cqes_poison() -> Result<()> {
+    fn durability_state_machine_duplicate_and_illegal_cqes_poison() -> Result<()> {
         // 1. CQE while Staged (never submitted in WorkerCore) is rejected by WorkerCore.
         {
             let dir = tempfile::tempdir()?;
@@ -28032,8 +28522,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_poison_retains_worker_buffer_until_cqe_reaped() -> Result<()>
-    {
+    fn durability_state_machine_poison_retains_worker_buffer_until_cqe_reaped() -> Result<()> {
         // 1. FrontierWrite Submitted -> poison() retains buffer in WorkerCore until CQE is reaped.
         {
             let dir = tempfile::tempdir()?;
@@ -28098,7 +28587,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_publish_failure_and_external_poison() -> Result<()> {
+    fn durability_state_machine_publish_failure_and_external_poison() -> Result<()> {
         // 1. Publish callback returning Err transitions to Poisoned, poisons coordinator, and
         //    drains.
         {
@@ -28168,7 +28657,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_multi_cycle_reuse() -> Result<()> {
+    fn durability_state_machine_multi_cycle_reuse() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2a-multi-cycle.wal");
         let installed = install_empty(&path, header())?;
@@ -28270,7 +28759,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_drop_poisons_and_worker_protects_buffer() -> Result<()> {
+    fn durability_state_machine_drop_poisons_and_worker_protects_buffer() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
         let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
@@ -28314,7 +28803,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_enqueue_failure_leaves_no_phantom_pending_token() -> Result<()> {
+    fn durability_enqueue_failure_leaves_no_phantom_pending_token() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
         let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
@@ -28340,7 +28829,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_ready_durability_cancellation_settles_state_machine() -> Result<()> {
+    fn ready_durability_cancellation_settles_state_machine() -> Result<()> {
         // 1. Ready FrontierWrite cancelled by WorkerCore::close() retires buffer and drains SM.
         {
             let dir = tempfile::tempdir()?;
@@ -28396,7 +28885,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_ambiguous_durability_submission_retains_buffer_until_cqe() -> Result<()> {
+    fn ambiguous_durability_submission_retains_buffer_until_cqe() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
         let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
@@ -28437,7 +28926,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_nonblocking_ready_prefix_and_coalescing_deadline() -> Result<()> {
+    fn nonblocking_ready_prefix_and_coalescing_deadline() -> Result<()> {
         // 1. Early flush when ready_prefix.len() reaches admitted_ticket_count.
         {
             let dir = tempfile::tempdir()?;
@@ -28593,7 +29082,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_nonblocking_frontier_reservation_does_not_block_on_full_group_slots() -> Result<()> {
+    fn nonblocking_frontier_reservation_does_not_block_on_full_group_slots() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2b-nonblock-reserve.wal");
         let installed = install_empty(&path, header())?;
@@ -28671,7 +29160,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_nonblocking_extent_pending_defers_and_resumes_without_blocking() -> Result<()> {
+    fn nonblocking_extent_pending_defers_and_resumes_without_blocking() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2b-extent-pending.wal");
         let installed = install_empty(&path, header())?;
@@ -28892,7 +29381,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_external_poison_stops_coalescing_and_extent_pending_cleanly() -> Result<()> {
+    fn external_poison_stops_coalescing_and_extent_pending_cleanly() -> Result<()> {
         // 1. External poison during Coalescing.
         {
             let dir = tempfile::tempdir()?;
@@ -28990,7 +29479,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_real_extent_boundary_crossing_nonblocking_lookahead_and_point_only() -> Result<()> {
+    fn real_extent_boundary_crossing_nonblocking_lookahead_and_point_only() -> Result<()> {
         const MAX_FILE_SIZE: u64 = 128 * 1024;
         const WINDOW_BYTES: u64 = 16 * 1024;
 
@@ -29077,7 +29566,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_nonblocking_frontier_registration_with_saturated_group_slots() -> Result<()> {
+    fn nonblocking_frontier_registration_with_saturated_group_slots() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2b-saturated-slots.wal");
         let installed = install_empty(&path, header())?;
@@ -29200,7 +29689,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_coalesce_policy_point_only_target_flushes_immediately() -> Result<()> {
+    fn coalesce_policy_point_only_target_flushes_immediately() -> Result<()> {
         // 1. With PointOnly(2), 2 ready Point tickets + 1 unfinished Point ticket flush immediately
         //    without entering Coalescing.
         {
@@ -29312,8 +29801,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_coordinator_contention_defers_without_blocking_and_exposes_trait_hooks() -> Result<()>
-    {
+    fn coordinator_contention_defers_without_blocking_and_exposes_trait_hooks() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2b-coordinator-contention.wal");
         let installed = install_empty(&path, header())?;
@@ -29420,8 +29908,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_extent_pending_needs_preparation_fallback_transitions_without_poisoning() -> Result<()>
-    {
+    fn extent_pending_needs_preparation_fallback_transitions_without_poisoning() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2b-extent-pending-needs-prep.wal");
         let installed = install_empty(&path, header())?;
@@ -29500,8 +29987,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_coalescing_expired_deadline_with_coordinator_contention_uses_retry_deadline()
-    -> Result<()> {
+    fn coalescing_expired_deadline_with_coordinator_contention_uses_retry_deadline() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2b-coalescing-retry-deadline.wal");
         let installed = install_empty(&path, header())?;
@@ -29623,7 +30109,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_worker_durability_end_to_end_sync_async_and_recovery() -> Result<()> {
+    fn worker_durability_end_to_end_sync_async_and_recovery() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2c-e2e.wal");
         let installed = install_empty(&path, header())?;
@@ -29710,7 +30196,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_worker_durability_graceful_close_and_rotation_drain() -> Result<()> {
+    fn worker_durability_graceful_close_and_rotation_drain() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let seg1 = dir.path().join("u2-2c-rot-1.wal");
         let seg2 = dir.path().join("u2-2c-rot-2.wal");
@@ -29792,8 +30278,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_worker_durability_defers_data_completions_under_coordinator_contention() -> Result<()>
-    {
+    fn worker_durability_defers_data_completions_under_coordinator_contention() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2c-contention.wal");
         let installed = install_empty(&path, header())?;
@@ -29967,7 +30452,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_worker_durability_error_propagation_wakes_sync_and_async_waiters() -> Result<()> {
+    fn worker_durability_error_propagation_wakes_sync_and_async_waiters() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2c-poison.wal");
         let installed = install_empty(&path, header())?;
@@ -30070,7 +30555,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_worker_durability_rejects_ineligible_backends_and_configs() -> Result<()> {
+    fn worker_durability_rejects_ineligible_backends_and_configs() -> Result<()> {
         let dir = tempfile::tempdir()?;
 
         // 1. Eager (non-Cursor) rejected.
@@ -30196,7 +30681,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u2_2c_worker_durability_records_profile_counters_per_cycle() -> Result<()> {
+    fn worker_durability_records_profile_counters_per_cycle() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2c-profile-counters.wal");
         let installed = install_empty(&path, header())?;
@@ -30244,7 +30729,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_external_poison_clears_pending_data_completions_and_worker_shuts_down() -> Result<()> {
+    fn external_poison_clears_pending_data_completions_and_worker_shuts_down() -> Result<()> {
         // 1. Handler-level check: pending DATA completions are cleared on external poison,
         //    `durability_is_idle()` becomes true, and post-poison DATA completions are ignored.
         {
@@ -30400,7 +30885,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_coalesce_budget_from_last_sync_matches_policy() {
+    fn coalesce_budget_from_last_sync_matches_policy() {
         assert_eq!(coalesce_budget_from_last_sync(None), Duration::ZERO);
         assert_eq!(
             coalesce_budget_from_last_sync(Some(Duration::from_micros(50))),
@@ -30418,7 +30903,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1a_worker_coalesce_mode_parses_and_computes_budgets() -> Result<()> {
+    fn worker_coalesce_mode_parses_and_computes_budgets() -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
 
         assert_eq!(
@@ -30467,7 +30952,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1a_worker_coalesce_modes_control_state_machine_coalescing() -> Result<()> {
+    fn worker_coalesce_modes_control_state_machine_coalescing() -> Result<()> {
         for (mode, last_sync, expected_deadline_us) in [
             (
                 WalV8WorkerCoalesceMode::Off,
@@ -30566,7 +31051,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_publication_barrier_prevents_stale_frontier_on_sync_and_close() -> Result<()> {
+    fn publication_barrier_prevents_stale_frontier_on_sync_and_close() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2c-pub-barrier.wal");
         let installed = install_empty(&path, header())?;
@@ -30670,7 +31155,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_pitr_accounted_quota_no_reservation_leak() -> Result<()> {
+    fn pitr_accounted_quota_no_reservation_leak() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2c-accounted-quota.wal");
         let wal_header = header();
@@ -30755,7 +31240,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_negative_and_short_cqe_poison_and_wake_waiters() -> Result<()> {
+    fn negative_and_short_cqe_poison_and_wake_waiters() -> Result<()> {
         for is_short_write in [true, false] {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join(if is_short_write {
@@ -30899,7 +31384,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_engine_native_async_put_uses_worker_durability() -> Result<()> {
+    fn engine_native_async_put_uses_worker_durability() -> Result<()> {
         use crate::{
             lsm_storage::{KvEngine, LsmStorageOptions},
             pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions},
@@ -30994,7 +31479,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_engine_rotation_and_recovery_with_worker_durability() -> Result<()> {
+    fn engine_rotation_and_recovery_with_worker_durability() -> Result<()> {
         use crate::{
             lsm_storage::{KvEngine, LsmStorageOptions},
             pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions},
@@ -31082,10 +31567,11 @@ mod tests {
 
     #[cfg(feature = "chaos-testing")]
     #[test]
-    fn failpoint_u2_2c_worker_durability_crashes_at_durability_boundaries() -> Result<()> {
+    fn failpoint_worker_durability_crashes_at_durability_boundaries() -> Result<()> {
         const CHILD_WAL_ENV: &str = "TOY_KV_V8_U22C_CRASH_CHILD_WAL";
         const CHILD_ACK_ENV: &str = "TOY_KV_V8_U22C_CRASH_CHILD_ACK";
-        const TEST_NAME: &str = "wal::v8::leader::tests::failpoint_u2_2c_worker_durability_crashes_at_durability_boundaries";
+        const TEST_NAME: &str =
+            "wal::v8::leader::tests::failpoint_worker_durability_crashes_at_durability_boundaries";
         const CRASH_POINTS: [(&str, u64, u64); 4] = [
             ("wal_v8.parallel.after_data_write", 0, 0),
             ("wal_v8.parallel.after_frontier_write", 0, 1),
@@ -31256,7 +31742,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1b_worker_critical_path_env_parses_valid_and_rejects_invalid() -> Result<()> {
+    fn worker_critical_path_env_parses_valid_and_rejects_invalid() -> Result<()> {
         use std::ffi::OsStr;
 
         assert!(!worker_critical_path_enabled_from_value(None)?);
@@ -31278,7 +31764,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1b_worker_latency_histogram_records_delta_and_percentiles() {
+    fn worker_latency_histogram_records_delta_and_percentiles() {
         let mut before = crate::wal::WalWorkerLatencyHistogram::default();
         before.record(10);
         before.record(20);
@@ -31306,7 +31792,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1b_worker_critical_path_records_stages_and_contention_counters() -> Result<()> {
+    fn worker_critical_path_records_stages_and_contention_counters() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u3_1b.wal");
         let installed = install_empty(&path, header())?;
@@ -31432,7 +31918,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_1_worker_coordinator_retry_us_parses_and_validates() -> Result<()> {
+    fn worker_coordinator_retry_us_parses_and_validates() -> Result<()> {
         use std::ffi::OsStr;
 
         assert_eq!(worker_coordinator_retry_us_from_value(None)?, 200);
@@ -31460,8 +31946,8 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_1_coordinator_retry_budget_applies_only_to_coordinator_retry_not_extent_pending()
-    -> Result<()> {
+    fn coordinator_retry_budget_applies_only_to_coordinator_retry_not_extent_pending() -> Result<()>
+    {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u3_1c_1_retry_budget.wal");
         let installed = install_empty(&path, header())?;
@@ -31618,6 +32104,7 @@ mod tests {
                         frontier_digest: [0; 32],
                         cycle_guard: WalV8FrontierCycleGuard::new(&writer.coordinator),
                         extent_credit_consumed: false,
+                        validated_prefix: None,
                         data_bytes: 0,
                         preparation_wall_ns: 0,
                         preparation_cpu_ns: 0,
@@ -31640,7 +32127,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_1_worker_coordinator_retry_us_surfaces_in_io_diagnostics() -> Result<()> {
+    fn worker_coordinator_retry_us_surfaces_in_io_diagnostics() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u3_1c_1_diag.wal");
         let installed = install_empty(&path, header())?;
@@ -31669,7 +32156,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_2_worker_coordinator_retry_mode_parses_and_validates() -> Result<()> {
+    fn worker_coordinator_retry_mode_parses_and_validates() -> Result<()> {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
@@ -31701,7 +32188,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_2_event_driven_retry_wakes_on_unlock_coalesces_and_clears_deadline() -> Result<()> {
+    fn event_driven_retry_wakes_on_unlock_coalesces_and_clears_deadline() -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let dir = tempfile::tempdir()?;
@@ -31878,7 +32365,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_2_worker_coordinator_retry_mode_surfaces_in_io_diagnostics() -> Result<()> {
+    fn worker_coordinator_retry_mode_surfaces_in_io_diagnostics() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u3_1c_2_diag.wal");
         let installed = install_empty(&path, header())?;
@@ -31907,8 +32394,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_2_same_poll_data_apply_busy_cleared_by_notification_closes_retry_episode() -> Result<()>
-    {
+    fn same_poll_data_apply_busy_cleared_by_notification_closes_retry_episode() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u3_1c_2_episode.wal");
         let installed = install_empty(&path, header())?;
@@ -32022,7 +32508,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_2_event_driven_retry_wakes_real_worker_before_fallback_timer() -> Result<()> {
+    fn event_driven_retry_wakes_real_worker_before_fallback_timer() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u3_1c_2_real_worker.wal");
         let installed = install_empty(&path, header())?;
@@ -32109,7 +32595,7 @@ mod tests {
     }
 
     #[test]
-    fn u4_1a_worker_handler_shadow_validates_out_of_order_wraparound_and_publish() -> Result<()> {
+    fn worker_handler_shadow_validates_out_of_order_wraparound_and_publish() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u4_1a_shadow.wal");
         let installed = install_empty(&path, header())?;
@@ -32225,6 +32711,468 @@ mod tests {
             3
         );
         assert_eq!(writer.coordinator.durable_ticket_end(), 3);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_durability_state_mode_parses_and_validates() -> Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(
+            WalV8WorkerDurabilityStateMode::from_value(None)?,
+            WalV8WorkerDurabilityStateMode::Coordinator
+        );
+        assert_eq!(
+            WalV8WorkerDurabilityStateMode::from_value(Some(OsStr::new("coordinator")))?,
+            WalV8WorkerDurabilityStateMode::Coordinator
+        );
+        assert_eq!(
+            WalV8WorkerDurabilityStateMode::from_value(Some(OsStr::new("worker_local")))?,
+            WalV8WorkerDurabilityStateMode::WorkerLocal
+        );
+        assert!(WalV8WorkerDurabilityStateMode::from_value(Some(OsStr::new("invalid"))).is_err());
+        let non_utf8 = OsStr::from_bytes(&[0xff, 0xfe]);
+        assert!(WalV8WorkerDurabilityStateMode::from_value(Some(non_utf8)).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_local_handler_zero_data_apply_and_ready_snapshot_busy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u4_1b_worker_local.wal");
+        let installed = install_empty(&path, header())?;
+        let writer =
+            match open_parallel_with_progress_mode(&path, &installed, WalV8ProgressMode::Cursor) {
+                Ok(writer) => Arc::new(writer),
+                Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+        writer.coordinator.enable_segment_driver();
+
+        let cp_slot = Arc::new(Mutex::new(
+            crate::wal::WalWorkerCriticalPathSnapshot::default(),
+        ));
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: writer.coordinator.clone(),
+            pending_frontier_offsets: Arc::clone(&writer.io.pending_frontier_offsets),
+            frames_ready: Arc::clone(&writer.io.frames_ready),
+            extent_preallocator: writer.io.extent_preallocator.clone(),
+            extent_preparation: writer.io.extent_preparation.clone(),
+            progress: Arc::clone(&writer.io.progress),
+            ticket_resources: Arc::clone(&writer.ticket_resources),
+            frontier: Arc::clone(&writer.frontier),
+            has_reservation_owner: writer.reservation_owner.is_some(),
+            physical_header_digest: header().physical_digest()?,
+            initial_prefix_digest: header().initial_prefix_digest()?,
+            max_file_size: 1024 * 1024,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Off,
+            worker_coordinator_retry_us: 200,
+            worker_critical_path: Some(Arc::clone(&cp_slot)),
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        })
+        .with_worker_durability_state_mode(WalV8WorkerDurabilityStateMode::WorkerLocal);
+
+        let b0 = batch(1);
+        let p0 = writer.preflight_batch_with_write_class(
+            &b0,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j0 = writer.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p0),
+            1,
+            b0.recorded_at,
+        )?;
+        j0.finish()?;
+
+        // Hold the Coordinator lock while DATA completes and poll_durability runs:
+        // `on_data_group_finished` and `ready` inspection must not contend on
+        // CoordinatorState (`data_apply_busy_count == 0`, `ready_snapshot_busy_count == 0`);
+        // only `try_reserve_frontier_with_validated_prefix` contends (`frontier_prepare_busy_count
+        // >= 1`).
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let coord = writer.coordinator.clone();
+        let holder = thread::spawn(move || -> Result<()> {
+            coord.with_allocation_tail(|_| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("lock holder did not enter with_allocation_tail")?;
+
+        let now = Instant::now();
+        handler.on_data_group_finished(&GroupWriteResult {
+            group_id: 0,
+            tickets: 0..1,
+            write_count: 1,
+            write_bytes: WAL_V8_FRAME_LEN as u64,
+            error: None,
+        })?;
+        assert!(handler.pending_data_completions.is_empty());
+
+        let op = handler.poll_durability(now)?;
+        assert!(matches!(op, DurabilityNextOp::None));
+        let _ = release_tx.send(());
+        holder
+            .join()
+            .map_err(|_| anyhow::anyhow!("lock holder panicked"))??;
+
+        let summary = handler
+            .critical_path
+            .as_ref()
+            .expect("critical path collector")
+            .snapshot
+            .summarize();
+        assert_eq!(summary.data_apply_busy_count, 0);
+        assert_eq!(summary.ready_snapshot_busy_count, 0);
+        assert!(summary.frontier_prepare_busy_count >= 1);
+
+        // Once unlocked and past the retry deadline, FRONTIER prepare + publish succeed.
+        let op = handler.poll_durability(now + Duration::from_micros(250))?;
+        let DurabilityNextOp::EnqueueFrontierWrite {
+            token: frontier_token,
+            buffer: write_buf,
+            ..
+        } = op
+        else {
+            anyhow::bail!("expected EnqueueFrontierWrite after lock release");
+        };
+        let op = handler.on_durability_terminal(DurabilityTerminal::Completed(
+            CompletedDurabilityOp {
+                kind: DurabilitySqeKind::FrontierWrite,
+                token: frontier_token,
+                result: WAL_V8_FRAME_LEN as i32,
+                write_len: WAL_V8_FRAME_LEN,
+                buffer: Some(write_buf),
+            },
+        ))?;
+        let DurabilityNextOp::EnqueueFsync { token: fsync_token } = op else {
+            anyhow::bail!("expected EnqueueFsync after frontier write terminal");
+        };
+        let op = handler.on_durability_terminal(DurabilityTerminal::Completed(
+            CompletedDurabilityOp {
+                kind: DurabilitySqeKind::Fsync,
+                token: fsync_token,
+                result: 0,
+                write_len: 0,
+                buffer: None,
+            },
+        ))?;
+        assert!(matches!(op, DurabilityNextOp::None));
+        assert_eq!(writer.coordinator.durable_ticket_end(), 1);
+        assert_eq!(
+            handler.worker_local.as_ref().unwrap().durable_ticket_end(),
+            1
+        );
+
+        let collector = handler
+            .critical_path
+            .as_ref()
+            .expect("critical path collector");
+        assert!(collector.pending_data_arrivals.is_empty());
+        let summary = collector.snapshot.summarize();
+        assert_eq!(summary.data_apply_busy_count, 0);
+        assert_eq!(summary.ready_snapshot_busy_count, 0);
+        assert_eq!(summary.pending_data_groups_max, 0);
+        assert_eq!(summary.data_cqe_to_apply.count, 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_local_concurrent_async_puts_close_and_recover() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u4_1b_real_async.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+        requested.worker_critical_path_enabled = true;
+
+        let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
+            Ok(owner) => Arc::new(owner),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping u4_1b real async worker test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()?;
+
+        rt.block_on(async {
+            let next_commit_ts = Arc::new(Mutex::new(1_u64));
+            let mut tasks = Vec::new();
+            for _worker_id in 0..8_u64 {
+                let owner = Arc::clone(&owner);
+                let next_commit_ts = Arc::clone(&next_commit_ts);
+                tasks.push(tokio::spawn(async move {
+                    for _iter in 0..8_u64 {
+                        // Serialize commit_ts allocation + WAL admission so
+                        // `commit_ts` stays strictly monotonic, then run
+                        // encode/finish and `wait_durable_async` concurrently.
+                        let b;
+                        let (j, ticket) = {
+                            let mut ts_guard = next_commit_ts.lock();
+                            let seq = *ts_guard;
+                            *ts_guard += 1;
+                            b = batch(seq);
+                            let p = owner.preflight_batch_with_write_class(
+                                &b,
+                                LIVE_WAL_V5_LIMITS,
+                                WalV8WriteClass::Point,
+                            )?;
+                            let j = owner.admit_prepared_point_batch(
+                                WalV8PointAdmissionScratch::new(p),
+                                seq,
+                                b.recorded_at,
+                            )?;
+                            let ticket = j.assignment().segment_ticket;
+                            (j, ticket)
+                        };
+                        j.finish()?;
+                        owner.wait_durable_async(ticket).await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }));
+            }
+            for task in tasks {
+                task.await
+                    .map_err(|err| anyhow::anyhow!("task panicked: {err}"))??;
+            }
+            Ok::<(), anyhow::Error>(())
+        })?;
+
+        let diag = owner.io_diagnostics();
+        assert!(diag.worker_durability_enabled);
+        assert_eq!(diag.worker_durability_state_mode, "worker_local");
+        let cp = diag
+            .worker_critical_path_snapshot
+            .expect("critical path snapshot")
+            .summarize();
+        assert_eq!(cp.data_apply_busy_count, 0);
+        assert_eq!(cp.ready_snapshot_busy_count, 0);
+        assert_eq!(cp.pending_data_groups_max, 0);
+        assert!(cp.data_cqe_to_apply.count > 0);
+
+        owner.close_segment_driver()?;
+        assert_eq!(owner.coordinator.durable_ticket_end(), 64);
+        let durable_frontier = owner.frontier.lock().frontier;
+        let owner = Arc::try_unwrap(owner)
+            .map_err(|_| anyhow::anyhow!("expected single owner after tasks joined"))?;
+        drop(owner);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(replayed_batches(&path, &recovered)?.len(), 64);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_local_mixed_point_batch_rotation_and_recover() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let seg1 = dir.path().join("u4_1b_rot_1.wal");
+        let seg2 = dir.path().join("u4_1b_rot_2.wal");
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+        requested.worker_critical_path_enabled = true;
+
+        let h1 = header();
+        let installed1 = install_empty(&seg1, h1)?;
+        let owner1 = match open_parallel_with_worker_durability(&seg1, &installed1, requested) {
+            Ok(owner) => owner,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping u4_1b real rotation worker test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let b1_point = batch(101);
+        let p1 = owner1.preflight_batch_with_write_class(
+            &b1_point,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j1 = owner1.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p1),
+            101,
+            b1_point.recorded_at,
+        )?;
+        j1.finish()?;
+
+        let b1_batch = batch(102);
+        let pb1 = owner1.preflight_batch_with_write_class(
+            &b1_batch,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Batch,
+        )?;
+        let jb1 = owner1.admit_prepared_batch(pb1, 102, b1_batch.recorded_at)?;
+        let t1_end = jb1.assignment().segment_ticket + 1;
+        jb1.finish()?;
+        owner1.wait_durable(t1_end - 1)?;
+
+        let cp1 = owner1
+            .io_diagnostics()
+            .worker_critical_path_snapshot
+            .expect("critical path snapshot 1")
+            .summarize();
+        assert_eq!(cp1.data_apply_busy_count, 0);
+        assert_eq!(cp1.ready_snapshot_busy_count, 0);
+
+        owner1.close_segment_driver()?;
+        let f1 = owner1.frontier.lock().frontier;
+        let recovered1 = super::super::install::recover_and_install_active(
+            &seg1,
+            &[boundary_for(h1, f1)],
+            h1.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(
+            replayed_batches(&seg1, &recovered1)?,
+            vec![b1_point, b1_batch]
+        );
+        drop(owner1);
+
+        // Rotate to segment 2 with new segment_id and incarnation.
+        let mut h2 = header();
+        h2.segment_id = crate::pitr::SegmentId(h1.segment_id.0 + 1);
+        h2.incarnation = [0x99; 16];
+        let installed2 = install_empty(&seg2, h2)?;
+        let owner2 = open_parallel_with_worker_durability(&seg2, &installed2, requested)?;
+
+        let b2_batch = batch(201);
+        let pb2 = owner2.preflight_batch_with_write_class(
+            &b2_batch,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Batch,
+        )?;
+        let jb2 = owner2.admit_prepared_batch(pb2, 201, b2_batch.recorded_at)?;
+        jb2.finish()?;
+
+        let b2_point = batch(202);
+        let p2 = owner2.preflight_batch_with_write_class(
+            &b2_point,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j2 = owner2.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p2),
+            202,
+            b2_point.recorded_at,
+        )?;
+        let t2_end = j2.assignment().segment_ticket + 1;
+        j2.finish()?;
+        owner2.wait_durable(t2_end - 1)?;
+
+        let cp2 = owner2
+            .io_diagnostics()
+            .worker_critical_path_snapshot
+            .expect("critical path snapshot 2")
+            .summarize();
+        assert_eq!(cp2.data_apply_busy_count, 0);
+        assert_eq!(cp2.ready_snapshot_busy_count, 0);
+
+        owner2.close_segment_driver()?;
+        let f2 = owner2.frontier.lock().frontier;
+        let recovered2 = super::super::install::recover_and_install_active(
+            &seg2,
+            &[boundary_for(h2, f2)],
+            h2.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(
+            replayed_batches(&seg2, &recovered2)?,
+            vec![b2_batch, b2_point]
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_local_poison_and_recovery_preserves_durable_prefix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u4_1b_real_poison.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+
+        let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
+            Ok(owner) => owner,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping u4_1b real poison worker test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let b0 = batch(1);
+        let p0 = owner.preflight_batch_with_write_class(
+            &b0,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j0 = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p0),
+            1,
+            b0.recorded_at,
+        )?;
+        let t0 = j0.assignment().segment_ticket;
+        j0.finish()?;
+        owner.wait_durable(t0)?;
+        let durable_frontier = owner.frontier.lock().frontier;
+
+        // Poison the coordinator; subsequent waits/admissions must fail cleanly.
+        owner.coordinator.poison();
+        assert!(owner.wait_durable(t0 + 1).is_err());
+        drop(owner);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(replayed_batches(&path, &recovered)?, vec![b0]);
         Ok(())
     }
 }

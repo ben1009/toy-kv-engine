@@ -7597,7 +7597,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_1_sqe_tag_isolation_and_overflow() {
+    fn sqe_tag_isolation_and_overflow() {
         let data = WorkerSqeTag::data(RequestId(42));
         let frontier = WorkerSqeTag::frontier_write(99);
         let fsync = WorkerSqeTag::fsync(100);
@@ -7647,7 +7647,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_1_unified_fifo_partial_submission_and_durability_priority() {
+    fn unified_fifo_partial_submission_and_durability_priority() {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut core = WorkerCore::new();
         core.enqueue(make_group(0..1, 0, 1, 4096, &drops))
@@ -7701,7 +7701,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_1_unified_ambiguous_submission_protects_both_data_and_frontier() {
+    fn unified_ambiguous_submission_protects_both_data_and_frontier() {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut core = WorkerCore::new();
         core.enqueue(make_group(0..1, 0, 1, 4096, &drops))
@@ -7752,7 +7752,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_1_unified_cqe_dispatch_routes_data_frontier_and_fsync() -> Result<()> {
+    fn unified_cqe_dispatch_routes_data_frontier_and_fsync() -> Result<()> {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut core = WorkerCore::new();
         let buffer_pool = ArrayQueue::new(4);
@@ -7927,7 +7927,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_1_real_io_uring_frontier_write_and_datasync_roundtrip() -> Result<()> {
+    fn real_io_uring_frontier_write_and_datasync_roundtrip() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-1-ring.wal");
         let file = OpenOptions::new()
@@ -8021,7 +8021,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_1_close_rejects_kernel_owned_durability_and_cancels_ready_op() {
+    fn close_rejects_kernel_owned_durability_and_cancels_ready_op() {
         // 1. Ready FrontierWrite cancels and retires its buffer cleanly.
         let drops = Arc::new(AtomicUsize::new(0));
         let mut core = WorkerCore::new();
@@ -8145,7 +8145,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_1_real_io_uring_o_direct_mixed_data_frontier_and_datasync_dispatch() -> Result<()> {
+    fn real_io_uring_o_direct_mixed_data_frontier_and_datasync_dispatch() -> Result<()> {
         let base =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-opt/u2-1-direct-tests");
         std::fs::create_dir_all(&base).context("create direct test base directory")?;
@@ -8329,7 +8329,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_process_completions_hands_raw_eintr_cqe_and_buffer_to_handler() -> Result<()> {
+    fn process_completions_hands_raw_eintr_cqe_and_buffer_to_handler() -> Result<()> {
         struct EintrRetryHandler {
             observed: Vec<(super::DurabilitySqeKind, u64, i32, usize)>,
         }
@@ -8491,7 +8491,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_process_completions_follow_up_enqueue_failure_notifies_handler() -> Result<()> {
+    fn process_completions_follow_up_enqueue_failure_notifies_handler() -> Result<()> {
         struct BadFollowUpHandler {
             failed: Option<(super::DurabilitySqeKind, u64)>,
         }
@@ -8566,7 +8566,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_wait_for_worker_progress_wakes_on_deadline() {
+    fn wait_for_worker_progress_wakes_on_deadline() {
         let (fake_cq, _peer) = UnixStream::pair().expect("fake CQ socket");
         let wake = WorkerWake::new().expect("eventfd");
         let started = std::time::Instant::now();
@@ -8582,8 +8582,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_worker_graceful_shutdown_drains_ready_durability_op_instead_of_cancelling()
-    -> Result<()> {
+    fn worker_graceful_shutdown_drains_ready_durability_op_instead_of_cancelling() -> Result<()> {
         struct GracefulShutdownHandler {
             completed: Vec<(super::DurabilitySqeKind, u64, i32)>,
             cancelled: usize,

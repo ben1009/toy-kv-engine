@@ -342,6 +342,7 @@ struct CoordinatorInner {
     /// DATA submitter can identify a lone admitted head without taking the
     /// coordinator lock under its submission lock.
     admitted_ticket_end: AtomicU64,
+    outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize,
     /// Avoid timestamping every DATA completion unless detailed sync
     /// diagnostics are enabled for this WAL.
     #[cfg(feature = "bench")]
@@ -1308,6 +1309,13 @@ impl WalV8ParallelCoordinator {
         self.inner.max_inflight_tickets
     }
 
+    pub(crate) fn has_outstanding_batch_tickets_atomic(&self) -> bool {
+        self.inner
+            .outstanding_batch_tickets_atomic
+            .load(Ordering::Acquire)
+            > 0
+    }
+
     pub(crate) fn try_read_progress_ring_admitted(
         &self,
         ticket: u64,
@@ -1689,6 +1697,7 @@ impl WalV8ParallelCoordinator {
                 durability_changed: Condvar::new(),
                 lifecycle_flags: AtomicU8::new(0),
                 admitted_ticket_end: AtomicU64::new(config.next_ticket),
+                outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(feature = "bench")]
                 data_completion_timestamps_enabled: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "bench")]
@@ -3084,6 +3093,58 @@ impl WalV8ParallelCoordinator {
         Ok(reservation)
     }
 
+    /// Non-blocking `FRONTIER` reservation driven directly by a Worker-validated
+    /// `ValidatedReadyPrefix` (RFC 034 U4.1b), without reading `state.ready_cursor`,
+    /// scanning `state.tickets`, or reading `prefix_digest_after`.
+    pub(crate) fn try_reserve_frontier_with_validated_prefix<F>(
+        &self,
+        prefix: super::worker_durability::ValidatedReadyPrefix,
+        publish: F,
+    ) -> Result<Option<WalV8FrontierReservation>>
+    where
+        F: FnOnce(WalV8FrontierReservation) -> Result<()>,
+    {
+        let Some(mut state) = self.try_lock_state_for_worker() else {
+            return Ok(None);
+        };
+        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+        ensure!(
+            state.pending_frontier.is_none(),
+            "v8 FRONTIER cycle is already in progress"
+        );
+        if prefix.segment_incarnation != self.inner.segment_incarnation
+            || prefix.ticket_start != state.durable_ticket_end
+            || prefix.ticket_end <= state.durable_ticket_end
+            || prefix.ticket_end < state.last_frontier_ticket_end
+            || prefix.ticket_end > state.next_ticket
+        {
+            poison_locked(&self.inner, &mut state);
+            anyhow::bail!("v8 ValidatedReadyPrefix does not match coordinator bounds");
+        }
+        let frame_offset = state.next_data_offset;
+        let frontier_end = frame_offset
+            .checked_add(FRAME_LEN_U64)
+            .context("v8 FRONTIER allocation end overflows")?;
+        ensure!(
+            frontier_end <= self.inner.max_file_size,
+            "v8 FRONTIER exceeds the configured segment limit"
+        );
+        let reservation = WalV8FrontierReservation {
+            ticket_end: prefix.ticket_end,
+            frame_offset,
+            preceding_ticket_end: state.next_ticket,
+            prefix_digest: prefix.prefix_digest,
+        };
+        state.next_data_offset = frontier_end;
+        state.pending_frontier = Some(reservation);
+        if let Err(error) = publish(reservation) {
+            poison_locked(&self.inner, &mut state);
+            return Err(error).context("publish v8 FRONTIER offset to DATA submitter");
+        }
+        signal_change(&self.inner, &mut state);
+        Ok(Some(reservation))
+    }
+
     /// Publish a FRONTIER only after its write and the covering WAL sync have
     /// succeeded. The caller must disarm the covered producer guards next.
     pub(crate) fn publish_durable_frontier(
@@ -3100,6 +3161,144 @@ impl WalV8ParallelCoordinator {
         reservation: WalV8FrontierReservation,
     ) -> Result<WalV8DurabilityPublishMetrics> {
         self.publish_durable_frontier_with_metrics(reservation, true)
+    }
+
+    /// Publish a FRONTIER reserved from a Worker-validated `ValidatedReadyPrefix`
+    /// (RFC 034 U4.1b), retiring the prefix without scanning `state.tickets` for
+    /// `data_complete` or `prefix_digest_after`.
+    pub(crate) fn publish_durable_frontier_with_validated_prefix(
+        &self,
+        reservation: WalV8FrontierReservation,
+        prefix: super::worker_durability::ValidatedReadyPrefix,
+    ) -> Result<()> {
+        self.publish_durable_frontier_with_validated_prefix_metrics(reservation, prefix, false)
+            .map(|_| ())
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn publish_durable_frontier_with_validated_prefix_sampled(
+        &self,
+        reservation: WalV8FrontierReservation,
+        prefix: super::worker_durability::ValidatedReadyPrefix,
+    ) -> Result<WalV8DurabilityPublishMetrics> {
+        self.publish_durable_frontier_with_validated_prefix_metrics(reservation, prefix, true)
+    }
+
+    fn publish_durable_frontier_with_validated_prefix_metrics(
+        &self,
+        reservation: WalV8FrontierReservation,
+        prefix: super::worker_durability::ValidatedReadyPrefix,
+        sample: bool,
+    ) -> Result<WalV8DurabilityPublishMetrics> {
+        #[cfg(feature = "bench")]
+        let publish_started = sample.then(Instant::now);
+        #[cfg(feature = "bench")]
+        let publish_cpu_started = sample.then(super::digest::thread_cpu_time_ns);
+        #[cfg(feature = "bench")]
+        let lock_wait_started = sample.then(Instant::now);
+        #[cfg(feature = "bench")]
+        let lock_wait_cpu_started = sample.then(super::digest::thread_cpu_time_ns);
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
+        #[cfg(feature = "bench")]
+        let coordinator_lock_wait_ns = lock_wait_started
+            .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+            .unwrap_or_default();
+        #[cfg(feature = "bench")]
+        let coordinator_lock_wait_cpu_ns = lock_wait_cpu_started
+            .map(|started| super::digest::thread_cpu_time_ns().saturating_sub(started))
+            .unwrap_or_default();
+        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+        if state.pending_frontier != Some(reservation) {
+            poison_locked(&self.inner, &mut state);
+            anyhow::bail!("v8 durable FRONTIER differs from its active reservation");
+        }
+        let Some(ticket_span) = reservation.ticket_end.checked_sub(state.durable_ticket_end) else {
+            poison_locked(&self.inner, &mut state);
+            anyhow::bail!("v8 durable FRONTIER moves the ticket boundary backwards");
+        };
+        let ticket_count = match usize::try_from(ticket_span) {
+            Ok(count) => count,
+            Err(error) => {
+                poison_locked(&self.inner, &mut state);
+                return Err(error.into());
+            }
+        };
+        let Some(frontier_end) = reservation.frame_offset.checked_add(FRAME_LEN_U64) else {
+            poison_locked(&self.inner, &mut state);
+            anyhow::bail!("v8 durable FRONTIER end overflows");
+        };
+        if ticket_count == 0
+            || ticket_count > state.tickets.len()
+            || prefix.segment_incarnation != self.inner.segment_incarnation
+            || prefix.ticket_start != state.durable_ticket_end
+            || prefix.ticket_end != reservation.ticket_end
+            || prefix.prefix_digest != reservation.prefix_digest
+            || reservation.preceding_ticket_end < reservation.ticket_end
+            || reservation.preceding_ticket_end > state.next_ticket
+            || frontier_end < state.last_frontier_end
+            || frontier_end > state.next_data_offset
+            || frontier_end > self.inner.max_file_size
+            || prefix.reserved_bytes > state.reserved_bytes
+            || prefix.batch_ticket_count > state.outstanding_batch_tickets
+        {
+            poison_locked(&self.inner, &mut state);
+            anyhow::bail!("v8 durable FRONTIER covers an invalid ValidatedReadyPrefix");
+        }
+        if let Some(progress_ring) = &self.inner.progress_ring
+            && let Err(error) =
+                progress_ring.retire_prefix(state.durable_ticket_end, reservation.ticket_end)
+        {
+            poison_locked(&self.inner, &mut state);
+            return Err(error).context("retire v8 progress ring durable prefix");
+        }
+        for _ in 0..ticket_count {
+            let _ = state.tickets.pop_front();
+        }
+        state.outstanding_batch_tickets -= prefix.batch_ticket_count;
+        self.inner
+            .outstanding_batch_tickets_atomic
+            .fetch_sub(prefix.batch_ticket_count, Ordering::Release);
+        debug_assert_eq!(
+            state.outstanding_batch_tickets,
+            state
+                .tickets
+                .iter()
+                .filter(|ticket| ticket.plan.write_class == WalV8WriteClass::Batch)
+                .count(),
+            "outstanding_batch_tickets out of sync after validated-prefix retirement"
+        );
+        if let Some(cursor) = &mut state.ready_cursor
+            && cursor.ticket_end < reservation.ticket_end
+        {
+            cursor.ticket_end = reservation.ticket_end;
+            #[cfg(feature = "bench")]
+            {
+                cursor.data_bytes = 0;
+            }
+        }
+        // Keep Coordinator's folded watermark monotonic with durable publication
+        // so `durable_ticket_end <= ready_cursor.ticket_end <= folded_ticket_end`
+        // holds in `worker_local` mode without copying intermediate state back.
+        if state.folded_ticket_end < reservation.ticket_end {
+            state.folded_ticket_end = reservation.ticket_end;
+            state.folded_prefix_digest = reservation.prefix_digest;
+        }
+        self.finish_durable_publish_locked(
+            state,
+            reservation,
+            ticket_span,
+            frontier_end,
+            prefix.reserved_bytes,
+            sample,
+            #[cfg(feature = "bench")]
+            publish_started,
+            #[cfg(feature = "bench")]
+            publish_cpu_started,
+            #[cfg(feature = "bench")]
+            coordinator_lock_wait_ns,
+            #[cfg(feature = "bench")]
+            coordinator_lock_wait_cpu_ns,
+        )
     }
 
     fn publish_durable_frontier_with_metrics(
@@ -3241,6 +3440,9 @@ impl WalV8ParallelCoordinator {
                 );
                 if let Some(next) = state.outstanding_batch_tickets.checked_sub(1) {
                     state.outstanding_batch_tickets = next;
+                    self.inner
+                        .outstanding_batch_tickets_atomic
+                        .fetch_sub(1, Ordering::Release);
                 } else {
                     poison_locked(&self.inner, &mut state);
                     anyhow::bail!("v8 outstanding_batch_tickets underflowed on Batch retirement");
@@ -3262,6 +3464,40 @@ impl WalV8ParallelCoordinator {
         {
             cursor.data_bytes = data_bytes;
         }
+        self.finish_durable_publish_locked(
+            state,
+            reservation,
+            ticket_span,
+            frontier_end,
+            prefix_reserved_bytes,
+            sample,
+            #[cfg(feature = "bench")]
+            publish_started,
+            #[cfg(feature = "bench")]
+            publish_cpu_started,
+            #[cfg(feature = "bench")]
+            coordinator_lock_wait_ns,
+            #[cfg(feature = "bench")]
+            coordinator_lock_wait_cpu_ns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_durable_publish_locked(
+        &self,
+        mut state: DurabilityStateGuard<'_>,
+        reservation: WalV8FrontierReservation,
+        ticket_span: u64,
+        frontier_end: u64,
+        prefix_reserved_bytes: u64,
+        sample: bool,
+        #[cfg(feature = "bench")] publish_started: Option<Instant>,
+        #[cfg(feature = "bench")] publish_cpu_started: Option<u64>,
+        #[cfg(feature = "bench")] coordinator_lock_wait_ns: u64,
+        #[cfg(feature = "bench")] coordinator_lock_wait_cpu_ns: u64,
+    ) -> Result<WalV8DurabilityPublishMetrics> {
+        #[cfg(not(feature = "bench"))]
+        let _ = ticket_span;
         state.reserved_bytes -= prefix_reserved_bytes;
         #[cfg(feature = "bench")]
         let durable_ticket_start = state.durable_ticket_end;
@@ -3717,6 +3953,11 @@ impl WalV8ParallelCoordinator {
     /// Return the folded digest at a ticket end still represented in the live
     /// admission window, or the current durable digest. Older durable prefixes
     /// are intentionally not retained here.
+    ///
+    /// Note: in `worker_local` durability mode, intermediate digest folding
+    /// lives in `WorkerLocalDurabilityState` and `CoordinatorState::folded_ticket_end`
+    /// only advances on durable publication, so this returns `None` for
+    /// undurable worker-local tickets.
     pub(crate) fn prefix_digest_at(&self, ticket_end: u64) -> Option<WalV8Digest> {
         let state = self.inner.state.lock();
         if state.poisoned || ticket_end < state.durable_ticket_end {
@@ -4406,6 +4647,9 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
         });
         if is_batch_ticket {
             state.outstanding_batch_tickets += 1;
+            self.inner
+                .outstanding_batch_tickets_atomic
+                .fetch_add(1, Ordering::Release);
         }
         state.next_ticket = next_ticket;
         state.next_data_offset = data_end;
