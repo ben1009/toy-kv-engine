@@ -173,3 +173,26 @@ Because `spawn_blocking` remains on the Point Put hot path until U4–U5, U3 scr
 | `Async C64` CPU/put | No regression vs A3 (`69.53 µs` reference) | Continue lowering |
 | `Async C64` P99 | ≤ 5% regression vs A3 | Continue lowering |
 | `Batch64` (tput, CPU/put, P99) | ≤ 5% regression vs existing Worker | No material regression |
+
+## U3.1 Durability Critical Path Attribution Plan
+
+U3 screening ([GCP screening report](../docs/wal/benchmarks/rfc-033-u3-screening-gcp-20261206.md)) confirmed lower CPU/put (**-5.1% to -11.6%**) and fewer voluntary context switches (**-9.2% to -13.4%** on `Async C8–C64`), but showed a **-27.7% to -39.3%** throughput regression on mid/high-concurrency Point workloads (`Point w=8/16/32`, `Async C8–C64`) alongside roughly half as many syncs and doubled `puts/sync`.
+
+To attribute that throughput loss without conflating mechanisms, U3.1 runs in three isolated diagnostic stages before U3.2 acceptance:
+
+| Stage | Deliverable | Purpose |
+| --- | --- | --- |
+| **U3.1a** | `TOYKV_BENCH_V8_WORKER_COALESCE=dynamic\|off\|100us` (`#[cfg(feature = "bench")]`, default `dynamic`) | 4-arm A/B (`Segment`, `Unified Dynamic`, `Unified Off`, `Unified 100µs`) across `Point1`, `Point16`, `Point32`, and `Async C16` (5 reps × 4 = 80 runs) to isolate coalescing wait impact. |
+| **U3.1b** | Worker-local / sampled critical-path stage timing (`DATA CQE → Apply`, coordinator retry, coalescing wait, extent pending, `FRONTIER` enqueue→submit / submit→CQE, `Fsync` enqueue→submit / submit→CQE, publication lock, cycle interval P50/P95/P99) | Attribute remaining per-cycle latency without adding profiling overhead to the hot path. |
+| **U3.1c** | Fsync / DATA pipeline A/B (including `io_uring` `opcode::Fsync` vs synchronous `fdatasync` isolation and DATA completion overlap) | Select the targeted optimization based on U3.1a–b attribution. |
+| **U3.2** | Formal 30–50 repetition paired qualification | Verify throughput recovery while preserving CPU/put gains. |
+
+### U3.1 / U3.2 Stage Targets (vs Segment Driver Baseline)
+
+| Metric | U3 Screening (`Unified`) | Next-Stage Target |
+| --- | --- | --- |
+| `Point16` throughput | 34,578 puts/s | ≥ 54,500 puts/s |
+| `Point32` throughput | 48,350 puts/s | ≥ 66,500 puts/s |
+| `Async C16` throughput | 34,896 puts/s | ≥ 55,500 puts/s |
+| `Async C32` throughput | 52,967 puts/s | ≥ 76,700 puts/s |
+| `Async C16` CPU/put | 56.04 µs | ≤ 56.04 µs |
