@@ -10130,6 +10130,30 @@ impl WorkerCriticalPathCollector {
         }
     }
 
+    fn record_worker_local_data_apply(
+        &mut self,
+        started: Instant,
+        finished: Instant,
+        in_fsync: bool,
+        in_active_durability: bool,
+    ) {
+        let apply_ns = finished
+            .saturating_duration_since(started)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        self.snapshot.data_cqe_to_apply.record(apply_ns);
+        if in_fsync {
+            self.snapshot.data_cqe_during_fsync_count =
+                self.snapshot.data_cqe_during_fsync_count.saturating_add(1);
+        }
+        if in_active_durability {
+            self.snapshot.data_cqe_during_active_durability_count = self
+                .snapshot
+                .data_cqe_during_active_durability_count
+                .saturating_add(1);
+        }
+    }
+
     fn record_data_apply_deferred(&mut self, now: Instant) {
         self.snapshot.data_apply_deferred_count =
             self.snapshot.data_apply_deferred_count.saturating_add(1);
@@ -10876,6 +10900,8 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             return Ok(());
         }
         #[cfg(feature = "bench")]
+        let worker_local_apply_started = self.worker_local.is_some().then(Instant::now);
+        #[cfg(feature = "bench")]
         let handled_worker_local = if let Some(local) = self.worker_local.as_mut() {
             if let Err(error) = local
                 .on_data_group_completed(&self.state_machine.coordinator, result.tickets.clone())
@@ -10901,6 +10927,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         }
         #[cfg(feature = "bench")]
         if let Some(collector) = self.critical_path.as_mut() {
+            let now = Instant::now();
             let in_fsync = matches!(
                 self.state_machine.phase,
                 DurabilityPhase::FsyncPending { .. }
@@ -10911,7 +10938,11 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     | DurabilityPhase::FsyncPending { .. }
                     | DurabilityPhase::Publishing { .. }
             );
-            collector.on_data_group_finished(Instant::now(), in_fsync, in_active);
+            if let Some(started) = worker_local_apply_started {
+                collector.record_worker_local_data_apply(started, now, in_fsync, in_active);
+            } else {
+                collector.on_data_group_finished(now, in_fsync, in_active);
+            }
         }
         Ok(())
     }
@@ -32849,14 +32880,292 @@ mod tests {
             1
         );
 
-        let summary = handler
+        let collector = handler
             .critical_path
             .as_ref()
-            .expect("critical path collector")
-            .snapshot
-            .summarize();
+            .expect("critical path collector");
+        assert!(collector.pending_data_arrivals.is_empty());
+        let summary = collector.snapshot.summarize();
         assert_eq!(summary.data_apply_busy_count, 0);
         assert_eq!(summary.ready_snapshot_busy_count, 0);
+        assert_eq!(summary.pending_data_groups_max, 0);
+        assert_eq!(summary.data_cqe_to_apply.count, 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn u4_1b_real_worker_local_concurrent_async_puts_close_and_recover() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u4_1b_real_async.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+        requested.worker_critical_path_enabled = true;
+
+        let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
+            Ok(owner) => Arc::new(owner),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping u4_1b real async worker test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()?;
+
+        rt.block_on(async {
+            let mut tasks = Vec::new();
+            for worker_id in 0..8_u64 {
+                let owner = Arc::clone(&owner);
+                tasks.push(tokio::spawn(async move {
+                    for iter in 0..8_u64 {
+                        let seq = worker_id * 100 + iter + 1;
+                        let b = batch(seq);
+                        let p = owner.preflight_batch_with_write_class(
+                            &b,
+                            LIVE_WAL_V5_LIMITS,
+                            WalV8WriteClass::Point,
+                        )?;
+                        let j = owner.admit_prepared_point_batch(
+                            WalV8PointAdmissionScratch::new(p),
+                            seq,
+                            b.recorded_at,
+                        )?;
+                        let ticket = j.assignment().segment_ticket;
+                        j.finish()?;
+                        owner.wait_durable_async(ticket).await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }));
+            }
+            for task in tasks {
+                task.await
+                    .map_err(|err| anyhow::anyhow!("task panicked: {err}"))??;
+            }
+            Ok::<(), anyhow::Error>(())
+        })?;
+
+        let diag = owner.io_diagnostics();
+        assert!(diag.worker_durability_enabled);
+        assert_eq!(diag.worker_durability_state_mode, "worker_local");
+        let cp = diag
+            .worker_critical_path_snapshot
+            .expect("critical path snapshot")
+            .summarize();
+        assert_eq!(cp.data_apply_busy_count, 0);
+        assert_eq!(cp.ready_snapshot_busy_count, 0);
+        assert_eq!(cp.pending_data_groups_max, 0);
+        assert!(cp.data_cqe_to_apply.count > 0);
+
+        owner.close_segment_driver()?;
+        assert_eq!(owner.coordinator.durable_ticket_end(), 64);
+        let durable_frontier = owner.frontier.lock().frontier;
+        let owner = Arc::try_unwrap(owner)
+            .map_err(|_| anyhow::anyhow!("expected single owner after tasks joined"))?;
+        drop(owner);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(replayed_batches(&path, &recovered)?.len(), 64);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn u4_1b_real_worker_local_mixed_point_batch_rotation_and_recover() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let seg1 = dir.path().join("u4_1b_rot_1.wal");
+        let seg2 = dir.path().join("u4_1b_rot_2.wal");
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+        requested.worker_critical_path_enabled = true;
+
+        let h1 = header();
+        let installed1 = install_empty(&seg1, h1)?;
+        let owner1 = match open_parallel_with_worker_durability(&seg1, &installed1, requested) {
+            Ok(owner) => owner,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping u4_1b real rotation worker test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let b1_point = batch(101);
+        let p1 = owner1.preflight_batch_with_write_class(
+            &b1_point,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j1 = owner1.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p1),
+            101,
+            b1_point.recorded_at,
+        )?;
+        j1.finish()?;
+
+        let b1_batch = batch(102);
+        let pb1 = owner1.preflight_batch_with_write_class(
+            &b1_batch,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Batch,
+        )?;
+        let jb1 = owner1.admit_prepared_batch(pb1, 102, b1_batch.recorded_at)?;
+        let t1_end = jb1.assignment().segment_ticket + 1;
+        jb1.finish()?;
+        owner1.wait_durable(t1_end - 1)?;
+
+        let cp1 = owner1
+            .io_diagnostics()
+            .worker_critical_path_snapshot
+            .expect("critical path snapshot 1")
+            .summarize();
+        assert_eq!(cp1.data_apply_busy_count, 0);
+        assert_eq!(cp1.ready_snapshot_busy_count, 0);
+
+        owner1.close_segment_driver()?;
+        let f1 = owner1.frontier.lock().frontier;
+        let recovered1 = super::super::install::recover_and_install_active(
+            &seg1,
+            &[boundary_for(h1, f1)],
+            h1.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(
+            replayed_batches(&seg1, &recovered1)?,
+            vec![b1_point, b1_batch]
+        );
+        drop(owner1);
+
+        // Rotate to segment 2 with new segment_id and incarnation.
+        let mut h2 = header();
+        h2.segment_id = crate::pitr::SegmentId(h1.segment_id.0 + 1);
+        h2.incarnation = [0x99; 16];
+        let installed2 = install_empty(&seg2, h2)?;
+        let owner2 = open_parallel_with_worker_durability(&seg2, &installed2, requested)?;
+
+        let b2_batch = batch(201);
+        let pb2 = owner2.preflight_batch_with_write_class(
+            &b2_batch,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Batch,
+        )?;
+        let jb2 = owner2.admit_prepared_batch(pb2, 201, b2_batch.recorded_at)?;
+        jb2.finish()?;
+
+        let b2_point = batch(202);
+        let p2 = owner2.preflight_batch_with_write_class(
+            &b2_point,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j2 = owner2.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p2),
+            202,
+            b2_point.recorded_at,
+        )?;
+        let t2_end = j2.assignment().segment_ticket + 1;
+        j2.finish()?;
+        owner2.wait_durable(t2_end - 1)?;
+
+        let cp2 = owner2
+            .io_diagnostics()
+            .worker_critical_path_snapshot
+            .expect("critical path snapshot 2")
+            .summarize();
+        assert_eq!(cp2.data_apply_busy_count, 0);
+        assert_eq!(cp2.ready_snapshot_busy_count, 0);
+
+        owner2.close_segment_driver()?;
+        let f2 = owner2.frontier.lock().frontier;
+        let recovered2 = super::super::install::recover_and_install_active(
+            &seg2,
+            &[boundary_for(h2, f2)],
+            h2.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(
+            replayed_batches(&seg2, &recovered2)?,
+            vec![b2_batch, b2_point]
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn u4_1b_real_worker_local_poison_and_recovery_preserves_durable_prefix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u4_1b_real_poison.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+
+        let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
+            Ok(owner) => owner,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping u4_1b real poison worker test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let b0 = batch(1);
+        let p0 = owner.preflight_batch_with_write_class(
+            &b0,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j0 = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p0),
+            1,
+            b0.recorded_at,
+        )?;
+        let t0 = j0.assignment().segment_ticket;
+        j0.finish()?;
+        owner.wait_durable(t0)?;
+        let durable_frontier = owner.frontier.lock().frontier;
+
+        // Poison the coordinator; subsequent waits/admissions must fail cleanly.
+        owner.coordinator.poison();
+        assert!(owner.wait_durable(t0 + 1).is_err());
+        drop(owner);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(replayed_batches(&path, &recovered)?, vec![b0]);
         Ok(())
     }
 }

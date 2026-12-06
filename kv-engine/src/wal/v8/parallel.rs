@@ -3276,6 +3276,13 @@ impl WalV8ParallelCoordinator {
                 cursor.data_bytes = 0;
             }
         }
+        // Keep Coordinator's folded watermark monotonic with durable publication
+        // so `durable_ticket_end <= ready_cursor.ticket_end <= folded_ticket_end`
+        // holds in `worker_local` mode without copying intermediate state back.
+        if state.folded_ticket_end < reservation.ticket_end {
+            state.folded_ticket_end = reservation.ticket_end;
+            state.folded_prefix_digest = reservation.prefix_digest;
+        }
         self.finish_durable_publish_locked(
             state,
             reservation,
@@ -3946,6 +3953,11 @@ impl WalV8ParallelCoordinator {
     /// Return the folded digest at a ticket end still represented in the live
     /// admission window, or the current durable digest. Older durable prefixes
     /// are intentionally not retained here.
+    ///
+    /// Note: in `worker_local` durability mode, intermediate digest folding
+    /// lives in `WorkerLocalDurabilityState` and `CoordinatorState::folded_ticket_end`
+    /// only advances on durable publication, so this returns `None` for
+    /// undurable worker-local tickets.
     pub(crate) fn prefix_digest_at(&self, ticket_end: u64) -> Option<WalV8Digest> {
         let state = self.inner.state.lock();
         if state.poisoned || ticket_end < state.durable_ticket_end {
