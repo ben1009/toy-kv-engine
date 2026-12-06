@@ -2,7 +2,7 @@
 
 ## Decision & Causal Confirmation
 
-- **Causal bottleneck confirmed**: Reducing `TOYKV_BENCH_V8_WORKER_COORDINATOR_RETRY_US` from `200 µs` to `5 µs` (keeping `ExtentPending` at `200 µs`, `worker_coalesce_mode = dynamic`, `io_uring` fsync, and the DATA pipeline unchanged) recovered the majority of the multi-writer throughput regression without increasing CPU/put or P99 latency:
+- **Causal bottleneck confirmed**: Reducing `TOYKV_BENCH_V8_WORKER_COORDINATOR_RETRY_US` from `200 µs` to `5 µs` (keeping `ExtentPending` at `200 µs`, `worker_coalesce_mode = dynamic`, `io_uring` fsync, and the DATA pipeline unchanged) recovered the majority of the multi-writer throughput regression without increasing P99 latency and keeping CPU/put below `Segment` across all workloads (CPU/put dropped on `Point w=16`/`w=32` and rose `+4.06%` on `Async C16` vs `Unified 200 µs`, while remaining `-5.22%` below `Segment`):
   - `Point w=16` (`5 µs`): **+40.35%** throughput vs `Unified 200 µs` (`47,272.8` vs `33,761.5` puts/s; `-14.52%` vs `Segment` `55,445.5` puts/s), **-10.09%** CPU/put (`-8.27%` vs `Segment`), **-10.25%** P99.
   - `Point w=32` (`5 µs`): **+30.12%** throughput vs `Unified 200 µs` (`61,022.0` vs `46,727.1` puts/s; `-9.83%` vs `Segment` `67,410.0` puts/s), **-2.97%** CPU/put (`-7.50%` vs `Segment`), **-13.92%** P99 (`-0.19%` vs `Segment`).
   - `Async C16` (`5 µs`): **+49.43%** throughput vs `Unified 200 µs` (`52,288.4` vs `35,020.1` puts/s; `-9.34%` vs `Segment` `57,411.2` puts/s), **+4.06%** CPU/put vs `Unified 200 µs` (`-5.22%` vs `Segment`), **-7.41%** P99.
@@ -26,7 +26,7 @@
   - `worker_coordinator_retry_us` verified per arm (`200`, `50`, `20`, `5`)
 - **Experimental Design**:
   - 5 arms × 4 workloads (`Point w=1`, `Point w=16`, `Point w=32`, `Async C16`, `num=100,000`, `batch_entries=1`, `latency_sample_every=10`) × 5 interleaved repetitions = **100 runs**.
-  - All 4 `Unified` arms ran with `TOYKV_BENCH_V8_WORKER_CRITICAL_PATH=1`; `Segment` ran with `TOYKV_WAL_V8_SEGMENT_DURABILITY_DRIVER=1` (`worker_durability_enabled = false`).
+  - All 4 `Unified` arms ran with `TOYKV_BENCH_V8_WORKER_CRITICAL_PATH=1`; `Segment` ran with `TOYKV_BENCH_V8_SEGMENT_DURABILITY_DRIVER=1` (`worker_durability_enabled = false`).
 - **Verification**: All 100 planned runs completed (`summary.json` `complete: true`, `remote-exit.json` `failed: false`, `runs_started: 100`, `runs_completed: 100`, bundle SHA-256 `49cd9ec17a1a27b8ebbc85f2c6b4853252e695a795e495c204c18c1095344f68` verified).
 
 ## 5-Repetition Absolute Medians (100 Runs)
