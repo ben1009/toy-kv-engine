@@ -2,7 +2,7 @@
 
 ## Decision & Attribution Summary
 
-- **Primary bottleneck confirmed**: The `200 µs` coordinator retry backoff (`coordinator_retry_wait_ns`) accounts for the dominant share of the remaining average sync-interval gap between `Unified Off` and `Segment` (`153.8 µs` of `170.0 µs` gap on `Point w=16`, `259.1 µs` of `296.0 µs` gap on `Point w=32`, and `149.0 µs` of `166.5 µs` gap on `Async C16`).
+- **Coordinator retry is the leading bottleneck candidate**: Cumulative `200 µs` coordinator retry backoff (`coordinator_retry_wait_ns`) normalized per sync is comparable in magnitude to the remaining average sync-interval gap between `Unified Off` and `Segment` (`153.8 µs/sync` vs `170.0 µs` gap on `Point w=16`, `259.1 µs/sync` vs `296.0 µs` gap on `Point w=32`, and `149.0 µs/sync` vs `166.5 µs` gap on `Async C16`). Because stage metrics can overlap, causal confirmation awaits the U3.1c-1 intervention experiment.
 - **Why retries trigger**: Coordinator retry waits are driven by `data_apply_busy_count` and `ready_snapshot_busy_count` (and, to a lesser extent, `frontier_prepare_busy_count`), indicating contention/pipeline stalls when applying DATA completions and snapshotting the ready prefix before advancing FRONTIER durability.
 - **Secondary contributors**:
   - `fsync` start-to-CQE latency on the `io_uring` path (`43.3–47.1 µs` average in `Unified Off`, `47.6–53.1 µs` in `Unified Dyn`) is higher than `Segment` synchronous `fdatasync` (`23.9–25.0 µs` average on multi-writer workloads), though its `20–25 µs` delta is small compared to the `149–259 µs/sync` retry backoff.
