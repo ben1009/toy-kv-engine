@@ -49,6 +49,7 @@ pub(crate) struct WorkerLocalDurabilityState {
     ready_data_bytes: u64,
     ready_batch_ticket_count: usize,
     ready_tail: Option<(WalV8BatchAssignment, usize)>,
+    last_frontier_ticket_end: u64,
     /// Fixed-capacity ticket-indexed completion ring (O(1), zero heap growth).
     completed_slots: Box<[Option<u64>]>,
     poisoned: bool,
@@ -75,6 +76,7 @@ impl WorkerLocalDurabilityState {
             ready_data_bytes: 0,
             ready_batch_ticket_count: 0,
             ready_tail: None,
+            last_frontier_ticket_end: durable_ticket_end,
             completed_slots: vec![None; capacity].into_boxed_slice(),
             poisoned: false,
         }
@@ -323,6 +325,13 @@ impl WorkerLocalDurabilityState {
         self.validated_ready_prefix_at(self.ready_ticket_end)
     }
 
+    /// Return `validated_ready_prefix()` only when it covers `last_frontier_ticket_end`,
+    /// preserving the physical boundary floor lock-free (RFC 034 U4.1b).
+    pub(crate) fn eligible_ready_prefix(&self) -> Option<ValidatedReadyPrefix> {
+        self.validated_ready_prefix()
+            .filter(|prefix| prefix.ticket_end >= self.last_frontier_ticket_end)
+    }
+
     /// Return an immutable `ValidatedReadyPrefix` for an exact boundary
     /// `ticket_end` within `(durable_ticket_end, ready_ticket_end]`.
     pub(crate) fn validated_ready_prefix_at(
@@ -385,12 +394,30 @@ impl WorkerLocalDurabilityState {
         new_durable_ticket_end: u64,
         expected_prefix_digest: WalV8Digest,
     ) -> Result<()> {
+        self.on_durable_published_with_frontier_floor(
+            new_durable_ticket_end,
+            new_durable_ticket_end,
+            expected_prefix_digest,
+        )
+    }
+
+    /// Retire `[durable_ticket_end, new_durable_ticket_end)` and record the
+    /// `last_frontier_ticket_end` floor from the published `FRONTIER` reservation.
+    pub(crate) fn on_durable_published_with_frontier_floor(
+        &mut self,
+        new_durable_ticket_end: u64,
+        new_last_frontier_ticket_end: u64,
+        expected_prefix_digest: WalV8Digest,
+    ) -> Result<()> {
         ensure!(!self.poisoned, "worker-local durability state is poisoned");
         ensure!(
             new_durable_ticket_end > self.durable_ticket_end
                 && new_durable_ticket_end <= self.ready_ticket_end,
             "worker-local durable publication range is out of bounds"
         );
+        self.last_frontier_ticket_end = self
+            .last_frontier_ticket_end
+            .max(new_last_frontier_ticket_end);
         let count = usize::try_from(new_durable_ticket_end - self.durable_ticket_end)
             .context("worker-local durable publication count exceeds usize")?;
         ensure!(
@@ -940,6 +967,96 @@ mod tests {
         coordinator.poison();
         local.poison();
         drop(e1);
+        Ok(())
+    }
+
+    #[test]
+    fn u4_1b_validated_prefix_reserve_and_publish_wraparound_and_rejects_stale() -> Result<()> {
+        let coordinator = coordinator_cursor(2, 0, test_header(16, 0x77))?;
+        let mut local = new_local(&coordinator);
+
+        // 3 cycles on a capacity-2 ring with mixed Point and Batch tickets,
+        // driving reservation & publication solely through `ValidatedReadyPrefix`.
+        for cycle in 0..3_u64 {
+            let mut guards = Vec::new();
+            for (offset, class) in [WalV8WriteClass::Point, WalV8WriteClass::Batch]
+                .into_iter()
+                .enumerate()
+            {
+                let seq = cycle * 2 + offset as u64 + 1;
+                let b = test_batch(seq);
+                let encoded = admit_and_encode_with_class(&b, &coordinator, class)?;
+                publish_ready_ticket(&coordinator, &encoded)?;
+                guards.push(encoded);
+            }
+            assert!(coordinator.has_outstanding_batch_tickets_atomic());
+
+            let range = (cycle * 2)..(cycle * 2 + 2);
+            local.on_data_group_completed(&coordinator, range)?;
+            local.advance_from_coordinator_ring(&coordinator)?;
+            let prefix = local
+                .eligible_ready_prefix()
+                .expect("validated prefix must be ready");
+            assert_eq!(prefix.batch_ticket_count, 1);
+
+            let reservation = coordinator
+                .try_reserve_frontier_with_validated_prefix(prefix, |_| Ok(()))?
+                .expect("validated-prefix reservation must succeed");
+            assert_eq!(reservation.ticket_end, prefix.ticket_end);
+            assert_eq!(reservation.prefix_digest, prefix.prefix_digest);
+
+            coordinator.publish_durable_frontier_with_validated_prefix(reservation, prefix)?;
+            local.on_durable_published_with_frontier_floor(
+                prefix.ticket_end,
+                reservation.preceding_ticket_end,
+                prefix.prefix_digest,
+            )?;
+            assert!(!coordinator.has_outstanding_batch_tickets_atomic());
+            assert_eq!(coordinator.durable_ticket_end(), prefix.ticket_end);
+
+            let check = coordinator.poison_ticket_prefix_if_pending(prefix.ticket_end);
+            for mut guard in guards {
+                guard.disarm_after_durable_prefix_check(&check);
+            }
+
+            if cycle == 2 {
+                // Stale prefix (old ticket_start) must be rejected without advancing offset.
+                let stale_err = coordinator
+                    .try_reserve_frontier_with_validated_prefix(prefix, |_| Ok(()))
+                    .expect_err("stale ValidatedReadyPrefix must be rejected");
+                assert!(stale_err.to_string().contains("ValidatedReadyPrefix"));
+            }
+        }
+
+        // Verify `eligible_ready_prefix()` enforces `last_frontier_ticket_end` floor
+        // when `preceding_ticket_end > ticket_end`.
+        let floor_coord = coordinator_cursor(4, 0, test_header(17, 0x88))?;
+        let mut floor_local = new_local(&floor_coord);
+        let mut floor_guards = Vec::new();
+        for seq in 1..=2_u64 {
+            let b = test_batch(seq);
+            let encoded = admit_and_encode(&b, &floor_coord)?;
+            publish_ready_ticket(&floor_coord, &encoded)?;
+            floor_guards.push(encoded);
+        }
+        floor_local.on_data_group_completed(&floor_coord, 0..1)?;
+        floor_local.advance_from_coordinator_ring(&floor_coord)?;
+        let p0 = floor_local.eligible_ready_prefix().expect("0..1 ready");
+        let r0 = floor_coord
+            .try_reserve_frontier_with_validated_prefix(p0, |_| Ok(()))?
+            .expect("reserve 0..1 with preceding_ticket_end == 2");
+        assert_eq!(r0.preceding_ticket_end, 2);
+        floor_coord.publish_durable_frontier_with_validated_prefix(r0, p0)?;
+        floor_local.on_durable_published_with_frontier_floor(
+            p0.ticket_end,
+            r0.preceding_ticket_end,
+            p0.prefix_digest,
+        )?;
+        assert!(floor_local.eligible_ready_prefix().is_none());
+
+        floor_coord.poison();
+        floor_local.poison();
+        drop(floor_guards);
         Ok(())
     }
 }

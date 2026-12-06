@@ -2075,6 +2075,7 @@ struct WalIoDiagnosticsRecord {
     worker_coalesce_mode: String,
     worker_coordinator_retry_us: u64,
     worker_coordinator_retry_mode: String,
+    worker_durability_state_mode: String,
     worker_critical_path_enabled: bool,
     #[cfg(feature = "bench")]
     #[serde(skip)]
@@ -2267,6 +2268,7 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
             worker_coalesce_mode: diagnostics.worker_coalesce_mode.to_string(),
             worker_coordinator_retry_us: diagnostics.worker_coordinator_retry_us,
             worker_coordinator_retry_mode: diagnostics.worker_coordinator_retry_mode.to_string(),
+            worker_durability_state_mode: diagnostics.worker_durability_state_mode.to_string(),
             worker_critical_path_enabled: diagnostics.worker_critical_path_enabled,
             worker_critical_path_snapshot: diagnostics.worker_critical_path_snapshot,
             dedicated_durability_diagnostics_enabled: diagnostics
@@ -2368,6 +2370,7 @@ impl WalIoDiagnosticsRecord {
             && self.worker_coalesce_mode == other.worker_coalesce_mode
             && self.worker_coordinator_retry_us == other.worker_coordinator_retry_us
             && self.worker_coordinator_retry_mode == other.worker_coordinator_retry_mode
+            && self.worker_durability_state_mode == other.worker_durability_state_mode
             && self.worker_critical_path_enabled == other.worker_critical_path_enabled
             && self.dedicated_durability_diagnostics_enabled
                 == other.dedicated_durability_diagnostics_enabled
@@ -13613,6 +13616,7 @@ mod tests {
                         worker_coalesce_mode: "dynamic".to_string(),
                         worker_coordinator_retry_us: 200,
                         worker_coordinator_retry_mode: "timer".to_string(),
+                        worker_durability_state_mode: "coordinator".to_string(),
                         worker_critical_path_enabled: false,
                         #[cfg(feature = "bench")]
                         worker_critical_path_snapshot: None,
@@ -13697,6 +13701,7 @@ mod tests {
                         worker_coalesce_mode: "dynamic".to_string(),
                         worker_coordinator_retry_us: 200,
                         worker_coordinator_retry_mode: "timer".to_string(),
+                        worker_durability_state_mode: "coordinator".to_string(),
                         worker_critical_path_enabled: false,
                         #[cfg(feature = "bench")]
                         worker_critical_path_snapshot: None,
@@ -13819,6 +13824,14 @@ mod tests {
             assert_eq!(
                 json["result"]["wal_pipeline"]["wal_io_end"]["worker_coordinator_retry_mode"],
                 "timer"
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_start"]["worker_durability_state_mode"],
+                "coordinator"
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_end"]["worker_durability_state_mode"],
+                "coordinator"
             );
             assert_eq!(
                 json["result"]["wal_pipeline"]["wal_io_start"]["worker_critical_path_enabled"],
