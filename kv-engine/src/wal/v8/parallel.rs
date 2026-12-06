@@ -1304,6 +1304,10 @@ impl WalV8ParallelCoordinator {
         self.inner.segment_incarnation
     }
 
+    pub(crate) fn max_inflight_tickets(&self) -> usize {
+        self.inner.max_inflight_tickets
+    }
+
     pub(crate) fn try_read_progress_ring_admitted(
         &self,
         ticket: u64,

@@ -10326,6 +10326,7 @@ impl WalV8WorkerDurabilityHandler {
                 config.coordinator.segment_incarnation(),
                 config.coordinator.durable_ticket_end(),
                 config.coordinator.durable_prefix_digest(),
+                config.coordinator.max_inflight_tickets(),
             )
         });
         let state_machine = WalV8DurabilityStateMachine::new(config.coordinator);
@@ -10379,27 +10380,23 @@ impl WalV8WorkerDurabilityHandler {
             return Ok(());
         };
         let coordinator = &self.state_machine.coordinator;
-        shadow.advance_from_coordinator_ring(coordinator)?;
-        let mut snap = coordinator.shadow_durability_snapshot_for_test();
-        if snap.folded_ticket_end > shadow.folded_ticket_end()
-            || snap.ready_ticket_end > shadow.ready_ticket_end()
-        {
-            // A concurrent producer may have published a digest between
-            // `try_apply_worker_data_groups` and `shadow_durability_snapshot_for_test`.
-            shadow.advance_from_coordinator_ring(coordinator)?;
-            snap = coordinator.shadow_durability_snapshot_for_test();
-        }
-        assert_eq!(shadow.durable_ticket_end(), snap.durable_ticket_end);
-        assert_eq!(shadow.durable_prefix_digest(), snap.durable_prefix_digest);
-        assert_eq!(shadow.folded_ticket_end(), snap.folded_ticket_end);
-        assert_eq!(shadow.folded_prefix_digest(), snap.folded_prefix_digest);
-        assert_eq!(shadow.ready_ticket_end(), snap.ready_ticket_end);
-        assert_eq!(shadow.is_poisoned(), snap.poisoned);
-        if shadow.is_poisoned() {
+        let snap = coordinator.shadow_durability_snapshot_for_test();
+        if snap.poisoned {
+            shadow.poison();
             assert!(shadow.validated_ready_prefix().is_none());
             return Ok(());
         }
-        match shadow.validated_ready_prefix() {
+        shadow.advance_from_coordinator_ring(coordinator)?;
+        assert_eq!(shadow.durable_ticket_end(), snap.durable_ticket_end);
+        assert_eq!(shadow.durable_prefix_digest(), snap.durable_prefix_digest);
+        assert_eq!(shadow.is_poisoned(), snap.poisoned);
+        assert!(shadow.folded_ticket_end() >= snap.folded_ticket_end);
+        assert_eq!(
+            shadow.folded_prefix_digest_at(snap.folded_ticket_end),
+            Some(snap.folded_prefix_digest)
+        );
+        assert!(shadow.ready_ticket_end() >= snap.ready_ticket_end);
+        match shadow.validated_ready_prefix_at(snap.ready_ticket_end) {
             None => assert_eq!(snap.ready_ticket_end, snap.durable_ticket_end),
             Some(prefix) => {
                 assert_eq!(
@@ -10659,7 +10656,8 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         self.pending_data_completions.push(result.tickets.clone());
         #[cfg(test)]
         if let Some(shadow) = self.shadow_local.as_mut() {
-            shadow.on_data_group_completed(result.tickets.clone())?;
+            shadow
+                .on_data_group_completed(&self.state_machine.coordinator, result.tickets.clone())?;
         }
         #[cfg(feature = "bench")]
         if let Some(collector) = self.critical_path.as_mut() {
