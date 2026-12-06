@@ -10900,7 +10900,8 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             return Ok(());
         }
         #[cfg(feature = "bench")]
-        let worker_local_apply_started = self.worker_local.is_some().then(Instant::now);
+        let worker_local_apply_started =
+            (self.worker_local.is_some() && self.critical_path.is_some()).then(Instant::now);
         #[cfg(feature = "bench")]
         let handled_worker_local = if let Some(local) = self.worker_local.as_mut() {
             if let Err(error) = local
@@ -32924,24 +32925,35 @@ mod tests {
             .build()?;
 
         rt.block_on(async {
+            let next_commit_ts = Arc::new(Mutex::new(1_u64));
             let mut tasks = Vec::new();
-            for worker_id in 0..8_u64 {
+            for _worker_id in 0..8_u64 {
                 let owner = Arc::clone(&owner);
+                let next_commit_ts = Arc::clone(&next_commit_ts);
                 tasks.push(tokio::spawn(async move {
-                    for iter in 0..8_u64 {
-                        let seq = worker_id * 100 + iter + 1;
-                        let b = batch(seq);
-                        let p = owner.preflight_batch_with_write_class(
-                            &b,
-                            LIVE_WAL_V5_LIMITS,
-                            WalV8WriteClass::Point,
-                        )?;
-                        let j = owner.admit_prepared_point_batch(
-                            WalV8PointAdmissionScratch::new(p),
-                            seq,
-                            b.recorded_at,
-                        )?;
-                        let ticket = j.assignment().segment_ticket;
+                    for _iter in 0..8_u64 {
+                        // Serialize commit_ts allocation + WAL admission so
+                        // `commit_ts` stays strictly monotonic, then run
+                        // encode/finish and `wait_durable_async` concurrently.
+                        let b;
+                        let (j, ticket) = {
+                            let mut ts_guard = next_commit_ts.lock();
+                            let seq = *ts_guard;
+                            *ts_guard += 1;
+                            b = batch(seq);
+                            let p = owner.preflight_batch_with_write_class(
+                                &b,
+                                LIVE_WAL_V5_LIMITS,
+                                WalV8WriteClass::Point,
+                            )?;
+                            let j = owner.admit_prepared_point_batch(
+                                WalV8PointAdmissionScratch::new(p),
+                                seq,
+                                b.recorded_at,
+                            )?;
+                            let ticket = j.assignment().segment_ticket;
+                            (j, ticket)
+                        };
                         j.finish()?;
                         owner.wait_durable_async(ticket).await?;
                     }
