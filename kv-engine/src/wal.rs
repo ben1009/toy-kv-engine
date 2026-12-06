@@ -194,6 +194,8 @@ pub struct WalIoDiagnostics {
     pub point_buffer_preallocation_enabled: bool,
     pub independent_ack_waiter_enabled: bool,
     pub dedicated_durability_driver_enabled: bool,
+    pub worker_durability_enabled: bool,
+    pub worker_coalesce_mode: &'static str,
     pub dedicated_durability_diagnostics_enabled: bool,
     pub dedicated_durability_requests: u64,
     pub dedicated_durability_wake_signals: u64,

@@ -1312,6 +1312,14 @@ impl WalV8WorkerCoalesceMode {
             Self::Fixed100Us => Duration::from_micros(100),
         }
     }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Dynamic => "dynamic",
+            Self::Off => "off",
+            Self::Fixed100Us => "100us",
+        }
+    }
 }
 
 /// Process-wide V8 WAL configuration requested at Engine open and inherited
@@ -10485,6 +10493,8 @@ impl WalV8LeaderWriter {
             point_buffer_preallocation_enabled: false,
             independent_ack_waiter_enabled: false,
             dedicated_durability_driver_enabled: false,
+            worker_durability_enabled: false,
+            worker_coalesce_mode: "dynamic",
             dedicated_durability_diagnostics_enabled: false,
             dedicated_durability_requests: 0,
             dedicated_durability_wake_signals: 0,
@@ -11740,6 +11750,8 @@ impl WalV8ParallelWriter {
         let mut diagnostics = self.io_diagnostics;
         diagnostics.sliding_extent_preparation = self.io.extent_preparation_diagnostics();
         diagnostics.dedicated_durability_driver_enabled = self.segment_driver_enabled;
+        diagnostics.worker_durability_enabled = self.worker_durability_enabled;
+        diagnostics.worker_coalesce_mode = self.effective_config.worker_coalesce_mode.as_str();
         diagnostics.progress_ring_enabled = self.coordinator.progress_ring_enabled();
         diagnostics.progress_cursor_enabled = self.coordinator.progress_cursor_enabled();
         diagnostics.coalesce_ready_target = self.io.coalesce_ready_target.target_count();
@@ -29448,6 +29460,9 @@ mod tests {
             WalV8WorkerCoalesceMode::from_value(Some(std::ffi::OsStr::new("100us")))?,
             WalV8WorkerCoalesceMode::Fixed100Us
         );
+        assert_eq!(WalV8WorkerCoalesceMode::Dynamic.as_str(), "dynamic");
+        assert_eq!(WalV8WorkerCoalesceMode::Off.as_str(), "off");
+        assert_eq!(WalV8WorkerCoalesceMode::Fixed100Us.as_str(), "100us");
         assert!(WalV8WorkerCoalesceMode::from_value(Some(std::ffi::OsStr::new("200us"))).is_err());
         assert!(
             WalV8WorkerCoalesceMode::from_value(Some(std::ffi::OsStr::from_bytes(b"\xff")))

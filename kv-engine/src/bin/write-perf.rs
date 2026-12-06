@@ -2068,6 +2068,8 @@ struct WalIoDiagnosticsRecord {
     point_buffer_preallocation_enabled: bool,
     independent_ack_waiter_enabled: bool,
     dedicated_durability_driver_enabled: bool,
+    worker_durability_enabled: bool,
+    worker_coalesce_mode: String,
     dedicated_durability_diagnostics_enabled: bool,
     dedicated_durability_requests: u64,
     dedicated_durability_wake_signals: u64,
@@ -2251,6 +2253,8 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
             point_buffer_preallocation_enabled: diagnostics.point_buffer_preallocation_enabled,
             independent_ack_waiter_enabled: diagnostics.independent_ack_waiter_enabled,
             dedicated_durability_driver_enabled: diagnostics.dedicated_durability_driver_enabled,
+            worker_durability_enabled: diagnostics.worker_durability_enabled,
+            worker_coalesce_mode: diagnostics.worker_coalesce_mode.to_string(),
             dedicated_durability_diagnostics_enabled: diagnostics
                 .dedicated_durability_diagnostics_enabled,
             dedicated_durability_requests: diagnostics.dedicated_durability_requests,
@@ -2346,6 +2350,8 @@ impl WalIoDiagnosticsRecord {
             && self.point_buffer_preallocation_enabled == other.point_buffer_preallocation_enabled
             && self.independent_ack_waiter_enabled == other.independent_ack_waiter_enabled
             && self.dedicated_durability_driver_enabled == other.dedicated_durability_driver_enabled
+            && self.worker_durability_enabled == other.worker_durability_enabled
+            && self.worker_coalesce_mode == other.worker_coalesce_mode
             && self.dedicated_durability_diagnostics_enabled
                 == other.dedicated_durability_diagnostics_enabled
             && self.point_resource_retirement_mode == other.point_resource_retirement_mode
@@ -13574,6 +13580,8 @@ mod tests {
                         point_buffer_preallocation_enabled: false,
                         independent_ack_waiter_enabled: false,
                         dedicated_durability_driver_enabled: false,
+                        worker_durability_enabled: false,
+                        worker_coalesce_mode: "dynamic".to_string(),
                         dedicated_durability_diagnostics_enabled: false,
                         dedicated_durability_requests: 0,
                         dedicated_durability_wake_signals: 0,
@@ -13651,6 +13659,8 @@ mod tests {
                         point_buffer_preallocation_enabled: false,
                         independent_ack_waiter_enabled: false,
                         dedicated_durability_driver_enabled: false,
+                        worker_durability_enabled: false,
+                        worker_coalesce_mode: "dynamic".to_string(),
                         dedicated_durability_diagnostics_enabled: false,
                         dedicated_durability_requests: 0,
                         dedicated_durability_wake_signals: 0,
@@ -13738,6 +13748,22 @@ mod tests {
             assert_eq!(
                 json["result"]["wal_pipeline"]["wal_io_end"]["coalesce_ready_target_hits"],
                 2
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_start"]["worker_durability_enabled"],
+                false
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_start"]["worker_coalesce_mode"],
+                "dynamic"
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_end"]["worker_durability_enabled"],
+                false
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_end"]["worker_coalesce_mode"],
+                "dynamic"
             );
             assert_eq!(
                 json["result"]["wal_pipeline"]["wal_io_start"]["data"]["o_direct"],
