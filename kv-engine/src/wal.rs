@@ -196,6 +196,7 @@ pub struct WalIoDiagnostics {
     pub dedicated_durability_driver_enabled: bool,
     pub worker_durability_enabled: bool,
     pub worker_coalesce_mode: &'static str,
+    pub worker_coordinator_retry_us: u64,
     pub worker_critical_path_enabled: bool,
     pub worker_critical_path_snapshot: Option<Arc<WalWorkerCriticalPathSnapshot>>,
     pub dedicated_durability_diagnostics_enabled: bool,
