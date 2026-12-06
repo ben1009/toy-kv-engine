@@ -1260,6 +1260,17 @@ impl<B> DurabilityNextOp<B> {
     }
 }
 
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WorkerWaitWakeReason {
+    RingCqe,
+    Command,
+    Both,
+    Timeout,
+    ImmediateCommand,
+    ImmediateDeadline,
+}
+
 #[allow(dead_code)]
 pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
     fn on_durability_terminal(
@@ -1290,6 +1301,38 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
     fn is_durability_poisoned(&self) -> bool {
         false
     }
+
+    #[cfg(feature = "bench")]
+    fn worker_critical_path_enabled(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_durability_sqe_submitted(&mut self, kind: DurabilitySqeKind, token: u64, at: Instant) {
+        let _ = (kind, token, at);
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_durability_cqe_reaped(&mut self, kind: DurabilitySqeKind, token: u64, at: Instant) {
+        let _ = (kind, token, at);
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_worker_sqe_submit(&mut self, duration: std::time::Duration, sqe_count: usize) {
+        let _ = (duration, sqe_count);
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_worker_wait_finished(
+        &mut self,
+        duration: std::time::Duration,
+        reason: WorkerWaitWakeReason,
+    ) {
+        let _ = (duration, reason);
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_worker_idle_flush_diagnostics(&mut self) {}
 }
 
 struct GroupState {
@@ -3708,7 +3751,7 @@ fn run_worker<B: WorkerBuffer>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_worker_loop<B: WorkerBuffer>(
+fn run_worker_loop<'h, B: WorkerBuffer>(
     ring: &mut io_uring::IoUring,
     buffer_pool: &ArrayQueue<B>,
     commands: &Receiver<WorkerCommand<B>>,
@@ -3722,7 +3765,7 @@ fn run_worker_loop<B: WorkerBuffer>(
     ring_staged: &mut VecDeque<WorkerSqeTag>,
     shutdown_reply: &mut Option<Sender<Result<(), String>>>,
     stopping: &mut bool,
-    mut durability_handler: Option<&mut dyn DurabilityCqeHandler<B>>,
+    mut durability_handler: Option<&mut (dyn DurabilityCqeHandler<B> + 'h)>,
 ) -> Result<()> {
     #[cfg(feature = "chaos-testing")]
     let mut deferred_lowest_group_completions = Vec::new();
@@ -3800,6 +3843,15 @@ fn run_worker_loop<B: WorkerBuffer>(
         }
 
         if !ring_staged.is_empty() {
+            #[cfg(feature = "bench")]
+            flush_staged_writes_with_diagnostics(
+                ring_staged,
+                core,
+                sync_progress,
+                durability_handler.as_deref_mut(),
+                || ring.submit(),
+            )?;
+            #[cfg(not(feature = "bench"))]
             flush_staged_writes(ring_staged, core, sync_progress, || ring.submit())?;
             #[cfg(all(test, feature = "chaos-testing"))]
             crate::chaos::failpoint::before_parallel_wal_completion_drain();
@@ -3898,6 +3950,10 @@ fn run_worker_loop<B: WorkerBuffer>(
                 }
                 return Ok(());
             }
+            #[cfg(feature = "bench")]
+            if let Some(handler) = durability_handler.as_deref_mut() {
+                handler.on_worker_idle_flush_diagnostics();
+            }
             match commands.recv() {
                 Ok(WorkerCommand::Group { id, group, permit }) => {
                     #[cfg(feature = "bench")]
@@ -3977,6 +4033,28 @@ fn run_worker_loop<B: WorkerBuffer>(
             && (core.outstanding_sqe_count() > 0 || durability_deadline.is_some())
         {
             // Wake on either a later group, a CQE, or the next durability deadline.
+            #[cfg(feature = "bench")]
+            if durability_handler
+                .as_deref()
+                .is_some_and(|handler| handler.worker_critical_path_enabled())
+            {
+                let (wait_duration, reason) = wait_for_worker_progress_with_diagnostics(
+                    ring.as_raw_fd(),
+                    wake,
+                    durability_deadline,
+                    || core.can_receive_command(*stopping) && !commands.is_empty(),
+                )
+                .context("failed while waiting for WAL I/O progress")?;
+                if let Some(handler) = durability_handler.as_deref_mut() {
+                    handler.on_worker_wait_finished(wait_duration, reason);
+                }
+            } else {
+                wait_for_worker_progress(ring.as_raw_fd(), wake, durability_deadline, || {
+                    core.can_receive_command(*stopping) && !commands.is_empty()
+                })
+                .context("failed while waiting for WAL I/O progress")?;
+            }
+            #[cfg(not(feature = "bench"))]
             wait_for_worker_progress(ring.as_raw_fd(), wake, durability_deadline, || {
                 core.can_receive_command(*stopping) && !commands.is_empty()
             })
@@ -4138,6 +4216,78 @@ pub(crate) fn flush_staged_writes<B: WorkerBuffer>(
     staged: &mut VecDeque<WorkerSqeTag>,
     core: &mut WorkerCore<B>,
     sync_progress: &WalSyncProgress,
+    submit: impl FnMut() -> io::Result<usize>,
+) -> Result<()> {
+    flush_staged_writes_inner(
+        staged,
+        core,
+        sync_progress,
+        #[cfg(feature = "bench")]
+        None,
+        submit,
+    )
+}
+
+#[cfg(feature = "bench")]
+fn flush_staged_writes_with_diagnostics<'h, B: WorkerBuffer>(
+    staged: &mut VecDeque<WorkerSqeTag>,
+    core: &mut WorkerCore<B>,
+    sync_progress: &WalSyncProgress,
+    durability_handler: Option<&mut (dyn DurabilityCqeHandler<B> + 'h)>,
+    submit: impl FnMut() -> io::Result<usize>,
+) -> Result<()> {
+    flush_staged_writes_inner(staged, core, sync_progress, durability_handler, submit)
+}
+
+#[cfg(feature = "bench")]
+fn flush_staged_writes_inner<'h, B: WorkerBuffer>(
+    staged: &mut VecDeque<WorkerSqeTag>,
+    core: &mut WorkerCore<B>,
+    sync_progress: &WalSyncProgress,
+    mut durability_handler: Option<&mut (dyn DurabilityCqeHandler<B> + 'h)>,
+    mut submit: impl FnMut() -> io::Result<usize>,
+) -> Result<()> {
+    while !staged.is_empty() {
+        let mut io_event = sync_progress.begin_io_event();
+        #[cfg(feature = "bench")]
+        let submit_started = durability_handler
+            .as_deref()
+            .is_some_and(|handler| handler.worker_critical_path_enabled())
+            .then(Instant::now);
+        let (submitted, submitted_at) = submit_staged_writes(
+            staged,
+            core,
+            #[cfg(feature = "bench")]
+            durability_handler.as_deref_mut(),
+            &mut submit,
+            || io_event.event_timestamp(),
+        )?;
+        #[cfg(feature = "bench")]
+        if let Some(started) = submit_started
+            && let Some(handler) = durability_handler.as_deref_mut()
+        {
+            handler.on_worker_sqe_submit(started.elapsed(), submitted);
+        }
+        io_event.set_event_at(submitted_at);
+        io_event.record_write_submission(
+            submitted as u64,
+            core.inflight_group_count() as u64,
+            core.outstanding_sqe_count() as u64,
+        );
+        ensure!(
+            submitted > 0,
+            "io_uring made no progress with staged WAL writes"
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(not(feature = "bench"))]
+fn flush_staged_writes_inner<B: WorkerBuffer>(
+    staged: &mut VecDeque<WorkerSqeTag>,
+    core: &mut WorkerCore<B>,
+    sync_progress: &WalSyncProgress,
     mut submit: impl FnMut() -> io::Result<usize>,
 ) -> Result<()> {
     while !staged.is_empty() {
@@ -4159,9 +4309,11 @@ pub(crate) fn flush_staged_writes<B: WorkerBuffer>(
     Ok(())
 }
 
-fn submit_staged_writes<B: WorkerBuffer>(
+#[cfg(feature = "bench")]
+fn submit_staged_writes<'h, B: WorkerBuffer>(
     staged: &mut VecDeque<WorkerSqeTag>,
     core: &mut WorkerCore<B>,
+    durability_handler: Option<&mut (dyn DurabilityCqeHandler<B> + 'h)>,
     mut submit: impl FnMut() -> io::Result<usize>,
     mut timestamp: impl FnMut() -> Option<std::time::Instant>,
 ) -> Result<(usize, Option<std::time::Instant>)> {
@@ -4175,12 +4327,146 @@ fn submit_staged_writes<B: WorkerBuffer>(
         result
     })
     .context("failed to submit WAL writes to io_uring")?;
-    mark_submitted_prefix(submitted, staged, core)?;
+    #[cfg(feature = "bench")]
+    let submit_done_at = durability_handler
+        .as_deref()
+        .is_some_and(|handler| handler.worker_critical_path_enabled())
+        .then(Instant::now);
+    mark_submitted_prefix(
+        submitted,
+        staged,
+        core,
+        #[cfg(feature = "bench")]
+        durability_handler,
+        #[cfg(feature = "bench")]
+        submit_done_at,
+    )?;
 
     Ok((submitted, submitted_at))
 }
 
 fn wait_for_worker_progress(
+    ring_fd: RawFd,
+    wake: &WorkerWake,
+    deadline: Option<Instant>,
+    commands_pending: impl FnOnce() -> bool,
+) -> io::Result<bool> {
+    #[cfg(feature = "bench")]
+    {
+        let (_, reason) =
+            wait_for_worker_progress_with_diagnostics(ring_fd, wake, deadline, commands_pending)?;
+        Ok(matches!(
+            reason,
+            WorkerWaitWakeReason::Command
+                | WorkerWaitWakeReason::Both
+                | WorkerWaitWakeReason::ImmediateCommand
+        ))
+    }
+    #[cfg(not(feature = "bench"))]
+    {
+        wait_for_worker_progress_impl(ring_fd, wake, deadline, commands_pending)
+    }
+}
+
+#[cfg(feature = "bench")]
+fn wait_for_worker_progress_with_diagnostics(
+    ring_fd: RawFd,
+    wake: &WorkerWake,
+    deadline: Option<Instant>,
+    commands_pending: impl FnOnce() -> bool,
+) -> io::Result<(std::time::Duration, WorkerWaitWakeReason)> {
+    let wait_started = Instant::now();
+    wake.waiting_for_progress.store(true, Ordering::SeqCst);
+    if commands_pending() {
+        wake.waiting_for_progress.store(false, Ordering::SeqCst);
+        return Ok((
+            wait_started.elapsed(),
+            WorkerWaitWakeReason::ImmediateCommand,
+        ));
+    }
+    if let Some(deadline) = deadline
+        && deadline <= Instant::now()
+    {
+        wake.waiting_for_progress.store(false, Ordering::SeqCst);
+        return Ok((
+            wait_started.elapsed(),
+            WorkerWaitWakeReason::ImmediateDeadline,
+        ));
+    }
+
+    let mut fds = [
+        libc::pollfd {
+            fd: ring_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let ready = loop {
+        let timeout = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break Ok(());
+                }
+                let capped = remaining.min(std::time::Duration::from_secs(1));
+                libc::timespec {
+                    tv_sec: capped.as_secs() as libc::time_t,
+                    tv_nsec: capped.subsec_nanos() as libc::c_long,
+                }
+            }
+            None => libc::timespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            },
+        };
+        // SAFETY: fds points to initialized pollfd entries, timeout is a valid
+        // timespec, and ppoll does not retain either pointer.
+        let ready = unsafe {
+            libc::ppoll(
+                fds.as_mut_ptr(),
+                fds.len() as libc::nfds_t,
+                &timeout,
+                std::ptr::null(),
+            )
+        };
+        if ready >= 0 {
+            break Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            break Err(error);
+        }
+    };
+    wake.waiting_for_progress.store(false, Ordering::SeqCst);
+    ready?;
+    if fds
+        .iter()
+        .any(|fd| fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0)
+    {
+        return Err(io::Error::other("WAL worker progress fd failed"));
+    }
+    let ring_ready = fds[0].revents & libc::POLLIN != 0;
+    let command_ready = fds[1].revents & libc::POLLIN != 0;
+    if command_ready {
+        wake.drain()?;
+    }
+    let reason = match (ring_ready, command_ready) {
+        (true, true) => WorkerWaitWakeReason::Both,
+        (true, false) => WorkerWaitWakeReason::RingCqe,
+        (false, true) => WorkerWaitWakeReason::Command,
+        (false, false) => WorkerWaitWakeReason::Timeout,
+    };
+
+    Ok((wait_started.elapsed(), reason))
+}
+
+#[cfg(not(feature = "bench"))]
+fn wait_for_worker_progress_impl(
     ring_fd: RawFd,
     wake: &WorkerWake,
     deadline: Option<Instant>,
@@ -4264,6 +4550,70 @@ fn wait_for_worker_progress(
     Ok(command_ready)
 }
 
+#[cfg(not(feature = "bench"))]
+fn submit_staged_writes<B: WorkerBuffer>(
+    staged: &mut VecDeque<WorkerSqeTag>,
+    core: &mut WorkerCore<B>,
+    mut submit: impl FnMut() -> io::Result<usize>,
+    mut timestamp: impl FnMut() -> Option<std::time::Instant>,
+) -> Result<(usize, Option<std::time::Instant>)> {
+    let mut submitted_at = None;
+    let submitted = retry_interrupted(|| {
+        let result = submit();
+        if result.is_ok() {
+            submitted_at = timestamp();
+        }
+
+        result
+    })
+    .context("failed to submit WAL writes to io_uring")?;
+    mark_submitted_prefix(submitted, staged, core)?;
+
+    Ok((submitted, submitted_at))
+}
+
+#[cfg(feature = "bench")]
+fn mark_submitted_prefix<'h, B: WorkerBuffer>(
+    submitted: usize,
+    staged: &mut VecDeque<WorkerSqeTag>,
+    core: &mut WorkerCore<B>,
+    mut durability_handler: Option<&mut (dyn DurabilityCqeHandler<B> + 'h)>,
+    submitted_at: Option<Instant>,
+) -> Result<()> {
+    ensure!(
+        submitted <= staged.len(),
+        "io_uring submitted more WAL writes than the worker staged"
+    );
+    for _ in 0..submitted {
+        let tag = staged
+            .pop_front()
+            .expect("validated submitted prefix remains staged");
+        #[cfg(feature = "bench")]
+        if let Some(at) = submitted_at
+            && let Some(handler) = durability_handler.as_deref_mut()
+        {
+            match tag.kind {
+                WorkerSqeKind::FrontierWrite => {
+                    handler.on_durability_sqe_submitted(
+                        DurabilitySqeKind::FrontierWrite,
+                        tag.token,
+                        at,
+                    );
+                }
+                WorkerSqeKind::Fsync => {
+                    handler.on_durability_sqe_submitted(DurabilitySqeKind::Fsync, tag.token, at);
+                }
+                WorkerSqeKind::Data => {}
+            }
+        }
+        core.mark_tag_submitted(tag)
+            .map_err(|error| anyhow!("invalid WAL worker submission state: {error:?}"))?;
+    }
+
+    Ok(())
+}
+
+#[cfg(not(feature = "bench"))]
 fn mark_submitted_prefix<B: WorkerBuffer>(
     submitted: usize,
     staged: &mut VecDeque<WorkerSqeTag>,
@@ -4360,6 +4710,14 @@ pub(crate) fn process_completions<'h, B: WorkerBuffer>(
                             anyhow!("invalid or stale WAL durability completion: {error:?}")
                         })?;
                     if let Some(handler) = durability_handler.as_deref_mut() {
+                        #[cfg(feature = "bench")]
+                        if handler.worker_critical_path_enabled() {
+                            handler.on_durability_cqe_reaped(
+                                completed_durability.kind,
+                                completed_durability.token,
+                                Instant::now(),
+                            );
+                        }
                         let next_op = handler.on_durability_terminal(
                             DurabilityTerminal::Completed(completed_durability),
                         )?;
