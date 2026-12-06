@@ -156,6 +156,7 @@ impl WalV8WorkerCompletionHandle {
 /// Releases the coordinator mutex before waking futures extracted by durability
 /// publication or poison. Closing admission alone leaves uncovered waiters queued.
 struct DurabilityStateGuard<'a> {
+    #[cfg(feature = "bench")]
     inner: &'a CoordinatorInner,
     state: Option<MutexGuard<'a, CoordinatorState>>,
     post_drop_wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -163,11 +164,24 @@ struct DurabilityStateGuard<'a> {
 
 impl<'a> DurabilityStateGuard<'a> {
     fn new(inner: &'a CoordinatorInner, state: MutexGuard<'a, CoordinatorState>) -> Self {
+        #[cfg(not(feature = "bench"))]
+        let _ = inner;
         Self {
+            #[cfg(feature = "bench")]
             inner,
             state: Some(state),
             post_drop_wake: None,
         }
+    }
+}
+
+#[cfg(feature = "bench")]
+struct WorkerRetryNotifyGuard<'a>(&'a CoordinatorInner);
+
+#[cfg(feature = "bench")]
+impl Drop for WorkerRetryNotifyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.notify_worker_retry_if_interested();
     }
 }
 
@@ -213,6 +227,7 @@ impl Drop for DurabilityStateGuard<'_> {
         if let Some(wake) = self.post_drop_wake.take() {
             wake();
         }
+        #[cfg(feature = "bench")]
         self.inner.notify_worker_retry_if_interested();
     }
 }
@@ -230,8 +245,9 @@ impl Future for WalV8AsyncDurabilityWaiter {
 
     fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let mut state =
-            DurabilityStateGuard::new(&this.coordinator.inner, this.coordinator.inner.state.lock());
+        #[cfg(feature = "bench")]
+        let retry_notify = WorkerRetryNotifyGuard(&this.coordinator.inner);
+        let mut state = this.coordinator.inner.state.lock();
         if state.poisoned {
             return Poll::Ready(Err(anyhow::anyhow!("v8 Parallel coordinator is poisoned")));
         }
@@ -268,13 +284,16 @@ impl Future for WalV8AsyncDurabilityWaiter {
         }
         // Waker clone/drop may execute user-supplied code.
         drop(state);
+        #[cfg(feature = "bench")]
+        drop(retry_notify);
         let waker = cx.waker().clone();
         #[cfg(test)]
         if let Some(hook) = this.before_registration.take() {
             hook();
         }
-        let mut state =
-            DurabilityStateGuard::new(&this.coordinator.inner, this.coordinator.inner.state.lock());
+        #[cfg(feature = "bench")]
+        let _retry_notify = WorkerRetryNotifyGuard(&this.coordinator.inner);
+        let mut state = this.coordinator.inner.state.lock();
         if state.poisoned {
             return Poll::Ready(Err(anyhow::anyhow!("v8 Parallel coordinator is poisoned")));
         }
@@ -291,6 +310,8 @@ impl Future for WalV8AsyncDurabilityWaiter {
 impl Drop for WalV8AsyncDurabilityWaiter {
     fn drop(&mut self) {
         if let Some(id) = self.id {
+            #[cfg(feature = "bench")]
+            let _retry_notify = WorkerRetryNotifyGuard(&self.coordinator.inner);
             let old = self
                 .coordinator
                 .inner
@@ -344,8 +365,11 @@ struct CoordinatorInner {
     progress_token_sender: Option<Sender<()>>,
     progress_token_receiver: Mutex<Option<Receiver<()>>>,
     embedded_worker_wake: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(feature = "bench")]
     event_driven_worker_retry: AtomicBool,
+    #[cfg(feature = "bench")]
     worker_retry_interest: AtomicBool,
+    #[cfg(feature = "bench")]
     worker_retry_notified: AtomicBool,
     #[cfg(feature = "bench")]
     progress_token_attempts: AtomicU64,
@@ -1557,8 +1581,11 @@ impl WalV8ParallelCoordinator {
                 progress_token_sender,
                 progress_token_receiver: Mutex::new(progress_token_receiver),
                 embedded_worker_wake: std::sync::OnceLock::new(),
+                #[cfg(feature = "bench")]
                 event_driven_worker_retry: AtomicBool::new(false),
+                #[cfg(feature = "bench")]
                 worker_retry_interest: AtomicBool::new(false),
+                #[cfg(feature = "bench")]
                 worker_retry_notified: AtomicBool::new(false),
                 #[cfg(feature = "bench")]
                 progress_token_attempts: AtomicU64::new(0),
@@ -3398,6 +3425,7 @@ impl WalV8ParallelCoordinator {
         *self.inner.worker_retry_wake_observer_for_test.lock() = Some(observer);
     }
 
+    #[cfg(feature = "bench")]
     pub(crate) fn take_worker_retry_notified(&self) -> bool {
         if !self.inner.event_driven_worker_retry.load(Ordering::Relaxed) {
             return false;
@@ -3411,17 +3439,20 @@ impl WalV8ParallelCoordinator {
         if let Some(guard) = self.inner.state.try_lock() {
             return Some(DurabilityStateGuard::new(&self.inner, guard));
         }
-        if !self.inner.event_driven_worker_retry.load(Ordering::Relaxed) {
-            return None;
-        }
-        self.inner
-            .worker_retry_interest
-            .store(true, Ordering::SeqCst);
-        if let Some(guard) = self.inner.state.try_lock() {
+        #[cfg(feature = "bench")]
+        {
+            if !self.inner.event_driven_worker_retry.load(Ordering::Relaxed) {
+                return None;
+            }
             self.inner
                 .worker_retry_interest
-                .store(false, Ordering::Relaxed);
-            return Some(DurabilityStateGuard::new(&self.inner, guard));
+                .store(true, Ordering::SeqCst);
+            if let Some(guard) = self.inner.state.try_lock() {
+                self.inner
+                    .worker_retry_interest
+                    .store(false, Ordering::Relaxed);
+                return Some(DurabilityStateGuard::new(&self.inner, guard));
+            }
         }
         None
     }
@@ -3438,6 +3469,8 @@ impl WalV8ParallelCoordinator {
             if state.closed {
                 return Ok(None);
             }
+            #[cfg(feature = "bench")]
+            self.inner.notify_worker_retry_if_interested();
             self.inner.changed.wait(&mut state);
         }
     }
@@ -3589,7 +3622,9 @@ impl WalV8ParallelCoordinator {
         &self,
         update: impl FnOnce(u64) -> Result<T>,
     ) -> Result<T> {
-        let state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
+        #[cfg(feature = "bench")]
+        let _retry_notify = WorkerRetryNotifyGuard(&self.inner);
+        let state = self.inner.state.lock();
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         let result = update(state.next_data_offset);
         drop(state);
@@ -3770,6 +3805,8 @@ impl WalV8ParallelCoordinator {
                 // Count registrations served by a heap-backed registry, even after it shrinks.
                 registry_spilled_registrations += u64::from(state.follower_waiters.spilled());
             }
+            #[cfg(feature = "bench")]
+            self.inner.notify_worker_retry_if_interested();
             waiter.wait(&mut state);
             let index = state
                 .follower_waiters
@@ -3938,7 +3975,9 @@ impl WalV8ParallelCoordinator {
                 bytes: 0,
             });
         }
-        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
+        #[cfg(feature = "bench")]
+        let _retry_notify = WorkerRetryNotifyGuard(&self.inner);
+        let mut state = self.inner.state.lock();
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         ensure!(!state.closed, "v8 Parallel coordinator is closed");
         let new_preparation_bytes = state
@@ -4101,6 +4140,8 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             {
                 state.ticket_admission_waiters += 1;
             }
+            #[cfg(feature = "bench")]
+            self.inner.notify_worker_retry_if_interested();
             self.inner.changed.wait(&mut state);
             #[cfg(test)]
             {
@@ -4982,6 +5023,7 @@ fn try_signal_progress_token(inner: &CoordinatorInner) -> Result<()> {
     }
 }
 
+#[cfg(feature = "bench")]
 impl CoordinatorInner {
     fn notify_worker_retry_if_interested(&self) {
         if !self.event_driven_worker_retry.load(Ordering::Relaxed) {
