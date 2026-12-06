@@ -31877,9 +31877,18 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .context("lock holder did not enter with_allocation_tail")?;
 
+        let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+        writer
+            .coordinator
+            .set_worker_retry_wake_observer_for_test(Arc::new(move || {
+                let _ = woke_tx.send(());
+            }));
+
         *handler.on_data_completion_deferred_hook.lock() = Some(Box::new(move || {
             let _ = release_tx.send(());
-            thread::sleep(Duration::from_millis(5));
+            woke_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("unlock should trigger worker retry wake before poll_schedule");
         }));
 
         let op = handler.poll_durability(now)?;
@@ -31936,14 +31945,21 @@ mod tests {
         let ticket = job.assignment().segment_ticket;
 
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (interest_tx, interest_rx) = std::sync::mpsc::channel();
+        owner
+            .coordinator
+            .set_worker_retry_interest_observer_for_test(Arc::new(move || {
+                let _ = interest_tx.send(());
+            }));
         let coord = owner.coordinator.clone();
         let holder = thread::spawn(move || -> Result<()> {
             coord.with_allocation_tail(|_| {
                 let _ = locked_tx.send(());
-                // Hold coordinator lock long enough for the real IoWorker to finish DATA,
-                // contend on try_lock(), arm worker_retry_interest, and enter ppoll with
-                // the 200 ms fallback timer.
-                thread::sleep(Duration::from_millis(10));
+                // Hold coordinator lock until the real IoWorker finishes DATA, contends on
+                // try_lock(), and deterministically registers worker_retry_interest.
+                interest_rx.recv_timeout(Duration::from_secs(2)).context(
+                    "worker did not register retry interest while coordinator was locked",
+                )?;
                 Ok(())
             })
         });

@@ -379,6 +379,8 @@ struct CoordinatorInner {
     driver_drop_hook_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     worker_retry_wake_observer_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(all(feature = "bench", test))]
+    worker_retry_interest_observer_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1595,6 +1597,8 @@ impl WalV8ParallelCoordinator {
                 driver_drop_hook_for_test: Mutex::new(None),
                 #[cfg(test)]
                 worker_retry_wake_observer_for_test: Mutex::new(None),
+                #[cfg(all(feature = "bench", test))]
+                worker_retry_interest_observer_for_test: Mutex::new(None),
             }),
         })
     }
@@ -3425,6 +3429,14 @@ impl WalV8ParallelCoordinator {
         *self.inner.worker_retry_wake_observer_for_test.lock() = Some(observer);
     }
 
+    #[cfg(all(feature = "bench", test))]
+    pub(crate) fn set_worker_retry_interest_observer_for_test(
+        &self,
+        observer: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        *self.inner.worker_retry_interest_observer_for_test.lock() = Some(observer);
+    }
+
     #[cfg(feature = "bench")]
     pub(crate) fn take_worker_retry_notified(&self) -> bool {
         if !self.inner.event_driven_worker_retry.load(Ordering::Relaxed) {
@@ -3453,6 +3465,15 @@ impl WalV8ParallelCoordinator {
                     .store(false, Ordering::Relaxed);
                 return Some(DurabilityStateGuard::new(&self.inner, guard));
             }
+            #[cfg(test)]
+            if let Some(observer) = self
+                .inner
+                .worker_retry_interest_observer_for_test
+                .lock()
+                .as_ref()
+            {
+                observer();
+            }
         }
         None
     }
@@ -3469,6 +3490,8 @@ impl WalV8ParallelCoordinator {
             if state.closed {
                 return Ok(None);
             }
+            // Best-effort pre-wait wake: `wait()` releases the mutex internally, so a worker
+            // waking immediately may re-contend once; the fallback timer guarantees progress.
             #[cfg(feature = "bench")]
             self.inner.notify_worker_retry_if_interested();
             self.inner.changed.wait(&mut state);
@@ -3805,6 +3828,8 @@ impl WalV8ParallelCoordinator {
                 // Count registrations served by a heap-backed registry, even after it shrinks.
                 registry_spilled_registrations += u64::from(state.follower_waiters.spilled());
             }
+            // Best-effort pre-wait wake: `wait()` releases the mutex internally, so a worker
+            // waking immediately may re-contend once; the fallback timer guarantees progress.
             #[cfg(feature = "bench")]
             self.inner.notify_worker_retry_if_interested();
             waiter.wait(&mut state);
@@ -4140,6 +4165,8 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             {
                 state.ticket_admission_waiters += 1;
             }
+            // Best-effort pre-wait wake: `wait()` releases the mutex internally, so a worker
+            // waking immediately may re-contend once; the fallback timer guarantees progress.
             #[cfg(feature = "bench")]
             self.inner.notify_worker_retry_if_interested();
             self.inner.changed.wait(&mut state);
