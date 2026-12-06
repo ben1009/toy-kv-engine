@@ -10314,10 +10314,20 @@ struct WalV8WorkerDurabilityHandler {
     on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
     data_completion_deferred_count: usize,
+    #[cfg(test)]
+    shadow_local: Option<super::worker_durability::WorkerLocalDurabilityState>,
 }
 
 impl WalV8WorkerDurabilityHandler {
     fn new(config: WalV8WorkerDurabilityConfig) -> Self {
+        #[cfg(test)]
+        let shadow_local = config.coordinator.progress_ring_enabled().then(|| {
+            super::worker_durability::WorkerLocalDurabilityState::new(
+                config.coordinator.segment_incarnation(),
+                config.coordinator.durable_ticket_end(),
+                config.coordinator.durable_prefix_digest(),
+            )
+        });
         let state_machine = WalV8DurabilityStateMachine::new(config.coordinator);
         #[cfg(feature = "bench")]
         let state_machine = state_machine.with_coordinator_retry_budget(Duration::from_micros(
@@ -10358,12 +10368,68 @@ impl WalV8WorkerDurabilityHandler {
             on_data_completion_deferred_hook: config.on_data_completion_deferred_hook,
             #[cfg(test)]
             data_completion_deferred_count: 0,
+            #[cfg(test)]
+            shadow_local,
         }
+    }
+
+    #[cfg(test)]
+    fn assert_shadow_local_consistency(&mut self) -> Result<()> {
+        let Some(shadow) = self.shadow_local.as_mut() else {
+            return Ok(());
+        };
+        let coordinator = &self.state_machine.coordinator;
+        shadow.advance_from_coordinator_ring(coordinator)?;
+        let mut snap = coordinator.shadow_durability_snapshot_for_test();
+        if snap.folded_ticket_end > shadow.folded_ticket_end()
+            || snap.ready_ticket_end > shadow.ready_ticket_end()
+        {
+            // A concurrent producer may have published a digest between
+            // `try_apply_worker_data_groups` and `shadow_durability_snapshot_for_test`.
+            shadow.advance_from_coordinator_ring(coordinator)?;
+            snap = coordinator.shadow_durability_snapshot_for_test();
+        }
+        assert_eq!(shadow.durable_ticket_end(), snap.durable_ticket_end);
+        assert_eq!(shadow.durable_prefix_digest(), snap.durable_prefix_digest);
+        assert_eq!(shadow.folded_ticket_end(), snap.folded_ticket_end);
+        assert_eq!(shadow.folded_prefix_digest(), snap.folded_prefix_digest);
+        assert_eq!(shadow.ready_ticket_end(), snap.ready_ticket_end);
+        assert_eq!(shadow.is_poisoned(), snap.poisoned);
+        if shadow.is_poisoned() {
+            assert!(shadow.validated_ready_prefix().is_none());
+            return Ok(());
+        }
+        match shadow.validated_ready_prefix() {
+            None => assert_eq!(snap.ready_ticket_end, snap.durable_ticket_end),
+            Some(prefix) => {
+                assert_eq!(
+                    prefix.segment_incarnation,
+                    coordinator.segment_incarnation()
+                );
+                assert_eq!(prefix.ticket_start, snap.durable_ticket_end);
+                assert_eq!(prefix.ticket_end, snap.ready_ticket_end);
+                assert_eq!(Some(prefix.prefix_digest), snap.ready_prefix_digest);
+                assert_eq!(Some(prefix.tail_assignment), snap.ready_tail_assignment);
+                assert_eq!(
+                    Some(prefix.tail_frame_buffer_bytes),
+                    snap.ready_tail_frame_buffer_bytes
+                );
+                assert_eq!(prefix.reserved_bytes, snap.ready_reserved_bytes);
+                assert_eq!(prefix.data_bytes, snap.ready_data_bytes);
+                assert_eq!(prefix.batch_ticket_count, snap.ready_batch_ticket_count);
+            }
+        }
+        Ok(())
     }
 
     fn poison_and_wake(&mut self) {
         self.state_machine.poison();
         self.pending_data_completions.clear();
+        #[cfg(test)]
+        if let Some(shadow) = self.shadow_local.as_mut() {
+            shadow.poison();
+            assert!(shadow.validated_ready_prefix().is_none());
+        }
         #[cfg(feature = "bench")]
         if let Some(collector) = self.critical_path.as_mut() {
             collector.clear_pending_on_poison();
@@ -10382,6 +10448,8 @@ impl WalV8WorkerDurabilityHandler {
         {
             Ok(Some(_snapshot)) => {
                 self.pending_data_completions.clear();
+                #[cfg(test)]
+                self.assert_shadow_local_consistency()?;
                 #[cfg(feature = "bench")]
                 if let Some(collector) = self.critical_path.as_mut() {
                     collector.finish_data_apply(Instant::now());
@@ -10432,6 +10500,8 @@ impl WalV8WorkerDurabilityHandler {
         let mut publish_lock_acquired_at = None;
         #[cfg(feature = "bench")]
         let mut publish_durable_at = None;
+        #[cfg(test)]
+        let mut shadow_published: Option<(u64, super::digest::WalV8Digest)> = None;
         let result = self.state_machine.finish_publish(|mut cycle| {
             // Hold `frontier.lock()` across the entire publication cycle so
             // `sync()` / `close_segment_driver()` barriers and readers never
@@ -10451,6 +10521,10 @@ impl WalV8WorkerDurabilityHandler {
                 None,
             )?;
             coordinator.publish_durable_frontier(cycle.reservation)?;
+            #[cfg(test)]
+            {
+                shadow_published = Some((cycle.ticket_end, cycle.reservation.prefix_digest));
+            }
             progress.mark_durable(cycle.ticket_end);
             #[cfg(feature = "bench")]
             if publish_started.is_some() {
@@ -10494,6 +10568,19 @@ impl WalV8WorkerDurabilityHandler {
         if result.is_err() {
             self.poison_and_wake();
         } else {
+            #[cfg(test)]
+            if let (Some(shadow), Some((new_durable_end, prefix_digest))) =
+                (self.shadow_local.as_mut(), shadow_published)
+            {
+                shadow.advance_from_coordinator_ring(&self.state_machine.coordinator)?;
+                shadow.on_durable_published(new_durable_end, prefix_digest)?;
+                let snap = self
+                    .state_machine
+                    .coordinator
+                    .shadow_durability_snapshot_for_test();
+                assert_eq!(shadow.durable_ticket_end(), snap.durable_ticket_end);
+                assert_eq!(shadow.durable_prefix_digest(), snap.durable_prefix_digest);
+            }
             #[cfg(feature = "bench")]
             if let (
                 Some(collector),
@@ -10570,6 +10657,10 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             return Ok(());
         }
         self.pending_data_completions.push(result.tickets.clone());
+        #[cfg(test)]
+        if let Some(shadow) = self.shadow_local.as_mut() {
+            shadow.on_data_group_completed(result.tickets.clone())?;
+        }
         #[cfg(feature = "bench")]
         if let Some(collector) = self.critical_path.as_mut() {
             let in_fsync = matches!(
@@ -31990,6 +32081,126 @@ mod tests {
             cp.coordinator_retry_count >= 1,
             "expected at least one contended coordinator retry before wakeup"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn u4_1a_worker_handler_shadow_validates_out_of_order_wraparound_and_publish() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u4_1a_shadow.wal");
+        let installed = install_empty(&path, header())?;
+        let writer =
+            match open_parallel_with_progress_mode(&path, &installed, WalV8ProgressMode::Cursor) {
+                Ok(writer) => Arc::new(writer),
+                Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+        writer.coordinator.enable_segment_driver();
+
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: writer.coordinator.clone(),
+            pending_frontier_offsets: Arc::clone(&writer.io.pending_frontier_offsets),
+            frames_ready: Arc::clone(&writer.io.frames_ready),
+            extent_preallocator: writer.io.extent_preallocator.clone(),
+            #[cfg(feature = "bench")]
+            extent_preparation: writer.io.extent_preparation.clone(),
+            progress: Arc::clone(&writer.io.progress),
+            ticket_resources: Arc::clone(&writer.ticket_resources),
+            frontier: Arc::clone(&writer.frontier),
+            has_reservation_owner: true,
+            physical_header_digest: header().physical_digest()?,
+            initial_prefix_digest: header().initial_prefix_digest()?,
+            max_file_size: 1024 * 1024,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            #[cfg(feature = "bench")]
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Off,
+            #[cfg(feature = "bench")]
+            worker_coordinator_retry_us: 200,
+            #[cfg(feature = "bench")]
+            worker_critical_path: None,
+            #[cfg(test)]
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        });
+
+        let now = Instant::now();
+        // Admit 3 tickets, finish digests out of order, and complete DATA out of order.
+        let batches: Vec<_> = (1..=3_u64).map(batch).collect();
+        let mut jobs = Vec::new();
+        for (idx, b) in batches.iter().enumerate() {
+            let seq = (idx + 1) as u64;
+            let p = writer.preflight_batch_with_write_class(
+                b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p),
+                seq,
+                b.recorded_at,
+            )?;
+            jobs.push(job);
+        }
+        // Finish job 2, then 1, then 0.
+        jobs.pop().unwrap().finish()?;
+        jobs.pop().unwrap().finish()?;
+        jobs.pop().unwrap().finish()?;
+
+        handler.on_data_group_finished(&GroupWriteResult {
+            group_id: 0,
+            tickets: 2..3,
+            write_count: 1,
+            write_bytes: WAL_V8_FRAME_LEN as u64,
+            error: None,
+        })?;
+        handler.on_data_group_finished(&GroupWriteResult {
+            group_id: 1,
+            tickets: 0..2,
+            write_count: 2,
+            write_bytes: (WAL_V8_FRAME_LEN * 2) as u64,
+            error: None,
+        })?;
+        handler.try_flush_pending_data_completions(now)?;
+
+        let op = handler.poll_durability(now)?;
+        let DurabilityNextOp::EnqueueFrontierWrite {
+            token: frontier_token,
+            buffer: write_buf,
+            ..
+        } = op
+        else {
+            anyhow::bail!("expected EnqueueFrontierWrite after shadow-validated ready prefix");
+        };
+        let op = handler.on_durability_terminal(DurabilityTerminal::Completed(
+            CompletedDurabilityOp {
+                kind: DurabilitySqeKind::FrontierWrite,
+                token: frontier_token,
+                result: WAL_V8_FRAME_LEN as i32,
+                write_len: WAL_V8_FRAME_LEN,
+                buffer: Some(write_buf),
+            },
+        ))?;
+        let DurabilityNextOp::EnqueueFsync { token: fsync_token } = op else {
+            anyhow::bail!("expected EnqueueFsync after frontier write terminal");
+        };
+        let op = handler.on_durability_terminal(DurabilityTerminal::Completed(
+            CompletedDurabilityOp {
+                kind: DurabilitySqeKind::Fsync,
+                token: fsync_token,
+                result: 0,
+                write_len: 0,
+                buffer: None,
+            },
+        ))?;
+        assert!(matches!(op, DurabilityNextOp::None));
+        assert_eq!(
+            handler.shadow_local.as_ref().unwrap().durable_ticket_end(),
+            3
+        );
+        assert_eq!(writer.coordinator.durable_ticket_end(), 3);
         Ok(())
     }
 }
