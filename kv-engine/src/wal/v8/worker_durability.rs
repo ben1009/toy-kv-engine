@@ -724,12 +724,22 @@ mod tests {
         local_a.advance_from_coordinator_ring(&coord_a)?;
         let _ = coord_a.try_apply_worker_data_groups(std::slice::from_ref(&(0..1)))?;
         assert_shadow_matches(&local_a, &coord_a);
+        // Rotate to segment 11 with a new incarnation while local_a is still
+        // healthy, verifying cross-incarnation rejection before poisoning A.
+        let coord_b = coordinator_cursor(4, 0, test_header(11, 0xbb))?;
+        let advance_err = local_a
+            .advance_from_coordinator_ring(&coord_b)
+            .expect_err("unpoisoned local_a must reject foreign segment incarnation");
+        assert!(advance_err.to_string().contains("segment incarnation"));
+        let complete_err = local_a
+            .on_data_group_completed(&coord_b, 0..1)
+            .expect_err("unpoisoned local_a must reject foreign DATA completion");
+        assert!(complete_err.to_string().contains("segment incarnation"));
+
         coord_a.poison();
         local_a.poison();
         drop(encoded_a);
 
-        // Rotate to segment 11 with a new incarnation.
-        let coord_b = coordinator_cursor(4, 0, test_header(11, 0xbb))?;
         let mut local_b = new_local(&coord_b);
         let b2 = test_batch(2);
         let encoded_b = admit_and_encode(&b2, &coord_b)?;

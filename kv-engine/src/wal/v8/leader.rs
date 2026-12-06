@@ -30285,6 +30285,19 @@ mod tests {
                 on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
             });
 
+            let b0 = batch(1);
+            let p0 = writer.preflight_batch_with_write_class(
+                &b0,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job0 = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p0),
+                1,
+                b0.recorded_at,
+            )?;
+            job0.finish()?;
+
             handler.on_data_group_finished(&GroupWriteResult {
                 group_id: 0,
                 tickets: 0..1,
@@ -31938,6 +31951,19 @@ mod tests {
             after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
             on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
         });
+
+        let b0 = batch(1);
+        let p0 = writer.preflight_batch_with_write_class(
+            &b0,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job0 = writer.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p0),
+            1,
+            b0.recorded_at,
+        )?;
+        job0.finish()?;
 
         let now = Instant::now();
         handler.on_data_group_finished(&GroupWriteResult {
