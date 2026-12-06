@@ -32109,7 +32109,7 @@ mod tests {
             progress: Arc::clone(&writer.io.progress),
             ticket_resources: Arc::clone(&writer.ticket_resources),
             frontier: Arc::clone(&writer.frontier),
-            has_reservation_owner: true,
+            has_reservation_owner: writer.reservation_owner.is_some(),
             physical_header_digest: header().physical_digest()?,
             initial_prefix_digest: header().initial_prefix_digest()?,
             max_file_size: 1024 * 1024,
