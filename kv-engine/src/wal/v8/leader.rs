@@ -1279,6 +1279,9 @@ const WAL_V8_WORKER_COALESCE_ENV: &str = "TOYKV_BENCH_V8_WORKER_COALESCE";
 #[cfg(feature = "bench")]
 const WAL_V8_WORKER_COORDINATOR_RETRY_US_ENV: &str = "TOYKV_BENCH_V8_WORKER_COORDINATOR_RETRY_US";
 #[cfg(feature = "bench")]
+const WAL_V8_WORKER_COORDINATOR_RETRY_MODE_ENV: &str =
+    "TOYKV_BENCH_V8_WORKER_COORDINATOR_RETRY_MODE";
+#[cfg(feature = "bench")]
 const WAL_V8_WORKER_CRITICAL_PATH_ENV: &str = "TOYKV_BENCH_V8_WORKER_CRITICAL_PATH";
 
 #[cfg(feature = "bench")]
@@ -1307,6 +1310,44 @@ fn worker_coordinator_retry_us_from_environment() -> Result<u64> {
     worker_coordinator_retry_us_from_value(
         std::env::var_os(WAL_V8_WORKER_COORDINATOR_RETRY_US_ENV).as_deref(),
     )
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum WalV8WorkerCoordinatorRetryMode {
+    #[default]
+    Timer,
+    EventDriven,
+}
+
+#[cfg(feature = "bench")]
+impl WalV8WorkerCoordinatorRetryMode {
+    fn from_value(value: Option<&std::ffi::OsStr>) -> Result<Self> {
+        let Some(raw) = value else {
+            return Ok(Self::default());
+        };
+        let text = raw.to_str().ok_or_else(|| {
+            anyhow::anyhow!("{WAL_V8_WORKER_COORDINATOR_RETRY_MODE_ENV} must be valid UTF-8")
+        })?;
+        match text {
+            "timer" => Ok(Self::Timer),
+            "event_driven" => Ok(Self::EventDriven),
+            other => anyhow::bail!(
+                "unsupported {WAL_V8_WORKER_COORDINATOR_RETRY_MODE_ENV}={other:?}; expected timer or event_driven"
+            ),
+        }
+    }
+
+    fn from_environment() -> Result<Self> {
+        Self::from_value(std::env::var_os(WAL_V8_WORKER_COORDINATOR_RETRY_MODE_ENV).as_deref())
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timer => "timer",
+            Self::EventDriven => "event_driven",
+        }
+    }
 }
 
 #[cfg(feature = "bench")]
@@ -1414,6 +1455,8 @@ pub(crate) struct WalV8RequestedConfig {
     #[cfg(feature = "bench")]
     worker_coordinator_retry_us: u64,
     #[cfg(feature = "bench")]
+    worker_coordinator_retry_mode: WalV8WorkerCoordinatorRetryMode,
+    #[cfg(feature = "bench")]
     worker_critical_path_enabled: bool,
 }
 
@@ -1456,6 +1499,8 @@ impl WalV8RequestedConfig {
             worker_coalesce_mode: WalV8WorkerCoalesceMode::Dynamic,
             #[cfg(feature = "bench")]
             worker_coordinator_retry_us: DEFAULT_WORKER_COORDINATOR_RETRY_US,
+            #[cfg(feature = "bench")]
+            worker_coordinator_retry_mode: WalV8WorkerCoordinatorRetryMode::Timer,
             #[cfg(feature = "bench")]
             worker_critical_path_enabled: false,
         }
@@ -1607,6 +1652,8 @@ impl WalV8RequestedConfig {
         #[cfg(feature = "bench")]
         let worker_coordinator_retry_us = worker_coordinator_retry_us_from_environment()?;
         #[cfg(feature = "bench")]
+        let worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::from_environment()?;
+        #[cfg(feature = "bench")]
         let worker_critical_path_enabled = worker_critical_path_enabled_from_environment()?;
         let segment_durability_driver_enabled =
             segment_durability_driver_enabled_from_environment();
@@ -1640,6 +1687,8 @@ impl WalV8RequestedConfig {
             worker_coalesce_mode,
             #[cfg(feature = "bench")]
             worker_coordinator_retry_us,
+            #[cfg(feature = "bench")]
+            worker_coordinator_retry_mode,
             #[cfg(feature = "bench")]
             worker_critical_path_enabled,
         })
@@ -1709,6 +1758,8 @@ pub(crate) struct WalV8EffectiveConfig {
     worker_coalesce_mode: WalV8WorkerCoalesceMode,
     #[cfg(feature = "bench")]
     worker_coordinator_retry_us: u64,
+    #[cfg(feature = "bench")]
+    worker_coordinator_retry_mode: WalV8WorkerCoordinatorRetryMode,
     #[cfg(feature = "bench")]
     worker_critical_path_enabled: bool,
 }
@@ -1909,6 +1960,8 @@ impl WalV8EffectiveConfig {
             worker_coalesce_mode: requested.worker_coalesce_mode,
             #[cfg(feature = "bench")]
             worker_coordinator_retry_us: requested.worker_coordinator_retry_us,
+            #[cfg(feature = "bench")]
+            worker_coordinator_retry_mode: requested.worker_coordinator_retry_mode,
             #[cfg(feature = "bench")]
             worker_critical_path_enabled: requested.worker_critical_path_enabled,
         })
@@ -9214,6 +9267,9 @@ impl WalV8DurabilityStateMachine {
         if self.sync_external_poison() {
             return Ok(DurabilityNextOp::None);
         }
+        if self.coordinator.take_worker_retry_notified() {
+            self.coordinator_retry_after = None;
+        }
         if matches!(
             self.phase,
             DurabilityPhase::Idle | DurabilityPhase::Coalescing { .. }
@@ -10535,6 +10591,11 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             self.poison_and_wake();
             return Ok(DurabilityNextOp::None);
         }
+        #[cfg(feature = "bench")]
+        let was_retry_active = self.state_machine.coordinator_retry_after.is_some();
+        if self.state_machine.coordinator.take_worker_retry_notified() {
+            self.state_machine.coordinator_retry_after = None;
+        }
         self.try_flush_pending_data_completions(now)?;
         if self.state_machine.is_ready_to_publish() {
             self.finish_publish()?;
@@ -10553,8 +10614,6 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         let coalesce_budget = self.worker_coalesce_mode.budget(self.last_sync_latency);
         #[cfg(not(feature = "bench"))]
         let coalesce_budget = coalesce_budget_from_last_sync(self.last_sync_latency);
-        #[cfg(feature = "bench")]
-        let was_retry_active = self.state_machine.coordinator_retry_after.is_some();
         #[cfg(feature = "bench")]
         let was_coalescing = matches!(self.state_machine.phase, DurabilityPhase::Coalescing { .. });
         #[cfg(feature = "bench")]
@@ -11240,6 +11299,7 @@ impl WalV8LeaderWriter {
             worker_durability_enabled: false,
             worker_coalesce_mode: "dynamic",
             worker_coordinator_retry_us: DEFAULT_WORKER_COORDINATOR_RETRY_US,
+            worker_coordinator_retry_mode: "timer",
             worker_critical_path_enabled: false,
             worker_critical_path_snapshot: None,
             dedicated_durability_diagnostics_enabled: false,
@@ -11475,6 +11535,12 @@ impl WalV8LeaderWriter {
         #[cfg(feature = "bench")]
         let mut io_diagnostics = self.io_diagnostics.clone();
         let worker_durability_enabled = requested.worker_durability_enabled;
+        #[cfg(feature = "bench")]
+        self.coordinator.set_event_driven_worker_retry(
+            worker_durability_enabled
+                && requested.worker_coordinator_retry_mode
+                    == WalV8WorkerCoordinatorRetryMode::EventDriven,
+        );
         if worker_durability_enabled {
             ensure!(
                 !requested.segment_durability_driver_enabled,
@@ -12521,6 +12587,8 @@ impl WalV8ParallelWriter {
         diagnostics.worker_durability_enabled = self.worker_durability_enabled;
         diagnostics.worker_coalesce_mode = self.effective_config.worker_coalesce_mode.as_str();
         diagnostics.worker_coordinator_retry_us = self.effective_config.worker_coordinator_retry_us;
+        diagnostics.worker_coordinator_retry_mode =
+            self.effective_config.worker_coordinator_retry_mode.as_str();
         diagnostics.worker_critical_path_enabled =
             self.effective_config.worker_critical_path_enabled;
         diagnostics.worker_critical_path_snapshot = self
@@ -31494,6 +31562,244 @@ mod tests {
         let diag = owner.io_diagnostics();
         assert!(diag.worker_durability_enabled);
         assert_eq!(diag.worker_coordinator_retry_us, 20);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn u3_1c_2_worker_coordinator_retry_mode_parses_and_validates() -> Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(
+            WalV8WorkerCoordinatorRetryMode::from_value(None)?,
+            WalV8WorkerCoordinatorRetryMode::Timer
+        );
+        assert_eq!(
+            WalV8WorkerCoordinatorRetryMode::from_value(Some(OsStr::new("timer")))?,
+            WalV8WorkerCoordinatorRetryMode::Timer
+        );
+        assert_eq!(
+            WalV8WorkerCoordinatorRetryMode::from_value(Some(OsStr::new("event_driven")))?,
+            WalV8WorkerCoordinatorRetryMode::EventDriven
+        );
+        assert_eq!(WalV8WorkerCoordinatorRetryMode::Timer.as_str(), "timer");
+        assert_eq!(
+            WalV8WorkerCoordinatorRetryMode::EventDriven.as_str(),
+            "event_driven"
+        );
+        assert!(
+            WalV8WorkerCoordinatorRetryMode::from_value(Some(OsStr::new("busy_spin"))).is_err()
+        );
+        assert!(
+            WalV8WorkerCoordinatorRetryMode::from_value(Some(OsStr::from_bytes(b"\xff"))).is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn u3_1c_2_event_driven_retry_wakes_on_unlock_coalesces_and_clears_deadline() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u3_1c_2_event_driven.wal");
+        let installed = install_empty(&path, header())?;
+        let writer =
+            match open_parallel_with_progress_mode(&path, &installed, WalV8ProgressMode::Cursor) {
+                Ok(writer) => Arc::new(writer),
+                Err(error)
+                    if crate::tests::harness::is_io_uring_unavailable_error(&error)
+                        || error
+                            .chain()
+                            .any(|cause| cause.to_string().contains("Invalid argument")) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+        writer.coordinator.enable_segment_driver();
+
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_count_cb = Arc::clone(&wake_count);
+        writer
+            .coordinator
+            .set_worker_retry_wake_observer_for_test(Arc::new(move || {
+                wake_count_cb.fetch_add(1, Ordering::SeqCst);
+            }));
+
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: writer.coordinator.clone(),
+            pending_frontier_offsets: Arc::clone(&writer.io.pending_frontier_offsets),
+            frames_ready: Arc::clone(&writer.io.frames_ready),
+            extent_preallocator: writer.io.extent_preallocator.clone(),
+            extent_preparation: writer.io.extent_preparation.clone(),
+            progress: Arc::clone(&writer.io.progress),
+            ticket_resources: Arc::clone(&writer.ticket_resources),
+            frontier: Arc::clone(&writer.frontier),
+            has_reservation_owner: writer.reservation_owner.is_some(),
+            physical_header_digest: writer.physical_header_digest,
+            initial_prefix_digest: writer.initial_prefix_digest,
+            max_file_size: writer.max_file_size,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Dynamic,
+            worker_coordinator_retry_us: DEFAULT_WORKER_COORDINATOR_RETRY_US,
+            worker_critical_path: None,
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        });
+
+        let now = Instant::now();
+
+        // In timer mode, contention and unlock do NOT trigger the wake callback.
+        writer.coordinator.set_event_driven_worker_retry(false);
+        {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let coord = writer.coordinator.clone();
+            let holder = thread::spawn(move || -> Result<()> {
+                coord.with_allocation_tail(|_| {
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                })
+            });
+            locked_rx
+                .recv_timeout(Duration::from_secs(2))
+                .context("lock holder did not enter with_allocation_tail")?;
+
+            let op = handler.state_machine.poll_schedule(
+                now,
+                Duration::ZERO,
+                WalV8CoalesceTargetPolicy::Disabled,
+                |_, _, _| unreachable!("prepare should not run while snapshot is busy"),
+                |_, _| Ok(ExtentReadiness::Ready),
+                |_, _| Ok(()),
+            )?;
+            assert!(matches!(op, DurabilityNextOp::None));
+            assert_eq!(
+                handler.state_machine.coordinator_retry_after,
+                Some(now + Duration::from_micros(200))
+            );
+            let _ = release_tx.send(());
+            holder
+                .join()
+                .map_err(|_| anyhow::anyhow!("lock holder panicked"))??;
+        }
+        assert_eq!(wake_count.load(Ordering::SeqCst), 0);
+        assert!(!writer.coordinator.take_worker_retry_notified());
+
+        // In event_driven mode, contention registers interest and sets the 200 us fallback
+        // deadline; unlocking wakes once (coalesced across multiple unlocks) and clears the
+        // retry deadline on the next poll_schedule without waiting 200 us.
+        writer.coordinator.set_event_driven_worker_retry(true);
+        handler.state_machine.coordinator_retry_after = None;
+        {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let coord = writer.coordinator.clone();
+            let holder = thread::spawn(move || -> Result<()> {
+                coord.with_allocation_tail(|_| {
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                })
+            });
+            locked_rx
+                .recv_timeout(Duration::from_secs(2))
+                .context("lock holder did not enter with_allocation_tail")?;
+
+            let op = handler.state_machine.poll_schedule(
+                now,
+                Duration::ZERO,
+                WalV8CoalesceTargetPolicy::Disabled,
+                |_, _, _| unreachable!("prepare should not run while snapshot is busy"),
+                |_, _| Ok(ExtentReadiness::Ready),
+                |_, _| Ok(()),
+            )?;
+            assert!(matches!(op, DurabilityNextOp::None));
+            assert_eq!(
+                handler.state_machine.coordinator_retry_after,
+                Some(now + Duration::from_micros(200))
+            );
+
+            let _ = release_tx.send(());
+            holder
+                .join()
+                .map_err(|_| anyhow::anyhow!("lock holder panicked"))??;
+        }
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+
+        // Additional unlocks without re-registering interest are coalesced (no extra wakes).
+        let _ = writer.coordinator.admitted_window();
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+
+        // Next poll_schedule at `now + 1 us` (well before the 200 us fallback) clears the
+        // retry deadline and invokes prepare immediately.
+        let mut prepared_called = false;
+        let b = batch(1);
+        let p = writer.preflight_batch_with_write_class(
+            &b,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job = writer.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p),
+            1,
+            b.recorded_at,
+        )?;
+        job.finish()?;
+        handler.on_data_group_finished(&GroupWriteResult {
+            group_id: 0,
+            tickets: 0..1,
+            write_count: 1,
+            write_bytes: WAL_V8_FRAME_LEN as u64,
+            error: None,
+        })?;
+        handler.try_flush_pending_data_completions(now)?;
+
+        let op = handler.state_machine.poll_schedule(
+            now + Duration::from_micros(1),
+            Duration::ZERO,
+            WalV8CoalesceTargetPolicy::Disabled,
+            |_, _, _| {
+                prepared_called = true;
+                Ok(NonblockingPrepareOutcome::CoordinatorBusy)
+            },
+            |_, _| Ok(ExtentReadiness::Ready),
+            |_, _| Ok(()),
+        )?;
+        assert!(matches!(op, DurabilityNextOp::None));
+        assert!(prepared_called);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn u3_1c_2_worker_coordinator_retry_mode_surfaces_in_io_diagnostics() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u3_1c_2_diag.wal");
+        let installed = install_empty(&path, header())?;
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+
+        let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
+            Ok(owner) => owner,
+            Err(error)
+                if crate::tests::harness::is_io_uring_unavailable_error(&error)
+                    || error
+                        .chain()
+                        .any(|cause| cause.to_string().contains("Invalid argument")) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let diag = owner.io_diagnostics();
+        assert!(diag.worker_durability_enabled);
+        assert_eq!(diag.worker_coordinator_retry_mode, "event_driven");
         Ok(())
     }
 }
