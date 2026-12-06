@@ -16498,7 +16498,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1b_worker_critical_path_json_serializes_when_enabled() {
+    fn worker_critical_path_json_serializes_when_enabled() {
         let mut snap = kv_engine::wal::WalWorkerCriticalPathSnapshot {
             data_apply_deferred_count: 3,
             data_apply_busy_count: 3,

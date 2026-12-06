@@ -619,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn u4_1a_out_of_order_data_completion_matches_coordinator() -> Result<()> {
+    fn out_of_order_data_completion_matches_coordinator() -> Result<()> {
         let coordinator = coordinator_cursor(8, 0, test_header(1, 0x44))?;
         let mut local = new_local(&coordinator);
 
@@ -660,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn u4_1a_out_of_order_digest_fold_matches_coordinator() -> Result<()> {
+    fn out_of_order_digest_fold_matches_coordinator() -> Result<()> {
         let coordinator = coordinator_cursor(8, 0, test_header(2, 0x55))?;
         let mut local = new_local(&coordinator);
 
@@ -701,7 +701,7 @@ mod tests {
     }
 
     #[test]
-    fn u4_1a_ring_wraparound_matches_coordinator_across_cycles() -> Result<()> {
+    fn ring_wraparound_matches_coordinator_across_cycles() -> Result<()> {
         let coordinator = coordinator_cursor(2, 0, test_header(3, 0x66))?;
         let mut local = new_local(&coordinator);
 
@@ -740,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn u4_1a_rotation_isolates_incarnations() -> Result<()> {
+    fn rotation_isolates_incarnations() -> Result<()> {
         let coord_a = coordinator_cursor(4, 0, test_header(10, 0xaa))?;
         let mut local_a = new_local(&coord_a);
 
@@ -782,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn u4_1a_poison_clears_prefix_and_rejects_further_progress() -> Result<()> {
+    fn poison_clears_prefix_and_rejects_further_progress() -> Result<()> {
         let coordinator = coordinator_cursor(4, 0, test_header(12, 0xcc))?;
         let mut local = new_local(&coordinator);
 
@@ -805,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn u4_1a_partial_prefix_publication_preserves_remaining_ready_accounting() -> Result<()> {
+    fn partial_prefix_publication_preserves_remaining_ready_accounting() -> Result<()> {
         let coordinator = coordinator_cursor(8, 0, test_header(13, 0xdd))?;
         let mut local = new_local(&coordinator);
 
@@ -862,7 +862,7 @@ mod tests {
     }
 
     #[test]
-    fn u4_1a_mixed_point_and_batch_tickets_match_coordinator() -> Result<()> {
+    fn mixed_point_and_batch_tickets_match_coordinator() -> Result<()> {
         let coordinator = coordinator_cursor(8, 0, test_header(14, 0xee))?;
         let mut local = new_local(&coordinator);
 
@@ -913,7 +913,7 @@ mod tests {
     }
 
     #[test]
-    fn u4_1a_invalid_data_completion_ranges_rejected_without_mutation() -> Result<()> {
+    fn invalid_data_completion_ranges_rejected_without_mutation() -> Result<()> {
         let coordinator = coordinator_cursor(4, 0, test_header(15, 0xff))?;
         let mut local = new_local(&coordinator);
 

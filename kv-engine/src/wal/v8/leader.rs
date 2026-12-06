@@ -28260,7 +28260,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_happy_path_and_publish() -> Result<()> {
+    fn durability_state_machine_happy_path_and_publish() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (writer, mut driver, cycle, ticket_end) = prepare_test_durability_cycle(dir.path())?;
         let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
@@ -28328,7 +28328,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_eintr_retries_write_and_fsync() -> Result<()> {
+    fn durability_state_machine_eintr_retries_write_and_fsync() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (writer, mut driver, cycle, ticket_end) = prepare_test_durability_cycle(dir.path())?;
         let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
@@ -28388,7 +28388,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_short_write_and_io_error_poison() -> Result<()> {
+    fn durability_state_machine_short_write_and_io_error_poison() -> Result<()> {
         for (fail_at_fsync, cqe_result) in [
             (false, (WAL_V8_FRAME_LEN - 1) as i32),
             (false, 0),
@@ -28431,7 +28431,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_duplicate_and_illegal_cqes_poison() -> Result<()> {
+    fn durability_state_machine_duplicate_and_illegal_cqes_poison() -> Result<()> {
         // 1. CQE while Staged (never submitted in WorkerCore) is rejected by WorkerCore.
         {
             let dir = tempfile::tempdir()?;
@@ -28522,8 +28522,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_poison_retains_worker_buffer_until_cqe_reaped() -> Result<()>
-    {
+    fn durability_state_machine_poison_retains_worker_buffer_until_cqe_reaped() -> Result<()> {
         // 1. FrontierWrite Submitted -> poison() retains buffer in WorkerCore until CQE is reaped.
         {
             let dir = tempfile::tempdir()?;
@@ -28588,7 +28587,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_publish_failure_and_external_poison() -> Result<()> {
+    fn durability_state_machine_publish_failure_and_external_poison() -> Result<()> {
         // 1. Publish callback returning Err transitions to Poisoned, poisons coordinator, and
         //    drains.
         {
@@ -28658,7 +28657,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_multi_cycle_reuse() -> Result<()> {
+    fn durability_state_machine_multi_cycle_reuse() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2a-multi-cycle.wal");
         let installed = install_empty(&path, header())?;
@@ -28760,7 +28759,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_state_machine_drop_poisons_and_worker_protects_buffer() -> Result<()> {
+    fn durability_state_machine_drop_poisons_and_worker_protects_buffer() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
         let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
@@ -28804,7 +28803,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_durability_enqueue_failure_leaves_no_phantom_pending_token() -> Result<()> {
+    fn durability_enqueue_failure_leaves_no_phantom_pending_token() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
         let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
@@ -28830,7 +28829,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_ready_durability_cancellation_settles_state_machine() -> Result<()> {
+    fn ready_durability_cancellation_settles_state_machine() -> Result<()> {
         // 1. Ready FrontierWrite cancelled by WorkerCore::close() retires buffer and drains SM.
         {
             let dir = tempfile::tempdir()?;
@@ -28886,7 +28885,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2a_ambiguous_durability_submission_retains_buffer_until_cqe() -> Result<()> {
+    fn ambiguous_durability_submission_retains_buffer_until_cqe() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (writer, driver, cycle, _ticket_end) = prepare_test_durability_cycle(dir.path())?;
         let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
@@ -28927,7 +28926,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_nonblocking_ready_prefix_and_coalescing_deadline() -> Result<()> {
+    fn nonblocking_ready_prefix_and_coalescing_deadline() -> Result<()> {
         // 1. Early flush when ready_prefix.len() reaches admitted_ticket_count.
         {
             let dir = tempfile::tempdir()?;
@@ -29083,7 +29082,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_nonblocking_frontier_reservation_does_not_block_on_full_group_slots() -> Result<()> {
+    fn nonblocking_frontier_reservation_does_not_block_on_full_group_slots() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2b-nonblock-reserve.wal");
         let installed = install_empty(&path, header())?;
@@ -29161,7 +29160,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_nonblocking_extent_pending_defers_and_resumes_without_blocking() -> Result<()> {
+    fn nonblocking_extent_pending_defers_and_resumes_without_blocking() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2b-extent-pending.wal");
         let installed = install_empty(&path, header())?;
@@ -29382,7 +29381,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_external_poison_stops_coalescing_and_extent_pending_cleanly() -> Result<()> {
+    fn external_poison_stops_coalescing_and_extent_pending_cleanly() -> Result<()> {
         // 1. External poison during Coalescing.
         {
             let dir = tempfile::tempdir()?;
@@ -29480,7 +29479,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_real_extent_boundary_crossing_nonblocking_lookahead_and_point_only() -> Result<()> {
+    fn real_extent_boundary_crossing_nonblocking_lookahead_and_point_only() -> Result<()> {
         const MAX_FILE_SIZE: u64 = 128 * 1024;
         const WINDOW_BYTES: u64 = 16 * 1024;
 
@@ -29567,7 +29566,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_nonblocking_frontier_registration_with_saturated_group_slots() -> Result<()> {
+    fn nonblocking_frontier_registration_with_saturated_group_slots() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2b-saturated-slots.wal");
         let installed = install_empty(&path, header())?;
@@ -29690,7 +29689,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_coalesce_policy_point_only_target_flushes_immediately() -> Result<()> {
+    fn coalesce_policy_point_only_target_flushes_immediately() -> Result<()> {
         // 1. With PointOnly(2), 2 ready Point tickets + 1 unfinished Point ticket flush immediately
         //    without entering Coalescing.
         {
@@ -29802,8 +29801,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_coordinator_contention_defers_without_blocking_and_exposes_trait_hooks() -> Result<()>
-    {
+    fn coordinator_contention_defers_without_blocking_and_exposes_trait_hooks() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2b-coordinator-contention.wal");
         let installed = install_empty(&path, header())?;
@@ -29910,8 +29908,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_extent_pending_needs_preparation_fallback_transitions_without_poisoning() -> Result<()>
-    {
+    fn extent_pending_needs_preparation_fallback_transitions_without_poisoning() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2b-extent-pending-needs-prep.wal");
         let installed = install_empty(&path, header())?;
@@ -29990,8 +29987,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2b_coalescing_expired_deadline_with_coordinator_contention_uses_retry_deadline()
-    -> Result<()> {
+    fn coalescing_expired_deadline_with_coordinator_contention_uses_retry_deadline() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2b-coalescing-retry-deadline.wal");
         let installed = install_empty(&path, header())?;
@@ -30113,7 +30109,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_worker_durability_end_to_end_sync_async_and_recovery() -> Result<()> {
+    fn worker_durability_end_to_end_sync_async_and_recovery() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2c-e2e.wal");
         let installed = install_empty(&path, header())?;
@@ -30200,7 +30196,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_worker_durability_graceful_close_and_rotation_drain() -> Result<()> {
+    fn worker_durability_graceful_close_and_rotation_drain() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let seg1 = dir.path().join("u2-2c-rot-1.wal");
         let seg2 = dir.path().join("u2-2c-rot-2.wal");
@@ -30282,8 +30278,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_worker_durability_defers_data_completions_under_coordinator_contention() -> Result<()>
-    {
+    fn worker_durability_defers_data_completions_under_coordinator_contention() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2c-contention.wal");
         let installed = install_empty(&path, header())?;
@@ -30457,7 +30452,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_worker_durability_error_propagation_wakes_sync_and_async_waiters() -> Result<()> {
+    fn worker_durability_error_propagation_wakes_sync_and_async_waiters() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2c-poison.wal");
         let installed = install_empty(&path, header())?;
@@ -30560,7 +30555,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_worker_durability_rejects_ineligible_backends_and_configs() -> Result<()> {
+    fn worker_durability_rejects_ineligible_backends_and_configs() -> Result<()> {
         let dir = tempfile::tempdir()?;
 
         // 1. Eager (non-Cursor) rejected.
@@ -30686,7 +30681,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u2_2c_worker_durability_records_profile_counters_per_cycle() -> Result<()> {
+    fn worker_durability_records_profile_counters_per_cycle() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2c-profile-counters.wal");
         let installed = install_empty(&path, header())?;
@@ -30734,7 +30729,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_external_poison_clears_pending_data_completions_and_worker_shuts_down() -> Result<()> {
+    fn external_poison_clears_pending_data_completions_and_worker_shuts_down() -> Result<()> {
         // 1. Handler-level check: pending DATA completions are cleared on external poison,
         //    `durability_is_idle()` becomes true, and post-poison DATA completions are ignored.
         {
@@ -30890,7 +30885,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_coalesce_budget_from_last_sync_matches_policy() {
+    fn coalesce_budget_from_last_sync_matches_policy() {
         assert_eq!(coalesce_budget_from_last_sync(None), Duration::ZERO);
         assert_eq!(
             coalesce_budget_from_last_sync(Some(Duration::from_micros(50))),
@@ -30908,7 +30903,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1a_worker_coalesce_mode_parses_and_computes_budgets() -> Result<()> {
+    fn worker_coalesce_mode_parses_and_computes_budgets() -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
 
         assert_eq!(
@@ -30957,7 +30952,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1a_worker_coalesce_modes_control_state_machine_coalescing() -> Result<()> {
+    fn worker_coalesce_modes_control_state_machine_coalescing() -> Result<()> {
         for (mode, last_sync, expected_deadline_us) in [
             (
                 WalV8WorkerCoalesceMode::Off,
@@ -31056,7 +31051,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_publication_barrier_prevents_stale_frontier_on_sync_and_close() -> Result<()> {
+    fn publication_barrier_prevents_stale_frontier_on_sync_and_close() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2c-pub-barrier.wal");
         let installed = install_empty(&path, header())?;
@@ -31160,7 +31155,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_pitr_accounted_quota_no_reservation_leak() -> Result<()> {
+    fn pitr_accounted_quota_no_reservation_leak() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u2-2c-accounted-quota.wal");
         let wal_header = header();
@@ -31245,7 +31240,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_negative_and_short_cqe_poison_and_wake_waiters() -> Result<()> {
+    fn negative_and_short_cqe_poison_and_wake_waiters() -> Result<()> {
         for is_short_write in [true, false] {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join(if is_short_write {
@@ -31389,7 +31384,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_engine_native_async_put_uses_worker_durability() -> Result<()> {
+    fn engine_native_async_put_uses_worker_durability() -> Result<()> {
         use crate::{
             lsm_storage::{KvEngine, LsmStorageOptions},
             pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions},
@@ -31484,7 +31479,7 @@ mod tests {
     }
 
     #[test]
-    fn u2_2c_engine_rotation_and_recovery_with_worker_durability() -> Result<()> {
+    fn engine_rotation_and_recovery_with_worker_durability() -> Result<()> {
         use crate::{
             lsm_storage::{KvEngine, LsmStorageOptions},
             pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions},
@@ -31572,10 +31567,11 @@ mod tests {
 
     #[cfg(feature = "chaos-testing")]
     #[test]
-    fn failpoint_u2_2c_worker_durability_crashes_at_durability_boundaries() -> Result<()> {
+    fn failpoint_worker_durability_crashes_at_durability_boundaries() -> Result<()> {
         const CHILD_WAL_ENV: &str = "TOY_KV_V8_U22C_CRASH_CHILD_WAL";
         const CHILD_ACK_ENV: &str = "TOY_KV_V8_U22C_CRASH_CHILD_ACK";
-        const TEST_NAME: &str = "wal::v8::leader::tests::failpoint_u2_2c_worker_durability_crashes_at_durability_boundaries";
+        const TEST_NAME: &str =
+            "wal::v8::leader::tests::failpoint_worker_durability_crashes_at_durability_boundaries";
         const CRASH_POINTS: [(&str, u64, u64); 4] = [
             ("wal_v8.parallel.after_data_write", 0, 0),
             ("wal_v8.parallel.after_frontier_write", 0, 1),
@@ -31746,7 +31742,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1b_worker_critical_path_env_parses_valid_and_rejects_invalid() -> Result<()> {
+    fn worker_critical_path_env_parses_valid_and_rejects_invalid() -> Result<()> {
         use std::ffi::OsStr;
 
         assert!(!worker_critical_path_enabled_from_value(None)?);
@@ -31768,7 +31764,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1b_worker_latency_histogram_records_delta_and_percentiles() {
+    fn worker_latency_histogram_records_delta_and_percentiles() {
         let mut before = crate::wal::WalWorkerLatencyHistogram::default();
         before.record(10);
         before.record(20);
@@ -31796,7 +31792,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1b_worker_critical_path_records_stages_and_contention_counters() -> Result<()> {
+    fn worker_critical_path_records_stages_and_contention_counters() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u3_1b.wal");
         let installed = install_empty(&path, header())?;
@@ -31922,7 +31918,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_1_worker_coordinator_retry_us_parses_and_validates() -> Result<()> {
+    fn worker_coordinator_retry_us_parses_and_validates() -> Result<()> {
         use std::ffi::OsStr;
 
         assert_eq!(worker_coordinator_retry_us_from_value(None)?, 200);
@@ -31950,8 +31946,8 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_1_coordinator_retry_budget_applies_only_to_coordinator_retry_not_extent_pending()
-    -> Result<()> {
+    fn coordinator_retry_budget_applies_only_to_coordinator_retry_not_extent_pending() -> Result<()>
+    {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u3_1c_1_retry_budget.wal");
         let installed = install_empty(&path, header())?;
@@ -32131,7 +32127,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_1_worker_coordinator_retry_us_surfaces_in_io_diagnostics() -> Result<()> {
+    fn worker_coordinator_retry_us_surfaces_in_io_diagnostics() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u3_1c_1_diag.wal");
         let installed = install_empty(&path, header())?;
@@ -32160,7 +32156,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_2_worker_coordinator_retry_mode_parses_and_validates() -> Result<()> {
+    fn worker_coordinator_retry_mode_parses_and_validates() -> Result<()> {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
@@ -32192,7 +32188,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_2_event_driven_retry_wakes_on_unlock_coalesces_and_clears_deadline() -> Result<()> {
+    fn event_driven_retry_wakes_on_unlock_coalesces_and_clears_deadline() -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let dir = tempfile::tempdir()?;
@@ -32369,7 +32365,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_2_worker_coordinator_retry_mode_surfaces_in_io_diagnostics() -> Result<()> {
+    fn worker_coordinator_retry_mode_surfaces_in_io_diagnostics() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u3_1c_2_diag.wal");
         let installed = install_empty(&path, header())?;
@@ -32398,8 +32394,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_2_same_poll_data_apply_busy_cleared_by_notification_closes_retry_episode() -> Result<()>
-    {
+    fn same_poll_data_apply_busy_cleared_by_notification_closes_retry_episode() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u3_1c_2_episode.wal");
         let installed = install_empty(&path, header())?;
@@ -32513,7 +32508,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u3_1c_2_event_driven_retry_wakes_real_worker_before_fallback_timer() -> Result<()> {
+    fn event_driven_retry_wakes_real_worker_before_fallback_timer() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u3_1c_2_real_worker.wal");
         let installed = install_empty(&path, header())?;
@@ -32600,7 +32595,7 @@ mod tests {
     }
 
     #[test]
-    fn u4_1a_worker_handler_shadow_validates_out_of_order_wraparound_and_publish() -> Result<()> {
+    fn worker_handler_shadow_validates_out_of_order_wraparound_and_publish() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u4_1a_shadow.wal");
         let installed = install_empty(&path, header())?;
