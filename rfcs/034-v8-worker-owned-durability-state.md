@@ -75,7 +75,7 @@ IoWorker (worker.rs + leader.rs)
 | Current `CoordinatorState` Fields | Target RFC 034 Owner | Synchronization |
 | --- | --- | --- |
 | `next_ticket`, `next_data_offset`, `reserved_bytes`, `reserved_preparation_bytes`, `outstanding_batch_tickets`, `last_commit_ts`, `last_recorded_at`, `pending_frontier`, `last_frontier_end`, `last_frontier_ticket_end`, `closed` | **`AllocatorState`** (minimal shared admission + `FRONTIER` offset lock) | Producer mutex; `IoWorker` accesses only via non-blocking `try_lock` at `FRONTIER` prepare and once per `finish_publish()` |
-| `frames_ready`, `digest_ready`, `logical_batch_bytes`, `TicketCellIdentity` | **`TicketProgressRing`** (reused, no new MPSC queue) | Per-slot Release/Acquire handoff from producers to `IoWorker`; retired only on durable publication |
+| `WalV8BatchAssignment` (`segment_ticket`, `segment_incarnation`, `first_data_offset`, `commit_ts`, `recorded_at`, `physical_header_digest`, `initial_prefix_digest`), `frames_ready`, `digest_ready`, `logical_batch_bytes`, `TicketCellIdentity` | **`TicketProgressRing`** (reused, no new MPSC queue) | Stage 1 reuses existing per-cell `Mutex` (Release/Acquire semantics); retired only on durable publication |
 | `tickets` (`data_complete`), `folded_ticket_end`, `folded_prefix_digest`, `ready_cursor`, `completion_batch` | **Worker-local Durability State** | Owned exclusively by `IoWorker` thread (zero locks) |
 | `durable_ticket_end`, `durable_prefix_digest`, `durability_generation`, `follower_waiters`, `async_waiters`, `poisoned` | **`PublicationState`** (+ `WalV8ParallelFrontier` under `frontier.lock()`) | Updated once per sync cycle in `finish_publish()` (and on poison) |
 
@@ -89,16 +89,23 @@ In the existing codebase (`kv-engine/src/wal/v8/parallel.rs` and `leader.rs`), `
 
 Each cell at `ticket % capacity` transitions strictly through four states:
 
-1. **`Empty`**: Default zeroed payload (`identity: None`, `logical_batch_bytes: None`, `reserved_bytes: 0`, `frame_buffer_bytes: 0`, `write_class: None`, `digest_ready: None`, `frames_ready: false`).
-2. **`Admitted`**: Written during admission while holding `AllocatorState`. Contains immutable admission metadata: `TicketCellIdentity { segment_incarnation, ticket }`, `logical_batch_bytes`, `reserved_bytes`, `frame_buffer_bytes`, and `write_class`.
+1. **`Empty`**: Default zeroed payload (`identity: None`, `assignment: None`, `logical_batch_bytes: None`, `reserved_bytes: 0`, `frame_buffer_bytes: 0`, `write_class: None`, `digest_ready: None`, `frames_ready: false`).
+2. **`Admitted`**: Written during admission while holding `AllocatorState`. Stores immutable admission metadata by reusing `WalV8BatchAssignment` directly (`segment_ticket`, `segment_incarnation`, `first_data_offset`, `commit_ts`, `recorded_at`, `physical_header_digest`, `initial_prefix_digest`) alongside `TicketCellIdentity { segment_incarnation, ticket }`, `logical_batch_bytes`, `reserved_bytes`, `frame_buffer_bytes`, and `write_class`—providing every field needed by `prepare_durability_cycle_nonblocking_with()` without inventing a partial descriptor.
 3. **`EncodedReady`**: Written by the producer after `job.finish()` completes outside `AllocatorState`. Publishes `digest_ready: Some(WalV8DigestReady)` and `frames_ready: true`.
 4. **`Retired`**: Validated and reset back to `Empty` exclusively during `finish_publish()` (`retire_prefix(old_durable_ticket_end, new_durable_ticket_end)`).
 
+#### Synchronization Strategy (Two-Stage)
+
+`TicketProgressCell` currently wraps `Mutex<TicketProgressPayload>` (per-cell mutex, not lock-free). RFC 034 explicitly splits ring synchronization into two stages:
+
+- **Stage 1 (U4.1–U4.3)**: Reuse the existing per-cell `Mutex<TicketProgressPayload>` unchanged so that the performance effect of eliminating global `CoordinatorState` lock contention is isolated cleanly.
+- **Stage 2 (Deferred, conditional)**: Optimize per-cell synchronization (e.g., lock-free slot state) **only if** post-U4.3 profiling shows per-cell `Mutex` contention is a measurable bottleneck. Do not rewrite Ring synchronization and Durability State ownership simultaneously.
+
 #### Memory Ordering (`Release` / `Acquire`)
 
-- **Admission -> `IoWorker`**: Admission writes the immutable metadata fields (`identity`, `logical_batch_bytes`, `reserved_bytes`, `frame_buffer_bytes`, `write_class`) and publishes the `Admitted` state with `Ordering::Release` (or per-cell lock release).
+- **Admission -> `IoWorker`**: Admission writes the immutable metadata fields (`identity`, `assignment: WalV8BatchAssignment`, `logical_batch_bytes`, `reserved_bytes`, `frame_buffer_bytes`, `write_class`) and publishes the `Admitted` state with `Ordering::Release` (via per-cell lock release).
 - **Producer Encode -> `IoWorker`**: After frame encoding and digest computation finish, the producer writes `digest_ready` and sets `frames_ready = true` with `Ordering::Release` (via `publish_digest_and_frames_ready` / `publish_digest` / `mark_frames_ready`).
-- **`IoWorker` Consumption**: `IoWorker` loads the cell state with `Ordering::Acquire` before reading `identity`, `logical_batch_bytes`, `digest_ready`, and `write_class`, guaranteeing it observes all immutable admission metadata and the complete `WalV8DigestReady` before folding into Worker-local `folded_prefix_digest` and advancing Worker-local `ready_cursor`.
+- **`IoWorker` Consumption**: `IoWorker` loads the cell state with `Ordering::Acquire` (via per-cell lock acquire) before reading `identity`, `assignment`, `logical_batch_bytes`, `digest_ready`, and `write_class`, guaranteeing it observes all immutable admission metadata and the complete `WalV8DigestReady` before folding into Worker-local `folded_prefix_digest` and advancing Worker-local `ready_cursor`.
 
 #### Ticket Incarnation & ABA Protection
 
@@ -108,8 +115,8 @@ Each cell at `ticket % capacity` transitions strictly through four states:
 
 #### Slot Reuse Rule
 
-- A ring slot `ticket % capacity` **must never** be reused while `ticket >= durable_ticket_end` or before its prior occupation has been cleared.
-- Admission enforces `next_ticket - durable_ticket_end < capacity` (under `AllocatorState` quota/in-flight bounds) and calls `ensure_free(ticket)` before writing `Admitted`.
+- Reusing a ring slot at `new_ticket % capacity` requires the slot's **previous** occupant to be strictly below the durable boundary (`old_ticket < durable_ticket_end`, i.e., for `new_ticket >= capacity`, `new_ticket - capacity < durable_ticket_end`, equivalently `new_ticket - durable_ticket_end < capacity`) **and** already cleared to `Empty` by `retire_prefix()`.
+- Admission enforces this capacity bound under `AllocatorState` quota/in-flight limits and calls `ensure_free(new_ticket)` before writing `Admitted`.
 - `finish_publish()` runs `retire_prefix(old_durable_ticket_end, new_durable_ticket_end)` **before** releasing `reserved_bytes` / `outstanding_batch_tickets` in `AllocatorState`, guaranteeing no producer can observe freed quota and reuse a slot before `IoWorker` has cleared it.
 
 #### Poison Protocol on the Ring
@@ -135,6 +142,9 @@ RFC 034 therefore retains a minimal shared `Mutex<AllocatorState>` containing on
 - Quota & lifecycle: `reserved_bytes`, `reserved_preparation_bytes`, `outstanding_batch_tickets`, `last_commit_ts`, `last_recorded_at`, `closed`
 - `FRONTIER` reservation state: `pending_frontier`, `last_frontier_end`, `last_frontier_ticket_end`
 
+**`FRONTIER` space reservation**: Admission retains the existing per-undurable-ticket `FRONTIER` marker space reservation formula (`kv-engine/src/wal/v8/parallel.rs`):
+`reserved_frontier_bytes = (next_ticket - durable_ticket_end - u64::from(pending_frontier.is_some())) * FRAME_LEN_U64`, enforcing `data_end + reserved_frontier_bytes <= max_file_size` so every admitted ticket retains space for its own `FRONTIER` marker until durable.
+
 **Access discipline**:
 - Producers acquire `AllocatorState` only for fast admission/offset/quota accounting (and admission-quota wakeups).
 - `IoWorker` accesses `AllocatorState` **exclusively via non-blocking `try_lock`** during `FRONTIER` prepare (to reserve `frame_offset` + `preceding_ticket_end` and install `pending_frontier`), and once per completed `Fsync` cycle during `finish_publish()` to clear `pending_frontier`, advance `last_frontier_end` / `last_frontier_ticket_end`, and release quota.
@@ -142,7 +152,18 @@ RFC 034 therefore retains a minimal shared `Mutex<AllocatorState>` containing on
 
 ### 3. Durable Publication Linearization Point & RFC 033 Barrier Protocol
 
-`WalV8WorkerDurabilityHandler::finish_publish()` (`kv-engine/src/wal/v8/leader.rs`) inherits RFC 033's `frontier.lock()` publication barrier and establishes the following strict linearization order once `Fsync` CQE completes:
+#### `PublishPending` State & Non-Blocking Retry Protocol
+
+Because `IoWorker` accesses shared publication locks (`frontier`, `AllocatorState` / Coordinator, `PublicationState`) exclusively via non-blocking `try_lock()`, an `Fsync` CQE can complete while a producer holds one of those locks. The existing `finish_publish()` consumes `PendingDurabilityCycle` in a single shot and must be updated to support non-destructive retries:
+
+1. **Transition to `PublishPending`**: When the `Fsync` CQE succeeds, the Worker transitions to `DurabilityPhase::PublishPending` while **retaining** `PendingDurabilityCycle`.
+2. **Non-blocking lock acquisition**: The Worker attempts `try_lock()` on the required publication locks in fixed lock order (`frontier` -> `AllocatorState` -> `PublicationState`).
+3. **On `try_lock` failure (`WouldBlock`)**: **Keep `PendingDurabilityCycle` intact**, perform **zero** resource retirement, **zero** Progress Ring retirement, **zero** `durable_ticket_end` advance, and **never** re-submit `Fsync`. Return to the event loop and retry `PublishPending` on the next unlock notification or fallback timer wakeup.
+4. **On full lock acquisition**: Execute the irreversible publication steps below atomically, consume `PendingDurabilityCycle`, drop locks, and wake waiters outside the locks.
+
+#### Linearization Order
+
+`WalV8WorkerDurabilityHandler::finish_publish()` (`kv-engine/src/wal/v8/leader.rs`) inherits RFC 033's `frontier.lock()` publication barrier and executes the following strict linearization order once all publication locks are held:
 
 1. **Acquire `frontier.lock()`**: Held across the entire publication step so concurrent `sync()`, `close_segment_driver()`, segment rotation, and PITR readers never observe an advanced `durable_ticket_end` paired with a stale `WalV8ParallelFrontier`.
 2. **Retire pre-publish ticket resources**: Call `retire_frontier_resources_from` for `[first_ticket, ticket_end)`.
@@ -165,6 +186,7 @@ Segment rotation, PITR archive/catalog readers, `sync()`, and `close()` synchron
   1. Rejects all new admissions and quota waits in `AllocatorState`.
   2. Aborts `IoWorker` scheduling, clears local `pending_data_completions`, and terminates the active durability cycle.
   3. Wakes all blocked admission waiters, sync `Condvar` followers, `WalV8AsyncDurabilityWaiter` futures, and segment-driver waiters so no thread or task can hang indefinitely.
+- **In-flight SQE/CQE buffer safety**: On poison, any already-submitted `io_uring` SQEs (`DATA` writes, `FRONTIER` writes, `Fsync`) **must** have their CQEs safely drained before releasing or freeing kernel-referenced buffers.
 
 ## Phased Implementation Plan
 
@@ -174,11 +196,13 @@ Every functional stage (**U4.1b**, **U4.2**, **U4.3**) is gated by a **per-stage
 - Finalize the Progress Ring (`Release`/`Acquire`, incarnation/ABA, slot reuse, poison), minimal `AllocatorState`, and `finish_publish()` barrier/poison protocols in this RFC and cover protocol invariants with unit tests.
 
 ### U4.1a — Worker-Local State Machine with Shadow Validation (Test / Diagnostic Only)
-- Implement Worker-local `DATA` completion, `ready_cursor`, and ordered BLAKE3 digest fold alongside the existing `CoordinatorState` path under test/diagnostic shadow assertions to verify bit-for-bit equivalence on every ticket and prefix digest.
+- Implement Worker-local `DATA` completion, `ready_cursor`, ordered BLAKE3 digest fold, and **`ValidatedReadyPrefix`** construction alongside the existing `CoordinatorState` path under test/diagnostic shadow assertions to verify bit-for-bit equivalence on every ticket and prefix digest.
 - **Explicit rule**: U4.1a is strictly for correctness validation and is **never** used for formal performance benchmarking.
 
-### U4.1b — Atomic Cutover of `DATA` Completion + Ready Cursor + Digest Fold
-- Cut over `IoWorker` to Worker-owned `DATA` completion, `ready_cursor`, and ordered BLAKE3 digest fold as the single source of truth in one atomic step (never copying completions back into `CoordinatorState`), eliminating both `data_apply_busy_count` and `ready_snapshot_busy_count`.
+### U4.1b — Atomic Cutover of `DATA` Completion + Ready Cursor + Digest Fold + `ValidatedReadyPrefix`
+- Introduce the immutable Worker-produced **`ValidatedReadyPrefix`** (`ticket_start..ticket_end`, `prefix_digest: WalV8Digest`, `tail_assignment: WalV8BatchAssignment`, `reserved_bytes`, `data_bytes`, `batch_ticket_count`).
+- Cut over `IoWorker` to Worker-owned `DATA` completion, `ready_cursor`, and ordered BLAKE3 digest fold as the single source of truth in one atomic step (never copying completions back into `CoordinatorState`), and simultaneously update both `reserve_frontier_with_locked()` and `publish_durable_frontier_with_metrics()` to consume `ValidatedReadyPrefix` instead of `state.ready_cursor`, `state.tickets`, or `ticket.prefix_digest_after`.
+- Eliminates `data_apply_busy_count` and `ready_snapshot_busy_count` while keeping `CoordinatorState` responsible only for admission allocation and quota until U4.2/U4.3.
 - Gate: unit/chaos tests + same-host GCP A/B (`Point w=1`, `Point w=16`, `Point w=32`, `Async C16`, `Batch16`, `Batch64`).
 
 ### U4.2 — Minimal `AllocatorState` for `FRONTIER` Allocation
@@ -209,7 +233,7 @@ Every functional stage (**U4.1b**, **U4.2**, **U4.3**) is gated by a **per-stage
 
 RFC 034 uses **`Unified Event-driven 5 µs`** (from U3.1c-2) as the primary regression baseline and same-VM **`Segment`** as the reference control.
 
-The targets below are **stretch challenge goals** (not performance predictions), paired with preserving the existing CPU/put advantage over `Segment` and passing **`Batch16` and `Batch64` non-regression gates** (no statistically significant throughput or P99 regression vs `Event 5 µs` / `Segment`):
+The targets below are **stretch challenge goals** (not performance predictions), paired with preserving the existing CPU/put advantage over `Segment` and passing **`Batch16` and `Batch64` non-regression gates** (**throughput regression ≤ 3%** and **CPU/put increase ≤ 3%** vs same-host `Event 5 µs` / `Segment` control):
 
 | Workload | Current `Event 5 µs` (puts/s) | Same-VM `Segment` (puts/s) | Challenge Target / Gate |
 | --- | ---: | ---: | --- |
@@ -217,5 +241,5 @@ The targets below are **stretch challenge goals** (not performance predictions),
 | `Point w=16` | 48,509 | 54,674 | 65,000 puts/s (stretch) |
 | `Point w=32` | 61,845 | 66,975 | 80,000 puts/s (stretch) |
 | `Async C16` | 52,144 | 57,276 | 65,000 puts/s (stretch) |
-| `Batch16` | — (same-host control) | — (same-host control) | Non-regression gate |
-| `Batch64` | — (same-host control) | — (same-host control) | Non-regression gate |
+| `Batch16` | — (same-host control) | — (same-host control) | Non-regression gate (tput drop ≤ 3%, CPU/put Δ ≤ +3%) |
+| `Batch64` | — (same-host control) | — (same-host control) | Non-regression gate (tput drop ≤ 3%, CPU/put Δ ≤ +3%) |
