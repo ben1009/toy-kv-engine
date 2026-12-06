@@ -3,16 +3,16 @@
 ## Decision & 97% Target Evaluation
 
 - **Event-driven unlock wakeup works reliably**:
-  - `Event 200 µs` (`TOYKV_BENCH_V8_WORKER_COORDINATOR_RETRY_MODE=event_driven`, `200 µs` fallback) matches `Event 5 µs` within noise (`-0.02%` on `Point w=16`, `-0.94%` on `Point w=32`, `-0.37%` on `Async C16`), while `ppoll_retry_timeout_count` drops from `176 / 352 / 117` (`Timer 5 µs`) to `7 / 2 / 1` (`Event 200 µs`) and `retry_deadline_hit_count` drops from `10,226 / 11,170 / 8,567` to `7 / 6 / 2`.
+  - `Event 200 µs` (`TOYKV_BENCH_V8_WORKER_COORDINATOR_RETRY_MODE=event_driven`, `200 µs` fallback) shows a small observed gap vs `Event 5 µs` in this 5-repetition run (`-0.02%` on `Point w=16`, `-0.94%` on `Point w=32`, `-0.37%` on `Async C16`; 5 repetitions do not establish strict statistical equivalence). Meanwhile, `ppoll_retry_timeout_count` drops from `176 / 352 / 117` (`Timer 5 µs`) to `7 / 2 / 1` (`Event 200 µs`) and `retry_deadline_hit_count` drops from `10,226 / 11,170 / 8,567` to `7 / 6 / 2`, indicating the wakeup mechanism drives nearly all retries without waiting for the `200 µs` fallback.
 - **Event-driven vs `Timer 5 µs`**:
   - `Event 5 µs` improves throughput over `Timer 5 µs` by **+3.49%** on `Point w=16` (`48,509.1` vs `46,742.4` puts/s), **+1.94%** on `Point w=32` (`61,845.3` vs `59,794.2` puts/s), and **+1.57%** on `Async C16` (`52,143.8` vs `51,882.6` puts/s), cutting `Retry Wait/Sync` by `40–48%` (`24.0 -> 13.9 µs`, `57.0 -> 34.2 µs`, `17.4 -> 9.0 µs`) while preserving **-4.92% to -8.18%** CPU/put savings vs `Segment`.
-- **97% Segment target assessment (not met)**:
-  - `Point w=16`: `48,509.1` puts/s vs `>= 53,782` (`-10.62%` paired vs `Segment` `54,674.0`).
-  - `Point w=32`: `61,845.3` puts/s vs `>= 65,388` (`-8.21%` paired vs `Segment` `66,975.4`).
-  - `Async C16`: `52,143.8` puts/s vs `>= 55,689` (`-7.78%` paired vs `Segment` `57,275.9`).
+- **97% Segment target assessment (not met, evaluated against this run's same-VM `Segment` baseline)**:
+  - `Point w=16`: `48,509.1` puts/s vs `>= 53,034` (`54,674.0 × 0.97`, `-10.62%` paired vs `Segment`).
+  - `Point w=32`: `61,845.3` puts/s vs `>= 64,966` (`66,975.4 × 0.97`, `-8.21%` paired vs `Segment`).
+  - `Async C16`: `52,143.8` puts/s vs `>= 55,558` (`57,275.9 × 0.97`, `-7.78%` paired vs `Segment`).
 - **Conclusion & Next Step (RFC 034)**:
-  - Event-driven wakeup eliminates timer-polling stalls (`ppoll_retry_timeout_count` ~0), but shared `CoordinatorState` mutex contention still causes `9,262` / `7,418` / `6,051` retry episodes (`13.9 / 34.2 / 9.0 µs/sync`) alongside `~16–17 µs` higher `fsync` start-to-CQE latency (`40.1–41.2 µs` vs `Segment` `23.7–25.2 µs`) and `24.8–30.9 µs/sync` coalescing wait.
-  - This confirms that **RFC 034 Worker-owned Durability State** (removing the shared coordinator lock from the worker critical path) is needed to close the remaining 8–11% gap rather than further tuning shared-lock retry wakeups.
+  - Event-driven wakeup eliminates timer-polling stalls (`ppoll_retry_timeout_count` ~0), but three overlapping contributors remain: shared `CoordinatorState` mutex contention (`9,262` / `7,418` / `6,051` retry episodes, `13.9 / 34.2 / 9.0 µs/sync`), `~16–17 µs` higher `io_uring` `fsync` start-to-CQE latency (`40.1–41.2 µs` vs `Segment` `23.7–25.2 µs`), and `24.8–30.9 µs/sync` coalescing wait. Because these stages can overlap in wall time, they cannot be summed directly, and `Point w=1` still trails `Segment` by `-7.71%` despite near-zero retry wait.
+  - This confirms that **RFC 034 Worker-owned Durability State** (removing the shared coordinator lock from the worker critical path) plus an independent `io_uring` `fsync` vs synchronous `fdatasync` diagnostic is the right next step rather than further tuning shared-lock retry wakeups.
 
 ## Method & Provenance
 
