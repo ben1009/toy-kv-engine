@@ -32721,7 +32721,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u4_1b_worker_durability_state_mode_parses_and_validates() -> Result<()> {
+    fn worker_durability_state_mode_parses_and_validates() -> Result<()> {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
@@ -32745,7 +32745,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u4_1b_worker_local_handler_zero_data_apply_and_ready_snapshot_busy() -> Result<()> {
+    fn worker_local_handler_zero_data_apply_and_ready_snapshot_busy() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u4_1b_worker_local.wal");
         let installed = install_empty(&path, header())?;
@@ -32896,7 +32896,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u4_1b_real_worker_local_concurrent_async_puts_close_and_recover() -> Result<()> {
+    fn worker_local_concurrent_async_puts_close_and_recover() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u4_1b_real_async.wal");
         let wal_header = header();
@@ -32999,7 +32999,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u4_1b_real_worker_local_mixed_point_batch_rotation_and_recover() -> Result<()> {
+    fn worker_local_mixed_point_batch_rotation_and_recover() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let seg1 = dir.path().join("u4_1b_rot_1.wal");
         let seg2 = dir.path().join("u4_1b_rot_2.wal");
@@ -33127,7 +33127,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn u4_1b_real_worker_local_poison_and_recovery_preserves_durable_prefix() -> Result<()> {
+    fn worker_local_poison_and_recovery_preserves_durable_prefix() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u4_1b_real_poison.wal");
         let wal_header = header();

@@ -971,7 +971,7 @@ mod tests {
     }
 
     #[test]
-    fn u4_1b_validated_prefix_reserve_and_publish_wraparound_and_rejects_stale() -> Result<()> {
+    fn validated_prefix_reserve_and_publish_wraparound_and_rejects_stale() -> Result<()> {
         let coordinator = coordinator_cursor(2, 0, test_header(16, 0x77))?;
         let mut local = new_local(&coordinator);
 
