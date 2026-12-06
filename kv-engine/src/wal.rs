@@ -150,7 +150,7 @@ impl WalIoHandleMetadata {
 
 /// V8 WAL handle metadata captured for benchmark diagnostics.
 #[cfg(feature = "bench")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub struct WalIoDiagnostics {
     pub data: WalIoHandleMetadata,
@@ -196,6 +196,8 @@ pub struct WalIoDiagnostics {
     pub dedicated_durability_driver_enabled: bool,
     pub worker_durability_enabled: bool,
     pub worker_coalesce_mode: &'static str,
+    pub worker_critical_path_enabled: bool,
+    pub worker_critical_path_snapshot: Option<Arc<WalWorkerCriticalPathSnapshot>>,
     pub dedicated_durability_diagnostics_enabled: bool,
     pub dedicated_durability_requests: u64,
     pub dedicated_durability_wake_signals: u64,
@@ -277,6 +279,410 @@ pub struct WalV8ProgressDiagnostics {
     pub owner_scans: u64,
     pub scans_without_ready_progress: u64,
     pub completion_events_drained: u64,
+}
+
+/// Summary statistics for one Worker critical-path latency stage.
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[doc(hidden)]
+pub struct WalWorkerStageLatencySummary {
+    pub count: u64,
+    pub total_ns: u64,
+    pub p50_ns: u64,
+    pub p95_ns: u64,
+    pub p99_ns: u64,
+    pub max_ns: u64,
+}
+
+/// Fixed-size log-linear latency histogram (1 ns .. 68.7 s) for Worker-local
+/// critical-path attribution without heap allocation on hot paths.
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub struct WalWorkerLatencyHistogram {
+    pub count: u64,
+    pub total_ns: u64,
+    pub max_ns: u64,
+    pub buckets: [u64; Self::BUCKETS],
+}
+
+#[cfg(feature = "bench")]
+impl Default for WalWorkerLatencyHistogram {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            total_ns: 0,
+            max_ns: 0,
+            buckets: [0; Self::BUCKETS],
+        }
+    }
+}
+
+#[cfg(feature = "bench")]
+impl WalWorkerLatencyHistogram {
+    pub const BUCKETS: usize = 144;
+
+    #[inline]
+    fn bucket_index(ns: u64) -> usize {
+        if ns <= 3 {
+            return ns as usize;
+        }
+        let bit = (63 - ns.leading_zeros()) as usize;
+        let sub = ((ns >> (bit - 2)) & 0b11) as usize;
+        ((bit - 1) * 4 + sub).min(Self::BUCKETS - 1)
+    }
+
+    #[inline]
+    fn bucket_upper_bound_ns(idx: usize) -> u64 {
+        if idx <= 3 {
+            return idx as u64;
+        }
+        let bit = (idx / 4) + 1;
+        let sub = (idx % 4) as u64;
+        let base = 1u64 << bit;
+        let step = 1u64 << (bit - 2);
+        base.saturating_add((sub + 1).saturating_mul(step))
+            .saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn record(&mut self, ns: u64) {
+        self.count = self.count.saturating_add(1);
+        self.total_ns = self.total_ns.saturating_add(ns);
+        if ns > self.max_ns {
+            self.max_ns = ns;
+        }
+        let idx = Self::bucket_index(ns);
+        self.buckets[idx] = self.buckets[idx].saturating_add(1);
+    }
+
+    pub fn delta(&self, before: &Self) -> Self {
+        let mut out = Self {
+            count: self.count.saturating_sub(before.count),
+            total_ns: self.total_ns.saturating_sub(before.total_ns),
+            max_ns: 0,
+            buckets: [0; Self::BUCKETS],
+        };
+        let mut max_bucket_ns = 0u64;
+        for (i, slot) in out.buckets.iter_mut().enumerate() {
+            let diff = self.buckets[i].saturating_sub(before.buckets[i]);
+            *slot = diff;
+            if diff > 0 {
+                max_bucket_ns = Self::bucket_upper_bound_ns(i);
+            }
+        }
+        out.max_ns = if before.count == 0 {
+            self.max_ns
+        } else {
+            max_bucket_ns.min(self.max_ns)
+        };
+        out
+    }
+
+    fn quantile_ns(&self, q_num: u64, q_den: u64) -> u64 {
+        if self.count == 0 {
+            return 0;
+        }
+        let target = self.count.saturating_mul(q_num).div_ceil(q_den).max(1);
+        let mut seen = 0u64;
+        for (idx, &count) in self.buckets.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            seen = seen.saturating_add(count);
+            if seen >= target {
+                let bound = Self::bucket_upper_bound_ns(idx);
+                return if self.max_ns > 0 {
+                    bound.min(self.max_ns)
+                } else {
+                    bound
+                };
+            }
+        }
+        self.max_ns
+    }
+
+    pub fn summarize(&self) -> WalWorkerStageLatencySummary {
+        WalWorkerStageLatencySummary {
+            count: self.count,
+            total_ns: self.total_ns,
+            p50_ns: self.quantile_ns(50, 100),
+            p95_ns: self.quantile_ns(95, 100),
+            p99_ns: self.quantile_ns(99, 100),
+            max_ns: self.max_ns,
+        }
+    }
+}
+
+/// Worker-local critical-path snapshot for RFC 033 U3.1b diagnostics.
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[doc(hidden)]
+pub struct WalWorkerCriticalPathSnapshot {
+    pub data_apply_deferred_count: u64,
+    pub data_apply_busy_count: u64,
+    pub ready_snapshot_busy_count: u64,
+    pub frontier_prepare_busy_count: u64,
+    pub retry_episode_count: u64,
+    pub retry_deadline_hit_count: u64,
+    pub coordinator_retry_count: u64,
+    pub coordinator_retry_wait_ns: u64,
+    pub pending_data_groups_max: u64,
+    pub data_cqe_during_fsync_count: u64,
+    pub data_cqe_during_active_durability_count: u64,
+    pub coalesce_wait_ns: u64,
+    pub fsync_submit_syscall_ns: u64,
+    pub fsync_submit_return_to_cqe_ns: u64,
+    pub fsync_submit_start_to_cqe_ns: u64,
+    pub fsync_submit_to_cqe_ns: u64,
+    pub publish_lock_wait_ns: u64,
+    pub publish_to_durable_ns: u64,
+    pub publish_total_ns: u64,
+    pub cycle_interval_ns: u64,
+    pub ppoll_wake_ring_cqe_count: u64,
+    pub ppoll_wake_command_count: u64,
+    pub ppoll_wake_both_count: u64,
+    pub ppoll_wake_timeout_count: u64,
+    pub ppoll_retry_timeout_count: u64,
+    pub ppoll_coalesce_timeout_count: u64,
+    pub ppoll_wake_immediate_command_count: u64,
+    pub ppoll_wake_immediate_deadline_count: u64,
+    pub data_cqe_to_apply: WalWorkerLatencyHistogram,
+    pub coordinator_retry_wait: WalWorkerLatencyHistogram,
+    pub coalesce_wait: WalWorkerLatencyHistogram,
+    pub extent_pending_wait: WalWorkerLatencyHistogram,
+    pub frontier_enqueue_to_submit: WalWorkerLatencyHistogram,
+    pub frontier_submit_to_cqe: WalWorkerLatencyHistogram,
+    pub fsync_enqueue_to_submit: WalWorkerLatencyHistogram,
+    pub fsync_submit_syscall: WalWorkerLatencyHistogram,
+    pub fsync_submit_return_to_cqe: WalWorkerLatencyHistogram,
+    pub fsync_submit_start_to_cqe: WalWorkerLatencyHistogram,
+    pub sqe_submit: WalWorkerLatencyHistogram,
+    pub publish_lock_wait: WalWorkerLatencyHistogram,
+    pub publish_to_durable: WalWorkerLatencyHistogram,
+    pub publish_total: WalWorkerLatencyHistogram,
+    pub cycle_interval: WalWorkerLatencyHistogram,
+    pub worker_ppoll_wait: WalWorkerLatencyHistogram,
+}
+
+/// Summarized Worker critical-path diagnostics exported into benchmark JSON.
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[doc(hidden)]
+pub struct WalWorkerCriticalPathSummary {
+    pub data_apply_deferred_count: u64,
+    pub data_apply_busy_count: u64,
+    pub ready_snapshot_busy_count: u64,
+    pub frontier_prepare_busy_count: u64,
+    pub retry_episode_count: u64,
+    pub retry_deadline_hit_count: u64,
+    pub coordinator_retry_count: u64,
+    pub coordinator_retry_wait_ns: u64,
+    pub pending_data_groups_max: u64,
+    pub data_cqe_during_fsync_count: u64,
+    pub data_cqe_during_active_durability_count: u64,
+    pub coalesce_wait_ns: u64,
+    pub fsync_submit_syscall_ns: u64,
+    pub fsync_submit_return_to_cqe_ns: u64,
+    pub fsync_submit_start_to_cqe_ns: u64,
+    pub fsync_submit_to_cqe_ns: u64,
+    pub publish_lock_wait_ns: u64,
+    pub publish_to_durable_ns: u64,
+    pub publish_total_ns: u64,
+    pub cycle_interval_ns: u64,
+    pub ppoll_wake_ring_cqe_count: u64,
+    pub ppoll_wake_command_count: u64,
+    pub ppoll_wake_both_count: u64,
+    pub ppoll_wake_timeout_count: u64,
+    pub ppoll_retry_timeout_count: u64,
+    pub ppoll_coalesce_timeout_count: u64,
+    pub ppoll_wake_immediate_command_count: u64,
+    pub ppoll_wake_immediate_deadline_count: u64,
+    pub data_cqe_to_apply: WalWorkerStageLatencySummary,
+    pub coordinator_retry_wait: WalWorkerStageLatencySummary,
+    pub coalesce_wait: WalWorkerStageLatencySummary,
+    pub extent_pending_wait: WalWorkerStageLatencySummary,
+    pub frontier_enqueue_to_submit: WalWorkerStageLatencySummary,
+    pub frontier_submit_to_cqe: WalWorkerStageLatencySummary,
+    pub fsync_enqueue_to_submit: WalWorkerStageLatencySummary,
+    pub fsync_submit_syscall: WalWorkerStageLatencySummary,
+    pub fsync_submit_return_to_cqe: WalWorkerStageLatencySummary,
+    pub fsync_submit_start_to_cqe: WalWorkerStageLatencySummary,
+    pub sqe_submit: WalWorkerStageLatencySummary,
+    pub publish_lock_wait: WalWorkerStageLatencySummary,
+    pub publish_to_durable: WalWorkerStageLatencySummary,
+    pub publish_total: WalWorkerStageLatencySummary,
+    pub cycle_interval: WalWorkerStageLatencySummary,
+    pub worker_ppoll_wait: WalWorkerStageLatencySummary,
+}
+
+#[cfg(feature = "bench")]
+impl WalWorkerCriticalPathSnapshot {
+    pub fn delta(&self, before: &Self) -> Self {
+        Self {
+            data_apply_deferred_count: self
+                .data_apply_deferred_count
+                .saturating_sub(before.data_apply_deferred_count),
+            data_apply_busy_count: self
+                .data_apply_busy_count
+                .saturating_sub(before.data_apply_busy_count),
+            ready_snapshot_busy_count: self
+                .ready_snapshot_busy_count
+                .saturating_sub(before.ready_snapshot_busy_count),
+            frontier_prepare_busy_count: self
+                .frontier_prepare_busy_count
+                .saturating_sub(before.frontier_prepare_busy_count),
+            retry_episode_count: self
+                .retry_episode_count
+                .saturating_sub(before.retry_episode_count),
+            retry_deadline_hit_count: self
+                .retry_deadline_hit_count
+                .saturating_sub(before.retry_deadline_hit_count),
+            coordinator_retry_count: self
+                .coordinator_retry_count
+                .saturating_sub(before.coordinator_retry_count),
+            coordinator_retry_wait_ns: self
+                .coordinator_retry_wait_ns
+                .saturating_sub(before.coordinator_retry_wait_ns),
+            pending_data_groups_max: self.pending_data_groups_max,
+            data_cqe_during_fsync_count: self
+                .data_cqe_during_fsync_count
+                .saturating_sub(before.data_cqe_during_fsync_count),
+            data_cqe_during_active_durability_count: self
+                .data_cqe_during_active_durability_count
+                .saturating_sub(before.data_cqe_during_active_durability_count),
+            coalesce_wait_ns: self
+                .coalesce_wait_ns
+                .saturating_sub(before.coalesce_wait_ns),
+            fsync_submit_syscall_ns: self
+                .fsync_submit_syscall_ns
+                .saturating_sub(before.fsync_submit_syscall_ns),
+            fsync_submit_return_to_cqe_ns: self
+                .fsync_submit_return_to_cqe_ns
+                .saturating_sub(before.fsync_submit_return_to_cqe_ns),
+            fsync_submit_start_to_cqe_ns: self
+                .fsync_submit_start_to_cqe_ns
+                .saturating_sub(before.fsync_submit_start_to_cqe_ns),
+            fsync_submit_to_cqe_ns: self
+                .fsync_submit_to_cqe_ns
+                .saturating_sub(before.fsync_submit_to_cqe_ns),
+            publish_lock_wait_ns: self
+                .publish_lock_wait_ns
+                .saturating_sub(before.publish_lock_wait_ns),
+            publish_to_durable_ns: self
+                .publish_to_durable_ns
+                .saturating_sub(before.publish_to_durable_ns),
+            publish_total_ns: self
+                .publish_total_ns
+                .saturating_sub(before.publish_total_ns),
+            cycle_interval_ns: self
+                .cycle_interval_ns
+                .saturating_sub(before.cycle_interval_ns),
+            ppoll_wake_ring_cqe_count: self
+                .ppoll_wake_ring_cqe_count
+                .saturating_sub(before.ppoll_wake_ring_cqe_count),
+            ppoll_wake_command_count: self
+                .ppoll_wake_command_count
+                .saturating_sub(before.ppoll_wake_command_count),
+            ppoll_wake_both_count: self
+                .ppoll_wake_both_count
+                .saturating_sub(before.ppoll_wake_both_count),
+            ppoll_wake_timeout_count: self
+                .ppoll_wake_timeout_count
+                .saturating_sub(before.ppoll_wake_timeout_count),
+            ppoll_retry_timeout_count: self
+                .ppoll_retry_timeout_count
+                .saturating_sub(before.ppoll_retry_timeout_count),
+            ppoll_coalesce_timeout_count: self
+                .ppoll_coalesce_timeout_count
+                .saturating_sub(before.ppoll_coalesce_timeout_count),
+            ppoll_wake_immediate_command_count: self
+                .ppoll_wake_immediate_command_count
+                .saturating_sub(before.ppoll_wake_immediate_command_count),
+            ppoll_wake_immediate_deadline_count: self
+                .ppoll_wake_immediate_deadline_count
+                .saturating_sub(before.ppoll_wake_immediate_deadline_count),
+            data_cqe_to_apply: self.data_cqe_to_apply.delta(&before.data_cqe_to_apply),
+            coordinator_retry_wait: self
+                .coordinator_retry_wait
+                .delta(&before.coordinator_retry_wait),
+            coalesce_wait: self.coalesce_wait.delta(&before.coalesce_wait),
+            extent_pending_wait: self.extent_pending_wait.delta(&before.extent_pending_wait),
+            frontier_enqueue_to_submit: self
+                .frontier_enqueue_to_submit
+                .delta(&before.frontier_enqueue_to_submit),
+            frontier_submit_to_cqe: self
+                .frontier_submit_to_cqe
+                .delta(&before.frontier_submit_to_cqe),
+            fsync_enqueue_to_submit: self
+                .fsync_enqueue_to_submit
+                .delta(&before.fsync_enqueue_to_submit),
+            fsync_submit_syscall: self
+                .fsync_submit_syscall
+                .delta(&before.fsync_submit_syscall),
+            fsync_submit_return_to_cqe: self
+                .fsync_submit_return_to_cqe
+                .delta(&before.fsync_submit_return_to_cqe),
+            fsync_submit_start_to_cqe: self
+                .fsync_submit_start_to_cqe
+                .delta(&before.fsync_submit_start_to_cqe),
+            sqe_submit: self.sqe_submit.delta(&before.sqe_submit),
+            publish_lock_wait: self.publish_lock_wait.delta(&before.publish_lock_wait),
+            publish_to_durable: self.publish_to_durable.delta(&before.publish_to_durable),
+            publish_total: self.publish_total.delta(&before.publish_total),
+            cycle_interval: self.cycle_interval.delta(&before.cycle_interval),
+            worker_ppoll_wait: self.worker_ppoll_wait.delta(&before.worker_ppoll_wait),
+        }
+    }
+
+    pub fn summarize(&self) -> WalWorkerCriticalPathSummary {
+        WalWorkerCriticalPathSummary {
+            data_apply_deferred_count: self.data_apply_deferred_count,
+            data_apply_busy_count: self.data_apply_busy_count,
+            ready_snapshot_busy_count: self.ready_snapshot_busy_count,
+            frontier_prepare_busy_count: self.frontier_prepare_busy_count,
+            retry_episode_count: self.retry_episode_count,
+            retry_deadline_hit_count: self.retry_deadline_hit_count,
+            coordinator_retry_count: self.coordinator_retry_count,
+            coordinator_retry_wait_ns: self.coordinator_retry_wait_ns,
+            pending_data_groups_max: self.pending_data_groups_max,
+            data_cqe_during_fsync_count: self.data_cqe_during_fsync_count,
+            data_cqe_during_active_durability_count: self.data_cqe_during_active_durability_count,
+            coalesce_wait_ns: self.coalesce_wait_ns,
+            fsync_submit_syscall_ns: self.fsync_submit_syscall_ns,
+            fsync_submit_return_to_cqe_ns: self.fsync_submit_return_to_cqe_ns,
+            fsync_submit_start_to_cqe_ns: self.fsync_submit_start_to_cqe_ns,
+            fsync_submit_to_cqe_ns: self.fsync_submit_to_cqe_ns,
+            publish_lock_wait_ns: self.publish_lock_wait_ns,
+            publish_to_durable_ns: self.publish_to_durable_ns,
+            publish_total_ns: self.publish_total_ns,
+            cycle_interval_ns: self.cycle_interval_ns,
+            ppoll_wake_ring_cqe_count: self.ppoll_wake_ring_cqe_count,
+            ppoll_wake_command_count: self.ppoll_wake_command_count,
+            ppoll_wake_both_count: self.ppoll_wake_both_count,
+            ppoll_wake_timeout_count: self.ppoll_wake_timeout_count,
+            ppoll_retry_timeout_count: self.ppoll_retry_timeout_count,
+            ppoll_coalesce_timeout_count: self.ppoll_coalesce_timeout_count,
+            ppoll_wake_immediate_command_count: self.ppoll_wake_immediate_command_count,
+            ppoll_wake_immediate_deadline_count: self.ppoll_wake_immediate_deadline_count,
+            data_cqe_to_apply: self.data_cqe_to_apply.summarize(),
+            coordinator_retry_wait: self.coordinator_retry_wait.summarize(),
+            coalesce_wait: self.coalesce_wait.summarize(),
+            extent_pending_wait: self.extent_pending_wait.summarize(),
+            frontier_enqueue_to_submit: self.frontier_enqueue_to_submit.summarize(),
+            frontier_submit_to_cqe: self.frontier_submit_to_cqe.summarize(),
+            fsync_enqueue_to_submit: self.fsync_enqueue_to_submit.summarize(),
+            fsync_submit_syscall: self.fsync_submit_syscall.summarize(),
+            fsync_submit_return_to_cqe: self.fsync_submit_return_to_cqe.summarize(),
+            fsync_submit_start_to_cqe: self.fsync_submit_start_to_cqe.summarize(),
+            sqe_submit: self.sqe_submit.summarize(),
+            publish_lock_wait: self.publish_lock_wait.summarize(),
+            publish_to_durable: self.publish_to_durable.summarize(),
+            publish_total: self.publish_total.summarize(),
+            cycle_interval: self.cycle_interval.summarize(),
+            worker_ppoll_wait: self.worker_ppoll_wait.summarize(),
+        }
+    }
 }
 
 /// Benchmark-only V8 WAL extent preparation performed before timed writes.

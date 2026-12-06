@@ -1325,6 +1325,9 @@ struct WalPipelineRecord {
     async_point_native_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     blocking_executor: Option<BlockingExecutorRecord>,
+    #[cfg(feature = "bench")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_critical_path: Option<kv_engine::wal::WalWorkerCriticalPathSummary>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -2070,6 +2073,11 @@ struct WalIoDiagnosticsRecord {
     dedicated_durability_driver_enabled: bool,
     worker_durability_enabled: bool,
     worker_coalesce_mode: String,
+    worker_critical_path_enabled: bool,
+    #[cfg(feature = "bench")]
+    #[serde(skip)]
+    worker_critical_path_snapshot:
+        Option<std::sync::Arc<kv_engine::wal::WalWorkerCriticalPathSnapshot>>,
     dedicated_durability_diagnostics_enabled: bool,
     dedicated_durability_requests: u64,
     dedicated_durability_wake_signals: u64,
@@ -2255,6 +2263,8 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
             dedicated_durability_driver_enabled: diagnostics.dedicated_durability_driver_enabled,
             worker_durability_enabled: diagnostics.worker_durability_enabled,
             worker_coalesce_mode: diagnostics.worker_coalesce_mode.to_string(),
+            worker_critical_path_enabled: diagnostics.worker_critical_path_enabled,
+            worker_critical_path_snapshot: diagnostics.worker_critical_path_snapshot,
             dedicated_durability_diagnostics_enabled: diagnostics
                 .dedicated_durability_diagnostics_enabled,
             dedicated_durability_requests: diagnostics.dedicated_durability_requests,
@@ -2352,6 +2362,7 @@ impl WalIoDiagnosticsRecord {
             && self.dedicated_durability_driver_enabled == other.dedicated_durability_driver_enabled
             && self.worker_durability_enabled == other.worker_durability_enabled
             && self.worker_coalesce_mode == other.worker_coalesce_mode
+            && self.worker_critical_path_enabled == other.worker_critical_path_enabled
             && self.dedicated_durability_diagnostics_enabled
                 == other.dedicated_durability_diagnostics_enabled
             && self.point_resource_retirement_mode == other.point_resource_retirement_mode
@@ -2484,6 +2495,17 @@ fn wal_pipeline_record(
         .as_ref()
         .zip(wal_io_end.as_ref())
         .map(|(start, end)| start.stable_with(end));
+    let worker_critical_path =
+        wal_io_start
+            .as_ref()
+            .zip(wal_io_end.as_ref())
+            .and_then(|(start, end)| {
+                (start.worker_critical_path_enabled && end.worker_critical_path_enabled)
+                    .then_some(())?;
+                let s = start.worker_critical_path_snapshot.as_ref()?;
+                let e = end.worker_critical_path_snapshot.as_ref()?;
+                Some(e.delta(s).summarize())
+            });
     let sync_observations = detailed.then(|| {
         engine
             .write_profile_sync_observations()
@@ -2716,6 +2738,7 @@ fn wal_pipeline_record(
         async_point_blocking_point_count: Some(profile.async_point_blocking_point_count),
         async_point_native_count: Some(profile.async_point_native_count),
         blocking_executor: None,
+        worker_critical_path,
     }))
 }
 
@@ -13582,6 +13605,9 @@ mod tests {
                         dedicated_durability_driver_enabled: false,
                         worker_durability_enabled: false,
                         worker_coalesce_mode: "dynamic".to_string(),
+                        worker_critical_path_enabled: false,
+                        #[cfg(feature = "bench")]
+                        worker_critical_path_snapshot: None,
                         dedicated_durability_diagnostics_enabled: false,
                         dedicated_durability_requests: 0,
                         dedicated_durability_wake_signals: 0,
@@ -13661,6 +13687,9 @@ mod tests {
                         dedicated_durability_driver_enabled: false,
                         worker_durability_enabled: false,
                         worker_coalesce_mode: "dynamic".to_string(),
+                        worker_critical_path_enabled: false,
+                        #[cfg(feature = "bench")]
+                        worker_critical_path_snapshot: None,
                         dedicated_durability_diagnostics_enabled: false,
                         dedicated_durability_requests: 0,
                         dedicated_durability_wake_signals: 0,
@@ -13764,6 +13793,19 @@ mod tests {
             assert_eq!(
                 json["result"]["wal_pipeline"]["wal_io_end"]["worker_coalesce_mode"],
                 "dynamic"
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_start"]["worker_critical_path_enabled"],
+                false
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_end"]["worker_critical_path_enabled"],
+                false
+            );
+            assert!(
+                json["result"]["wal_pipeline"]
+                    .get("worker_critical_path")
+                    .is_none()
             );
             assert_eq!(
                 json["result"]["wal_pipeline"]["wal_io_start"]["data"]["o_direct"],
@@ -16413,5 +16455,78 @@ mod tests {
         let detailed_json = serde_json::to_value(detailed).expect("serialize detailed WAL metrics");
         assert_eq!(detailed_json["sync_groups_total"], 4);
         assert_eq!(detailed_json["sync_observations"], serde_json::json!([]));
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn u3_1b_worker_critical_path_json_serializes_when_enabled() {
+        let mut snap = kv_engine::wal::WalWorkerCriticalPathSnapshot {
+            data_apply_deferred_count: 3,
+            data_apply_busy_count: 3,
+            ready_snapshot_busy_count: 1,
+            frontier_prepare_busy_count: 2,
+            retry_episode_count: 2,
+            retry_deadline_hit_count: 1,
+            coordinator_retry_count: 6,
+            coordinator_retry_wait_ns: 400_000,
+            pending_data_groups_max: 4,
+            data_cqe_during_fsync_count: 5,
+            coalesce_wait_ns: 100_000,
+            fsync_submit_syscall_ns: 15_000,
+            fsync_submit_return_to_cqe_ns: 235_000,
+            fsync_submit_start_to_cqe_ns: 250_000,
+            fsync_submit_to_cqe_ns: 250_000,
+            publish_lock_wait_ns: 5_000,
+            publish_to_durable_ns: 25_000,
+            publish_total_ns: 40_000,
+            cycle_interval_ns: 600_000,
+            ppoll_retry_timeout_count: 2,
+            ppoll_coalesce_timeout_count: 1,
+            ..Default::default()
+        };
+        snap.data_cqe_to_apply.record(50_000);
+        snap.fsync_submit_syscall.record(15_000);
+        snap.fsync_submit_return_to_cqe.record(235_000);
+        snap.fsync_submit_start_to_cqe.record(250_000);
+        snap.publish_lock_wait.record(5_000);
+        snap.publish_to_durable.record(25_000);
+        snap.publish_total.record(40_000);
+        snap.cycle_interval.record(600_000);
+
+        let record = WalPipelineRecord {
+            worker_critical_path: Some(snap.summarize()),
+            ..WalPipelineRecord::default()
+        };
+        let json = serde_json::to_value(record).expect("serialize worker critical path");
+        let cp = &json["worker_critical_path"];
+        assert_eq!(cp["data_apply_deferred_count"], 3);
+        assert_eq!(cp["data_apply_busy_count"], 3);
+        assert_eq!(cp["ready_snapshot_busy_count"], 1);
+        assert_eq!(cp["frontier_prepare_busy_count"], 2);
+        assert_eq!(cp["retry_episode_count"], 2);
+        assert_eq!(cp["retry_deadline_hit_count"], 1);
+        assert_eq!(cp["coordinator_retry_count"], 6);
+        assert_eq!(cp["coordinator_retry_wait_ns"], 400_000);
+        assert_eq!(cp["pending_data_groups_max"], 4);
+        assert_eq!(cp["data_cqe_during_fsync_count"], 5);
+        assert_eq!(cp["coalesce_wait_ns"], 100_000);
+        assert_eq!(cp["fsync_submit_syscall_ns"], 15_000);
+        assert_eq!(cp["fsync_submit_return_to_cqe_ns"], 235_000);
+        assert_eq!(cp["fsync_submit_start_to_cqe_ns"], 250_000);
+        assert_eq!(cp["fsync_submit_to_cqe_ns"], 250_000);
+        assert_eq!(cp["publish_lock_wait_ns"], 5_000);
+        assert_eq!(cp["publish_to_durable_ns"], 25_000);
+        assert_eq!(cp["publish_total_ns"], 40_000);
+        assert_eq!(cp["cycle_interval_ns"], 600_000);
+        assert_eq!(cp["ppoll_retry_timeout_count"], 2);
+        assert_eq!(cp["ppoll_coalesce_timeout_count"], 1);
+        assert_eq!(cp["data_cqe_to_apply"]["count"], 1);
+        assert_eq!(cp["fsync_submit_syscall"]["count"], 1);
+        assert_eq!(cp["fsync_submit_return_to_cqe"]["count"], 1);
+        assert_eq!(cp["fsync_submit_start_to_cqe"]["count"], 1);
+        assert_eq!(cp["publish_lock_wait"]["count"], 1);
+        assert_eq!(cp["publish_to_durable"]["count"], 1);
+        assert_eq!(cp["publish_total"]["count"], 1);
+        assert_eq!(cp["cycle_interval"]["count"], 1);
     }
 }
