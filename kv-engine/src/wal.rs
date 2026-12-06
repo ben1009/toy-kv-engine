@@ -4117,8 +4117,8 @@ impl Wal {
         }
         if let Some(writer) = &self.v8_parallel {
             ensure!(
-                writer.segment_driver_enabled(),
-                "native v8 durability waits require the segment durability driver"
+                writer.segment_driver_enabled() || writer.worker_durability_enabled(),
+                "native v8 durability waits require the segment or worker durability driver"
             );
             if self.completion_state.durable_ticket.load(Ordering::Acquire) > ticket {
                 return Ok(());
