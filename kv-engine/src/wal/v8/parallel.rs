@@ -384,9 +384,9 @@ struct CoordinatorInner {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct TicketCellIdentity {
-    segment_incarnation: [u8; 16],
-    ticket: u64,
+pub(crate) struct TicketCellIdentity {
+    pub(crate) segment_incarnation: [u8; 16],
+    pub(crate) ticket: u64,
 }
 
 struct TicketProgressRing {
@@ -409,11 +409,15 @@ impl Default for TicketProgressCell {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct TicketProgressPayload {
-    identity: Option<TicketCellIdentity>,
-    logical_batch_bytes: Option<u64>,
-    digest_ready: Option<WalV8DigestReady>,
-    frames_ready: bool,
+pub(crate) struct TicketProgressPayload {
+    pub(crate) identity: Option<TicketCellIdentity>,
+    pub(crate) assignment: Option<WalV8BatchAssignment>,
+    pub(crate) logical_batch_bytes: Option<u64>,
+    pub(crate) reserved_bytes: u64,
+    pub(crate) frame_buffer_bytes: usize,
+    pub(crate) write_class: Option<WalV8WriteClass>,
+    pub(crate) digest_ready: Option<WalV8DigestReady>,
+    pub(crate) frames_ready: bool,
 }
 
 /// Successful completion of one physical DATA worker group. The containing
@@ -470,14 +474,15 @@ impl TicketProgressRing {
     fn initialize(
         &self,
         assignment: WalV8BatchAssignment,
-        logical_batch_bytes: usize,
+        plan: &WalV8AdmissionPlan,
+        reserved_bytes: u64,
     ) -> Result<()> {
         ensure!(
             assignment.segment_incarnation == self.segment_incarnation,
             "v8 progress ring assignment belongs to another segment"
         );
         let logical_batch_bytes =
-            u64::try_from(logical_batch_bytes).context("v8 logical batch size exceeds u64")?;
+            u64::try_from(plan.logical_batch_bytes).context("v8 logical batch size exceeds u64")?;
         let mut payload = self.cell(assignment.segment_ticket)?.payload.lock();
         ensure!(
             *payload == TicketProgressPayload::default(),
@@ -487,7 +492,11 @@ impl TicketProgressRing {
             segment_incarnation: assignment.segment_incarnation,
             ticket: assignment.segment_ticket,
         });
+        payload.assignment = Some(assignment);
         payload.logical_batch_bytes = Some(logical_batch_bytes);
+        payload.reserved_bytes = reserved_bytes;
+        payload.frame_buffer_bytes = plan.frame_buffer_bytes;
+        payload.write_class = Some(plan.write_class);
         Ok(())
     }
 
@@ -647,6 +656,29 @@ impl TicketProgressRing {
         Ok(())
     }
 
+    fn try_read_admitted(&self, ticket: u64) -> Result<Option<TicketProgressPayload>> {
+        ensure!(
+            !self.poisoned.load(Ordering::Acquire),
+            "v8 Parallel coordinator is poisoned"
+        );
+        let payload = *self.cell(ticket)?.payload.lock();
+        let Some(identity) = payload.identity else {
+            return Ok(None);
+        };
+        ensure!(
+            identity.segment_incarnation == self.segment_incarnation,
+            "v8 progress ring slot belongs to another segment incarnation"
+        );
+        if identity.ticket < ticket {
+            return Ok(None);
+        }
+        ensure!(
+            identity.ticket == ticket,
+            "v8 progress ring slot holds a future ticket"
+        );
+        Ok(Some(payload))
+    }
+
     fn validate_retiring_cell(&self, ticket: u64, payload: &TicketProgressPayload) -> Result<()> {
         ensure!(
             payload.identity
@@ -654,6 +686,11 @@ impl TicketProgressRing {
                     segment_incarnation: self.segment_incarnation,
                     ticket,
                 })
+                && payload.assignment.is_some_and(|assignment| {
+                    assignment.segment_incarnation == self.segment_incarnation
+                        && assignment.segment_ticket == ticket
+                })
+                && payload.write_class.is_some()
                 && payload.logical_batch_bytes.is_some()
                 && payload.frames_ready
                 && payload.digest_ready.is_some_and(|digest| {
@@ -1235,6 +1272,23 @@ impl WalV8DurablePrefixCheck {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ShadowCoordinatorDurabilitySnapshot {
+    pub(crate) durable_ticket_end: u64,
+    pub(crate) durable_prefix_digest: WalV8Digest,
+    pub(crate) folded_ticket_end: u64,
+    pub(crate) folded_prefix_digest: WalV8Digest,
+    pub(crate) ready_ticket_end: u64,
+    pub(crate) ready_prefix_digest: Option<WalV8Digest>,
+    pub(crate) ready_tail_assignment: Option<WalV8BatchAssignment>,
+    pub(crate) ready_tail_frame_buffer_bytes: Option<usize>,
+    pub(crate) ready_reserved_bytes: u64,
+    pub(crate) ready_data_bytes: u64,
+    pub(crate) ready_batch_ticket_count: usize,
+    pub(crate) poisoned: bool,
+}
+
 impl WalV8ParallelCoordinator {
     pub(crate) fn worker_completion_handle(&self) -> WalV8WorkerCompletionHandle {
         WalV8WorkerCompletionHandle {
@@ -1244,6 +1298,73 @@ impl WalV8ParallelCoordinator {
 
     pub(crate) fn progress_ring_enabled(&self) -> bool {
         self.inner.progress_ring.is_some()
+    }
+
+    pub(crate) fn segment_incarnation(&self) -> [u8; 16] {
+        self.inner.segment_incarnation
+    }
+
+    pub(crate) fn max_inflight_tickets(&self) -> usize {
+        self.inner.max_inflight_tickets
+    }
+
+    pub(crate) fn try_read_progress_ring_admitted(
+        &self,
+        ticket: u64,
+    ) -> Result<Option<TicketProgressPayload>> {
+        let Some(progress_ring) = &self.inner.progress_ring else {
+            return Ok(None);
+        };
+        progress_ring.try_read_admitted(ticket)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shadow_durability_snapshot_for_test(
+        &self,
+    ) -> ShadowCoordinatorDurabilitySnapshot {
+        let state = self.inner.state.lock();
+        let ready_ticket_end = state
+            .ready_cursor
+            .map_or(state.durable_ticket_end, |cursor| cursor.ticket_end);
+        let ready_count =
+            usize::try_from(ready_ticket_end.saturating_sub(state.durable_ticket_end))
+                .unwrap_or(0)
+                .min(state.tickets.len());
+        let mut ready_prefix_digest = None;
+        let mut ready_tail_assignment = None;
+        let mut ready_tail_frame_buffer_bytes = None;
+        let mut ready_reserved_bytes = 0_u64;
+        let mut ready_data_bytes = 0_u64;
+        let mut ready_batch_ticket_count = 0_usize;
+        if ready_count > 0 {
+            for ticket in state.tickets.iter().take(ready_count) {
+                ready_reserved_bytes = ready_reserved_bytes.saturating_add(ticket.reserved_bytes);
+                ready_data_bytes =
+                    ready_data_bytes.saturating_add(ticket.plan.frame_buffer_bytes as u64);
+                if ticket.plan.write_class == WalV8WriteClass::Batch {
+                    ready_batch_ticket_count += 1;
+                }
+            }
+            if let Some(last) = state.tickets.get(ready_count - 1) {
+                ready_prefix_digest = last.prefix_digest_after;
+                ready_tail_assignment = Some(last.assignment);
+                ready_tail_frame_buffer_bytes = Some(last.plan.frame_buffer_bytes);
+            }
+        }
+        ShadowCoordinatorDurabilitySnapshot {
+            durable_ticket_end: state.durable_ticket_end,
+            durable_prefix_digest: state.durable_prefix_digest,
+            folded_ticket_end: state.folded_ticket_end,
+            folded_prefix_digest: state.folded_prefix_digest,
+            ready_ticket_end,
+            ready_prefix_digest,
+            ready_tail_assignment,
+            ready_tail_frame_buffer_bytes,
+            ready_reserved_bytes,
+            ready_data_bytes,
+            ready_batch_ticket_count,
+            poisoned: state.poisoned,
+        }
     }
 
     /// Build a fresh coordinator with the requested readiness backend before
@@ -1332,7 +1453,11 @@ impl WalV8ParallelCoordinator {
         })
     }
 
-    fn publish_progress_digest(&self, digest: WalV8DigestReady, before_data: bool) -> Result<bool> {
+    pub(crate) fn publish_progress_digest(
+        &self,
+        digest: WalV8DigestReady,
+        before_data: bool,
+    ) -> Result<bool> {
         let Some(progress_ring) = &self.inner.progress_ring else {
             anyhow::bail!("v8 per-ticket progress ring is disabled");
         };
@@ -4255,7 +4380,7 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
         register(assignment)?;
 
         if let Some(progress_ring) = &self.inner.progress_ring
-            && let Err(error) = progress_ring.initialize(assignment, plan.logical_batch_bytes)
+            && let Err(error) = progress_ring.initialize(assignment, &plan, reserved_bytes)
         {
             poison_locked(&self.inner, &mut state);
             return Err(error).context("initialize v8 progress ring admission slot");

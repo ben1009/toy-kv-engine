@@ -1,0 +1,945 @@
+//! Worker-owned V8 durability state and shadow validation (RFC 034 U4.1a).
+
+use std::collections::VecDeque;
+use std::ops::Range;
+
+use anyhow::{Context, Result, ensure};
+
+use super::digest::{self, WalV8Digest};
+use super::parallel::{TicketCellIdentity, WalV8ParallelCoordinator};
+use super::prepare::{WalV8BatchAssignment, WalV8WriteClass};
+
+/// Immutable validated ready-prefix descriptor produced by `IoWorker` for
+/// `FRONTIER` reservation and durable publication (RFC 034 U4.1b+).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ValidatedReadyPrefix {
+    pub(crate) segment_incarnation: [u8; 16],
+    pub(crate) ticket_start: u64,
+    pub(crate) ticket_end: u64,
+    pub(crate) prefix_digest: WalV8Digest,
+    pub(crate) tail_assignment: WalV8BatchAssignment,
+    pub(crate) tail_frame_buffer_bytes: usize,
+    pub(crate) reserved_bytes: u64,
+    pub(crate) data_bytes: u64,
+    pub(crate) batch_ticket_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ReadyTicketAccounting {
+    ticket: u64,
+    assignment: WalV8BatchAssignment,
+    reserved_bytes: u64,
+    frame_buffer_bytes: usize,
+    is_batch: bool,
+}
+
+/// Worker-owned durability state tracking ordered BLAKE3 digest folding,
+/// `DATA` completion, and the contiguous ready prefix without locking
+/// `CoordinatorState`.
+pub(crate) struct WorkerLocalDurabilityState {
+    segment_incarnation: [u8; 16],
+    durable_ticket_end: u64,
+    durable_prefix_digest: WalV8Digest,
+    folded_ticket_end: u64,
+    folded_prefix_digest: WalV8Digest,
+    folded_digests: VecDeque<WalV8Digest>,
+    ready_ticket_end: u64,
+    ready_tickets: VecDeque<ReadyTicketAccounting>,
+    ready_reserved_bytes: u64,
+    ready_data_bytes: u64,
+    ready_batch_ticket_count: usize,
+    ready_tail: Option<(WalV8BatchAssignment, usize)>,
+    /// Fixed-capacity ticket-indexed completion ring (O(1), zero heap growth).
+    completed_slots: Box<[Option<u64>]>,
+    poisoned: bool,
+}
+
+impl WorkerLocalDurabilityState {
+    pub(crate) fn new(
+        segment_incarnation: [u8; 16],
+        durable_ticket_end: u64,
+        durable_prefix_digest: WalV8Digest,
+        max_inflight_tickets: usize,
+    ) -> Self {
+        let capacity = max_inflight_tickets.max(1);
+        Self {
+            segment_incarnation,
+            durable_ticket_end,
+            durable_prefix_digest,
+            folded_ticket_end: durable_ticket_end,
+            folded_prefix_digest: durable_prefix_digest,
+            folded_digests: VecDeque::with_capacity(capacity),
+            ready_ticket_end: durable_ticket_end,
+            ready_tickets: VecDeque::with_capacity(capacity),
+            ready_reserved_bytes: 0,
+            ready_data_bytes: 0,
+            ready_batch_ticket_count: 0,
+            ready_tail: None,
+            completed_slots: vec![None; capacity].into_boxed_slice(),
+            poisoned: false,
+        }
+    }
+
+    pub(crate) fn durable_ticket_end(&self) -> u64 {
+        self.durable_ticket_end
+    }
+
+    pub(crate) fn durable_prefix_digest(&self) -> WalV8Digest {
+        self.durable_prefix_digest
+    }
+
+    pub(crate) fn folded_ticket_end(&self) -> u64 {
+        self.folded_ticket_end
+    }
+
+    pub(crate) fn folded_prefix_digest(&self) -> WalV8Digest {
+        self.folded_prefix_digest
+    }
+
+    pub(crate) fn ready_ticket_end(&self) -> u64 {
+        self.ready_ticket_end
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    fn slot_index(&self, ticket: u64) -> usize {
+        (ticket as usize) % self.completed_slots.len()
+    }
+
+    fn is_data_complete(&self, ticket: u64) -> bool {
+        let idx = self.slot_index(ticket);
+        self.completed_slots[idx] == Some(ticket)
+    }
+
+    fn set_data_complete(&mut self, ticket: u64) {
+        let idx = self.slot_index(ticket);
+        self.completed_slots[idx] = Some(ticket);
+    }
+
+    fn clear_data_complete(&mut self, ticket: u64) {
+        let idx = self.slot_index(ticket);
+        if self.completed_slots[idx] == Some(ticket) {
+            self.completed_slots[idx] = None;
+        }
+    }
+
+    /// Validate and record completed `DATA` tickets from an `io_uring` `DATA` CQE group.
+    ///
+    /// Mirrors `apply_data_group_completion_locked()` validation:
+    /// - rejects empty/backwards ranges, retired tickets, and unadmitted tickets
+    /// - validates `TicketCellIdentity` and `frames_ready` for every ticket in the group
+    /// - accepts full-group duplicate completions idempotently, rejects partial duplicates
+    /// - performs all validation before mutating local completion state.
+    pub(crate) fn on_data_group_completed(
+        &mut self,
+        coordinator: &WalV8ParallelCoordinator,
+        tickets: Range<u64>,
+    ) -> Result<()> {
+        ensure!(!self.poisoned, "worker-local durability state is poisoned");
+        ensure!(
+            coordinator.segment_incarnation() == self.segment_incarnation,
+            "worker-local DATA completion does not match coordinator segment incarnation"
+        );
+        let ticket_count = tickets
+            .end
+            .checked_sub(tickets.start)
+            .context("v8 DATA completion group has an invalid ticket range")?;
+        let ticket_count = usize::try_from(ticket_count)
+            .context("v8 DATA completion group exceeds addressable tickets")?;
+        ensure!(ticket_count > 0, "v8 DATA completion group is empty");
+        ensure!(
+            tickets.start >= self.durable_ticket_end,
+            "v8 DATA-completion group names an already-retired ticket"
+        );
+        let admitted_end = coordinator.admitted_ticket_end();
+        ensure!(
+            tickets.end <= admitted_end,
+            "v8 DATA-completion group extends past admitted tickets"
+        );
+        let inflight_end = tickets.end.saturating_sub(self.durable_ticket_end);
+        ensure!(
+            usize::try_from(inflight_end).is_ok_and(|n| n <= self.completed_slots.len()),
+            "v8 DATA-completion group exceeds completion ring capacity"
+        );
+
+        let mut all_complete = true;
+        let mut any_complete = false;
+        for ticket in tickets.clone() {
+            let Some(payload) = coordinator.try_read_progress_ring_admitted(ticket)? else {
+                anyhow::bail!("v8 DATA-completion group names an unknown or uninitialized ticket");
+            };
+            ensure!(
+                payload.identity
+                    == Some(TicketCellIdentity {
+                        segment_incarnation: self.segment_incarnation,
+                        ticket,
+                    })
+                    && payload.frames_ready,
+                "v8 DATA-completion group does not match ready admitted tickets"
+            );
+            let complete = self.is_data_complete(ticket);
+            all_complete &= complete;
+            any_complete |= complete;
+        }
+        ensure!(
+            all_complete || !any_complete,
+            "v8 DATA-completion group partially duplicates prior completion"
+        );
+        if all_complete {
+            return Ok(());
+        }
+
+        for ticket in tickets {
+            self.set_data_complete(ticket);
+        }
+        Ok(())
+    }
+
+    /// Pull newly encoded digests and `frames_ready` flags from `TicketProgressRing`,
+    /// folding digests in strict ticket order and advancing `ready_ticket_end`.
+    pub(crate) fn advance_from_coordinator_ring(
+        &mut self,
+        coordinator: &WalV8ParallelCoordinator,
+    ) -> Result<()> {
+        ensure!(!self.poisoned, "worker-local durability state is poisoned");
+        ensure!(
+            coordinator.segment_incarnation() == self.segment_incarnation,
+            "worker-local durability state does not match coordinator segment incarnation"
+        );
+
+        // 1. Fold contiguous producer digests in strict ticket order.
+        loop {
+            let ticket = self.folded_ticket_end;
+            let Some(payload) = coordinator.try_read_progress_ring_admitted(ticket)? else {
+                break;
+            };
+            let Some(digest_ready) = payload.digest_ready else {
+                break;
+            };
+            ensure!(
+                payload.identity
+                    == Some(TicketCellIdentity {
+                        segment_incarnation: self.segment_incarnation,
+                        ticket,
+                    }),
+                "worker-local digest fold encountered mismatched cell identity"
+            );
+            ensure!(
+                digest_ready.segment_incarnation == self.segment_incarnation
+                    && digest_ready.segment_ticket == ticket
+                    && payload.logical_batch_bytes == Some(digest_ready.logical_batch_bytes),
+                "worker-local digest fold encountered invalid digest metadata"
+            );
+            let next_prefix = digest::advance_prefix(
+                &self.folded_prefix_digest,
+                ticket,
+                digest_ready.logical_batch_bytes,
+                &digest_ready.batch_digest,
+            );
+            let next_ticket = ticket
+                .checked_add(1)
+                .context("worker-local folded ticket end overflows")?;
+            self.folded_digests.push_back(next_prefix);
+            self.folded_prefix_digest = next_prefix;
+            self.folded_ticket_end = next_ticket;
+        }
+
+        // 2. Advance `ready_ticket_end` across tickets that are folded, `frames_ready`, and
+        //    `DATA`-complete.
+        while self.ready_ticket_end < self.folded_ticket_end {
+            let ticket = self.ready_ticket_end;
+            if !self.is_data_complete(ticket) {
+                break;
+            }
+            let Some(payload) = coordinator.try_read_progress_ring_admitted(ticket)? else {
+                break;
+            };
+            if !payload.frames_ready {
+                break;
+            }
+            let assignment = payload
+                .assignment
+                .context("worker-local ready ticket missing WalV8BatchAssignment")?;
+            let write_class = payload
+                .write_class
+                .context("worker-local ready ticket missing WalV8WriteClass")?;
+            ensure!(
+                assignment.segment_incarnation == self.segment_incarnation
+                    && assignment.segment_ticket == ticket,
+                "worker-local ready ticket assignment mismatches ticket"
+            );
+
+            let is_batch = write_class == WalV8WriteClass::Batch;
+            self.ready_reserved_bytes = self
+                .ready_reserved_bytes
+                .checked_add(payload.reserved_bytes)
+                .context("worker-local ready reserved bytes overflow")?;
+            let frame_bytes_u64 = u64::try_from(payload.frame_buffer_bytes)
+                .context("worker-local frame buffer bytes exceed u64")?;
+            self.ready_data_bytes = self
+                .ready_data_bytes
+                .checked_add(frame_bytes_u64)
+                .context("worker-local ready data bytes overflow")?;
+            if is_batch {
+                self.ready_batch_ticket_count = self
+                    .ready_batch_ticket_count
+                    .checked_add(1)
+                    .context("worker-local batch ticket count overflows")?;
+            }
+            self.ready_tickets.push_back(ReadyTicketAccounting {
+                ticket,
+                assignment,
+                reserved_bytes: payload.reserved_bytes,
+                frame_buffer_bytes: payload.frame_buffer_bytes,
+                is_batch,
+            });
+            self.ready_tail = Some((assignment, payload.frame_buffer_bytes));
+            self.ready_ticket_end = ticket
+                .checked_add(1)
+                .context("worker-local ready ticket end overflows")?;
+        }
+
+        Ok(())
+    }
+
+    /// Return the folded prefix digest at an exact ticket boundary `ticket_end`
+    /// within `[durable_ticket_end, folded_ticket_end]`.
+    pub(crate) fn folded_prefix_digest_at(&self, ticket_end: u64) -> Option<WalV8Digest> {
+        if ticket_end == self.durable_ticket_end {
+            return Some(self.durable_prefix_digest);
+        }
+        if ticket_end < self.durable_ticket_end || ticket_end > self.folded_ticket_end {
+            return None;
+        }
+        let index = usize::try_from(ticket_end - self.durable_ticket_end - 1).ok()?;
+        self.folded_digests.get(index).copied()
+    }
+
+    /// Return an immutable `ValidatedReadyPrefix` covering `[durable_ticket_end,
+    /// ready_ticket_end)`.
+    pub(crate) fn validated_ready_prefix(&self) -> Option<ValidatedReadyPrefix> {
+        self.validated_ready_prefix_at(self.ready_ticket_end)
+    }
+
+    /// Return an immutable `ValidatedReadyPrefix` for an exact boundary
+    /// `ticket_end` within `(durable_ticket_end, ready_ticket_end]`.
+    pub(crate) fn validated_ready_prefix_at(
+        &self,
+        ticket_end: u64,
+    ) -> Option<ValidatedReadyPrefix> {
+        if self.poisoned
+            || ticket_end <= self.durable_ticket_end
+            || ticket_end > self.ready_ticket_end
+        {
+            return None;
+        }
+        let count = usize::try_from(ticket_end - self.durable_ticket_end).ok()?;
+        if count == 0 || count > self.folded_digests.len() || count > self.ready_tickets.len() {
+            return None;
+        }
+        let prefix_digest = *self.folded_digests.get(count - 1)?;
+        if ticket_end == self.ready_ticket_end {
+            let (tail_assignment, tail_frame_buffer_bytes) = self.ready_tail?;
+            return Some(ValidatedReadyPrefix {
+                segment_incarnation: self.segment_incarnation,
+                ticket_start: self.durable_ticket_end,
+                ticket_end,
+                prefix_digest,
+                tail_assignment,
+                tail_frame_buffer_bytes,
+                reserved_bytes: self.ready_reserved_bytes,
+                data_bytes: self.ready_data_bytes,
+                batch_ticket_count: self.ready_batch_ticket_count,
+            });
+        }
+
+        let mut reserved_bytes = 0_u64;
+        let mut data_bytes = 0_u64;
+        let mut batch_ticket_count = 0_usize;
+        for entry in self.ready_tickets.iter().take(count) {
+            reserved_bytes = reserved_bytes.saturating_add(entry.reserved_bytes);
+            data_bytes = data_bytes.saturating_add(entry.frame_buffer_bytes as u64);
+            if entry.is_batch {
+                batch_ticket_count += 1;
+            }
+        }
+        let tail = self.ready_tickets.get(count - 1)?;
+        Some(ValidatedReadyPrefix {
+            segment_incarnation: self.segment_incarnation,
+            ticket_start: self.durable_ticket_end,
+            ticket_end,
+            prefix_digest,
+            tail_assignment: tail.assignment,
+            tail_frame_buffer_bytes: tail.frame_buffer_bytes,
+            reserved_bytes,
+            data_bytes,
+            batch_ticket_count,
+        })
+    }
+
+    /// Retire `[durable_ticket_end, new_durable_ticket_end)` after `Fsync` publication.
+    pub(crate) fn on_durable_published(
+        &mut self,
+        new_durable_ticket_end: u64,
+        expected_prefix_digest: WalV8Digest,
+    ) -> Result<()> {
+        ensure!(!self.poisoned, "worker-local durability state is poisoned");
+        ensure!(
+            new_durable_ticket_end > self.durable_ticket_end
+                && new_durable_ticket_end <= self.ready_ticket_end,
+            "worker-local durable publication range is out of bounds"
+        );
+        let count = usize::try_from(new_durable_ticket_end - self.durable_ticket_end)
+            .context("worker-local durable publication count exceeds usize")?;
+        ensure!(
+            count <= self.folded_digests.len() && count <= self.ready_tickets.len(),
+            "worker-local durable publication exceeds tracked prefix"
+        );
+        let published_digest = *self
+            .folded_digests
+            .get(count - 1)
+            .context("worker-local published prefix digest missing")?;
+        ensure!(
+            published_digest == expected_prefix_digest,
+            "worker-local published prefix digest mismatches reservation"
+        );
+
+        for ticket in self.durable_ticket_end..new_durable_ticket_end {
+            self.clear_data_complete(ticket);
+            let _ = self.folded_digests.pop_front();
+            if let Some(retired) = self.ready_tickets.pop_front() {
+                debug_assert_eq!(retired.ticket, ticket);
+                self.ready_reserved_bytes = self
+                    .ready_reserved_bytes
+                    .checked_sub(retired.reserved_bytes)
+                    .context("worker-local ready reserved bytes underflow")?;
+                let frame_bytes_u64 = u64::try_from(retired.frame_buffer_bytes)
+                    .context("worker-local frame buffer bytes exceed u64")?;
+                self.ready_data_bytes = self
+                    .ready_data_bytes
+                    .checked_sub(frame_bytes_u64)
+                    .context("worker-local ready data bytes underflow")?;
+                if retired.is_batch {
+                    self.ready_batch_ticket_count = self
+                        .ready_batch_ticket_count
+                        .checked_sub(1)
+                        .context("worker-local batch ticket count underflow")?;
+                }
+            }
+        }
+
+        self.durable_ticket_end = new_durable_ticket_end;
+        self.durable_prefix_digest = expected_prefix_digest;
+        if self.ready_ticket_end == self.durable_ticket_end {
+            self.ready_tail = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn poison(&mut self) {
+        self.poisoned = true;
+        self.completed_slots.fill(None);
+        self.folded_digests.clear();
+        self.ready_tickets.clear();
+        self.ready_reserved_bytes = 0;
+        self.ready_data_bytes = 0;
+        self.ready_batch_ticket_count = 0;
+        self.ready_tail = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pitr::{ArchiveEpochId, ChainAnchor, SegmentId, TimelineId, WalBatch, WalEntry};
+    use crate::wal::v8::WAL_V8_HEADER_LEN;
+    use crate::wal::v8::codec::{WAL_V8_FRAME_LEN, WalV8Header};
+    use crate::wal::v8::parallel::{
+        WalV8ParallelAdmissionGuard, WalV8ParallelConfig, WalV8ProgressMode,
+    };
+    use crate::wal::v8::prepare::{EncodedWalV8Batch, PreparedWalV8Batch};
+
+    fn test_header(segment_id: u64, incarnation_byte: u8) -> WalV8Header {
+        let archive_epoch_id = ArchiveEpochId([0x22; 16]);
+        WalV8Header {
+            timeline_id: TimelineId([0x11; 16]),
+            archive_epoch_id,
+            segment_id: SegmentId(segment_id),
+            predecessor: ChainAnchor::Genesis { archive_epoch_id },
+            incarnation: [incarnation_byte; 16],
+        }
+    }
+
+    fn coordinator_cursor(
+        max_inflight_tickets: usize,
+        initial_ticket: u64,
+        header: WalV8Header,
+    ) -> Result<WalV8ParallelCoordinator> {
+        let durable_prefix_digest = header.initial_prefix_digest()?;
+        WalV8ParallelCoordinator::new(
+            header,
+            WalV8ParallelConfig {
+                next_ticket: initial_ticket,
+                next_data_offset: (WAL_V8_HEADER_LEN + WAL_V8_FRAME_LEN) as u64,
+                last_commit_ts: 0,
+                last_recorded_at: None,
+                durable_prefix_digest,
+                max_inflight_tickets,
+                max_inflight_bytes: 512 * 1024,
+                max_file_size: 1024 * 1024,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )
+    }
+
+    fn test_batch(seq: u64) -> WalBatch {
+        WalBatch {
+            commit_ts: seq * 10,
+            recorded_at: crate::pitr::RecordedAt {
+                secs: (seq * 10) as i64,
+                nanos: 0,
+            },
+            entries: vec![WalEntry::Put {
+                key: format!("k{seq}").into_bytes(),
+                value: format!("val-{seq}").into_bytes(),
+            }],
+        }
+    }
+
+    fn admit_and_encode(
+        batch: &WalBatch,
+        coordinator: &WalV8ParallelCoordinator,
+    ) -> Result<EncodedWalV8Batch<WalV8ParallelAdmissionGuard>> {
+        admit_and_encode_with_class(batch, coordinator, WalV8WriteClass::Point)
+    }
+
+    fn admit_and_encode_with_class(
+        batch: &WalBatch,
+        coordinator: &WalV8ParallelCoordinator,
+        write_class: WalV8WriteClass,
+    ) -> Result<EncodedWalV8Batch<WalV8ParallelAdmissionGuard>> {
+        let prepared = PreparedWalV8Batch::<()>::preflight_with_write_class(
+            batch,
+            crate::pitr::LIVE_WAL_V5_LIMITS,
+            write_class,
+            |_| Ok(()),
+        )?;
+        let admitted = prepared.admit(coordinator)?;
+        admitted.encode()
+    }
+
+    fn publish_ready_ticket(
+        coordinator: &WalV8ParallelCoordinator,
+        encoded: &EncodedWalV8Batch<WalV8ParallelAdmissionGuard>,
+    ) -> Result<()> {
+        let digest = encoded.digest_ready()?;
+        let _ = coordinator.publish_digest_and_frames_ready_before_data(digest, false)?;
+        Ok(())
+    }
+
+    fn new_local(coordinator: &WalV8ParallelCoordinator) -> WorkerLocalDurabilityState {
+        WorkerLocalDurabilityState::new(
+            coordinator.segment_incarnation(),
+            coordinator.durable_ticket_end(),
+            coordinator.durable_prefix_digest(),
+            coordinator.max_inflight_tickets(),
+        )
+    }
+
+    fn assert_shadow_matches(
+        local: &WorkerLocalDurabilityState,
+        coordinator: &WalV8ParallelCoordinator,
+    ) {
+        let snap = coordinator.shadow_durability_snapshot_for_test();
+        assert_eq!(local.durable_ticket_end(), snap.durable_ticket_end);
+        assert_eq!(local.durable_prefix_digest(), snap.durable_prefix_digest);
+        assert_eq!(local.is_poisoned(), snap.poisoned);
+        if local.is_poisoned() {
+            assert!(local.validated_ready_prefix().is_none());
+            return;
+        }
+        assert!(local.folded_ticket_end() >= snap.folded_ticket_end);
+        assert_eq!(
+            local.folded_prefix_digest_at(snap.folded_ticket_end),
+            Some(snap.folded_prefix_digest)
+        );
+        assert!(local.ready_ticket_end() >= snap.ready_ticket_end);
+
+        match local.validated_ready_prefix_at(snap.ready_ticket_end) {
+            None => {
+                assert_eq!(snap.ready_ticket_end, snap.durable_ticket_end);
+            }
+            Some(prefix) => {
+                assert_eq!(
+                    prefix.segment_incarnation,
+                    coordinator.segment_incarnation()
+                );
+                assert_eq!(prefix.ticket_start, snap.durable_ticket_end);
+                assert_eq!(prefix.ticket_end, snap.ready_ticket_end);
+                assert_eq!(Some(prefix.prefix_digest), snap.ready_prefix_digest);
+                assert_eq!(Some(prefix.tail_assignment), snap.ready_tail_assignment);
+                assert_eq!(
+                    Some(prefix.tail_frame_buffer_bytes),
+                    snap.ready_tail_frame_buffer_bytes
+                );
+                assert_eq!(prefix.reserved_bytes, snap.ready_reserved_bytes);
+                assert_eq!(prefix.data_bytes, snap.ready_data_bytes);
+                assert_eq!(prefix.batch_ticket_count, snap.ready_batch_ticket_count);
+            }
+        }
+    }
+
+    #[test]
+    fn u4_1a_out_of_order_data_completion_matches_coordinator() -> Result<()> {
+        let coordinator = coordinator_cursor(8, 0, test_header(1, 0x44))?;
+        let mut local = new_local(&coordinator);
+
+        let mut guards = Vec::new();
+        for seq in 1..=3_u64 {
+            let b = test_batch(seq);
+            let encoded = admit_and_encode(&b, &coordinator)?;
+            publish_ready_ticket(&coordinator, &encoded)?;
+            guards.push(encoded);
+        }
+
+        // Complete DATA out of order: ticket 2, then ticket 1, then ticket 0.
+        local.on_data_group_completed(&coordinator, 2..3)?;
+        local.advance_from_coordinator_ring(&coordinator)?;
+        let _ = coordinator.try_apply_worker_data_groups(std::slice::from_ref(&(2..3)))?;
+        assert_eq!(local.ready_ticket_end(), 0);
+        assert!(local.validated_ready_prefix().is_none());
+        assert_shadow_matches(&local, &coordinator);
+
+        local.on_data_group_completed(&coordinator, 1..2)?;
+        local.advance_from_coordinator_ring(&coordinator)?;
+        let _ = coordinator.try_apply_worker_data_groups(std::slice::from_ref(&(1..2)))?;
+        assert_eq!(local.ready_ticket_end(), 0);
+        assert!(local.validated_ready_prefix().is_none());
+        assert_shadow_matches(&local, &coordinator);
+
+        local.on_data_group_completed(&coordinator, 0..1)?;
+        local.advance_from_coordinator_ring(&coordinator)?;
+        let _ = coordinator.try_apply_worker_data_groups(std::slice::from_ref(&(0..1)))?;
+        assert_eq!(local.ready_ticket_end(), 3);
+        assert!(local.validated_ready_prefix().is_some());
+        assert_shadow_matches(&local, &coordinator);
+
+        coordinator.poison();
+        local.poison();
+        drop(guards);
+        Ok(())
+    }
+
+    #[test]
+    fn u4_1a_out_of_order_digest_fold_matches_coordinator() -> Result<()> {
+        let coordinator = coordinator_cursor(8, 0, test_header(2, 0x55))?;
+        let mut local = new_local(&coordinator);
+
+        let mut encoded_tickets = Vec::new();
+        for seq in 1..=3_u64 {
+            let b = test_batch(seq);
+            encoded_tickets.push(admit_and_encode(&b, &coordinator)?);
+        }
+
+        // Mark frames_ready on all 3 tickets, publish digests in reverse order
+        // (2, 1), and complete DATA for 1..3 first; ticket 0's digest is still missing.
+        for ticket in 0..3_u64 {
+            let _ = coordinator.publish_progress_frames_ready(ticket)?;
+        }
+        let _ = coordinator.publish_progress_digest(encoded_tickets[2].digest_ready()?, true)?;
+        let _ = coordinator.publish_progress_digest(encoded_tickets[1].digest_ready()?, true)?;
+        local.on_data_group_completed(&coordinator, 1..3)?;
+        local.advance_from_coordinator_ring(&coordinator)?;
+        let _ = coordinator.try_apply_worker_data_groups(std::slice::from_ref(&(1..3)))?;
+        assert_eq!(local.folded_ticket_end(), 0);
+        assert_eq!(local.ready_ticket_end(), 0);
+        assert_shadow_matches(&local, &coordinator);
+
+        // Now publish ticket 0's digest and complete DATA for 0..1:
+        // all 3 tickets fold and become ready together.
+        let _ = coordinator.publish_progress_digest(encoded_tickets[0].digest_ready()?, true)?;
+        local.on_data_group_completed(&coordinator, 0..1)?;
+        local.advance_from_coordinator_ring(&coordinator)?;
+        let _ = coordinator.try_apply_worker_data_groups(std::slice::from_ref(&(0..1)))?;
+        assert_eq!(local.folded_ticket_end(), 3);
+        assert_eq!(local.ready_ticket_end(), 3);
+        assert_shadow_matches(&local, &coordinator);
+
+        coordinator.poison();
+        local.poison();
+        drop(encoded_tickets);
+        Ok(())
+    }
+
+    #[test]
+    fn u4_1a_ring_wraparound_matches_coordinator_across_cycles() -> Result<()> {
+        let coordinator = coordinator_cursor(2, 0, test_header(3, 0x66))?;
+        let mut local = new_local(&coordinator);
+
+        for cycle in 0..3_u64 {
+            let mut batch_guards = Vec::new();
+            for offset in 0..2_u64 {
+                let seq = cycle * 2 + offset + 1;
+                let b = test_batch(seq);
+                let encoded = admit_and_encode(&b, &coordinator)?;
+                publish_ready_ticket(&coordinator, &encoded)?;
+                batch_guards.push(encoded);
+            }
+
+            let range = (cycle * 2)..(cycle * 2 + 2);
+            local.on_data_group_completed(&coordinator, range.clone())?;
+            local.advance_from_coordinator_ring(&coordinator)?;
+            let _ = coordinator.try_apply_worker_data_groups(std::slice::from_ref(&range))?;
+            assert_shadow_matches(&local, &coordinator);
+
+            let prefix = local
+                .validated_ready_prefix()
+                .expect("prefix must be ready for publication");
+            let reservation = coordinator
+                .try_reserve_frontier_with(prefix.ticket_end, |_| Ok(()))?
+                .expect("reservation must succeed");
+            assert_eq!(reservation.prefix_digest, prefix.prefix_digest);
+            coordinator.publish_durable_frontier(reservation)?;
+            local.on_durable_published(prefix.ticket_end, prefix.prefix_digest)?;
+            let prefix_check = coordinator.poison_ticket_prefix_if_pending(prefix.ticket_end);
+            for mut guard in batch_guards {
+                guard.disarm_after_durable_prefix_check(&prefix_check);
+            }
+            assert_shadow_matches(&local, &coordinator);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn u4_1a_rotation_isolates_incarnations() -> Result<()> {
+        let coord_a = coordinator_cursor(4, 0, test_header(10, 0xaa))?;
+        let mut local_a = new_local(&coord_a);
+
+        let b1 = test_batch(1);
+        let encoded_a = admit_and_encode(&b1, &coord_a)?;
+        publish_ready_ticket(&coord_a, &encoded_a)?;
+        local_a.on_data_group_completed(&coord_a, 0..1)?;
+        local_a.advance_from_coordinator_ring(&coord_a)?;
+        let _ = coord_a.try_apply_worker_data_groups(std::slice::from_ref(&(0..1)))?;
+        assert_shadow_matches(&local_a, &coord_a);
+        // Rotate to segment 11 with a new incarnation while local_a is still
+        // healthy, verifying cross-incarnation rejection before poisoning A.
+        let coord_b = coordinator_cursor(4, 0, test_header(11, 0xbb))?;
+        let advance_err = local_a
+            .advance_from_coordinator_ring(&coord_b)
+            .expect_err("unpoisoned local_a must reject foreign segment incarnation");
+        assert!(advance_err.to_string().contains("segment incarnation"));
+        let complete_err = local_a
+            .on_data_group_completed(&coord_b, 0..1)
+            .expect_err("unpoisoned local_a must reject foreign DATA completion");
+        assert!(complete_err.to_string().contains("segment incarnation"));
+
+        coord_a.poison();
+        local_a.poison();
+        drop(encoded_a);
+
+        let mut local_b = new_local(&coord_b);
+        let b2 = test_batch(2);
+        let encoded_b = admit_and_encode(&b2, &coord_b)?;
+        publish_ready_ticket(&coord_b, &encoded_b)?;
+        local_b.on_data_group_completed(&coord_b, 0..1)?;
+        local_b.advance_from_coordinator_ring(&coord_b)?;
+        let _ = coord_b.try_apply_worker_data_groups(std::slice::from_ref(&(0..1)))?;
+        assert_shadow_matches(&local_b, &coord_b);
+        coord_b.poison();
+        local_b.poison();
+        drop(encoded_b);
+        Ok(())
+    }
+
+    #[test]
+    fn u4_1a_poison_clears_prefix_and_rejects_further_progress() -> Result<()> {
+        let coordinator = coordinator_cursor(4, 0, test_header(12, 0xcc))?;
+        let mut local = new_local(&coordinator);
+
+        let b1 = test_batch(1);
+        let encoded = admit_and_encode(&b1, &coordinator)?;
+        publish_ready_ticket(&coordinator, &encoded)?;
+        local.on_data_group_completed(&coordinator, 0..1)?;
+        local.advance_from_coordinator_ring(&coordinator)?;
+        let _ = coordinator.try_apply_worker_data_groups(std::slice::from_ref(&(0..1)))?;
+        assert!(local.validated_ready_prefix().is_some());
+
+        coordinator.poison();
+        local.poison();
+        assert!(local.validated_ready_prefix().is_none());
+        assert!(local.on_data_group_completed(&coordinator, 1..2).is_err());
+        assert!(local.advance_from_coordinator_ring(&coordinator).is_err());
+        assert_shadow_matches(&local, &coordinator);
+        drop(encoded);
+        Ok(())
+    }
+
+    #[test]
+    fn u4_1a_partial_prefix_publication_preserves_remaining_ready_accounting() -> Result<()> {
+        let coordinator = coordinator_cursor(8, 0, test_header(13, 0xdd))?;
+        let mut local = new_local(&coordinator);
+
+        let mut guards = Vec::new();
+        for seq in 1..=3_u64 {
+            let b = test_batch(seq);
+            let encoded = admit_and_encode(&b, &coordinator)?;
+            publish_ready_ticket(&coordinator, &encoded)?;
+            guards.push(encoded);
+        }
+        local.on_data_group_completed(&coordinator, 0..3)?;
+        local.advance_from_coordinator_ring(&coordinator)?;
+        let _ = coordinator.try_apply_worker_data_groups(std::slice::from_ref(&(0..3)))?;
+        assert_shadow_matches(&local, &coordinator);
+
+        // Publish only the partial prefix 0..2.
+        let partial = local
+            .validated_ready_prefix_at(2)
+            .expect("partial prefix 0..2 must be available");
+        let reservation = coordinator
+            .try_reserve_frontier_with(2, |_| Ok(()))?
+            .expect("reservation 0..2 must succeed");
+        assert_eq!(reservation.prefix_digest, partial.prefix_digest);
+        coordinator.publish_durable_frontier(reservation)?;
+        local.on_durable_published(2, partial.prefix_digest)?;
+        assert_shadow_matches(&local, &coordinator);
+
+        let check_partial = coordinator.poison_ticket_prefix_if_pending(2);
+        let mut remaining_guards = guards.split_off(2);
+        for mut guard in guards {
+            guard.disarm_after_durable_prefix_check(&check_partial);
+        }
+
+        // Remaining ticket 2..3 must still match Coordinator exactly, then publish cleanly.
+        let rest = local
+            .validated_ready_prefix()
+            .expect("remaining prefix 2..3 must still be ready");
+        assert_eq!(rest.ticket_start, 2);
+        assert_eq!(rest.ticket_end, 3);
+        let res_rest = coordinator
+            .try_reserve_frontier_with(3, |_| Ok(()))?
+            .expect("reservation 2..3 must succeed");
+        coordinator.publish_durable_frontier(res_rest)?;
+        local.on_durable_published(3, rest.prefix_digest)?;
+        assert!(local.validated_ready_prefix().is_none());
+        assert_shadow_matches(&local, &coordinator);
+
+        let check_rest = coordinator.poison_ticket_prefix_if_pending(3);
+        for guard in &mut remaining_guards {
+            guard.disarm_after_durable_prefix_check(&check_rest);
+        }
+        drop(remaining_guards);
+        Ok(())
+    }
+
+    #[test]
+    fn u4_1a_mixed_point_and_batch_tickets_match_coordinator() -> Result<()> {
+        let coordinator = coordinator_cursor(8, 0, test_header(14, 0xee))?;
+        let mut local = new_local(&coordinator);
+
+        let classes = [
+            WalV8WriteClass::Point,
+            WalV8WriteClass::Batch,
+            WalV8WriteClass::Point,
+            WalV8WriteClass::Batch,
+        ];
+        let mut guards = Vec::new();
+        for (idx, class) in classes.into_iter().enumerate() {
+            let b = test_batch((idx + 1) as u64);
+            let encoded = admit_and_encode_with_class(&b, &coordinator, class)?;
+            publish_ready_ticket(&coordinator, &encoded)?;
+            guards.push(encoded);
+        }
+
+        local.on_data_group_completed(&coordinator, 0..4)?;
+        local.advance_from_coordinator_ring(&coordinator)?;
+        let _ = coordinator.try_apply_worker_data_groups(std::slice::from_ref(&(0..4)))?;
+        assert_shadow_matches(&local, &coordinator);
+
+        let full = local.validated_ready_prefix().expect("4 ready tickets");
+        assert_eq!(full.batch_ticket_count, 2);
+
+        // Publish 0..2 (1 Point + 1 Batch), leaving 2..4 (1 Point + 1 Batch).
+        let first_half = local.validated_ready_prefix_at(2).expect("0..2 ready");
+        assert_eq!(first_half.batch_ticket_count, 1);
+        let res = coordinator
+            .try_reserve_frontier_with(2, |_| Ok(()))?
+            .expect("reserve 0..2");
+        coordinator.publish_durable_frontier(res)?;
+        local.on_durable_published(2, first_half.prefix_digest)?;
+        assert_shadow_matches(&local, &coordinator);
+
+        let remaining = local.validated_ready_prefix().expect("2..4 ready");
+        assert_eq!(remaining.batch_ticket_count, 1);
+
+        let check = coordinator.poison_ticket_prefix_if_pending(2);
+        let remaining_guards = guards.split_off(2);
+        for mut g in guards {
+            g.disarm_after_durable_prefix_check(&check);
+        }
+        coordinator.poison();
+        local.poison();
+        drop(remaining_guards);
+        Ok(())
+    }
+
+    #[test]
+    fn u4_1a_invalid_data_completion_ranges_rejected_without_mutation() -> Result<()> {
+        let coordinator = coordinator_cursor(4, 0, test_header(15, 0xff))?;
+        let mut local = new_local(&coordinator);
+
+        // Ticket 0: frames_ready = true; Ticket 1: admitted but frames_ready = false.
+        let b0 = test_batch(1);
+        let e0 = admit_and_encode(&b0, &coordinator)?;
+        publish_ready_ticket(&coordinator, &e0)?;
+
+        let b1 = test_batch(2);
+        let e1 = admit_and_encode(&b1, &coordinator)?;
+        // e1 not marked frames_ready yet.
+
+        // 1. Empty / backwards ranges rejected.
+        assert!(local.on_data_group_completed(&coordinator, 0..0).is_err());
+        assert!(
+            local
+                .on_data_group_completed(&coordinator, Range { start: 1, end: 0 })
+                .is_err()
+        );
+        // 2. Unadmitted range rejected.
+        assert!(local.on_data_group_completed(&coordinator, 0..3).is_err());
+        // 3. Unready frames (ticket 1) rejected atomically without marking ticket 0 complete.
+        assert!(local.on_data_group_completed(&coordinator, 0..2).is_err());
+        assert!(!local.is_data_complete(0));
+
+        // 4. Valid completion for 0..1 succeeds and is idempotent on exact repeat.
+        local.on_data_group_completed(&coordinator, 0..1)?;
+        local.on_data_group_completed(&coordinator, 0..1)?;
+        local.advance_from_coordinator_ring(&coordinator)?;
+        let _ = coordinator.try_apply_worker_data_groups(std::slice::from_ref(&(0..1)))?;
+        assert_shadow_matches(&local, &coordinator);
+
+        // 5. Partial duplicate 0..2 (after marking ticket 1 ready) rejected without mutating ticket
+        //    1.
+        publish_ready_ticket(&coordinator, &e1)?;
+        assert!(local.on_data_group_completed(&coordinator, 0..2).is_err());
+        assert!(!local.is_data_complete(1));
+
+        // 6. Publish ticket 0, then verify retired ticket 0..1 is rejected.
+        let prefix = local.validated_ready_prefix().expect("0..1 ready");
+        let res = coordinator
+            .try_reserve_frontier_with(1, |_| Ok(()))?
+            .expect("reserve 0..1");
+        coordinator.publish_durable_frontier(res)?;
+        local.on_durable_published(1, prefix.prefix_digest)?;
+        let check = coordinator.poison_ticket_prefix_if_pending(1);
+        let mut e0 = e0;
+        e0.disarm_after_durable_prefix_check(&check);
+        assert!(local.on_data_group_completed(&coordinator, 0..1).is_err());
+
+        coordinator.poison();
+        local.poison();
+        drop(e1);
+        Ok(())
+    }
+}
