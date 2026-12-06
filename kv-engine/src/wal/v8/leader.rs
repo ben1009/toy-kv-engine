@@ -1270,6 +1270,58 @@ fn solo_serial_point_from_environment() -> Result<bool> {
     Ok(override_value)
 }
 
+#[cfg(feature = "bench")]
+const WAL_V8_WORKER_COALESCE_ENV: &str = "TOYKV_BENCH_V8_WORKER_COALESCE";
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum WalV8WorkerCoalesceMode {
+    #[default]
+    Dynamic,
+    Off,
+    Fixed100Us,
+}
+
+#[cfg(feature = "bench")]
+impl WalV8WorkerCoalesceMode {
+    fn from_value(value: Option<&std::ffi::OsStr>) -> Result<Self> {
+        let Some(raw) = value else {
+            return Ok(Self::default());
+        };
+        let text = raw
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("{WAL_V8_WORKER_COALESCE_ENV} must be valid UTF-8"))?;
+        match text {
+            "dynamic" => Ok(Self::Dynamic),
+            "off" => Ok(Self::Off),
+            "100us" => Ok(Self::Fixed100Us),
+            other => anyhow::bail!(
+                "unsupported {WAL_V8_WORKER_COALESCE_ENV}={other:?}; expected dynamic, off, or 100us"
+            ),
+        }
+    }
+
+    fn from_environment() -> Result<Self> {
+        Self::from_value(std::env::var_os(WAL_V8_WORKER_COALESCE_ENV).as_deref())
+    }
+
+    fn budget(self, last_sync_latency: Option<Duration>) -> Duration {
+        match self {
+            Self::Dynamic => coalesce_budget_from_last_sync(last_sync_latency),
+            Self::Off => Duration::ZERO,
+            Self::Fixed100Us => Duration::from_micros(100),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Dynamic => "dynamic",
+            Self::Off => "off",
+            Self::Fixed100Us => "100us",
+        }
+    }
+}
+
 /// Process-wide V8 WAL configuration requested at Engine open and inherited
 /// across automatic and PITR WAL rotations without on-disk serialization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1297,6 +1349,8 @@ pub(crate) struct WalV8RequestedConfig {
     data_submit_ready_order: bool,
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
+    #[cfg(feature = "bench")]
+    worker_coalesce_mode: WalV8WorkerCoalesceMode,
 }
 
 impl Default for WalV8RequestedConfig {
@@ -1334,6 +1388,8 @@ impl WalV8RequestedConfig {
             data_submit_ready_order: false,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: false,
+            #[cfg(feature = "bench")]
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Dynamic,
         }
     }
 
@@ -1478,6 +1534,8 @@ impl WalV8RequestedConfig {
         let data_submit_ready_order = benchmark_submits_any_ready_ticket()?;
         #[cfg(feature = "bench")]
         let point_direct_frame_enabled = point_direct_frame_from_environment()?;
+        #[cfg(feature = "bench")]
+        let worker_coalesce_mode = WalV8WorkerCoalesceMode::from_environment()?;
         let segment_durability_driver_enabled =
             segment_durability_driver_enabled_from_environment();
         let worker_durability_enabled = worker_durability_enabled_from_environment();
@@ -1506,6 +1564,8 @@ impl WalV8RequestedConfig {
             data_submit_ready_order,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled,
+            #[cfg(feature = "bench")]
+            worker_coalesce_mode,
         })
     }
 
@@ -1569,6 +1629,8 @@ pub(crate) struct WalV8EffectiveConfig {
     data_submit_ready_order: bool,
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
+    #[cfg(feature = "bench")]
+    worker_coalesce_mode: WalV8WorkerCoalesceMode,
 }
 
 impl WalV8EffectiveConfig {
@@ -1763,6 +1825,8 @@ impl WalV8EffectiveConfig {
             data_submit_ready_order: requested.data_submit_ready_order,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: requested.point_direct_frame_enabled,
+            #[cfg(feature = "bench")]
+            worker_coalesce_mode: requested.worker_coalesce_mode,
         })
     }
 }
@@ -9511,6 +9575,8 @@ struct WalV8WorkerDurabilityConfig {
     initial_prefix_digest: digest::WalV8Digest,
     max_file_size: u64,
     coalesce_policy: WalV8CoalesceTargetPolicy,
+    #[cfg(feature = "bench")]
+    worker_coalesce_mode: WalV8WorkerCoalesceMode,
     #[cfg(test)]
     after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
@@ -9618,6 +9684,8 @@ struct WalV8WorkerDurabilityHandler {
     #[cfg(feature = "bench")]
     frontier_write_ns: u64,
     coalesce_policy: WalV8CoalesceTargetPolicy,
+    #[cfg(feature = "bench")]
+    worker_coalesce_mode: WalV8WorkerCoalesceMode,
     #[cfg(test)]
     after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
@@ -9650,6 +9718,8 @@ impl WalV8WorkerDurabilityHandler {
             #[cfg(feature = "bench")]
             frontier_write_ns: 0,
             coalesce_policy: config.coalesce_policy,
+            #[cfg(feature = "bench")]
+            worker_coalesce_mode: config.worker_coalesce_mode,
             #[cfg(test)]
             after_publish_before_frontier_update_hook: config
                 .after_publish_before_frontier_update_hook,
@@ -9838,6 +9908,9 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         let physical_header_digest = self.physical_header_digest;
         let initial_prefix_digest = self.initial_prefix_digest;
         let max_file_size = self.max_file_size;
+        #[cfg(feature = "bench")]
+        let coalesce_budget = self.worker_coalesce_mode.budget(self.last_sync_latency);
+        #[cfg(not(feature = "bench"))]
         let coalesce_budget = coalesce_budget_from_last_sync(self.last_sync_latency);
         let result = self.state_machine.poll_schedule(
             now,
@@ -10420,6 +10493,8 @@ impl WalV8LeaderWriter {
             point_buffer_preallocation_enabled: false,
             independent_ack_waiter_enabled: false,
             dedicated_durability_driver_enabled: false,
+            worker_durability_enabled: false,
+            worker_coalesce_mode: "dynamic",
             dedicated_durability_diagnostics_enabled: false,
             dedicated_durability_requests: 0,
             dedicated_durability_wake_signals: 0,
@@ -10880,6 +10955,8 @@ impl WalV8LeaderWriter {
                 let physical_header_digest = self.physical_header_digest;
                 let initial_prefix_digest = self.initial_prefix_digest;
                 let max_file_size = self.max_file_size;
+                #[cfg(feature = "bench")]
+                let worker_coalesce_mode = requested.worker_coalesce_mode;
                 #[cfg(test)]
                 let after_publish_hook_for_handler =
                     Arc::clone(&after_publish_before_frontier_update_hook);
@@ -10903,6 +10980,8 @@ impl WalV8LeaderWriter {
                                 initial_prefix_digest,
                                 max_file_size,
                                 coalesce_policy: coalesce_ready_target,
+                                #[cfg(feature = "bench")]
+                                worker_coalesce_mode,
                                 #[cfg(test)]
                                 after_publish_before_frontier_update_hook:
                                     after_publish_hook_for_handler,
@@ -11671,6 +11750,8 @@ impl WalV8ParallelWriter {
         let mut diagnostics = self.io_diagnostics;
         diagnostics.sliding_extent_preparation = self.io.extent_preparation_diagnostics();
         diagnostics.dedicated_durability_driver_enabled = self.segment_driver_enabled;
+        diagnostics.worker_durability_enabled = self.worker_durability_enabled;
+        diagnostics.worker_coalesce_mode = self.effective_config.worker_coalesce_mode.as_str();
         diagnostics.progress_ring_enabled = self.coordinator.progress_ring_enabled();
         diagnostics.progress_cursor_enabled = self.coordinator.progress_cursor_enabled();
         diagnostics.coalesce_ready_target = self.io.coalesce_ready_target.target_count();
@@ -28862,6 +28943,8 @@ mod tests {
                 initial_prefix_digest: writer2.initial_prefix_digest,
                 max_file_size: writer2.max_file_size,
                 coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+                #[cfg(feature = "bench")]
+                worker_coalesce_mode: WalV8WorkerCoalesceMode::Dynamic,
                 #[cfg(test)]
                 after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
                 #[cfg(test)]
@@ -29230,6 +29313,8 @@ mod tests {
                 initial_prefix_digest: writer.initial_prefix_digest,
                 max_file_size: writer.max_file_size,
                 coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+                #[cfg(feature = "bench")]
+                worker_coalesce_mode: WalV8WorkerCoalesceMode::Dynamic,
                 #[cfg(test)]
                 after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
                 #[cfg(test)]
@@ -29352,6 +29437,153 @@ mod tests {
             coalesce_budget_from_last_sync(Some(Duration::from_micros(500))),
             Duration::from_micros(400)
         );
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn u3_1a_worker_coalesce_mode_parses_and_computes_budgets() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(
+            WalV8WorkerCoalesceMode::from_value(None)?,
+            WalV8WorkerCoalesceMode::Dynamic
+        );
+        assert_eq!(
+            WalV8WorkerCoalesceMode::from_value(Some(std::ffi::OsStr::new("dynamic")))?,
+            WalV8WorkerCoalesceMode::Dynamic
+        );
+        assert_eq!(
+            WalV8WorkerCoalesceMode::from_value(Some(std::ffi::OsStr::new("off")))?,
+            WalV8WorkerCoalesceMode::Off
+        );
+        assert_eq!(
+            WalV8WorkerCoalesceMode::from_value(Some(std::ffi::OsStr::new("100us")))?,
+            WalV8WorkerCoalesceMode::Fixed100Us
+        );
+        assert_eq!(WalV8WorkerCoalesceMode::Dynamic.as_str(), "dynamic");
+        assert_eq!(WalV8WorkerCoalesceMode::Off.as_str(), "off");
+        assert_eq!(WalV8WorkerCoalesceMode::Fixed100Us.as_str(), "100us");
+        assert!(WalV8WorkerCoalesceMode::from_value(Some(std::ffi::OsStr::new("200us"))).is_err());
+        assert!(
+            WalV8WorkerCoalesceMode::from_value(Some(std::ffi::OsStr::from_bytes(b"\xff")))
+                .is_err()
+        );
+
+        for latency in [
+            None,
+            Some(Duration::from_micros(50)),
+            Some(Duration::from_micros(100)),
+            Some(Duration::from_micros(500)),
+        ] {
+            assert_eq!(
+                WalV8WorkerCoalesceMode::Dynamic.budget(latency),
+                coalesce_budget_from_last_sync(latency)
+            );
+            assert_eq!(WalV8WorkerCoalesceMode::Off.budget(latency), Duration::ZERO);
+            assert_eq!(
+                WalV8WorkerCoalesceMode::Fixed100Us.budget(latency),
+                Duration::from_micros(100)
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn u3_1a_worker_coalesce_modes_control_state_machine_coalescing() -> Result<()> {
+        for (mode, last_sync, expected_deadline_us) in [
+            (
+                WalV8WorkerCoalesceMode::Off,
+                Some(Duration::from_micros(200)),
+                None,
+            ),
+            (WalV8WorkerCoalesceMode::Fixed100Us, None, Some(100)),
+            (
+                WalV8WorkerCoalesceMode::Dynamic,
+                Some(Duration::from_micros(200)),
+                Some(400),
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("u3-1a-coalesce.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = Arc::new(open_parallel_with_progress_mode(
+                &path,
+                &installed,
+                WalV8ProgressMode::Cursor,
+            )?);
+            writer.coordinator.enable_segment_driver();
+
+            let b0 = batch(10);
+            let p0 = writer.preflight_batch_with_write_class(
+                &b0,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let j0 = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p0),
+                10,
+                b0.recorded_at,
+            )?;
+            j0.finish()?;
+
+            let b1 = batch(20);
+            let p1 = writer.preflight_batch_with_write_class(
+                &b1,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let _j1_unsubmitted = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p1),
+                20,
+                b1.recorded_at,
+            )?;
+
+            let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+                coordinator: writer.coordinator.clone(),
+                pending_frontier_offsets: Arc::clone(&writer.io.pending_frontier_offsets),
+                frames_ready: Arc::clone(&writer.io.frames_ready),
+                extent_preallocator: writer.io.extent_preallocator.clone(),
+                extent_preparation: writer.io.extent_preparation.clone(),
+                progress: Arc::clone(&writer.io.progress),
+                ticket_resources: Arc::clone(&writer.ticket_resources),
+                frontier: Arc::clone(&writer.frontier),
+                has_reservation_owner: writer.reservation_owner.is_some(),
+                physical_header_digest: writer.physical_header_digest,
+                initial_prefix_digest: writer.initial_prefix_digest,
+                max_file_size: writer.max_file_size,
+                coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+                worker_coalesce_mode: mode,
+                after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+                on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+            });
+            handler.last_sync_latency = last_sync;
+            handler.on_data_group_finished(&GroupWriteResult {
+                group_id: 0,
+                tickets: 0..1,
+                write_count: 1,
+                write_bytes: WAL_V8_FRAME_LEN as u64,
+                error: None,
+            })?;
+
+            let now = Instant::now();
+            let op = handler.poll_durability(now)?;
+            match expected_deadline_us {
+                None => {
+                    assert!(matches!(op, DurabilityNextOp::EnqueueFrontierWrite { .. }));
+                    assert_eq!(handler.next_durability_deadline(), None);
+                }
+                Some(us) => {
+                    assert!(matches!(op, DurabilityNextOp::None));
+                    assert_eq!(
+                        handler.next_durability_deadline(),
+                        Some(now + Duration::from_micros(us))
+                    );
+                }
+            }
+            handler.poison_and_wake();
+        }
+        Ok(())
     }
 
     #[test]
@@ -29591,6 +29823,8 @@ mod tests {
                 initial_prefix_digest: writer.initial_prefix_digest,
                 max_file_size: writer.max_file_size,
                 coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+                #[cfg(feature = "bench")]
+                worker_coalesce_mode: WalV8WorkerCoalesceMode::Dynamic,
                 #[cfg(test)]
                 after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
                 #[cfg(test)]
