@@ -156,16 +156,32 @@ impl WalV8WorkerCompletionHandle {
 /// Releases the coordinator mutex before waking futures extracted by durability
 /// publication or poison. Closing admission alone leaves uncovered waiters queued.
 struct DurabilityStateGuard<'a> {
+    #[cfg(feature = "bench")]
+    inner: &'a CoordinatorInner,
     state: Option<MutexGuard<'a, CoordinatorState>>,
     post_drop_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl<'a> DurabilityStateGuard<'a> {
-    fn new(state: MutexGuard<'a, CoordinatorState>) -> Self {
+    fn new(inner: &'a CoordinatorInner, state: MutexGuard<'a, CoordinatorState>) -> Self {
+        #[cfg(not(feature = "bench"))]
+        let _ = inner;
         Self {
+            #[cfg(feature = "bench")]
+            inner,
             state: Some(state),
             post_drop_wake: None,
         }
+    }
+}
+
+#[cfg(feature = "bench")]
+struct WorkerRetryNotifyGuard<'a>(&'a CoordinatorInner);
+
+#[cfg(feature = "bench")]
+impl Drop for WorkerRetryNotifyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.notify_worker_retry_if_interested();
     }
 }
 
@@ -211,6 +227,8 @@ impl Drop for DurabilityStateGuard<'_> {
         if let Some(wake) = self.post_drop_wake.take() {
             wake();
         }
+        #[cfg(feature = "bench")]
+        self.inner.notify_worker_retry_if_interested();
     }
 }
 
@@ -227,6 +245,8 @@ impl Future for WalV8AsyncDurabilityWaiter {
 
     fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
+        #[cfg(feature = "bench")]
+        let retry_notify = WorkerRetryNotifyGuard(&this.coordinator.inner);
         let mut state = this.coordinator.inner.state.lock();
         if state.poisoned {
             return Poll::Ready(Err(anyhow::anyhow!("v8 Parallel coordinator is poisoned")));
@@ -264,11 +284,15 @@ impl Future for WalV8AsyncDurabilityWaiter {
         }
         // Waker clone/drop may execute user-supplied code.
         drop(state);
+        #[cfg(feature = "bench")]
+        drop(retry_notify);
         let waker = cx.waker().clone();
         #[cfg(test)]
         if let Some(hook) = this.before_registration.take() {
             hook();
         }
+        #[cfg(feature = "bench")]
+        let _retry_notify = WorkerRetryNotifyGuard(&this.coordinator.inner);
         let mut state = this.coordinator.inner.state.lock();
         if state.poisoned {
             return Poll::Ready(Err(anyhow::anyhow!("v8 Parallel coordinator is poisoned")));
@@ -286,6 +310,8 @@ impl Future for WalV8AsyncDurabilityWaiter {
 impl Drop for WalV8AsyncDurabilityWaiter {
     fn drop(&mut self) {
         if let Some(id) = self.id {
+            #[cfg(feature = "bench")]
+            let _retry_notify = WorkerRetryNotifyGuard(&self.coordinator.inner);
             let old = self
                 .coordinator
                 .inner
@@ -340,11 +366,21 @@ struct CoordinatorInner {
     progress_token_receiver: Mutex<Option<Receiver<()>>>,
     embedded_worker_wake: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(feature = "bench")]
+    event_driven_worker_retry: AtomicBool,
+    #[cfg(feature = "bench")]
+    worker_retry_interest: AtomicBool,
+    #[cfg(feature = "bench")]
+    worker_retry_notified: AtomicBool,
+    #[cfg(feature = "bench")]
     progress_token_attempts: AtomicU64,
     #[cfg(feature = "bench")]
     progress_token_accepts: AtomicU64,
     #[cfg(test)]
     driver_drop_hook_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    worker_retry_wake_observer_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(all(feature = "bench", test))]
+    worker_retry_interest_observer_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1548,11 +1584,21 @@ impl WalV8ParallelCoordinator {
                 progress_token_receiver: Mutex::new(progress_token_receiver),
                 embedded_worker_wake: std::sync::OnceLock::new(),
                 #[cfg(feature = "bench")]
+                event_driven_worker_retry: AtomicBool::new(false),
+                #[cfg(feature = "bench")]
+                worker_retry_interest: AtomicBool::new(false),
+                #[cfg(feature = "bench")]
+                worker_retry_notified: AtomicBool::new(false),
+                #[cfg(feature = "bench")]
                 progress_token_attempts: AtomicU64::new(0),
                 #[cfg(feature = "bench")]
                 progress_token_accepts: AtomicU64::new(0),
                 #[cfg(test)]
                 driver_drop_hook_for_test: Mutex::new(None),
+                #[cfg(test)]
+                worker_retry_wake_observer_for_test: Mutex::new(None),
+                #[cfg(all(feature = "bench", test))]
+                worker_retry_interest_observer_for_test: Mutex::new(None),
             }),
         })
     }
@@ -1560,7 +1606,7 @@ impl WalV8ParallelCoordinator {
     /// Return all admitted tickets, including producers that have not finished
     /// encoding. This is the group-visibility source for the Parallel packer.
     pub(crate) fn admitted_window(&self) -> Vec<WalV8TicketProgress> {
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         match state
             .tickets
             .iter()
@@ -1652,7 +1698,7 @@ impl WalV8ParallelCoordinator {
 
     /// Return the contiguous head prefix whose DATA frames are ready to submit.
     pub(crate) fn frame_ready_prefix(&self) -> Vec<WalV8TicketProgress> {
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         if state.poisoned {
             return Vec::new();
         }
@@ -1673,7 +1719,7 @@ impl WalV8ParallelCoordinator {
     /// Return the contiguous head prefix whose frames, ordered digest fold,
     /// and DATA completion are ready for an embedded FRONTIER.
     pub(crate) fn frontier_ready_prefix(&self) -> Vec<WalV8TicketProgress> {
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         if state.poisoned {
             return Vec::new();
         }
@@ -1879,7 +1925,7 @@ impl WalV8ParallelCoordinator {
         #[cfg(not(feature = "bench"))]
         let _ = capture_monotonic_ns;
 
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         match frontier_ready_snapshot_locked(&self.inner, &state, capture_monotonic_ns) {
             Ok(snapshot) => snapshot,
             Err(_) => {
@@ -1899,8 +1945,7 @@ impl WalV8ParallelCoordinator {
     /// reclamation) so the Worker never blocks CQE reaping.
     #[allow(dead_code)]
     pub(crate) fn try_frontier_ready_snapshot(&self) -> Option<WalV8FrontierReadySnapshot> {
-        let guard = self.inner.state.try_lock()?;
-        let mut state = DurabilityStateGuard::new(guard);
+        let mut state = self.try_lock_state_for_worker()?;
         match frontier_ready_snapshot_locked(&self.inner, &state, false) {
             Ok(snapshot) => Some(snapshot),
             Err(_) => {
@@ -1925,10 +1970,9 @@ impl WalV8ParallelCoordinator {
         if groups.is_empty() {
             return Ok(self.try_frontier_ready_snapshot());
         }
-        let Some(guard) = self.inner.state.try_lock() else {
+        let Some(mut state) = self.try_lock_state_for_worker() else {
             return Ok(None);
         };
-        let mut state = DurabilityStateGuard::new(guard);
         self.apply_worker_data_groups_locked(&mut state, groups)
             .map(Some)
     }
@@ -1980,7 +2024,7 @@ impl WalV8ParallelCoordinator {
         &self,
         tickets: &Range<u64>,
     ) -> Result<WalV8FrontierReadySnapshot> {
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         self.apply_worker_data_groups_locked(&mut state, std::slice::from_ref(tickets))
     }
 
@@ -2037,7 +2081,7 @@ impl WalV8ParallelCoordinator {
         let coordinator_lock_wait_cpu_started = timing
             .as_ref()
             .map(|_| crate::wal::v8::digest::thread_cpu_time_ns());
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         #[cfg(feature = "bench")]
         let coordinator_lock_hold_wall_started = timing.as_ref().map(|_| Instant::now());
         #[cfg(feature = "bench")]
@@ -2263,7 +2307,7 @@ impl WalV8ParallelCoordinator {
             return Ok(frame_ready_at);
         }
 
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         let Some(index) = state
             .tickets
@@ -2298,7 +2342,7 @@ impl WalV8ParallelCoordinator {
     /// readiness timestamp.
     #[cfg(feature = "bench")]
     pub(crate) fn mark_data_write_started(&self, ticket: u64) -> Result<()> {
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         let Some(index) = state
             .tickets
@@ -2345,7 +2389,7 @@ impl WalV8ParallelCoordinator {
             return Ok(0);
         }
 
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         let Some(index) = state
             .tickets
@@ -2434,7 +2478,7 @@ impl WalV8ParallelCoordinator {
     /// Publish that a submitted DATA write has completed. Frame readiness must
     /// already have been published, while digest readiness can arrive later.
     pub(crate) fn mark_data_complete(&self, ticket: u64) -> Result<()> {
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         let Some(index) = state
             .tickets
@@ -2522,7 +2566,7 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")]
         let lock_wait_cpu_started =
             timeline_sampled.then(crate::wal::v8::digest::thread_cpu_time_ns);
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
 
         #[cfg(feature = "bench")]
         let lock_acquired_at = timeline_sampled.then(Instant::now);
@@ -2804,7 +2848,7 @@ impl WalV8ParallelCoordinator {
     where
         F: FnOnce(WalV8FrontierReservation) -> Result<()>,
     {
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         self.reserve_frontier_with_locked(&mut state, ticket_end, publish)
     }
 
@@ -2821,10 +2865,9 @@ impl WalV8ParallelCoordinator {
     where
         F: FnOnce(WalV8FrontierReservation) -> Result<()>,
     {
-        let Some(guard) = self.inner.state.try_lock() else {
+        let Some(mut state) = self.try_lock_state_for_worker() else {
             return Ok(None);
         };
-        let mut state = DurabilityStateGuard::new(guard);
         self.reserve_frontier_with_locked(&mut state, ticket_end, publish)
             .map(Some)
     }
@@ -2947,7 +2990,7 @@ impl WalV8ParallelCoordinator {
         let lock_wait_started = sample.then(Instant::now);
         #[cfg(feature = "bench")]
         let lock_wait_cpu_started = sample.then(super::digest::thread_cpu_time_ns);
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         #[cfg(feature = "bench")]
         let coordinator_lock_wait_ns = lock_wait_started
             .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
@@ -3330,7 +3373,7 @@ impl WalV8ParallelCoordinator {
 
     /// Poison the admission window after an uncertain write, marker, or sync.
     pub(crate) fn poison(&self) {
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         poison_locked(&self.inner, &mut state);
     }
 
@@ -3371,6 +3414,70 @@ impl WalV8ParallelCoordinator {
         }
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) fn set_event_driven_worker_retry(&self, enabled: bool) {
+        self.inner
+            .event_driven_worker_retry
+            .store(enabled, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_worker_retry_wake_observer_for_test(
+        &self,
+        observer: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        *self.inner.worker_retry_wake_observer_for_test.lock() = Some(observer);
+    }
+
+    #[cfg(all(feature = "bench", test))]
+    pub(crate) fn set_worker_retry_interest_observer_for_test(
+        &self,
+        observer: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        *self.inner.worker_retry_interest_observer_for_test.lock() = Some(observer);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn take_worker_retry_notified(&self) -> bool {
+        if !self.inner.event_driven_worker_retry.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.inner
+            .worker_retry_notified
+            .swap(false, Ordering::AcqRel)
+    }
+
+    fn try_lock_state_for_worker(&self) -> Option<DurabilityStateGuard<'_>> {
+        if let Some(guard) = self.inner.state.try_lock() {
+            return Some(DurabilityStateGuard::new(&self.inner, guard));
+        }
+        #[cfg(feature = "bench")]
+        {
+            if !self.inner.event_driven_worker_retry.load(Ordering::Relaxed) {
+                return None;
+            }
+            self.inner
+                .worker_retry_interest
+                .store(true, Ordering::SeqCst);
+            if let Some(guard) = self.inner.state.try_lock() {
+                self.inner
+                    .worker_retry_interest
+                    .store(false, Ordering::Relaxed);
+                return Some(DurabilityStateGuard::new(&self.inner, guard));
+            }
+            #[cfg(test)]
+            if let Some(observer) = self
+                .inner
+                .worker_retry_interest_observer_for_test
+                .lock()
+                .as_ref()
+            {
+                observer();
+            }
+        }
+        None
+    }
+
     /// Wait for new admitted work or graceful shutdown. The same state lock
     /// protects the ticket bound and the predicate used by the idle driver.
     pub(crate) fn segment_driver_work(&self) -> Result<Option<u64>> {
@@ -3383,6 +3490,10 @@ impl WalV8ParallelCoordinator {
             if state.closed {
                 return Ok(None);
             }
+            // Best-effort pre-wait wake: `wait()` releases the mutex internally, so a worker
+            // waking immediately may re-contend once; the fallback timer guarantees progress.
+            #[cfg(feature = "bench")]
+            self.inner.notify_worker_retry_if_interested();
             self.inner.changed.wait(&mut state);
         }
     }
@@ -3436,7 +3547,7 @@ impl WalV8ParallelCoordinator {
 
     #[cfg(test)]
     pub(crate) fn force_wake_durability_followers_for_test(&self) {
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         notify_terminal_followers(&self.inner, &mut state, true);
     }
 
@@ -3534,6 +3645,8 @@ impl WalV8ParallelCoordinator {
         &self,
         update: impl FnOnce(u64) -> Result<T>,
     ) -> Result<T> {
+        #[cfg(feature = "bench")]
+        let _retry_notify = WorkerRetryNotifyGuard(&self.inner);
         let state = self.inner.state.lock();
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         let result = update(state.next_data_offset);
@@ -3595,7 +3708,7 @@ impl WalV8ParallelCoordinator {
             .then(super::digest::thread_cpu_time_ns);
         // Declare the lease first so early returns unlock the coordinator before caching it.
         let mut waiter = None;
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         #[cfg(feature = "bench")]
         let coordinator_lock_wait_ns = lock_wait_started
             .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
@@ -3715,6 +3828,10 @@ impl WalV8ParallelCoordinator {
                 // Count registrations served by a heap-backed registry, even after it shrinks.
                 registry_spilled_registrations += u64::from(state.follower_waiters.spilled());
             }
+            // Best-effort pre-wait wake: `wait()` releases the mutex internally, so a worker
+            // waking immediately may re-contend once; the fallback timer guarantees progress.
+            #[cfg(feature = "bench")]
+            self.inner.notify_worker_retry_if_interested();
             waiter.wait(&mut state);
             let index = state
                 .follower_waiters
@@ -3883,6 +4000,8 @@ impl WalV8ParallelCoordinator {
                 bytes: 0,
             });
         }
+        #[cfg(feature = "bench")]
+        let _retry_notify = WorkerRetryNotifyGuard(&self.inner);
         let mut state = self.inner.state.lock();
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         ensure!(!state.closed, "v8 Parallel coordinator is closed");
@@ -3923,7 +4042,8 @@ impl WalV8DurabilityDriver {
 
 impl Drop for WalV8DurabilityDriver {
     fn drop(&mut self) {
-        let mut state = DurabilityStateGuard::new(self.coordinator.inner.state.lock());
+        let mut state =
+            DurabilityStateGuard::new(&self.coordinator.inner, self.coordinator.inner.state.lock());
         if !self.completed {
             poison_locked(&self.coordinator.inner, &mut state);
         }
@@ -4034,7 +4154,7 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             "v8 Parallel batch exceeds the configured byte window"
         );
 
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         while state.tickets.len() >= self.inner.max_inflight_tickets {
             ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
             ensure!(!state.closed, "v8 Parallel coordinator is closed");
@@ -4045,6 +4165,10 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             {
                 state.ticket_admission_waiters += 1;
             }
+            // Best-effort pre-wait wake: `wait()` releases the mutex internally, so a worker
+            // waking immediately may re-contend once; the fallback timer guarantees progress.
+            #[cfg(feature = "bench")]
+            self.inner.notify_worker_retry_if_interested();
             self.inner.changed.wait(&mut state);
             #[cfg(test)]
             {
@@ -4204,7 +4328,8 @@ impl Drop for WalV8PreparationReservation {
         if self.bytes == 0 {
             return;
         }
-        let mut state = DurabilityStateGuard::new(self.coordinator.inner.state.lock());
+        let mut state =
+            DurabilityStateGuard::new(&self.coordinator.inner, self.coordinator.inner.state.lock());
         let Some(remaining) = state.reserved_preparation_bytes.checked_sub(self.bytes) else {
             poison_locked(&self.coordinator.inner, &mut state);
             return;
@@ -4249,7 +4374,7 @@ impl Drop for WalV8ParallelAdmissionGuard {
 
 impl WalV8ParallelCoordinator {
     fn poison_ticket_if_pending(&self, ticket: u64) {
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
 
         if ticket >= state.durable_ticket_end {
             poison_locked(&self.inner, &mut state);
@@ -4262,7 +4387,7 @@ impl WalV8ParallelCoordinator {
         &self,
         ticket_end: u64,
     ) -> WalV8DurablePrefixCheck {
-        let mut state = DurabilityStateGuard::new(self.inner.state.lock());
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
 
         if ticket_end > state.durable_ticket_end {
             poison_locked(&self.inner, &mut state);
@@ -4921,6 +5046,28 @@ fn try_signal_progress_token(inner: &CoordinatorInner) -> Result<()> {
         Ok(()) | Err(crossbeam_channel::TrySendError::Full(())) => Ok(()),
         Err(crossbeam_channel::TrySendError::Disconnected(())) => {
             anyhow::bail!("v8 progress token receiver disconnected")
+        }
+    }
+}
+
+#[cfg(feature = "bench")]
+impl CoordinatorInner {
+    fn notify_worker_retry_if_interested(&self) {
+        if !self.event_driven_worker_retry.load(Ordering::Relaxed) {
+            return;
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.worker_retry_interest.load(Ordering::Relaxed)
+            && self.worker_retry_interest.swap(false, Ordering::AcqRel)
+        {
+            self.worker_retry_notified.store(true, Ordering::Release);
+            #[cfg(test)]
+            if let Some(observer) = self.worker_retry_wake_observer_for_test.lock().as_ref() {
+                observer();
+            }
+            if let Some(wake) = self.embedded_worker_wake.get() {
+                wake();
+            }
         }
     }
 }
