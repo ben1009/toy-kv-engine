@@ -274,11 +274,20 @@ type WalV8DriverTestHook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
 /// FRONTIER write and sync cycle.
 pub(crate) struct WalV8ParallelWriter {
     segment_driver_enabled: bool,
+    worker_durability_enabled: bool,
     requested_segment_driver_enabled: bool,
     #[cfg(test)]
     before_driver_progress_wait: WalV8DriverTestHook,
     #[cfg(test)]
     before_driver_sync: WalV8DriverTestHook,
+    #[cfg(test)]
+    before_sync_frontier_barrier: WalV8DriverTestHook,
+    #[cfg(test)]
+    before_close_frontier_barrier: WalV8DriverTestHook,
+    #[cfg(test)]
+    after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
     frontier_file: File,
     sync_file: File,
     header: WalV8Header,
@@ -287,7 +296,7 @@ pub(crate) struct WalV8ParallelWriter {
     coordinator: WalV8ParallelCoordinator,
     io: Arc<WalV8ParallelIo>,
     reservation_owner: Option<Arc<WalV8ReservationOwner>>,
-    frontier: Mutex<WalV8ParallelFrontier>,
+    frontier: Arc<Mutex<WalV8ParallelFrontier>>,
     ticket_resources: Arc<Mutex<BTreeMap<u64, WalV8TicketResources>>>,
     max_file_size: u64,
     installed_dev: u64,
@@ -329,6 +338,17 @@ impl WalV8ParallelOwner {
         mut writer: WalV8ParallelWriter,
         segment_owned: bool,
     ) -> Result<Self> {
+        if writer.worker_durability_enabled {
+            ensure!(
+                !segment_owned,
+                "embedded v8 worker durability cannot run alongside segment durability driver"
+            );
+            return Ok(Self {
+                writer: Arc::new(writer),
+                driver_thread: None,
+                driver: Mutex::new(None),
+            });
+        }
         if segment_owned {
             ensure!(
                 matches!(writer.io.data_backend, WalV8DataBackend::Worker { .. }),
@@ -373,6 +393,22 @@ impl WalV8ParallelOwner {
 
     /// Fence admission, let the driver drain every admitted ticket, then join.
     pub(crate) fn close_segment_driver(&self) -> Result<()> {
+        if self.worker_durability_enabled {
+            self.coordinator.close();
+            let target_end = self.coordinator.admitted_ticket_end();
+            if target_end > 0 {
+                self.coordinator.wait_durable_without_driving(target_end)?;
+            }
+            #[cfg(test)]
+            if let Some(hook) = self.before_close_frontier_barrier.lock().take() {
+                hook();
+            }
+            // Also wait for any covering frontier cycle to finish post-publication
+            // guard retirement and FRONTIER metadata update before returning.
+            drop(self.frontier.lock());
+            ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+            return Ok(());
+        }
         if self.segment_driver_enabled {
             ensure!(
                 self.driver_thread != Some(thread::current().id()),
@@ -401,6 +437,14 @@ impl std::ops::Deref for WalV8ParallelOwner {
 
 impl Drop for WalV8ParallelOwner {
     fn drop(&mut self) {
+        if self.worker_durability_enabled {
+            self.coordinator.close();
+            if self.coordinator.durable_ticket_end() < self.coordinator.next_ticket() {
+                self.coordinator.poison();
+                self.coordinator.wake_segment_driver_waiters();
+            }
+            return;
+        }
         if self.driver.get_mut().is_some() {
             self.coordinator.close();
             // An unfinished frame job can outlive this owner. Explicit close
@@ -651,6 +695,9 @@ thread_local! {
     static WAL_V8_TEST_SEGMENT_DRIVER_OVERRIDE: std::cell::Cell<Option<bool>> = const {
         std::cell::Cell::new(None)
     };
+    static WAL_V8_TEST_WORKER_DURABILITY_OVERRIDE: std::cell::Cell<Option<bool>> = const {
+        std::cell::Cell::new(None)
+    };
 }
 
 #[cfg(test)]
@@ -667,6 +714,33 @@ pub(crate) fn with_v8_segment_driver_for_test<T>(run: impl FnOnce() -> T) -> T {
     let _restore = Restore(previous);
 
     run()
+}
+
+#[cfg(test)]
+pub(crate) fn with_v8_worker_durability_for_test<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WAL_V8_TEST_WORKER_DURABILITY_OVERRIDE.with(|current| current.set(self.0));
+        }
+    }
+
+    let previous =
+        WAL_V8_TEST_WORKER_DURABILITY_OVERRIDE.with(|current| current.replace(Some(true)));
+    let _restore = Restore(previous);
+
+    run()
+}
+
+fn worker_durability_enabled_from_environment() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = WAL_V8_TEST_WORKER_DURABILITY_OVERRIDE.with(std::cell::Cell::get) {
+        return enabled;
+    }
+
+    std::env::var_os("TOYKV_WAL_V8_WORKER_DURABILITY")
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
 fn segment_durability_driver_enabled_from_environment() -> bool {
@@ -1210,6 +1284,7 @@ pub(crate) struct WalV8RequestedConfig {
     pub(crate) data_backend: WalV8DataBackendKind,
     pub(crate) solo_direct_serial_point: bool,
     pub(crate) segment_durability_driver_enabled: bool,
+    pub(crate) worker_durability_enabled: bool,
     #[cfg(feature = "bench")]
     progress_counters_enabled: bool,
     #[cfg(feature = "bench")]
@@ -1246,6 +1321,7 @@ impl WalV8RequestedConfig {
             data_backend: WalV8DataBackendKind::Worker,
             solo_direct_serial_point: false,
             segment_durability_driver_enabled: false,
+            worker_durability_enabled: false,
             #[cfg(feature = "bench")]
             progress_counters_enabled: false,
             #[cfg(feature = "bench")]
@@ -1404,6 +1480,7 @@ impl WalV8RequestedConfig {
         let point_direct_frame_enabled = point_direct_frame_from_environment()?;
         let segment_durability_driver_enabled =
             segment_durability_driver_enabled_from_environment();
+        let worker_durability_enabled = worker_durability_enabled_from_environment();
 
         Ok(Self {
             profile,
@@ -1416,6 +1493,7 @@ impl WalV8RequestedConfig {
             data_backend,
             solo_direct_serial_point,
             segment_durability_driver_enabled,
+            worker_durability_enabled,
             #[cfg(feature = "bench")]
             progress_counters_enabled,
             #[cfg(feature = "bench")]
@@ -1441,6 +1519,12 @@ impl WalV8RequestedConfig {
         if !(progress_mode == WalV8ProgressMode::Cursor && direct_completion_enabled) {
             self.coalesce_policy = WalV8CoalesceTargetPolicy::Disabled;
         }
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_worker_durability(mut self, enabled: bool) -> Self {
+        self.worker_durability_enabled = enabled;
         self
     }
 }
@@ -6574,8 +6658,8 @@ struct WalV8ParallelIo {
     ///    `publish_data_frames`, `register_frontier_offset`, `drain_ready_submissions_in_order`,
     ///    and `pack_and_submit_ready_frames`) must absorb this queue first. U2.2c must also
     ///    drain/rebase before any Adaptive Parallel <-> Solo mode transition.
-    pending_frontier_offsets: crossbeam_queue::SegQueue<u64>,
-    frames_ready: Condvar,
+    pending_frontier_offsets: Arc<crossbeam_queue::SegQueue<u64>>,
+    frames_ready: Arc<Condvar>,
     #[cfg(test)]
     group_join_micros: std::sync::atomic::AtomicU64,
     coordinator: WalV8ParallelCoordinator,
@@ -6629,6 +6713,14 @@ struct WalV8CoalesceOutcome {
     mixed_fallback_cycle: bool,
 }
 
+type WalV8WorkerDurabilityFactory = Box<
+    dyn FnOnce(
+        Arc<crate::wal::parallel_worker::WalSyncProgress>,
+        Arc<crossbeam_queue::SegQueue<u64>>,
+        Arc<Condvar>,
+    ) -> Box<dyn DurabilityCqeHandler<WalV8DataBuffer> + Send>,
+>;
+
 struct WalV8ParallelIoConfig {
     data_backend: WalV8DataBackendKind,
     solo_direct_serial_point: bool,
@@ -6637,6 +6729,7 @@ struct WalV8ParallelIoConfig {
     extent_preparation: Option<Arc<WalV8SlidingExtentPreparation>>,
     direct_completion_enabled: bool,
     coalesce_ready_target: WalV8CoalesceTargetPolicy,
+    worker_durability_factory: Option<WalV8WorkerDurabilityFactory>,
     #[cfg(feature = "bench")]
     data_submit_ready_order: bool,
     #[cfg(feature = "bench")]
@@ -6689,6 +6782,7 @@ impl WalV8ParallelIo {
         let extent_preparation = config.extent_preparation;
         let direct_completion_enabled = config.direct_completion_enabled;
         let coalesce_ready_target = config.coalesce_ready_target;
+        let worker_durability_factory = config.worker_durability_factory;
         #[cfg(test)]
         let worker_group_limit = config.worker_group_limit;
 
@@ -6696,6 +6790,8 @@ impl WalV8ParallelIo {
             !direct_completion_enabled || coordinator.progress_cursor_enabled(),
             "Cursor direct completion requires Cursor progress mode"
         );
+        let pending_frontier_offsets = Arc::new(crossbeam_queue::SegQueue::new());
+        let frames_ready = Arc::new(Condvar::new());
 
         let progress_tokens = coordinator.take_progress_token_receiver()?;
         let shutdown_started = Arc::new(AtomicBool::new(false));
@@ -6757,53 +6853,90 @@ impl WalV8ParallelIo {
                     let worker_file = Arc::new(worker_file);
                     let buffer_pool = Arc::new(ArrayQueue::<WalV8DataBuffer>::new(1));
                     let direct_completion_handle = coordinator.worker_completion_handle();
-                    let (mut worker, direct_completions) = if direct_completion_enabled {
-                        // Each queued group covers at least one distinct admitted ticket.
-                        // A ticket stays in flight until durability, which requires consuming
-                        // its DATA completion. Thus a drain cannot enqueue more groups than
-                        // this ticket-sized queue can hold, even before notifying the consumer.
-                        let capacity = coordinator.completion_queue_capacity();
-                        ensure!(capacity > 0, "v8 direct completion queue capacity is empty");
-                        let (sender, receiver) = crossbeam_channel::bounded(capacity);
-                        #[cfg(test)]
-                        let worker = if let Some(group_limit) = worker_group_limit {
-                            IoWorker::spawn_cursor_direct_completions_with_group_limit(
+                    let embedded_durability = worker_durability_factory.is_some();
+                    let (mut worker, direct_completions) =
+                        if let Some(factory) = worker_durability_factory {
+                            let offsets = Arc::clone(&pending_frontier_offsets);
+                            let ready_cv = Arc::clone(&frames_ready);
+                            #[cfg(test)]
+                            let worker = if let Some(group_limit) = worker_group_limit {
+                                IoWorker::spawn_embedded_durability_with_group_limit(
+                                    worker_file,
+                                    buffer_pool,
+                                    None,
+                                    submit_any_ready_ticket,
+                                    direct_completion_handle,
+                                    move |progress| factory(progress, offsets, ready_cv),
+                                    group_limit,
+                                )?
+                            } else {
+                                IoWorker::spawn_embedded_durability(
+                                    worker_file,
+                                    buffer_pool,
+                                    None,
+                                    submit_any_ready_ticket,
+                                    direct_completion_handle,
+                                    move |progress| factory(progress, offsets, ready_cv),
+                                )?
+                            };
+                            #[cfg(not(test))]
+                            let worker = IoWorker::spawn_embedded_durability(
+                                worker_file,
+                                buffer_pool,
+                                None,
+                                submit_any_ready_ticket,
+                                direct_completion_handle,
+                                move |progress| factory(progress, offsets, ready_cv),
+                            )?;
+                            coordinator.set_embedded_worker_wake(worker.wake_handle());
+                            (worker, None)
+                        } else if direct_completion_enabled {
+                            // Each queued group covers at least one distinct admitted ticket.
+                            // A ticket stays in flight until durability, which requires consuming
+                            // its DATA completion. Thus a drain cannot enqueue more groups than
+                            // this ticket-sized queue can hold, even before notifying the consumer.
+                            let capacity = coordinator.completion_queue_capacity();
+                            ensure!(capacity > 0, "v8 direct completion queue capacity is empty");
+                            let (sender, receiver) = crossbeam_channel::bounded(capacity);
+                            #[cfg(test)]
+                            let worker = if let Some(group_limit) = worker_group_limit {
+                                IoWorker::spawn_cursor_direct_completions_with_group_limit(
+                                    worker_file,
+                                    buffer_pool,
+                                    None,
+                                    submit_any_ready_ticket,
+                                    sender,
+                                    direct_completion_handle,
+                                    group_limit,
+                                )?
+                            } else {
+                                IoWorker::spawn_cursor_direct_completions(
+                                    worker_file,
+                                    buffer_pool,
+                                    None,
+                                    submit_any_ready_ticket,
+                                    sender,
+                                    direct_completion_handle,
+                                )?
+                            };
+                            #[cfg(not(test))]
+                            let worker = IoWorker::spawn_cursor_direct_completions(
                                 worker_file,
                                 buffer_pool,
                                 None,
                                 submit_any_ready_ticket,
                                 sender,
                                 direct_completion_handle,
-                                group_limit,
-                            )?
+                            )?;
+                            (worker, Some(receiver))
                         } else {
-                            IoWorker::spawn_cursor_direct_completions(
-                                worker_file,
-                                buffer_pool,
-                                None,
-                                submit_any_ready_ticket,
-                                sender,
-                                direct_completion_handle,
-                            )?
+                            let worker = if submit_any_ready_ticket {
+                                IoWorker::spawn_out_of_order(worker_file, buffer_pool, None)?
+                            } else {
+                                IoWorker::spawn(worker_file, buffer_pool, None)?
+                            };
+                            (worker, None)
                         };
-                        #[cfg(not(test))]
-                        let worker = IoWorker::spawn_cursor_direct_completions(
-                            worker_file,
-                            buffer_pool,
-                            None,
-                            submit_any_ready_ticket,
-                            sender,
-                            direct_completion_handle,
-                        )?;
-                        (worker, Some(receiver))
-                    } else {
-                        let worker = if submit_any_ready_ticket {
-                            IoWorker::spawn_out_of_order(worker_file, buffer_pool, None)?
-                        } else {
-                            IoWorker::spawn(worker_file, buffer_pool, None)?
-                        };
-                        (worker, None)
-                    };
                     let client = worker.client();
                     let progress = worker.sync_progress();
                     progress.initialize_frontiers(first_ticket);
@@ -6811,7 +6944,7 @@ impl WalV8ParallelIo {
                     // worker still contributes SQE/CQE and eventfd metrics, but its DATA
                     // submission groups are not V8 durability groups.
                     progress.suppress_commit_group_metrics();
-                    let completions = if direct_completion_enabled {
+                    let completions = if direct_completion_enabled || embedded_durability {
                         None
                     } else {
                         Some(worker.take_completions())
@@ -6947,8 +7080,8 @@ impl WalV8ParallelIo {
                 #[cfg(feature = "bench")]
                 data_submit_hol: None,
             }),
-            pending_frontier_offsets: crossbeam_queue::SegQueue::new(),
-            frames_ready: Condvar::new(),
+            pending_frontier_offsets,
+            frames_ready,
             #[cfg(test)]
             group_join_micros: std::sync::atomic::AtomicU64::new(
                 DATA_GROUP_JOIN_BUDGET.as_micros() as u64,
@@ -8568,6 +8701,8 @@ struct PendingDurabilityCycle {
     cycle_guard: WalV8FrontierCycleGuard,
     extent_credit_consumed: bool,
     #[cfg(feature = "bench")]
+    data_bytes: u64,
+    #[cfg(feature = "bench")]
     preparation_wall_ns: u64,
     #[cfg(feature = "bench")]
     preparation_cpu_ns: u64,
@@ -8704,6 +8839,10 @@ impl WalV8DurabilityStateMachine {
 
     fn is_ready_to_publish(&self) -> bool {
         matches!(self.phase, DurabilityPhase::Publishing { .. })
+    }
+
+    fn set_coordinator_retry_after(&mut self, retry_after: Instant) {
+        self.coordinator_retry_after = Some(retry_after);
     }
 
     fn durability_cycle_is_drained(&self) -> bool {
@@ -9201,6 +9340,10 @@ impl WalV8DurabilityStateMachine {
                     );
                 }
                 if completed.result == WAL_V8_FRAME_LEN as i32 {
+                    #[cfg(feature = "chaos-testing")]
+                    crate::chaos::failpoint::wal_crash_point(
+                        "wal_v8.parallel.after_frontier_write",
+                    );
                     drop(completed.buffer.take());
                     let next_token = self.alloc_token();
                     self.phase = DurabilityPhase::FsyncPending {
@@ -9248,6 +9391,8 @@ impl WalV8DurabilityStateMachine {
                     );
                 }
                 if completed.result == 0 {
+                    #[cfg(feature = "chaos-testing")]
+                    crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_fdatasync");
                     self.phase = DurabilityPhase::Publishing { cycle };
                     Ok(DurabilityNextOp::None)
                 } else if completed.result == -libc::EINTR {
@@ -9339,6 +9484,442 @@ impl Drop for WalV8DurabilityStateMachine {
         // machine only needs to poison the coordinator if dropped mid-cycle.
         if !self.durability_cycle_is_drained() {
             self.coordinator.poison();
+        }
+    }
+}
+
+fn coalesce_budget_from_last_sync(last_sync_latency: Option<Duration>) -> Duration {
+    match last_sync_latency {
+        None => Duration::ZERO,
+        Some(latency) if latency >= Duration::from_micros(100) => Duration::from_micros(400),
+        Some(_) => Duration::from_micros(100),
+    }
+}
+
+struct WalV8WorkerDurabilityConfig {
+    coordinator: WalV8ParallelCoordinator,
+    pending_frontier_offsets: Arc<crossbeam_queue::SegQueue<u64>>,
+    frames_ready: Arc<Condvar>,
+    extent_preallocator: Option<Arc<WalV8ExtentPreallocator>>,
+    #[cfg(feature = "bench")]
+    extent_preparation: Option<Arc<WalV8SlidingExtentPreparation>>,
+    progress: Arc<crate::wal::parallel_worker::WalSyncProgress>,
+    ticket_resources: Arc<Mutex<BTreeMap<u64, WalV8TicketResources>>>,
+    frontier: Arc<Mutex<WalV8ParallelFrontier>>,
+    has_reservation_owner: bool,
+    physical_header_digest: [u8; 32],
+    initial_prefix_digest: digest::WalV8Digest,
+    max_file_size: u64,
+    coalesce_policy: WalV8CoalesceTargetPolicy,
+    #[cfg(test)]
+    after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
+}
+
+fn try_check_extent_prepared_and_consume_credit_with(
+    extent_preallocator: &Option<Arc<WalV8ExtentPreallocator>>,
+    #[cfg(feature = "bench")] extent_preparation: &Option<Arc<WalV8SlidingExtentPreparation>>,
+    start: u64,
+    required_end: u64,
+) -> Result<ExtentReadiness> {
+    #[cfg(feature = "bench")]
+    if let Some(preparation) = extent_preparation {
+        match preparation.try_check_prepared_through(required_end)? {
+            ExtentReadiness::Ready => {}
+            other => return Ok(other),
+        }
+    }
+
+    if let Some(preallocator) = extent_preallocator {
+        return preallocator.try_check_prepared_and_consume_credit(start, required_end);
+    }
+
+    Ok(ExtentReadiness::Ready)
+}
+
+fn prepare_extent_fallback_with(
+    extent_preallocator: &Option<Arc<WalV8ExtentPreallocator>>,
+    #[cfg(feature = "bench")] extent_preparation: &Option<Arc<WalV8SlidingExtentPreparation>>,
+    start: u64,
+    required_end: u64,
+) -> Result<()> {
+    if let Some(preallocator) = extent_preallocator {
+        preallocator.ensure_prepared_through(required_end)?;
+        preallocator.consume_source_credit(start, required_end)?;
+    }
+    #[cfg(feature = "bench")]
+    if let Some(preparation) = extent_preparation {
+        preparation.ensure_prepared_through(required_end)?;
+    }
+    Ok(())
+}
+
+fn map_durability_terminal(
+    terminal: DurabilityTerminal<WalV8DataBuffer>,
+) -> DurabilityTerminal<DirectBuf> {
+    match terminal {
+        DurabilityTerminal::Completed(completed) => {
+            DurabilityTerminal::Completed(CompletedDurabilityOp {
+                kind: completed.kind,
+                token: completed.token,
+                result: completed.result,
+                write_len: completed.write_len,
+                buffer: completed.buffer.map(|buf| buf.0),
+            })
+        }
+        DurabilityTerminal::Cancelled { kind, token } => {
+            DurabilityTerminal::Cancelled { kind, token }
+        }
+    }
+}
+
+fn map_durability_next_op(
+    next_op: DurabilityNextOp<DirectBuf>,
+) -> DurabilityNextOp<WalV8DataBuffer> {
+    match next_op {
+        DurabilityNextOp::None => DurabilityNextOp::None,
+        DurabilityNextOp::EnqueueFrontierWrite {
+            token,
+            file_offset,
+            buffer,
+        } => DurabilityNextOp::EnqueueFrontierWrite {
+            token,
+            file_offset,
+            buffer: WalV8DataBuffer(buffer),
+        },
+        DurabilityNextOp::EnqueueFsync { token } => DurabilityNextOp::EnqueueFsync { token },
+    }
+}
+
+/// Worker-embedded V8 durability handler (RFC 033 U2.2c): receives DATA group
+/// completions directly inside `IoWorker`, applies them non-blockingly, drives
+/// `WalV8DurabilityStateMachine` through `FRONTIER` write and `Fsync`, and
+/// publishes the durable prefix + wakes sync/async waiters.
+struct WalV8WorkerDurabilityHandler {
+    state_machine: WalV8DurabilityStateMachine,
+    pending_data_completions: Vec<std::ops::Range<u64>>,
+    pending_frontier_offsets: Arc<crossbeam_queue::SegQueue<u64>>,
+    frames_ready: Arc<Condvar>,
+    extent_preallocator: Option<Arc<WalV8ExtentPreallocator>>,
+    #[cfg(feature = "bench")]
+    extent_preparation: Option<Arc<WalV8SlidingExtentPreparation>>,
+    progress: Arc<crate::wal::parallel_worker::WalSyncProgress>,
+    ticket_resources: Arc<Mutex<BTreeMap<u64, WalV8TicketResources>>>,
+    frontier: Arc<Mutex<WalV8ParallelFrontier>>,
+    has_reservation_owner: bool,
+    physical_header_digest: [u8; 32],
+    initial_prefix_digest: digest::WalV8Digest,
+    max_file_size: u64,
+    fsync_started: Option<Instant>,
+    last_sync_latency: Option<Duration>,
+    #[cfg(feature = "bench")]
+    frontier_write_started: Option<Instant>,
+    #[cfg(feature = "bench")]
+    frontier_write_ns: u64,
+    coalesce_policy: WalV8CoalesceTargetPolicy,
+    #[cfg(test)]
+    after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    data_completion_deferred_count: usize,
+}
+
+impl WalV8WorkerDurabilityHandler {
+    fn new(config: WalV8WorkerDurabilityConfig) -> Self {
+        Self {
+            state_machine: WalV8DurabilityStateMachine::new(config.coordinator),
+            pending_data_completions: Vec::new(),
+            pending_frontier_offsets: config.pending_frontier_offsets,
+            frames_ready: config.frames_ready,
+            extent_preallocator: config.extent_preallocator,
+            #[cfg(feature = "bench")]
+            extent_preparation: config.extent_preparation,
+            progress: config.progress,
+            ticket_resources: config.ticket_resources,
+            frontier: config.frontier,
+            has_reservation_owner: config.has_reservation_owner,
+            physical_header_digest: config.physical_header_digest,
+            initial_prefix_digest: config.initial_prefix_digest,
+            max_file_size: config.max_file_size,
+            fsync_started: None,
+            last_sync_latency: None,
+            #[cfg(feature = "bench")]
+            frontier_write_started: None,
+            #[cfg(feature = "bench")]
+            frontier_write_ns: 0,
+            coalesce_policy: config.coalesce_policy,
+            #[cfg(test)]
+            after_publish_before_frontier_update_hook: config
+                .after_publish_before_frontier_update_hook,
+            #[cfg(test)]
+            on_data_completion_deferred_hook: config.on_data_completion_deferred_hook,
+            #[cfg(test)]
+            data_completion_deferred_count: 0,
+        }
+    }
+
+    fn poison_and_wake(&mut self) {
+        self.state_machine.poison();
+        self.pending_data_completions.clear();
+        self.state_machine.coordinator.wake_segment_driver_waiters();
+    }
+
+    fn try_flush_pending_data_completions(&mut self, now: Instant) -> Result<()> {
+        if self.pending_data_completions.is_empty() {
+            return Ok(());
+        }
+        match self
+            .state_machine
+            .coordinator
+            .try_apply_worker_data_groups(&self.pending_data_completions)
+        {
+            Ok(Some(_snapshot)) => {
+                self.pending_data_completions.clear();
+                Ok(())
+            }
+            Ok(None) => {
+                #[cfg(test)]
+                {
+                    self.data_completion_deferred_count += 1;
+                    if let Some(hook) = self.on_data_completion_deferred_hook.lock().take() {
+                        hook();
+                    }
+                }
+                self.state_machine
+                    .set_coordinator_retry_after(now + Duration::from_micros(200));
+                Ok(())
+            }
+            Err(error) => {
+                self.poison_and_wake();
+                Err(error)
+            }
+        }
+    }
+
+    fn finish_publish(&mut self) -> Result<()> {
+        let coordinator = self.state_machine.coordinator.clone();
+        let has_reservation_owner = self.has_reservation_owner;
+        let ticket_resources = Arc::clone(&self.ticket_resources);
+        let progress = Arc::clone(&self.progress);
+        let frontier = Arc::clone(&self.frontier);
+        #[cfg(test)]
+        let after_publish_hook = Arc::clone(&self.after_publish_before_frontier_update_hook);
+        let sync_latency = self.fsync_started.take().map(|started| started.elapsed());
+        if let Some(latency) = sync_latency {
+            self.last_sync_latency = Some(latency);
+        }
+        #[cfg(feature = "bench")]
+        let frontier_write_ns = std::mem::take(&mut self.frontier_write_ns);
+        let result = self.state_machine.finish_publish(|mut cycle| {
+            // Hold `frontier.lock()` across the entire publication cycle so
+            // `sync()` / `close_segment_driver()` barriers and readers never
+            // observe an advanced `durable_ticket_end` paired with a stale FRONTIER.
+            let mut previous = frontier.lock();
+            let _ = WalV8ParallelWriter::retire_frontier_resources_from(
+                has_reservation_owner,
+                &ticket_resources,
+                cycle.first_ticket,
+                cycle.ticket_end,
+                false,
+                #[cfg(feature = "bench")]
+                None,
+            )?;
+            coordinator.publish_durable_frontier(cycle.reservation)?;
+            progress.mark_durable(cycle.ticket_end);
+            #[cfg(feature = "chaos-testing")]
+            crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_durable_publish");
+            #[cfg(test)]
+            if let Some(hook) = after_publish_hook.lock().take() {
+                hook();
+            }
+            let _ = WalV8ParallelWriter::retire_frontier_guards_from(
+                &coordinator,
+                &ticket_resources,
+                cycle.first_ticket,
+                cycle.ticket_end,
+                false,
+            )?;
+            previous.frontier = cycle.frontier;
+            previous.offset = cycle.reservation.frame_offset;
+            previous.digest = cycle.frontier_digest;
+            if let Some(latency) = sync_latency {
+                previous.last_sync_latency = Some(latency);
+            }
+            cycle.cycle_guard.complete();
+            #[cfg(feature = "bench")]
+            if let Some(profile) = progress.profile() {
+                let groups = cycle.ticket_end.saturating_sub(cycle.first_ticket);
+                profile.record_wal_commit_group(groups, cycle.data_bytes);
+                profile.record_wal_frontier_write(WAL_V8_FRAME_LEN as u64, frontier_write_ns);
+                profile.record_wal_sync(groups);
+                if let Some(latency) = sync_latency {
+                    profile
+                        .record_wal_fdatasync_ns(latency.as_nanos().min(u64::MAX as u128) as u64);
+                }
+            }
+            drop(previous);
+            coordinator.wake_segment_driver_waiters();
+            Ok(())
+        });
+        if result.is_err() {
+            self.poison_and_wake();
+        }
+        result
+    }
+}
+
+impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
+    fn on_durability_terminal(
+        &mut self,
+        terminal: DurabilityTerminal<WalV8DataBuffer>,
+    ) -> Result<DurabilityNextOp<WalV8DataBuffer>> {
+        let next_op = match self
+            .state_machine
+            .on_terminal(map_durability_terminal(terminal))
+        {
+            Ok(op) => op,
+            Err(error) => {
+                self.poison_and_wake();
+                return Err(error);
+            }
+        };
+        if self.state_machine.is_ready_to_publish() {
+            self.finish_publish()?;
+        }
+        if matches!(next_op, DurabilityNextOp::EnqueueFsync { .. }) {
+            #[cfg(feature = "bench")]
+            if let Some(started) = self.frontier_write_started.take() {
+                self.frontier_write_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            }
+            if self.fsync_started.is_none() {
+                self.fsync_started = Some(Instant::now());
+            }
+        }
+        Ok(map_durability_next_op(next_op))
+    }
+
+    fn on_durability_enqueue_failed(&mut self, kind: DurabilitySqeKind, token: u64) {
+        self.state_machine.on_enqueue_failed(kind, token);
+        self.pending_data_completions.clear();
+        self.state_machine.coordinator.wake_segment_driver_waiters();
+    }
+
+    fn on_data_group_finished(&mut self, result: &GroupWriteResult) -> Result<()> {
+        if let Some(error) = &result.error {
+            self.poison_and_wake();
+            anyhow::bail!("WAL DATA worker reported terminal failure: {error}");
+        }
+        if self.state_machine.is_poisoned() || self.state_machine.coordinator.is_poisoned() {
+            self.poison_and_wake();
+            return Ok(());
+        }
+        self.pending_data_completions.push(result.tickets.clone());
+        Ok(())
+    }
+
+    fn poll_durability(&mut self, now: Instant) -> Result<DurabilityNextOp<WalV8DataBuffer>> {
+        if self.state_machine.coordinator.is_poisoned() {
+            self.poison_and_wake();
+            return Ok(DurabilityNextOp::None);
+        }
+        self.try_flush_pending_data_completions(now)?;
+        if self.state_machine.is_ready_to_publish() {
+            self.finish_publish()?;
+        }
+        let coordinator = self.state_machine.coordinator.clone();
+        let pending_frontier_offsets = &self.pending_frontier_offsets;
+        let frames_ready = &self.frames_ready;
+        let extent_preallocator = &self.extent_preallocator;
+        #[cfg(feature = "bench")]
+        let extent_preparation = &self.extent_preparation;
+        let frontier = &self.frontier;
+        let physical_header_digest = self.physical_header_digest;
+        let initial_prefix_digest = self.initial_prefix_digest;
+        let max_file_size = self.max_file_size;
+        let coalesce_budget = coalesce_budget_from_last_sync(self.last_sync_latency);
+        let result = self.state_machine.poll_schedule(
+            now,
+            coalesce_budget,
+            self.coalesce_policy,
+            |first_ticket, ready, now| {
+                let previous = frontier.lock();
+                prepare_durability_cycle_nonblocking_with(
+                    &coordinator,
+                    pending_frontier_offsets,
+                    frames_ready,
+                    extent_preallocator,
+                    #[cfg(feature = "bench")]
+                    extent_preparation,
+                    physical_header_digest,
+                    initial_prefix_digest,
+                    max_file_size,
+                    &previous,
+                    first_ticket,
+                    ready,
+                    false,
+                    now,
+                )
+            },
+            |frame_offset, required_end| {
+                try_check_extent_prepared_and_consume_credit_with(
+                    extent_preallocator,
+                    #[cfg(feature = "bench")]
+                    extent_preparation,
+                    frame_offset,
+                    required_end,
+                )
+            },
+            |frame_offset, required_end| {
+                prepare_extent_fallback_with(
+                    extent_preallocator,
+                    #[cfg(feature = "bench")]
+                    extent_preparation,
+                    frame_offset,
+                    required_end,
+                )
+            },
+        );
+        match result {
+            Ok(next_op) => {
+                if self.state_machine.is_poisoned() {
+                    self.state_machine.coordinator.wake_segment_driver_waiters();
+                }
+                #[cfg(feature = "bench")]
+                if matches!(next_op, DurabilityNextOp::EnqueueFrontierWrite { .. }) {
+                    self.frontier_write_started = Some(Instant::now());
+                    self.frontier_write_ns = 0;
+                }
+                Ok(map_durability_next_op(next_op))
+            }
+            Err(error) => {
+                self.poison_and_wake();
+                Err(error)
+            }
+        }
+    }
+
+    fn next_durability_deadline(&self) -> Option<Instant> {
+        self.state_machine.next_durability_deadline()
+    }
+
+    fn durability_is_idle(&self) -> bool {
+        self.pending_data_completions.is_empty() && self.state_machine.durability_is_idle()
+    }
+
+    fn is_durability_poisoned(&self) -> bool {
+        self.state_machine.is_poisoned()
+    }
+}
+
+impl Drop for WalV8WorkerDurabilityHandler {
+    fn drop(&mut self) {
+        if !self.state_machine.durability_cycle_is_drained()
+            || !self.pending_data_completions.is_empty()
+            || self.state_machine.coordinator.is_poisoned()
+        {
+            self.poison_and_wake();
         }
     }
 }
@@ -10071,6 +10652,50 @@ impl WalV8LeaderWriter {
         }
         #[cfg(feature = "bench")]
         let mut io_diagnostics = self.io_diagnostics;
+        let worker_durability_enabled = requested.worker_durability_enabled;
+        if worker_durability_enabled {
+            ensure!(
+                !requested.segment_durability_driver_enabled,
+                "v8 embedded worker durability cannot be enabled together with segment_durability_driver_enabled"
+            );
+            ensure!(
+                effective_config.data_backend == WalV8DataBackendKind::Worker,
+                "v8 embedded worker durability requires the Worker DATA backend"
+            );
+            ensure!(
+                effective_config.direct_completion_enabled
+                    && self.coordinator.progress_ring_enabled(),
+                "v8 embedded worker durability requires Cursor progress mode and direct completion"
+            );
+            ensure!(
+                requested.frontier_mode == WalV8FrontierWriteMode::Direct,
+                "v8 embedded worker durability requires Direct FRONTIER mode"
+            );
+            let extent_policy_ok = match effective_config.extent_policy {
+                WalV8ExtentPreparationPolicy::Disabled => true,
+                WalV8ExtentPreparationPolicy::Lookahead
+                | WalV8ExtentPreparationPolicy::PointOnlyLookahead => {
+                    #[cfg(feature = "bench")]
+                    {
+                        self.reservation_owner.is_some()
+                    }
+                    #[cfg(not(feature = "bench"))]
+                    {
+                        true
+                    }
+                }
+                #[cfg(feature = "bench")]
+                WalV8ExtentPreparationPolicy::SlidingInitialize => true,
+                WalV8ExtentPreparationPolicy::FallocateOnly => false,
+                #[cfg(feature = "bench")]
+                WalV8ExtentPreparationPolicy::OneShotFallocate
+                | WalV8ExtentPreparationPolicy::OneShotInitialize => false,
+            };
+            ensure!(
+                extent_policy_ok,
+                "v8 embedded worker durability requires non-blocking extent preparation"
+            );
+        }
         let coalesce_ready_target = effective_config.coalesce_policy;
         let point_buffer_preallocation_enabled =
             effective_config.point_buffer_preallocation_enabled;
@@ -10230,6 +10855,66 @@ impl WalV8LeaderWriter {
             io_diagnostics.frontier = WalIoHandleMetadata::from_file(&frontier_file)?;
         }
         let initial_ticket = self.coordinator.next_ticket();
+        let frontier = Arc::new(Mutex::new(WalV8ParallelFrontier {
+            frontier: self.frontier,
+            offset: self.frontier_offset,
+            digest: self.frontier_digest,
+            last_sync_latency: None,
+        }));
+        let ticket_resources = Arc::new(Mutex::new(BTreeMap::new()));
+        #[cfg(test)]
+        let after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook> =
+            Arc::new(Mutex::new(None));
+        #[cfg(test)]
+        let on_data_completion_deferred_hook: Arc<WalV8DriverTestHook> = Arc::new(Mutex::new(None));
+        let worker_durability_factory: Option<WalV8WorkerDurabilityFactory> =
+            if worker_durability_enabled {
+                self.coordinator.enable_segment_driver();
+                let coordinator_for_handler = self.coordinator.clone();
+                let extent_preallocator_for_handler = extent_preallocator.clone();
+                #[cfg(feature = "bench")]
+                let extent_preparation_for_handler = _extent_preparation.clone();
+                let ticket_resources_for_handler = Arc::clone(&ticket_resources);
+                let frontier_for_handler = Arc::clone(&frontier);
+                let has_reservation_owner = self.reservation_owner.is_some();
+                let physical_header_digest = self.physical_header_digest;
+                let initial_prefix_digest = self.initial_prefix_digest;
+                let max_file_size = self.max_file_size;
+                #[cfg(test)]
+                let after_publish_hook_for_handler =
+                    Arc::clone(&after_publish_before_frontier_update_hook);
+                #[cfg(test)]
+                let on_deferred_hook_for_handler = Arc::clone(&on_data_completion_deferred_hook);
+                Some(Box::new(
+                    move |progress, pending_frontier_offsets, frames_ready| {
+                        Box::new(WalV8WorkerDurabilityHandler::new(
+                            WalV8WorkerDurabilityConfig {
+                                coordinator: coordinator_for_handler,
+                                pending_frontier_offsets,
+                                frames_ready,
+                                extent_preallocator: extent_preallocator_for_handler,
+                                #[cfg(feature = "bench")]
+                                extent_preparation: extent_preparation_for_handler,
+                                progress,
+                                ticket_resources: ticket_resources_for_handler,
+                                frontier: frontier_for_handler,
+                                has_reservation_owner,
+                                physical_header_digest,
+                                initial_prefix_digest,
+                                max_file_size,
+                                coalesce_policy: coalesce_ready_target,
+                                #[cfg(test)]
+                                after_publish_before_frontier_update_hook:
+                                    after_publish_hook_for_handler,
+                                #[cfg(test)]
+                                on_data_completion_deferred_hook: on_deferred_hook_for_handler,
+                            },
+                        ))
+                    },
+                ))
+            } else {
+                None
+            };
         let io = WalV8ParallelIo::spawn(
             worker_file,
             self.coordinator.clone(),
@@ -10243,6 +10928,7 @@ impl WalV8LeaderWriter {
                 extent_preparation: _extent_preparation,
                 direct_completion_enabled: effective_config.direct_completion_enabled,
                 coalesce_ready_target,
+                worker_durability_factory,
                 #[cfg(feature = "bench")]
                 data_submit_ready_order: effective_config.data_submit_ready_order,
                 #[cfg(feature = "bench")]
@@ -10258,11 +10944,20 @@ impl WalV8LeaderWriter {
 
         Ok(WalV8ParallelWriter {
             segment_driver_enabled: false,
+            worker_durability_enabled,
             requested_segment_driver_enabled: requested.segment_durability_driver_enabled,
             #[cfg(test)]
             before_driver_progress_wait: Mutex::new(None),
             #[cfg(test)]
             before_driver_sync: Mutex::new(None),
+            #[cfg(test)]
+            before_sync_frontier_barrier: Mutex::new(None),
+            #[cfg(test)]
+            before_close_frontier_barrier: Mutex::new(None),
+            #[cfg(test)]
+            after_publish_before_frontier_update_hook,
+            #[cfg(test)]
+            on_data_completion_deferred_hook,
             frontier_file,
             sync_file: self.sync_file,
             header: self.header,
@@ -10271,13 +10966,8 @@ impl WalV8LeaderWriter {
             coordinator: self.coordinator,
             io,
             reservation_owner: self.reservation_owner,
-            frontier: Mutex::new(WalV8ParallelFrontier {
-                frontier: self.frontier,
-                offset: self.frontier_offset,
-                digest: self.frontier_digest,
-                last_sync_latency: None,
-            }),
-            ticket_resources: Arc::new(Mutex::new(BTreeMap::new())),
+            frontier,
+            ticket_resources,
             max_file_size: self.max_file_size,
             installed_dev: self.installed_dev,
             installed_ino: self.installed_ino,
@@ -11619,7 +12309,7 @@ impl WalV8ParallelWriter {
         let ticket_end = ticket
             .checked_add(1)
             .context("v8 Parallel durable ticket end overflows")?;
-        if self.segment_driver_enabled {
+        if self.segment_driver_enabled || self.worker_durability_enabled {
             return self.coordinator.wait_durable_without_driving(ticket_end);
         }
         self.drive_admitted_ticket_end(ticket_end, durability_context)
@@ -12165,7 +12855,134 @@ impl WalV8ParallelWriter {
             }
         }
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn prepare_durability_cycle_nonblocking_with(
+    coordinator: &WalV8ParallelCoordinator,
+    pending_frontier_offsets: &crossbeam_queue::SegQueue<u64>,
+    frames_ready: &Condvar,
+    extent_preallocator: &Option<Arc<WalV8ExtentPreallocator>>,
+    #[cfg(feature = "bench")] extent_preparation: &Option<Arc<WalV8SlidingExtentPreparation>>,
+    physical_header_digest: [u8; 32],
+    initial_prefix_digest: digest::WalV8Digest,
+    max_file_size: u64,
+    previous: &WalV8ParallelFrontier,
+    first_ticket: u64,
+    ready: &WalV8ReadyPrefix,
+    is_solo: bool,
+    now: Instant,
+) -> Result<NonblockingPrepareOutcome> {
+    let frontier_ticket_end = first_ticket
+        .checked_add(u64::try_from(ready.len())?)
+        .context("v8 Parallel frontier ticket end overflows")?;
+    let last = ready
+        .tail()
+        .context("v8 Parallel ready prefix unexpectedly empty")?;
+    let last_data_end = last
+        .first_data_offset
+        .checked_add(u64::try_from(last.frame_buffer_bytes)?)
+        .context("v8 Parallel durable DATA end overflows")?;
+    let previous_frontier_end = previous
+        .offset
+        .checked_add(FRAME_LEN_U64)
+        .context("v8 previous FRONTIER end overflows")?;
+    let Some(reservation) =
+        coordinator.try_reserve_frontier_with(frontier_ticket_end, |reservation| {
+            ensure!(
+                reservation.frame_offset.is_multiple_of(FRAME_LEN_U64),
+                "v8 FRONTIER worker offset is not frame aligned"
+            );
+            pending_frontier_offsets.push(reservation.frame_offset);
+            frames_ready.notify_all();
+            Ok(())
+        })?
+    else {
+        return Ok(NonblockingPrepareOutcome::CoordinatorBusy);
+    };
+    let cycle_guard = WalV8FrontierCycleGuard::new(coordinator);
+    let durable_end = last_data_end.max(previous_frontier_end);
+    ensure!(
+        previous_frontier_end <= durable_end
+            && durable_end <= reservation.frame_offset
+            && reservation.frame_offset + FRAME_LEN_U64 <= max_file_size,
+        "v8 Parallel FRONTIER physical boundaries are invalid"
+    );
+    let frontier_end = reservation
+        .frame_offset
+        .checked_add(FRAME_LEN_U64)
+        .context("v8 Parallel FRONTIER extent end overflows")?;
+    if is_solo
+        && last.frame_buffer_bytes == WAL_V8_FRAME_LEN
+        && let Some(preallocator) = extent_preallocator
+    {
+        preallocator.register_solo_point_frontier(reservation.frame_offset, frontier_end)?;
+    }
+    let extent_readiness = try_check_extent_prepared_and_consume_credit_with(
+        extent_preallocator,
+        #[cfg(feature = "bench")]
+        extent_preparation,
+        reservation.frame_offset,
+        frontier_end,
+    )?;
+    let extent_credit_consumed = extent_readiness == ExtentReadiness::Ready;
+    let frontier = WalV8Frontier {
+        generation: previous
+            .frontier
+            .generation
+            .checked_add(1)
+            .context("v8 FRONTIER generation overflows")?,
+        ticket_end: frontier_ticket_end,
+        durable_end,
+        last_commit_ts: last.commit_ts,
+        prefix_digest: reservation.prefix_digest,
+        previous_frontier_offset: previous.offset,
+        previous_frontier_digest: previous.digest,
+    };
+    let frontier_frame = encode_frontier_successor(
+        frontier,
+        previous.frontier,
+        previous.offset,
+        &previous.digest,
+        reservation.frame_offset,
+        physical_header_digest,
+        initial_prefix_digest,
+    )?;
+    let frontier_digest = frame_record_digest(&frontier_frame)?;
+    let mut frontier_buffer = DirectBuf::new(WAL_V8_FRAME_LEN);
+    frontier_buffer.as_mut_slice()[..WAL_V8_FRAME_LEN].copy_from_slice(&frontier_frame);
+    frontier_buffer.set_len(WAL_V8_FRAME_LEN);
+    let cycle = PendingDurabilityCycle {
+        reservation,
+        first_ticket,
+        ticket_end: frontier_ticket_end,
+        frontier,
+        frontier_buffer: Some(frontier_buffer),
+        frontier_digest,
+        cycle_guard,
+        extent_credit_consumed,
+        #[cfg(feature = "bench")]
+        data_bytes: ready.data_bytes(),
+        #[cfg(feature = "bench")]
+        preparation_wall_ns: 0,
+        #[cfg(feature = "bench")]
+        preparation_cpu_ns: 0,
+    };
+    match extent_readiness {
+        ExtentReadiness::Ready => Ok(NonblockingPrepareOutcome::Prepared(cycle)),
+        ExtentReadiness::BackgroundPending => Ok(NonblockingPrepareOutcome::ExtentPending {
+            cycle,
+            required_end: frontier_end,
+            retry_after: now + Duration::from_micros(200),
+        }),
+        ExtentReadiness::NeedsPreparation => Ok(NonblockingPrepareOutcome::NeedsPreparation {
+            cycle,
+            required_end: frontier_end,
+        }),
+    }
+}
+
+impl WalV8ParallelWriter {
     #[allow(dead_code)]
     fn prepare_durability_cycle_nonblocking(
         &self,
@@ -12175,103 +12992,22 @@ impl WalV8ParallelWriter {
         is_solo: bool,
         now: Instant,
     ) -> Result<NonblockingPrepareOutcome> {
-        let frontier_ticket_end = first_ticket
-            .checked_add(u64::try_from(ready.len())?)
-            .context("v8 Parallel frontier ticket end overflows")?;
-        let last = ready
-            .tail()
-            .context("v8 Parallel ready prefix unexpectedly empty")?;
-        let last_data_end = last
-            .first_data_offset
-            .checked_add(u64::try_from(last.frame_buffer_bytes)?)
-            .context("v8 Parallel durable DATA end overflows")?;
-        let previous_frontier_end = previous
-            .offset
-            .checked_add(FRAME_LEN_U64)
-            .context("v8 previous FRONTIER end overflows")?;
-        let Some(reservation) =
-            self.coordinator
-                .try_reserve_frontier_with(frontier_ticket_end, |reservation| {
-                    self.io
-                        .register_frontier_offset_nonblocking(reservation.frame_offset)
-                })?
-        else {
-            return Ok(NonblockingPrepareOutcome::CoordinatorBusy);
-        };
-        let cycle_guard = WalV8FrontierCycleGuard::new(&self.coordinator);
-        let durable_end = last_data_end.max(previous_frontier_end);
-        ensure!(
-            previous_frontier_end <= durable_end
-                && durable_end <= reservation.frame_offset
-                && reservation.frame_offset + FRAME_LEN_U64 <= self.max_file_size,
-            "v8 Parallel FRONTIER physical boundaries are invalid"
-        );
-        let frontier_end = reservation
-            .frame_offset
-            .checked_add(FRAME_LEN_U64)
-            .context("v8 Parallel FRONTIER extent end overflows")?;
-        if is_solo
-            && last.frame_buffer_bytes == WAL_V8_FRAME_LEN
-            && let Some(preallocator) = &self.io.extent_preallocator
-        {
-            preallocator.register_solo_point_frontier(reservation.frame_offset, frontier_end)?;
-        }
-        let extent_readiness = self
-            .io
-            .try_check_extent_prepared_and_consume_credit(reservation.frame_offset, frontier_end)?;
-        let extent_credit_consumed = extent_readiness == ExtentReadiness::Ready;
-        let frontier = WalV8Frontier {
-            generation: previous
-                .frontier
-                .generation
-                .checked_add(1)
-                .context("v8 FRONTIER generation overflows")?,
-            ticket_end: frontier_ticket_end,
-            durable_end,
-            last_commit_ts: last.commit_ts,
-            prefix_digest: reservation.prefix_digest,
-            previous_frontier_offset: previous.offset,
-            previous_frontier_digest: previous.digest,
-        };
-        let frontier_frame = encode_frontier_successor(
-            frontier,
-            previous.frontier,
-            previous.offset,
-            &previous.digest,
-            reservation.frame_offset,
+        prepare_durability_cycle_nonblocking_with(
+            &self.coordinator,
+            &self.io.pending_frontier_offsets,
+            &self.io.frames_ready,
+            &self.io.extent_preallocator,
+            #[cfg(feature = "bench")]
+            &self.io.extent_preparation,
             self.physical_header_digest,
             self.initial_prefix_digest,
-        )?;
-        let frontier_digest = frame_record_digest(&frontier_frame)?;
-        let mut frontier_buffer = DirectBuf::new(WAL_V8_FRAME_LEN);
-        frontier_buffer.as_mut_slice()[..WAL_V8_FRAME_LEN].copy_from_slice(&frontier_frame);
-        frontier_buffer.set_len(WAL_V8_FRAME_LEN);
-        let cycle = PendingDurabilityCycle {
-            reservation,
+            self.max_file_size,
+            previous,
             first_ticket,
-            ticket_end: frontier_ticket_end,
-            frontier,
-            frontier_buffer: Some(frontier_buffer),
-            frontier_digest,
-            cycle_guard,
-            extent_credit_consumed,
-            #[cfg(feature = "bench")]
-            preparation_wall_ns: 0,
-            #[cfg(feature = "bench")]
-            preparation_cpu_ns: 0,
-        };
-        match extent_readiness {
-            ExtentReadiness::Ready => Ok(NonblockingPrepareOutcome::Prepared(cycle)),
-            ExtentReadiness::BackgroundPending => Ok(NonblockingPrepareOutcome::ExtentPending {
-                cycle,
-                required_end: frontier_end,
-                retry_after: now + Duration::from_micros(200),
-            }),
-            ExtentReadiness::NeedsPreparation => Ok(NonblockingPrepareOutcome::NeedsPreparation {
-                cycle,
-                required_end: frontier_end,
-            }),
-        }
+            ready,
+            is_solo,
+            now,
+        )
     }
 
     fn prepare_durability_cycle(
@@ -12369,6 +13105,8 @@ impl WalV8ParallelWriter {
             frontier_digest,
             cycle_guard,
             extent_credit_consumed: true,
+            #[cfg(feature = "bench")]
+            data_bytes: ready.data_bytes(),
             #[cfg(feature = "bench")]
             preparation_wall_ns,
             #[cfg(feature = "bench")]
@@ -12730,13 +13468,32 @@ impl WalV8ParallelWriter {
         ticket_end: u64,
         sample: bool,
     ) -> Result<WalV8RetirementObservation> {
+        Self::retire_frontier_resources_from(
+            self.reservation_owner.is_some(),
+            &self.ticket_resources,
+            first_ticket,
+            ticket_end,
+            sample,
+            #[cfg(feature = "bench")]
+            self.profile.load_full().as_deref(),
+        )
+    }
+
+    fn retire_frontier_resources_from(
+        has_reservation_owner: bool,
+        ticket_resources: &Mutex<BTreeMap<u64, WalV8TicketResources>>,
+        first_ticket: u64,
+        ticket_end: u64,
+        sample: bool,
+        #[cfg(feature = "bench")] profile: Option<&crate::mem_table::WriteProfile>,
+    ) -> Result<WalV8RetirementObservation> {
         #[cfg(not(feature = "bench"))]
         let _ = sample;
         #[cfg(feature = "bench")]
         let started = sample.then(Instant::now);
         #[cfg(feature = "bench")]
         let cpu_started = sample.then(digest::thread_cpu_time_ns);
-        if self.reservation_owner.is_none() {
+        if !has_reservation_owner {
             return Ok(WalV8RetirementObservation::default());
         }
         let expected_u64 = ticket_end
@@ -12750,7 +13507,7 @@ impl WalV8ParallelWriter {
         let lock_wait_started = sample.then(Instant::now);
         #[cfg(feature = "bench")]
         let lock_wait_cpu_started = sample.then(digest::thread_cpu_time_ns);
-        let mut resources = self.ticket_resources.lock();
+        let mut resources = ticket_resources.lock();
         #[cfg(feature = "bench")]
         let lock_wait_wall_ns = lock_wait_started
             .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
@@ -12820,7 +13577,7 @@ impl WalV8ParallelWriter {
         let remove_cpu_ns = 0u64;
         #[cfg(feature = "bench")]
         if (fast_path_count > 0 || pinned_fallback_count > 0)
-            && let Some(profile) = self.profile.load_full()
+            && let Some(profile) = profile
         {
             profile.record_wal_v8_retire_durable_counts(fast_path_count, pinned_fallback_count);
         }
@@ -12866,6 +13623,22 @@ impl WalV8ParallelWriter {
         ticket_end: u64,
         sample: bool,
     ) -> Result<WalV8RetirementObservation> {
+        Self::retire_frontier_guards_from(
+            &self.coordinator,
+            &self.ticket_resources,
+            first_ticket,
+            ticket_end,
+            sample,
+        )
+    }
+
+    fn retire_frontier_guards_from(
+        coordinator: &WalV8ParallelCoordinator,
+        ticket_resources: &Mutex<BTreeMap<u64, WalV8TicketResources>>,
+        first_ticket: u64,
+        ticket_end: u64,
+        sample: bool,
+    ) -> Result<WalV8RetirementObservation> {
         #[cfg(not(feature = "bench"))]
         let _ = sample;
         #[cfg(feature = "bench")]
@@ -12875,12 +13648,12 @@ impl WalV8ParallelWriter {
         // The prefix was just published by this durability driver. Preserve
         // the guards' fail-safe behavior with one coordinator lock instead of
         // reacquiring it once for every covered ticket.
-        let prefix_check = self.coordinator.poison_ticket_prefix_if_pending(ticket_end);
+        let prefix_check = coordinator.poison_ticket_prefix_if_pending(ticket_end);
         #[cfg(feature = "bench")]
         let lock_wait_started = sample.then(Instant::now);
         #[cfg(feature = "bench")]
         let lock_wait_cpu_started = sample.then(digest::thread_cpu_time_ns);
-        let mut guards = self.ticket_resources.lock();
+        let mut guards = ticket_resources.lock();
         #[cfg(feature = "bench")]
         let lock_wait_wall_ns = lock_wait_started
             .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
@@ -12959,8 +13732,12 @@ impl WalV8ParallelWriter {
     pub(crate) fn sync(&self) -> Result<()> {
         ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
         let ticket_end = self.coordinator.next_ticket();
-        if self.segment_driver_enabled {
+        if self.segment_driver_enabled || self.worker_durability_enabled {
             self.coordinator.wait_durable_without_driving(ticket_end)?;
+            #[cfg(test)]
+            if let Some(hook) = self.before_sync_frontier_barrier.lock().take() {
+                hook();
+            }
             // Whole-WAL barriers also wait for the covering frontier cycle
             // to finish post-publication retirement.
             drop(self.frontier.lock());
@@ -12981,16 +13758,21 @@ impl WalV8ParallelWriter {
         self.segment_driver_enabled
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn worker_durability_enabled(&self) -> bool {
+        self.worker_durability_enabled
+    }
+
     pub(crate) fn supports_native_async_point_put(&self) -> bool {
-        self.segment_driver_enabled
+        (self.segment_driver_enabled || self.worker_durability_enabled)
             && matches!(self.io.data_backend, WalV8DataBackend::Worker { .. })
             && self.coordinator.progress_ring_enabled()
     }
 
     pub(crate) async fn wait_durable_async(&self, ticket: u64) -> Result<()> {
         ensure!(
-            self.segment_driver_enabled,
-            "v8 async durability wait requires the segment durability driver"
+            self.segment_driver_enabled || self.worker_durability_enabled,
+            "v8 async durability wait requires the segment or worker durability driver"
         );
         let ticket_end = ticket
             .checked_add(1)
@@ -13002,6 +13784,14 @@ impl WalV8ParallelWriter {
     #[cfg(test)]
     pub(crate) fn set_before_driver_sync_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
         *self.before_driver_sync.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_publish_before_frontier_update_hook_for_test(
+        &self,
+        hook: Box<dyn FnOnce() + Send>,
+    ) {
+        *self.after_publish_before_frontier_update_hook.lock() = Some(hook);
     }
 
     #[cfg(test)]
@@ -27773,6 +28563,1383 @@ mod tests {
         )?;
         assert!(matches!(op2, DurabilityNextOp::EnqueueFrontierWrite { .. }));
         sm.poison();
+        Ok(())
+    }
+
+    fn open_parallel_with_worker_durability(
+        path: &Path,
+        installed: &WalV8InstalledRecovery,
+        requested: WalV8RequestedConfig,
+    ) -> Result<WalV8ParallelOwner> {
+        let worker_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)?;
+        let writer = open_writer(path, installed)?
+            .into_parallel_with_worker_file_config_and_overrides(
+                worker_file,
+                requested.with_worker_durability(true),
+                None,
+                None,
+            )?;
+        WalV8ParallelOwner::open(writer)
+    }
+
+    #[test]
+    fn u2_2c_worker_durability_end_to_end_sync_async_and_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u2-2c-e2e.wal");
+        let installed = install_empty(&path, header())?;
+        let owner = match open_parallel_with_worker_durability(
+            &path,
+            &installed,
+            WalV8RequestedConfig::candidate(),
+        ) {
+            Ok(owner) => Arc::new(owner),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        assert!(owner.worker_durability_enabled());
+        assert!(!owner.segment_driver_enabled());
+        assert!(owner.supports_native_async_point_put());
+        assert!(owner.io.direct_completions.is_none());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        // Submit concurrent Point and Batch writes, waiting via both sync `wait_durable`
+        // and async `wait_durable_async`.
+        let b0 = batch(10);
+        let p0 = owner.preflight_batch_with_write_class(
+            &b0,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j0 = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p0),
+            10,
+            b0.recorded_at,
+        )?;
+        let t0 = j0.assignment().segment_ticket;
+        j0.finish()?;
+
+        let b1 = batch(20);
+        let p1 = owner.preflight_batch_with_write_class(
+            &b1,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Batch,
+        )?;
+        let j1 = owner.admit_prepared_batch(p1, 20, b1.recorded_at)?;
+        let t1 = j1.assignment().segment_ticket;
+        j1.finish()?;
+
+        let b2 = batch(30);
+        let p2 = owner.preflight_batch_with_write_class(
+            &b2,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j2 = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p2),
+            30,
+            b2.recorded_at,
+        )?;
+        let t2 = j2.assignment().segment_ticket;
+        j2.finish()?;
+
+        owner.wait_durable(t0)?;
+        rt.block_on(owner.wait_durable_async(t1))?;
+        rt.block_on(owner.wait_durable_async(t2))?;
+
+        owner.close_segment_driver()?;
+        assert!(owner.ticket_resources.lock().is_empty());
+        let durable_frontier = owner.frontier.lock().frontier;
+        drop(owner);
+
+        let wal_header = header();
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(replayed_batches(&path, &recovered)?, vec![b0, b1, b2]);
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2c_worker_durability_graceful_close_and_rotation_drain() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let seg1 = dir.path().join("u2-2c-rot-1.wal");
+        let seg2 = dir.path().join("u2-2c-rot-2.wal");
+
+        // Segment 1: admit tickets without calling wait_durable, then drain via
+        // close_segment_driver.
+        let h1 = header();
+        let installed1 = install_empty(&seg1, h1)?;
+        let owner1 = match open_parallel_with_worker_durability(
+            &seg1,
+            &installed1,
+            WalV8RequestedConfig::candidate(),
+        ) {
+            Ok(owner) => owner,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let b1 = batch(101);
+        let p1 = owner1.preflight_batch_with_write_class(
+            &b1,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j1 = owner1.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p1),
+            101,
+            b1.recorded_at,
+        )?;
+        j1.finish()?;
+        owner1.close_segment_driver()?;
+        assert_eq!(owner1.coordinator.durable_ticket_end(), 1);
+        let f1 = owner1.frontier.lock().frontier;
+        let recovered1 = super::super::install::recover_and_install_active(
+            &seg1,
+            &[boundary_for(h1, f1)],
+            h1.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(replayed_batches(&seg1, &recovered1)?, vec![b1]);
+        drop(owner1);
+
+        // Segment 2: rotated segment with incremented segment_id.
+        let mut h2 = header();
+        h2.segment_id = crate::pitr::SegmentId(h1.segment_id.0 + 1);
+        let installed2 = install_empty(&seg2, h2)?;
+        let owner2 = open_parallel_with_worker_durability(
+            &seg2,
+            &installed2,
+            WalV8RequestedConfig::candidate(),
+        )?;
+        let b2 = batch(202);
+        let p2 = owner2.preflight_batch_with_write_class(
+            &b2,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j2 = owner2.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p2),
+            202,
+            b2.recorded_at,
+        )?;
+        j2.finish()?;
+        owner2.close_segment_driver()?;
+        assert_eq!(owner2.coordinator.durable_ticket_end(), 1);
+        let f2 = owner2.frontier.lock().frontier;
+        let recovered2 = super::super::install::recover_and_install_active(
+            &seg2,
+            &[boundary_for(h2, f2)],
+            h2.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(replayed_batches(&seg2, &recovered2)?, vec![b2]);
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2c_worker_durability_defers_data_completions_under_coordinator_contention() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u2-2c-contention.wal");
+        let installed = install_empty(&path, header())?;
+        let owner = match open_parallel_with_worker_durability(
+            &path,
+            &installed,
+            WalV8RequestedConfig::candidate(),
+        ) {
+            Ok(owner) => Arc::new(owner),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let b = batch(10);
+        let p = owner.preflight_batch_with_write_class(
+            &b,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p),
+            10,
+            b.recorded_at,
+        )?;
+        let ticket = job.assignment().segment_ticket;
+
+        // Hold the coordinator lock via `with_allocation_tail` while `job.finish()` submits DATA
+        // to the Worker; Worker must defer completion application without deadlocking.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (deferred_tx, deferred_rx) = std::sync::mpsc::channel();
+        *owner.on_data_completion_deferred_hook.lock() = Some(Box::new(move || {
+            let _ = deferred_tx.send(());
+        }));
+        let coordinator = owner.coordinator.clone();
+        let holder = thread::spawn(move || -> Result<()> {
+            coordinator.with_allocation_tail(|_| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("lock holder did not enter with_allocation_tail")?;
+
+        job.finish()?;
+        deferred_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("worker did not defer DATA completion while coordinator lock was held")?;
+        let _ = release_tx.send(());
+        holder.join().expect("lock holder joins")?;
+
+        owner.wait_durable(ticket)?;
+        owner.close_segment_driver()?;
+
+        // Deterministic handler-level verification: deliver DATA completions while
+        // `with_allocation_tail` holds the coordinator lock, confirm `try_apply_worker_data_groups`
+        // returns `Ok(None)` (`data_completion_deferred_count == 1`), confirm additional DATA
+        // completions still queue without blocking, and confirm both tickets flush together once
+        // the lock is released.
+        {
+            let dir2 = tempfile::tempdir()?;
+            let path2 = dir2.path().join("u2-2c-contention-deterministic.wal");
+            let installed2 = install_empty(&path2, header())?;
+            let writer2 = Arc::new(open_parallel_with_progress_mode(
+                &path2,
+                &installed2,
+                WalV8ProgressMode::Cursor,
+            )?);
+            writer2.coordinator.enable_segment_driver();
+
+            for seq in 0_u64..2 {
+                let b = batch((seq + 1) * 10);
+                let p = writer2.preflight_batch_with_write_class(
+                    &b,
+                    LIVE_WAL_V5_LIMITS,
+                    WalV8WriteClass::Point,
+                )?;
+                let j = writer2.admit_prepared_point_batch(
+                    WalV8PointAdmissionScratch::new(p),
+                    (seq + 1) * 10,
+                    b.recorded_at,
+                )?;
+                j.finish()?;
+            }
+
+            let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+                coordinator: writer2.coordinator.clone(),
+                pending_frontier_offsets: Arc::clone(&writer2.io.pending_frontier_offsets),
+                frames_ready: Arc::clone(&writer2.io.frames_ready),
+                extent_preallocator: writer2.io.extent_preallocator.clone(),
+                #[cfg(feature = "bench")]
+                extent_preparation: writer2.io.extent_preparation.clone(),
+                progress: Arc::clone(&writer2.io.progress),
+                ticket_resources: Arc::clone(&writer2.ticket_resources),
+                frontier: Arc::clone(&writer2.frontier),
+                has_reservation_owner: writer2.reservation_owner.is_some(),
+                physical_header_digest: writer2.physical_header_digest,
+                initial_prefix_digest: writer2.initial_prefix_digest,
+                max_file_size: writer2.max_file_size,
+                coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+                #[cfg(test)]
+                after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+                #[cfg(test)]
+                on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+            });
+
+            handler.on_data_group_finished(&GroupWriteResult {
+                group_id: 0,
+                tickets: 0..1,
+                write_count: 1,
+                write_bytes: WAL_V8_FRAME_LEN as u64,
+                error: None,
+            })?;
+
+            let (locked_tx2, locked_rx2) = std::sync::mpsc::channel();
+            let (release_tx2, release_rx2) = std::sync::mpsc::channel();
+            let coord2 = writer2.coordinator.clone();
+            let holder2 = thread::spawn(move || -> Result<()> {
+                coord2.with_allocation_tail(|_| {
+                    let _ = locked_tx2.send(());
+                    let _ = release_rx2.recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                })
+            });
+            locked_rx2
+                .recv_timeout(Duration::from_secs(2))
+                .context("lock holder did not enter with_allocation_tail")?;
+
+            let t0 = Instant::now();
+            let op = handler.poll_durability(t0)?;
+            assert!(matches!(op, DurabilityNextOp::None));
+            assert_eq!(handler.data_completion_deferred_count, 1);
+            assert_eq!(handler.pending_data_completions.len(), 1);
+            assert!(!handler.durability_is_idle());
+            let retry_at = handler
+                .next_durability_deadline()
+                .context("missing retry deadline after deferred DATA completion")?;
+
+            // Second DATA completion arrives while coordinator lock is still held -> queues
+            // cleanly.
+            handler.on_data_group_finished(&GroupWriteResult {
+                group_id: 1,
+                tickets: 1..2,
+                write_count: 1,
+                write_bytes: WAL_V8_FRAME_LEN as u64,
+                error: None,
+            })?;
+            assert_eq!(handler.pending_data_completions.len(), 2);
+
+            let _ = release_tx2.send(());
+            holder2.join().expect("lock holder joins")?;
+
+            let op2 = handler.poll_durability(retry_at)?;
+            assert!(handler.pending_data_completions.is_empty());
+            assert!(matches!(op2, DurabilityNextOp::EnqueueFrontierWrite { .. }));
+            assert_eq!(writer2.coordinator.frontier_ready_prefix().len(), 2);
+            handler.poison_and_wake();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2c_worker_durability_error_propagation_wakes_sync_and_async_waiters() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u2-2c-poison.wal");
+        let installed = install_empty(&path, header())?;
+        let owner = match open_parallel_with_worker_durability(
+            &path,
+            &installed,
+            WalV8RequestedConfig::candidate(),
+        ) {
+            Ok(owner) => Arc::new(owner),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        // Admit ticket 0 (unsubmitted) and ticket 1 (submitted), then park sync + async waiters
+        // on ticket 1 before dropping ticket 0 to poison the coordinator.
+        let b0 = batch(10);
+        let p0 = owner.preflight_batch_with_write_class(
+            &b0,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job0 = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p0),
+            10,
+            b0.recorded_at,
+        )?;
+
+        let b1 = batch(20);
+        let p1 = owner.preflight_batch_with_write_class(
+            &b1,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job1 = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p1),
+            20,
+            b1.recorded_at,
+        )?;
+        let t1 = job1.assignment().segment_ticket;
+        job1.finish()?;
+
+        let owner_sync = Arc::clone(&owner);
+        let (sync_tx, sync_rx) = std::sync::mpsc::channel();
+        let sync_waiter = thread::spawn(move || {
+            let _ = sync_tx.send(owner_sync.wait_durable(t1));
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while owner.coordinator.registered_durability_followers_for_test() == 0 {
+            assert!(
+                Instant::now() < wait_deadline,
+                "sync waiter did not register before poison"
+            );
+            thread::yield_now();
+        }
+
+        struct SignalWake(std::sync::mpsc::Sender<()>);
+        impl std::task::Wake for SignalWake {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let waker = std::task::Waker::from(Arc::new(SignalWake(wake_tx)));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut async_fut = std::pin::pin!(owner.wait_durable_async(t1));
+        assert!(
+            async_fut.as_mut().poll(&mut cx).is_pending(),
+            "async waiter should park as Pending before poison"
+        );
+        assert_eq!(
+            owner
+                .coordinator
+                .registered_async_durability_waiters_for_test(),
+            1
+        );
+
+        // Drop job0 unfinished -> poisons coordinator and wakes all waiters without another
+        // DATA submission.
+        drop(job0);
+
+        let sync_res = sync_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("sync waiter hung on poison")?;
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("async waiter did not receive wake on poison")?;
+        let async_res = match async_fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(res) => res,
+            std::task::Poll::Pending => anyhow::bail!("async waiter remained Pending after wake"),
+        };
+        assert!(sync_res.is_err());
+        assert!(async_res.is_err());
+        sync_waiter.join().expect("sync waiter joins");
+        assert!(owner.close_segment_driver().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2c_worker_durability_rejects_ineligible_backends_and_configs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        // 1. Eager (non-Cursor) rejected.
+        {
+            let path = dir.path().join("u2-2c-eager.wal");
+            let installed = install_empty(&path, header())?;
+            let err = open_parallel_with_worker_durability(
+                &path,
+                &installed,
+                WalV8RequestedConfig::legacy(),
+            )
+            .err()
+            .context("Eager mode must be rejected")?;
+            assert!(err.to_string().contains("Cursor progress mode"));
+        }
+
+        // 2. Simultaneous segment_durability_driver_enabled rejected.
+        {
+            let path = dir.path().join("u2-2c-both-drivers.wal");
+            let installed = install_empty(&path, header())?;
+            let mut cfg = WalV8RequestedConfig::candidate();
+            cfg.segment_durability_driver_enabled = true;
+            let err = open_parallel_with_worker_durability(&path, &installed, cfg)
+                .err()
+                .context("dual durability drivers must be rejected")?;
+            assert!(
+                err.to_string()
+                    .contains("segment_durability_driver_enabled")
+            );
+        }
+
+        // 3. Adaptive backend rejected.
+        {
+            let path = dir.path().join("u2-2c-adaptive.wal");
+            let installed = install_empty(&path, header())?;
+            let mut cfg = WalV8RequestedConfig::candidate();
+            cfg.data_backend = WalV8DataBackendKind::Adaptive;
+            let err = open_parallel_with_worker_durability(&path, &installed, cfg)
+                .err()
+                .context("Adaptive backend must be rejected")?;
+            assert!(err.to_string().contains("Worker DATA backend"));
+        }
+
+        // 4. SoloDirect backend rejected.
+        {
+            let path = dir.path().join("u2-2c-solo.wal");
+            let installed = install_empty(&path, header())?;
+            let mut cfg = WalV8RequestedConfig::candidate();
+            cfg.data_backend = WalV8DataBackendKind::SoloDirect;
+            cfg.solo_direct_serial_point = true;
+            let err = open_parallel_with_worker_durability(&path, &installed, cfg)
+                .err()
+                .context("SoloDirect backend must be rejected")?;
+            assert!(err.to_string().contains("Worker DATA backend"));
+        }
+
+        // 5. FallocateOnly extent policy rejected.
+        {
+            let path = dir.path().join("u2-2c-fallocate-only.wal");
+            let installed = install_empty(&path, header())?;
+            let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+            let (leader, _owner) = open_accounted_writer(
+                &path,
+                &installed,
+                MAX_WAL_FILE_SIZE,
+                MAX_WAL_FILE_SIZE * 2,
+                FRAME_LEN_U64,
+                sync_file,
+            )?;
+            let worker_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(&path)?;
+            let err = leader
+                .into_parallel_with_worker_file_config_and_overrides(
+                    worker_file,
+                    WalV8RequestedConfig::candidate().with_worker_durability(true),
+                    None,
+                    Some((WalV8ExtentPreparationStrategy::FallocateOnly, 16 * 1024)),
+                )
+                .err()
+                .context("FallocateOnly extent strategy must be rejected")?;
+            assert!(err.to_string().contains("non-blocking extent preparation"));
+        }
+
+        // 6. Buffered FRONTIER mode rejected.
+        {
+            let path = dir.path().join("u2-2c-buffered-frontier.wal");
+            let installed = install_empty(&path, header())?;
+            let mut cfg = WalV8RequestedConfig::candidate();
+            cfg.frontier_mode = WalV8FrontierWriteMode::Buffered;
+            let err = open_parallel_with_worker_durability(&path, &installed, cfg)
+                .err()
+                .context("Buffered FRONTIER mode must be rejected")?;
+            assert!(err.to_string().contains("Direct FRONTIER mode"));
+        }
+
+        // 7. One-shot extent preparation rejected before modifying the WAL file.
+        #[cfg(feature = "bench")]
+        for (name, mode) in [
+            ("oneshot-init", WalExtentPreparationMode::Initialize),
+            ("oneshot-fallocate", WalExtentPreparationMode::Fallocate),
+        ] {
+            let path = dir.path().join(format!("u2-2c-{name}.wal"));
+            let installed = install_empty(&path, header())?;
+            let initial_len = std::fs::metadata(&path)?.len();
+            let mut cfg = WalV8RequestedConfig::candidate();
+            cfg.extent_preparation = Some(WalV8BenchExtentOverride::Mode(mode, 64 * 1024));
+            let err = open_parallel_with_worker_durability(&path, &installed, cfg)
+                .err()
+                .with_context(|| format!("{name} must be rejected"))?;
+            assert!(err.to_string().contains("non-blocking extent preparation"));
+            assert_eq!(
+                std::fs::metadata(&path)?.len(),
+                initial_len,
+                "{name} rejection must not modify the WAL file"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn u2_2c_worker_durability_records_profile_counters_per_cycle() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u2-2c-profile-counters.wal");
+        let installed = install_empty(&path, header())?;
+        let owner = match open_parallel_with_worker_durability(
+            &path,
+            &installed,
+            WalV8RequestedConfig::candidate(),
+        ) {
+            Ok(owner) => owner,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let profile = Arc::new(crate::mem_table::WriteProfile::default());
+        owner.set_write_profile(Arc::clone(&profile))?;
+
+        let b = batch(10);
+        let p = owner.preflight_batch_with_write_class(
+            &b,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p),
+            10,
+            b.recorded_at,
+        )?;
+        let ticket = job.assignment().segment_ticket;
+        job.finish()?;
+        owner.wait_durable(ticket)?;
+        owner.close_segment_driver()?;
+
+        let snap = profile.snapshot();
+        assert_eq!(snap.wal_commit_groups, 1);
+        assert_eq!(snap.wal_commit_buffers, 1);
+        assert!(snap.wal_commit_bytes > 0);
+        assert_eq!(snap.wal_frontier_writes, 1);
+        assert_eq!(snap.wal_frontier_bytes, WAL_V8_FRAME_LEN as u64);
+        assert_eq!(snap.wal_sync_count, 1);
+        assert_eq!(snap.wal_sync_groups_total, 1);
+        assert!(snap.wal_fdatasync_ns > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2c_external_poison_clears_pending_data_completions_and_worker_shuts_down() -> Result<()> {
+        // 1. Handler-level check: pending DATA completions are cleared on external poison,
+        //    `durability_is_idle()` becomes true, and post-poison DATA completions are ignored.
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("u2-2c-poison-pending-handler.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = Arc::new(open_parallel_with_progress_mode(
+                &path,
+                &installed,
+                WalV8ProgressMode::Cursor,
+            )?);
+            writer.coordinator.enable_segment_driver();
+
+            let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+                coordinator: writer.coordinator.clone(),
+                pending_frontier_offsets: Arc::clone(&writer.io.pending_frontier_offsets),
+                frames_ready: Arc::clone(&writer.io.frames_ready),
+                extent_preallocator: writer.io.extent_preallocator.clone(),
+                #[cfg(feature = "bench")]
+                extent_preparation: writer.io.extent_preparation.clone(),
+                progress: Arc::clone(&writer.io.progress),
+                ticket_resources: Arc::clone(&writer.ticket_resources),
+                frontier: Arc::clone(&writer.frontier),
+                has_reservation_owner: writer.reservation_owner.is_some(),
+                physical_header_digest: writer.physical_header_digest,
+                initial_prefix_digest: writer.initial_prefix_digest,
+                max_file_size: writer.max_file_size,
+                coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+                #[cfg(test)]
+                after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+                #[cfg(test)]
+                on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+            });
+
+            handler.on_data_group_finished(&GroupWriteResult {
+                group_id: 0,
+                tickets: 0..1,
+                write_count: 1,
+                write_bytes: WAL_V8_FRAME_LEN as u64,
+                error: None,
+            })?;
+            assert_eq!(handler.pending_data_completions.len(), 1);
+            assert!(!handler.durability_is_idle());
+
+            writer.coordinator.poison();
+            let op = handler.poll_durability(Instant::now())?;
+            assert!(matches!(op, DurabilityNextOp::None));
+            assert!(handler.pending_data_completions.is_empty());
+            assert!(handler.durability_is_idle());
+
+            handler.on_data_group_finished(&GroupWriteResult {
+                group_id: 1,
+                tickets: 1..2,
+                write_count: 1,
+                write_bytes: WAL_V8_FRAME_LEN as u64,
+                error: None,
+            })?;
+            assert!(handler.pending_data_completions.is_empty());
+            assert!(handler.durability_is_idle());
+        }
+
+        // 2. Live IoWorker check: defer a DATA completion so `pending_data_completions` is
+        //    non-empty, externally poison while in retry backoff, then drop `owner` and verify
+        //    `IoWorker` shuts down and joins promptly instead of spinning forever.
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("u2-2c-poison-pending-worker.wal");
+            let installed = install_empty(&path, header())?;
+            let owner = match open_parallel_with_worker_durability(
+                &path,
+                &installed,
+                WalV8RequestedConfig::candidate(),
+            ) {
+                Ok(owner) => owner,
+                Err(error) if is_io_uring_unavailable_error(&error) => {
+                    eprintln!("skipping test (io_uring unavailable): {error:#}");
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+
+            let b0 = batch(10);
+            let p0 = owner.preflight_batch_with_write_class(
+                &b0,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job0 = owner.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p0),
+                10,
+                b0.recorded_at,
+            )?;
+
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (deferred_tx, deferred_rx) = std::sync::mpsc::channel();
+            *owner.on_data_completion_deferred_hook.lock() = Some(Box::new(move || {
+                let _ = deferred_tx.send(());
+            }));
+            let coord = owner.coordinator.clone();
+            let holder = thread::spawn(move || -> Result<()> {
+                coord.with_allocation_tail(|_| {
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                })
+            });
+            locked_rx
+                .recv_timeout(Duration::from_secs(2))
+                .context("lock holder did not enter with_allocation_tail")?;
+
+            job0.finish()?;
+            deferred_rx
+                .recv_timeout(Duration::from_secs(2))
+                .context("worker did not defer DATA completion while coordinator lock was held")?;
+
+            // Release the coordinator lock, externally poison while `pending_data_completions` is
+            // non-empty, then drop `owner` (which shuts down and joins the IoWorker).
+            let _ = release_tx.send(());
+            holder.join().expect("lock holder joins")?;
+            owner.coordinator.poison();
+
+            let (drop_tx, drop_rx) = std::sync::mpsc::channel();
+            let drop_handle = thread::spawn(move || {
+                drop(owner);
+                let _ = drop_tx.send(());
+            });
+            drop_rx.recv_timeout(Duration::from_secs(2)).context(
+                "IoWorker hung on shutdown after external poison with pending DATA completion",
+            )?;
+            drop_handle.join().expect("drop thread joins");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2c_coalesce_budget_from_last_sync_matches_policy() {
+        assert_eq!(coalesce_budget_from_last_sync(None), Duration::ZERO);
+        assert_eq!(
+            coalesce_budget_from_last_sync(Some(Duration::from_micros(50))),
+            Duration::from_micros(100)
+        );
+        assert_eq!(
+            coalesce_budget_from_last_sync(Some(Duration::from_micros(100))),
+            Duration::from_micros(400)
+        );
+        assert_eq!(
+            coalesce_budget_from_last_sync(Some(Duration::from_micros(500))),
+            Duration::from_micros(400)
+        );
+    }
+
+    #[test]
+    fn u2_2c_publication_barrier_prevents_stale_frontier_on_sync_and_close() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u2-2c-pub-barrier.wal");
+        let installed = install_empty(&path, header())?;
+        let owner = match open_parallel_with_worker_durability(
+            &path,
+            &installed,
+            WalV8RequestedConfig::candidate(),
+        ) {
+            Ok(owner) => Arc::new(owner),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let (hook_entered_tx, hook_entered_rx) = std::sync::mpsc::channel();
+        let (hook_release_tx, hook_release_rx) = std::sync::mpsc::channel();
+        owner.set_after_publish_before_frontier_update_hook_for_test(Box::new(move || {
+            let _ = hook_entered_tx.send(());
+            let _ = hook_release_rx.recv_timeout(Duration::from_secs(5));
+        }));
+
+        let b = batch(10);
+        let p = owner.preflight_batch_with_write_class(
+            &b,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p),
+            10,
+            b.recorded_at,
+        )?;
+        job.finish()?;
+
+        hook_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("worker did not reach post-publish hook")?;
+
+        // Coordinator has already published durable_ticket_end == 1, but `frontier.lock()` is
+        // still held before updating `frontier` metadata and retiring guards.
+        // Signal from each caller right after its coordinator wait and before it acquires
+        // `frontier.lock()` so we prove both actually reached the barrier.
+        let (sync_at_barrier_tx, sync_at_barrier_rx) = std::sync::mpsc::channel();
+        *owner.before_sync_frontier_barrier.lock() = Some(Box::new(move || {
+            let _ = sync_at_barrier_tx.send(());
+        }));
+        let (close_at_barrier_tx, close_at_barrier_rx) = std::sync::mpsc::channel();
+        *owner.before_close_frontier_barrier.lock() = Some(Box::new(move || {
+            let _ = close_at_barrier_tx.send(());
+        }));
+
+        let (sync_done_tx, sync_done_rx) = std::sync::mpsc::channel();
+        let sync_owner = Arc::clone(&owner);
+        let sync_handle = thread::spawn(move || {
+            let _ = sync_done_tx.send(sync_owner.sync());
+        });
+
+        let (close_done_tx, close_done_rx) = std::sync::mpsc::channel();
+        let close_owner = Arc::clone(&owner);
+        let close_handle = thread::spawn(move || {
+            let _ = close_done_tx.send(close_owner.close_segment_driver());
+        });
+
+        sync_at_barrier_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("sync() did not reach FRONTIER barrier")?;
+        close_at_barrier_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("close_segment_driver() did not reach FRONTIER barrier")?;
+
+        assert!(
+            matches!(
+                sync_done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "sync() returned before post-publication FRONTIER update completed"
+        );
+        assert!(
+            matches!(
+                close_done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "close_segment_driver() returned before post-publication FRONTIER update completed"
+        );
+
+        let _ = hook_release_tx.send(());
+        sync_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("sync() did not finish after hook release")??;
+        close_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("close_segment_driver() did not finish after hook release")??;
+        sync_handle.join().expect("sync thread joins");
+        close_handle.join().expect("close thread joins");
+
+        assert_eq!(owner.frontier.lock().frontier.ticket_end, 1);
+        assert!(owner.ticket_resources.lock().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2c_pitr_accounted_quota_no_reservation_leak() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u2-2c-accounted-quota.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+        let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let (leader, quota_owner) = open_accounted_writer(
+            &path,
+            &installed,
+            MAX_WAL_FILE_SIZE,
+            MAX_WAL_FILE_SIZE * 2,
+            FRAME_LEN_U64,
+            sync_file,
+        )?;
+        let worker_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)?;
+        let writer = match leader.into_parallel_with_worker_file_config_and_overrides(
+            worker_file,
+            WalV8RequestedConfig::candidate().with_worker_durability(true),
+            None,
+            Some((
+                WalV8ExtentPreparationStrategy::PointOnlyLookahead,
+                16 * 1024,
+            )),
+        ) {
+            Ok(writer) => writer,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let owner = Arc::new(WalV8ParallelOwner::open(writer)?);
+
+        let initial_spool = quota_owner.image_owner().snapshot().source_spool_bytes;
+        let b0 = batch(10);
+        let p0 = owner.preflight_batch_with_write_class(
+            &b0,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j0 = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p0),
+            10,
+            b0.recorded_at,
+        )?;
+        j0.finish()?;
+
+        let b1 = batch(20);
+        let p1 = owner.preflight_batch_with_write_class(
+            &b1,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Batch,
+        )?;
+        let j1 = owner.admit_prepared_batch(p1, 20, b1.recorded_at)?;
+        j1.finish()?;
+
+        owner.sync()?;
+        owner.close_segment_driver()?;
+        assert!(owner.ticket_resources.lock().is_empty());
+        let quota_snap = quota_owner.image_owner().snapshot();
+        assert_eq!(quota_snap.buffer_memory_bytes, 0);
+        assert_eq!(
+            quota_snap.source_spool_bytes,
+            initial_spool + 16 * 1024,
+            "accounted source spool bytes leaked beyond the 16 KiB extent window"
+        );
+        let durable_frontier = owner.frontier.lock().frontier;
+        drop(owner);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(replayed_batches(&path, &recovered)?, vec![b0, b1]);
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2c_negative_and_short_cqe_poison_and_wake_waiters() -> Result<()> {
+        for is_short_write in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join(if is_short_write {
+                "u2-2c-short-cqe.wal"
+            } else {
+                "u2-2c-neg-cqe.wal"
+            });
+            let installed = install_empty(&path, header())?;
+            let writer = Arc::new(open_parallel_with_progress_mode(
+                &path,
+                &installed,
+                WalV8ProgressMode::Cursor,
+            )?);
+            writer.coordinator.enable_segment_driver();
+
+            let b = batch(10);
+            let p = writer.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p),
+                10,
+                b.recorded_at,
+            )?;
+            job.finish()?;
+            let _snap = writer
+                .coordinator
+                .apply_worker_data_group_and_snapshot(&(0..1))?;
+
+            let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+                coordinator: writer.coordinator.clone(),
+                pending_frontier_offsets: Arc::clone(&writer.io.pending_frontier_offsets),
+                frames_ready: Arc::clone(&writer.io.frames_ready),
+                extent_preallocator: writer.io.extent_preallocator.clone(),
+                #[cfg(feature = "bench")]
+                extent_preparation: writer.io.extent_preparation.clone(),
+                progress: Arc::clone(&writer.io.progress),
+                ticket_resources: Arc::clone(&writer.ticket_resources),
+                frontier: Arc::clone(&writer.frontier),
+                has_reservation_owner: writer.reservation_owner.is_some(),
+                physical_header_digest: writer.physical_header_digest,
+                initial_prefix_digest: writer.initial_prefix_digest,
+                max_file_size: writer.max_file_size,
+                coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+                #[cfg(test)]
+                after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+                #[cfg(test)]
+                on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+            });
+
+            let DurabilityNextOp::EnqueueFrontierWrite {
+                token: write_token,
+                buffer: write_buf,
+                ..
+            } = handler.poll_durability(Instant::now())?
+            else {
+                anyhow::bail!("expected EnqueueFrontierWrite");
+            };
+
+            let coord_sync = writer.coordinator.clone();
+            let (sync_tx, sync_rx) = std::sync::mpsc::channel();
+            let sync_handle = thread::spawn(move || {
+                let _ = sync_tx.send(coord_sync.wait_durable_without_driving(1));
+            });
+
+            let coord_async = writer.coordinator.clone();
+            let (async_tx, async_rx) = std::sync::mpsc::channel();
+            let async_handle = thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime");
+                let _ = async_tx.send(rt.block_on(coord_async.wait_durable_async(1)));
+            });
+
+            if is_short_write {
+                let err = handler
+                    .on_durability_terminal(DurabilityTerminal::Completed(CompletedDurabilityOp {
+                        kind: DurabilitySqeKind::FrontierWrite,
+                        token: write_token,
+                        result: 512,
+                        write_len: WAL_V8_FRAME_LEN,
+                        buffer: Some(write_buf),
+                    }))
+                    .err()
+                    .context("short FRONTIER write CQE must fail")?;
+                assert!(err.to_string().contains("short-wrote"));
+            } else {
+                let DurabilityNextOp::EnqueueFsync { token: fsync_token } = handler
+                    .on_durability_terminal(DurabilityTerminal::Completed(
+                        CompletedDurabilityOp {
+                            kind: DurabilitySqeKind::FrontierWrite,
+                            token: write_token,
+                            result: WAL_V8_FRAME_LEN as i32,
+                            write_len: WAL_V8_FRAME_LEN,
+                            buffer: Some(write_buf),
+                        },
+                    ))?
+                else {
+                    anyhow::bail!("expected EnqueueFsync");
+                };
+                let err = handler
+                    .on_durability_terminal(DurabilityTerminal::Completed(CompletedDurabilityOp {
+                        kind: DurabilitySqeKind::Fsync,
+                        token: fsync_token,
+                        result: -libc::EIO,
+                        write_len: 0,
+                        buffer: None,
+                    }))
+                    .err()
+                    .context("negative Fsync CQE must fail")?;
+                assert!(err.to_string().contains("Fsync CQE failed"));
+            }
+
+            assert!(handler.is_durability_poisoned());
+            assert!(writer.coordinator.is_poisoned());
+            assert!(
+                sync_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .context("sync waiter did not wake on CQE failure")?
+                    .is_err()
+            );
+            assert!(
+                async_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .context("async waiter did not wake on CQE failure")?
+                    .is_err()
+            );
+            sync_handle.join().expect("sync waiter joins");
+            async_handle.join().expect("async waiter joins");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2c_engine_rotation_and_recovery_with_worker_durability() -> Result<()> {
+        use crate::{
+            lsm_storage::{KvEngine, LsmStorageOptions},
+            pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions},
+            tests::harness::is_io_uring_unavailable_error as engine_io_uring_unavailable,
+            wal::WalIoMode,
+        };
+
+        let root = tempfile::tempdir()?;
+        let db = root.path().join("db");
+        let repo = root.path().join("repo");
+        let options = || {
+            let mut opts = LsmStorageOptions::default_for_test();
+            opts.enable_wal = true;
+            opts.target_sst_size = 1 << 20;
+            opts
+        };
+
+        let engine =
+            match with_v8_worker_durability_for_test(|| -> Result<Option<Arc<KvEngine>>> {
+                let engine =
+                    match KvEngine::open_with_wal_io_mode(&db, options(), WalIoMode::Parallel) {
+                        Ok(engine) => engine,
+                        Err(error) if engine_io_uring_unavailable(&error) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                engine.enable_pitr(PitrOptions {
+                    repository: repo.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: Duration::from_millis(50),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })? {
+                Some(engine) => engine,
+                None => {
+                    eprintln!("skipping test (io_uring unavailable)");
+                    return Ok(());
+                }
+            };
+
+        let initial_memtable = Arc::clone(&engine.inner.state.load().memtable);
+        assert!(
+            initial_memtable.v8_worker_durability_enabled(),
+            "initial V8 PITR WAL must use Worker durability"
+        );
+        engine.put(b"k1", b"v1")?;
+        engine.put(b"k2", b"v2")?;
+
+        // Wait for background PITR rotation and write post-rotation keys *outside*
+        // `with_v8_worker_durability_for_test` so thread-local override cannot mask
+        // config inheritance on the background rotation thread.
+        let rotate_deadline = Instant::now() + Duration::from_secs(5);
+        let rotated_memtable = loop {
+            let current = Arc::clone(&engine.inner.state.load().memtable);
+            if !Arc::ptr_eq(&current, &initial_memtable) {
+                break current;
+            }
+            ensure!(
+                Instant::now() < rotate_deadline,
+                "V8 PITR archiver did not rotate the active WAL segment in time"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            rotated_memtable.v8_worker_durability_enabled(),
+            "rotated successor V8 PITR WAL must inherit Worker durability"
+        );
+        engine.put(b"k3", b"v3")?;
+        engine.put(b"k4", b"v4")?;
+        engine.sync()?;
+        engine.close()?;
+
+        let reopened = KvEngine::open_with_wal_io_mode(&db, options(), WalIoMode::Parallel)?;
+        assert_eq!(reopened.get(b"k1")?.as_deref(), Some(&b"v1"[..]));
+        assert_eq!(reopened.get(b"k2")?.as_deref(), Some(&b"v2"[..]));
+        assert_eq!(reopened.get(b"k3")?.as_deref(), Some(&b"v3"[..]));
+        assert_eq!(reopened.get(b"k4")?.as_deref(), Some(&b"v4"[..]));
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "chaos-testing")]
+    #[test]
+    fn failpoint_u2_2c_worker_durability_crashes_at_durability_boundaries() -> Result<()> {
+        const CHILD_WAL_ENV: &str = "TOY_KV_V8_U22C_CRASH_CHILD_WAL";
+        const CHILD_ACK_ENV: &str = "TOY_KV_V8_U22C_CRASH_CHILD_ACK";
+        const TEST_NAME: &str = "wal::v8::leader::tests::failpoint_u2_2c_worker_durability_crashes_at_durability_boundaries";
+        const CRASH_POINTS: [(&str, u64, u64); 4] = [
+            ("wal_v8.parallel.after_data_write", 0, 0),
+            ("wal_v8.parallel.after_frontier_write", 0, 1),
+            ("wal_v8.parallel.after_fdatasync", 1, 1),
+            ("wal_v8.parallel.after_durable_publish", 1, 1),
+        ];
+
+        if let (Some(wal_path), Some(ack_path)) = (
+            std::env::var_os(CHILD_WAL_ENV),
+            std::env::var_os(CHILD_ACK_ENV),
+        ) {
+            let wal_path = Path::new(&wal_path);
+            let scratch_path = wal_path.with_extension("empty-fixture.wal");
+            let boundary = create_empty_active(&scratch_path, header())?;
+            std::fs::remove_file(&scratch_path)?;
+            let installed = super::super::install::recover_and_install_active(
+                wal_path,
+                &[boundary],
+                header().predecessor,
+                LIVE_WAL_V5_LIMITS,
+                MAX_WAL_FILE_SIZE,
+            )?;
+            let worker_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(wal_path)?;
+            let sync_file = OpenOptions::new().read(true).write(true).open(wal_path)?;
+            let (leader, _quota_owner) = open_accounted_writer(
+                wal_path,
+                &installed,
+                MAX_WAL_FILE_SIZE,
+                2 * MAX_WAL_FILE_SIZE,
+                FRAME_LEN_U64,
+                sync_file,
+            )?;
+            let writer = leader.into_parallel_with_worker_file(worker_file)?;
+            let owner = WalV8ParallelOwner::open(writer)?;
+            assert!(owner.worker_durability_enabled());
+            assert!(!owner.segment_driver_enabled());
+            assert!(owner.io.direct_completions.is_none());
+
+            let value = batch(10);
+            let prepared = owner.preflight_batch_with_write_class(
+                &value,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = owner.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(prepared),
+                10,
+                value.recorded_at,
+            )?;
+            let ticket = job.assignment().segment_ticket;
+            job.finish()?;
+            owner.wait_durable(ticket)?;
+            std::fs::write(ack_path, b"acknowledged")?;
+            anyhow::bail!("configured V8 worker-durability crash point did not stop the child")
+        }
+
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        'crash_points: for (crash_point, expected_min_ticket_end, expected_max_ticket_end) in
+            CRASH_POINTS
+        {
+            let directory = tempfile::tempdir_in(&parent)?;
+            let wal_path = directory.path().join("active-v8.wal");
+            let ack_path = directory.path().join("acknowledged");
+            let marker_path = directory.path().join("crash.marker");
+            let anchor = create_empty_active(&wal_path, header())?;
+            if let Err(error) = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(&wal_path)
+            {
+                if error.raw_os_error() == Some(libc::EINVAL) {
+                    eprintln!(
+                        "skipping {crash_point} in worker durability mode (O_DIRECT unsupported on test fs): {error}"
+                    );
+                    continue;
+                }
+                return Err(error.into());
+            }
+
+            let mut child = Command::new(std::env::current_exe()?);
+            child
+                .arg("--exact")
+                .arg(TEST_NAME)
+                .arg("--nocapture")
+                .env(CHILD_WAL_ENV, &wal_path)
+                .env(CHILD_ACK_ENV, &ack_path)
+                .env("TOYKV_WAL_V8_PROFILE", "candidate")
+                .env("TOYKV_WAL_V8_WORKER_DURABILITY", "1")
+                .env(
+                    crate::chaos::failpoint::PARALLEL_WAL_CRASH_POINT_ENV,
+                    crash_point,
+                )
+                .env(
+                    crate::chaos::failpoint::PARALLEL_WAL_CRASH_MARKER_ENV,
+                    &marker_path,
+                )
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+
+            let mut child = child.spawn()?;
+            let marker_deadline = Instant::now() + Duration::from_secs(10);
+            while !marker_path.exists() {
+                if let Some(status) = child.try_wait()? {
+                    let output = child.wait_with_output()?;
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if stderr.contains("io_uring")
+                        && (stderr.contains("Function not implemented")
+                            || stderr.contains("Operation not permitted"))
+                    {
+                        eprintln!(
+                            "skipping {crash_point} in worker durability mode (io_uring unavailable)"
+                        );
+                        continue 'crash_points;
+                    }
+                    anyhow::bail!(
+                        "worker durability crash child exited early at {crash_point}: {status}\nstderr: {stderr}"
+                    );
+                }
+                ensure!(
+                    Instant::now() < marker_deadline,
+                    "worker durability crash child did not reach {crash_point} in time"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !marker_path.exists() {
+                continue;
+            }
+
+            child.kill()?;
+            let status = child.wait()?;
+            ensure!(
+                status.signal() == Some(libc::SIGKILL),
+                "worker durability child was not killed at {crash_point}: {status}"
+            );
+            assert_eq!(std::fs::read_to_string(&marker_path)?.trim(), crash_point);
+            if crash_point != "wal_v8.parallel.after_durable_publish" {
+                assert!(!ack_path.exists(), "crashed write was acknowledged");
+            }
+
+            let recovered = super::super::install::recover_and_install_active(
+                &wal_path,
+                &[anchor],
+                header().predecessor,
+                LIVE_WAL_V5_LIMITS,
+                MAX_WAL_FILE_SIZE,
+            )?;
+            assert!(
+                (expected_min_ticket_end..=expected_max_ticket_end)
+                    .contains(&recovered.active_boundary.ticket_end),
+                "unexpected durable ticket_end {} after crash at {crash_point}",
+                recovered.active_boundary.ticket_end
+            );
+            let expected_batches = if recovered.active_boundary.ticket_end == 0 {
+                Vec::new()
+            } else {
+                vec![batch(10)]
+            };
+            assert_eq!(replayed_batches(&wal_path, &recovered)?, expected_batches);
+        }
         Ok(())
     }
 }

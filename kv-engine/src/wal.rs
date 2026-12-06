@@ -2258,6 +2258,13 @@ impl Wal {
     }
 
     #[cfg(test)]
+    pub(crate) fn v8_worker_durability_enabled(&self) -> bool {
+        self.v8_parallel
+            .as_ref()
+            .is_some_and(|writer| writer.worker_durability_enabled())
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_v8_before_driver_sync_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
         if let Some(writer) = &self.v8_parallel {
             writer.set_before_driver_sync_for_test(hook);
