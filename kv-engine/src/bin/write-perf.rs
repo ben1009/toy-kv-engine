@@ -16462,17 +16462,33 @@ mod tests {
     fn u3_1b_worker_critical_path_json_serializes_when_enabled() {
         let mut snap = kv_engine::wal::WalWorkerCriticalPathSnapshot {
             data_apply_deferred_count: 3,
-            coordinator_retry_count: 2,
+            data_apply_busy_count: 3,
+            ready_snapshot_busy_count: 1,
+            frontier_prepare_busy_count: 2,
+            retry_episode_count: 2,
+            retry_deadline_hit_count: 1,
+            coordinator_retry_count: 6,
             coordinator_retry_wait_ns: 400_000,
             pending_data_groups_max: 4,
             data_cqe_during_fsync_count: 5,
             coalesce_wait_ns: 100_000,
+            fsync_submit_syscall_ns: 15_000,
+            fsync_submit_return_to_cqe_ns: 235_000,
+            fsync_submit_start_to_cqe_ns: 250_000,
             fsync_submit_to_cqe_ns: 250_000,
+            publish_lock_wait_ns: 5_000,
+            publish_to_durable_ns: 25_000,
+            publish_total_ns: 40_000,
             cycle_interval_ns: 600_000,
             ..Default::default()
         };
         snap.data_cqe_to_apply.record(50_000);
-        snap.fsync_submit_to_cqe.record(250_000);
+        snap.fsync_submit_syscall.record(15_000);
+        snap.fsync_submit_return_to_cqe.record(235_000);
+        snap.fsync_submit_start_to_cqe.record(250_000);
+        snap.publish_lock_wait.record(5_000);
+        snap.publish_to_durable.record(25_000);
+        snap.publish_total.record(40_000);
         snap.cycle_interval.record(600_000);
 
         let record = WalPipelineRecord {
@@ -16482,15 +16498,31 @@ mod tests {
         let json = serde_json::to_value(record).expect("serialize worker critical path");
         let cp = &json["worker_critical_path"];
         assert_eq!(cp["data_apply_deferred_count"], 3);
-        assert_eq!(cp["coordinator_retry_count"], 2);
+        assert_eq!(cp["data_apply_busy_count"], 3);
+        assert_eq!(cp["ready_snapshot_busy_count"], 1);
+        assert_eq!(cp["frontier_prepare_busy_count"], 2);
+        assert_eq!(cp["retry_episode_count"], 2);
+        assert_eq!(cp["retry_deadline_hit_count"], 1);
+        assert_eq!(cp["coordinator_retry_count"], 6);
         assert_eq!(cp["coordinator_retry_wait_ns"], 400_000);
         assert_eq!(cp["pending_data_groups_max"], 4);
         assert_eq!(cp["data_cqe_during_fsync_count"], 5);
         assert_eq!(cp["coalesce_wait_ns"], 100_000);
+        assert_eq!(cp["fsync_submit_syscall_ns"], 15_000);
+        assert_eq!(cp["fsync_submit_return_to_cqe_ns"], 235_000);
+        assert_eq!(cp["fsync_submit_start_to_cqe_ns"], 250_000);
         assert_eq!(cp["fsync_submit_to_cqe_ns"], 250_000);
+        assert_eq!(cp["publish_lock_wait_ns"], 5_000);
+        assert_eq!(cp["publish_to_durable_ns"], 25_000);
+        assert_eq!(cp["publish_total_ns"], 40_000);
         assert_eq!(cp["cycle_interval_ns"], 600_000);
         assert_eq!(cp["data_cqe_to_apply"]["count"], 1);
-        assert_eq!(cp["fsync_submit_to_cqe"]["count"], 1);
+        assert_eq!(cp["fsync_submit_syscall"]["count"], 1);
+        assert_eq!(cp["fsync_submit_return_to_cqe"]["count"], 1);
+        assert_eq!(cp["fsync_submit_start_to_cqe"]["count"], 1);
+        assert_eq!(cp["publish_lock_wait"]["count"], 1);
+        assert_eq!(cp["publish_to_durable"]["count"], 1);
+        assert_eq!(cp["publish_total"]["count"], 1);
         assert_eq!(cp["cycle_interval"]["count"], 1);
     }
 }

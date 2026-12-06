@@ -1308,8 +1308,14 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
     }
 
     #[cfg(feature = "bench")]
-    fn on_durability_sqe_submitted(&mut self, kind: DurabilitySqeKind, token: u64, at: Instant) {
-        let _ = (kind, token, at);
+    fn on_durability_sqe_submitted(
+        &mut self,
+        kind: DurabilitySqeKind,
+        token: u64,
+        submit_started_at: Instant,
+        submit_done_at: Instant,
+    ) {
+        let _ = (kind, token, submit_started_at, submit_done_at);
     }
 
     #[cfg(feature = "bench")]
@@ -2790,6 +2796,8 @@ enum WorkerCommand<B = DirectBuf> {
         reply: Sender<std::result::Result<u64, String>>,
     },
     Wake,
+    #[cfg(feature = "bench")]
+    FlushDiagnostics(Sender<()>),
     Shutdown(Sender<Result<(), String>>),
 }
 
@@ -3453,6 +3461,19 @@ impl<B: WorkerBuffer> IoWorker<B> {
         })
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) fn flush_durability_diagnostics(&self) {
+        let (tx, rx) = bounded(1);
+        if self
+            .commands
+            .send(WorkerCommand::FlushDiagnostics(tx))
+            .is_ok()
+        {
+            let _ = self.wake.signal_if_waiting();
+            let _ = rx.recv();
+        }
+    }
+
     pub(crate) fn close(mut self) -> Result<()> {
         self.shutdown_and_join()
     }
@@ -3740,6 +3761,10 @@ fn run_worker<B: WorkerBuffer>(
                     let _ = reply.send(Err(reason.clone()));
                 }
                 WorkerCommand::Wake => {}
+                #[cfg(feature = "bench")]
+                WorkerCommand::FlushDiagnostics(reply) => {
+                    let _ = reply.send(());
+                }
                 WorkerCommand::Shutdown(reply) => {
                     let _ = reply.send(Err(reason.clone()));
                 }
@@ -3808,6 +3833,13 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                         ));
                     }
                     Ok(WorkerCommand::Wake) => {}
+                    #[cfg(feature = "bench")]
+                    Ok(WorkerCommand::FlushDiagnostics(reply)) => {
+                        if let Some(handler) = durability_handler.as_deref_mut() {
+                            handler.on_worker_idle_flush_diagnostics();
+                        }
+                        let _ = reply.send(());
+                    }
                     Ok(WorkerCommand::Shutdown(reply)) => {
                         *shutdown_reply = Some(reply);
                         *stopping = true;
@@ -3986,6 +4018,13 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                     ));
                 }
                 Ok(WorkerCommand::Wake) => {}
+                #[cfg(feature = "bench")]
+                Ok(WorkerCommand::FlushDiagnostics(reply)) => {
+                    if let Some(handler) = durability_handler.as_deref_mut() {
+                        handler.on_worker_idle_flush_diagnostics();
+                    }
+                    let _ = reply.send(());
+                }
                 Ok(WorkerCommand::Shutdown(reply)) => {
                     *shutdown_reply = Some(reply);
                     *stopping = true;
@@ -4317,6 +4356,10 @@ fn submit_staged_writes<'h, B: WorkerBuffer>(
     mut submit: impl FnMut() -> io::Result<usize>,
     mut timestamp: impl FnMut() -> Option<std::time::Instant>,
 ) -> Result<(usize, Option<std::time::Instant>)> {
+    let record_timestamps = durability_handler
+        .as_deref()
+        .is_some_and(|handler| handler.worker_critical_path_enabled());
+    let submit_started_at = record_timestamps.then(Instant::now);
     let mut submitted_at = None;
     let submitted = retry_interrupted(|| {
         let result = submit();
@@ -4327,19 +4370,13 @@ fn submit_staged_writes<'h, B: WorkerBuffer>(
         result
     })
     .context("failed to submit WAL writes to io_uring")?;
-    #[cfg(feature = "bench")]
-    let submit_done_at = durability_handler
-        .as_deref()
-        .is_some_and(|handler| handler.worker_critical_path_enabled())
-        .then(Instant::now);
+    let submit_done_at = record_timestamps.then(Instant::now);
     mark_submitted_prefix(
         submitted,
         staged,
         core,
-        #[cfg(feature = "bench")]
         durability_handler,
-        #[cfg(feature = "bench")]
-        submit_done_at,
+        submit_started_at.zip(submit_done_at),
     )?;
 
     Ok((submitted, submitted_at))
@@ -4578,7 +4615,7 @@ fn mark_submitted_prefix<'h, B: WorkerBuffer>(
     staged: &mut VecDeque<WorkerSqeTag>,
     core: &mut WorkerCore<B>,
     mut durability_handler: Option<&mut (dyn DurabilityCqeHandler<B> + 'h)>,
-    submitted_at: Option<Instant>,
+    submit_window: Option<(Instant, Instant)>,
 ) -> Result<()> {
     ensure!(
         submitted <= staged.len(),
@@ -4588,8 +4625,7 @@ fn mark_submitted_prefix<'h, B: WorkerBuffer>(
         let tag = staged
             .pop_front()
             .expect("validated submitted prefix remains staged");
-        #[cfg(feature = "bench")]
-        if let Some(at) = submitted_at
+        if let Some((submit_started_at, submit_done_at)) = submit_window
             && let Some(handler) = durability_handler.as_deref_mut()
         {
             match tag.kind {
@@ -4597,11 +4633,17 @@ fn mark_submitted_prefix<'h, B: WorkerBuffer>(
                     handler.on_durability_sqe_submitted(
                         DurabilitySqeKind::FrontierWrite,
                         tag.token,
-                        at,
+                        submit_started_at,
+                        submit_done_at,
                     );
                 }
                 WorkerSqeKind::Fsync => {
-                    handler.on_durability_sqe_submitted(DurabilitySqeKind::Fsync, tag.token, at);
+                    handler.on_durability_sqe_submitted(
+                        DurabilitySqeKind::Fsync,
+                        tag.token,
+                        submit_started_at,
+                        submit_done_at,
+                    );
                 }
                 WorkerSqeKind::Data => {}
             }
