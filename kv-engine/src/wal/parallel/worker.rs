@@ -3982,10 +3982,6 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                 }
                 return Ok(());
             }
-            #[cfg(feature = "bench")]
-            if let Some(handler) = durability_handler.as_deref_mut() {
-                handler.on_worker_idle_flush_diagnostics();
-            }
             match commands.recv() {
                 Ok(WorkerCommand::Group { id, group, permit }) => {
                     #[cfg(feature = "bench")]

@@ -16480,6 +16480,8 @@ mod tests {
             publish_to_durable_ns: 25_000,
             publish_total_ns: 40_000,
             cycle_interval_ns: 600_000,
+            ppoll_retry_timeout_count: 2,
+            ppoll_coalesce_timeout_count: 1,
             ..Default::default()
         };
         snap.data_cqe_to_apply.record(50_000);
@@ -16516,6 +16518,8 @@ mod tests {
         assert_eq!(cp["publish_to_durable_ns"], 25_000);
         assert_eq!(cp["publish_total_ns"], 40_000);
         assert_eq!(cp["cycle_interval_ns"], 600_000);
+        assert_eq!(cp["ppoll_retry_timeout_count"], 2);
+        assert_eq!(cp["ppoll_coalesce_timeout_count"], 1);
         assert_eq!(cp["data_cqe_to_apply"]["count"], 1);
         assert_eq!(cp["fsync_submit_syscall"]["count"], 1);
         assert_eq!(cp["fsync_submit_return_to_cqe"]["count"], 1);

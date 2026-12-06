@@ -10056,6 +10056,8 @@ impl WorkerCriticalPathCollector {
         &mut self,
         duration: Duration,
         reason: crate::wal::parallel_worker::WorkerWaitWakeReason,
+        retry_active: bool,
+        coalescing_active: bool,
     ) {
         use crate::wal::parallel_worker::WorkerWaitWakeReason;
         let ns = duration.as_nanos().min(u64::MAX as u128) as u64;
@@ -10076,6 +10078,13 @@ impl WorkerCriticalPathCollector {
             WorkerWaitWakeReason::Timeout => {
                 self.snapshot.ppoll_wake_timeout_count =
                     self.snapshot.ppoll_wake_timeout_count.saturating_add(1);
+                if retry_active {
+                    self.snapshot.ppoll_retry_timeout_count =
+                        self.snapshot.ppoll_retry_timeout_count.saturating_add(1);
+                } else if coalescing_active {
+                    self.snapshot.ppoll_coalesce_timeout_count =
+                        self.snapshot.ppoll_coalesce_timeout_count.saturating_add(1);
+                }
             }
             WorkerWaitWakeReason::ImmediateCommand => {
                 self.snapshot.ppoll_wake_immediate_command_count = self
@@ -10641,8 +10650,11 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         duration: Duration,
         reason: crate::wal::parallel_worker::WorkerWaitWakeReason,
     ) {
+        let retry_active = self.state_machine.coordinator_retry_after.is_some();
+        let coalescing_active =
+            matches!(self.state_machine.phase, DurabilityPhase::Coalescing { .. });
         if let Some(collector) = self.critical_path.as_mut() {
-            collector.on_worker_wait_finished(duration, reason);
+            collector.on_worker_wait_finished(duration, reason, retry_active, coalescing_active);
         }
     }
 
@@ -31110,6 +31122,18 @@ mod tests {
         );
         collector.finish_retry(t0 + Duration::from_micros(200));
         collector.finish_data_apply(t0 + Duration::from_micros(210));
+        collector.on_worker_wait_finished(
+            Duration::from_micros(200),
+            crate::wal::parallel_worker::WorkerWaitWakeReason::Timeout,
+            true,
+            false,
+        );
+        collector.on_worker_wait_finished(
+            Duration::from_micros(100),
+            crate::wal::parallel_worker::WorkerWaitWakeReason::Timeout,
+            false,
+            true,
+        );
         collector.flush();
 
         let contention_summary = slot.lock().summarize();
@@ -31128,6 +31152,9 @@ mod tests {
         assert_eq!(contention_summary.coordinator_retry_count, 3);
         assert!(contention_summary.coordinator_retry_wait_ns >= 200_000);
         assert_eq!(contention_summary.data_cqe_to_apply.count, 2);
+        assert_eq!(contention_summary.ppoll_wake_timeout_count, 2);
+        assert_eq!(contention_summary.ppoll_retry_timeout_count, 1);
+        assert_eq!(contention_summary.ppoll_coalesce_timeout_count, 1);
 
         Ok(())
     }

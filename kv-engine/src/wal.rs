@@ -443,6 +443,8 @@ pub struct WalWorkerCriticalPathSnapshot {
     pub ppoll_wake_command_count: u64,
     pub ppoll_wake_both_count: u64,
     pub ppoll_wake_timeout_count: u64,
+    pub ppoll_retry_timeout_count: u64,
+    pub ppoll_coalesce_timeout_count: u64,
     pub ppoll_wake_immediate_command_count: u64,
     pub ppoll_wake_immediate_deadline_count: u64,
     pub data_cqe_to_apply: WalWorkerLatencyHistogram,
@@ -492,6 +494,8 @@ pub struct WalWorkerCriticalPathSummary {
     pub ppoll_wake_command_count: u64,
     pub ppoll_wake_both_count: u64,
     pub ppoll_wake_timeout_count: u64,
+    pub ppoll_retry_timeout_count: u64,
+    pub ppoll_coalesce_timeout_count: u64,
     pub ppoll_wake_immediate_command_count: u64,
     pub ppoll_wake_immediate_deadline_count: u64,
     pub data_cqe_to_apply: WalWorkerStageLatencySummary,
@@ -586,6 +590,12 @@ impl WalWorkerCriticalPathSnapshot {
             ppoll_wake_timeout_count: self
                 .ppoll_wake_timeout_count
                 .saturating_sub(before.ppoll_wake_timeout_count),
+            ppoll_retry_timeout_count: self
+                .ppoll_retry_timeout_count
+                .saturating_sub(before.ppoll_retry_timeout_count),
+            ppoll_coalesce_timeout_count: self
+                .ppoll_coalesce_timeout_count
+                .saturating_sub(before.ppoll_coalesce_timeout_count),
             ppoll_wake_immediate_command_count: self
                 .ppoll_wake_immediate_command_count
                 .saturating_sub(before.ppoll_wake_immediate_command_count),
@@ -651,6 +661,8 @@ impl WalWorkerCriticalPathSnapshot {
             ppoll_wake_command_count: self.ppoll_wake_command_count,
             ppoll_wake_both_count: self.ppoll_wake_both_count,
             ppoll_wake_timeout_count: self.ppoll_wake_timeout_count,
+            ppoll_retry_timeout_count: self.ppoll_retry_timeout_count,
+            ppoll_coalesce_timeout_count: self.ppoll_coalesce_timeout_count,
             ppoll_wake_immediate_command_count: self.ppoll_wake_immediate_command_count,
             ppoll_wake_immediate_deadline_count: self.ppoll_wake_immediate_deadline_count,
             data_cqe_to_apply: self.data_cqe_to_apply.summarize(),
