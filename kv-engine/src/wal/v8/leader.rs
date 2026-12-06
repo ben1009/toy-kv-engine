@@ -13758,7 +13758,6 @@ impl WalV8ParallelWriter {
         self.segment_driver_enabled
     }
 
-    #[allow(dead_code)]
     pub(crate) fn worker_durability_enabled(&self) -> bool {
         self.worker_durability_enabled
     }
@@ -29679,6 +29678,101 @@ mod tests {
             sync_handle.join().expect("sync waiter joins");
             async_handle.join().expect("async waiter joins");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn u2_2c_engine_native_async_put_uses_worker_durability() -> Result<()> {
+        use crate::{
+            lsm_storage::{KvEngine, LsmStorageOptions},
+            pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions},
+            tests::harness::is_io_uring_unavailable_error as engine_io_uring_unavailable,
+            wal::WalIoMode,
+        };
+
+        let root = tempfile::tempdir()?;
+        let db = root.path().join("db");
+        let repo = root.path().join("repo");
+        let options = || {
+            let mut opts = LsmStorageOptions::default_for_test();
+            opts.enable_wal = true;
+            opts.target_sst_size = 1 << 20;
+            opts
+        };
+
+        let engine =
+            match with_v8_worker_durability_for_test(|| -> Result<Option<Arc<KvEngine>>> {
+                let engine =
+                    match KvEngine::open_with_wal_io_mode(&db, options(), WalIoMode::Parallel) {
+                        Ok(engine) => engine,
+                        Err(error) if engine_io_uring_unavailable(&error) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                engine.enable_pitr(PitrOptions {
+                    repository: repo.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: Duration::from_secs(60),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })? {
+                Some(engine) => engine,
+                None => {
+                    eprintln!("skipping test (io_uring unavailable)");
+                    return Ok(());
+                }
+            };
+
+        let active_memtable = Arc::clone(&engine.inner.state.load().memtable);
+        assert!(
+            active_memtable.v8_worker_durability_enabled(),
+            "PITR V8 active memtable must run in Unified Worker durability mode"
+        );
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let mut handles = Vec::new();
+            for i in 0..32_u64 {
+                let engine = Arc::clone(&engine);
+                handles.push(tokio::spawn(async move {
+                    let key = format!("async-u2-2c-{i:04}");
+                    let val = format!("value-{i:04}");
+                    engine.put_async(key.as_bytes(), val.as_bytes()).await
+                }));
+            }
+            for handle in handles {
+                handle.await??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+
+        for i in 0..32_u64 {
+            let key = format!("async-u2-2c-{i:04}");
+            let expected = format!("value-{i:04}");
+            assert_eq!(
+                engine.get(key.as_bytes())?.as_deref(),
+                Some(expected.as_bytes())
+            );
+        }
+        engine.close()?;
+
+        let reopened = KvEngine::open_with_wal_io_mode(&db, options(), WalIoMode::Parallel)?;
+        for i in 0..32_u64 {
+            let key = format!("async-u2-2c-{i:04}");
+            let expected = format!("value-{i:04}");
+            assert_eq!(
+                reopened.get(key.as_bytes())?.as_deref(),
+                Some(expected.as_bytes())
+            );
+        }
+        reopened.close()?;
         Ok(())
     }
 
