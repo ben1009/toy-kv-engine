@@ -2073,6 +2073,7 @@ struct WalIoDiagnosticsRecord {
     dedicated_durability_driver_enabled: bool,
     worker_durability_enabled: bool,
     worker_coalesce_mode: String,
+    worker_coordinator_retry_us: u64,
     worker_critical_path_enabled: bool,
     #[cfg(feature = "bench")]
     #[serde(skip)]
@@ -2263,6 +2264,7 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
             dedicated_durability_driver_enabled: diagnostics.dedicated_durability_driver_enabled,
             worker_durability_enabled: diagnostics.worker_durability_enabled,
             worker_coalesce_mode: diagnostics.worker_coalesce_mode.to_string(),
+            worker_coordinator_retry_us: diagnostics.worker_coordinator_retry_us,
             worker_critical_path_enabled: diagnostics.worker_critical_path_enabled,
             worker_critical_path_snapshot: diagnostics.worker_critical_path_snapshot,
             dedicated_durability_diagnostics_enabled: diagnostics
@@ -2362,6 +2364,7 @@ impl WalIoDiagnosticsRecord {
             && self.dedicated_durability_driver_enabled == other.dedicated_durability_driver_enabled
             && self.worker_durability_enabled == other.worker_durability_enabled
             && self.worker_coalesce_mode == other.worker_coalesce_mode
+            && self.worker_coordinator_retry_us == other.worker_coordinator_retry_us
             && self.worker_critical_path_enabled == other.worker_critical_path_enabled
             && self.dedicated_durability_diagnostics_enabled
                 == other.dedicated_durability_diagnostics_enabled
@@ -13605,6 +13608,7 @@ mod tests {
                         dedicated_durability_driver_enabled: false,
                         worker_durability_enabled: false,
                         worker_coalesce_mode: "dynamic".to_string(),
+                        worker_coordinator_retry_us: 200,
                         worker_critical_path_enabled: false,
                         #[cfg(feature = "bench")]
                         worker_critical_path_snapshot: None,
@@ -13687,6 +13691,7 @@ mod tests {
                         dedicated_durability_driver_enabled: false,
                         worker_durability_enabled: false,
                         worker_coalesce_mode: "dynamic".to_string(),
+                        worker_coordinator_retry_us: 200,
                         worker_critical_path_enabled: false,
                         #[cfg(feature = "bench")]
                         worker_critical_path_snapshot: None,
@@ -13793,6 +13798,14 @@ mod tests {
             assert_eq!(
                 json["result"]["wal_pipeline"]["wal_io_end"]["worker_coalesce_mode"],
                 "dynamic"
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_start"]["worker_coordinator_retry_us"],
+                200
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_end"]["worker_coordinator_retry_us"],
+                200
             );
             assert_eq!(
                 json["result"]["wal_pipeline"]["wal_io_start"]["worker_critical_path_enabled"],
