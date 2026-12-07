@@ -2,24 +2,31 @@
 
 ## Decision & U4.2 Acceptance Evaluation
 
-- **`frontier_prepare_busy_count` contention drops by 68–94%, meeting the `-90%` target on `Point w=16` and `Point w=32`**:
-  - `Point w=32` (`U4.2 Worker-local` vs `U4.1b Worker-local`): `frontier_prepare_busy_count` 5-repetition median dropped from `3,052` to `177` (**-94.0%** paired), and `Retry Wait/Sync` dropped from `6.618` to `0.417 µs` (**-93.6%** paired).
-  - `Point w=16`: `frontier_prepare_busy_count` dropped from `1,425` to `102` (**-92.5%** paired), and `Retry Wait/Sync` dropped from `1.579` to `0.126 µs` (**-92.1%** paired).
-  - `Async C16`: `frontier_prepare_busy_count` dropped from `539` to `119` (**-77.9%** paired), and `Retry Wait/Sync` dropped from `0.587` to `0.303 µs` (**-48.4%** paired).
-  - `Batch16 w=16`: `3 -> 0` (**-87.5%** paired); `Batch64 w=16`: `33 -> 9` (**-67.7%** paired).
+**Architectural validation PASS; RFC 034 performance acceptance FAIL (not yet met).** Splitting `FrontierAllocatorState` from `CoordinatorState` (`PR #650`) succeeded in cutting `frontier_prepare_busy_count` by 68–94% without regressing `Segment`, but reducing allocator lock contention did not improve throughput, confirming that allocator/coordinator lock contention is no longer the primary bottleneck in `Worker-local` mode.
+
+| Acceptance Criterion | Result | Observed Evidence |
+| --- | --- | --- |
+| `Point w=16` `frontier_prepare_busy_count` `-90%` | **PASS** | `1,425 -> 102` (**-92.5%** paired; `Retry Wait/Sync`: `1.579 -> 0.126 µs`, **-92.1%**) |
+| `Point w=32` `frontier_prepare_busy_count` `-90%` | **PASS** | `3,052 -> 177` (**-94.0%** paired; `Retry Wait/Sync`: `6.618 -> 0.417 µs`, **-93.6%**) |
+| `Async C16` `frontier_prepare_busy_count` `-90%` | **FAIL** | `539 -> 119` (**-77.9%** paired; `Retry Wait/Sync`: `0.587 -> 0.303 µs`, **-48.4%**) |
+| `Segment` non-regression (`U4.2 Seg` vs `U4.1b Seg`) | **PASS** | Paired throughput `-1.08%` to `+2.11%` across all 6 workloads |
+| `Point w=32 >= Segment` (`U4.2 WL` vs `U4.2 Seg`) | **FAIL** | **-4.10%** paired (`63,692.2` vs `66,417.3` puts/s, 1/5 reps improved) |
+| `Batch16 vs Segment` `<= 3%` drop (`U4.2 WL` vs `U4.2 Seg`) | **FAIL** | **-6.30%** paired (`392,501.2` vs `420,392.6` puts/s, 0/5 reps improved; trails in all 5 reps) |
+| `Batch64 vs Segment` `<= 3%` drop (`U4.2 WL` vs `U4.2 Seg`) | **PASS** | **+0.20%** paired (`629,912.9` vs `628,686.9` puts/s, 4/5 reps improved) |
+
+- **`frontier_prepare_busy_count` contention**:
+  - `Batch16 w=16`: `3 -> 0` (**-87.5%** paired across the 4 non-zero baseline repetitions; Rep 3 is `0 -> 0`).
+  - `Batch64 w=16`: `33 -> 9` (**-67.7%** paired).
   - `data_apply_busy_count == 0`, `ready_snapshot_busy_count == 0`, and `pending_data_groups_max == 0` across all 60 Worker-local runs (`U4.1b` and `U4.2`).
-- **`Segment` non-regression (`U4.2 Segment` vs `U4.1b Segment`) — PASS**:
-  - Paired median throughput deltas are within normal run-to-run variance across all 6 workloads: `Point w=1` **+2.11%** (4/5), `Point w=16` **-1.08%** (2/5), `Point w=32` **+0.19%** (3/5), `Async C16` **-1.03%** (1/5), `Batch16 w=16` **-0.76%** (1/5), `Batch64 w=16` **+0.48%** (3/5).
-- **Throughput & `Segment` parity (`U4.2 Worker-local`) — NOT YET MET**:
-  - Eliminating `frontier_prepare_busy_count` did not translate into higher throughput (`U4.2 Worker-local` vs `U4.1b Worker-local` paired median throughput is flat at **-0.54% to +0.35%** across all 6 workloads).
-  - `Point w=32` (`U4.2 Worker-local` vs `U4.2 Segment`): **-4.10%** paired median throughput (`63,692.2` vs `66,417.3` puts/s, 1/5 reps improved; `>= Segment` target **FAIL**).
-  - `Batch16 w=16` (`U4.2 Worker-local` vs `U4.2 Segment`): **-6.30%** paired median throughput (`392,501.2` vs `420,392.6` puts/s, 0/5 reps improved; `<= 3%` drop limit **FAIL**).
-  - `Batch64 w=16` (`U4.2 Worker-local` vs `U4.2 Segment`): **+0.20%** paired median throughput (`629,912.9` vs `628,686.9` puts/s, 4/5 reps improved; **PASS**).
-  - `Point w=1` (`-9.57%`), `Point w=16` (`-9.34%`), and `Async C16` (`-7.88%`) continue to trail `U4.2 Segment`, while `U4.2 Worker-local` maintains **-2.16% to -11.32%** lower CPU/put than `U4.2 Segment` across all 6 workloads.
-- **Conclusion & Next Steps (U4.4)**:
-  - U4.2 (`PR #650`) successfully removes `FrontierAllocatorState` lock contention without regressing `Segment`. Allocator/coordinator lock contention is no longer the primary throughput bottleneck in `Worker-local` mode.
-  - Keep `worker_durability_state_mode=worker_local` behind `feature = "bench"` until full RFC 034 acceptance passes.
-  - Next diagnostic step is **U4.4**: investigate `io_uring` `fsync` vs synchronous `fdatasync` latency, worker event-loop scheduling/wakeup overhead, and sync-interval/coalescing differences between `Worker-local` and `Segment`.
+- **Throughput & `Segment` parity (`U4.2 Worker-local`)**:
+  - Reducing `frontier_prepare_busy_count` did not translate into higher throughput (`U4.2 Worker-local` vs `U4.1b Worker-local` paired median throughput is flat at **-0.54% to +0.35%** across all 6 workloads).
+  - `Point w=1` (`-9.57%`), `Point w=16` (`-9.34%`), `Point w=32` (`-4.10%`), `Async C16` (`-7.88%`), and `Batch16 w=16` (`-6.30%`, trailing in all 5 repetitions) still lag `U4.2 Segment`, while `U4.2 Worker-local` maintains **-2.16% to -11.32%** lower CPU/put than `U4.2 Segment` across all 6 workloads.
+- **Conclusion & Next Steps**:
+  - **U4.2 (`PR #650`)**: Retain and merge; keep `worker_durability_state_mode=worker_local` behind `feature = "bench"` until full RFC 034 acceptance passes.
+  - **U4.4 (P0 — immediate)**: Diagnose `io_uring` `fsync` vs synchronous `fdatasync` latency, worker event-loop scheduling/wakeup overhead, and sync-interval/coalescing differences, including a control arm with `worker_critical_path` diagnostics disabled to isolate instrumentation overhead.
+  - **U4.6 (P1 — parallel)**: Evaluate Rust global allocator impact.
+  - **U4.3 (P1 — measure first)**: Split-measure publication sub-phases (`CoordinatorState` publication lock wait, ticket resource retirement, Progress Ring retirement, quota release, waiter notification) before modifying publication.
+  - **Lock-free Progress Ring (P2)**: Deferred.
 
 ## Method & Provenance
 
@@ -28,7 +35,7 @@
   - Baseline (`U4.1b`, `main`): `560f35177f1cb582332b191535885279ad0c9e20` (`write-perf` SHA-256: `c7ef1f436167426cd675d637f0396df93f3795471bbd93790974e6ea0039ca79`)
   - Candidate (`U4.2`, `PR #650`): `2fdd5bd374af7c205f26d1e00681b0cf6eedccf9` (`write-perf` SHA-256: `1a154ce6848283b5e1594cffdd4738b57b0be75a907b955124be958e7c6b75d9`)
   - Source patch SHA-256: `a07d5243afddba86c40976cb787cd3a753ee53780b2eb539af68accfb3949e9c`
-- **Observed I/O Metadata** (`wal_io_stable: true`, identical across all 120 runs):
+- **Observed I/O Metadata** (`wal_io_stable: true` per run between start and end; the observed I/O settings below matched across all 120 runs):
   - `data`: `o_direct = true`
   - `frontier`: `o_direct = true`
   - `sync`: `o_direct = false`
@@ -43,7 +50,7 @@
   - **Suite & run-level verification** (`verify_v8_u4_2_results_directory`: `verified: true`, `planned: 120`, `observed: 120`, `errors: []`):
     - `summary.json`: `complete: true`, `results_len: 120`.
     - `remote-exit.json`: `failed: false`, `runs_started: 120`, `runs_attempted: 120`.
-    - **Per-run files**: All 120 planned run directories (`r{1..5}-w{1,16,32}-{point,async_point_c16,batch16,batch64}-{u4_2_u41b_segment,u4_2_u41b_worker_local,u4_2_u42_segment,u4_2_u42_worker_local}`) contain a successful `result.json` (`ops: 100000`, `wal_io_stable: true`) and matching `run-metadata.json`.
+    - **Per-run files**: All 120 planned run directories (`r{1..5}-{w1-point,w16-point,w32-point,w16-async_point_c16,w16-batch16,w16-batch64}-{u4_2_u41b_segment,u4_2_u41b_worker_local,u4_2_u42_segment,u4_2_u42_worker_local}`) contain a successful `result.json` (`ops: 100000`, `wal_io_stable: true`) and matching `run-metadata.json`.
   - **Cloud teardown**: The benchmark VM, temporary SSH firewall rule, and temporary isolated Terraform VPC/subnet were destroyed and verified absent (`instances`, `firewall-rules`, `networks`, `subnets`, and `routes` filtered for `walbench` all empty) after local verification passed.
 
 ## 5-Repetition Absolute Medians (120 Runs)
@@ -101,6 +108,8 @@ Percentages are 5-repetition medians of per-repetition paired relative deltas (p
 | `Batch64 w=16` | C vs A (`U4.2 Seg` vs `U4.1b Seg`) | +0.48% (3/5) | +0.55% | — |
 
 ## Worker-Local Retry & Critical-Path Breakdown (5-Repetition Medians)
+
+Note: `Publish Lock Wait/Sync` (`publish_lock_wait_ns`) only measures acquiring `frontier.lock()` and does **not** include the subsequent `CoordinatorState` lock acquisition inside `publish_durable_frontier_with_validated_prefix()`. Therefore, the `0.1–0.3 µs/sync` values below do not rule out publication-side lock contention (which requires split-phase measurement in U4.3).
 
 | Workload / Arm | Retry Episodes | Busy (`data`/`ready`/`prep`) | `pending_data_groups_max` | `data_cqe_to_apply` avg / p99 (ns) | `retry_deadline_hit_count` | `ppoll_retry_timeout_count` | Coalesce Wait/Sync (µs) | Publish Lock Wait/Sync (µs) |
 | --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
