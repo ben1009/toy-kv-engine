@@ -4084,9 +4084,10 @@ impl WalV8ParallelCoordinator {
     /// one state snapshot. Unfinished DATA and reserved FRONTIERs do not
     /// advance the first two fields.
     pub(crate) fn published_cursor(&self) -> (u64, u64, u64) {
+        #[cfg(feature = "bench")]
+        let _retry_notify = WorkerRetryNotifyGuard(&self.inner);
         let state = self.inner.state.lock();
-        let last_frontier_end =
-            AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock()).last_frontier_end;
+        let last_frontier_end = self.inner.allocator.lock().last_frontier_end;
 
         (
             state.durable_ticket_end,
@@ -4166,16 +4167,12 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")]
         let _retry_notify = WorkerRetryNotifyGuard(&self.inner);
         let state = self.inner.state.lock();
-        let alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
+        let alloc = self.inner.allocator.lock();
         ensure!(
             !state.poisoned && !alloc.poisoned,
             "v8 Parallel coordinator is poisoned"
         );
-        let result = update(alloc.next_data_offset);
-        drop(alloc);
-        drop(state);
-
-        result
+        update(alloc.next_data_offset)
     }
 
     pub(crate) fn change_generation(&self) -> u64 {
@@ -9577,6 +9574,78 @@ mod tests {
         assert_eq!(published, Some(reservation));
         coord.publish_durable_frontier_with_validated_prefix(reservation, prefix)?;
         encoded.disarm_after_durable();
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn with_allocation_tail_wakes_only_after_releasing_both_state_and_allocator_locks() -> Result<()>
+    {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let coord = cursor_ring_coordinator(4)?;
+        coord.set_event_driven_worker_retry(true);
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let both_unlocked_on_wake = Arc::new(AtomicBool::new(true));
+        let wake_count_cb = Arc::clone(&wake_count);
+        let both_unlocked_cb = Arc::clone(&both_unlocked_on_wake);
+        let inner_weak = Arc::downgrade(&coord.inner);
+        let inner_drop_check = Arc::downgrade(&coord.inner);
+        coord.set_worker_retry_wake_observer_for_test(Arc::new(move || {
+            let inner = inner_weak.upgrade().expect("coordinator must be alive");
+            let state_unlocked = inner.state.try_lock().is_some();
+            let alloc_unlocked = inner.allocator.try_lock().is_some();
+            if !state_unlocked || !alloc_unlocked {
+                both_unlocked_cb.store(false, Ordering::Release);
+            }
+            wake_count_cb.fetch_add(1, Ordering::AcqRel);
+        }));
+
+        // 1. Normal Ok(()) return path.
+        coord.with_allocation_tail(|_| {
+            coord
+                .inner
+                .worker_retry_interest
+                .store(true, Ordering::Release);
+            Ok(())
+        })?;
+        assert_eq!(wake_count.load(Ordering::Acquire), 1);
+        assert!(both_unlocked_on_wake.load(Ordering::Acquire));
+        assert!(coord.take_worker_retry_notified());
+
+        // 2. Early Err return path.
+        let err = coord.with_allocation_tail(|_| -> Result<()> {
+            coord
+                .inner
+                .worker_retry_interest
+                .store(true, Ordering::Release);
+            anyhow::bail!("early error inside with_allocation_tail");
+        });
+        assert!(err.is_err());
+        assert_eq!(wake_count.load(Ordering::Acquire), 2);
+        assert!(both_unlocked_on_wake.load(Ordering::Acquire));
+        assert!(coord.take_worker_retry_notified());
+
+        // 3. Panic unwind path.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = coord.with_allocation_tail(|_| -> Result<()> {
+                coord
+                    .inner
+                    .worker_retry_interest
+                    .store(true, Ordering::Release);
+                panic!("simulated unwind inside with_allocation_tail");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(wake_count.load(Ordering::Acquire), 3);
+        assert!(both_unlocked_on_wake.load(Ordering::Acquire));
+        assert!(coord.take_worker_retry_notified());
+
+        drop(coord);
+        assert!(
+            inner_drop_check.upgrade().is_none(),
+            "coordinator must drop cleanly without an Arc cycle"
+        );
         Ok(())
     }
 
