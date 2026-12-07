@@ -9589,10 +9589,12 @@ mod tests {
         let both_unlocked_on_wake = Arc::new(AtomicBool::new(true));
         let wake_count_cb = Arc::clone(&wake_count);
         let both_unlocked_cb = Arc::clone(&both_unlocked_on_wake);
-        let coord_cb = coord.clone();
+        let inner_weak = Arc::downgrade(&coord.inner);
+        let inner_drop_check = Arc::downgrade(&coord.inner);
         coord.set_worker_retry_wake_observer_for_test(Arc::new(move || {
-            let state_unlocked = coord_cb.inner.state.try_lock().is_some();
-            let alloc_unlocked = coord_cb.inner.allocator.try_lock().is_some();
+            let inner = inner_weak.upgrade().expect("coordinator must be alive");
+            let state_unlocked = inner.state.try_lock().is_some();
+            let alloc_unlocked = inner.allocator.try_lock().is_some();
             if !state_unlocked || !alloc_unlocked {
                 both_unlocked_cb.store(false, Ordering::Release);
             }
@@ -9638,6 +9640,12 @@ mod tests {
         assert_eq!(wake_count.load(Ordering::Acquire), 3);
         assert!(both_unlocked_on_wake.load(Ordering::Acquire));
         assert!(coord.take_worker_retry_notified());
+
+        drop(coord);
+        assert!(
+            inner_drop_check.upgrade().is_none(),
+            "coordinator must drop cleanly without an Arc cycle"
+        );
         Ok(())
     }
 
