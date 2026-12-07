@@ -369,6 +369,9 @@ impl Drop for WalV8AsyncDurabilityWaiter {
 const COORDINATOR_FLAG_POISONED: u8 = 1 << 0;
 const COORDINATOR_FLAG_CLOSED: u8 = 1 << 1;
 
+#[cfg(test)]
+type TicketHookForTest = Arc<dyn Fn(u64) + Send + Sync>;
+
 struct CoordinatorInner {
     state: Mutex<CoordinatorState>,
     /// Minimal allocator and FRONTIER reservation state (RFC 034 U4.2).
@@ -427,6 +430,8 @@ struct CoordinatorInner {
     worker_retry_wake_observer_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(all(feature = "bench", test))]
     worker_retry_interest_observer_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    after_allocator_advance_before_ring_init_hook_for_test: Mutex<Option<TicketHookForTest>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -798,6 +803,11 @@ struct CoordinatorState {
     reserved_preparation_bytes: u64,
     tickets: VecDeque<TicketState>,
     outstanding_batch_tickets: usize,
+    /// Read-only mirror of `FrontierAllocatorState::last_frontier_ticket_end`,
+    /// updated under `state.lock()` during `finish_durable_publish_locked()` so
+    /// non-blocking Coordinator-mode `try_frontier_ready_snapshot()` never blocks
+    /// on `allocator.lock()`.
+    last_frontier_ticket_end: u64,
     change_generation: u64,
     durability_generation: u64,
     durability_driver_active: bool,
@@ -1441,7 +1451,7 @@ impl WalV8ParallelCoordinator {
         }
 
         let state = self.inner.state.lock();
-        let alloc = self.inner.allocator.lock();
+        let alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
         ensure!(
             state.tickets.is_empty()
                 && state.next_ticket == state.durable_ticket_end
@@ -1714,6 +1724,7 @@ impl WalV8ParallelCoordinator {
                     reserved_preparation_bytes: 0,
                     tickets,
                     outstanding_batch_tickets: 0,
+                    last_frontier_ticket_end: config.next_ticket,
                     change_generation: 0,
                     durability_generation: 0,
                     durability_driver_active: false,
@@ -1793,6 +1804,8 @@ impl WalV8ParallelCoordinator {
                 worker_retry_wake_observer_for_test: Mutex::new(None),
                 #[cfg(all(feature = "bench", test))]
                 worker_retry_interest_observer_for_test: Mutex::new(None),
+                #[cfg(test)]
+                after_allocator_advance_before_ring_init_hook_for_test: Mutex::new(None),
             }),
         })
     }
@@ -1928,8 +1941,7 @@ impl WalV8ParallelCoordinator {
                 }
             }
         }
-        let last_frontier_ticket_end = self.inner.allocator.lock().last_frontier_ticket_end;
-        if !ready_prefix_reaches_frontier_floor(&state, last_frontier_ticket_end, prefix.len()) {
+        if !ready_prefix_reaches_frontier_floor(&state, prefix.len()) {
             prefix.clear();
         }
         prefix
@@ -2422,7 +2434,7 @@ impl WalV8ParallelCoordinator {
         let snapshot = if let Some(cursor) = state.ready_cursor
             && !capture_monotonic_ns
         {
-            cursor_frontier_snapshot_locked(&self.inner, &state, cursor)
+            cursor_frontier_snapshot_locked(&state, cursor)
         } else {
             frontier_ready_snapshot_locked(&self.inner, &state, capture_monotonic_ns)
         };
@@ -3303,7 +3315,7 @@ impl WalV8ParallelCoordinator {
             anyhow::bail!("v8 durable FRONTIER end overflows");
         };
         {
-            let alloc = self.inner.allocator.lock();
+            let alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
             if alloc.pending_frontier != Some(reservation)
                 || frontier_end < alloc.last_frontier_end
                 || frontier_end > alloc.next_data_offset
@@ -3425,7 +3437,7 @@ impl WalV8ParallelCoordinator {
             anyhow::bail!("v8 durable FRONTIER end overflows");
         };
         {
-            let alloc = self.inner.allocator.lock();
+            let alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
             if alloc.pending_frontier != Some(reservation)
                 || frontier_end < alloc.last_frontier_end
                 || frontier_end > alloc.next_data_offset
@@ -3594,6 +3606,7 @@ impl WalV8ParallelCoordinator {
         let durable_ticket_start = state.durable_ticket_end;
         state.durable_ticket_end = reservation.ticket_end;
         state.durable_prefix_digest = reservation.prefix_digest;
+        state.last_frontier_ticket_end = reservation.preceding_ticket_end;
         {
             let mut alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
             alloc.durable_ticket_end = reservation.ticket_end;
@@ -4045,7 +4058,8 @@ impl WalV8ParallelCoordinator {
     /// advance the first two fields.
     pub(crate) fn published_cursor(&self) -> (u64, u64, u64) {
         let state = self.inner.state.lock();
-        let last_frontier_end = self.inner.allocator.lock().last_frontier_end;
+        let last_frontier_end =
+            AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock()).last_frontier_end;
 
         (
             state.durable_ticket_end,
@@ -4096,7 +4110,9 @@ impl WalV8ParallelCoordinator {
             && state.durability_driver_waiters == 0
             && !state.closed
             && !state.poisoned
-            && self.inner.allocator.lock().pending_frontier.is_none()
+            && AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock())
+                .pending_frontier
+                .is_none()
     }
 
     /// Run a diagnostics-state update while excluding ticket admission. This
@@ -4110,7 +4126,7 @@ impl WalV8ParallelCoordinator {
     }
 
     pub(crate) fn last_frontier_end(&self) -> u64 {
-        self.inner.allocator.lock().last_frontier_end
+        AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock()).last_frontier_end
     }
 
     /// Keep all admitted DATA and reserved FRONTIER ranges stable while
@@ -4123,7 +4139,7 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")]
         let _retry_notify = WorkerRetryNotifyGuard(&self.inner);
         let state = self.inner.state.lock();
-        let alloc = self.inner.allocator.lock();
+        let alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
         ensure!(
             !state.poisoned && !alloc.poisoned,
             "v8 Parallel coordinator is poisoned"
@@ -4748,6 +4764,17 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
         };
         let _ = data_end;
 
+        #[cfg(test)]
+        if let Some(hook) = self
+            .inner
+            .after_allocator_advance_before_ring_init_hook_for_test
+            .lock()
+            .as_ref()
+            .cloned()
+        {
+            hook(ticket);
+        }
+
         if let Some(progress_ring) = &self.inner.progress_ring
             && let Err(error) = progress_ring.initialize(assignment, &plan, reserved_bytes)
         {
@@ -4973,15 +5000,11 @@ fn empty_frontier_ready_snapshot() -> WalV8FrontierReadySnapshot {
     }
 }
 
-fn ready_prefix_reaches_frontier_floor(
-    state: &CoordinatorState,
-    last_frontier_ticket_end: u64,
-    ticket_count: usize,
-) -> bool {
+fn ready_prefix_reaches_frontier_floor(state: &CoordinatorState, ticket_count: usize) -> bool {
     state
         .durable_ticket_end
         .saturating_add(u64::try_from(ticket_count).unwrap_or(u64::MAX))
-        >= last_frontier_ticket_end
+        >= state.last_frontier_ticket_end
 }
 
 fn empty_ready_prefix_like(prefix: &WalV8ReadyPrefix) -> WalV8ReadyPrefix {
@@ -4997,16 +5020,10 @@ fn empty_ready_prefix_like(prefix: &WalV8ReadyPrefix) -> WalV8ReadyPrefix {
 }
 
 fn enforce_frontier_ticket_floor(
-    inner: &CoordinatorInner,
     state: &CoordinatorState,
     snapshot: &mut WalV8FrontierReadySnapshot,
 ) {
-    let last_frontier_ticket_end = inner.allocator.lock().last_frontier_ticket_end;
-    if !ready_prefix_reaches_frontier_floor(
-        state,
-        last_frontier_ticket_end,
-        snapshot.ready_prefix.len(),
-    ) {
+    if !ready_prefix_reaches_frontier_floor(state, snapshot.ready_prefix.len()) {
         snapshot.ready_prefix = empty_ready_prefix_like(&snapshot.ready_prefix);
     }
 }
@@ -5116,13 +5133,12 @@ fn frontier_ready_snapshot_locked(
             capture_monotonic_ns.then(crate::mem_table::benchmark_monotonic_ns);
     }
 
-    enforce_frontier_ticket_floor(inner, state, &mut snapshot);
+    enforce_frontier_ticket_floor(state, &mut snapshot);
 
     Ok(snapshot)
 }
 
 fn cursor_frontier_snapshot_locked(
-    inner: &CoordinatorInner,
     state: &CoordinatorState,
     cursor: WalV8ReadyCursor,
 ) -> Result<WalV8FrontierReadySnapshot> {
@@ -5158,7 +5174,7 @@ fn cursor_frontier_snapshot_locked(
     );
     snapshot.has_outstanding_batch_tickets = state.outstanding_batch_tickets > 0;
     snapshot.closed = state.closed;
-    enforce_frontier_ticket_floor(inner, state, &mut snapshot);
+    enforce_frontier_ticket_floor(state, &mut snapshot);
     Ok(snapshot)
 }
 
@@ -5580,7 +5596,7 @@ impl CoordinatorInner {
 }
 
 fn poison_locked(inner: &CoordinatorInner, state: &mut DurabilityStateGuard<'_>) {
-    inner.allocator.lock().poisoned = true;
+    AllocatorStateGuard::new(inner, inner.allocator.lock()).poisoned = true;
     if !state.poisoned {
         state.poisoned = true;
         inner
@@ -9545,6 +9561,103 @@ mod tests {
         assert!(coord.inner.allocator.lock().poisoned);
 
         encoded.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn worker_local_frontier_reservation_during_dual_cursor_admission_window_preserves_physical_floor()
+    -> Result<()> {
+        let coord = cursor_ring_coordinator(4)?;
+        let batch0 = batch(10);
+        let mut encoded0 = admit(&batch0, &coord)?.encode()?;
+        let prefix0 = make_validated_prefix_for_test(&coord, &encoded0)?;
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = Mutex::new(Some(resume_rx));
+        *coord
+            .inner
+            .after_allocator_advance_before_ring_init_hook_for_test
+            .lock() = Some(Arc::new(move |ticket| {
+            if ticket == 1 {
+                let _ = paused_tx.send(());
+                if let Some(rx) = resume_rx.lock().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+        }));
+
+        let coord_bg = coord.clone();
+        let producer2 = std::thread::spawn(move || -> Result<_> {
+            let batch1 = batch(20);
+            admit(&batch1, &coord_bg)?.encode()
+        });
+
+        paused_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("producer 2 did not pause in dual-cursor window")?;
+
+        // `CoordinatorState` is held by producer 2, and `alloc.next_ticket == 2`,
+        // while `progress_ring.initialize(1)` and `admitted_ticket_end` have not run yet.
+        // Worker-local FRONTIER reservation for ticket 0 must succeed immediately and
+        // capture `preceding_ticket_end == 2` and `frame_offset == alloc.next_data_offset`.
+        let expected_data_end_1 = coord.inner.allocator.lock().next_data_offset;
+        let reservation0 = coord
+            .try_reserve_frontier_with_validated_prefix(prefix0, |_| Ok(()))?
+            .expect("FRONTIER reservation must succeed during dual-cursor admission window");
+        assert_eq!(reservation0.ticket_end, 1);
+        assert_eq!(reservation0.preceding_ticket_end, 2);
+        assert_eq!(reservation0.frame_offset, expected_data_end_1);
+
+        let _ = resume_tx.send(());
+        let mut encoded1 = producer2
+            .join()
+            .map_err(|_| anyhow::anyhow!("producer 2 panicked"))??;
+        assert_eq!(coord.admitted_ticket_end(), 2);
+
+        coord.publish_durable_frontier_with_validated_prefix(reservation0, prefix0)?;
+        encoded0.disarm_after_durable();
+        assert_eq!(coord.durable_ticket_end(), 1);
+        assert_eq!(coord.inner.allocator.lock().last_frontier_ticket_end, 2);
+        assert_eq!(coord.inner.state.lock().last_frontier_ticket_end, 2);
+
+        // Next FRONTIER covers ticket 1 (ticket_end == 2 >= last_frontier_ticket_end == 2).
+        let prefix1 = make_validated_prefix_for_test(&coord, &encoded1)?;
+        assert_eq!(prefix1.ticket_end, 2);
+        let reservation1 = coord
+            .try_reserve_frontier_with_validated_prefix(prefix1, |_| Ok(()))?
+            .expect("second FRONTIER reservation succeeds");
+        coord.publish_durable_frontier_with_validated_prefix(reservation1, prefix1)?;
+        encoded1.disarm_after_durable();
+        assert_eq!(coord.durable_ticket_end(), 2);
+        assert!(!coord.is_poisoned());
+        Ok(())
+    }
+
+    #[test]
+    fn progress_ring_initialize_failure_after_allocator_advance_poisons_both_locks() -> Result<()> {
+        let coord = cursor_ring_coordinator(4)?;
+        {
+            let ring = coord
+                .inner
+                .progress_ring
+                .as_ref()
+                .expect("progress ring enabled");
+            ring.cell(0)?.payload.lock().frames_ready = true;
+        }
+
+        let batch0 = batch(10);
+        let err = match admit(&batch0, &coord) {
+            Ok(_) => anyhow::bail!("expected progress_ring.initialize failure"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("initialize v8 progress ring admission slot")
+        );
+        assert!(coord.is_poisoned());
+        assert!(coord.inner.state.lock().poisoned);
+        assert!(coord.inner.allocator.lock().poisoned);
         Ok(())
     }
 }
