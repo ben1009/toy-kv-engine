@@ -45,7 +45,7 @@ Kernel tracepoints for arm D (`io_uring` fsync):
 
 Arm E: `sys_fdatasync` 6.27 us, of which `ext4` sync 5.84 us.
 
-Interpretation: the `ext4` sync itself costs about 6 us in both modes (6.15 us vs 5.84 us). Within the kernel, `io_uring` spends ~13.49 us between `io-wq` queueing and `ext4_sync_file_enter`. The remaining `13.40 us` gap (`34.52 - 21.12`) is an **unattributed residual** combining submit-entry overhead before `io_uring_submit_req` (user-space `fsync_submit_start_to_cqe` starts before `io_uring_enter` whereas kernel `submit_to_complete` starts at `io_uring_submit_req`), kernel-completion-to-user-space-CQE-reap delay, and worker wakeup latency. Direct token-correlated attribution between `io_uring_complete` and user-space CQE reap is queued for the next trace round.
+Interpretation: the `ext4` sync itself costs about 6 us in both modes (6.15 us vs 5.84 us). Within the kernel, `io_uring` spends ~13.49 us between `io-wq` queueing and `ext4_sync_file_enter`. The remaining `13.40 us` gap (`34.52 - 21.11`) is an **unattributed residual** combining submit-entry overhead before `io_uring_submit_req` (user-space `fsync_submit_start_to_cqe` starts before `io_uring_enter` whereas kernel `submit_to_complete` starts at `io_uring_submit_req`), kernel-completion-to-user-space-CQE-reap delay, and worker wakeup latency. Direct token-correlated attribution between `io_uring_complete` and user-space CQE reap is queued for the next trace round.
 
 > [!NOTE]
 > Comparison boundary: `fsync_submit_start_to_cqe` ends at `fdatasync()` return in arm E but at worker CQE reap in arm D, so the end points differ. The kernel-only numbers above are the like-for-like comparison. Tracing perturbs timing; numbers are attribution only.
@@ -53,6 +53,7 @@ Interpretation: the `ext4` sync itself costs about 6 us in both modes (6.15 us v
 ### Trace scripts and correlation rules
 
 - **Arm D (`io_uring`)**: Correlated `io_uring_submit_req`, `io_uring_queue_async_work`, and `io_uring_complete` on `args->req` (`opcode == 3`, `IORING_OP_FSYNC`). Because `Point w=1` has at most one in-flight `fsync` (`@inflight == 1`), `ext4_sync_file_enter` (`args->datasync == 1`) and `ext4_sync_file_exit` were paired by `tid` against the single active request.
+- **Arm D correlation scope limitation**: `trace_iouring.bt` uses global `@inflight`, `@active_q`, and `@active_exit` state without filtering by target process, `io_uring` ring, or inode. This provides preliminary attribution on an otherwise-idle `Point w=1` run and cannot be extended to concurrent workloads; next-round tracing must correlate strictly by request pointer, `user_data`, process/ring, and inode.
 - **Arm E (`sync_fdatasync`)**: Correlated `sys_enter_fdatasync`, `ext4_sync_file_enter` (`args->datasync == 1`), `ext4_sync_file_exit`, and `sys_exit_fdatasync` by `tid` on worker/benchmark threads.
 
 <details>
@@ -204,6 +205,10 @@ Lower is better for CPU/put, P50, and P99; higher is better for throughput.
 | Async C16 | D vs B | +0.31% (3/5) | +0.15% (2/5) | +0.40% (2/5) | +1.40% (1/5) |
 | Async C16 | E vs C | -1.65% (0/5) | +0.21% (2/5) | +1.36% (0/5) | +3.61% (1/5) |
 
+Win counts (`wins/5`) use unrounded JSON float values. Two `Point w=16` pairs appear tied at displayed rounding:
+- `D vs B` throughput (`1/5` raw, `0/5` at 1-decimal display): Rep 2 raw values are `48,474.433` vs `48,474.417 puts/s` (`+0.00003%`; both display as `48,474.4`).
+- `C vs A` P99 (`1/5` raw, `0/5` at 3-decimal display): Rep 1 raw values are `0.943557` vs `0.944492 ms` (`-0.10%`; both display as `0.944`).
+
 ### Critical-path diagnostics (D vs E medians)
 
 | Workload | Arm | fsync syscall avg (p50/p95/p99 us) | ret->CQE (us) | start->CQE avg (p50/p99 us) | DATA CQE during fsync / active | data_cqe_to_apply avg (p99 us) | ppoll avg (p50/p95 us) | fp_busy | retry (us/sync) | publish_total (us) | cycle_interval (us) |
@@ -260,7 +265,7 @@ Two diagnostic signals point to the mechanism:
 - Synchronous `fdatasync` beats Worker-local `io_uring` in all 15 paired throughput comparisons on a healthy SSD (`+1.66%` to `+9.77%` OFF; `+1.29%` to `+10.03%` ON). Combined with the #655 `Point w=1` result (`+25.59%` vs `io_uring`, `+20.51%` vs Segment on the separate U4.4 VM), synchronous `fdatasync` preserves the Worker-local CPU efficiency advantage (`-12.12%` to `-14.19%` CPU/put vs Segment) across all tested workloads.
 - Segment still leads Worker-local `fdatasync` on `Point w=16` (`-1.15%`, 0/5) and `Point w=32` (`-2.71%`, 0/5), while Worker-local `fdatasync` leads on `Async C16` (`+5.33%`, 3/5).
 - Priorities going forward:
-  1. **Full-workload `sync_fdatasync` validation (P0)**: Test `Point w=1/8/16/32/64/128`, `Async C32/64/128`, and `Batch 16/64` with full P50/P99 latency and DATA CQE blocking-delay instrumentation before deciding if any hybrid `io_uring`/`fdatasync` path is needed.
+  1. **Full-workload `sync_fdatasync` validation (P0)**: Run the 3-arm unprofiled matrix (`Segment`, `Worker-local io_uring`, `Worker-local fdatasync`; 11 workloads x 3 arms x 5 reps = 165 runs covering `Point w=1/8/16/32/64/128`, `Async C32/64/128`, and `Batch 16/64`), enabling critical-path diagnostics selectively on workloads needing P99 and DATA CQE blocking-delay attribution before deciding if any hybrid `io_uring`/`fdatasync` path is needed.
   2. **Token-correlated `io_uring` attribution (P1)**: Correlate kernel `io_uring_complete` to user-space CQE reap by request token to isolate the remaining `13.40 us` residual (retaining trace scripts, correlation rules, and dropped-event counts).
   3. **Parallel tracks**: Continue **U4.3** (Publication) and **U4.6** (global allocator). Defer **Adaptive Hybrid** and **`SQPOLL`/`IOPOLL`** pending full-workload `sync_fdatasync` results.
 
