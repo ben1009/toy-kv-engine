@@ -34716,25 +34716,39 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
 
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let owner_close = Arc::clone(&owner);
+        let close_barrier = Arc::clone(&barrier);
+        let closer = thread::spawn(move || {
+            close_barrier.wait();
+            owner_close.close_segment_driver()
+        });
         let owner_poison = Arc::clone(&owner);
+        let poison_barrier = Arc::clone(&barrier);
         let poisoner = thread::spawn(move || {
+            poison_barrier.wait();
             owner_poison.coordinator.poison();
         });
-        drop(j0);
-        drop(j1);
-        drop(owner);
-        poisoner
-            .join()
-            .map_err(|_| anyhow::anyhow!("poisoner panicked"))?;
 
         let (r0, r1) = rx
             .recv_timeout(Duration::from_secs(5))
             .context("async waiters did not exit promptly during close/poison race")?;
         assert!(r0.is_err());
         assert!(r1.is_err());
+
+        let close_res = closer
+            .join()
+            .map_err(|_| anyhow::anyhow!("closer panicked"))?;
+        assert!(close_res.is_err());
+        poisoner
+            .join()
+            .map_err(|_| anyhow::anyhow!("poisoner panicked"))?;
         waiter
             .join()
             .map_err(|_| anyhow::anyhow!("waiter thread panicked"))??;
+        drop(j0);
+        drop(j1);
+        drop(owner);
         Ok(())
     }
 
