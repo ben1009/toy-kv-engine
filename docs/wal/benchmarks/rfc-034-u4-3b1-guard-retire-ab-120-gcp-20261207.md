@@ -173,12 +173,12 @@ All values are 5-repetition medians of per-run histogram means (`total_ns / coun
    - `Batch16 w=16`: `45.45 -> 1.14 us` (`-97.5%`, target `<= 20 us`)
 2. **Why `publish_total` only fell 7.7%–8.8% and unprofiled throughput stayed near flat**:
    - At the end of `finish_publish` (`kv-engine/src/wal/v8/leader.rs`), `publish_post_guards` includes `coordinator.wake_segment_driver_waiters()`, which acquires `coordinator.inner.state.lock()`.
-   - Before PR #660, `retire_frontier_guards_from()` took 14–45 us while newly-woken producers contended on `state.lock()`. After PR #660 cut `retire_frontier_guards_from()` to 0.36–1.64 us, `wake_segment_driver_waiters()` immediately hit that `state.lock()` contention instead, causing `publish_post_guards` to rise from `1.53 / 2.56 / 2.40 us` to `16.07 / 12.09 / 42.26 us`.
-   - As a result, unprofiled `D vs C` throughput stayed within noise (`+0.22%` `Point w=8`, `-0.71%` `Point w=16`, `-0.24%` `Batch16 w=16`), with `Point w=8` CPU/put improving `-2.29%` (`5/5`).
+   - Before PR #660, `retire_frontier_guards_from()` took 14–45 us while newly-woken producers contended on `state.lock()`. After PR #660 cut `retire_frontier_guards_from()` to 0.36–1.64 us, `wake_segment_driver_waiters()` ran immediately afterward and is consistent with absorbing that `state.lock()` contention (`publish_post_guards` rose from `1.53 / 2.56 / 2.40 us` to `16.07 / 12.09 / 42.26 us`), though `wake_segment_driver_waiters()` lock wait itself was not separately instrumented in this run.
+   - As a result, unprofiled `D vs C` throughput stayed within noise (`+0.22%` `Point w=8`, `-0.71%` `Point w=16`, `-0.24%` `Batch16 w=16`), with `Point w=8` CPU/put improving `-2.29%` (`5/5`) and `Batch16` P99 showing a `+8.83%` (`2/5`) regression signal.
 3. **Next steps**:
-   - Merge PR #660 (validates `retire_frontier_guards_from()` reduction without regressions).
-   - Add a lock-free / atomic fast-path in `wake_segment_driver_waiters()` so `Worker-local` mode (where no `segment_driver_wakes` exist) does not re-acquire `state.lock()` at the end of `finish_publish`.
-   - Proceed to **U4.3b-2** (`retire_frontier_resources_from()` batching) and re-run `Async C32` with `--threads 32`.
+   - Merge PR #660 (validates `retire_frontier_guards_from()` reduction with no material throughput regression observed).
+   - **P0 — `wake_segment_driver_waiters()` pending-wake atomic fast path**: Worker-local mode also enables `segment_driver_wakes` (`enable_segment_driver()`) for async waiters (`DurabilityStateGuard::drop`), so wake dispatch cannot be skipped by mode. Instead, add a `segment_driver_wakes_pending: AtomicBool` fast path (set under `state.lock()` on enqueue, drained and cleared under `state.lock()`, preserving concurrent enqueue/poison/close wake safety) so sync Point and Batch workloads with no pending async wakers avoid re-acquiring `state.lock()` at the end of `finish_publish`.
+   - **P0 — Runner concurrency validation & `Async C32`**: Add a fail-fast assertion on observed `params.threads` in benchmark runners and re-measure `Async C32` (`--threads 32`) alongside the Wake Fast Path GCP validation before proceeding to **U4.3b-2** (`retire_frontier_resources_from()` batching).
 
 ## 8. Teardown
 
