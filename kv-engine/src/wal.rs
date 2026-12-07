@@ -434,9 +434,12 @@ pub struct WalWorkerCriticalPathSnapshot {
     pub pending_data_groups_max: u64,
     pub data_cqe_during_fsync_count: u64,
     pub data_cqe_during_active_durability_count: u64,
-    /// Exact `io_uring` CQ ring delta (`cq_after - cq_before`) observed across
-    /// `on_durability_terminal` when synchronous `fdatasync` executed.
-    pub cqes_arrived_during_sync_fdatasync_window_count: u64,
+    /// CQEs already sitting in the `io_uring` CQ ring immediately before synchronous `fdatasync`.
+    pub cq_pending_before_fdatasync_count: u64,
+    /// CQEs arriving in the `io_uring` CQ ring strictly during synchronous `fdatasync`.
+    pub cq_arrived_during_fdatasync_count: u64,
+    /// CQEs arriving in the `io_uring` CQ ring strictly during `finish_publish()`.
+    pub cq_arrived_during_publish_count: u64,
     pub coalesce_wait_ns: u64,
     pub fsync_submit_syscall_ns: u64,
     pub fsync_submit_return_to_cqe_ns: u64,
@@ -457,6 +460,11 @@ pub struct WalWorkerCriticalPathSnapshot {
     /// Residual time inside `publish_total` outside the 8 attributed stages
     /// (e.g. post-unlock profiling in `finish_durable_publish_locked`).
     pub publish_unattributed_ns: u64,
+    /// Number of publish cycles where `attributed_ns > total_ns` (non-zero indicates timing
+    /// overlap).
+    pub publish_attribution_overflow_count: u64,
+    /// Cumulative nanoseconds by which `attributed_ns` exceeded `total_ns`.
+    pub publish_attribution_overflow_ns: u64,
     pub cycle_interval_ns: u64,
     pub ppoll_wake_ring_cqe_count: u64,
     pub ppoll_wake_command_count: u64,
@@ -509,9 +517,12 @@ pub struct WalWorkerCriticalPathSummary {
     pub pending_data_groups_max: u64,
     pub data_cqe_during_fsync_count: u64,
     pub data_cqe_during_active_durability_count: u64,
-    /// Exact `io_uring` CQ ring delta (`cq_after - cq_before`) observed across
-    /// `on_durability_terminal` when synchronous `fdatasync` executed.
-    pub cqes_arrived_during_sync_fdatasync_window_count: u64,
+    /// CQEs already sitting in the `io_uring` CQ ring immediately before synchronous `fdatasync`.
+    pub cq_pending_before_fdatasync_count: u64,
+    /// CQEs arriving in the `io_uring` CQ ring strictly during synchronous `fdatasync`.
+    pub cq_arrived_during_fdatasync_count: u64,
+    /// CQEs arriving in the `io_uring` CQ ring strictly during `finish_publish()`.
+    pub cq_arrived_during_publish_count: u64,
     pub coalesce_wait_ns: u64,
     pub fsync_submit_syscall_ns: u64,
     pub fsync_submit_return_to_cqe_ns: u64,
@@ -532,6 +543,11 @@ pub struct WalWorkerCriticalPathSummary {
     /// Residual time inside `publish_total` outside the 8 attributed stages
     /// (e.g. post-unlock profiling in `finish_durable_publish_locked`).
     pub publish_unattributed_ns: u64,
+    /// Number of publish cycles where `attributed_ns > total_ns` (non-zero indicates timing
+    /// overlap).
+    pub publish_attribution_overflow_count: u64,
+    /// Cumulative nanoseconds by which `attributed_ns` exceeded `total_ns`.
+    pub publish_attribution_overflow_ns: u64,
     pub cycle_interval_ns: u64,
     pub ppoll_wake_ring_cqe_count: u64,
     pub ppoll_wake_command_count: u64,
@@ -603,9 +619,15 @@ impl WalWorkerCriticalPathSnapshot {
             data_cqe_during_active_durability_count: self
                 .data_cqe_during_active_durability_count
                 .saturating_sub(before.data_cqe_during_active_durability_count),
-            cqes_arrived_during_sync_fdatasync_window_count: self
-                .cqes_arrived_during_sync_fdatasync_window_count
-                .saturating_sub(before.cqes_arrived_during_sync_fdatasync_window_count),
+            cq_pending_before_fdatasync_count: self
+                .cq_pending_before_fdatasync_count
+                .saturating_sub(before.cq_pending_before_fdatasync_count),
+            cq_arrived_during_fdatasync_count: self
+                .cq_arrived_during_fdatasync_count
+                .saturating_sub(before.cq_arrived_during_fdatasync_count),
+            cq_arrived_during_publish_count: self
+                .cq_arrived_during_publish_count
+                .saturating_sub(before.cq_arrived_during_publish_count),
             coalesce_wait_ns: self
                 .coalesce_wait_ns
                 .saturating_sub(before.coalesce_wait_ns),
@@ -654,6 +676,12 @@ impl WalWorkerCriticalPathSnapshot {
             publish_unattributed_ns: self
                 .publish_unattributed_ns
                 .saturating_sub(before.publish_unattributed_ns),
+            publish_attribution_overflow_count: self
+                .publish_attribution_overflow_count
+                .saturating_sub(before.publish_attribution_overflow_count),
+            publish_attribution_overflow_ns: self
+                .publish_attribution_overflow_ns
+                .saturating_sub(before.publish_attribution_overflow_ns),
             cycle_interval_ns: self
                 .cycle_interval_ns
                 .saturating_sub(before.cycle_interval_ns),
@@ -752,8 +780,9 @@ impl WalWorkerCriticalPathSnapshot {
             pending_data_groups_max: self.pending_data_groups_max,
             data_cqe_during_fsync_count: self.data_cqe_during_fsync_count,
             data_cqe_during_active_durability_count: self.data_cqe_during_active_durability_count,
-            cqes_arrived_during_sync_fdatasync_window_count: self
-                .cqes_arrived_during_sync_fdatasync_window_count,
+            cq_pending_before_fdatasync_count: self.cq_pending_before_fdatasync_count,
+            cq_arrived_during_fdatasync_count: self.cq_arrived_during_fdatasync_count,
+            cq_arrived_during_publish_count: self.cq_arrived_during_publish_count,
             coalesce_wait_ns: self.coalesce_wait_ns,
             fsync_submit_syscall_ns: self.fsync_submit_syscall_ns,
             fsync_submit_return_to_cqe_ns: self.fsync_submit_return_to_cqe_ns,
@@ -770,6 +799,8 @@ impl WalWorkerCriticalPathSnapshot {
             publish_retire_guards_ns: self.publish_retire_guards_ns,
             publish_post_guards_ns: self.publish_post_guards_ns,
             publish_unattributed_ns: self.publish_unattributed_ns,
+            publish_attribution_overflow_count: self.publish_attribution_overflow_count,
+            publish_attribution_overflow_ns: self.publish_attribution_overflow_ns,
             cycle_interval_ns: self.cycle_interval_ns,
             ppoll_wake_ring_cqe_count: self.ppoll_wake_ring_cqe_count,
             ppoll_wake_command_count: self.ppoll_wake_command_count,

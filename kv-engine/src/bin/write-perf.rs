@@ -16587,7 +16587,11 @@ mod tests {
         assert_eq!(cp["publish_retire_guards"]["count"], 0);
         assert_eq!(cp["publish_post_guards"]["count"], 0);
         assert_eq!(cp["publish_unattributed"]["count"], 0);
-        assert_eq!(cp["cqes_arrived_during_sync_fdatasync_window_count"], 0);
+        assert_eq!(cp["publish_attribution_overflow_count"], 0);
+        assert_eq!(cp["publish_attribution_overflow_ns"], 0);
+        assert_eq!(cp["cq_pending_before_fdatasync_count"], 0);
+        assert_eq!(cp["cq_arrived_during_fdatasync_count"], 0);
+        assert_eq!(cp["cq_arrived_during_publish_count"], 0);
         assert_eq!(cp["sync_fdatasync_blocking_with_arrived_cqes"]["count"], 0);
         assert_eq!(cp["cycle_interval"]["count"], 1);
     }

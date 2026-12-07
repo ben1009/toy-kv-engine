@@ -1319,13 +1319,18 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
     }
 
     #[cfg(feature = "bench")]
-    fn on_durability_cqe_reaped(&mut self, kind: DurabilitySqeKind, token: u64, at: Instant) {
-        let _ = (kind, token, at);
+    fn on_durability_terminal_with_cq_len(
+        &mut self,
+        terminal: DurabilityTerminal<B>,
+        cq_ring_len: Option<&dyn Fn() -> usize>,
+    ) -> Result<DurabilityNextOp<B>> {
+        let _ = cq_ring_len;
+        self.on_durability_terminal(terminal)
     }
 
     #[cfg(feature = "bench")]
-    fn on_post_frontier_cq_snapshot(&mut self, newly_arrived_cqes: u64) {
-        let _ = newly_arrived_cqes;
+    fn on_durability_cqe_reaped(&mut self, kind: DurabilitySqeKind, token: u64, at: Instant) {
+        let _ = (kind, token, at);
     }
 
     #[cfg(feature = "bench")]
@@ -4821,29 +4826,25 @@ fn process_completions_impl<'h, B: WorkerBuffer>(
                         })?;
                     if let Some(handler) = durability_handler.as_deref_mut() {
                         #[cfg(feature = "bench")]
-                        let cq_before = if handler.worker_critical_path_enabled() {
+                        let cq_len_if_enabled = if handler.worker_critical_path_enabled() {
                             handler.on_durability_cqe_reaped(
                                 completed_durability.kind,
                                 completed_durability.token,
                                 Instant::now(),
                             );
-                            if completed_durability.kind == DurabilitySqeKind::FrontierWrite {
-                                cq_ring_len.map(|len_fn| len_fn())
-                            } else {
-                                None
-                            }
+                            cq_ring_len
                         } else {
                             None
                         };
+                        #[cfg(feature = "bench")]
+                        let next_op = handler.on_durability_terminal_with_cq_len(
+                            DurabilityTerminal::Completed(completed_durability),
+                            cq_len_if_enabled,
+                        )?;
+                        #[cfg(not(feature = "bench"))]
                         let next_op = handler.on_durability_terminal(
                             DurabilityTerminal::Completed(completed_durability),
                         )?;
-                        #[cfg(feature = "bench")]
-                        if let (Some(before), Some(len_fn)) = (cq_before, cq_ring_len) {
-                            let after = len_fn();
-                            handler
-                                .on_post_frontier_cq_snapshot(after.saturating_sub(before) as u64);
-                        }
                         let op_id = next_op.identity();
                         if let Err(error) = core.apply_durability_next_op(next_op) {
                             if let Some((kind, token)) = op_id {
