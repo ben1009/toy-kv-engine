@@ -19,7 +19,7 @@ Follow-up to the [U4.4b kernel trace & clean-SSD report](rfc-034-u4-4b-fsync-tra
 | Point w=16 | 45,522.1 | 52.03 | 11,621 | true |
 | Point w=32 | 68,254.0 | 70.87 | 8,702 | true |
 
-Both qualification workloads passed cleanly (`Point w=16 >= 45,000`, `Point w=32 >= 58,000`, `wal_io_stable=true`).
+Both qualification workloads passed (`Point w=16 >= 45,000`, `Point w=32 >= 58,000`, `wal_io_stable=true`). Those thresholds were chosen to reject degraded-SSD hosts such as the U4.4 VM (~25–26k puts/s). While the single initial `Point w=16` qualification run (`45,522.1 puts/s`) was ~18% below the U4.2 `Segment` reference (`55,561 puts/s`), `Segment` `Point w=16` recovered to `53,433.1 puts/s` (and `Point w=32` reached `68,713.5 puts/s`) across the 5-repetition formal matrix, confirming healthy SSD behavior.
 
 ## 2. Benchmark plan and verification
 
@@ -243,14 +243,18 @@ Win counts (`wins/5`) use unrounded JSON float values; pairs where raw precision
 
 ## 6. Conclusions and next steps
 
-- **`sync_fdatasync` beats `Worker-local io_uring` across nearly the entire matrix**: On workload medians, `C vs B` improves throughput on 10 of 11 workloads (`+0.08%` to `+22.34%`; only `Async C32` is `-0.53%`, `1/5`), with consistent gains at low/medium concurrency (`Point w=1`: `+22.34%`, `w=8`: `+9.78%`, `w=16`: `+10.22%`, `w=32`: `+2.21%`) and positive scaling at high concurrency (`Point w=64`: `+1.61%`, `w=128`: `+0.74%`, `Async C128`: `+1.99%`). CPU/put improves across all 10 Point and Async workloads (`-1.73%` to `-24.46%` workload medians).
-- **No worker-blocking collapse at `w=64` or `w=128`**: `C` stays within `-0.58%` (`Point w=64`) and `-0.47%` (`Point w=128`) of `Segment` throughput while cutting CPU/put by `-10.88%` and `-11.44%`, with P99 within `+1.09%` and `+0.97%`. `Batch64` is effectively at parity across all three arms (`C vs A`: `-0.36%`).
-- **Remaining gaps vs `Segment` and P99 tail regressions**: `Segment` still leads `C` on `Point w=16` (`-7.07%`, `1/5`), `Async C32..128` (`-1.29%` to `-3.64%`, `0/5`), and `Batch16` (`-7.14%`, `0/5`). `C` also exhibits P99 regressions on `Point w=8` (`+21.81%` vs `A`), `Point w=16` (`+14.91%` vs `A`), `Async C32` (`+10.80%` vs `B`), and `Batch16` (`+12.24%` vs `B`, `+12.49%` vs `A`).
+- **`sync_fdatasync` beats `Worker-local io_uring` across nearly the entire matrix**: On **paired per-repetition median `%` changes**, `C vs B` improves throughput on 10 of 11 workloads (`+0.08%` to `+22.34%`; only `Async C32` is `-0.53%`, `1/5`), with consistent gains at low/medium concurrency (`Point w=1`: `+22.34%`, `w=8`: `+9.78%`, `w=16`: `+10.22%`, `w=32`: `+2.21%`) and positive scaling at high concurrency (`Point w=64`: `+1.61%`, `w=128`: `+0.74%`, `Async C128`: `+1.99%`). (Note: direct comparison of absolute medians differs slightly on `Async C64` and `Batch16`, where `C` has slightly lower absolute medians than `B` despite positive paired medians of `+1.04%` and `+1.06%`.) CPU/put improves across all 9 Point and Async workloads (6 Point + 3 Async; `-1.73%` to `-24.46%` vs `io_uring`, `-9.24%` to `-30.68%` vs `Segment` on paired medians).
+- **No worker-blocking collapse at `w=64` or `w=128`**: `C` stays within `-0.58%` (`Point w=64`) and `-0.47%` (`Point w=128`) of `Segment` throughput while cutting CPU/put by `-10.88%` and `-11.44%`, with P99 within `+1.09%` and `+0.97%`.
+- **RFC 034 non-regression status (`Batch16` FAILS — not yet production-default ready)**:
+  - `Batch16`: **FAILS** the RFC 034 Batch non-regression gate (`C vs A`: `-7.14%` throughput vs `-3%` threshold, `0/5`; CPU/put `-4.27%` passes).
+  - `Batch64`: **PASSES** (`C vs A`: `-0.36%` throughput, `+1.16%` CPU/put).
+  - Because `Batch16` fails the non-regression gate and `Segment` still leads `C` on `Point w=16` (`-7.07%`, `1/5`) and `Async C32..128` (`-1.29%` to `-3.64%`, `0/5`), `Worker-local + sync_fdatasync` is **not** yet qualified to replace `Segment` as the production default.
+- **P99 tail regressions**: `C` exhibits P99 regressions on `Point w=8` (`+21.81%` vs `A`), `Point w=16` (`+14.91%` vs `A`), `Async C32` (`+10.80%` vs `B`), and `Batch16` (`+12.24%` vs `B`, `+12.49%` vs `A`).
 - **Next steps**:
-  1. Continue **U4.3** (Publication) and **U4.6** (global allocator) in parallel to close the remaining throughput/CPU gap vs `Segment`.
-  2. Run targeted critical-path diagnostics on `Point w=16`, `Async C32`, and `Batch16` (including DATA CQE ring-wait measurement during `fdatasync()` blocking) to isolate the remaining throughput gap and P99 tail.
-  3. Audit the remaining nested-lock notification sites in `parallel.rs` independently.
-  4. Keep **Adaptive Hybrid** and **`SQPOLL`/`IOPOLL`** deferred unless targeted diagnostics show `sync_fdatasync` tail blocking cannot be resolved.
+  1. **P0 — U4.3 Publication**: Shorten the durability cycle (e.g., closing the ~10 µs `Point w=16` sync-interval gap vs `Segment`).
+  2. **P0 — DATA CQE ring-wait attribution**: Measure kernel-completion-to-worker-reap ring-wait during `fdatasync()` blocking on `Point w=8/16`, `Async C32`, and `Batch16` to resolve P99 tail regressions.
+  3. **P1 — U4.6 global allocator, `Batch16` coalescing re-evaluation, and nested-lock audit**: Continue U4.6 in parallel to cut CPU/put further, re-evaluate coalescing for `Batch16` (`494.6 µs` vs `417.5 µs` sync interval), and audit the remaining nested-lock notification sites in `parallel.rs` independently.
+  4. **Deferred**: Keep **Adaptive Hybrid** and **`SQPOLL`/`IOPOLL`** deferred unless targeted diagnostics show `sync_fdatasync` tail blocking cannot be resolved.
 
 ## 7. Teardown
 
