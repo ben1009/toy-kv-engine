@@ -4172,8 +4172,10 @@ impl WalV8ParallelCoordinator {
             "v8 Parallel coordinator is poisoned"
         );
         let result = update(alloc.next_data_offset);
-        drop(alloc);
+        // Release `state` before `alloc` so `AllocatorStateGuard::drop` does not
+        // notify the worker while `self.inner.state` is still held.
         drop(state);
+        drop(alloc);
 
         result
     }

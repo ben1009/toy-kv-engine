@@ -6,7 +6,7 @@ Follow-up to the [U4.4 report](rfc-034-u4-4-fsync-diag-ab-gcp-20261207.md).
 
 - **Source commit**: `8d49f65ab56086ed88dce427456f3f4c574399f3` (U4.4 bench-only `sync_fdatasync` diagnostic mode, #652)
 - **`write-perf` SHA-256**: `2d8ac1faae9b8fb3da6b7bd327915494dad3d48f80464abeb767fdd3f3e32b1a`
-- **Local raw archive**: `bench-results/gcp-wal-u4-4b-20261207/u4-4b-results.tar.gz` (4,181,557 bytes), SHA-256 `6ab47bc2037fe6b99f9dc7579f216e81597df8ac0b994dd7f6998d83879889a7`
+- **Local raw archive**: `bench-results/gcp-wal-u4-4b-20261207/u4-4b-results.tar.gz` (4,181,557 bytes), SHA-256 `6ab47bc2037fe6b99f9dc7579f216e81597df8ac0b994dd7f6998d83879889a7`. The transferred archive checksum passed local verification against `bench-results/gcp-wal-u4-4b-20261207/u4-4b-results.tar.gz.sha256`, and both the archive and checksum metadata are retained locally.
 - **GCP VM & Storage**: `c4-standard-16-lssd` (`us-central1-b`, 16 vCPUs), image `ubuntu-2404-noble-amd64-v20261205` (Ubuntu 24.04 LTS; exact `uname -r` was not captured on the ephemeral VM), `50 GB hyperdisk-balanced` boot disk, data volume on 2 x 375 GiB NVMe Local SSDs (`/dev/nvme0n1`, `/dev/nvme1n1`) in RAID0 `/dev/md127` (512K chunk, `ext4`, `mount -o discard`), `bpftrace v0.20.2`.
 - **Observed I/O metadata (all 75 runs)**: `wal_io_stable=true`, `data_o_direct=true`, `frontier_o_direct=true`, `sync_o_direct=false`, `worker_coalesce_mode=dynamic`. Per-arm settings: `segment` (`coordinator`, `io_uring`, critical-path `false`), `wl_iouring_off` (`worker_local`, `io_uring`, `false`), `wl_fdatasync_off` (`worker_local`, `sync_fdatasync`, `false`), `wl_iouring_on` (`worker_local`, `io_uring`, `true`), `wl_fdatasync_on` (`worker_local`, `sync_fdatasync`, `true`).
 
@@ -28,7 +28,7 @@ Every probe recorded `count=20,000`, `arm_d_iouring.err` and `arm_e_fdatasync.er
 | Metric | D: io_uring ON | E: sync_fdatasync ON |
 |---|---:|---:|
 | Throughput (puts/s) | 6,369.7 | 8,187.0 |
-| fsync_submit_syscall | 2.42 us | 6.72 us |
+| fsync_submit_syscall (D: io_uring submit only; E: full blocking fdatasync()) | 2.42 us | 6.72 us |
 | fsync_submit_return_to_cqe | 32.10 us | n/a |
 | fsync_submit_start_to_cqe | 34.52 us | 6.72 us |
 
@@ -150,7 +150,7 @@ END { clear(@fd_enter); clear(@ext4_enter); }
 
 ## 3. Clean-SSD 75-run A/B (unprofiled)
 
-5 arms x 3 workloads x 5 counterbalanced repetitions (75 runs; `summary.json` `complete=true`, `75/75`; `remote-exit.json` `failed=false`, `runs_started=75`; every run record validated locally). Arms: A Segment, B Worker-local `io_uring` OFF, C Worker-local `fdatasync` OFF, D `io_uring` ON (diagnostics), E `fdatasync` ON (diagnostics). Run dirs: `r{1..5}-{w16-point,w32-point,w16-async_point_c16}-u4_4_{segment,wl_iouring_off,wl_fdatasync_off,wl_iouring_on,wl_fdatasync_on}`.
+Benchmark plan: the 3-workload high-concurrency slice (`Point w=16`, `Point w=32`, `Async C16`) of the 5-arm U4.4 design in [rfc-034-u4-4-fsync-diag-ab-gcp-20261207.md](rfc-034-u4-4-fsync-diag-ab-gcp-20261207.md), executed as suite `v8-u4-4-fsync-diag-ab-high-conc-75` (5 arms x 3 workloads x 5 counterbalanced repetitions = 75 planned runs). Verification before GCP teardown: `summary.json` reports `complete=true` with matching `runs_planned=75`, `runs_started=75`, and `runs_completed=75`; `remote-exit.json` reports `failed=false` and `runs_started=75`; and every planned run ID in the schedule was validated locally to have a successful `result.json` and matching `run-metadata.json` in its local run directory. Arms: A Segment, B Worker-local `io_uring` OFF, C Worker-local `fdatasync` OFF, D `io_uring` ON (diagnostics), E `fdatasync` ON (diagnostics). Run dirs: `r{1..5}-{w16-point,w32-point,w16-async_point_c16}-u4_4_{segment,wl_iouring_off,wl_fdatasync_off,wl_iouring_on,wl_fdatasync_on}`.
 
 ### Median throughput and CPU/put
 
