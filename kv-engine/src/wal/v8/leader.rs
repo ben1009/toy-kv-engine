@@ -33270,16 +33270,24 @@ mod tests {
         // and reserves FRONTIER `1..2` at an offset beyond ticket 2's unwritten DATA.
         j1.finish()?;
         let poll_start = Instant::now();
-        while owner.coordinator.pending_frontier_for_test().is_none() {
+        let reservation = loop {
+            if let Some(reservation) = owner.coordinator.pending_frontier_for_test() {
+                break reservation;
+            }
             ensure!(
                 poll_start.elapsed() < Duration::from_secs(2),
                 "worker did not reserve FRONTIER for ticket 1 while producer 2 was paused"
             );
             thread::sleep(Duration::from_millis(1));
-        }
+        };
+        assert_eq!(reservation.ticket_end, 2);
+        assert_eq!(reservation.preceding_ticket_end, 3);
 
         let owner_wait = Arc::clone(&owner);
-        let waiter = thread::spawn(move || owner_wait.wait_durable(t1));
+        let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let _ = wait_tx.send(owner_wait.wait_durable(t1));
+        });
 
         let _ = resume_tx.send(());
         let p2_err = producer2
@@ -33293,7 +33301,10 @@ mod tests {
         );
         assert!(owner.coordinator.is_poisoned());
 
-        let _wait_res = waiter
+        let wait_res = wait_rx
+            .recv_timeout(Duration::from_secs(5))
+            .context("waiter did not exit promptly after dual-cursor failure")?;
+        waiter
             .join()
             .map_err(|_| anyhow::anyhow!("waiter panicked"))?;
         drop(owner);
@@ -33306,11 +33317,19 @@ mod tests {
             MAX_WAL_FILE_SIZE,
         )?;
         let replayed = replayed_batches(&path, &recovered)?;
-        assert!(
-            replayed == vec![b0.clone()] || replayed == vec![b0, b1],
-            "unexpected replayed batches after dual-cursor failure: len={}",
-            replayed.len()
-        );
+        if wait_res.is_ok() {
+            assert_eq!(
+                replayed,
+                vec![b0, b1],
+                "waiter succeeded so b1 must recover cleanly"
+            );
+        } else {
+            assert!(
+                replayed == vec![b0.clone()] || replayed == vec![b0, b1],
+                "unexpected replayed batches after dual-cursor failure: len={}",
+                replayed.len()
+            );
+        }
         Ok(())
     }
 }
