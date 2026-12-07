@@ -165,19 +165,25 @@ All values are 5-repetition medians of per-run histogram means (`total_ns / coun
 
 </details>
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0c12204375042e6b8758714871723cb791e943825d41fd83fbb090ee7e16cc9f -->
+
 ## 7. Conclusions and next steps
 
-1. **`retire_frontier_guards_from` and `retire_frontier_resources_from` dominate `finish_publish` (~61–85% of `publish_total`), NOT `coordinator_lock_wait`**:
-   - `publish_coordinator_lock_wait` is only `0.29–0.52 us` and `publish_coordinator_state_update` is only `0.92–1.61 us` across all four workloads. Splitting `PublicationState` locks is therefore **not** the primary bottleneck.
-   - On **Batch16 w=16**, `publish_total` reaches `66.86 us` (`D`) / `52.98 us` (`E`), of which `publish_retire_guards` alone takes **`47.91 us`** (`D`) / **`36.14 us`** (`E`) and `publish_retire_resources` takes `8.50 us` / `7.14 us` (~82–84% combined). Combined with `coalesce_wait` (`254.8 us` in `D`, `201.2 us` in `E`), this accounts for `Batch16`'s higher sync interval (`622.9 / 501.5 us` in diagnostic arms `D`/`E`, and `611.3 / 479.6 us` in unprofiled arms `B`/`C`, vs `Segment 438.9 us`).
+1. **Guard and resource retirement are the largest measured stages of `finish_publish` (~61–85% of `publish_total`)**:
+   - Across all four workloads, `publish_coordinator_lock_wait` is `0.29–0.52 us` and covers only the coordinator lock acquisition during publication; `publish_coordinator_state_update` is `0.92–1.61 us`. The wait for the second acquisition, in `retire_frontier_guards_from`, is included in `publish_retire_guards` and is not measured separately. These results do not rule out contention during guard retirement.
+   - On **Batch16 w=16**, `publish_total` reaches `66.86 us` (`D`) / `52.98 us` (`E`), of which `publish_retire_guards` alone takes **`47.91 us`** (`D`) / **`36.14 us`** (`E`) and `publish_retire_resources` takes `8.50 us` / `7.14 us` (~82–84% combined). The D/E event means for publication and coalescing (`coalesce_wait`: `254.8 us` in `D`, `201.2 us` in `E`) point to plausible contributors to the longer sync intervals (`622.9 / 501.5 us` in diagnostic arms `D`/`E`, and `611.3 / 479.6 us` in unprofiled arms `B`/`C`, vs `Segment 438.9 us`). Without comparable per-sync coalescing and publication breakdowns across the arms, these event means cannot explain how much each stage contributes to the gap versus Segment.
    - On **Point w=8** and **Point w=16**, `publish_retire_guards` (`13.67–16.99 us`) + `publish_retire_resources` (`5.31–7.56 us`) account for ~70–75% of the `27.34–30.94 us` `publish_total`.
    - On **Async C32**, `publish_retire_resources` (`11.96 us` `D` / `10.64 us` `E`) is the largest single stage, followed by `publish_retire_guards` (`4.66 / 4.47 us`), `publish_post_guards` (`4.09 / 3.98 us`), and `publish_coordinator_wake` (`2.53 / 2.47 us`), with `publish_retire_guards` + `publish_retire_resources` accounting for ~61–62% (`62.1%` in `D`, `61.3%` in `E`).
 2. **CQ ring arrivals during `sync_fdatasync` and `finish_publish`**:
    - During the `sync_fdatasync` blocking window (`E`), CQ ring snapshots observed `833` arrivals (`Point w=8`, `356` syncs, `blk_avg=156.8 us`), `2,968` (`Point w=16`, `1,193` syncs, `blk_avg=75.5 us`), `5,230` (`Async C32`, `1,416` syncs, `blk_avg=79.8 us`), and `242` (`Batch16 w=16`, `88` syncs, `blk_avg=113.4 us`).
    - At higher concurrency (`Point w=16`, `Async C32`), `8,553–18,856` CQEs also arrived during `finish_publish`, demonstrating CQ ring backlog accumulation during `finish_publish` (without establishing direct causality for CQE wait duration or P99 tail regressions).
 3. **Next step (U4.3b)**:
-   - Optimize `retire_frontier_guards_from` and `retire_frontier_resources_from` (e.g., batching/amortizing per-guard and per-resource retirement) and revisit `Batch16` coalescing, rather than splitting `PublicationState` locks.
+   - Measure coordinator lock wait during guard retirement separately to assess whether splitting `PublicationState` locks would help. Investigate batching per-guard and per-resource retirement and revisit `Batch16` coalescing.
    - Re-evaluate CQ ring backlog during `sync_fdatasync` / `finish_publish` once `publish_total` is reduced.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## 8. Teardown
 
