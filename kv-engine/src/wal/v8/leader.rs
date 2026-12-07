@@ -1284,6 +1284,8 @@ const WAL_V8_WORKER_COORDINATOR_RETRY_MODE_ENV: &str =
 #[cfg(feature = "bench")]
 const WAL_V8_WORKER_DURABILITY_STATE_MODE_ENV: &str = "TOYKV_BENCH_V8_WORKER_DURABILITY_STATE_MODE";
 #[cfg(feature = "bench")]
+const WAL_V8_WORKER_FSYNC_MODE_ENV: &str = "TOYKV_BENCH_V8_WORKER_FSYNC_MODE";
+#[cfg(feature = "bench")]
 const WAL_V8_WORKER_CRITICAL_PATH_ENV: &str = "TOYKV_BENCH_V8_WORKER_CRITICAL_PATH";
 
 #[cfg(feature = "bench")]
@@ -1386,6 +1388,44 @@ impl WalV8WorkerDurabilityStateMode {
         match self {
             Self::Coordinator => "coordinator",
             Self::WorkerLocal => "worker_local",
+        }
+    }
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum WalV8WorkerFsyncMode {
+    #[default]
+    IoUring,
+    SyncFdatasync,
+}
+
+#[cfg(feature = "bench")]
+impl WalV8WorkerFsyncMode {
+    fn from_value(value: Option<&std::ffi::OsStr>) -> Result<Self> {
+        let Some(raw) = value else {
+            return Ok(Self::default());
+        };
+        let text = raw
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("{WAL_V8_WORKER_FSYNC_MODE_ENV} must be valid UTF-8"))?;
+        match text {
+            "io_uring" => Ok(Self::IoUring),
+            "sync_fdatasync" => Ok(Self::SyncFdatasync),
+            other => anyhow::bail!(
+                "unsupported {WAL_V8_WORKER_FSYNC_MODE_ENV}={other:?}; expected io_uring or sync_fdatasync"
+            ),
+        }
+    }
+
+    fn from_environment() -> Result<Self> {
+        Self::from_value(std::env::var_os(WAL_V8_WORKER_FSYNC_MODE_ENV).as_deref())
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::IoUring => "io_uring",
+            Self::SyncFdatasync => "sync_fdatasync",
         }
     }
 }
@@ -1499,6 +1539,8 @@ pub(crate) struct WalV8RequestedConfig {
     #[cfg(feature = "bench")]
     worker_durability_state_mode: WalV8WorkerDurabilityStateMode,
     #[cfg(feature = "bench")]
+    worker_fsync_mode: WalV8WorkerFsyncMode,
+    #[cfg(feature = "bench")]
     worker_critical_path_enabled: bool,
 }
 
@@ -1545,6 +1587,8 @@ impl WalV8RequestedConfig {
             worker_coordinator_retry_mode: WalV8WorkerCoordinatorRetryMode::Timer,
             #[cfg(feature = "bench")]
             worker_durability_state_mode: WalV8WorkerDurabilityStateMode::Coordinator,
+            #[cfg(feature = "bench")]
+            worker_fsync_mode: WalV8WorkerFsyncMode::IoUring,
             #[cfg(feature = "bench")]
             worker_critical_path_enabled: false,
         }
@@ -1700,6 +1744,8 @@ impl WalV8RequestedConfig {
         #[cfg(feature = "bench")]
         let worker_durability_state_mode = WalV8WorkerDurabilityStateMode::from_environment()?;
         #[cfg(feature = "bench")]
+        let worker_fsync_mode = WalV8WorkerFsyncMode::from_environment()?;
+        #[cfg(feature = "bench")]
         let worker_critical_path_enabled = worker_critical_path_enabled_from_environment()?;
         let segment_durability_driver_enabled =
             segment_durability_driver_enabled_from_environment();
@@ -1737,6 +1783,8 @@ impl WalV8RequestedConfig {
             worker_coordinator_retry_mode,
             #[cfg(feature = "bench")]
             worker_durability_state_mode,
+            #[cfg(feature = "bench")]
+            worker_fsync_mode,
             #[cfg(feature = "bench")]
             worker_critical_path_enabled,
         })
@@ -1810,6 +1858,8 @@ pub(crate) struct WalV8EffectiveConfig {
     worker_coordinator_retry_mode: WalV8WorkerCoordinatorRetryMode,
     #[cfg(feature = "bench")]
     worker_durability_state_mode: WalV8WorkerDurabilityStateMode,
+    #[cfg(feature = "bench")]
+    worker_fsync_mode: WalV8WorkerFsyncMode,
     #[cfg(feature = "bench")]
     worker_critical_path_enabled: bool,
 }
@@ -2014,6 +2064,8 @@ impl WalV8EffectiveConfig {
             worker_coordinator_retry_mode: requested.worker_coordinator_retry_mode,
             #[cfg(feature = "bench")]
             worker_durability_state_mode: requested.worker_durability_state_mode,
+            #[cfg(feature = "bench")]
+            worker_fsync_mode: requested.worker_fsync_mode,
             #[cfg(feature = "bench")]
             worker_critical_path_enabled: requested.worker_critical_path_enabled,
         })
@@ -10502,6 +10554,8 @@ struct WalV8WorkerDurabilityHandler {
     critical_path: Option<WorkerCriticalPathCollector>,
     #[cfg(feature = "bench")]
     worker_local: Option<super::worker_durability::WorkerLocalDurabilityState>,
+    #[cfg(feature = "bench")]
+    sync_fdatasync_file: Option<File>,
     #[cfg(test)]
     after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
@@ -10558,6 +10612,8 @@ impl WalV8WorkerDurabilityHandler {
                 .map(WorkerCriticalPathCollector::new),
             #[cfg(feature = "bench")]
             worker_local: None,
+            #[cfg(feature = "bench")]
+            sync_fdatasync_file: None,
             #[cfg(test)]
             after_publish_before_frontier_update_hook: config
                 .after_publish_before_frontier_update_hook,
@@ -10586,6 +10642,12 @@ impl WalV8WorkerDurabilityHandler {
                 self.shadow_local = None;
             }
         }
+        self
+    }
+
+    #[cfg(feature = "bench")]
+    fn with_sync_fdatasync_file(mut self, file: Option<File>) -> Self {
+        self.sync_fdatasync_file = file;
         self
     }
 
@@ -10870,6 +10932,48 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             #[cfg(feature = "bench")]
             if let Some(started) = self.frontier_write_started.take() {
                 self.frontier_write_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            }
+            #[cfg(feature = "bench")]
+            if let DurabilityNextOp::EnqueueFsync { token } = next_op
+                && let Some(sync_file) = self.sync_fdatasync_file.as_ref()
+            {
+                let started = Instant::now();
+                self.fsync_started = Some(started);
+                if let Err(err) = fdatasync_once(sync_file) {
+                    self.poison_and_wake();
+                    return Err(err).context("v8 Parallel diagnostic sync_fdatasync failed");
+                }
+                let done = Instant::now();
+                if let Some(collector) = self.critical_path.as_mut() {
+                    collector.mark_fsync_enqueued(token, started);
+                    collector.on_durability_sqe_submitted(
+                        DurabilitySqeKind::Fsync,
+                        token,
+                        started,
+                        done,
+                    );
+                    collector.on_durability_cqe_reaped(DurabilitySqeKind::Fsync, token, done);
+                }
+                let post_sync_op =
+                    match self
+                        .state_machine
+                        .on_terminal(DurabilityTerminal::Completed(CompletedDurabilityOp {
+                            kind: DurabilitySqeKind::Fsync,
+                            token,
+                            result: 0,
+                            write_len: 0,
+                            buffer: None,
+                        })) {
+                        Ok(op) => op,
+                        Err(error) => {
+                            self.poison_and_wake();
+                            return Err(error);
+                        }
+                    };
+                if self.state_machine.is_ready_to_publish() {
+                    self.finish_publish()?;
+                }
+                return Ok(map_durability_next_op(post_sync_op));
             }
             #[cfg(feature = "bench")]
             if let DurabilityNextOp::EnqueueFsync { token } = next_op
@@ -11760,6 +11864,7 @@ impl WalV8LeaderWriter {
             worker_coordinator_retry_us: DEFAULT_WORKER_COORDINATOR_RETRY_US,
             worker_coordinator_retry_mode: "timer",
             worker_durability_state_mode: "coordinator",
+            worker_fsync_mode: "io_uring",
             worker_critical_path_enabled: false,
             worker_critical_path_snapshot: None,
             dedicated_durability_diagnostics_enabled: false,
@@ -12045,11 +12150,17 @@ impl WalV8LeaderWriter {
             );
         } else {
             #[cfg(feature = "bench")]
-            ensure!(
-                requested.worker_durability_state_mode
-                    == WalV8WorkerDurabilityStateMode::Coordinator,
-                "TOYKV_BENCH_V8_WORKER_DURABILITY_STATE_MODE=worker_local requires worker durability"
-            );
+            {
+                ensure!(
+                    requested.worker_durability_state_mode
+                        == WalV8WorkerDurabilityStateMode::Coordinator,
+                    "TOYKV_BENCH_V8_WORKER_DURABILITY_STATE_MODE=worker_local requires worker durability"
+                );
+                ensure!(
+                    requested.worker_fsync_mode == WalV8WorkerFsyncMode::IoUring,
+                    "TOYKV_BENCH_V8_WORKER_FSYNC_MODE=sync_fdatasync requires worker durability"
+                );
+            }
         }
         let coalesce_ready_target = effective_config.coalesce_policy;
         let point_buffer_preallocation_enabled =
@@ -12250,6 +12361,17 @@ impl WalV8LeaderWriter {
                 #[cfg(feature = "bench")]
                 let worker_durability_state_mode = requested.worker_durability_state_mode;
                 #[cfg(feature = "bench")]
+                let sync_fdatasync_file =
+                    if requested.worker_fsync_mode == WalV8WorkerFsyncMode::SyncFdatasync {
+                        Some(
+                            self.sync_file.try_clone().context(
+                                "clone V8 WAL sync handle for diagnostic sync_fdatasync",
+                            )?,
+                        )
+                    } else {
+                        None
+                    };
+                #[cfg(feature = "bench")]
                 let worker_critical_path_for_handler = worker_critical_path.clone();
                 #[cfg(test)]
                 let after_publish_hook_for_handler =
@@ -12287,8 +12409,9 @@ impl WalV8LeaderWriter {
                                 on_data_completion_deferred_hook: on_deferred_hook_for_handler,
                             });
                         #[cfg(feature = "bench")]
-                        let handler =
-                            handler.with_worker_durability_state_mode(worker_durability_state_mode);
+                        let handler = handler
+                            .with_worker_durability_state_mode(worker_durability_state_mode)
+                            .with_sync_fdatasync_file(sync_fdatasync_file);
                         Box::new(handler)
                     },
                 ))
@@ -13063,6 +13186,7 @@ impl WalV8ParallelWriter {
             self.effective_config.worker_coordinator_retry_mode.as_str();
         diagnostics.worker_durability_state_mode =
             self.effective_config.worker_durability_state_mode.as_str();
+        diagnostics.worker_fsync_mode = self.effective_config.worker_fsync_mode.as_str();
         diagnostics.worker_critical_path_enabled =
             self.effective_config.worker_critical_path_enabled;
         diagnostics.worker_critical_path_snapshot = self
@@ -32740,6 +32864,30 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
+    fn worker_fsync_mode_parses_and_validates() -> Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(
+            WalV8WorkerFsyncMode::from_value(None)?,
+            WalV8WorkerFsyncMode::IoUring
+        );
+        assert_eq!(
+            WalV8WorkerFsyncMode::from_value(Some(OsStr::new("io_uring")))?,
+            WalV8WorkerFsyncMode::IoUring
+        );
+        assert_eq!(
+            WalV8WorkerFsyncMode::from_value(Some(OsStr::new("sync_fdatasync")))?,
+            WalV8WorkerFsyncMode::SyncFdatasync
+        );
+        assert!(WalV8WorkerFsyncMode::from_value(Some(OsStr::new("invalid"))).is_err());
+        let non_utf8 = OsStr::from_bytes(&[0xff, 0xfe]);
+        assert!(WalV8WorkerFsyncMode::from_value(Some(non_utf8)).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
     fn worker_local_handler_zero_data_apply_and_ready_snapshot_busy() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("u4_1b_worker_local.wal");
@@ -33330,6 +33478,80 @@ mod tests {
                 replayed.len()
             );
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_local_sync_fdatasync_mode_advances_durability_and_records_diagnostics() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u4_4_sync_fdatasync.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+        requested.worker_fsync_mode = WalV8WorkerFsyncMode::SyncFdatasync;
+        requested.worker_critical_path_enabled = true;
+
+        let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
+            Ok(owner) => Arc::new(owner),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping u4_4 sync_fdatasync worker test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let mut expected = Vec::new();
+        for seq in 1..=8_u64 {
+            let b = batch(seq);
+            expected.push(b.clone());
+            let p = owner.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let j = owner.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p),
+                seq,
+                b.recorded_at,
+            )?;
+            let ticket = j.assignment().segment_ticket;
+            j.finish()?;
+            owner.wait_durable(ticket)?;
+        }
+
+        let diag = owner.io_diagnostics();
+        assert!(diag.worker_durability_enabled);
+        assert_eq!(diag.worker_durability_state_mode, "worker_local");
+        assert_eq!(diag.worker_fsync_mode, "sync_fdatasync");
+        let cp = diag
+            .worker_critical_path_snapshot
+            .expect("critical path snapshot")
+            .summarize();
+        assert!(cp.fsync_submit_start_to_cqe.count > 0);
+        assert_eq!(cp.fsync_submit_return_to_cqe_ns, 0);
+
+        owner.close_segment_driver()?;
+        assert_eq!(owner.coordinator.durable_ticket_end(), 8);
+        let durable_frontier = owner.frontier.lock().frontier;
+        drop(owner);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        let replayed = replayed_batches(&path, &recovered)?;
+        assert_eq!(replayed, expected);
         Ok(())
     }
 }
