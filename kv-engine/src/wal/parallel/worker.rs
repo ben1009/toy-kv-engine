@@ -1319,6 +1319,16 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
     }
 
     #[cfg(feature = "bench")]
+    fn on_durability_terminal_with_cq_len(
+        &mut self,
+        terminal: DurabilityTerminal<B>,
+        cq_ring_len: Option<&dyn Fn() -> usize>,
+    ) -> Result<DurabilityNextOp<B>> {
+        let _ = cq_ring_len;
+        self.on_durability_terminal(terminal)
+    }
+
+    #[cfg(feature = "bench")]
     fn on_durability_cqe_reaped(&mut self, kind: DurabilitySqeKind, token: u64, at: Instant) {
         let _ = (kind, token, at);
     }
@@ -3929,6 +3939,21 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                         )
                     })
             };
+            #[cfg(feature = "bench")]
+            let completion_result = process_completions_with_cq_len(
+                completed,
+                core,
+                buffer_pool,
+                group_permits,
+                completions,
+                slots,
+                &completion_event,
+                durability_handler.as_deref_mut(),
+                // SAFETY: The worker thread exclusively owns `ring` and does not
+                // mutate the completion queue while `process_completions_with_cq_len` runs.
+                Some(&|| unsafe { ring.completion_shared().len() }),
+            );
+            #[cfg(not(feature = "bench"))]
             let completion_result = process_completions(
                 completed,
                 core,
@@ -4687,7 +4712,59 @@ pub(crate) fn process_completions<'h, B: WorkerBuffer>(
     completion_tx: &WorkerCompletionSender,
     slots: &GroupSlots,
     io_event: &WalIoEvent<'_>,
+    durability_handler: Option<&mut (dyn DurabilityCqeHandler<B> + 'h)>,
+) -> Result<()> {
+    process_completions_impl(
+        completed,
+        core,
+        buffer_pool,
+        group_permits,
+        completion_tx,
+        slots,
+        io_event,
+        durability_handler,
+        #[cfg(feature = "bench")]
+        None,
+    )
+}
+
+#[cfg(feature = "bench")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_completions_with_cq_len<'h, B: WorkerBuffer>(
+    completed: Vec<(u64, i32)>,
+    core: &mut WorkerCore<B>,
+    buffer_pool: &ArrayQueue<B>,
+    group_permits: &mut HashMap<GroupId, GroupPermit>,
+    completion_tx: &WorkerCompletionSender,
+    slots: &GroupSlots,
+    io_event: &WalIoEvent<'_>,
+    durability_handler: Option<&mut (dyn DurabilityCqeHandler<B> + 'h)>,
+    cq_ring_len: Option<&dyn Fn() -> usize>,
+) -> Result<()> {
+    process_completions_impl(
+        completed,
+        core,
+        buffer_pool,
+        group_permits,
+        completion_tx,
+        slots,
+        io_event,
+        durability_handler,
+        Some(cq_ring_len).flatten(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_completions_impl<'h, B: WorkerBuffer>(
+    completed: Vec<(u64, i32)>,
+    core: &mut WorkerCore<B>,
+    buffer_pool: &ArrayQueue<B>,
+    group_permits: &mut HashMap<GroupId, GroupPermit>,
+    completion_tx: &WorkerCompletionSender,
+    slots: &GroupSlots,
+    io_event: &WalIoEvent<'_>,
     mut durability_handler: Option<&mut (dyn DurabilityCqeHandler<B> + 'h)>,
+    #[cfg(feature = "bench")] cq_ring_len: Option<&dyn Fn() -> usize>,
 ) -> Result<()> {
     #[cfg(feature = "bench")]
     let cqe_count = completed.len() as u64;
@@ -4749,13 +4826,22 @@ pub(crate) fn process_completions<'h, B: WorkerBuffer>(
                         })?;
                     if let Some(handler) = durability_handler.as_deref_mut() {
                         #[cfg(feature = "bench")]
-                        if handler.worker_critical_path_enabled() {
+                        let cq_len_if_enabled = if handler.worker_critical_path_enabled() {
                             handler.on_durability_cqe_reaped(
                                 completed_durability.kind,
                                 completed_durability.token,
                                 Instant::now(),
                             );
-                        }
+                            cq_ring_len
+                        } else {
+                            None
+                        };
+                        #[cfg(feature = "bench")]
+                        let next_op = handler.on_durability_terminal_with_cq_len(
+                            DurabilityTerminal::Completed(completed_durability),
+                            cq_len_if_enabled,
+                        )?;
+                        #[cfg(not(feature = "bench"))]
                         let next_op = handler.on_durability_terminal(
                             DurabilityTerminal::Completed(completed_durability),
                         )?;

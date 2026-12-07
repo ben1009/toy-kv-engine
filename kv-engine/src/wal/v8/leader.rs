@@ -10158,6 +10158,34 @@ impl WorkerCriticalPathCollector {
         self.cycles_since_flush = 0;
     }
 
+    fn record_sync_fdatasync_cq_delta(
+        &mut self,
+        pending_before: u64,
+        arrived_during_fdatasync: u64,
+        blocking_ns: u64,
+    ) {
+        self.snapshot.cq_pending_before_fdatasync_count = self
+            .snapshot
+            .cq_pending_before_fdatasync_count
+            .saturating_add(pending_before);
+        self.snapshot.cq_arrived_during_fdatasync_count = self
+            .snapshot
+            .cq_arrived_during_fdatasync_count
+            .saturating_add(arrived_during_fdatasync);
+        if arrived_during_fdatasync > 0 {
+            self.snapshot
+                .sync_fdatasync_blocking_with_arrived_cqes
+                .record(blocking_ns);
+        }
+    }
+
+    fn record_cq_arrived_during_publish(&mut self, arrived_during_publish: u64) {
+        self.snapshot.cq_arrived_during_publish_count = self
+            .snapshot
+            .cq_arrived_during_publish_count
+            .saturating_add(arrived_during_publish);
+    }
+
     fn on_data_group_finished(&mut self, now: Instant, in_fsync: bool, in_active_durability: bool) {
         self.pending_data_arrivals.push(now);
         let len = self.pending_data_arrivals.len() as u64;
@@ -10464,11 +10492,17 @@ impl WorkerCriticalPathCollector {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_publish(
         &mut self,
         publish_started: Instant,
         lock_acquired_at: Instant,
         durable_published_at: Instant,
+        retire_resources_ns: u64,
+        coord_timings: super::parallel::WalV8DurabilityPublishMetrics,
+        mark_durable_ns: u64,
+        retire_guards_ns: u64,
+        post_guards_ns: u64,
         now: Instant,
     ) {
         let lock_wait_ns = lock_acquired_at
@@ -10495,6 +10529,75 @@ impl WorkerCriticalPathCollector {
         self.snapshot.publish_lock_wait.record(lock_wait_ns);
         self.snapshot.publish_to_durable.record(to_durable_ns);
         self.snapshot.publish_total.record(total_ns);
+        self.snapshot.publish_retire_resources_ns = self
+            .snapshot
+            .publish_retire_resources_ns
+            .saturating_add(retire_resources_ns);
+        self.snapshot.publish_coordinator_lock_wait_ns = self
+            .snapshot
+            .publish_coordinator_lock_wait_ns
+            .saturating_add(coord_timings.coordinator_lock_wait_ns);
+        self.snapshot.publish_coordinator_state_update_ns = self
+            .snapshot
+            .publish_coordinator_state_update_ns
+            .saturating_add(coord_timings.coordinator_state_update_ns);
+        self.snapshot.publish_coordinator_wake_ns = self
+            .snapshot
+            .publish_coordinator_wake_ns
+            .saturating_add(coord_timings.coordinator_wake_ns);
+        self.snapshot.publish_mark_durable_ns = self
+            .snapshot
+            .publish_mark_durable_ns
+            .saturating_add(mark_durable_ns);
+        self.snapshot.publish_retire_guards_ns = self
+            .snapshot
+            .publish_retire_guards_ns
+            .saturating_add(retire_guards_ns);
+        self.snapshot.publish_post_guards_ns = self
+            .snapshot
+            .publish_post_guards_ns
+            .saturating_add(post_guards_ns);
+        self.snapshot
+            .publish_retire_resources
+            .record(retire_resources_ns);
+        self.snapshot
+            .publish_coordinator_lock_wait
+            .record(coord_timings.coordinator_lock_wait_ns);
+        self.snapshot
+            .publish_coordinator_state_update
+            .record(coord_timings.coordinator_state_update_ns);
+        self.snapshot
+            .publish_coordinator_wake
+            .record(coord_timings.coordinator_wake_ns);
+        self.snapshot.publish_mark_durable.record(mark_durable_ns);
+        let attributed_ns = lock_wait_ns
+            .saturating_add(retire_resources_ns)
+            .saturating_add(coord_timings.coordinator_lock_wait_ns)
+            .saturating_add(coord_timings.coordinator_state_update_ns)
+            .saturating_add(coord_timings.coordinator_wake_ns)
+            .saturating_add(mark_durable_ns)
+            .saturating_add(retire_guards_ns)
+            .saturating_add(post_guards_ns);
+        let unattributed_ns = total_ns.saturating_sub(attributed_ns);
+        if let Some(overflow_ns) = attributed_ns.checked_sub(total_ns)
+            && overflow_ns > 0
+        {
+            self.snapshot.publish_attribution_overflow_count = self
+                .snapshot
+                .publish_attribution_overflow_count
+                .saturating_add(1);
+            self.snapshot.publish_attribution_overflow_ns = self
+                .snapshot
+                .publish_attribution_overflow_ns
+                .saturating_add(overflow_ns);
+        }
+        self.snapshot.publish_retire_guards.record(retire_guards_ns);
+        self.snapshot.publish_post_guards.record(post_guards_ns);
+        self.snapshot.publish_unattributed_ns = self
+            .snapshot
+            .publish_unattributed_ns
+            .saturating_add(unattributed_ns);
+        self.snapshot.publish_unattributed.record(unattributed_ns);
         if let Some(prev) = self.last_publish_at.replace(now) {
             let interval_ns = now
                 .saturating_duration_since(prev)
@@ -10803,6 +10906,16 @@ impl WalV8WorkerDurabilityHandler {
         #[cfg(feature = "bench")]
         let mut publish_durable_at = None;
         #[cfg(feature = "bench")]
+        let mut retire_resources_ns = 0_u64;
+        #[cfg(feature = "bench")]
+        let mut coord_timings = super::parallel::WalV8DurabilityPublishMetrics::default();
+        #[cfg(feature = "bench")]
+        let mut mark_durable_ns = 0_u64;
+        #[cfg(feature = "bench")]
+        let mut retire_guards_ns = 0_u64;
+        #[cfg(feature = "bench")]
+        let mut post_guards_started = None;
+        #[cfg(feature = "bench")]
         let mut worker_local_published: Option<(u64, u64, super::digest::WalV8Digest)> = None;
         #[cfg(test)]
         let mut shadow_published: Option<(u64, super::digest::WalV8Digest)> = None;
@@ -10815,6 +10928,8 @@ impl WalV8WorkerDurabilityHandler {
             if publish_started.is_some() {
                 publish_lock_acquired_at = Some(Instant::now());
             }
+            #[cfg(feature = "bench")]
+            let retire_res_started = publish_started.map(|_| Instant::now());
             let _ = WalV8ParallelWriter::retire_frontier_resources_from(
                 has_reservation_owner,
                 &ticket_resources,
@@ -10825,16 +10940,30 @@ impl WalV8WorkerDurabilityHandler {
                 None,
             )?;
             #[cfg(feature = "bench")]
+            if let Some(started) = retire_res_started {
+                retire_resources_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            }
+            #[cfg(feature = "bench")]
             if let Some(validated_prefix) = cycle.validated_prefix {
-                coordinator.publish_durable_frontier_with_validated_prefix(
-                    cycle.reservation,
-                    validated_prefix,
-                )?;
+                if publish_started.is_some() {
+                    coord_timings = coordinator
+                        .publish_durable_frontier_with_validated_prefix_sampled(
+                            cycle.reservation,
+                            validated_prefix,
+                        )?;
+                } else {
+                    coordinator.publish_durable_frontier_with_validated_prefix(
+                        cycle.reservation,
+                        validated_prefix,
+                    )?;
+                }
                 worker_local_published = Some((
                     cycle.ticket_end,
                     cycle.reservation.preceding_ticket_end,
                     cycle.reservation.prefix_digest,
                 ));
+            } else if publish_started.is_some() {
+                coord_timings = coordinator.publish_durable_frontier_sampled(cycle.reservation)?;
             } else {
                 coordinator.publish_durable_frontier(cycle.reservation)?;
             }
@@ -10844,7 +10973,13 @@ impl WalV8WorkerDurabilityHandler {
             {
                 shadow_published = Some((cycle.ticket_end, cycle.reservation.prefix_digest));
             }
+            #[cfg(feature = "bench")]
+            let mark_durable_started = publish_started.map(|_| Instant::now());
             progress.mark_durable(cycle.ticket_end);
+            #[cfg(feature = "bench")]
+            if let Some(started) = mark_durable_started {
+                mark_durable_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            }
             #[cfg(feature = "bench")]
             if publish_started.is_some() {
                 publish_durable_at = Some(Instant::now());
@@ -10855,6 +10990,8 @@ impl WalV8WorkerDurabilityHandler {
             if let Some(hook) = after_publish_hook.lock().take() {
                 hook();
             }
+            #[cfg(feature = "bench")]
+            let retire_guards_started = publish_started.map(|_| Instant::now());
             let _ = WalV8ParallelWriter::retire_frontier_guards_from(
                 &coordinator,
                 &ticket_resources,
@@ -10862,6 +10999,11 @@ impl WalV8WorkerDurabilityHandler {
                 cycle.ticket_end,
                 false,
             )?;
+            #[cfg(feature = "bench")]
+            if let Some(started) = retire_guards_started {
+                retire_guards_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                post_guards_started = Some(Instant::now());
+            }
             previous.frontier = cycle.frontier;
             previous.offset = cycle.reservation.frame_offset;
             previous.digest = cycle.frontier_digest;
@@ -10922,10 +11064,18 @@ impl WalV8WorkerDurabilityHandler {
                 publish_lock_acquired_at,
                 publish_durable_at,
             ) {
+                let post_guards_ns = post_guards_started
+                    .map(|s| s.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+                    .unwrap_or_default();
                 collector.finish_publish(
                     started,
                     lock_acquired_at,
                     durable_published_at,
+                    retire_resources_ns,
+                    coord_timings,
+                    mark_durable_ns,
+                    retire_guards_ns,
+                    post_guards_ns,
                     Instant::now(),
                 );
             }
@@ -10934,10 +11084,12 @@ impl WalV8WorkerDurabilityHandler {
     }
 }
 
-impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
-    fn on_durability_terminal(
+impl WalV8WorkerDurabilityHandler {
+    #[cfg(feature = "bench")]
+    fn handle_durability_terminal(
         &mut self,
         terminal: DurabilityTerminal<WalV8DataBuffer>,
+        cq_ring_len: Option<&dyn Fn() -> usize>,
     ) -> Result<DurabilityNextOp<WalV8DataBuffer>> {
         let next_op = match self
             .state_machine
@@ -10950,17 +11102,23 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             }
         };
         if self.state_machine.is_ready_to_publish() {
+            let cq_before_publish = cq_ring_len.map(|len_fn| len_fn());
             self.finish_publish()?;
+            if let (Some(before), Some(len_fn), Some(collector)) =
+                (cq_before_publish, cq_ring_len, self.critical_path.as_mut())
+            {
+                let after = len_fn();
+                collector.record_cq_arrived_during_publish(after.saturating_sub(before) as u64);
+            }
         }
         if matches!(next_op, DurabilityNextOp::EnqueueFsync { .. }) {
-            #[cfg(feature = "bench")]
             if let Some(started) = self.frontier_write_started.take() {
                 self.frontier_write_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             }
-            #[cfg(feature = "bench")]
             if let DurabilityNextOp::EnqueueFsync { token } = next_op
                 && let Some(sync_file) = self.sync_fdatasync_file.as_ref()
             {
+                let cq_before_fdatasync = cq_ring_len.map(|len_fn| len_fn());
                 let started = Instant::now();
                 self.fsync_started = Some(started);
                 #[cfg(test)]
@@ -10984,6 +11142,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     return Err(err).context("v8 Parallel diagnostic sync_fdatasync failed");
                 }
                 let done = Instant::now();
+                let cq_after_fdatasync = cq_ring_len.map(|len_fn| len_fn());
                 if let Some(collector) = self.critical_path.as_mut() {
                     // Synthetic CQE timing: fsync_submit_syscall records the full blocking
                     // fdatasync wall time, fsync_submit_return_to_cqe is 0, and only
@@ -10996,6 +11155,17 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                         done,
                     );
                     collector.on_durability_cqe_reaped(DurabilitySqeKind::Fsync, token, done);
+                    let blocking_ns = done
+                        .saturating_duration_since(started)
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64;
+                    if let (Some(before), Some(after)) = (cq_before_fdatasync, cq_after_fdatasync) {
+                        collector.record_sync_fdatasync_cq_delta(
+                            before as u64,
+                            after.saturating_sub(before) as u64,
+                            blocking_ns,
+                        );
+                    }
                 }
                 let post_sync_op =
                     match self
@@ -11014,11 +11184,18 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                         }
                     };
                 if self.state_machine.is_ready_to_publish() {
+                    let cq_before_publish = cq_ring_len.map(|len_fn| len_fn());
                     self.finish_publish()?;
+                    if let (Some(before), Some(len_fn), Some(collector)) =
+                        (cq_before_publish, cq_ring_len, self.critical_path.as_mut())
+                    {
+                        let after = len_fn();
+                        collector
+                            .record_cq_arrived_during_publish(after.saturating_sub(before) as u64);
+                    }
                 }
                 return Ok(map_durability_next_op(post_sync_op));
             }
-            #[cfg(feature = "bench")]
             if let DurabilityNextOp::EnqueueFsync { token } = next_op
                 && let Some(collector) = self.critical_path.as_mut()
             {
@@ -11029,6 +11206,49 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             }
         }
         Ok(map_durability_next_op(next_op))
+    }
+}
+
+impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
+    fn on_durability_terminal(
+        &mut self,
+        terminal: DurabilityTerminal<WalV8DataBuffer>,
+    ) -> Result<DurabilityNextOp<WalV8DataBuffer>> {
+        #[cfg(feature = "bench")]
+        {
+            self.handle_durability_terminal(terminal, None)
+        }
+        #[cfg(not(feature = "bench"))]
+        {
+            let next_op = match self
+                .state_machine
+                .on_terminal(map_durability_terminal(terminal))
+            {
+                Ok(op) => op,
+                Err(error) => {
+                    self.poison_and_wake();
+                    return Err(error);
+                }
+            };
+            if self.state_machine.is_ready_to_publish() {
+                self.finish_publish()?;
+            }
+            if matches!(next_op, DurabilityNextOp::EnqueueFsync { .. })
+                && self.fsync_started.is_none()
+            {
+                self.fsync_started = Some(Instant::now());
+            }
+            Ok(map_durability_next_op(next_op))
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_durability_terminal_with_cq_len(
+        &mut self,
+        terminal: DurabilityTerminal<WalV8DataBuffer>,
+        cq_ring_len: Option<&dyn Fn() -> usize>,
+    ) -> Result<DurabilityNextOp<WalV8DataBuffer>> {
+        self.handle_durability_terminal(terminal, cq_ring_len)
     }
 
     fn on_durability_enqueue_failed(&mut self, kind: DurabilitySqeKind, token: u64) {
@@ -32038,6 +32258,15 @@ mod tests {
         assert!(summary.publish_to_durable.count >= 4);
         assert!(summary.publish_total.count >= 4);
         assert!(summary.publish_total_ns > 0);
+        assert!(summary.publish_retire_resources.count >= 4);
+        assert!(summary.publish_coordinator_lock_wait.count >= 4);
+        assert!(summary.publish_coordinator_state_update.count >= 4);
+        assert!(summary.publish_coordinator_wake.count >= 4);
+        assert!(summary.publish_mark_durable.count >= 4);
+        assert!(summary.publish_retire_guards.count >= 4);
+        assert!(summary.publish_post_guards.count >= 4);
+        assert_eq!(summary.publish_attribution_overflow_count, 0);
+        assert_eq!(summary.publish_attribution_overflow_ns, 0);
         assert!(summary.sqe_submit.count >= 4);
         assert!(summary.cycle_interval.count >= 3);
         assert!(summary.cycle_interval_ns > 0);
@@ -32097,6 +32326,429 @@ mod tests {
         assert_eq!(contention_summary.ppoll_retry_timeout_count, 1);
         assert_eq!(contention_summary.ppoll_coalesce_timeout_count, 1);
 
+        // Verify split fdatasync vs publish CQ snapshots and publish attribution overflow.
+        collector.record_sync_fdatasync_cq_delta(2, 0, 130_000);
+        collector.record_sync_fdatasync_cq_delta(1, 3, 210_000);
+        collector.record_cq_arrived_during_publish(4);
+        let t_pub = Instant::now();
+        collector.finish_publish(
+            t_pub,
+            t_pub,
+            t_pub,
+            5_000,
+            crate::wal::v8::parallel::WalV8DurabilityPublishMetrics {
+                coordinator_lock_wait_ns: 1_000,
+                coordinator_state_update_ns: 2_000,
+                coordinator_wake_ns: 1_000,
+                ..Default::default()
+            },
+            1_000,
+            1_000,
+            1_000,
+            t_pub + Duration::from_nanos(5_000),
+        );
+        collector.flush();
+        let snap = *slot.lock();
+        assert_eq!(snap.cq_pending_before_fdatasync_count, 3);
+        assert_eq!(snap.cq_arrived_during_fdatasync_count, 3);
+        assert_eq!(snap.cq_arrived_during_publish_count, 4);
+        assert_eq!(snap.sync_fdatasync_blocking_with_arrived_cqes.count, 1);
+        assert_eq!(
+            snap.sync_fdatasync_blocking_with_arrived_cqes.total_ns,
+            210_000
+        );
+        assert_eq!(snap.publish_attribution_overflow_count, 1);
+        assert_eq!(snap.publish_attribution_overflow_ns, 7_000);
+
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn real_handler_splits_fdatasync_vs_publish_cq_snapshots_and_failure() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir()?;
+        let ok_path = dir.path().join("real_handler_cq_ok.wal");
+        let installed = install_empty(&ok_path, header())?;
+        let writer =
+            match open_parallel_with_progress_mode(&ok_path, &installed, WalV8ProgressMode::Cursor)
+            {
+                Ok(writer) => writer,
+                Err(error) if is_io_uring_unavailable_error(&error) => {
+                    eprintln!(
+                        "skipping real handler CQ snapshot test (io_uring unavailable): {error:#}"
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+        writer.coordinator.enable_segment_driver();
+
+        let slot = Arc::new(Mutex::new(
+            crate::wal::WalWorkerCriticalPathSnapshot::default(),
+        ));
+        let cq_len = Arc::new(AtomicUsize::new(2)); // 2 pre-existing CQEs in ring
+        let cq_len_for_hook = Arc::clone(&cq_len);
+        let after_publish_hook: Arc<WalV8DriverTestHook> =
+            Arc::new(Mutex::new(Some(Box::new(move || {
+                // Simulate 4 CQEs arriving strictly during finish_publish().
+                cq_len_for_hook.fetch_add(4, Ordering::AcqRel);
+            }))));
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: writer.coordinator.clone(),
+            pending_frontier_offsets: Arc::clone(&writer.io.pending_frontier_offsets),
+            frames_ready: Arc::clone(&writer.io.frames_ready),
+            extent_preallocator: None,
+            extent_preparation: None,
+            progress: Arc::clone(&writer.io.progress),
+            ticket_resources: Arc::clone(&writer.ticket_resources),
+            frontier: Arc::clone(&writer.frontier),
+            has_reservation_owner: false,
+            physical_header_digest: writer.physical_header_digest,
+            initial_prefix_digest: writer.initial_prefix_digest,
+            max_file_size: writer.max_file_size,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Dynamic,
+            worker_coordinator_retry_us: 200,
+            worker_critical_path: Some(Arc::clone(&slot)),
+            after_publish_before_frontier_update_hook: after_publish_hook,
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        })
+        .with_worker_durability_state_mode(WalV8WorkerDurabilityStateMode::WorkerLocal)
+        .with_sync_fdatasync_file(Some(writer.sync_file.try_clone()?));
+
+        let b0 = batch(1);
+        let p0 = writer.preflight_batch(&b0, LIVE_WAL_V5_LIMITS)?;
+        let j0 = writer.admit_prepared_batch(p0, 1, b0.recorded_at)?;
+        let t0 = j0.assignment().segment_ticket;
+        j0.finish()?;
+        handler.on_data_group_finished(&GroupWriteResult {
+            group_id: 1,
+            tickets: t0..(t0 + 1),
+            write_count: 1,
+            write_bytes: 0,
+            error: None,
+        })?;
+        let DurabilityNextOp::EnqueueFrontierWrite {
+            token: frontier_token,
+            buffer: write_buf,
+            ..
+        } = handler.poll_durability(Instant::now())?
+        else {
+            anyhow::bail!("expected EnqueueFrontierWrite");
+        };
+
+        let call_count = AtomicUsize::new(0);
+        let len_fn = || {
+            let call = call_count.fetch_add(1, Ordering::AcqRel) + 1;
+            if call == 2 {
+                // Immediately after fdatasync_once returns: simulate 3 CQEs
+                // having arrived during the blocking fdatasync call.
+                cq_len.fetch_add(3, Ordering::AcqRel);
+            }
+            cq_len.load(Ordering::Acquire)
+        };
+        let next = handler.on_durability_terminal_with_cq_len(
+            DurabilityTerminal::Completed(CompletedDurabilityOp {
+                kind: DurabilitySqeKind::FrontierWrite,
+                token: frontier_token,
+                result: WAL_V8_FRAME_LEN as i32,
+                write_len: WAL_V8_FRAME_LEN,
+                buffer: Some(write_buf),
+            }),
+            Some(&len_fn),
+        )?;
+        assert!(matches!(next, DurabilityNextOp::None));
+        handler.critical_path.as_mut().unwrap().flush();
+        let snap = *slot.lock();
+        assert_eq!(snap.cq_pending_before_fdatasync_count, 2);
+        assert_eq!(snap.cq_arrived_during_fdatasync_count, 3);
+        assert_eq!(snap.cq_arrived_during_publish_count, 4);
+        assert_eq!(snap.sync_fdatasync_blocking_with_arrived_cqes.count, 1);
+        assert_eq!(snap.publish_attribution_overflow_count, 0);
+        assert_eq!(snap.publish_attribution_overflow_ns, 0);
+
+        // Failure path: injected fdatasync failure must leave CQ counters untouched.
+        let fail_path = dir.path().join("real_handler_cq_fail.wal");
+        let installed_f = install_empty(&fail_path, header())?;
+        let writer_f =
+            open_parallel_with_progress_mode(&fail_path, &installed_f, WalV8ProgressMode::Cursor)?;
+        writer_f.coordinator.enable_segment_driver();
+        let fail_slot = Arc::new(Mutex::new(
+            crate::wal::WalWorkerCriticalPathSnapshot::default(),
+        ));
+        let mut fail_handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: writer_f.coordinator.clone(),
+            pending_frontier_offsets: Arc::clone(&writer_f.io.pending_frontier_offsets),
+            frames_ready: Arc::clone(&writer_f.io.frames_ready),
+            extent_preallocator: None,
+            extent_preparation: None,
+            progress: Arc::clone(&writer_f.io.progress),
+            ticket_resources: Arc::clone(&writer_f.ticket_resources),
+            frontier: Arc::clone(&writer_f.frontier),
+            has_reservation_owner: false,
+            physical_header_digest: writer_f.physical_header_digest,
+            initial_prefix_digest: writer_f.initial_prefix_digest,
+            max_file_size: writer_f.max_file_size,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Dynamic,
+            worker_coordinator_retry_us: 200,
+            worker_critical_path: Some(Arc::clone(&fail_slot)),
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        })
+        .with_worker_durability_state_mode(WalV8WorkerDurabilityStateMode::WorkerLocal)
+        .with_sync_fdatasync_file(Some(writer_f.sync_file.try_clone()?))
+        .with_sync_fdatasync_fail_once(Arc::new(AtomicBool::new(true)));
+
+        let b1 = batch(1);
+        let p1 = writer_f.preflight_batch(&b1, LIVE_WAL_V5_LIMITS)?;
+        let j1 = writer_f.admit_prepared_batch(p1, 1, b1.recorded_at)?;
+        let t1 = j1.assignment().segment_ticket;
+        j1.finish()?;
+        fail_handler.on_data_group_finished(&GroupWriteResult {
+            group_id: 1,
+            tickets: t1..(t1 + 1),
+            write_count: 1,
+            write_bytes: 0,
+            error: None,
+        })?;
+        let DurabilityNextOp::EnqueueFrontierWrite {
+            token: fail_token,
+            buffer: fail_buf,
+            ..
+        } = fail_handler.poll_durability(Instant::now())?
+        else {
+            anyhow::bail!("expected EnqueueFrontierWrite on failure test");
+        };
+        let fail_len_fn = || 5_usize;
+        let err = fail_handler.on_durability_terminal_with_cq_len(
+            DurabilityTerminal::Completed(CompletedDurabilityOp {
+                kind: DurabilitySqeKind::FrontierWrite,
+                token: fail_token,
+                result: WAL_V8_FRAME_LEN as i32,
+                write_len: WAL_V8_FRAME_LEN,
+                buffer: Some(fail_buf),
+            }),
+            Some(&fail_len_fn),
+        );
+        assert!(err.is_err());
+        fail_handler.critical_path.as_mut().unwrap().flush();
+        let fail_snap = *fail_slot.lock();
+        assert_eq!(fail_snap.cq_pending_before_fdatasync_count, 0);
+        assert_eq!(fail_snap.cq_arrived_during_fdatasync_count, 0);
+        assert_eq!(fail_snap.cq_arrived_during_publish_count, 0);
+        assert_eq!(fail_snap.sync_fdatasync_blocking_with_arrived_cqes.count, 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn sync_fdatasync_cq_snapshot_covers_pre_drained_during_post_multi_sqe_and_off() -> Result<()> {
+        use crate::wal::parallel_worker::{
+            DurabilityCqeHandler, DurabilityTerminal, GroupSlots, WalSyncProgress, WorkerBuffer,
+            WorkerCompletionSender, WorkerCore, WorkerSqeTag, process_completions_with_cq_len,
+        };
+        use crossbeam_queue::ArrayQueue;
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Clone, Debug)]
+        struct DummyBuf;
+        impl WorkerBuffer for DummyBuf {
+            fn as_ptr(&self) -> *const u8 {
+                std::ptr::null()
+            }
+
+            fn len(&self) -> usize {
+                4096
+            }
+
+            fn cap(&self) -> usize {
+                4096
+            }
+
+            fn retire(self, _pool: &ArrayQueue<Self>) {}
+        }
+
+        struct ScriptedHandler {
+            enabled: bool,
+            collector: Option<WorkerCriticalPathCollector>,
+            cq_len: Arc<AtomicUsize>,
+            arrivals_on_frontier: usize,
+        }
+
+        impl DurabilityCqeHandler<DummyBuf> for ScriptedHandler {
+            fn on_durability_terminal(
+                &mut self,
+                _terminal: DurabilityTerminal<DummyBuf>,
+            ) -> Result<DurabilityNextOp<DummyBuf>> {
+                Ok(DurabilityNextOp::None)
+            }
+
+            fn on_durability_terminal_with_cq_len(
+                &mut self,
+                terminal: DurabilityTerminal<DummyBuf>,
+                cq_ring_len: Option<&dyn Fn() -> usize>,
+            ) -> Result<DurabilityNextOp<DummyBuf>> {
+                if let DurabilityTerminal::Completed(op) = terminal
+                    && op.kind == DurabilitySqeKind::FrontierWrite
+                    && let Some(len_fn) = cq_ring_len
+                {
+                    let before = len_fn();
+                    if self.arrivals_on_frontier > 0 {
+                        self.cq_len
+                            .fetch_add(self.arrivals_on_frontier, Ordering::AcqRel);
+                    }
+                    let after = len_fn();
+                    if let Some(c) = self.collector.as_mut() {
+                        c.record_sync_fdatasync_cq_delta(
+                            before as u64,
+                            after.saturating_sub(before) as u64,
+                            150_000,
+                        );
+                    }
+                }
+                Ok(DurabilityNextOp::None)
+            }
+
+            fn on_durability_enqueue_failed(&mut self, _kind: DurabilitySqeKind, _token: u64) {}
+
+            fn worker_critical_path_enabled(&self) -> bool {
+                self.enabled
+            }
+        }
+
+        let progress = Arc::new(WalSyncProgress::default());
+        let io_event = progress.begin_io_event();
+        let slots = GroupSlots::new();
+        let buffer_pool = ArrayQueue::new(8);
+        let mut group_permits = std::collections::HashMap::new();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let completion_tx = WorkerCompletionSender::Relay(tx);
+        let mut core = WorkerCore::<DummyBuf>::new();
+        let cq_len = Arc::new(AtomicUsize::new(0));
+        let cq_calls = Arc::new(AtomicUsize::new(0));
+        let len_fn = || {
+            cq_calls.fetch_add(1, Ordering::AcqRel);
+            cq_len.load(Ordering::Acquire)
+        };
+
+        let slot = Arc::new(Mutex::new(
+            crate::wal::WalWorkerCriticalPathSnapshot::default(),
+        ));
+        let mut handler = ScriptedHandler {
+            enabled: true,
+            collector: Some(WorkerCriticalPathCollector::new(Arc::clone(&slot))),
+            cq_len: Arc::clone(&cq_len),
+            arrivals_on_frontier: 0,
+        };
+
+        let submit_frontier = |core: &mut WorkerCore<DummyBuf>, token: u64| -> Result<u64> {
+            core.apply_durability_next_op(DurabilityNextOp::EnqueueFrontierWrite {
+                token,
+                file_offset: 4096,
+                buffer: DummyBuf,
+            })
+            .map_err(|e| anyhow::anyhow!("enqueue frontier {token}: {e:?}"))?;
+            let mut staged = Vec::new();
+            core.stage_sqes_into(4, &mut staged)
+                .map_err(|e| anyhow::anyhow!("stage frontier {token}: {e:?}"))?;
+            let tag = WorkerSqeTag::frontier_write(token);
+            core.mark_tag_submitted(tag)
+                .map_err(|e| anyhow::anyhow!("submit frontier {token}: {e:?}"))?;
+            tag.encode()
+                .map_err(|e| anyhow::anyhow!("encode frontier {token}: {e:?}"))
+        };
+
+        // 1. Pre-drained batch: FRONTIER CQE completed with cq_before == cq_after == 0 (and no
+        //    newly arrived CQEs during sync_fdatasync).
+        let tag1 = submit_frontier(&mut core, 1)?;
+        process_completions_with_cq_len(
+            vec![(tag1, 4096)],
+            &mut core,
+            &buffer_pool,
+            &mut group_permits,
+            &completion_tx,
+            &slots,
+            &io_event,
+            Some(&mut handler),
+            Some(&len_fn),
+        )?;
+        handler.collector.as_mut().unwrap().flush();
+        let s1 = *slot.lock();
+        assert_eq!(s1.cq_pending_before_fdatasync_count, 0);
+        assert_eq!(s1.cq_arrived_during_fdatasync_count, 0);
+        assert_eq!(s1.sync_fdatasync_blocking_with_arrived_cqes.count, 0);
+
+        // 2. Multi-SQE DATA group (3 CQEs) arriving in the CQ ring during sync_fdatasync.
+        handler.arrivals_on_frontier = 3;
+        let tag2 = submit_frontier(&mut core, 2)?;
+        process_completions_with_cq_len(
+            vec![(tag2, 4096)],
+            &mut core,
+            &buffer_pool,
+            &mut group_permits,
+            &completion_tx,
+            &slots,
+            &io_event,
+            Some(&mut handler),
+            Some(&len_fn),
+        )?;
+        handler.collector.as_mut().unwrap().flush();
+        let s2 = *slot.lock();
+        assert_eq!(s2.cq_pending_before_fdatasync_count, 0);
+        assert_eq!(s2.cq_arrived_during_fdatasync_count, 3);
+        assert_eq!(s2.sync_fdatasync_blocking_with_arrived_cqes.count, 1);
+
+        // 3. Post-sync arrival: CQ growth after FrontierWrite terminal returns does not get
+        //    attributed to the prior sync_fdatasync.
+        cq_len.fetch_add(4, Ordering::AcqRel);
+        handler.arrivals_on_frontier = 0;
+        core.apply_durability_next_op(DurabilityNextOp::EnqueueFsync { token: 3 })
+            .map_err(|e| anyhow::anyhow!("enqueue fsync 3: {e:?}"))?;
+        let mut staged = Vec::new();
+        core.stage_sqes_into(4, &mut staged)
+            .map_err(|e| anyhow::anyhow!("stage fsync 3: {e:?}"))?;
+        let fsync_tag = WorkerSqeTag::fsync(3);
+        core.mark_tag_submitted(fsync_tag)
+            .map_err(|e| anyhow::anyhow!("submit fsync 3: {e:?}"))?;
+        let fsync_raw = fsync_tag
+            .encode()
+            .map_err(|e| anyhow::anyhow!("encode fsync 3: {e:?}"))?;
+        process_completions_with_cq_len(
+            vec![(fsync_raw, 0)],
+            &mut core,
+            &buffer_pool,
+            &mut group_permits,
+            &completion_tx,
+            &slots,
+            &io_event,
+            Some(&mut handler),
+            Some(&len_fn),
+        )?;
+        handler.collector.as_mut().unwrap().flush();
+        let s3 = *slot.lock();
+        assert_eq!(s3.cq_arrived_during_fdatasync_count, 3);
+        assert_eq!(s3.sync_fdatasync_blocking_with_arrived_cqes.count, 1);
+
+        // 4. Diagnostics OFF: cq_ring_len closure is never invoked.
+        let calls_before_off = cq_calls.load(Ordering::Acquire);
+        handler.enabled = false;
+        handler.arrivals_on_frontier = 2;
+        let tag4 = submit_frontier(&mut core, 4)?;
+        process_completions_with_cq_len(
+            vec![(tag4, 4096)],
+            &mut core,
+            &buffer_pool,
+            &mut group_permits,
+            &completion_tx,
+            &slots,
+            &io_event,
+            Some(&mut handler),
+            Some(&len_fn),
+        )?;
+        assert_eq!(cq_calls.load(Ordering::Acquire), calls_before_off);
         Ok(())
     }
 
