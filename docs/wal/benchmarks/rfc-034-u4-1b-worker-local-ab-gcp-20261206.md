@@ -39,7 +39,14 @@
 - **Experimental Design**:
   - 3 arms × 6 workloads (`Point w=1`, `Point w=16`, `Point w=32`, `Async C16` with `tokio_threads=2`, `Batch16 w=16`, `Batch64 w=16`; `num=100,000`, `latency_sample_every=10` for point/async) × 5 counterbalanced repetitions = **90 runs**.
   - Both `Unified` arms ran with `TOYKV_BENCH_V8_WORKER_CRITICAL_PATH=1` and `TOYKV_BENCH_V8_WORKER_COORDINATOR_RETRY_MODE=event_driven` (`5 µs`); `Segment` ran with `TOYKV_BENCH_V8_SEGMENT_DURABILITY_DRIVER=1` (`worker_durability_enabled = false`, `dedicated_durability_driver_enabled = true`).
-- **Verification**: All 90 planned runs completed (`summary.json` `complete: true`, `remote-exit.json` `failed: false`, `runs_started: 90`, `runs_completed: 90`, bundle SHA-256 `f1a801f46b5ac92aed58c755b29511055d60061e691610f104147945b41053d7` verified).
+- **Verification & Archive Retention**:
+  - **Local archive retention & checksum**: The transferred raw benchmark bundle (`results.tar.gz`, 3,869,052 bytes) and checksum metadata (`bundle-metadata.json`, `artifact-collection.json`) are retained locally (untracked, outside git per repository policy) at `bench-results/gcp-wal-20261206T172620Z/collection-attempt-01/` with verified SHA-256 `f1a801f46b5ac92aed58c755b29511055d60061e691610f104147945b41053d7`. All 90 runs' paired summary metrics and per-workload contention maxima are reproduced in full in this report for repository-side audit.
+  - **Suite & run-level verification** (`verify_v8_u4_1b_results_directory`: `verified: true`, `planned: 90`, `observed: 90`, `errors: []`):
+    - `benchmark-plan.json`: validated against `v8-u4-1b-worker-local-ab` (`runs: 90`, `repetitions: 5`, `writers: [1, 16, 32]`, `tokio_threads: 2`, 3 arms × 6 workloads).
+    - `summary.json`: `complete: true`, `runs_planned: 90`, `runs_started: 90`, `runs_completed: 90`.
+    - `remote-exit.json`: `failed: false`, `runs_started: 90`, `runs_attempted: 90`.
+    - **Per-run files**: All 90 planned run directories (`r{1..5}-w{1,16,32}-{point,async_point_c16,batch16,batch64}-{u4_1b_segment_dyn,u4_1b_coord_event_5us,u4_1b_worker_local_event_5us}`) contain a successful `result.json` (`ops: 100000`, `wal_io_stable: true`, verified `worker_durability_state_mode`, retry, and critical-path config) and matching `run-metadata.json` (`exit_code: 0`).
+  - **Cloud teardown**: The benchmark VM, temporary SSH firewall rule, and temporary isolated Terraform VPC/subnet were destroyed and verified absent after local verification passed.
 
 ## 5-Repetition Absolute Medians (90 Runs)
 
