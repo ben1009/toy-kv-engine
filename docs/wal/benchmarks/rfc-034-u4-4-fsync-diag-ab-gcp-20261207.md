@@ -6,19 +6,23 @@ This 100-run bench-only experiment (`TOYKV_BENCH_V8_WORKER_FSYNC_MODE=io_uring|s
 
 > **Diagnostic-only note:** Synchronous `fdatasync` blocks the I/O worker event loop and is **not** proposed as a production replacement; this experiment diagnoses the `Point w=1` and per-sync latency bottleneck.
 
-1. **`Point w=1` bottleneck is definitively `io_uring` `opcode::Fsync` + worker event-loop scheduling overhead:**
+1. **`Point w=1` throughput improves dramatically with synchronous `fdatasync` execution (`+25.59%` vs `io_uring`, `+20.51%` vs `Segment`):**
    - `C (WL fdatasync OFF)` achieved **8,092.9 puts/s** vs `B (WL io_uring OFF)` **6,444.1 puts/s** (**+25.59%** paired, 5/5 reps improved) and **-27.04%** CPU/put (`53.74` vs `72.82 µs/put`).
    - `C (WL fdatasync OFF)` also outperformed `A (Segment OFF)` **6,724.3 puts/s** by **+20.51%** (5/5 reps improved, **-30.84%** CPU/put).
-   - `fsync_submit_start_to_cqe` on `Point w=1` dropped from **31.4 µs** (`D`, `io_uring`) to **5.1 µs** (`E`, `sync_fdatasync`), a **-26.3 µs/sync** saving that accounts for the `Point w=1` gap (`B vs A`: **-4.53%** -> `C vs A`: **+20.51%**).
-2. **`Point w=16`, `Point w=32`, and `Async C16` were host-NVMe-sync-bound on this VM (~120–178 µs/sync):**
-   - Unlike U4.2 (`fsync` `~39–40 µs`, `Segment` `55.6k–66.4k puts/s`), this VM's Local SSDs exhibited `123.2 µs` (`Point w=16`) and `178.1 µs` (`Point w=32`) `fsync` start->cqe in `D` (recovering partially in Rep 5 from `~25k` to `~34–35k puts/s` across all 5 arms), capping **all** arms — including `Segment` (`A`) — at `~24.7k–26.1k puts/s`.
-   - Under that device-bound ceiling, `C vs B` throughput was near parity (`Point w=16`: **+0.85%**, 5/5; `Point w=32`: **-0.17%**, 2/5; `Async C16`: **+0.36%**, 3/5), while `sync_fdatasync` still saved **26–32 µs/sync** (`E` vs `D`: `97.3 vs 123.2 µs` on `Point w=16`, `146.0 vs 178.1 µs` on `Point w=32`, `97.0 vs 120.3 µs` on `Async C16`) and **-2.45% to -6.26%** CPU/put (`C vs B`).
-   - `Worker-local` (`B` and `C`) stayed within **-0.65% to -2.26%** of `Segment` (`A`) across `Point w=16`, `Point w=32`, and `Async C16` while using **-6.43% to -12.76%** less CPU/put.
+   - `fsync_submit_start_to_cqe` on `Point w=1` dropped from **31.4 µs** (`D`, `io_uring`: `1.3 µs` submit syscall + `30.1 µs` submit-return-to-CQE) to **5.1 µs** (`E`, `sync_fdatasync`), a **-26.3 µs/sync** saving that accounts for the `Point w=1` gap (`B vs A`: **-4.53%** -> `C vs A`: **+20.51%**). Separating how much of that `30.1 µs` comes from kernel `io-wq` scheduling, device flush, and CQE reap/wakeup requires kernel tracepoint attribution (**U4.4b**).
+2. **`Point w=16`, `Point w=32`, and `Async C16` show elevated sync latency on this VM (~120–178 µs/sync; high-concurrency conclusions deferred):**
+   - Compared to U4.2 (`fsync` `~39–40 µs`, `Segment` `55.6k–66.4k puts/s` on a different VM), this VM exhibited 3–4.5× higher `fsync` start->cqe (`123.2 µs` on `Point w=16`, `178.1 µs` on `Point w=32`, `120.3 µs` on `Async C16` in `D`) and a 55–61% lower `Segment` baseline (`25.2k–26.1k puts/s`, not a code regression). A likely hypothesis is host/NVMe-level sync latency interference masking concurrency differences, though this is not confirmed without device-level traces.
+   - In Repetition 5, all 5 arms recovered on `Point w=32` (`~34.6k–35.3k puts/s`) and `Async C16` (`~33.7k–34.1k puts/s`), whereas `Point w=16` exhibited intra-repetition drift (`A: 25,227`, `B: 24,719`, `C: 24,795`, `D: 28,224`, `E: 33,769 puts/s`).
+   - Under these elevated sync latencies, `C vs B` throughput was near parity (`Point w=16`: **+0.85%**, 5/5; `Point w=32`: **-0.17%**, 2/5; `Async C16`: **+0.36%**, 3/5), while `sync_fdatasync` still saved **26–32 µs/sync** (`E` vs `D`: `97.3 vs 123.2 µs` on `Point w=16`, `146.0 vs 178.1 µs` on `Point w=32`, `97.0 vs 120.3 µs` on `Async C16`) and **-2.45% to -6.26%** CPU/put (`C vs B`).
+   - `Worker-local` (`B` and `C`) stayed within **-0.65% to -2.26%** of `Segment` (`A`) across `Point w=16`, `Point w=32`, and `Async C16` while using **-6.43% to -12.76%** less CPU/put. Final high-concurrency conclusions are deferred until a clean-SSD rerun.
 3. **`worker_critical_path` instrumentation overhead (`D vs B`, `E vs C`) is minor:**
    - `Point w=1`: `D vs B` **-1.71%** throughput (`+1.38%` CPU/put), `E vs C` **-3.15%** (`+3.03%` CPU/put).
    - `Point w=16`, `Point w=32`, `Async C16`: **-0.17% to +0.86%** throughput (`+0.20%` to `+2.17%` CPU/put, except `D vs B` `Point w=16` `-0.53%` CPU).
 4. **Next Steps:**
-   - Because synchronous `fdatasync` eliminates the `Point w=1` gap (`+25.59%` over `io_uring`, `+20.51%` over `Segment`) and reduces per-sync wall latency by `26–32 µs` even at `w=16/32`, investigate `io_uring` `Fsync` submission/wakeup/polling latency (`SQPOLL` / `IOPOLL` / `Fsync` vs `ppoll` wakeup path) for `Point w=1` while advancing **U4.6** (global allocator) and **U4.3** (publication split-phase attribution) on `main`.
+   - **U4.4b (P0 — immediate):** Attribute the `30.1 µs` `Submit Return -> CQE` gap via eBPF / kernel tracepoints (kernel `io-wq` scheduling, `fsync` execution, kernel completion, worker CQE reap/wakeup) before attempting `SQPOLL` or `IOPOLL`.
+   - **Clean-SSD qualification & high-concurrency rerun (P0):** Gate new GCP VMs with a short `Segment` qualification check matching U4.2 historical baselines (`~55k–66k puts/s` at `w=16/32`) before running high-concurrency A/B.
+   - **Adaptive Hybrid durability (conditional, post-clean-SSD validation):** Evaluate low-concurrency `sync_fdatasync` + high-concurrency `io_uring` only after confirming clean-SSD high-concurrency behavior.
+   - **U4.6 (parallel)** global allocator evaluation and **U4.3 (parallel)** `CoordinatorState` publication split-phase attribution on `main`.
 
 ## Method & Provenance
 
