@@ -3973,6 +3973,18 @@ impl WalV8ParallelCoordinator {
         self.inner.allocator.lock().pending_frontier
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_or_published_frontier_tickets_for_test(
+        &self,
+    ) -> (Option<WalV8FrontierReservation>, u64, u64) {
+        let alloc = self.inner.allocator.lock();
+        (
+            alloc.pending_frontier,
+            alloc.durable_ticket_end,
+            alloc.last_frontier_ticket_end,
+        )
+    }
+
     #[cfg(all(feature = "bench", test))]
     pub(crate) fn set_worker_retry_interest_observer_for_test(
         &self,

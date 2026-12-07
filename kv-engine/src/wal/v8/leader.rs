@@ -28428,7 +28428,7 @@ mod tests {
         coord2.set_durable_ticket_end_for_test(p2 + 1);
         WalV8ParallelWriter::retire_frontier_guards_from(&coord2, &map2, p0, p2, false)?;
         assert_eq!(map2.lock().keys().copied().collect::<Vec<_>>(), vec![p2]);
-        // Concurrent/subsequent insertion of a new ticket after partial split_off.
+        // Subsequent insertion of a new ticket after partial split_off (sequential check).
         let (p3, gp3) = admit_guard(&coord2, 13)?;
         map2.lock().insert(
             p3,
@@ -28568,6 +28568,62 @@ mod tests {
         WalV8ParallelWriter::retire_frontier_guards_from(&coord6, &map6, u0, u0 + 1, false)?;
         assert!(map6.lock().is_empty());
         assert!(coord6.is_poisoned());
+
+        // 7. Atomic rejection when a ticket still holds an unretired reservation.
+        let res_dir = tempfile::tempdir()?;
+        let res_path = res_dir
+            .path()
+            .join("unretired-reservation-guard-retire.wal");
+        let res_installed = install_empty(&res_path, wal_header)?;
+        let res_sync_file = OpenOptions::new().read(true).write(true).open(&res_path)?;
+        let (_leader, res_owner) = open_accounted_writer(
+            &res_path,
+            &res_installed,
+            256 * 1024,
+            1024 * 1024,
+            FRAME_LEN_U64,
+            res_sync_file,
+        )?;
+        let held_res = res_owner.reserve_batch(64, FRAME_LEN_U64)?;
+        let coord7 = make_coordinator()?;
+        let map7 = Mutex::new(BTreeMap::new());
+        let (r0, gr0) = admit_guard(&coord7, 60)?;
+        let (r1, gr1) = admit_guard(&coord7, 61)?;
+        map7.lock().insert(
+            r0,
+            WalV8TicketResources {
+                reservation: None,
+                guard: Some(gr0),
+            },
+        );
+        map7.lock().insert(
+            r1,
+            WalV8TicketResources {
+                reservation: Some(held_res),
+                guard: Some(gr1),
+            },
+        );
+        coord7.set_durable_ticket_end_for_test(r1 + 1);
+        let unretired_err =
+            WalV8ParallelWriter::retire_frontier_guards_from(&coord7, &map7, r0, r1 + 1, false)
+                .unwrap_err();
+        assert!(
+            unretired_err
+                .to_string()
+                .contains("not ready for guard retirement"),
+            "unexpected error: {unretired_err}"
+        );
+        {
+            let locked = map7.lock();
+            assert_eq!(locked.keys().copied().collect::<Vec<_>>(), vec![r0, r1]);
+            assert!(locked[&r1].reservation.is_some());
+        }
+        for (_, mut entry) in std::mem::take(&mut *map7.lock()) {
+            if let Some(mut guard) = entry.guard.take() {
+                guard.disarm_after_durable();
+            }
+        }
+        assert!(!coord7.is_poisoned());
 
         Ok(())
     }
@@ -34433,9 +34489,15 @@ mod tests {
         // and reserves FRONTIER `1..2` at an offset beyond ticket 2's unwritten DATA.
         j1.finish()?;
         let poll_start = Instant::now();
-        let reservation = loop {
-            if let Some(reservation) = owner.coordinator.pending_frontier_for_test() {
-                break reservation;
+        let (ticket_end, preceding_ticket_end) = loop {
+            let (pending, durable_end, last_frontier_end) = owner
+                .coordinator
+                .pending_or_published_frontier_tickets_for_test();
+            if let Some(reservation) = pending {
+                break (reservation.ticket_end, reservation.preceding_ticket_end);
+            }
+            if durable_end >= 2 {
+                break (durable_end, last_frontier_end);
             }
             ensure!(
                 poll_start.elapsed() < Duration::from_secs(2),
@@ -34443,8 +34505,8 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(1));
         };
-        assert_eq!(reservation.ticket_end, 2);
-        assert_eq!(reservation.preceding_ticket_end, 3);
+        assert_eq!(ticket_end, 2);
+        assert_eq!(preceding_ticket_end, 3);
 
         let owner_wait = Arc::clone(&owner);
         let (wait_tx, wait_rx) = std::sync::mpsc::channel();
