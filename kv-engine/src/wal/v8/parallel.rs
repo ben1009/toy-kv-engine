@@ -390,6 +390,10 @@ struct CoordinatorInner {
     /// DATA submitter can identify a lone admitted head without taking the
     /// coordinator lock under its submission lock.
     admitted_ticket_end: AtomicU64,
+    /// Mirrors the monotonically non-decreasing `state.durable_ticket_end` so
+    /// `poison_ticket_prefix_if_pending` can verify already-published prefixes
+    /// without re-acquiring `state.lock()`.
+    durable_ticket_end_atomic: AtomicU64,
     outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize,
     /// Avoid timestamping every DATA completion unless detailed sync
     /// diagnostics are enabled for this WAL.
@@ -1770,6 +1774,7 @@ impl WalV8ParallelCoordinator {
                 durability_changed: Condvar::new(),
                 lifecycle_flags: AtomicU8::new(0),
                 admitted_ticket_end: AtomicU64::new(config.next_ticket),
+                durable_ticket_end_atomic: AtomicU64::new(config.next_ticket),
                 outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(feature = "bench")]
                 data_completion_timestamps_enabled: std::sync::atomic::AtomicBool::new(false),
@@ -3628,6 +3633,9 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")]
         let durable_ticket_start = state.durable_ticket_end;
         state.durable_ticket_end = reservation.ticket_end;
+        self.inner
+            .durable_ticket_end_atomic
+            .store(reservation.ticket_end, Ordering::Release);
         state.durable_prefix_digest = reservation.prefix_digest;
         state.last_frontier_ticket_end = reservation.preceding_ticket_end;
         {
@@ -4107,6 +4115,15 @@ impl WalV8ParallelCoordinator {
 
     pub(crate) fn durable_ticket_end(&self) -> u64 {
         self.inner.state.lock().durable_ticket_end
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_durable_ticket_end_for_test(&self, ticket_end: u64) {
+        self.inner.state.lock().durable_ticket_end = ticket_end;
+        self.inner
+            .durable_ticket_end_atomic
+            .store(ticket_end, Ordering::Release);
+        self.inner.allocator.lock().durable_ticket_end = ticket_end;
     }
 
     #[cfg(feature = "bench")]
@@ -4974,10 +4991,12 @@ impl WalV8ParallelCoordinator {
         &self,
         ticket_end: u64,
     ) -> WalV8DurablePrefixCheck {
-        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
+        if ticket_end > self.inner.durable_ticket_end_atomic.load(Ordering::Acquire) {
+            let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
 
-        if ticket_end > state.durable_ticket_end {
-            poison_locked(&self.inner, &mut state);
+            if ticket_end > state.durable_ticket_end {
+                poison_locked(&self.inner, &mut state);
+            }
         }
 
         WalV8DurablePrefixCheck {
@@ -5776,7 +5795,28 @@ mod tests {
 
     fn set_durable_ticket_end_for_test(coordinator: &WalV8ParallelCoordinator, ticket_end: u64) {
         coordinator.inner.state.lock().durable_ticket_end = ticket_end;
+        coordinator
+            .inner
+            .durable_ticket_end_atomic
+            .store(ticket_end, Ordering::Release);
         coordinator.inner.allocator.lock().durable_ticket_end = ticket_end;
+    }
+
+    #[test]
+    fn poison_ticket_prefix_if_pending_fast_path_skips_state_lock_when_already_durable()
+    -> Result<()> {
+        let coordinator = coordinator(4)?;
+        set_durable_ticket_end_for_test(&coordinator, 3);
+
+        // Hold `state` across the call: an already-durable prefix check must
+        // succeed via `durable_ticket_end_atomic` without deadlocking on `state`.
+        let _state_guard = coordinator.inner.state.lock();
+        let covered = coordinator.poison_ticket_prefix_if_pending(3);
+        assert!(covered.covers(&coordinator, 2));
+        assert!(!covered.covers(&coordinator, 3));
+        assert!(!coordinator.is_poisoned());
+
+        Ok(())
     }
 
     #[test]

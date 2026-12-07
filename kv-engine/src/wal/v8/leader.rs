@@ -15546,16 +15546,40 @@ impl WalV8ParallelWriter {
         ticket_end: u64,
         sample: bool,
     ) -> Result<WalV8RetirementObservation> {
+        enum ExtractedGuards {
+            Map(BTreeMap<u64, WalV8TicketResources>),
+            Vec(Vec<WalV8DurabilityGuard<WalV8ParallelAdmissionGuard>>),
+        }
+
         #[cfg(not(feature = "bench"))]
         let _ = sample;
         #[cfg(feature = "bench")]
         let started = sample.then(Instant::now);
         #[cfg(feature = "bench")]
         let cpu_started = sample.then(digest::thread_cpu_time_ns);
+        let expected_u64 = ticket_end
+            .checked_sub(first_ticket)
+            .context("v8 ticket retirement range moves backwards")?;
+        let expected = usize::try_from(expected_u64)?;
         // The prefix was just published by this durability driver. Preserve
-        // the guards' fail-safe behavior with one coordinator lock instead of
+        // the guards' fail-safe behavior with one coordinator check instead of
         // reacquiring it once for every covered ticket.
         let prefix_check = coordinator.poison_ticket_prefix_if_pending(ticket_end);
+        if expected == 0 {
+            #[allow(unused_mut)]
+            let mut observation = WalV8RetirementObservation::default();
+            #[cfg(feature = "bench")]
+            {
+                observation.wall_ns = started
+                    .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+                    .unwrap_or_default();
+                observation.cpu_ns = cpu_started
+                    .map(|started| digest::thread_cpu_time_ns().saturating_sub(started))
+                    .unwrap_or_default();
+            }
+            return Ok(observation);
+        }
+
         #[cfg(feature = "bench")]
         let lock_wait_started = sample.then(Instant::now);
         #[cfg(feature = "bench")]
@@ -15573,35 +15597,62 @@ impl WalV8ParallelWriter {
         let lock_hold_started = sample.then(Instant::now);
         #[cfg(feature = "bench")]
         let lock_hold_cpu_started = sample.then(digest::thread_cpu_time_ns);
-        let (expected, collect_cpu_ns, remove_cpu_ns, finish_cpu_ns) = Self::drain_ticket_prefix(
-            &mut guards,
-            first_ticket,
-            ticket_end,
-            "v8 Parallel durable prefix is missing producer guards",
-            "v8 Parallel producer guard disappeared",
-            sample,
-            |entry| {
-                ensure!(
-                    entry.reservation.is_none() && entry.guard.is_some(),
-                    "v8 Parallel ticket resources are not ready for guard retirement"
-                );
-                Ok(())
-            },
-            |_index, ticket, entry| {
-                let mut guard = entry
+
+        #[cfg(feature = "bench")]
+        let collect_started = sample.then(digest::thread_cpu_time_ns);
+        let first_key = guards.first_key_value().map(|(&k, _)| k);
+        let mut present = 0usize;
+        for (&ticket, entry) in guards.range(first_ticket..ticket_end) {
+            ensure!(
+                entry.reservation.is_none() && entry.guard.is_some(),
+                "v8 Parallel ticket resources are not ready for guard retirement"
+            );
+            let guard = entry
+                .guard
+                .as_ref()
+                .context("v8 Parallel producer guard disappeared")?;
+            ensure!(
+                guard.segment_ticket() == ticket && (first_ticket..ticket_end).contains(&ticket),
+                "v8 Parallel producer guard ticket does not match its durable prefix"
+            );
+            present += 1;
+        }
+        #[cfg(feature = "bench")]
+        let collect_cpu_ns = collect_started
+            .map(|t| digest::thread_cpu_time_ns().saturating_sub(t))
+            .unwrap_or_default();
+        ensure!(
+            present == expected,
+            "v8 Parallel durable prefix is missing producer guards"
+        );
+
+        #[cfg(feature = "bench")]
+        let remove_started = sample.then(digest::thread_cpu_time_ns);
+        let extracted = if first_key == Some(first_ticket) {
+            if guards.len() == expected {
+                ExtractedGuards::Map(std::mem::take(&mut *guards))
+            } else {
+                let remaining = guards.split_off(&ticket_end);
+                ExtractedGuards::Map(std::mem::replace(&mut *guards, remaining))
+            }
+        } else {
+            let mut extracted_vec = Vec::with_capacity(expected);
+            for offset in 0..expected_u64 {
+                let expected_ticket = first_ticket + offset;
+                let entry = guards
+                    .remove(&expected_ticket)
+                    .context("v8 Parallel producer guard disappeared")?;
+                let guard = entry
                     .guard
                     .context("v8 Parallel producer guard disappeared")?;
-                ensure!(
-                    guard.segment_ticket() == ticket
-                        && (first_ticket..ticket_end).contains(&ticket),
-                    "v8 Parallel producer guard ticket does not match its durable prefix"
-                );
-                guard.disarm_after_durable_prefix_check(&prefix_check);
-                Ok(())
-            },
-        )?;
-        #[cfg(not(feature = "bench"))]
-        let _ = (expected, collect_cpu_ns, remove_cpu_ns, finish_cpu_ns);
+                extracted_vec.push(guard);
+            }
+            ExtractedGuards::Vec(extracted_vec)
+        };
+        #[cfg(feature = "bench")]
+        let remove_cpu_ns = remove_started
+            .map(|t| digest::thread_cpu_time_ns().saturating_sub(t))
+            .unwrap_or_default();
 
         #[cfg(feature = "bench")]
         let lock_hold_wall_ns = lock_hold_started
@@ -15612,6 +15663,27 @@ impl WalV8ParallelWriter {
             .map(|started| digest::thread_cpu_time_ns().saturating_sub(started))
             .unwrap_or_default();
         drop(guards);
+
+        #[cfg(feature = "bench")]
+        let finish_started = sample.then(digest::thread_cpu_time_ns);
+        match extracted {
+            ExtractedGuards::Map(extracted_map) => {
+                for (_ticket, entry) in extracted_map {
+                    if let Some(mut guard) = entry.guard {
+                        guard.disarm_after_durable_prefix_check(&prefix_check);
+                    }
+                }
+            }
+            ExtractedGuards::Vec(extracted_vec) => {
+                for mut guard in extracted_vec {
+                    guard.disarm_after_durable_prefix_check(&prefix_check);
+                }
+            }
+        }
+        #[cfg(feature = "bench")]
+        let finish_cpu_ns = finish_started
+            .map(|t| digest::thread_cpu_time_ns().saturating_sub(t))
+            .unwrap_or_default();
 
         #[allow(unused_mut)]
         let mut observation = WalV8RetirementObservation::default();
@@ -28265,6 +28337,166 @@ mod tests {
                 .retire_frontier_resources(t3, t3 + 1, false)
                 .is_err()
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn retire_frontier_guards_from_batch_extracts_and_disarms_off_lock() -> Result<()> {
+        let wal_header = header();
+        let durable_prefix_digest = wal_header.initial_prefix_digest()?;
+        let make_coordinator = || -> Result<WalV8ParallelCoordinator> {
+            WalV8ParallelCoordinator::new(
+                wal_header,
+                WalV8ParallelConfig {
+                    next_ticket: 0,
+                    next_data_offset: HEADER_LEN_U64 + FRAME_LEN_U64,
+                    last_commit_ts: 0,
+                    last_recorded_at: None,
+                    durable_prefix_digest,
+                    max_inflight_tickets: 16,
+                    max_inflight_bytes: 16 * 1024 * 1024,
+                    max_file_size: MAX_WAL_FILE_SIZE,
+                    progress_mode: WalV8ProgressMode::Cursor,
+                },
+            )
+        };
+        let admit_guard =
+            |coord: &WalV8ParallelCoordinator,
+             seed: u64|
+             -> Result<(u64, WalV8DurabilityGuard<WalV8ParallelAdmissionGuard>)> {
+                let b = batch(seed);
+                let guard =
+                    PreparedWalV8Batch::<()>::preflight(&b, LIVE_WAL_V5_LIMITS, |_| Ok(()))?
+                        .admit(coord)?
+                        .encode()?
+                        .into_durability_guard();
+                Ok((guard.segment_ticket(), guard))
+            };
+
+        // 1. Full-prefix take path (guards.len() == expected).
+        let coord1 = make_coordinator()?;
+        let map1 = Mutex::new(BTreeMap::new());
+        let (t0, g0) = admit_guard(&coord1, 1)?;
+        let (t1, g1) = admit_guard(&coord1, 2)?;
+        map1.lock().insert(
+            t0,
+            WalV8TicketResources {
+                reservation: None,
+                guard: Some(g0),
+            },
+        );
+        map1.lock().insert(
+            t1,
+            WalV8TicketResources {
+                reservation: None,
+                guard: Some(g1),
+            },
+        );
+        coord1.set_durable_ticket_end_for_test(t1 + 1);
+        WalV8ParallelWriter::retire_frontier_guards_from(&coord1, &map1, t0, t1 + 1, false)?;
+        assert!(map1.lock().is_empty());
+        assert!(!coord1.is_poisoned());
+
+        // 2. Partial-prefix split_off path (trailing tickets >= ticket_end preserved).
+        let coord2 = make_coordinator()?;
+        let map2 = Mutex::new(BTreeMap::new());
+        let (p0, gp0) = admit_guard(&coord2, 10)?;
+        let (p1, gp1) = admit_guard(&coord2, 11)?;
+        let (p2, gp2) = admit_guard(&coord2, 12)?;
+        map2.lock().insert(
+            p0,
+            WalV8TicketResources {
+                reservation: None,
+                guard: Some(gp0),
+            },
+        );
+        map2.lock().insert(
+            p1,
+            WalV8TicketResources {
+                reservation: None,
+                guard: Some(gp1),
+            },
+        );
+        map2.lock().insert(
+            p2,
+            WalV8TicketResources {
+                reservation: None,
+                guard: Some(gp2),
+            },
+        );
+        coord2.set_durable_ticket_end_for_test(p2 + 1);
+        WalV8ParallelWriter::retire_frontier_guards_from(&coord2, &map2, p0, p2, false)?;
+        assert_eq!(map2.lock().keys().copied().collect::<Vec<_>>(), vec![p2]);
+        WalV8ParallelWriter::retire_frontier_guards_from(&coord2, &map2, p2, p2 + 1, false)?;
+        assert!(map2.lock().is_empty());
+        assert!(!coord2.is_poisoned());
+
+        // 3. Non-front fallback path (earlier key < first_ticket preserved).
+        let coord3 = make_coordinator()?;
+        let map3 = Mutex::new(BTreeMap::new());
+        let (n0, gn0) = admit_guard(&coord3, 20)?;
+        let (n1, gn1) = admit_guard(&coord3, 21)?;
+        let (n2, gn2) = admit_guard(&coord3, 22)?;
+        map3.lock().insert(
+            n0,
+            WalV8TicketResources {
+                reservation: None,
+                guard: Some(gn0),
+            },
+        );
+        map3.lock().insert(
+            n1,
+            WalV8TicketResources {
+                reservation: None,
+                guard: Some(gn1),
+            },
+        );
+        map3.lock().insert(
+            n2,
+            WalV8TicketResources {
+                reservation: None,
+                guard: Some(gn2),
+            },
+        );
+        coord3.set_durable_ticket_end_for_test(n2 + 1);
+        WalV8ParallelWriter::retire_frontier_guards_from(&coord3, &map3, n1, n2 + 1, false)?;
+        assert_eq!(map3.lock().keys().copied().collect::<Vec<_>>(), vec![n0]);
+        WalV8ParallelWriter::retire_frontier_guards_from(&coord3, &map3, n0, n1, false)?;
+        assert!(map3.lock().is_empty());
+        assert!(!coord3.is_poisoned());
+
+        // 4. Atomic rejection on mismatched guard ticket (all entries remain untouched).
+        let coord4 = make_coordinator()?;
+        let map4 = Mutex::new(BTreeMap::new());
+        let (a0, ga0) = admit_guard(&coord4, 30)?;
+        let (_a1, ga1) = admit_guard(&coord4, 31)?;
+        map4.lock().insert(
+            a0,
+            WalV8TicketResources {
+                reservation: None,
+                guard: Some(ga0),
+            },
+        );
+        // Insert ga1 under wrong key (a0 + 2 instead of a0 + 1)
+        map4.lock().insert(
+            a0 + 2,
+            WalV8TicketResources {
+                reservation: None,
+                guard: Some(ga1),
+            },
+        );
+        coord4.set_durable_ticket_end_for_test(a0 + 3);
+        assert!(
+            WalV8ParallelWriter::retire_frontier_guards_from(&coord4, &map4, a0, a0 + 2, false)
+                .is_err()
+        );
+        assert_eq!(
+            map4.lock().keys().copied().collect::<Vec<_>>(),
+            vec![a0, a0 + 2]
+        );
+        // Disarm before dropping map4 cleanly
+        map4.lock().clear();
 
         Ok(())
     }
