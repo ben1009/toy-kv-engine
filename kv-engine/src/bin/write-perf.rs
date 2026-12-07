@@ -16579,6 +16579,18 @@ mod tests {
         assert_eq!(cp["publish_lock_wait"]["count"], 1);
         assert_eq!(cp["publish_to_durable"]["count"], 1);
         assert_eq!(cp["publish_total"]["count"], 1);
+        assert_eq!(cp["publish_retire_resources"]["count"], 0);
+        assert_eq!(cp["publish_coordinator_lock_wait"]["count"], 0);
+        assert_eq!(cp["publish_coordinator_state_update"]["count"], 0);
+        assert_eq!(cp["publish_coordinator_wake"]["count"], 0);
+        assert_eq!(cp["publish_mark_durable"]["count"], 0);
+        assert_eq!(cp["publish_retire_guards"]["count"], 0);
+        assert_eq!(cp["publish_post_guards"]["count"], 0);
+        assert_eq!(cp["data_cqe_reaped_after_sync_fdatasync_count"], 0);
+        assert_eq!(
+            cp["sync_fdatasync_blocking_with_pending_data_cqes"]["count"],
+            0
+        );
         assert_eq!(cp["cycle_interval"]["count"], 1);
     }
 }

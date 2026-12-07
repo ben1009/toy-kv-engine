@@ -10130,6 +10130,8 @@ struct WorkerCriticalPathCollector {
     fsync_enqueued: Option<(u64, Instant)>,
     fsync_submitted: Option<(u64, Instant, Instant)>,
     last_publish_at: Option<Instant>,
+    last_sync_fdatasync_blocking_ns: Option<u64>,
+    recorded_blocking_for_current_sync: bool,
     cycles_since_flush: u64,
 }
 
@@ -10148,6 +10150,8 @@ impl WorkerCriticalPathCollector {
             fsync_enqueued: None,
             fsync_submitted: None,
             last_publish_at: None,
+            last_sync_fdatasync_blocking_ns: None,
+            recorded_blocking_for_current_sync: false,
             cycles_since_flush: 0,
         }
     }
@@ -10158,7 +10162,28 @@ impl WorkerCriticalPathCollector {
         self.cycles_since_flush = 0;
     }
 
+    fn on_sync_fdatasync_completed(&mut self, blocking_ns: u64) {
+        self.last_sync_fdatasync_blocking_ns = Some(blocking_ns);
+        self.recorded_blocking_for_current_sync = false;
+    }
+
+    fn record_post_sync_fdatasync_data_cqe(&mut self) {
+        if let Some(blocking_ns) = self.last_sync_fdatasync_blocking_ns {
+            self.snapshot.data_cqe_reaped_after_sync_fdatasync_count = self
+                .snapshot
+                .data_cqe_reaped_after_sync_fdatasync_count
+                .saturating_add(1);
+            if !self.recorded_blocking_for_current_sync {
+                self.snapshot
+                    .sync_fdatasync_blocking_with_pending_data_cqes
+                    .record(blocking_ns);
+                self.recorded_blocking_for_current_sync = true;
+            }
+        }
+    }
+
     fn on_data_group_finished(&mut self, now: Instant, in_fsync: bool, in_active_durability: bool) {
+        self.record_post_sync_fdatasync_data_cqe();
         self.pending_data_arrivals.push(now);
         let len = self.pending_data_arrivals.len() as u64;
         if len > self.snapshot.pending_data_groups_max {
@@ -10193,6 +10218,7 @@ impl WorkerCriticalPathCollector {
         in_fsync: bool,
         in_active_durability: bool,
     ) {
+        self.record_post_sync_fdatasync_data_cqe();
         let apply_ns = finished
             .saturating_duration_since(started)
             .as_nanos()
@@ -10423,6 +10449,8 @@ impl WorkerCriticalPathCollector {
         coalescing_active: bool,
     ) {
         use crate::wal::parallel_worker::WorkerWaitWakeReason;
+        self.last_sync_fdatasync_blocking_ns = None;
+        self.recorded_blocking_for_current_sync = false;
         let ns = duration.as_nanos().min(u64::MAX as u128) as u64;
         self.snapshot.worker_ppoll_wait.record(ns);
         match reason {
@@ -10464,11 +10492,17 @@ impl WorkerCriticalPathCollector {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_publish(
         &mut self,
         publish_started: Instant,
         lock_acquired_at: Instant,
         durable_published_at: Instant,
+        retire_resources_ns: u64,
+        coord_timings: super::parallel::WalV8DurabilityPublishMetrics,
+        mark_durable_ns: u64,
+        retire_guards_ns: u64,
+        post_guards_ns: u64,
         now: Instant,
     ) {
         let lock_wait_ns = lock_acquired_at
@@ -10495,6 +10529,49 @@ impl WorkerCriticalPathCollector {
         self.snapshot.publish_lock_wait.record(lock_wait_ns);
         self.snapshot.publish_to_durable.record(to_durable_ns);
         self.snapshot.publish_total.record(total_ns);
+        self.snapshot.publish_retire_resources_ns = self
+            .snapshot
+            .publish_retire_resources_ns
+            .saturating_add(retire_resources_ns);
+        self.snapshot.publish_coordinator_lock_wait_ns = self
+            .snapshot
+            .publish_coordinator_lock_wait_ns
+            .saturating_add(coord_timings.coordinator_lock_wait_ns);
+        self.snapshot.publish_coordinator_state_update_ns = self
+            .snapshot
+            .publish_coordinator_state_update_ns
+            .saturating_add(coord_timings.coordinator_state_update_ns);
+        self.snapshot.publish_coordinator_wake_ns = self
+            .snapshot
+            .publish_coordinator_wake_ns
+            .saturating_add(coord_timings.coordinator_wake_ns);
+        self.snapshot.publish_mark_durable_ns = self
+            .snapshot
+            .publish_mark_durable_ns
+            .saturating_add(mark_durable_ns);
+        self.snapshot.publish_retire_guards_ns = self
+            .snapshot
+            .publish_retire_guards_ns
+            .saturating_add(retire_guards_ns);
+        self.snapshot.publish_post_guards_ns = self
+            .snapshot
+            .publish_post_guards_ns
+            .saturating_add(post_guards_ns);
+        self.snapshot
+            .publish_retire_resources
+            .record(retire_resources_ns);
+        self.snapshot
+            .publish_coordinator_lock_wait
+            .record(coord_timings.coordinator_lock_wait_ns);
+        self.snapshot
+            .publish_coordinator_state_update
+            .record(coord_timings.coordinator_state_update_ns);
+        self.snapshot
+            .publish_coordinator_wake
+            .record(coord_timings.coordinator_wake_ns);
+        self.snapshot.publish_mark_durable.record(mark_durable_ns);
+        self.snapshot.publish_retire_guards.record(retire_guards_ns);
+        self.snapshot.publish_post_guards.record(post_guards_ns);
         if let Some(prev) = self.last_publish_at.replace(now) {
             let interval_ns = now
                 .saturating_duration_since(prev)
@@ -10519,6 +10596,8 @@ impl WorkerCriticalPathCollector {
         self.frontier_submitted = None;
         self.fsync_enqueued = None;
         self.fsync_submitted = None;
+        self.last_sync_fdatasync_blocking_ns = None;
+        self.recorded_blocking_for_current_sync = false;
         self.flush();
     }
 }
@@ -10803,6 +10882,16 @@ impl WalV8WorkerDurabilityHandler {
         #[cfg(feature = "bench")]
         let mut publish_durable_at = None;
         #[cfg(feature = "bench")]
+        let mut retire_resources_ns = 0_u64;
+        #[cfg(feature = "bench")]
+        let mut coord_timings = super::parallel::WalV8DurabilityPublishMetrics::default();
+        #[cfg(feature = "bench")]
+        let mut mark_durable_ns = 0_u64;
+        #[cfg(feature = "bench")]
+        let mut retire_guards_ns = 0_u64;
+        #[cfg(feature = "bench")]
+        let mut post_guards_started = None;
+        #[cfg(feature = "bench")]
         let mut worker_local_published: Option<(u64, u64, super::digest::WalV8Digest)> = None;
         #[cfg(test)]
         let mut shadow_published: Option<(u64, super::digest::WalV8Digest)> = None;
@@ -10815,6 +10904,8 @@ impl WalV8WorkerDurabilityHandler {
             if publish_started.is_some() {
                 publish_lock_acquired_at = Some(Instant::now());
             }
+            #[cfg(feature = "bench")]
+            let retire_res_started = publish_started.map(|_| Instant::now());
             let _ = WalV8ParallelWriter::retire_frontier_resources_from(
                 has_reservation_owner,
                 &ticket_resources,
@@ -10825,16 +10916,30 @@ impl WalV8WorkerDurabilityHandler {
                 None,
             )?;
             #[cfg(feature = "bench")]
+            if let Some(started) = retire_res_started {
+                retire_resources_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            }
+            #[cfg(feature = "bench")]
             if let Some(validated_prefix) = cycle.validated_prefix {
-                coordinator.publish_durable_frontier_with_validated_prefix(
-                    cycle.reservation,
-                    validated_prefix,
-                )?;
+                if publish_started.is_some() {
+                    coord_timings = coordinator
+                        .publish_durable_frontier_with_validated_prefix_sampled(
+                            cycle.reservation,
+                            validated_prefix,
+                        )?;
+                } else {
+                    coordinator.publish_durable_frontier_with_validated_prefix(
+                        cycle.reservation,
+                        validated_prefix,
+                    )?;
+                }
                 worker_local_published = Some((
                     cycle.ticket_end,
                     cycle.reservation.preceding_ticket_end,
                     cycle.reservation.prefix_digest,
                 ));
+            } else if publish_started.is_some() {
+                coord_timings = coordinator.publish_durable_frontier_sampled(cycle.reservation)?;
             } else {
                 coordinator.publish_durable_frontier(cycle.reservation)?;
             }
@@ -10844,7 +10949,13 @@ impl WalV8WorkerDurabilityHandler {
             {
                 shadow_published = Some((cycle.ticket_end, cycle.reservation.prefix_digest));
             }
+            #[cfg(feature = "bench")]
+            let mark_durable_started = publish_started.map(|_| Instant::now());
             progress.mark_durable(cycle.ticket_end);
+            #[cfg(feature = "bench")]
+            if let Some(started) = mark_durable_started {
+                mark_durable_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            }
             #[cfg(feature = "bench")]
             if publish_started.is_some() {
                 publish_durable_at = Some(Instant::now());
@@ -10855,6 +10966,8 @@ impl WalV8WorkerDurabilityHandler {
             if let Some(hook) = after_publish_hook.lock().take() {
                 hook();
             }
+            #[cfg(feature = "bench")]
+            let retire_guards_started = publish_started.map(|_| Instant::now());
             let _ = WalV8ParallelWriter::retire_frontier_guards_from(
                 &coordinator,
                 &ticket_resources,
@@ -10862,6 +10975,11 @@ impl WalV8WorkerDurabilityHandler {
                 cycle.ticket_end,
                 false,
             )?;
+            #[cfg(feature = "bench")]
+            if let Some(started) = retire_guards_started {
+                retire_guards_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                post_guards_started = Some(Instant::now());
+            }
             previous.frontier = cycle.frontier;
             previous.offset = cycle.reservation.frame_offset;
             previous.digest = cycle.frontier_digest;
@@ -10922,10 +11040,18 @@ impl WalV8WorkerDurabilityHandler {
                 publish_lock_acquired_at,
                 publish_durable_at,
             ) {
+                let post_guards_ns = post_guards_started
+                    .map(|s| s.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+                    .unwrap_or_default();
                 collector.finish_publish(
                     started,
                     lock_acquired_at,
                     durable_published_at,
+                    retire_resources_ns,
+                    coord_timings,
+                    mark_durable_ns,
+                    retire_guards_ns,
+                    post_guards_ns,
                     Instant::now(),
                 );
             }
@@ -10996,6 +11122,11 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                         done,
                     );
                     collector.on_durability_cqe_reaped(DurabilitySqeKind::Fsync, token, done);
+                    let blocking_ns = done
+                        .saturating_duration_since(started)
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64;
+                    collector.on_sync_fdatasync_completed(blocking_ns);
                 }
                 let post_sync_op =
                     match self
@@ -32038,6 +32169,13 @@ mod tests {
         assert!(summary.publish_to_durable.count >= 4);
         assert!(summary.publish_total.count >= 4);
         assert!(summary.publish_total_ns > 0);
+        assert!(summary.publish_retire_resources.count >= 4);
+        assert!(summary.publish_coordinator_lock_wait.count >= 4);
+        assert!(summary.publish_coordinator_state_update.count >= 4);
+        assert!(summary.publish_coordinator_wake.count >= 4);
+        assert!(summary.publish_mark_durable.count >= 4);
+        assert!(summary.publish_retire_guards.count >= 4);
+        assert!(summary.publish_post_guards.count >= 4);
         assert!(summary.sqe_submit.count >= 4);
         assert!(summary.cycle_interval.count >= 3);
         assert!(summary.cycle_interval_ns > 0);
@@ -32096,6 +32234,43 @@ mod tests {
         assert_eq!(contention_summary.ppoll_wake_timeout_count, 2);
         assert_eq!(contention_summary.ppoll_retry_timeout_count, 1);
         assert_eq!(contention_summary.ppoll_coalesce_timeout_count, 1);
+
+        // Verify post-sync_fdatasync DATA CQE ring-wait burst attribution.
+        collector.on_sync_fdatasync_completed(130_000);
+        collector.record_worker_local_data_apply(
+            t0 + Duration::from_micros(220),
+            t0 + Duration::from_micros(221),
+            false,
+            true,
+        );
+        collector.record_worker_local_data_apply(
+            t0 + Duration::from_micros(222),
+            t0 + Duration::from_micros(223),
+            false,
+            true,
+        );
+        collector.on_worker_wait_finished(
+            Duration::from_micros(10),
+            crate::wal::parallel_worker::WorkerWaitWakeReason::RingCqe,
+            false,
+            false,
+        );
+        // After sleeping in ppoll, subsequent DATA CQEs must not be attributed
+        // to the prior sync_fdatasync call.
+        collector.record_worker_local_data_apply(
+            t0 + Duration::from_micros(240),
+            t0 + Duration::from_micros(241),
+            false,
+            true,
+        );
+        collector.flush();
+        let snap = *slot.lock();
+        assert_eq!(snap.data_cqe_reaped_after_sync_fdatasync_count, 2);
+        assert_eq!(snap.sync_fdatasync_blocking_with_pending_data_cqes.count, 1);
+        assert_eq!(
+            snap.sync_fdatasync_blocking_with_pending_data_cqes.total_ns,
+            130_000
+        );
 
         Ok(())
     }
