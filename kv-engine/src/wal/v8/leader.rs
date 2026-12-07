@@ -28428,7 +28428,17 @@ mod tests {
         coord2.set_durable_ticket_end_for_test(p2 + 1);
         WalV8ParallelWriter::retire_frontier_guards_from(&coord2, &map2, p0, p2, false)?;
         assert_eq!(map2.lock().keys().copied().collect::<Vec<_>>(), vec![p2]);
-        WalV8ParallelWriter::retire_frontier_guards_from(&coord2, &map2, p2, p2 + 1, false)?;
+        // Concurrent/subsequent insertion of a new ticket after partial split_off.
+        let (p3, gp3) = admit_guard(&coord2, 13)?;
+        map2.lock().insert(
+            p3,
+            WalV8TicketResources {
+                reservation: None,
+                guard: Some(gp3),
+            },
+        );
+        coord2.set_durable_ticket_end_for_test(p3 + 1);
+        WalV8ParallelWriter::retire_frontier_guards_from(&coord2, &map2, p2, p3 + 1, false)?;
         assert!(map2.lock().is_empty());
         assert!(!coord2.is_poisoned());
 
@@ -28466,11 +28476,12 @@ mod tests {
         assert!(map3.lock().is_empty());
         assert!(!coord3.is_poisoned());
 
-        // 4. Atomic rejection on mismatched guard ticket (all entries remain untouched).
+        // 4. Atomic rejection on true guard ticket mismatch (all keys present, wrong guard ticket).
         let coord4 = make_coordinator()?;
         let map4 = Mutex::new(BTreeMap::new());
         let (a0, ga0) = admit_guard(&coord4, 30)?;
-        let (_a1, ga1) = admit_guard(&coord4, 31)?;
+        let (_a1, mut ga1) = admit_guard(&coord4, 31)?;
+        let (_a2, ga2) = admit_guard(&coord4, 32)?;
         map4.lock().insert(
             a0,
             WalV8TicketResources {
@@ -28478,25 +28489,85 @@ mod tests {
                 guard: Some(ga0),
             },
         );
-        // Insert ga1 under wrong key (a0 + 2 instead of a0 + 1)
+        // Key `a0 + 1` is present, but holds `ga2` whose `segment_ticket() == a0 + 2`.
         map4.lock().insert(
-            a0 + 2,
+            a0 + 1,
             WalV8TicketResources {
                 reservation: None,
-                guard: Some(ga1),
+                guard: Some(ga2),
             },
         );
         coord4.set_durable_ticket_end_for_test(a0 + 3);
-        assert!(
+        let mismatch_err =
             WalV8ParallelWriter::retire_frontier_guards_from(&coord4, &map4, a0, a0 + 2, false)
-                .is_err()
+                .unwrap_err();
+        assert!(
+            mismatch_err.to_string().contains("does not match"),
+            "unexpected error: {mismatch_err}"
         );
         assert_eq!(
             map4.lock().keys().copied().collect::<Vec<_>>(),
-            vec![a0, a0 + 2]
+            vec![a0, a0 + 1]
         );
-        // Disarm before dropping map4 cleanly
-        map4.lock().clear();
+        ga1.disarm_after_durable();
+        for (_, mut entry) in std::mem::take(&mut *map4.lock()) {
+            if let Some(mut guard) = entry.guard.take() {
+                guard.disarm_after_durable();
+            }
+        }
+
+        // 5. Atomic rejection on missing ticket in range.
+        let coord5 = make_coordinator()?;
+        let map5 = Mutex::new(BTreeMap::new());
+        let (m0, gm0) = admit_guard(&coord5, 40)?;
+        let (m1, gm1) = admit_guard(&coord5, 41)?;
+        map5.lock().insert(
+            m0,
+            WalV8TicketResources {
+                reservation: None,
+                guard: Some(gm0),
+            },
+        );
+        map5.lock().insert(
+            m1 + 1,
+            WalV8TicketResources {
+                reservation: None,
+                guard: Some(gm1),
+            },
+        );
+        coord5.set_durable_ticket_end_for_test(m1 + 2);
+        let missing_err =
+            WalV8ParallelWriter::retire_frontier_guards_from(&coord5, &map5, m0, m0 + 2, false)
+                .unwrap_err();
+        assert!(
+            missing_err.to_string().contains("missing producer guards"),
+            "unexpected error: {missing_err}"
+        );
+        assert_eq!(
+            map5.lock().keys().copied().collect::<Vec<_>>(),
+            vec![m0, m1 + 1]
+        );
+        for (_, mut entry) in std::mem::take(&mut *map5.lock()) {
+            if let Some(mut guard) = entry.guard.take() {
+                guard.disarm_after_durable();
+            }
+        }
+
+        // 6. Uncovered prefix poison fallback.
+        let coord6 = make_coordinator()?;
+        let map6 = Mutex::new(BTreeMap::new());
+        let (u0, gu0) = admit_guard(&coord6, 50)?;
+        map6.lock().insert(
+            u0,
+            WalV8TicketResources {
+                reservation: None,
+                guard: Some(gu0),
+            },
+        );
+        assert!(!coord6.is_poisoned());
+        WalV8ParallelWriter::retire_frontier_guards_from(&coord6, &map6, u0, u0 + 1, false)?;
+        assert!(map6.lock().is_empty());
+        assert!(coord6.is_poisoned());
 
         Ok(())
     }

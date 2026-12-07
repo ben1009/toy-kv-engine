@@ -3633,9 +3633,6 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")]
         let durable_ticket_start = state.durable_ticket_end;
         state.durable_ticket_end = reservation.ticket_end;
-        self.inner
-            .durable_ticket_end_atomic
-            .store(reservation.ticket_end, Ordering::Release);
         state.durable_prefix_digest = reservation.prefix_digest;
         state.last_frontier_ticket_end = reservation.preceding_ticket_end;
         {
@@ -3645,6 +3642,9 @@ impl WalV8ParallelCoordinator {
             alloc.last_frontier_ticket_end = reservation.preceding_ticket_end;
             alloc.pending_frontier = None;
         }
+        self.inner
+            .durable_ticket_end_atomic
+            .store(reservation.ticket_end, Ordering::Release);
         #[cfg(feature = "bench")]
         let durable_published_at = Instant::now();
         #[cfg(feature = "bench")]
