@@ -3293,10 +3293,16 @@ impl WalV8ParallelCoordinator {
         let lock_wait_cpu_started = sample.then(super::digest::thread_cpu_time_ns);
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         #[cfg(feature = "bench")]
-        let state_update_started = sample.then(Instant::now);
+        let lock_acquired_at = sample.then(Instant::now);
         #[cfg(feature = "bench")]
-        let coordinator_lock_wait_ns = lock_wait_started
-            .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+        let coordinator_lock_wait_ns = lock_acquired_at
+            .zip(lock_wait_started)
+            .map(|(acquired, started)| {
+                acquired
+                    .saturating_duration_since(started)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64
+            })
             .unwrap_or_default();
         #[cfg(feature = "bench")]
         let coordinator_lock_wait_cpu_ns = lock_wait_cpu_started
@@ -3396,7 +3402,7 @@ impl WalV8ParallelCoordinator {
             #[cfg(feature = "bench")]
             publish_cpu_started,
             #[cfg(feature = "bench")]
-            state_update_started,
+            lock_acquired_at,
             #[cfg(feature = "bench")]
             coordinator_lock_wait_ns,
             #[cfg(feature = "bench")]
@@ -3419,10 +3425,16 @@ impl WalV8ParallelCoordinator {
         let lock_wait_cpu_started = sample.then(super::digest::thread_cpu_time_ns);
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         #[cfg(feature = "bench")]
-        let state_update_started = sample.then(Instant::now);
+        let lock_acquired_at = sample.then(Instant::now);
         #[cfg(feature = "bench")]
-        let coordinator_lock_wait_ns = lock_wait_started
-            .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
+        let coordinator_lock_wait_ns = lock_acquired_at
+            .zip(lock_wait_started)
+            .map(|(acquired, started)| {
+                acquired
+                    .saturating_duration_since(started)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64
+            })
             .unwrap_or_default();
         #[cfg(feature = "bench")]
         let coordinator_lock_wait_cpu_ns = lock_wait_cpu_started
@@ -3587,7 +3599,7 @@ impl WalV8ParallelCoordinator {
             #[cfg(feature = "bench")]
             publish_cpu_started,
             #[cfg(feature = "bench")]
-            state_update_started,
+            lock_acquired_at,
             #[cfg(feature = "bench")]
             coordinator_lock_wait_ns,
             #[cfg(feature = "bench")]
@@ -3606,7 +3618,7 @@ impl WalV8ParallelCoordinator {
         sample: bool,
         #[cfg(feature = "bench")] publish_started: Option<Instant>,
         #[cfg(feature = "bench")] publish_cpu_started: Option<u64>,
-        #[cfg(feature = "bench")] state_update_started: Option<Instant>,
+        #[cfg(feature = "bench")] lock_acquired_at: Option<Instant>,
         #[cfg(feature = "bench")] coordinator_lock_wait_ns: u64,
         #[cfg(feature = "bench")] coordinator_lock_wait_cpu_ns: u64,
     ) -> Result<WalV8DurabilityPublishMetrics> {
@@ -3680,11 +3692,16 @@ impl WalV8ParallelCoordinator {
                 .collect::<Vec<_>>()
         };
         #[cfg(feature = "bench")]
-        let coordinator_state_update_ns = state_update_started
-            .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
-            .unwrap_or_default();
-        #[cfg(feature = "bench")]
         let wake_started = sample.then(Instant::now);
+        #[cfg(feature = "bench")]
+        let coordinator_state_update_ns = wake_started
+            .zip(lock_acquired_at)
+            .map(|(wake, acquired)| {
+                wake.saturating_duration_since(acquired)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64
+            })
+            .unwrap_or_default();
         signal_change(&self.inner, &mut state);
         signal_durability_progress(&self.inner, &mut state);
         #[cfg(feature = "bench")]

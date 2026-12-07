@@ -434,7 +434,9 @@ pub struct WalWorkerCriticalPathSnapshot {
     pub pending_data_groups_max: u64,
     pub data_cqe_during_fsync_count: u64,
     pub data_cqe_during_active_durability_count: u64,
-    pub data_cqe_reaped_after_sync_fdatasync_count: u64,
+    /// Exact `io_uring` CQ ring delta (`cq_after - cq_before`) observed across
+    /// `on_durability_terminal` when synchronous `fdatasync` executed.
+    pub cqes_arrived_during_sync_fdatasync_window_count: u64,
     pub coalesce_wait_ns: u64,
     pub fsync_submit_syscall_ns: u64,
     pub fsync_submit_return_to_cqe_ns: u64,
@@ -445,11 +447,16 @@ pub struct WalWorkerCriticalPathSnapshot {
     pub publish_total_ns: u64,
     pub publish_retire_resources_ns: u64,
     pub publish_coordinator_lock_wait_ns: u64,
+    /// Includes inner `AllocatorState` lock wait inside Coordinator publish.
     pub publish_coordinator_state_update_ns: u64,
+    /// Includes `DurabilityStateGuard::drop` waiter extraction and wakeups.
     pub publish_coordinator_wake_ns: u64,
     pub publish_mark_durable_ns: u64,
     pub publish_retire_guards_ns: u64,
     pub publish_post_guards_ns: u64,
+    /// Residual time inside `publish_total` outside the 8 attributed stages
+    /// (e.g. post-unlock profiling in `finish_durable_publish_locked`).
+    pub publish_unattributed_ns: u64,
     pub cycle_interval_ns: u64,
     pub ppoll_wake_ring_cqe_count: u64,
     pub ppoll_wake_command_count: u64,
@@ -480,7 +487,8 @@ pub struct WalWorkerCriticalPathSnapshot {
     pub publish_mark_durable: WalWorkerLatencyHistogram,
     pub publish_retire_guards: WalWorkerLatencyHistogram,
     pub publish_post_guards: WalWorkerLatencyHistogram,
-    pub sync_fdatasync_blocking_with_pending_data_cqes: WalWorkerLatencyHistogram,
+    pub publish_unattributed: WalWorkerLatencyHistogram,
+    pub sync_fdatasync_blocking_with_arrived_cqes: WalWorkerLatencyHistogram,
     pub cycle_interval: WalWorkerLatencyHistogram,
     pub worker_ppoll_wait: WalWorkerLatencyHistogram,
 }
@@ -501,7 +509,9 @@ pub struct WalWorkerCriticalPathSummary {
     pub pending_data_groups_max: u64,
     pub data_cqe_during_fsync_count: u64,
     pub data_cqe_during_active_durability_count: u64,
-    pub data_cqe_reaped_after_sync_fdatasync_count: u64,
+    /// Exact `io_uring` CQ ring delta (`cq_after - cq_before`) observed across
+    /// `on_durability_terminal` when synchronous `fdatasync` executed.
+    pub cqes_arrived_during_sync_fdatasync_window_count: u64,
     pub coalesce_wait_ns: u64,
     pub fsync_submit_syscall_ns: u64,
     pub fsync_submit_return_to_cqe_ns: u64,
@@ -512,11 +522,16 @@ pub struct WalWorkerCriticalPathSummary {
     pub publish_total_ns: u64,
     pub publish_retire_resources_ns: u64,
     pub publish_coordinator_lock_wait_ns: u64,
+    /// Includes inner `AllocatorState` lock wait inside Coordinator publish.
     pub publish_coordinator_state_update_ns: u64,
+    /// Includes `DurabilityStateGuard::drop` waiter extraction and wakeups.
     pub publish_coordinator_wake_ns: u64,
     pub publish_mark_durable_ns: u64,
     pub publish_retire_guards_ns: u64,
     pub publish_post_guards_ns: u64,
+    /// Residual time inside `publish_total` outside the 8 attributed stages
+    /// (e.g. post-unlock profiling in `finish_durable_publish_locked`).
+    pub publish_unattributed_ns: u64,
     pub cycle_interval_ns: u64,
     pub ppoll_wake_ring_cqe_count: u64,
     pub ppoll_wake_command_count: u64,
@@ -547,7 +562,8 @@ pub struct WalWorkerCriticalPathSummary {
     pub publish_mark_durable: WalWorkerStageLatencySummary,
     pub publish_retire_guards: WalWorkerStageLatencySummary,
     pub publish_post_guards: WalWorkerStageLatencySummary,
-    pub sync_fdatasync_blocking_with_pending_data_cqes: WalWorkerStageLatencySummary,
+    pub publish_unattributed: WalWorkerStageLatencySummary,
+    pub sync_fdatasync_blocking_with_arrived_cqes: WalWorkerStageLatencySummary,
     pub cycle_interval: WalWorkerStageLatencySummary,
     pub worker_ppoll_wait: WalWorkerStageLatencySummary,
 }
@@ -587,9 +603,9 @@ impl WalWorkerCriticalPathSnapshot {
             data_cqe_during_active_durability_count: self
                 .data_cqe_during_active_durability_count
                 .saturating_sub(before.data_cqe_during_active_durability_count),
-            data_cqe_reaped_after_sync_fdatasync_count: self
-                .data_cqe_reaped_after_sync_fdatasync_count
-                .saturating_sub(before.data_cqe_reaped_after_sync_fdatasync_count),
+            cqes_arrived_during_sync_fdatasync_window_count: self
+                .cqes_arrived_during_sync_fdatasync_window_count
+                .saturating_sub(before.cqes_arrived_during_sync_fdatasync_window_count),
             coalesce_wait_ns: self
                 .coalesce_wait_ns
                 .saturating_sub(before.coalesce_wait_ns),
@@ -635,6 +651,9 @@ impl WalWorkerCriticalPathSnapshot {
             publish_post_guards_ns: self
                 .publish_post_guards_ns
                 .saturating_sub(before.publish_post_guards_ns),
+            publish_unattributed_ns: self
+                .publish_unattributed_ns
+                .saturating_sub(before.publish_unattributed_ns),
             cycle_interval_ns: self
                 .cycle_interval_ns
                 .saturating_sub(before.cycle_interval_ns),
@@ -709,9 +728,12 @@ impl WalWorkerCriticalPathSnapshot {
                 .publish_retire_guards
                 .delta(&before.publish_retire_guards),
             publish_post_guards: self.publish_post_guards.delta(&before.publish_post_guards),
-            sync_fdatasync_blocking_with_pending_data_cqes: self
-                .sync_fdatasync_blocking_with_pending_data_cqes
-                .delta(&before.sync_fdatasync_blocking_with_pending_data_cqes),
+            publish_unattributed: self
+                .publish_unattributed
+                .delta(&before.publish_unattributed),
+            sync_fdatasync_blocking_with_arrived_cqes: self
+                .sync_fdatasync_blocking_with_arrived_cqes
+                .delta(&before.sync_fdatasync_blocking_with_arrived_cqes),
             cycle_interval: self.cycle_interval.delta(&before.cycle_interval),
             worker_ppoll_wait: self.worker_ppoll_wait.delta(&before.worker_ppoll_wait),
         }
@@ -730,8 +752,8 @@ impl WalWorkerCriticalPathSnapshot {
             pending_data_groups_max: self.pending_data_groups_max,
             data_cqe_during_fsync_count: self.data_cqe_during_fsync_count,
             data_cqe_during_active_durability_count: self.data_cqe_during_active_durability_count,
-            data_cqe_reaped_after_sync_fdatasync_count: self
-                .data_cqe_reaped_after_sync_fdatasync_count,
+            cqes_arrived_during_sync_fdatasync_window_count: self
+                .cqes_arrived_during_sync_fdatasync_window_count,
             coalesce_wait_ns: self.coalesce_wait_ns,
             fsync_submit_syscall_ns: self.fsync_submit_syscall_ns,
             fsync_submit_return_to_cqe_ns: self.fsync_submit_return_to_cqe_ns,
@@ -747,6 +769,7 @@ impl WalWorkerCriticalPathSnapshot {
             publish_mark_durable_ns: self.publish_mark_durable_ns,
             publish_retire_guards_ns: self.publish_retire_guards_ns,
             publish_post_guards_ns: self.publish_post_guards_ns,
+            publish_unattributed_ns: self.publish_unattributed_ns,
             cycle_interval_ns: self.cycle_interval_ns,
             ppoll_wake_ring_cqe_count: self.ppoll_wake_ring_cqe_count,
             ppoll_wake_command_count: self.ppoll_wake_command_count,
@@ -777,8 +800,9 @@ impl WalWorkerCriticalPathSnapshot {
             publish_mark_durable: self.publish_mark_durable.summarize(),
             publish_retire_guards: self.publish_retire_guards.summarize(),
             publish_post_guards: self.publish_post_guards.summarize(),
-            sync_fdatasync_blocking_with_pending_data_cqes: self
-                .sync_fdatasync_blocking_with_pending_data_cqes
+            publish_unattributed: self.publish_unattributed.summarize(),
+            sync_fdatasync_blocking_with_arrived_cqes: self
+                .sync_fdatasync_blocking_with_arrived_cqes
                 .summarize(),
             cycle_interval: self.cycle_interval.summarize(),
             worker_ppoll_wait: self.worker_ppoll_wait.summarize(),
