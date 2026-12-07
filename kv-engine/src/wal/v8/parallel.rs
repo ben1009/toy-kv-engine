@@ -4081,6 +4081,12 @@ impl WalV8ParallelCoordinator {
     // The internal async path must register executor wakers that only schedule
     // their task. A callback must not block or wait for another WAL ticket:
     // this method runs on the sole durability progress thread.
+    //
+    // Durable-advance enqueues happen on this same thread before this call, so
+    // `segment_driver_wakes_pending` is already `true` when `Acquire` loads it.
+    // Cross-thread `poison()` sets `segment_driver_wakes_pending` under
+    // `state.lock()` and signals `embedded_worker_wake` / `durability_changed`
+    // so a concurrent fast-path `false` is always followed by another drain.
     pub(crate) fn wake_segment_driver_waiters(&self) {
         if !self
             .inner
@@ -5859,18 +5865,39 @@ mod tests {
         Ok(())
     }
 
-    fn counting_waker(counter: Arc<std::sync::atomic::AtomicUsize>) -> Waker {
-        struct CountingWake(Arc<std::sync::atomic::AtomicUsize>);
+    fn counting_waker(
+        counter: Arc<std::sync::atomic::AtomicUsize>,
+        inner_weak: std::sync::Weak<CoordinatorInner>,
+    ) -> Waker {
+        struct CountingWake {
+            counter: Arc<std::sync::atomic::AtomicUsize>,
+            inner_weak: std::sync::Weak<CoordinatorInner>,
+        }
         impl std::task::Wake for CountingWake {
             fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
+                if let Some(inner) = self.inner_weak.upgrade() {
+                    assert!(
+                        inner.state.try_lock().is_some(),
+                        "waker.wake() must run after state.lock() is released"
+                    );
+                }
+                self.counter.fetch_add(1, Ordering::SeqCst);
             }
 
             fn wake_by_ref(self: &Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
+                if let Some(inner) = self.inner_weak.upgrade() {
+                    assert!(
+                        inner.state.try_lock().is_some(),
+                        "waker.wake_by_ref() must run after state.lock() is released"
+                    );
+                }
+                self.counter.fetch_add(1, Ordering::SeqCst);
             }
         }
-        Waker::from(Arc::new(CountingWake(counter)))
+        Waker::from(Arc::new(CountingWake {
+            counter,
+            inner_weak,
+        }))
     }
 
     #[test]
@@ -5903,9 +5930,10 @@ mod tests {
         let wakes1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         {
             let mut state = DurabilityStateGuard::new(&coord1.inner, coord1.inner.state.lock());
-            state
-                .async_waiters
-                .insert((1, 0), counting_waker(Arc::clone(&wakes1)));
+            state.async_waiters.insert(
+                (1, 0),
+                counting_waker(Arc::clone(&wakes1), Arc::downgrade(&coord1.inner)),
+            );
             state.durable_ticket_end = 1;
         }
         assert!(
@@ -5935,9 +5963,10 @@ mod tests {
         let wakes2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         {
             let mut state = DurabilityStateGuard::new(&coord2.inner, coord2.inner.state.lock());
-            state
-                .async_waiters
-                .insert((1, 0), counting_waker(Arc::clone(&wakes2)));
+            state.async_waiters.insert(
+                (1, 0),
+                counting_waker(Arc::clone(&wakes2), Arc::downgrade(&coord2.inner)),
+            );
         }
         coord2.poison();
         assert!(
@@ -5989,9 +6018,10 @@ mod tests {
         {
             let mut state = DurabilityStateGuard::new(&coord.inner, coord.inner.state.lock());
             state.async_waiters.insert((1, 0), w1);
-            state
-                .async_waiters
-                .insert((2, 1), counting_waker(Arc::clone(&wakes2)));
+            state.async_waiters.insert(
+                (2, 1),
+                counting_waker(Arc::clone(&wakes2), Arc::downgrade(&coord.inner)),
+            );
             state.durable_ticket_end = 1;
         }
         assert!(

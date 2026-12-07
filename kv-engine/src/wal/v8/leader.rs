@@ -34698,11 +34698,18 @@ mod tests {
                 .enable_all()
                 .build()?;
             let res = rt.block_on(async {
-                tokio::join!(
-                    owner_wait.wait_durable_async(t0),
-                    owner_wait.wait_durable_async(t1)
-                )
-            });
+                let owner_t0 = Arc::clone(&owner_wait);
+                let h0 = tokio::spawn(async move { owner_t0.wait_durable_async(t0).await });
+                let owner_t1 = Arc::clone(&owner_wait);
+                let h1 = tokio::spawn(async move { owner_t1.wait_durable_async(t1).await });
+                let r0 = h0
+                    .await
+                    .map_err(|e| anyhow::anyhow!("t0 task failed: {e}"))?;
+                let r1 = h1
+                    .await
+                    .map_err(|e| anyhow::anyhow!("t1 task failed: {e}"))?;
+                Ok::<_, anyhow::Error>((r0, r1))
+            })?;
             let _ = tx.send(res);
             Ok(())
         });
