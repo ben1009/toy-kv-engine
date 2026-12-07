@@ -3927,7 +3927,12 @@ impl WalV8ParallelCoordinator {
     }
 
     pub(crate) fn enable_segment_driver(&self) {
-        self.inner.state.lock().segment_driver_wakes = Some(Vec::new());
+        let mut state = self.inner.state.lock();
+        assert!(
+            state.segment_driver_wakes.is_none(),
+            "segment driver wake dispatch must only be enabled once"
+        );
+        state.segment_driver_wakes = Some(Vec::new());
     }
 
     pub(crate) fn set_embedded_worker_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -5946,6 +5951,72 @@ mod tests {
         assert_eq!(wakes2.load(Ordering::SeqCst), 1);
         assert!(
             !coord2
+                .inner
+                .segment_driver_wakes_pending
+                .load(Ordering::Acquire)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn wake_segment_driver_waiters_drain_then_reenqueue_preserves_new_pending_flag() -> Result<()> {
+        let coord = coordinator(4)?;
+        coord.enable_segment_driver();
+        let wakes1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        struct ReenqueueOnWake {
+            counter: Arc<std::sync::atomic::AtomicUsize>,
+            coord: WalV8ParallelCoordinator,
+        }
+        impl std::task::Wake for ReenqueueOnWake {
+            fn wake(self: Arc<Self>) {
+                self.counter.fetch_add(1, Ordering::SeqCst);
+                self.coord.poison();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.counter.fetch_add(1, Ordering::SeqCst);
+                self.coord.poison();
+            }
+        }
+        let w1 = Waker::from(Arc::new(ReenqueueOnWake {
+            counter: Arc::clone(&wakes1),
+            coord: coord.clone(),
+        }));
+
+        {
+            let mut state = DurabilityStateGuard::new(&coord.inner, coord.inner.state.lock());
+            state.async_waiters.insert((1, 0), w1);
+            state
+                .async_waiters
+                .insert((2, 1), counting_waker(Arc::clone(&wakes2)));
+            state.durable_ticket_end = 1;
+        }
+        assert!(
+            coord
+                .inner
+                .segment_driver_wakes_pending
+                .load(Ordering::Acquire)
+        );
+
+        // Waking w1 calls `coord.poison()` outside `state.lock()` after the
+        // initial drain cleared the flag, which enqueues w2 and sets the flag back to true.
+        coord.wake_segment_driver_waiters();
+        assert_eq!(wakes1.load(Ordering::SeqCst), 1);
+        assert_eq!(wakes2.load(Ordering::SeqCst), 0);
+        assert!(
+            coord
+                .inner
+                .segment_driver_wakes_pending
+                .load(Ordering::Acquire)
+        );
+
+        coord.wake_segment_driver_waiters();
+        assert_eq!(wakes2.load(Ordering::SeqCst), 1);
+        assert!(
+            !coord
                 .inner
                 .segment_driver_wakes_pending
                 .load(Ordering::Acquire)
