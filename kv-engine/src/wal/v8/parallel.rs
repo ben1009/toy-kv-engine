@@ -156,7 +156,6 @@ impl WalV8WorkerCompletionHandle {
 /// Releases the coordinator mutex before waking futures extracted by durability
 /// publication or poison. Closing admission alone leaves uncovered waiters queued.
 struct DurabilityStateGuard<'a> {
-    #[cfg(feature = "bench")]
     inner: &'a CoordinatorInner,
     state: Option<MutexGuard<'a, CoordinatorState>>,
     post_drop_wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -164,10 +163,7 @@ struct DurabilityStateGuard<'a> {
 
 impl<'a> DurabilityStateGuard<'a> {
     fn new(inner: &'a CoordinatorInner, state: MutexGuard<'a, CoordinatorState>) -> Self {
-        #[cfg(not(feature = "bench"))]
-        let _ = inner;
         Self {
-            #[cfg(feature = "bench")]
             inner,
             state: Some(state),
             post_drop_wake: None,
@@ -216,8 +212,13 @@ impl Drop for DurabilityStateGuard<'_> {
                     waking.push(state.async_waiters.pop_first().unwrap().1);
                 }
             }
-            if let Some(deferred) = &mut state.segment_driver_wakes {
+            if let Some(deferred) = &mut state.segment_driver_wakes
+                && !waking.is_empty()
+            {
                 deferred.append(&mut waking);
+                self.inner
+                    .segment_driver_wakes_pending
+                    .store(true, Ordering::Release);
             }
         }
         drop(state);
@@ -394,6 +395,10 @@ struct CoordinatorInner {
     /// `poison_ticket_prefix_if_pending` can verify already-published prefixes
     /// without re-acquiring `state.lock()`.
     durable_ticket_end_atomic: AtomicU64,
+    /// Mirrors whether `state.segment_driver_wakes` is non-empty so
+    /// `wake_segment_driver_waiters*` can skip acquiring `state.lock()` on
+    /// sync workloads with no queued async wakers.
+    segment_driver_wakes_pending: AtomicBool,
     outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize,
     /// Avoid timestamping every DATA completion unless detailed sync
     /// diagnostics are enabled for this WAL.
@@ -1775,6 +1780,7 @@ impl WalV8ParallelCoordinator {
                 lifecycle_flags: AtomicU8::new(0),
                 admitted_ticket_end: AtomicU64::new(config.next_ticket),
                 durable_ticket_end_atomic: AtomicU64::new(config.next_ticket),
+                segment_driver_wakes_pending: AtomicBool::new(false),
                 outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(feature = "bench")]
                 data_completion_timestamps_enabled: std::sync::atomic::AtomicBool::new(false),
@@ -4071,32 +4077,49 @@ impl WalV8ParallelCoordinator {
     // their task. A callback must not block or wait for another WAL ticket:
     // this method runs on the sole durability progress thread.
     pub(crate) fn wake_segment_driver_waiters(&self) {
-        let waking = std::mem::take(
-            self.inner
-                .state
-                .lock()
-                .segment_driver_wakes
-                .as_mut()
-                .expect("segment driver must own async wake dispatch"),
-        );
-        for waker in waking {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake())).is_err() {
-                log::error!("v8 segment durability waiter panicked during wake");
-            }
+        if !self
+            .inner
+            .segment_driver_wakes_pending
+            .load(Ordering::Acquire)
+        {
+            return;
         }
+        let waking = {
+            let mut state = self.inner.state.lock();
+            self.inner
+                .segment_driver_wakes_pending
+                .store(false, Ordering::Release);
+            std::mem::take(
+                state
+                    .segment_driver_wakes
+                    .as_mut()
+                    .expect("segment driver must own async wake dispatch"),
+            )
+        };
+        Self::dispatch_segment_driver_wakers(waking);
     }
 
     pub(crate) fn wake_segment_driver_waiters_if_enabled(&self) {
-        let Some(waking) = self
+        if !self
             .inner
-            .state
-            .lock()
-            .segment_driver_wakes
-            .as_mut()
-            .map(std::mem::take)
-        else {
+            .segment_driver_wakes_pending
+            .load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(waking) = ({
+            let mut state = self.inner.state.lock();
+            self.inner
+                .segment_driver_wakes_pending
+                .store(false, Ordering::Release);
+            state.segment_driver_wakes.as_mut().map(std::mem::take)
+        }) else {
             return;
         };
+        Self::dispatch_segment_driver_wakers(waking);
+    }
+
+    fn dispatch_segment_driver_wakers(waking: Vec<Waker>) {
         for waker in waking {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake())).is_err() {
                 log::error!("v8 segment durability waiter panicked during wake");
@@ -5827,6 +5850,106 @@ mod tests {
         assert!(covered.covers(&coordinator, 2));
         assert!(!covered.covers(&coordinator, 3));
         assert!(!coordinator.is_poisoned());
+
+        Ok(())
+    }
+
+    fn counting_waker(counter: Arc<std::sync::atomic::AtomicUsize>) -> Waker {
+        struct CountingWake(Arc<std::sync::atomic::AtomicUsize>);
+        impl std::task::Wake for CountingWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        Waker::from(Arc::new(CountingWake(counter)))
+    }
+
+    #[test]
+    fn wake_segment_driver_waiters_fast_path_skips_state_lock_when_empty() -> Result<()> {
+        let coordinator = coordinator(4)?;
+        coordinator.enable_segment_driver();
+
+        // Hold `state` across both calls: when `segment_driver_wakes_pending`
+        // is false, neither method may acquire `state.lock()`.
+        let _state = coordinator.inner.state.lock();
+        coordinator.wake_segment_driver_waiters();
+        coordinator.wake_segment_driver_waiters_if_enabled();
+        assert!(
+            !coordinator
+                .inner
+                .segment_driver_wakes_pending
+                .load(Ordering::Acquire)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn wake_segment_driver_waiters_drains_enqueued_and_poison_wakers_and_resets_flag() -> Result<()>
+    {
+        // 1. Durable advance enqueues waker, sets pending flag, wakes outside lock, and resets
+        //    flag.
+        let coord1 = coordinator(4)?;
+        coord1.enable_segment_driver();
+        let wakes1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let mut state = DurabilityStateGuard::new(&coord1.inner, coord1.inner.state.lock());
+            state
+                .async_waiters
+                .insert((1, 0), counting_waker(Arc::clone(&wakes1)));
+            state.durable_ticket_end = 1;
+        }
+        assert!(
+            coord1
+                .inner
+                .segment_driver_wakes_pending
+                .load(Ordering::Acquire)
+        );
+        assert_eq!(wakes1.load(Ordering::SeqCst), 0);
+        coord1.wake_segment_driver_waiters();
+        assert_eq!(wakes1.load(Ordering::SeqCst), 1);
+        assert!(
+            !coord1
+                .inner
+                .segment_driver_wakes_pending
+                .load(Ordering::Acquire)
+        );
+        {
+            let _state = coord1.inner.state.lock();
+            coord1.wake_segment_driver_waiters();
+        }
+
+        // 2. Poison enqueues pending waiter, sets pending flag, and drains via
+        //    wake_segment_driver_waiters_if_enabled.
+        let coord2 = coordinator(4)?;
+        coord2.enable_segment_driver();
+        let wakes2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let mut state = DurabilityStateGuard::new(&coord2.inner, coord2.inner.state.lock());
+            state
+                .async_waiters
+                .insert((1, 0), counting_waker(Arc::clone(&wakes2)));
+        }
+        coord2.poison();
+        assert!(
+            coord2
+                .inner
+                .segment_driver_wakes_pending
+                .load(Ordering::Acquire)
+        );
+        assert_eq!(wakes2.load(Ordering::SeqCst), 0);
+        coord2.wake_segment_driver_waiters_if_enabled();
+        assert_eq!(wakes2.load(Ordering::SeqCst), 1);
+        assert!(
+            !coord2
+                .inner
+                .segment_driver_wakes_pending
+                .load(Ordering::Acquire)
+        );
 
         Ok(())
     }
