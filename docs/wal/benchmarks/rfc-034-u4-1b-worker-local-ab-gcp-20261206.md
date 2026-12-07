@@ -9,12 +9,18 @@
   - `Point w=32` improves **+5.80%** (`64,653.5` vs `61,136.7` puts/s, P99 **-4.89%**).
   - `Point w=16` improves **+1.14%** (`49,209.0` vs `48,298.9` puts/s), `Point w=1` improves **+0.91%** (`6,636.0` vs `6,587.9` puts/s, P99 **-2.77%**), and `Async C16` is **-0.27%** (`52,415.3` vs `52,067.1` puts/s, P99 **-1.80%**).
   - CPU/put improves across all 6 workloads (**-1.26% to -4.64%** vs `Coord Event 5 µs`, and **-0.76% to -10.57%** vs `Segment`).
-- **Batch16/64 Non-Regression Criteria (Passed)**:
-  - `Batch16 w=16`: **+1.22%** throughput, **-3.79%** CPU/put vs `Coord Event 5 µs` (criterion: throughput drop `<= 3%`, CPU/put increase `<= +3%`).
-  - `Batch64 w=16`: **-0.26%** throughput, **-1.46%** CPU/put vs `Coord Event 5 µs` (criterion: throughput drop `<= 3%`, CPU/put increase `<= +3%`).
-- **Remaining Gap vs `Segment` & Next Step (U4.2)**:
+- **Batch16/64 RFC 034 Acceptance Evaluation (Not Yet Passed)**:
+  - RFC 034 requires `Batch16` and `Batch64` throughput drop `<= 3%` against **both** `Coord Event 5 µs` and `Segment`:
+    - `Batch16 vs Coord Event 5 µs`: **+1.22%** throughput (**PASS**), **-3.79%** CPU/put (**PASS**).
+    - `Batch16 vs Segment`: **-4.71%** throughput (**FAIL**, exceeds `<= 3%` drop limit), **-3.52%** CPU/put (**PASS**).
+    - `Batch64 vs Coord Event 5 µs`: **-0.26%** throughput (**PASS**), **-1.46%** CPU/put (**PASS**).
+    - `Batch64 vs Segment`: **+0.17%** throughput (**PASS**), **-0.76%** CPU/put (**PASS**).
+  - U4.1b is directionally validated (worker-local architecture retained; lower CPU/put across all 6 workloads), while full RFC 034 performance acceptance is not yet met.
+- **Remaining Gaps & Next Steps (U4.2 + U4.4)**:
   - `Worker-local Event 5 µs` still trails `Segment` by **-8.53%** on `Point w=1`, **-9.39%** on `Point w=16`, **-3.79%** on `Point w=32`, and **-8.14%** on `Async C16`.
-  - Three remaining bottlenecks explain the gap: `frontier_prepare_busy_count` (`1,409` on `Point w=16`, `3,315` on `Point w=32`, `574` on `Async C16` — targeted by **U4.2** non-blocking FRONTIER reservation/publication), `io_uring` `fsync` start-to-CQE latency (`39.0–42.6 µs`), and coalescing wait (`27.0–31.8 µs/sync`).
+  - For `Point w=16/32` and `Async C16`, contention is now concentrated in `frontier_prepare_busy_count` (`1,409` on `Point w=16`, `3,315` on `Point w=32`, `574` on `Async C16`), which is targeted by **U4.2** (minimizing the `AllocatorState` critical section in `try_reserve_frontier_with_validated_prefix()`).
+  - For `Point w=1`, `data_apply_busy_count == 0`, `ready_snapshot_busy_count == 0`, `frontier_prepare_busy_count == 0`, and `coalesce_wait == 0` across all 5 repetitions, yet `Point w=1` still trails `Segment` by **-8.53%**. Further Coordinator lock reduction (U4.2) is not expected to close this gap; independent **U4.4** diagnosis (`io_uring` `fsync` vs synchronous `fdatasync`, worker event-loop scheduling, and wakeup overhead) is needed alongside U4.2.
+  - Keep `worker_durability_state_mode=worker_local` behind `feature = "bench"` until full acceptance passes.
 
 ## Method & Provenance
 
@@ -76,6 +82,8 @@
 
 ## Coordinator Retry & Critical-Path Breakdown (5-Rep Medians, Unified Arms)
 
+Note: `data_cqe_to_apply` timing boundaries differ slightly between `Coord` and `Worker-local` modes, so the raw ratio should not be treated as a strict apples-to-apples speedup.
+
 | Workload / Arm | Retry Episodes | Busy (`data`/`ready`/`prep`) | `pending_data_groups_max` | `data_cqe_to_apply` avg / p99 (ns) | `retry_deadline_hit_count` | `ppoll_retry_timeout_count` | Coalesce Wait/Sync (µs) |
 | --- | ---: | --- | ---: | --- | ---: | ---: | ---: |
 | `Point w=1 Coord Event 5 µs` | 401 | `0 / 401 / 0` | 1 | `608.3 / 1791` | 6 | 0 | 0.0 |
@@ -90,3 +98,55 @@
 | `Batch16 w=16 Worker-local Event 5 µs` | 2 | `0 / 0 / 2` | 0 | `234.5 / 1023` | 0 | 0 | 239.8 |
 | `Batch64 w=16 Coord Event 5 µs` | 128 | `142 / 121 / 8` | 6 | `164168.4 / 1286335` | 14 | 16 | 210.3 |
 | `Batch64 w=16 Worker-local Event 5 µs` | 13 | `0 / 0 / 18` | 0 | `331.1 / 6143` | 5 | 3 | 206.4 |
+
+## Per-Workload Contention Maxima (All 5 Repetitions)
+
+| Workload | Arm | Max `data_apply_busy` | Max `ready_snapshot_busy` | Max `frontier_prepare_busy` | Max `pending_data_groups_max` | Max `retry_episode_count` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `Point w=1` | `Coord` | 0 | 600 | 0 | 1 | 599 |
+| `Point w=1` | `Worker-local` | 0 | 0 | 0 | 0 | 0 |
+| `Point w=16` | `Coord` | 5,116 | 9,537 | 1,512 | 16 | 9,510 |
+| `Point w=16` | `Worker-local` | 0 | 0 | 1,520 | 0 | 1,227 |
+| `Point w=32` | `Coord` | 7,534 | 8,797 | 2,378 | 30 | 7,527 |
+| `Point w=32` | `Worker-local` | 0 | 0 | 3,407 | 0 | 2,223 |
+| `Async C16` | `Coord` | 2,581 | 6,945 | 691 | 16 | 6,355 |
+| `Async C16` | `Worker-local` | 0 | 0 | 651 | 0 | 549 |
+| `Batch16 w=16` | `Coord` | 313 | 645 | 5 | 7 | 651 |
+| `Batch16 w=16` | `Worker-local` | 0 | 0 | 5 | 0 | 4 |
+| `Batch64 w=16` | `Coord` | 148 | 141 | 9 | 7 | 137 |
+| `Batch64 w=16` | `Worker-local` | 0 | 0 | 42 | 0 | 20 |
+
+## Per-Repetition Paired Summary (All 90 Runs)
+
+| Workload | Rep | `Segment` (puts/s) | `Coord` (puts/s) | `Worker-local` (puts/s) | `Worker-local` vs `Coord` | `Worker-local` vs `Segment` | CPU/put `Seg / Coord / WL` (µs) | `WL` `da/rs/fp/pdg_max` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `Point w=1` | 1 | 7,182.3 | 6,568.4 | 6,557.6 | -0.16% | -8.70% | `76.35 / 74.22 / 72.15` | `0/0/0/0` |
+| `Point w=1` | 2 | 6,977.1 | 6,593.1 | 6,653.1 | +0.91% | -4.64% | `77.22 / 73.50 / 72.57` | `0/0/0/0` |
+| `Point w=1` | 3 | 7,125.9 | 6,587.9 | 6,505.8 | -1.25% | -8.70% | `78.20 / 72.94 / 74.45` | `0/0/0/0` |
+| `Point w=1` | 4 | 7,206.6 | 6,610.7 | 6,739.8 | +1.95% | -6.48% | `76.21 / 73.16 / 72.00` | `0/0/0/0` |
+| `Point w=1` | 5 | 7,255.0 | 6,572.2 | 6,636.0 | +0.97% | -8.53% | `77.00 / 74.22 / 73.44` | `0/0/0/0` |
+| `Point w=16` | 1 | 52,678.2 | 47,193.1 | 47,732.6 | +1.14% | -9.39% | `54.82 / 50.90 / 48.22` | `0/0/1351/0` |
+| `Point w=16` | 2 | 51,912.4 | 46,923.8 | 48,049.4 | +2.40% | -7.44% | `54.08 / 49.76 / 48.67` | `0/0/1464/0` |
+| `Point w=16` | 3 | 55,338.3 | 49,115.2 | 49,209.0 | +0.19% | -11.08% | `54.67 / 50.27 / 48.89` | `0/0/1337/0` |
+| `Point w=16` | 4 | 55,118.1 | 49,034.5 | 49,549.7 | +1.05% | -10.10% | `54.90 / 50.32 / 49.12` | `0/0/1520/0` |
+| `Point w=16` | 5 | 54,875.4 | 48,298.9 | 49,755.7 | +3.02% | -9.33% | `55.47 / 50.86 / 48.42` | `0/0/1409/0` |
+| `Point w=32` | 1 | 65,617.5 | 60,223.7 | 63,717.1 | +5.80% | -2.90% | `73.58 / 68.29 / 65.43` | `0/0/3407/0` |
+| `Point w=32` | 2 | 66,060.7 | 61,136.7 | 62,992.9 | +3.04% | -4.64% | `73.58 / 69.08 / 66.02` | `0/0/3315/0` |
+| `Point w=32` | 3 | 66,905.6 | 61,046.6 | 64,986.3 | +6.45% | -2.87% | `73.33 / 69.10 / 65.89` | `0/0/3377/0` |
+| `Point w=32` | 4 | 67,671.3 | 61,379.8 | 65,107.0 | +6.07% | -3.79% | `73.09 / 69.03 / 65.60` | `0/0/3231/0` |
+| `Point w=32` | 5 | 67,234.5 | 61,421.4 | 64,653.5 | +5.26% | -3.84% | `73.32 / 69.16 / 65.75` | `0/0/3313/0` |
+| `Async C16` | 1 | 55,151.9 | 50,879.9 | 50,663.1 | -0.43% | -8.14% | `53.50 / 50.92 / 49.04` | `0/0/472/0` |
+| `Async C16` | 2 | 55,363.2 | 50,892.8 | 52,431.7 | +3.02% | -5.30% | `53.55 / 50.42 / 49.19` | `0/0/550/0` |
+| `Async C16` | 3 | 57,025.8 | 52,067.1 | 52,415.3 | +0.67% | -8.09% | `53.33 / 51.21 / 49.50` | `0/0/651/0` |
+| `Async C16` | 4 | 57,108.9 | 52,474.8 | 52,332.7 | -0.27% | -8.36% | `53.79 / 50.91 / 49.47` | `0/0/622/0` |
+| `Async C16` | 5 | 57,503.2 | 52,719.3 | 52,552.2 | -0.32% | -8.61% | `53.80 / 51.61 / 49.20` | `0/0/574/0` |
+| `Batch16 w=16` | 1 | 413,144.5 | 381,372.1 | 386,027.1 | +1.22% | -6.56% | `7.66 / 7.75 / 7.39` | `0/0/2/0` |
+| `Batch16 w=16` | 2 | 422,011.8 | 388,980.7 | 393,189.7 | +1.08% | -6.83% | `7.61 / 7.71 / 7.46` | `0/0/1/0` |
+| `Batch16 w=16` | 3 | 415,873.1 | 371,033.2 | 396,291.9 | +6.81% | -4.71% | `7.88 / 7.80 / 7.42` | `0/0/5/0` |
+| `Batch16 w=16` | 4 | 378,354.4 | 392,546.4 | 392,766.8 | +0.06% | +3.81% | `8.09 / 7.51 / 7.37` | `0/0/2/0` |
+| `Batch16 w=16` | 5 | 414,767.2 | 384,803.3 | 395,836.7 | +2.87% | -4.56% | `7.62 / 7.79 / 7.49` | `0/0/0/0` |
+| `Batch64 w=16` | 1 | 632,062.6 | 633,343.9 | 628,773.7 | -0.72% | -0.52% | `4.64 / 4.61 / 4.47` | `0/0/18/0` |
+| `Batch64 w=16` | 2 | 633,026.9 | 635,915.8 | 634,253.7 | -0.26% | +0.19% | `4.69 / 4.78 / 4.67` | `0/0/25/0` |
+| `Batch64 w=16` | 3 | 627,638.8 | 630,602.8 | 626,410.5 | -0.66% | -0.20% | `4.72 / 4.64 / 4.73` | `0/0/15/0` |
+| `Batch64 w=16` | 4 | 627,649.2 | 627,664.9 | 628,729.6 | +0.17% | +0.17% | `4.66 / 4.59 / 4.62` | `0/0/42/0` |
+| `Batch64 w=16` | 5 | 625,757.6 | 623,893.8 | 630,846.4 | +1.11% | +0.81% | `4.72 / 4.59 / 4.52` | `0/0/14/0` |
