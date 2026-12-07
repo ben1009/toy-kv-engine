@@ -16523,6 +16523,9 @@ mod tests {
             coordinator_retry_wait_ns: 400_000,
             pending_data_groups_max: 4,
             data_cqe_during_fsync_count: 5,
+            cq_pending_before_fdatasync_count: 2,
+            cq_arrived_during_fdatasync_count: 3,
+            cq_arrived_during_publish_count: 4,
             coalesce_wait_ns: 100_000,
             fsync_submit_syscall_ns: 15_000,
             fsync_submit_return_to_cqe_ns: 235_000,
@@ -16531,6 +16534,16 @@ mod tests {
             publish_lock_wait_ns: 5_000,
             publish_to_durable_ns: 25_000,
             publish_total_ns: 40_000,
+            publish_retire_resources_ns: 3_000,
+            publish_coordinator_lock_wait_ns: 2_000,
+            publish_coordinator_state_update_ns: 12_000,
+            publish_coordinator_wake_ns: 6_000,
+            publish_mark_durable_ns: 1_500,
+            publish_retire_guards_ns: 2_500,
+            publish_post_guards_ns: 4_500,
+            publish_unattributed_ns: 3_500,
+            publish_attribution_overflow_count: 1,
+            publish_attribution_overflow_ns: 750,
             cycle_interval_ns: 600_000,
             ppoll_retry_timeout_count: 2,
             ppoll_coalesce_timeout_count: 1,
@@ -16543,6 +16556,16 @@ mod tests {
         snap.publish_lock_wait.record(5_000);
         snap.publish_to_durable.record(25_000);
         snap.publish_total.record(40_000);
+        snap.publish_retire_resources.record(3_000);
+        snap.publish_coordinator_lock_wait.record(2_000);
+        snap.publish_coordinator_state_update.record(12_000);
+        snap.publish_coordinator_wake.record(6_000);
+        snap.publish_mark_durable.record(1_500);
+        snap.publish_retire_guards.record(2_500);
+        snap.publish_post_guards.record(4_500);
+        snap.publish_unattributed.record(3_500);
+        snap.sync_fdatasync_blocking_with_arrived_cqes
+            .record(140_000);
         snap.cycle_interval.record(600_000);
 
         let record = WalPipelineRecord {
@@ -16561,6 +16584,9 @@ mod tests {
         assert_eq!(cp["coordinator_retry_wait_ns"], 400_000);
         assert_eq!(cp["pending_data_groups_max"], 4);
         assert_eq!(cp["data_cqe_during_fsync_count"], 5);
+        assert_eq!(cp["cq_pending_before_fdatasync_count"], 2);
+        assert_eq!(cp["cq_arrived_during_fdatasync_count"], 3);
+        assert_eq!(cp["cq_arrived_during_publish_count"], 4);
         assert_eq!(cp["coalesce_wait_ns"], 100_000);
         assert_eq!(cp["fsync_submit_syscall_ns"], 15_000);
         assert_eq!(cp["fsync_submit_return_to_cqe_ns"], 235_000);
@@ -16569,6 +16595,16 @@ mod tests {
         assert_eq!(cp["publish_lock_wait_ns"], 5_000);
         assert_eq!(cp["publish_to_durable_ns"], 25_000);
         assert_eq!(cp["publish_total_ns"], 40_000);
+        assert_eq!(cp["publish_retire_resources_ns"], 3_000);
+        assert_eq!(cp["publish_coordinator_lock_wait_ns"], 2_000);
+        assert_eq!(cp["publish_coordinator_state_update_ns"], 12_000);
+        assert_eq!(cp["publish_coordinator_wake_ns"], 6_000);
+        assert_eq!(cp["publish_mark_durable_ns"], 1_500);
+        assert_eq!(cp["publish_retire_guards_ns"], 2_500);
+        assert_eq!(cp["publish_post_guards_ns"], 4_500);
+        assert_eq!(cp["publish_unattributed_ns"], 3_500);
+        assert_eq!(cp["publish_attribution_overflow_count"], 1);
+        assert_eq!(cp["publish_attribution_overflow_ns"], 750);
         assert_eq!(cp["cycle_interval_ns"], 600_000);
         assert_eq!(cp["ppoll_retry_timeout_count"], 2);
         assert_eq!(cp["ppoll_coalesce_timeout_count"], 1);
@@ -16579,20 +16615,15 @@ mod tests {
         assert_eq!(cp["publish_lock_wait"]["count"], 1);
         assert_eq!(cp["publish_to_durable"]["count"], 1);
         assert_eq!(cp["publish_total"]["count"], 1);
-        assert_eq!(cp["publish_retire_resources"]["count"], 0);
-        assert_eq!(cp["publish_coordinator_lock_wait"]["count"], 0);
-        assert_eq!(cp["publish_coordinator_state_update"]["count"], 0);
-        assert_eq!(cp["publish_coordinator_wake"]["count"], 0);
-        assert_eq!(cp["publish_mark_durable"]["count"], 0);
-        assert_eq!(cp["publish_retire_guards"]["count"], 0);
-        assert_eq!(cp["publish_post_guards"]["count"], 0);
-        assert_eq!(cp["publish_unattributed"]["count"], 0);
-        assert_eq!(cp["publish_attribution_overflow_count"], 0);
-        assert_eq!(cp["publish_attribution_overflow_ns"], 0);
-        assert_eq!(cp["cq_pending_before_fdatasync_count"], 0);
-        assert_eq!(cp["cq_arrived_during_fdatasync_count"], 0);
-        assert_eq!(cp["cq_arrived_during_publish_count"], 0);
-        assert_eq!(cp["sync_fdatasync_blocking_with_arrived_cqes"]["count"], 0);
+        assert_eq!(cp["publish_retire_resources"]["count"], 1);
+        assert_eq!(cp["publish_coordinator_lock_wait"]["count"], 1);
+        assert_eq!(cp["publish_coordinator_state_update"]["count"], 1);
+        assert_eq!(cp["publish_coordinator_wake"]["count"], 1);
+        assert_eq!(cp["publish_mark_durable"]["count"], 1);
+        assert_eq!(cp["publish_retire_guards"]["count"], 1);
+        assert_eq!(cp["publish_post_guards"]["count"], 1);
+        assert_eq!(cp["publish_unattributed"]["count"], 1);
+        assert_eq!(cp["sync_fdatasync_blocking_with_arrived_cqes"]["count"], 1);
         assert_eq!(cp["cycle_interval"]["count"], 1);
     }
 }

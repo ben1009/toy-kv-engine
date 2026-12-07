@@ -11184,9 +11184,10 @@ impl WalV8WorkerDurabilityHandler {
                         }
                     };
                 if self.state_machine.is_ready_to_publish() {
+                    let cq_before_publish = cq_ring_len.map(|len_fn| len_fn());
                     self.finish_publish()?;
                     if let (Some(before), Some(len_fn), Some(collector)) =
-                        (cq_after_fdatasync, cq_ring_len, self.critical_path.as_mut())
+                        (cq_before_publish, cq_ring_len, self.critical_path.as_mut())
                     {
                         let after = len_fn();
                         collector
@@ -32264,6 +32265,8 @@ mod tests {
         assert!(summary.publish_mark_durable.count >= 4);
         assert!(summary.publish_retire_guards.count >= 4);
         assert!(summary.publish_post_guards.count >= 4);
+        assert_eq!(summary.publish_attribution_overflow_count, 0);
+        assert_eq!(summary.publish_attribution_overflow_ns, 0);
         assert!(summary.sqe_submit.count >= 4);
         assert!(summary.cycle_interval.count >= 3);
         assert!(summary.cycle_interval_ns > 0);
@@ -32350,6 +32353,8 @@ mod tests {
         assert_eq!(snap.cq_arrived_during_fdatasync_count, 3);
         assert_eq!(snap.cq_arrived_during_publish_count, 4);
         assert_eq!(snap.sync_fdatasync_blocking_with_arrived_cqes.count, 1);
+        assert_eq!(snap.publish_attribution_overflow_count, 0);
+        assert_eq!(snap.publish_attribution_overflow_ns, 0);
         assert_eq!(
             snap.sync_fdatasync_blocking_with_arrived_cqes.total_ns,
             210_000
@@ -32463,6 +32468,8 @@ mod tests {
         assert_eq!(snap.cq_arrived_during_fdatasync_count, 3);
         assert_eq!(snap.cq_arrived_during_publish_count, 4);
         assert_eq!(snap.sync_fdatasync_blocking_with_arrived_cqes.count, 1);
+        assert_eq!(snap.publish_attribution_overflow_count, 0);
+        assert_eq!(snap.publish_attribution_overflow_ns, 0);
 
         // Failure path: injected fdatasync failure must leave CQ counters untouched.
         let fail_path = dir.path().join("real_handler_cq_fail.wal");
