@@ -5,10 +5,11 @@
 - **Shared `DATA Apply` and `Ready Snapshot` coordinator lock contention is completely eliminated**:
   - Across all 6 workloads in `Worker-local Event 5 µs`, `data_apply_busy_count == 0`, `ready_snapshot_busy_count == 0`, and `pending_data_groups_max == 0`.
   - Mean `data_cqe_to_apply` dropped from `608.3 ns – 164.2 µs` (`Coord Event 5 µs`) down to `71.7 – 331.1 ns`, and `Retry Wait/Sync` dropped by `80–99%` (`Point w=16`: `13.68 -> 1.59 µs`, `Point w=32`: `34.72 -> 6.94 µs`, `Async C16`: `9.13 -> 0.59 µs`, `Batch16`: `31.20 -> 0.14 µs`, `Batch64`: `32.04 -> 2.81 µs`).
-- **Throughput & CPU/put vs `Coord Event 5 µs`**:
-  - `Point w=32` improves **+5.80%** (`64,653.5` vs `61,136.7` puts/s, P99 **-4.89%**).
-  - `Point w=16` improves **+1.14%** (`49,209.0` vs `48,298.9` puts/s), `Point w=1` improves **+0.91%** (`6,636.0` vs `6,587.9` puts/s, P99 **-2.77%**), and `Async C16` is **-0.27%** (`52,415.3` vs `52,067.1` puts/s, P99 **-1.80%**).
-  - CPU/put improves across all 6 workloads (**-1.26% to -4.64%** vs `Coord Event 5 µs`, and **-0.76% to -10.57%** vs `Segment`).
+- **Throughput & CPU/put vs `Coord Event 5 µs`** (percentages are paired per-repetition median deltas; parenthetical values are 5-repetition absolute medians):
+  - `Point w=32`: **+5.80%** paired median throughput (5/5 reps improved; 5-rep absolute medians `64,653.5` vs `61,136.7` puts/s), P99 **-4.89%**.
+  - `Point w=16`: **+1.14%** paired median throughput (5/5 reps improved; 5-rep absolute medians `49,209.0` vs `48,298.9` puts/s); `Point w=1`: **+0.91%** (3/5 reps improved; 5-rep absolute medians `6,636.0` vs `6,587.9` puts/s, paired P99 **-2.77%**).
+  - `Async C16`: **-0.27%** paired median throughput (2/5 reps improved; no consistent throughput gain despite 5-rep absolute medians `52,415.3` vs `52,067.1` puts/s), paired P99 **-1.80%**.
+  - CPU/put improves across all 6 workloads (**-1.26% to -4.64%** paired vs `Coord Event 5 µs`, and **-0.76% to -10.57%** paired vs `Segment`).
 - **Batch16/64 RFC 034 Acceptance Evaluation (Not Yet Passed)**:
   - RFC 034 requires `Batch16` and `Batch64` throughput drop `<= 3%` against **both** `Coord Event 5 µs` and `Segment`:
     - `Batch16 vs Coord Event 5 µs`: **+1.22%** throughput (**PASS**), **-3.79%** CPU/put (**PASS**).
