@@ -3898,6 +3898,33 @@ impl WalV8ParallelCoordinator {
         *self.inner.worker_retry_wake_observer_for_test.lock() = Some(observer);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_after_allocator_advance_before_ring_init_hook_for_test(
+        &self,
+        hook: TicketHookForTest,
+    ) {
+        *self
+            .inner
+            .after_allocator_advance_before_ring_init_hook_for_test
+            .lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_progress_ring_slot_for_test(&self, ticket: u64) -> Result<()> {
+        let ring = self
+            .inner
+            .progress_ring
+            .as_ref()
+            .context("progress ring is not enabled")?;
+        ring.cell(ticket)?.payload.lock().frames_ready = true;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_frontier_for_test(&self) -> Option<WalV8FrontierReservation> {
+        self.inner.allocator.lock().pending_frontier
+    }
+
     #[cfg(all(feature = "bench", test))]
     pub(crate) fn set_worker_retry_interest_observer_for_test(
         &self,
@@ -9493,9 +9520,14 @@ mod tests {
         let prefix = make_validated_prefix_for_test(&coord, &encoded)?;
 
         let _state_guard = coord.inner.state.lock();
+        let mut published = None;
         let reservation = coord
-            .try_reserve_frontier_with_validated_prefix(prefix, |_| Ok(()))?
+            .try_reserve_frontier_with_validated_prefix(prefix, |reserved| {
+                published = Some(reserved);
+                Ok(())
+            })?
             .expect("FRONTIER reservation must not block on CoordinatorState mutex");
+        assert_eq!(published, Some(reservation));
         assert_eq!(reservation.ticket_end, 1);
         assert_eq!(reservation.preceding_ticket_end, 1);
         assert_eq!(reservation.prefix_digest, prefix.prefix_digest);
@@ -9535,9 +9567,14 @@ mod tests {
         assert_eq!(wake_count.load(Ordering::Acquire), 1);
         assert!(coord.take_worker_retry_notified());
 
+        let mut published = None;
         let reservation = coord
-            .try_reserve_frontier_with_validated_prefix(prefix, |_| Ok(()))?
+            .try_reserve_frontier_with_validated_prefix(prefix, |reserved| {
+                published = Some(reserved);
+                Ok(())
+            })?
             .expect("reservation succeeds after allocator unlock");
+        assert_eq!(published, Some(reservation));
         coord.publish_durable_frontier_with_validated_prefix(reservation, prefix)?;
         encoded.disarm_after_durable();
         Ok(())

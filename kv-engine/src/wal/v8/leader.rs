@@ -33175,4 +33175,142 @@ mod tests {
         assert_eq!(replayed_batches(&path, &recovered)?, vec![b0]);
         Ok(())
     }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_local_dual_cursor_ring_init_failure_recovers_cleanly_without_hang() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u4_2_dual_cursor_ring_init_failure.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+
+        let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
+            Ok(owner) => Arc::new(owner),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping u4_2 dual-cursor recovery test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let b0 = batch(1);
+        let p0 = owner.preflight_batch_with_write_class(
+            &b0,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j0 = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p0),
+            1,
+            b0.recorded_at,
+        )?;
+        let t0 = j0.assignment().segment_ticket;
+        j0.finish()?;
+        owner.wait_durable(t0)?;
+        let durable_frontier_0 = owner.frontier.lock().frontier;
+
+        let b1 = batch(2);
+        let p1 = owner.preflight_batch_with_write_class(
+            &b1,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j1 = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p1),
+            2,
+            b1.recorded_at,
+        )?;
+        let t1 = j1.assignment().segment_ticket;
+
+        // Pre-occupy slot 2 so `progress_ring.initialize(2)` fails AFTER `allocator`
+        // has advanced `(next_ticket, next_data_offset)` for ticket 2.
+        owner.coordinator.corrupt_progress_ring_slot_for_test(2)?;
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = Mutex::new(Some(resume_rx));
+        owner
+            .coordinator
+            .set_after_allocator_advance_before_ring_init_hook_for_test(Arc::new(move |ticket| {
+                if ticket == 2 {
+                    let _ = paused_tx.send(());
+                    if let Some(rx) = resume_rx.lock().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+            }));
+
+        let owner_p2 = Arc::clone(&owner);
+        let b2 = batch(3);
+        let producer2 = thread::spawn(move || -> Result<()> {
+            let p2 = owner_p2.preflight_batch_with_write_class(
+                &b2,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let _j2 = owner_p2.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p2),
+                3,
+                b2.recorded_at,
+            )?;
+            Ok(())
+        });
+
+        paused_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("producer 2 did not pause in dual-cursor window")?;
+
+        // Finish ticket 1 while producer 2 is paused; real IoWorker writes b1 DATA
+        // and reserves FRONTIER `1..2` at an offset beyond ticket 2's unwritten DATA.
+        j1.finish()?;
+        let poll_start = Instant::now();
+        while owner.coordinator.pending_frontier_for_test().is_none() {
+            ensure!(
+                poll_start.elapsed() < Duration::from_secs(2),
+                "worker did not reserve FRONTIER for ticket 1 while producer 2 was paused"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let owner_wait = Arc::clone(&owner);
+        let waiter = thread::spawn(move || owner_wait.wait_durable(t1));
+
+        let _ = resume_tx.send(());
+        let p2_err = producer2
+            .join()
+            .map_err(|_| anyhow::anyhow!("producer 2 panicked"))?
+            .expect_err("producer 2 must fail on progress_ring.initialize");
+        assert!(
+            p2_err
+                .to_string()
+                .contains("initialize v8 progress ring admission slot")
+        );
+        assert!(owner.coordinator.is_poisoned());
+
+        let _wait_res = waiter
+            .join()
+            .map_err(|_| anyhow::anyhow!("waiter panicked"))?;
+        drop(owner);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier_0)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        let replayed = replayed_batches(&path, &recovered)?;
+        assert!(
+            replayed == vec![b0.clone()] || replayed == vec![b0, b1],
+            "unexpected replayed batches after dual-cursor failure: len={}",
+            replayed.len()
+        );
+        Ok(())
+    }
 }
