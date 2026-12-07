@@ -2,7 +2,7 @@
 
 ## Decision & U4.2 Acceptance Evaluation
 
-**Architectural validation PASS; RFC 034 performance acceptance FAIL (not yet met).** Splitting `FrontierAllocatorState` from `CoordinatorState` (`PR #650`) succeeded in cutting `frontier_prepare_busy_count` by 68–94% without regressing `Segment`, but reducing allocator lock contention did not improve throughput, confirming that allocator/coordinator lock contention is no longer the primary bottleneck in `Worker-local` mode.
+**Architectural validation PASS; RFC 034 performance acceptance FAIL (not yet met).** Splitting `FrontierAllocatorState` from `CoordinatorState` (`PR #650`) succeeded in cutting `frontier_prepare_busy_count` by 68–94% without regressing `Segment`, but reducing allocator lock contention did not improve throughput, confirming that FRONTIER reservation lock contention is no longer the primary throughput bottleneck in `Worker-local` mode (Coordinator publication lock contention remains unmeasured until U4.3 split-phase attribution).
 
 | Acceptance Criterion | Result | Observed Evidence |
 | --- | --- | --- |
