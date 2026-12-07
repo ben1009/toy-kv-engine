@@ -16616,14 +16616,26 @@ mod tests {
         assert_eq!(cp["publish_to_durable"]["count"], 1);
         assert_eq!(cp["publish_total"]["count"], 1);
         assert_eq!(cp["publish_retire_resources"]["count"], 1);
+        assert_eq!(cp["publish_retire_resources"]["total_ns"], 3_000);
         assert_eq!(cp["publish_coordinator_lock_wait"]["count"], 1);
+        assert_eq!(cp["publish_coordinator_lock_wait"]["total_ns"], 2_000);
         assert_eq!(cp["publish_coordinator_state_update"]["count"], 1);
+        assert_eq!(cp["publish_coordinator_state_update"]["total_ns"], 12_000);
         assert_eq!(cp["publish_coordinator_wake"]["count"], 1);
+        assert_eq!(cp["publish_coordinator_wake"]["total_ns"], 6_000);
         assert_eq!(cp["publish_mark_durable"]["count"], 1);
+        assert_eq!(cp["publish_mark_durable"]["total_ns"], 1_500);
         assert_eq!(cp["publish_retire_guards"]["count"], 1);
+        assert_eq!(cp["publish_retire_guards"]["total_ns"], 2_500);
         assert_eq!(cp["publish_post_guards"]["count"], 1);
+        assert_eq!(cp["publish_post_guards"]["total_ns"], 4_500);
         assert_eq!(cp["publish_unattributed"]["count"], 1);
+        assert_eq!(cp["publish_unattributed"]["total_ns"], 3_500);
         assert_eq!(cp["sync_fdatasync_blocking_with_arrived_cqes"]["count"], 1);
+        assert_eq!(
+            cp["sync_fdatasync_blocking_with_arrived_cqes"]["total_ns"],
+            140_000
+        );
         assert_eq!(cp["cycle_interval"]["count"], 1);
     }
 }

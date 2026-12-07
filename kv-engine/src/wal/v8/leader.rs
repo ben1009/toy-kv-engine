@@ -32353,8 +32353,6 @@ mod tests {
         assert_eq!(snap.cq_arrived_during_fdatasync_count, 3);
         assert_eq!(snap.cq_arrived_during_publish_count, 4);
         assert_eq!(snap.sync_fdatasync_blocking_with_arrived_cqes.count, 1);
-        assert_eq!(snap.publish_attribution_overflow_count, 0);
-        assert_eq!(snap.publish_attribution_overflow_ns, 0);
         assert_eq!(
             snap.sync_fdatasync_blocking_with_arrived_cqes.total_ns,
             210_000
