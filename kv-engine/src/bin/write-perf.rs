@@ -312,6 +312,10 @@ struct Args {
     parallel_scan_channel_capacity: Option<usize>,
     #[arg(long)]
     wal_batch_size: Option<usize>,
+    /// Number of batch-writer threads for `wal_mixed_point_batch` (remaining threads run point
+    /// puts).
+    #[arg(long)]
+    mixed_batch_threads: Option<usize>,
     /// Block cache admission policy for parallel scan: force, admit, bypass.
     #[arg(long)]
     parallel_scan_cache_admission: Option<String>,
@@ -443,6 +447,7 @@ struct HarnessConfig {
     parallel_scan_yield_every_rows: usize,
     parallel_scan_channel_capacity: usize,
     wal_batch_size: usize,
+    mixed_batch_threads: Option<usize>,
     parallel_scan_cache_admission: String,
     compaction: CompactionMode,
     wal_override: Option<bool>,
@@ -567,6 +572,7 @@ impl HarnessConfig {
             parallel_scan_yield_every_rows: args.parallel_scan_yield_every_rows.unwrap_or(1024),
             parallel_scan_channel_capacity: args.parallel_scan_channel_capacity.unwrap_or(4),
             wal_batch_size: args.wal_batch_size.unwrap_or(1000),
+            mixed_batch_threads: args.mixed_batch_threads,
             parallel_scan_cache_admission: args
                 .parallel_scan_cache_admission
                 .unwrap_or_else(|| "bypass".to_string()),
@@ -773,6 +779,13 @@ const WORKLOADS: &[WorkloadSpec] = &[
         suite: Suite::Legacy,
         requires_wal: true,
         run: run_wal_batch_concurrent,
+    },
+    WorkloadSpec {
+        name: "wal_mixed_point_batch",
+        aliases: &[],
+        suite: Suite::Legacy,
+        requires_wal: true,
+        run: run_wal_mixed_point_batch,
     },
     WorkloadSpec {
         name: "wal_batch_delete_concurrent",
@@ -1164,6 +1177,25 @@ struct MeasurementResult {
     service_latency: Option<LatencyRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     schedule_lag: Option<LatencyRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mixed_wal: Option<MixedWalResultRecord>,
+}
+
+#[derive(Clone, Serialize)]
+struct MixedWalResultRecord {
+    point_threads: usize,
+    batch_threads: usize,
+    batch_size: usize,
+    point_ops: u64,
+    point_ops_per_sec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    point_latency: Option<LatencyRecord>,
+    batch_requests: u64,
+    batch_entries: u64,
+    batch_requests_per_sec: f64,
+    batch_entries_per_sec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch_latency: Option<LatencyRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -3728,14 +3760,30 @@ fn select_workloads(
 }
 
 fn validate_selected_workloads(cfg: &HarnessConfig, workloads: &[&WorkloadSpec]) -> Result<()> {
+    if workloads.iter().any(|w| w.name == "wal_mixed_point_batch") {
+        anyhow::ensure!(
+            cfg.threads >= 2,
+            "wal_mixed_point_batch requires --threads >= 2"
+        );
+        let batch_threads = resolved_mixed_batch_threads(cfg);
+        anyhow::ensure!(
+            batch_threads >= 1 && batch_threads < cfg.threads,
+            "wal_mixed_point_batch requires 1 <= --mixed-batch-threads < --threads (got mixed_batch_threads={batch_threads}, threads={})",
+            cfg.threads
+        );
+    }
+
     if cfg.pitr {
         anyhow::ensure!(
             workloads.len() == 1
                 && matches!(
                     workloads[0].name,
-                    "wal_concurrent" | "wal_batch_concurrent" | "wal_async_point"
+                    "wal_concurrent"
+                        | "wal_batch_concurrent"
+                        | "wal_async_point"
+                        | "wal_mixed_point_batch"
                 ),
-            "--pitr supports only one WAL comparison workload: wal_concurrent, wal_batch_concurrent, or wal_async_point"
+            "--pitr supports only one WAL comparison workload: wal_concurrent, wal_batch_concurrent, wal_async_point, or wal_mixed_point_batch"
         );
         let batch_size = if workloads[0].name == "wal_batch_concurrent" {
             cfg.wal_batch_size
@@ -6449,6 +6497,326 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
 
         latency_record(sample_every, completed_commits, &latency_samples)
     });
+
+    Ok(vec![measurement])
+}
+
+fn resolved_mixed_batch_threads(cfg: &HarnessConfig) -> usize {
+    cfg.mixed_batch_threads
+        .unwrap_or(if cfg.threads >= 3 { 2 } else { 1 })
+}
+
+fn claim_mixed_entries(
+    next_idx: &std::sync::atomic::AtomicUsize,
+    total_entries: usize,
+    max_count: usize,
+) -> Option<(usize, usize)> {
+    let mut cur = next_idx.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        if cur >= total_entries {
+            return None;
+        }
+        let count = (total_entries - cur).min(max_count);
+        match next_idx.compare_exchange_weak(
+            cur,
+            cur + count,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some((cur, count)),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+struct MixedWalWorkerOutput {
+    is_batch: bool,
+    requests: u64,
+    entries: u64,
+    latency_samples: Vec<u64>,
+    #[cfg(feature = "bench")]
+    spans: Vec<wal_timeline::RequestSpan>,
+}
+
+fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+    let workload = "wal_mixed_point_batch";
+    anyhow::ensure!(
+        cfg.threads >= 2,
+        "wal_mixed_point_batch requires --threads >= 2"
+    );
+    let batch_threads = resolved_mixed_batch_threads(cfg);
+    anyhow::ensure!(
+        batch_threads >= 1 && batch_threads < cfg.threads,
+        "wal_mixed_point_batch requires 1 <= --mixed-batch-threads < --threads (got mixed_batch_threads={batch_threads}, threads={})",
+        cfg.threads
+    );
+    let point_threads = cfg.threads - batch_threads;
+    let batch_size = cfg.wal_batch_size;
+
+    let path = prepare_path(cfg, workload)?;
+    let cleanup = CleanupPathOnDrop::new(cfg, &path);
+    let options = cfg.build_options(true, false);
+    let (engine, wal_run_info) = if cfg.pitr {
+        enable_pitr_for_workload(cfg, &path, options.clone(), 1)?
+    } else {
+        (
+            KvEngine::open_with_wal_io_mode(&path, options.clone(), cfg.wal_io_mode.into())?,
+            WalRunInfo::v4(cfg.wal_io_mode),
+        )
+    };
+    #[cfg(feature = "bench")]
+    {
+        engine.reset_write_profile();
+        kv_engine_wrapper::wal::mutex_diagnostics::configure(
+            cfg.mutex_lock_sample_every.unwrap_or_default(),
+        );
+        engine.set_mvcc_publication_sample_every(cfg.mvcc_publication_sample_every)?;
+        engine.set_commit_order_trace_limit(cfg.commit_order_trace_limit)?;
+        engine.set_wal_sync_diagnostics_enabled(
+            (cfg.profile || cfg.wal_sync_diagnostics) && wal_run_info.runtime_counters_available(),
+        )?;
+        engine.set_wal_hol_diagnostics_enabled(cfg.wal_hol_diagnostics)?;
+        engine.set_wal_v8_completion_timeline_sample_every(
+            cfg.wal_completion_timeline
+                .then_some(cfg.wal_completion_timeline_sample_every.unwrap_or(128)),
+        )?;
+        engine.set_wal_cpu_attribution_sample_every(cfg.wal_cpu_attribution_sample_every)?;
+        let progress_ring_enabled = engine
+            .benchmark_wal_io_diagnostics()
+            .is_some_and(|diagnostics| diagnostics.progress_ring_enabled);
+        engine.set_wal_v8_durability_sample_every(effective_wal_v8_durability_sample_every(
+            cfg.wal_v8_durability_sample_every,
+            cfg.wal_cpu_attribution_sample_every,
+            wal_run_info,
+            progress_ring_enabled,
+        ))?;
+    }
+    #[cfg(feature = "bench")]
+    let wal_io_start = engine
+        .benchmark_wal_io_diagnostics()
+        .map(WalIoDiagnosticsRecord::from);
+
+    let value = vec![b'x'; cfg.value_size];
+    let num_keys = cfg.num;
+    let writer_threads = cfg.threads;
+    let retry_pitr_barrier = cfg.pitr;
+    let baseline = collect_counters(&engine)?;
+    #[cfg(feature = "bench")]
+    let timeline = wal_timeline::Capture::from_env(engine.clone(), &path)?;
+    #[cfg(feature = "bench")]
+    let timeline_enabled = timeline.is_some();
+    let cpu_start = process_cpu_times();
+    let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let start_barrier = Arc::new(std::sync::Barrier::new(writer_threads));
+    let start = Instant::now();
+    let mut handles = Vec::with_capacity(writer_threads);
+    for t in 0..writer_threads {
+        let is_batch = t >= point_threads;
+        let eng = engine.clone();
+        let val = value.clone();
+        let next_idx = Arc::clone(&next_idx);
+        let barrier = Arc::clone(&start_barrier);
+        let sample_every = cfg.latency_sample_every;
+        handles.push(std::thread::spawn(
+            move || -> Result<MixedWalWorkerOutput> {
+                barrier.wait();
+                let claim_size = if is_batch { batch_size } else { 1 };
+                let mut requests = 0u64;
+                let mut entries = 0u64;
+                let mut latency_samples = Vec::new();
+                #[cfg(feature = "bench")]
+                let mut spans = Vec::new();
+                while let Some((start_idx, count)) =
+                    claim_mixed_entries(&next_idx, num_keys, claim_size)
+                {
+                    #[cfg(feature = "bench")]
+                    let request_start = timeline_enabled
+                        .then(wal_timeline::monotonic_ns)
+                        .transpose()?;
+                    let sample_start = sample_every
+                        .filter(|every| (requests as usize).is_multiple_of(*every))
+                        .map(|_| Instant::now());
+                    if is_batch {
+                        let mut keys = Vec::with_capacity(count);
+                        for i in 0..count {
+                            keys.push(format!("key{:08}", start_idx + i).into_bytes());
+                        }
+                        let batch: Vec<_> = keys
+                            .iter()
+                            .map(|key| WriteBatchRecord::Put(key.as_slice(), val.as_slice()))
+                            .collect();
+                        with_pitr_admission_retry(retry_pitr_barrier, || eng.write_batch(&batch))?;
+                    } else {
+                        let key = format!("key{:08}", start_idx).into_bytes();
+                        with_pitr_admission_retry(retry_pitr_barrier, || eng.put(&key, &val))?;
+                    }
+                    #[cfg(feature = "bench")]
+                    if let Some(start_ns) = request_start {
+                        spans.push(wal_timeline::RequestSpan {
+                            start_ns,
+                            end_ns: wal_timeline::monotonic_ns()?,
+                            puts: count as u64,
+                        });
+                    }
+                    if let Some(sample_start) = sample_start {
+                        latency_samples.push(sample_start.elapsed().as_nanos() as u64);
+                    }
+                    requests += 1;
+                    entries += count as u64;
+                }
+                Ok(MixedWalWorkerOutput {
+                    is_batch,
+                    requests,
+                    entries,
+                    latency_samples,
+                    #[cfg(feature = "bench")]
+                    spans,
+                })
+            },
+        ));
+    }
+
+    let mut point_ops = 0u64;
+    let mut batch_requests = 0u64;
+    let mut batch_entries = 0u64;
+    let mut point_latency_samples = Vec::new();
+    let mut batch_latency_samples = Vec::new();
+    let mut all_latency_samples = Vec::new();
+    #[cfg(feature = "bench")]
+    let mut timeline_spans = Vec::new();
+    let mut writer_error = None;
+    for handle in handles {
+        let result = match handle.join() {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!("writer thread panicked")),
+        };
+        match result {
+            Ok(output) => {
+                if output.is_batch {
+                    batch_requests += output.requests;
+                    batch_entries += output.entries;
+                    batch_latency_samples.extend(&output.latency_samples);
+                } else {
+                    point_ops += output.entries;
+                    point_latency_samples.extend(&output.latency_samples);
+                }
+                all_latency_samples.extend(output.latency_samples);
+                #[cfg(feature = "bench")]
+                timeline_spans.extend(output.spans);
+            }
+            Err(error) => {
+                writer_error.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = writer_error {
+        let _ = engine.close();
+        return Err(error);
+    }
+    let elapsed = start.elapsed();
+    let (process_cpu_user_ms, process_cpu_system_ms) =
+        process_cpu_delta(cpu_start, process_cpu_times());
+    #[cfg(feature = "bench")]
+    let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
+    #[cfg(not(feature = "bench"))]
+    let mutex_lock_diagnostics = None;
+    #[cfg(feature = "bench")]
+    let timeline_output = timeline
+        .map(|capture| capture.finish(timeline_spans))
+        .transpose()?;
+    #[cfg(feature = "bench")]
+    let wal_pipeline = wal_pipeline_record(
+        &engine,
+        cfg.profile || cfg.wal_sync_diagnostics,
+        cfg.wal_hol_diagnostics,
+        cfg.wal_completion_timeline,
+        wal_run_info,
+        wal_io_start,
+        cfg.wal_cpu_attribution_sample_every,
+    )?;
+    #[cfg(not(feature = "bench"))]
+    let wal_pipeline = None;
+    #[cfg(feature = "bench")]
+    let wal_v8_digest = wal_v8_digest_record(&engine, wal_run_info);
+    #[cfg(not(feature = "bench"))]
+    let wal_v8_digest = None;
+    if cfg.profile {
+        if wal_run_info.runtime_counters_available() {
+            print_write_profile(&engine, workload);
+        } else if let Some(profile) = &wal_v8_digest {
+            print_wal_v8_digest_profile(workload, profile);
+        } else {
+            eprintln!("{workload}: WAL runtime counters and sync observations are unavailable");
+        }
+    }
+    if !cfg.pitr {
+        engine.drain_flush()?;
+    }
+    let counters = collect_counter_delta(&baseline, &collect_counters(&engine)?);
+    engine.close()?;
+    #[cfg(feature = "bench")]
+    if let Some(output) = timeline_output {
+        output.persist()?;
+    }
+    cleanup.finalize()?;
+
+    let total_entries = point_ops + batch_entries;
+    let total_requests = point_ops + batch_requests;
+    let point_latency = cfg
+        .latency_sample_every
+        .map(|sample_every| latency_record(sample_every, point_ops, &point_latency_samples));
+    let batch_latency = cfg
+        .latency_sample_every
+        .map(|sample_every| latency_record(sample_every, batch_requests, &batch_latency_samples));
+
+    let mut measurement = make_measurement(
+        cfg,
+        workload,
+        format!("mixed_point_{point_threads}_batch_{batch_threads}x{batch_size}"),
+        &options,
+        MeasurementParams {
+            num: Some(num_keys),
+            value_size: Some(cfg.value_size),
+            batch_size: Some(batch_size),
+            threads: Some(writer_threads),
+            seed: Some(cfg.seed),
+            latency_sample_every: cfg.latency_sample_every,
+            offered_rate_ops_per_sec: cfg.offered_rate_ops_per_sec,
+            wal_format_version: Some(wal_run_info.format_version),
+            wal_io_mode: Some(wal_run_info.io_mode),
+            v8_data_backend: wal_run_info.v8_data_backend,
+            wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
+            ..MeasurementParams::default()
+        },
+        MeasurementResult {
+            measure_elapsed_ms: ms(elapsed),
+            ops: Some(total_entries),
+            ops_per_sec: Some(rate(total_entries, elapsed)),
+            process_cpu_user_ms,
+            process_cpu_system_ms,
+            wal_pipeline,
+            wal_v8_digest,
+            mutex_lock_diagnostics,
+            mixed_wal: Some(MixedWalResultRecord {
+                point_threads,
+                batch_threads,
+                batch_size,
+                point_ops,
+                point_ops_per_sec: rate(point_ops, elapsed),
+                point_latency,
+                batch_requests,
+                batch_entries,
+                batch_requests_per_sec: rate(batch_requests, elapsed),
+                batch_entries_per_sec: rate(batch_entries, elapsed),
+                batch_latency,
+            }),
+            ..MeasurementResult::default()
+        },
+        counters,
+    );
+    measurement.record.latency = cfg
+        .latency_sample_every
+        .map(|sample_every| latency_record(sample_every, total_requests, &all_latency_samples));
 
     Ok(vec![measurement])
 }
@@ -13524,6 +13892,7 @@ mod tests {
             parallel_scan_yield_every_rows: 1,
             parallel_scan_channel_capacity: 1,
             wal_batch_size: 1,
+            mixed_batch_threads: None,
             parallel_scan_cache_admission: "bypass".to_string(),
             compaction: CompactionMode::None,
             wal_override: None,
@@ -16283,6 +16652,7 @@ mod tests {
             parallel_scan_yield_every_rows: 1,
             parallel_scan_channel_capacity: 1,
             wal_batch_size: 1,
+            mixed_batch_threads: None,
             parallel_scan_cache_admission: "bypass".to_string(),
             compaction: CompactionMode::None,
             wal_override: None,
@@ -16637,5 +17007,68 @@ mod tests {
             140_000
         );
         assert_eq!(cp["cycle_interval"]["count"], 1);
+    }
+
+    #[test]
+    fn wal_mixed_point_batch_pitr_validation_and_split_metrics() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mixed_wal");
+        let cfg = HarnessConfig::from_args(Args::try_parse_from([
+            "write-perf",
+            "--bench",
+            "wal_mixed_point_batch",
+            "--path",
+            path.to_str().expect("utf8 path"),
+            "--pitr",
+            "--pitr-format",
+            "v8",
+            "--wal-io-mode",
+            "parallel",
+            "--num",
+            "64",
+            "--value-size",
+            "64",
+            "--threads",
+            "4",
+            "--mixed-batch-threads",
+            "1",
+            "--wal-batch-size",
+            "4",
+            "--latency-sample-every",
+            "1",
+            "--output",
+            "json",
+        ])?);
+        validate_config(&cfg)?;
+        validate_run_mode(&cfg, Some("wal_mixed_point_batch"))?;
+        let workloads = select_workloads(Some("wal_mixed_point_batch"), &cfg)?;
+        validate_selected_workloads(&cfg, &workloads)?;
+
+        let measurements = match run_wal_mixed_point_batch(&cfg) {
+            Ok(measurements) => measurements,
+            Err(error)
+                if error
+                    .chain()
+                    .any(|cause| cause.to_string().contains("Function not implemented")) =>
+            {
+                eprintln!("skipping mixed wal test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        assert_eq!(measurements.len(), 1);
+        let json = serde_json::to_value(&measurements[0].record)?;
+        let mixed = &json["result"]["mixed_wal"];
+        assert_eq!(mixed["point_threads"], 3);
+        assert_eq!(mixed["batch_threads"], 1);
+        assert_eq!(mixed["batch_size"], 4);
+        let point_ops = mixed["point_ops"].as_u64().expect("point_ops");
+        let batch_entries = mixed["batch_entries"].as_u64().expect("batch_entries");
+        assert!(point_ops > 0);
+        assert!(batch_entries > 0);
+        assert_eq!(point_ops + batch_entries, 64);
+        assert!(mixed["point_latency"]["p50_ms"].as_f64().is_some());
+        assert!(mixed["batch_latency"]["p50_ms"].as_f64().is_some());
+        Ok(())
     }
 }
