@@ -42,16 +42,16 @@ Pre-teardown verification passed locally: `summary.json` reports `complete=true`
 
 ## 4. Paired per-repetition medians (`wins/5`)
 
-Higher is better for Throughput and Puts/Sync; lower is better for CPU/put, P50, P99, and Sync Interval.
+Higher is better for Throughput and Puts/Sync; lower is better for CPU/put, P50, P99, P99.9, and Sync Interval.
 
-| Workload | Comparison | Throughput | CPU/put | P50 Latency | P99 Latency | Puts/Sync | Sync Interval |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Point w=8 | B (Off) vs A (Dynamic) | **+6.10% (5/5)** | **-4.63% (5/5)** | **-4.45% (5/5)** | +5.41% (0/5) | -53.22% (0/5) | -55.39% (5/5) |
-| Point w=8 | C (100us) vs A (Dynamic) | -0.61% (2/5) | -0.02% (3/5) | +0.24% (1/5) | +2.61% (0/5) | -1.86% (0/5) | -2.23% (5/5) |
-| Point w=8 | C (100us) vs B (Off) | -5.40% (0/5) | +4.08% (0/5) | +5.15% (0/5) | -2.66% (4/5) | +108.24% (5/5) | +120.31% (0/5) |
-| Point w=16 | B (Off) vs A (Dynamic) | -1.79% (0/5) | -1.48% (4/5) | +1.19% (0/5) | +2.91% (0/5) | -27.26% (0/5) | -26.18% (5/5) |
-| Point w=16 | C (100us) vs A (Dynamic) | -0.54% (1/5) | +0.91% (2/5) | -0.36% (3/5) | -1.02% (4/5) | -0.14% (2/5) | +0.81% (2/5) |
-| Point w=16 | C (100us) vs B (Off) | +1.61% (5/5) | +2.67% (0/5) | -1.35% (4/5) | -3.82% (5/5) | +37.20% (5/5) | +35.03% (0/5) |
+| Workload | Comparison | Throughput | CPU/put | P50 Latency | P99 Latency | P99.9 Latency | Puts/Sync | Sync Interval |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Point w=8 | B (Off) vs A (Dynamic) | **+6.10% (5/5)** | **-4.63% (5/5)** | **-4.45% (5/5)** | +5.41% (0/5) | -9.76% (3/5) | -53.22% (0/5) | -55.39% (5/5) |
+| Point w=8 | C (100us) vs A (Dynamic) | -0.61% (2/5) | -0.02% (3/5) | +0.24% (1/5) | +2.61% (0/5) | -1.16% (3/5) | -1.86% (0/5) | -2.23% (5/5) |
+| Point w=8 | C (100us) vs B (Off) | -5.40% (0/5) | +4.08% (0/5) | +5.15% (0/5) | -2.66% (4/5) | +2.07% (2/5) | +108.24% (5/5) | +120.31% (0/5) |
+| Point w=16 | B (Off) vs A (Dynamic) | -1.79% (0/5) | -1.48% (4/5) | +1.19% (0/5) | +2.91% (0/5) | -5.91% (4/5) | -27.26% (0/5) | -26.18% (5/5) |
+| Point w=16 | C (100us) vs A (Dynamic) | -0.54% (1/5) | +0.91% (2/5) | -0.36% (3/5) | -1.02% (4/5) | +20.83% (2/5) | -0.14% (2/5) | +0.81% (2/5) |
+| Point w=16 | C (100us) vs B (Off) | +1.61% (5/5) | +2.67% (0/5) | -1.35% (4/5) | -3.82% (5/5) | +0.99% (2/5) | +37.20% (5/5) | +35.03% (0/5) |
 
 Win counts (`wins/5`) use unrounded JSON float values; pairs where raw precision differs from displayed rounding:
 - `Point w=8` `C vs A` `p50`: `1/5` raw vs `0/5` at displayed precision.
@@ -86,9 +86,9 @@ Win counts (`wins/5`) use unrounded JSON float values; pairs where raw precision
 
 ## 6. Conclusions and next steps
 
-1. **`dynamic` matched `100us` here, but is not equivalent across all workloads**: `C (100us)` vs `A (dynamic)` shows `-0.61%` throughput (`2/5` wins) on `Point w=8` and `-0.54%` (`1/5` wins) on `Point w=16`, with nearly identical `Puts/Sync` (`7.01` vs `6.85` at `w=8`; `7.76` vs `7.74` at `w=16`) and `Sync Interval` (`223.6` vs `220.6 us` at `w=8`; `150.2` vs `150.1 us` at `w=16`). This matches `coalesce_budget_from_last_sync()` selecting `100 us` when `last_sync_latency < 100 us`, and does **not** imply `dynamic` equals `100us` under heavier sync latencies (where `last_sync_latency >= 100 us` switches `dynamic` to `400 us`).
+1. **`dynamic` matched `100us` on throughput/sync cadence here, but is not equivalent across all workloads or extreme tail**: `C (100us)` vs `A (dynamic)` shows `-0.61%` throughput (`2/5` wins) on `Point w=8` and `-0.54%` (`1/5` wins) on `Point w=16`, with nearly identical `Puts/Sync` (`6.85` vs `7.01` at `w=8`; `7.74` vs `7.76` at `w=16`) and `Sync Interval` (`220.6` vs `223.6 us` at `w=8`; `150.1` vs `150.2 us` at `w=16`). However, `Point w=16` `P99.9` median was higher for `C (100us)` than `A (dynamic)` (`1.772 ms` vs `1.296 ms`; paired `+20.83%`, `2/5` wins). Overall, this alignment on throughput/`Puts/Sync` reflects `coalesce_budget_from_last_sync()` selecting `100 us` when `last_sync_latency < 100 us`, and does **not** imply `dynamic` equals `100us` under heavier sync latencies (where `last_sync_latency >= 100 us` switches `dynamic` to `400 us`).
 2. **`off` reveals a sharp `w=8` vs `w=16` trade-off (`Puts/Sync` must be weighed against `Sync Interval` and `P99`)**:
-   - Larger `Puts/Sync` is not unconditionally better; throughput scales approximately with `(Puts/Sync) / Sync Interval` while tail latency constrains aggressive uncoalesced flushing.
+   - Larger `Puts/Sync` is not unconditionally better; throughput scales approximately with `(Puts/Sync) / Sync Interval` while tail latency constrains aggressive uncoalesced flushing. Note that `Sync Interval` measures the average wall-clock interval between sync completions (`duration / sync_count`) rather than direct per-group coalescing wait time.
    - On **`Point w=8`**, disabling coalescing (`off`) cuts `Sync Interval` by `-55.39%` (`223.6 -> 99.5 us`). Even though `Puts/Sync` drops by `-53.22%` (`7.01 -> 3.30`, `30,345` vs `14,257` syncs), throughput rises **`+6.10%` (`5/5` wins, `33,205.6` puts/s)** and `CPU/put` drops **`-4.63%` (`5/5` wins, `39.88 us`)** with `-4.45%` P50 (`5/5`), at the cost of `+5.41%` P99 (`0/5`).
    - On **`Point w=16`**, disabling coalescing (`off`) trims `Sync Interval` by `-26.18%` (`150.2 -> 111.1 us`) while reducing `Puts/Sync` by `-27.26%` (`7.76 -> 5.65`), resulting in `-1.79%` throughput (`0/5` wins) and `+2.91%` P99 (`0/5` wins) despite `-1.48%` `CPU/put` (`4/5`).
 3. **Next steps**:
