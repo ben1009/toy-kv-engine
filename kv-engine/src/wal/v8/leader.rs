@@ -27630,21 +27630,22 @@ mod tests {
         assert!(!snapshot4.has_outstanding_batch_tickets);
 
         let wait_calls = Arc::new(AtomicU64::new(0));
-        let injected = Arc::new(AtomicBool::new(false));
         let (trigger_tx, trigger_rx) = crossbeam_channel::bounded::<()>(1);
         let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+        let (second_wait_tx, second_wait_rx) = crossbeam_channel::bounded::<()>(1);
         let hook_batches: Vec<_> = (0..3).map(|i| batch(next_ts + i * 10)).collect();
         next_ts += 30;
         let hook_batch_write = batch(next_ts);
         writer4.io.set_progress_wait_hook(Arc::new({
             let wait_calls = Arc::clone(&wait_calls);
-            let injected = Arc::clone(&injected);
             move |event| {
                 if matches!(event, WalV8ProgressWaitTestEvent::BeforeWait) {
-                    wait_calls.fetch_add(1, Ordering::AcqRel);
-                    if !injected.swap(true, Ordering::AcqRel) {
+                    let call = wait_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                    if call == 1 {
                         let _ = trigger_tx.send(());
                         let _ = done_rx.recv_timeout(Duration::from_secs(5));
+                    } else if call == 2 {
+                        let _ = second_wait_tx.send(());
                     }
                 }
             }
@@ -27679,7 +27680,7 @@ mod tests {
                         hook_batch_write.recorded_at,
                     )?;
                     let _ = done_tx.send(());
-                    thread::sleep(Duration::from_millis(60));
+                    let _ = second_wait_rx.recv_timeout(Duration::from_secs(2));
                     let _ = batch_job.finish()?;
                 }
                 Ok(())
@@ -27687,7 +27688,7 @@ mod tests {
             let waited = writer4.io.coalesce_progress_ring(
                 &mut driver4,
                 &mut snapshot4,
-                Duration::from_millis(40),
+                Duration::from_secs(2),
                 false,
                 #[cfg(feature = "bench")]
                 None,
