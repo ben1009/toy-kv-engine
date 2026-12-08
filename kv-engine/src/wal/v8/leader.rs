@@ -28571,7 +28571,7 @@ mod tests {
             let path = dir.path().join(if worker_durability_enabled {
                 "concurrent-registration-worker-local.wal"
             } else {
-                "concurrent-registration-segment.wal"
+                "concurrent-registration-caller-driven.wal"
             });
             let installed = install_empty(&path, header())?;
             let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
@@ -28668,38 +28668,31 @@ mod tests {
                 })
             };
 
-            let producer = if worker_durability_enabled {
-                install_hook();
-                let producer = spawn_producer();
-                for key_seed in 1_u64..=8 {
-                    let b = batch(key_seed);
-                    let p = writer.preflight_batch_with_write_class(
-                        &b,
-                        LIVE_WAL_V5_LIMITS,
-                        WalV8WriteClass::Point,
-                    )?;
-                    let mut s = WalV8PointAdmissionScratch::new(p);
-                    assert!(writer.try_preallocate_point_buffer(&mut s));
-                    let j = writer.admit_prepared_point_batch(s, b.commit_ts, b.recorded_at)?;
-                    let _ = j.finish()?;
-                }
-                producer
-            } else {
-                for key_seed in 1_u64..=8 {
-                    let b = batch(key_seed);
-                    let p = writer.preflight_batch_with_write_class(
-                        &b,
-                        LIVE_WAL_V5_LIMITS,
-                        WalV8WriteClass::Point,
-                    )?;
-                    let mut s = WalV8PointAdmissionScratch::new(p);
-                    assert!(writer.try_preallocate_point_buffer(&mut s));
-                    let j = writer.admit_prepared_point_batch(s, b.commit_ts, b.recorded_at)?;
-                    let _ = j.finish()?;
-                }
-                install_hook();
-                spawn_producer()
-            };
+            // Phase 1: Admit all 8 tickets (commit_ts = 1..=8) before installing the
+            // off-lock hook or spawning the concurrent producer (commit_ts = 9), so
+            // worker-local retirement cannot trigger batch(9) admission early and
+            // race with commit_ts ordering.
+            let batches: Vec<_> = (1_u64..=8).map(batch).collect();
+            let mut jobs = Vec::with_capacity(batches.len());
+            for b in &batches {
+                let p = writer.preflight_batch_with_write_class(
+                    b,
+                    LIVE_WAL_V5_LIMITS,
+                    WalV8WriteClass::Point,
+                )?;
+                let mut s = WalV8PointAdmissionScratch::new(p);
+                assert!(writer.try_preallocate_point_buffer(&mut s));
+                jobs.push(writer.admit_prepared_point_batch(s, b.commit_ts, b.recorded_at)?);
+            }
+
+            // Phase 2: Install hook and spawn the concurrent producer.
+            install_hook();
+            let producer = spawn_producer();
+
+            // Phase 3: Finish previously admitted jobs.
+            for job in jobs {
+                let _ = job.finish()?;
+            }
 
             writer.sync()?;
             let t_concurrent = producer.join().expect("producer thread panicked")?;
