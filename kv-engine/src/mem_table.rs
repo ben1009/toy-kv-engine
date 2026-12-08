@@ -766,6 +766,18 @@ pub struct WalCpuAttributionObservation {
     pub commit_setup_cpu_ns: u64,
     pub admission_wall_ns: u64,
     pub admission_cpu_ns: u64,
+    pub admit_reserve_resources_wall_ns: u64,
+    pub admit_reserve_resources_cpu_ns: u64,
+    pub admit_buffer_alloc_wall_ns: u64,
+    pub admit_buffer_alloc_cpu_ns: u64,
+    pub admit_coordinator_lock_wall_ns: u64,
+    pub admit_coordinator_lock_cpu_ns: u64,
+    pub admit_extent_register_wall_ns: u64,
+    pub admit_extent_register_cpu_ns: u64,
+    pub admit_progress_ring_init_wall_ns: u64,
+    pub admit_progress_ring_init_cpu_ns: u64,
+    pub admit_ticket_resources_wall_ns: u64,
+    pub admit_ticket_resources_cpu_ns: u64,
     pub frame_finish_wall_ns: u64,
     pub frame_finish_cpu_ns: u64,
     pub v8_logical_encode_wall_ns: u64,
@@ -842,6 +854,142 @@ impl Drop for WalCpuAttributionSample<'_> {
                 crate::wal::v8::digest::thread_cpu_time_ns().saturating_sub(self.cpu_started);
             self.profile.record_wal_cpu_attribution(self.observation);
         }
+    }
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AdmissionSubstageAttribution {
+    pub reserve_resources_wall_ns: u64,
+    pub reserve_resources_cpu_ns: u64,
+    pub buffer_alloc_wall_ns: u64,
+    pub buffer_alloc_cpu_ns: u64,
+    pub coordinator_lock_wall_ns: u64,
+    pub coordinator_lock_cpu_ns: u64,
+    pub extent_register_wall_ns: u64,
+    pub extent_register_cpu_ns: u64,
+    pub progress_ring_init_wall_ns: u64,
+    pub progress_ring_init_cpu_ns: u64,
+    pub ticket_resources_wall_ns: u64,
+    pub ticket_resources_cpu_ns: u64,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AdmissionSubstage {
+    ReserveResources,
+    BufferAlloc,
+    CoordinatorLock,
+    ExtentRegister,
+    ProgressRingInit,
+    TicketResources,
+}
+
+#[cfg(feature = "bench")]
+thread_local! {
+    static ADMISSION_SUBSTAGE_ATTRIBUTION: std::cell::Cell<Option<AdmissionSubstageAttribution>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "bench")]
+pub(crate) struct AdmissionSubstageScope {
+    previous: Option<AdmissionSubstageAttribution>,
+}
+
+#[cfg(feature = "bench")]
+impl AdmissionSubstageScope {
+    pub(crate) fn enter() -> Self {
+        let previous =
+            ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.replace(Some(Default::default())));
+        Self { previous }
+    }
+
+    pub(crate) fn finish(mut self) -> AdmissionSubstageAttribution {
+        let previous = self.previous.take();
+        ADMISSION_SUBSTAGE_ATTRIBUTION
+            .with(|cell| cell.replace(previous))
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(feature = "bench")]
+impl Drop for AdmissionSubstageScope {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.set(Some(previous)));
+        } else {
+            ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.set(None));
+        }
+    }
+}
+
+#[cfg(feature = "bench")]
+pub(crate) struct AdmissionSubstageTimer {
+    stage: AdmissionSubstage,
+    started: Option<(Instant, u64)>,
+}
+
+#[cfg(feature = "bench")]
+impl AdmissionSubstageTimer {
+    #[inline]
+    pub(crate) fn start(stage: AdmissionSubstage) -> Self {
+        let active = ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.get().is_some());
+        Self {
+            stage,
+            started: active.then(|| (Instant::now(), crate::wal::v8::digest::thread_cpu_time_ns())),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn finish(self) {
+        let Some((wall_started, cpu_started)) = self.started else {
+            return;
+        };
+        let wall_ns = wall_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let cpu_ns = crate::wal::v8::digest::thread_cpu_time_ns().saturating_sub(cpu_started);
+        ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| {
+            if let Some(mut stats) = cell.get() {
+                match self.stage {
+                    AdmissionSubstage::ReserveResources => {
+                        stats.reserve_resources_wall_ns =
+                            stats.reserve_resources_wall_ns.saturating_add(wall_ns);
+                        stats.reserve_resources_cpu_ns =
+                            stats.reserve_resources_cpu_ns.saturating_add(cpu_ns);
+                    }
+                    AdmissionSubstage::BufferAlloc => {
+                        stats.buffer_alloc_wall_ns =
+                            stats.buffer_alloc_wall_ns.saturating_add(wall_ns);
+                        stats.buffer_alloc_cpu_ns =
+                            stats.buffer_alloc_cpu_ns.saturating_add(cpu_ns);
+                    }
+                    AdmissionSubstage::CoordinatorLock => {
+                        stats.coordinator_lock_wall_ns =
+                            stats.coordinator_lock_wall_ns.saturating_add(wall_ns);
+                        stats.coordinator_lock_cpu_ns =
+                            stats.coordinator_lock_cpu_ns.saturating_add(cpu_ns);
+                    }
+                    AdmissionSubstage::ExtentRegister => {
+                        stats.extent_register_wall_ns =
+                            stats.extent_register_wall_ns.saturating_add(wall_ns);
+                        stats.extent_register_cpu_ns =
+                            stats.extent_register_cpu_ns.saturating_add(cpu_ns);
+                    }
+                    AdmissionSubstage::ProgressRingInit => {
+                        stats.progress_ring_init_wall_ns =
+                            stats.progress_ring_init_wall_ns.saturating_add(wall_ns);
+                        stats.progress_ring_init_cpu_ns =
+                            stats.progress_ring_init_cpu_ns.saturating_add(cpu_ns);
+                    }
+                    AdmissionSubstage::TicketResources => {
+                        stats.ticket_resources_wall_ns =
+                            stats.ticket_resources_wall_ns.saturating_add(wall_ns);
+                        stats.ticket_resources_cpu_ns =
+                            stats.ticket_resources_cpu_ns.saturating_add(cpu_ns);
+                    }
+                }
+                cell.set(Some(stats));
+            }
+        });
     }
 }
 

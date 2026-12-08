@@ -510,7 +510,7 @@ impl WalV7ReservationOwner {
         frontier_source_credit: u64,
     ) -> Result<WalV7OwnedBatchReservation, WalV7ReservationError> {
         let (_owner_lock_timer, mut state) =
-            mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwner);
+            mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwnerAdmission);
         if state.retired {
             return Err(WalV7ReservationError::ReservationOwnerRetired);
         }
@@ -630,7 +630,7 @@ impl WalV7ReservationOwner {
             return Ok(None);
         }
         let (_owner_lock_timer, mut state) =
-            mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwner);
+            mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwnerAdmission);
         if state.retired {
             return Err(WalV7ReservationError::ReservationOwnerRetired);
         }
@@ -698,7 +698,7 @@ impl WalV7ReservationOwner {
 
     fn finish_batch_operation(&self, id: u64, admitted: bool) -> Result<(), WalV7ReservationError> {
         let (_owner_lock_timer, mut state) =
-            mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwner);
+            mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwnerRetire);
         let result = if admitted {
             match state.reservations.get_mut(&id) {
                 Some(reservation) => self.ledger.release_buffer_memory(reservation),
@@ -735,7 +735,7 @@ impl WalV7ReservationOwner {
             return (0, Ok(()));
         }
         let (_owner_lock_timer, mut state) =
-            mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwner);
+            mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwnerRetire);
         let (finished, result) = self
             .ledger
             .finish_durable_batches(&mut state.reservations, items);
@@ -766,7 +766,7 @@ impl WalV7ReservationOwner {
         source_credit: u64,
     ) -> Result<(), WalV7ReservationError> {
         let (_owner_lock_timer, mut state) =
-            mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwner);
+            mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwnerRetire);
         let reservation = state
             .reservations
             .get_mut(&id)
@@ -1172,7 +1172,7 @@ impl WalV7ResourceLedger {
         }
 
         let (_lock_timer, mut state) =
-            mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedger);
+            mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedgerAdmission);
         self.reserve_with_priority_locked(&mut state, charge, maintenance)
     }
 
@@ -1288,7 +1288,7 @@ impl WalV7ResourceLedger {
         reservation: &mut WalV7Reservation,
     ) -> Result<(), WalV7ReservationError> {
         let (_lock_timer, mut state) =
-            mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedger);
+            mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedgerRetire);
         self.release_buffer_memory_locked(&mut state, reservation)
     }
 
@@ -1445,7 +1445,7 @@ impl WalV7ResourceLedger {
         }
         let credit = WAL_V7_FRAME_LEN as u64;
         let (_ledger_lock_timer, mut state) =
-            mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedger);
+            mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedgerRetire);
         let issued_charge = state
             .reservations
             .get(&reservation.id)
@@ -1486,7 +1486,7 @@ impl WalV7ResourceLedger {
             return (0, Ok(()));
         }
         let (_ledger_lock_timer, mut state) =
-            mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedger);
+            mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedgerRetire);
         let mut finished = 0;
         let mut first_error = None;
         let mut any_frontier_credit = false;
@@ -2854,24 +2854,24 @@ mod tests {
         let gen_before1 = ledger.source_spool_generation();
         let work_gen_before1 = ledger.inner.state.lock().source_spool_work_generation;
         let owner_acq_before1 =
-            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwner);
+            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwnerRetire);
         let ledger_acq_before1 =
-            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ResourceLedger);
+            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ResourceLedgerRetire);
         let (counts1, result) = WalV7OwnedBatchReservation::retire_durable_batch(
             batch1.into_iter().enumerate().map(|(idx, r)| (r, idx > 0)),
         );
         result.unwrap();
         assert_eq!(
-            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwner)
+            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwnerRetire)
                 - owner_acq_before1,
             1,
-            "4-ticket same-owner batch must acquire ReservationOwner once"
+            "4-ticket same-owner batch must acquire ReservationOwnerRetire once"
         );
         assert_eq!(
-            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ResourceLedger)
+            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ResourceLedgerRetire)
                 - ledger_acq_before1,
             1,
-            "4-ticket same-owner batch must acquire ResourceLedger once"
+            "4-ticket same-owner batch must acquire ResourceLedgerRetire once"
         );
         assert_eq!(
             ledger.inner.state.lock().source_spool_work_generation,
@@ -2977,13 +2977,13 @@ mod tests {
         }
         owner4.state.lock().retired = true;
         let owner_acq_before4 =
-            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwner);
+            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwnerRetire);
         let (counts4, result) = WalV7OwnedBatchReservation::retire_durable_batch(
             batch4.into_iter().enumerate().map(|(idx, r)| (r, idx > 0)),
         );
         result.unwrap();
         assert_eq!(
-            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwner)
+            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwnerRetire)
                 - owner_acq_before4,
             1
         );
@@ -3104,5 +3104,78 @@ mod tests {
         );
         assert_eq!(owner_a.state.lock().active_batch_operations, 0);
         assert_eq!(owner_b.state.lock().active_batch_operations, 0);
+    }
+
+    #[test]
+    fn admission_and_retire_mutex_diagnostics_are_tracked_separately() {
+        let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
+            max_logical_wal_bytes: 1024 * 1024,
+            max_source_spool_bytes: 1024 * 1024,
+            max_recovery_workspace_bytes: 1024 * 1024,
+            max_buffer_memory_bytes: 1024 * 1024,
+            max_seal_index_bytes: 1024 * 1024,
+        })
+        .unwrap();
+        let owner = Arc::new(WalV7ReservationOwner {
+            ledger: ledger.clone(),
+            retained_resources: None,
+            installed_dev: 0,
+            installed_ino: 0,
+            state: Mutex::new(WalV7ReservationOwnerState {
+                retired: false,
+                active_batch_operations: 0,
+                active_source_spool_preparations: 0,
+                reservations: AHashMap::new(),
+            }),
+        });
+
+        let owner_admit_before = mutex_diagnostics::test_thread_acquisition_count(
+            MutexLockKind::ReservationOwnerAdmission,
+        );
+        let owner_retire_before =
+            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwnerRetire);
+        let ledger_admit_before = mutex_diagnostics::test_thread_acquisition_count(
+            MutexLockKind::ResourceLedgerAdmission,
+        );
+        let ledger_retire_before =
+            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ResourceLedgerRetire);
+
+        let mut r = owner.reserve_batch(4096).unwrap();
+        r.mark_admitted();
+        assert_eq!(
+            mutex_diagnostics::test_thread_acquisition_count(
+                MutexLockKind::ReservationOwnerAdmission
+            ) - owner_admit_before,
+            1
+        );
+        assert_eq!(
+            mutex_diagnostics::test_thread_acquisition_count(
+                MutexLockKind::ResourceLedgerAdmission
+            ) - ledger_admit_before,
+            1
+        );
+        assert_eq!(
+            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwnerRetire)
+                - owner_retire_before,
+            0
+        );
+        assert_eq!(
+            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ResourceLedgerRetire)
+                - ledger_retire_before,
+            0
+        );
+
+        let (_, res) = WalV7OwnedBatchReservation::retire_durable_batch([(r, false)]);
+        res.unwrap();
+        assert_eq!(
+            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwnerRetire)
+                - owner_retire_before,
+            1
+        );
+        assert_eq!(
+            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ResourceLedgerRetire)
+                - ledger_retire_before,
+            1
+        );
     }
 }

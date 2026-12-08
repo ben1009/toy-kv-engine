@@ -11935,18 +11935,23 @@ impl WalV8FrameJob<'_> {
         let guard = encoded.into_durability_guard();
         let reservation = self.reservation.take();
         {
-            let mut ticket_resources = self.ticket_resources.lock();
+            let (_ticket_resources_timer, mut ticket_resources) = mutex_diagnostics::lock(
+                &self.ticket_resources,
+                MutexLockKind::V8TicketResourcesProducer,
+            );
             match ticket_resources.entry(ticket) {
                 std::collections::btree_map::Entry::Occupied(mut occupied) => {
                     let entry = occupied.get_mut();
                     if entry.guard.is_some() {
                         drop(ticket_resources);
+                        drop(_ticket_resources_timer);
                         self.coordinator.poison();
                         anyhow::bail!("v8 Parallel ticket already owns a producer guard");
                     }
                     if reservation.is_some() {
                         if entry.reservation.is_some() {
                             drop(ticket_resources);
+                            drop(_ticket_resources_timer);
                             self.coordinator.poison();
                             anyhow::bail!("v8 Parallel ticket already owns a resource reservation");
                         }
@@ -14008,10 +14013,22 @@ impl WalV8ParallelWriter {
         buffer_bytes: usize,
         preallocated_buffer: Option<WalV8PointBufferPreallocation>,
     ) -> Result<WalV8AdmissionResources> {
+        #[cfg(feature = "bench")]
+        let reserve_timer = crate::mem_table::AdmissionSubstageTimer::start(
+            crate::mem_table::AdmissionSubstage::ReserveResources,
+        );
         let reservation = self.reserve_batch_resources(logical_bytes, frame_bytes)?;
+        #[cfg(feature = "bench")]
+        reserve_timer.finish();
+        #[cfg(feature = "bench")]
+        let alloc_timer = crate::mem_table::AdmissionSubstageTimer::start(
+            crate::mem_table::AdmissionSubstage::BufferAlloc,
+        );
         let data_buffer = preallocated_buffer
             .map(WalV8PointBufferPreallocation::into_data_buffer)
             .unwrap_or_else(|| DirectBufAllocation::new(buffer_bytes));
+        #[cfg(feature = "bench")]
+        alloc_timer.finish();
         // Own the allocation before publishing the ticket. Initialization is
         // payload-sized work, so defer it to finish after the MVCC sequencer
         // has been released.
@@ -14051,12 +14068,20 @@ impl WalV8ParallelWriter {
             resources.reservation.take()
         } else {
             if let Some(reservation) = resources.reservation.take() {
-                let mut ticket_resources = self.ticket_resources.lock();
+                #[cfg(feature = "bench")]
+                let ticket_resources_timer = crate::mem_table::AdmissionSubstageTimer::start(
+                    crate::mem_table::AdmissionSubstage::TicketResources,
+                );
+                let (_ticket_resources_timer, mut ticket_resources) = mutex_diagnostics::lock(
+                    &self.ticket_resources,
+                    MutexLockKind::V8TicketResourcesProducer,
+                );
                 match ticket_resources.entry(assignment.segment_ticket) {
                     std::collections::btree_map::Entry::Occupied(mut occupied) => {
                         let entry = occupied.get_mut();
                         if entry.reservation.is_some() {
                             drop(ticket_resources);
+                            drop(_ticket_resources_timer);
                             self.coordinator.poison();
                             anyhow::bail!("v8 Parallel ticket already owns a resource reservation");
                         }
@@ -14069,6 +14094,10 @@ impl WalV8ParallelWriter {
                         });
                     }
                 }
+                drop(ticket_resources);
+                drop(_ticket_resources_timer);
+                #[cfg(feature = "bench")]
+                ticket_resources_timer.finish();
             }
             None
         };
@@ -15531,7 +15560,8 @@ impl WalV8ParallelWriter {
         let lock_wait_started = sample.then(Instant::now);
         #[cfg(feature = "bench")]
         let lock_wait_cpu_started = sample.then(digest::thread_cpu_time_ns);
-        let mut resources = ticket_resources.lock();
+        let (_ticket_resources_timer, mut resources) =
+            mutex_diagnostics::lock(ticket_resources, MutexLockKind::V8TicketResourcesRetire);
         #[cfg(feature = "bench")]
         let lock_wait_wall_ns = lock_wait_started
             .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
@@ -15697,7 +15727,8 @@ impl WalV8ParallelWriter {
         let lock_wait_started = sample.then(Instant::now);
         #[cfg(feature = "bench")]
         let lock_wait_cpu_started = sample.then(digest::thread_cpu_time_ns);
-        let mut guards = ticket_resources.lock();
+        let (_ticket_resources_timer, mut guards) =
+            mutex_diagnostics::lock(ticket_resources, MutexLockKind::V8TicketResourcesRetire);
         #[cfg(feature = "bench")]
         let lock_wait_wall_ns = lock_wait_started
             .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
