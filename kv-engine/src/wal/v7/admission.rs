@@ -662,7 +662,11 @@ impl WalV7ReservationOwner {
         let (_owner_lock_timer, mut state) =
             mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwner);
         state.retired = true;
-        release_retired_reservations(&mut state);
+        let source_spool_released = release_retired_reservations(&mut state);
+        drop(state);
+        if source_spool_released {
+            self.ledger.notify_source_spool_waiters();
+        }
 
         Ok(())
     }
@@ -726,27 +730,25 @@ impl WalV7ReservationOwner {
     fn finish_durable_batches(
         &self,
         items: &[(u64, Option<u64>)],
-    ) -> Result<(), WalV7ReservationError> {
+    ) -> (u64, Result<(), WalV7ReservationError>) {
         if items.is_empty() {
-            return Ok(());
+            return (0, Ok(()));
         }
         let (_owner_lock_timer, mut state) =
             mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwner);
-        let result = self
+        let (finished, result) = self
             .ledger
             .finish_durable_batches(&mut state.reservations, items);
-        let operation_count =
-            u64::try_from(items.len()).map_err(|_| WalV7ReservationError::AccountingUnderflow)?;
-        let operation_result = state
-            .active_batch_operations
-            .checked_sub(operation_count)
+        let operation_result = u64::try_from(items.len())
+            .ok()
+            .and_then(|count| state.active_batch_operations.checked_sub(count))
             .map(|active_batch_operations| state.active_batch_operations = active_batch_operations)
             .ok_or(WalV7ReservationError::AccountingUnderflow);
         release_retired_reservations(&mut state);
         drop(state);
         self.ledger.notify_source_spool_waiters();
 
-        result.and(operation_result)
+        (finished, result.and(operation_result))
     }
 
     fn finish_durable_batch(
@@ -755,6 +757,7 @@ impl WalV7ReservationOwner {
         frontier_source_credit: Option<u64>,
     ) -> Result<(), WalV7ReservationError> {
         self.finish_durable_batches(&[(id, frontier_source_credit)])
+            .1
     }
 
     fn release_frontier_credit(
@@ -932,10 +935,14 @@ impl WalV7OwnedBatchReservation {
 
     /// Batch-retire durable reservations under one owner lock and one ledger
     /// lock per contiguous same-owner fast-path group, falling back per-item
-    /// when a DATA buffer pin is still held.
+    /// when a DATA buffer pin is still held. Return successful counts even
+    /// when an error occurred while retiring the batch.
     pub(crate) fn retire_durable_batch(
         reservations: impl IntoIterator<Item = (Self, bool)>,
-    ) -> Result<WalV7DurableBatchRetirementCounts, WalV7ReservationError> {
+    ) -> (
+        WalV7DurableBatchRetirementCounts,
+        Result<(), WalV7ReservationError>,
+    ) {
         let mut counts = WalV7DurableBatchRetirementCounts::default();
         let mut batch_ops = smallvec::SmallVec::<[(WalV7BatchOperation, Option<u64>); 16]>::new();
         let mut first_error = None;
@@ -962,15 +969,17 @@ impl WalV7OwnedBatchReservation {
                     if batch_ops
                         .first()
                         .is_some_and(|(first, _)| !Arc::ptr_eq(&first.owner, &operation.owner))
-                        && let Err(err) = flush_durable_batch(&mut batch_ops)
+                        && let Err(err) =
+                            flush_durable_batch(&mut batch_ops, &mut counts.consolidated_fast_path)
                     {
                         record_err(err);
                     }
                     batch_ops.push((operation, credit));
-                    counts.consolidated_fast_path += 1;
                 }
                 Err(operation) => {
-                    if let Err(err) = flush_durable_batch(&mut batch_ops) {
+                    if let Err(err) =
+                        flush_durable_batch(&mut batch_ops, &mut counts.consolidated_fast_path)
+                    {
                         record_err(err);
                     }
                     let mut pinned = Self {
@@ -978,28 +987,30 @@ impl WalV7OwnedBatchReservation {
                         frontier_credit_held,
                         frontier_source_credit,
                     };
-                    if release_unused_frontier_credit
-                        && let Err(err) = pinned.release_unused_frontier_credit()
-                    {
-                        record_err(err);
+                    let credit_result = if release_unused_frontier_credit {
+                        pinned.release_unused_frontier_credit()
+                    } else {
+                        Ok(())
+                    };
+                    let finish_result = pinned.finish_after_io();
+                    match credit_result.and(finish_result) {
+                        Ok(()) => counts.pinned_fallback += 1,
+                        Err(err) => record_err(err),
                     }
-                    if let Err(err) = pinned.finish_after_io() {
-                        record_err(err);
-                    }
-                    counts.pinned_fallback += 1;
                 }
             }
         }
 
-        if let Err(err) = flush_durable_batch(&mut batch_ops) {
+        if let Err(err) = flush_durable_batch(&mut batch_ops, &mut counts.consolidated_fast_path) {
             record_err(err);
         }
-        first_error.map_or(Ok(counts), Err)
+        (counts, first_error.map_or(Ok(()), Err))
     }
 }
 
 fn flush_durable_batch(
     batch_ops: &mut smallvec::SmallVec<[(WalV7BatchOperation, Option<u64>); 16]>,
+    successful: &mut u64,
 ) -> Result<(), WalV7ReservationError> {
     if batch_ops.is_empty() {
         return Ok(());
@@ -1009,7 +1020,8 @@ fn flush_durable_batch(
     for (op, credit) in batch_ops.iter() {
         items.push((op.id, *credit));
     }
-    let result = owner.finish_durable_batches(&items);
+    let (finished, result) = owner.finish_durable_batches(&items);
+    *successful += finished;
     for (op, _) in batch_ops.iter_mut() {
         op.finished = true;
     }
@@ -1073,16 +1085,26 @@ impl WalV7OwnedPreparationReservation {
     }
 }
 
-fn release_retired_reservations(state: &mut WalV7ReservationOwnerState) {
-    if state.retired && state.active_batch_operations == 0 {
-        // Batch I/O may still use the image's buffers and reservations.
-        // Preparers own separate tokens; keeping those tokens alive must not
-        // retain a durably reclaimed image's spool or seal-index quota.
-        let reservations = std::mem::take(&mut state.reservations);
-        // Release under the owner lock so another idempotent retirement cannot
-        // return before the ledger charges have actually been dropped.
-        drop(reservations);
+fn release_retired_reservations(state: &mut WalV7ReservationOwnerState) -> bool {
+    if !state.retired || state.active_batch_operations != 0 {
+        return false;
     }
+
+    // Preparers own separate tokens and do not retain a reclaimed image's quota.
+    // Update the ledger under the owner lock so concurrent cleanup cannot return
+    // early. The caller handles notification after unlocking.
+    let mut source_spool_released = false;
+    for (_, mut reservation) in std::mem::take(&mut state.reservations) {
+        if reservation.active {
+            reservation.active = false;
+            if let Ok(released) =
+                release_reservation_charge(&reservation.ledger, reservation.id, reservation.charge)
+            {
+                source_spool_released |= released;
+            }
+        }
+    }
+    source_spool_released
 }
 
 impl WalV7ResourceLedger {
@@ -1459,12 +1481,13 @@ impl WalV7ResourceLedger {
         &self,
         owner_reservations: &mut AHashMap<u64, WalV7Reservation>,
         items: &[(u64, Option<u64>)],
-    ) -> Result<(), WalV7ReservationError> {
+    ) -> (u64, Result<(), WalV7ReservationError>) {
         if items.is_empty() {
-            return Ok(());
+            return (0, Ok(()));
         }
         let (_ledger_lock_timer, mut state) =
             mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedger);
+        let mut finished = 0;
         let mut first_error = None;
         let mut any_frontier_credit = false;
         for &(id, frontier_source_credit) in items {
@@ -1478,7 +1501,10 @@ impl WalV7ResourceLedger {
                 None => Err(WalV7ReservationError::UnknownReservation),
             };
             match item_result {
-                Ok(used_credit) => any_frontier_credit |= used_credit,
+                Ok(used_credit) => {
+                    finished += 1;
+                    any_frontier_credit |= used_credit;
+                }
                 Err(err) => {
                     if first_error.is_none() {
                         first_error = Some(err);
@@ -1491,7 +1517,7 @@ impl WalV7ResourceLedger {
         }
         state.source_spool_work_generation = state.source_spool_work_generation.wrapping_add(1);
 
-        first_error.map_or(Ok(()), Err)
+        (finished, first_error.map_or(Ok(()), Err))
     }
 }
 
@@ -2038,6 +2064,18 @@ fn release_reservation(
     id: u64,
     charge: WalV7ResourceCharge,
 ) -> Result<(), WalV7ReservationError> {
+    if release_reservation_charge(ledger, id, charge)? {
+        ledger.source_spool_changed.notify_all();
+        ledger.async_source_spool_changed.notify_waiters();
+    }
+    Ok(())
+}
+
+fn release_reservation_charge(
+    ledger: &WalV7ResourceLedgerInner,
+    id: u64,
+    charge: WalV7ResourceCharge,
+) -> Result<bool, WalV7ReservationError> {
     let (_ledger_lock_timer, mut state) =
         mutex_diagnostics::lock(&ledger.state, MutexLockKind::ResourceLedger);
     let issued_charge = state
@@ -2060,13 +2098,7 @@ fn release_reservation(
     if source_spool_released {
         state.source_spool_generation = state.source_spool_generation.wrapping_add(1);
     }
-    drop(state);
-    if source_spool_released {
-        ledger.source_spool_changed.notify_all();
-        ledger.async_source_spool_changed.notify_waiters();
-    }
-
-    Ok(())
+    Ok(source_spool_released)
 }
 
 #[cfg(test)]
@@ -2364,7 +2396,12 @@ mod tests {
         let successor = ledger.reserve(charge(8192, 8192, 0, 0, 8)).unwrap();
         assert_eq!(ledger.snapshot(), charge(8192, 12288, 0, 128, 16));
         drop(successor);
+        let generation = ledger.source_spool_generation();
+        let mut waiter = std::pin::pin!(ledger.inner.async_source_spool_changed.notified());
+        assert!(!waiter.as_mut().enable());
         owner.retire_after_durable_cleanup().unwrap();
+        assert!(ledger.source_spool_generation() != generation);
+        assert!(waiter.as_mut().enable());
         assert_eq!(ledger.snapshot(), charge(0, 0, 0, 128, 0));
         // Independent queued scratch must not consume a reclaimed image's
         // index budget and reject a batch in its writable successor.
@@ -2820,10 +2857,10 @@ mod tests {
             mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwner);
         let ledger_acq_before1 =
             mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ResourceLedger);
-        let counts1 = WalV7OwnedBatchReservation::retire_durable_batch(
+        let (counts1, result) = WalV7OwnedBatchReservation::retire_durable_batch(
             batch1.into_iter().enumerate().map(|(idx, r)| (r, idx > 0)),
-        )
-        .unwrap();
+        );
+        result.unwrap();
         assert_eq!(
             mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwner)
                 - owner_acq_before1,
@@ -2876,9 +2913,9 @@ mod tests {
         u3.mark_admitted();
         let before2 = ledger.snapshot();
         let work_gen_before2 = ledger.inner.state.lock().source_spool_work_generation;
-        let counts2 =
-            WalV7OwnedBatchReservation::retire_durable_batch([(u1, false), (p2, true), (u3, true)])
-                .unwrap();
+        let (counts2, result) =
+            WalV7OwnedBatchReservation::retire_durable_batch([(u1, false), (p2, true), (u3, true)]);
+        result.unwrap();
         assert_eq!(
             counts2,
             WalV7DurableBatchRetirementCounts {
@@ -2911,13 +2948,13 @@ mod tests {
         let mut a3 = owner3.reserve_batch(4096).unwrap();
         a3.mark_admitted();
         let before3 = ledger.snapshot();
-        let err = WalV7OwnedBatchReservation::retire_durable_batch([
+        let (counts, result) = WalV7OwnedBatchReservation::retire_durable_batch([
             (a1, false),
             (unadmitted, true),
             (a3, true),
-        ])
-        .unwrap_err();
-        assert_eq!(err, WalV7ReservationError::ReservationMismatch);
+        ]);
+        assert_eq!(result, Err(WalV7ReservationError::ReservationMismatch));
+        assert_eq!(counts.consolidated_fast_path, 2);
         let after3 = ledger.snapshot();
         assert_eq!(after3.buffer_memory_bytes, 0);
         // unadmitted rolled back its full logical charge (2 data + 1 frontier = 3 frames)
@@ -2941,10 +2978,10 @@ mod tests {
         owner4.state.lock().retired = true;
         let owner_acq_before4 =
             mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwner);
-        let counts4 = WalV7OwnedBatchReservation::retire_durable_batch(
+        let (counts4, result) = WalV7OwnedBatchReservation::retire_durable_batch(
             batch4.into_iter().enumerate().map(|(idx, r)| (r, idx > 0)),
-        )
-        .unwrap();
+        );
+        result.unwrap();
         assert_eq!(
             mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwner)
                 - owner_acq_before4,
@@ -2990,10 +3027,10 @@ mod tests {
         r3.mark_admitted();
 
         let before = ledger.snapshot();
-        let err =
-            WalV7OwnedBatchReservation::retire_durable_batch([(r1, false), (r2, true), (r3, true)])
-                .unwrap_err();
-        assert_eq!(err, WalV7ReservationError::AccountingUnderflow);
+        let (counts, result) =
+            WalV7OwnedBatchReservation::retire_durable_batch([(r1, false), (r2, true), (r3, true)]);
+        assert_eq!(result, Err(WalV7ReservationError::AccountingUnderflow));
+        assert_eq!(counts.consolidated_fast_path, 2);
 
         let after = ledger.snapshot();
         assert_eq!(
@@ -3044,9 +3081,9 @@ mod tests {
 
         let before = ledger.snapshot();
         let work_gen_before = ledger.inner.state.lock().source_spool_work_generation;
-        let counts =
-            WalV7OwnedBatchReservation::retire_durable_batch([(a1, false), (b1, true), (a2, true)])
-                .unwrap();
+        let (counts, result) =
+            WalV7OwnedBatchReservation::retire_durable_batch([(a1, false), (b1, true), (a2, true)]);
+        result.unwrap();
         assert_eq!(
             counts,
             WalV7DurableBatchRetirementCounts {

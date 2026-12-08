@@ -15588,13 +15588,12 @@ impl WalV8ParallelWriter {
 
         #[cfg(feature = "bench")]
         let finish_started = sample.then(digest::thread_cpu_time_ns);
-        let counts = WalV7OwnedBatchReservation::retire_durable_batch(
+        let (counts, result) = WalV7OwnedBatchReservation::retire_durable_batch(
             extracted
                 .into_iter()
                 .enumerate()
                 .map(|(index, reservation)| (reservation, index > 0)),
-        )
-        .context("retire durable v8 batch resources")?;
+        );
         #[cfg(feature = "bench")]
         let finish_cpu_ns = finish_started
             .map(|t| digest::thread_cpu_time_ns().saturating_sub(t))
@@ -15611,6 +15610,7 @@ impl WalV8ParallelWriter {
         }
         #[cfg(not(feature = "bench"))]
         let _ = counts;
+        result.context("retire durable v8 batch resources")?;
 
         #[allow(unused_mut)]
         let mut observation = WalV8RetirementObservation::default();
@@ -28882,7 +28882,14 @@ mod tests {
                 .replace(unadmitted);
             drop(replaced);
 
+            #[cfg(feature = "bench")]
+            let profile = Arc::new(crate::mem_table::WriteProfile::default());
+            #[cfg(feature = "bench")]
+            writer.set_write_profile(Arc::clone(&profile))?;
+
             assert!(writer.retire_frontier_resources(t1, t3 + 1, false).is_err());
+            #[cfg(feature = "bench")]
+            assert_eq!(profile.snapshot().retire_durable_fast_path_count, 2);
             assert_eq!(
                 owner.image_owner().snapshot().buffer_memory_bytes,
                 before.buffer_memory_bytes
