@@ -662,7 +662,7 @@ impl WalV7ReservationOwner {
         let (_owner_lock_timer, mut state) =
             mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwner);
         state.retired = true;
-        release_retired_reservations(&self.ledger, &mut state);
+        release_retired_reservations(&mut state);
 
         Ok(())
     }
@@ -716,7 +716,7 @@ impl WalV7ReservationOwner {
             .checked_sub(1)
             .map(|active_batch_operations| state.active_batch_operations = active_batch_operations)
             .ok_or(WalV7ReservationError::AccountingUnderflow);
-        release_retired_reservations(&self.ledger, &mut state);
+        release_retired_reservations(&mut state);
         drop(state);
         self.ledger.notify_source_spool_work_finished();
 
@@ -742,7 +742,7 @@ impl WalV7ReservationOwner {
             .checked_sub(operation_count)
             .map(|active_batch_operations| state.active_batch_operations = active_batch_operations)
             .ok_or(WalV7ReservationError::AccountingUnderflow);
-        release_retired_reservations(&self.ledger, &mut state);
+        release_retired_reservations(&mut state);
         drop(state);
         self.ledger.notify_source_spool_waiters();
 
@@ -1055,7 +1055,7 @@ impl Drop for WalV7OwnedPreparationReservation {
         } else {
             debug_assert!(false, "v7 preparation-operation accounting underflow");
         }
-        release_retired_reservations(&self.owner.ledger, &mut state);
+        release_retired_reservations(&mut state);
         drop(state);
         self.owner.ledger.notify_source_spool_work_finished();
     }
@@ -1073,18 +1073,14 @@ impl WalV7OwnedPreparationReservation {
     }
 }
 
-fn release_retired_reservations(
-    ledger: &WalV7ResourceLedger,
-    state: &mut WalV7ReservationOwnerState,
-) {
+fn release_retired_reservations(state: &mut WalV7ReservationOwnerState) {
     if state.retired && state.active_batch_operations == 0 {
         // Batch I/O may still use the image's buffers and reservations.
         // Preparers own separate tokens; keeping those tokens alive must not
         // retain a durably reclaimed image's spool or seal-index quota.
-        let mut reservations = std::mem::take(&mut state.reservations);
-        // Release all retained reservations under one ledger lock before
-        // dropping the map so drop() does not take per-reservation locks.
-        ledger.release_batch(&mut reservations);
+        let reservations = std::mem::take(&mut state.reservations);
+        // Release under the owner lock so another idempotent retirement cannot
+        // return before the ledger charges have actually been dropped.
         drop(reservations);
     }
 }
@@ -1571,37 +1567,6 @@ fn finish_durable_batch_entry(
 }
 
 impl WalV7ResourceLedger {
-    /// Release a batch of reservations under one ledger lock.
-    fn release_batch(&self, reservations: &mut AHashMap<u64, WalV7Reservation>) {
-        if reservations.is_empty() {
-            return;
-        }
-        let (_ledger_lock_timer, mut state) =
-            mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedger);
-        let mut any_spool_released = false;
-        for reservation in reservations.values_mut() {
-            if !reservation.active || !Arc::ptr_eq(&reservation.ledger, &self.inner) {
-                continue;
-            }
-            if state.reservations.remove(&reservation.id).is_some()
-                && let Some(next) = state.charged.checked_sub(reservation.charge)
-            {
-                state.charged = next;
-            }
-            if reservation.charge.source_spool_bytes > 0 {
-                any_spool_released = true;
-            }
-            reservation.active = false;
-        }
-        if any_spool_released {
-            state.source_spool_generation = state.source_spool_generation.wrapping_add(1);
-        }
-        drop(state);
-        if any_spool_released {
-            self.notify_source_spool_waiters();
-        }
-    }
-
     /// Release a reservation only after its owner has canceled or retired it.
     pub(crate) fn release(
         &self,
@@ -2976,8 +2941,6 @@ mod tests {
         owner4.state.lock().retired = true;
         let owner_acq_before4 =
             mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwner);
-        let ledger_acq_before4 =
-            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ResourceLedger);
         let counts4 = WalV7OwnedBatchReservation::retire_durable_batch(
             batch4.into_iter().enumerate().map(|(idx, r)| (r, idx > 0)),
         )
@@ -2986,12 +2949,6 @@ mod tests {
             mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ReservationOwner)
                 - owner_acq_before4,
             1
-        );
-        assert_eq!(
-            mutex_diagnostics::test_thread_acquisition_count(MutexLockKind::ResourceLedger)
-                - ledger_acq_before4,
-            2,
-            "retired-owner batch retirement must take 1 ledger lock for finish + 1 for release_batch"
         );
         assert_eq!(counts4.consolidated_fast_path, 3);
         assert_eq!(owner4.state.lock().active_batch_operations, 0);
