@@ -15587,41 +15587,30 @@ impl WalV8ParallelWriter {
         let _before_retire_guard = on_before_retire();
 
         #[cfg(feature = "bench")]
-        let mut finish_cpu_ns = 0u64;
+        let finish_started = sample.then(digest::thread_cpu_time_ns);
+        let counts = WalV7OwnedBatchReservation::retire_durable_batch(
+            extracted
+                .into_iter()
+                .enumerate()
+                .map(|(index, reservation)| (reservation, index > 0)),
+        )
+        .context("retire durable v8 batch resources")?;
         #[cfg(feature = "bench")]
-        let (mut fast_path_count, mut pinned_fallback_count) = (0u64, 0u64);
-        for (index, reservation) in extracted.into_iter().enumerate() {
-            #[cfg(feature = "bench")]
-            let step_started = sample.then(digest::thread_cpu_time_ns);
-            let outcome = reservation
-                .retire_durable(index > 0)
-                .context("retire durable v8 batch resources")?;
-            #[cfg(feature = "bench")]
-            {
-                match outcome {
-                    crate::wal::v7::admission::WalV7DurableRetirementPath::ConsolidatedFastPath => {
-                        fast_path_count += 1;
-                    }
-                    crate::wal::v7::admission::WalV7DurableRetirementPath::PinnedFallback => {
-                        pinned_fallback_count += 1;
-                    }
-                }
-                finish_cpu_ns = finish_cpu_ns.saturating_add(
-                    step_started
-                        .map(|t| digest::thread_cpu_time_ns().saturating_sub(t))
-                        .unwrap_or_default(),
-                );
-            }
-            #[cfg(not(feature = "bench"))]
-            let _ = outcome;
-        }
+        let finish_cpu_ns = finish_started
+            .map(|t| digest::thread_cpu_time_ns().saturating_sub(t))
+            .unwrap_or_default();
         drop(_before_retire_guard);
         #[cfg(feature = "bench")]
-        if (fast_path_count > 0 || pinned_fallback_count > 0)
+        if (counts.consolidated_fast_path > 0 || counts.pinned_fallback > 0)
             && let Some(profile) = profile
         {
-            profile.record_wal_v8_retire_durable_counts(fast_path_count, pinned_fallback_count);
+            profile.record_wal_v8_retire_durable_counts(
+                counts.consolidated_fast_path,
+                counts.pinned_fallback,
+            );
         }
+        #[cfg(not(feature = "bench"))]
+        let _ = counts;
 
         #[allow(unused_mut)]
         let mut observation = WalV8RetirementObservation::default();
