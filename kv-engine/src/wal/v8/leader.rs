@@ -15500,14 +15500,14 @@ impl WalV8ParallelWriter {
         )
     }
 
-    fn retire_frontier_resources_from_inner(
+    fn retire_frontier_resources_from_inner<G>(
         has_reservation_owner: bool,
         ticket_resources: &Mutex<BTreeMap<u64, WalV8TicketResources>>,
         first_ticket: u64,
         ticket_end: u64,
         sample: bool,
         #[cfg(feature = "bench")] profile: Option<&crate::mem_table::WriteProfile>,
-        on_before_retire: impl FnOnce(),
+        on_before_retire: impl FnOnce() -> G,
     ) -> Result<WalV8RetirementObservation> {
         #[cfg(not(feature = "bench"))]
         let _ = sample;
@@ -15525,6 +15525,8 @@ impl WalV8ParallelWriter {
         if expected == 0 {
             return Ok(WalV8RetirementObservation::default());
         }
+        let mut extracted =
+            smallvec::SmallVec::<[WalV7OwnedBatchReservation; 16]>::with_capacity(expected);
         #[cfg(feature = "bench")]
         let lock_wait_started = sample.then(Instant::now);
         #[cfg(feature = "bench")]
@@ -15562,8 +15564,6 @@ impl WalV8ParallelWriter {
         );
         #[cfg(feature = "bench")]
         let remove_started = sample.then(digest::thread_cpu_time_ns);
-        let mut extracted =
-            smallvec::SmallVec::<[WalV7OwnedBatchReservation; 16]>::with_capacity(expected);
         for (_ticket, entry) in resources.range_mut(first_ticket..ticket_end) {
             let reservation = entry
                 .reservation
@@ -15584,7 +15584,7 @@ impl WalV8ParallelWriter {
             .map(|started| digest::thread_cpu_time_ns().saturating_sub(started))
             .unwrap_or_default();
         drop(resources);
-        on_before_retire();
+        let _before_retire_guard = on_before_retire();
 
         #[cfg(feature = "bench")]
         let mut finish_cpu_ns = 0u64;
@@ -15615,6 +15615,7 @@ impl WalV8ParallelWriter {
             #[cfg(not(feature = "bench"))]
             let _ = outcome;
         }
+        drop(_before_retire_guard);
         #[cfg(feature = "bench")]
         if (fast_path_count > 0 || pinned_fallback_count > 0)
             && let Some(profile) = profile
@@ -28471,7 +28472,7 @@ mod tests {
         let path = dir.path().join("off-lock-reservation-retire.wal");
         let installed = install_empty(&path, header())?;
         let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
-        let (leader, _owner) = open_accounted_writer(
+        let (leader, owner) = open_accounted_writer(
             &path,
             &installed,
             256 * 1024,
@@ -28488,6 +28489,7 @@ mod tests {
             Err(error) => return Err(error),
         };
 
+        let before = owner.image_owner().snapshot();
         let mut tickets = Vec::with_capacity(3);
         for key_seed in [10_u64, 20, 30] {
             let b = batch(key_seed);
@@ -28554,9 +28556,16 @@ mod tests {
                         "guard must remain until retire_frontier_guards"
                     );
                 }
+                // Return the guard so `ticket_resources` stays locked across the
+                // entire `retire_durable` loop, proving retirement never reacquires it.
+                resources
             },
         )?;
         assert!(hook_ran);
+        assert_eq!(
+            owner.image_owner().snapshot().buffer_memory_bytes,
+            before.buffer_memory_bytes
+        );
         assert!(writer.retire_frontier_resources(t1, t3 + 1, false).is_err());
 
         Ok(())
