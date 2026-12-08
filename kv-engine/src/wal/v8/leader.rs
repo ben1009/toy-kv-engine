@@ -34558,6 +34558,207 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn worker_local_fast_path_concurrent_poison_still_wakes_async_waiter() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u4_3b1_fast_path_poison_wake.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        #[cfg(feature = "bench")]
+        {
+            requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+            requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+        }
+
+        let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
+            Ok(owner) => Arc::new(owner),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping worker_local fast-path poison wake test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let b0 = batch(1);
+        let p0 = owner.preflight_batch_with_write_class(
+            &b0,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j0 = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p0),
+            1,
+            b0.recorded_at,
+        )?;
+        let t0 = j0.assignment().segment_ticket;
+
+        let owner_wait = Arc::clone(&owner);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = thread::spawn(move || -> Result<()> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let res = rt.block_on(owner_wait.wait_durable_async(t0));
+            let _ = tx.send(res);
+            Ok(())
+        });
+
+        let wait_start = Instant::now();
+        while owner.registered_async_durability_waiters_for_test() < 1 {
+            ensure!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "async waiter did not register"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Exercise the empty atomic fast path, then concurrently poison from another thread.
+        owner.coordinator.wake_segment_driver_waiters();
+        let owner_poison = Arc::clone(&owner);
+        let poisoner = thread::spawn(move || {
+            owner_poison.coordinator.poison();
+        });
+        poisoner
+            .join()
+            .map_err(|_| anyhow::anyhow!("poisoner panicked"))?;
+
+        let wait_res = rx
+            .recv_timeout(Duration::from_secs(5))
+            .context("async waiter did not wake after fast-path return + concurrent poison")?;
+        assert!(wait_res.is_err());
+        waiter
+            .join()
+            .map_err(|_| anyhow::anyhow!("waiter thread panicked"))??;
+        drop(j0);
+        drop(owner);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_local_close_and_poison_race_wakes_all_async_waiters() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u4_3b1_close_poison_race.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        #[cfg(feature = "bench")]
+        {
+            requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+            requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+        }
+
+        let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
+            Ok(owner) => Arc::new(owner),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping worker_local close/poison race test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let b0 = batch(1);
+        let p0 = owner.preflight_batch_with_write_class(
+            &b0,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j0 = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p0),
+            1,
+            b0.recorded_at,
+        )?;
+        let t0 = j0.assignment().segment_ticket;
+
+        let b1 = batch(2);
+        let p1 = owner.preflight_batch_with_write_class(
+            &b1,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j1 = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p1),
+            2,
+            b1.recorded_at,
+        )?;
+        let t1 = j1.assignment().segment_ticket;
+
+        let owner_wait = Arc::clone(&owner);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = thread::spawn(move || -> Result<()> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let res = rt.block_on(async {
+                let owner_t0 = Arc::clone(&owner_wait);
+                let h0 = tokio::spawn(async move { owner_t0.wait_durable_async(t0).await });
+                let owner_t1 = Arc::clone(&owner_wait);
+                let h1 = tokio::spawn(async move { owner_t1.wait_durable_async(t1).await });
+                let r0 = h0
+                    .await
+                    .map_err(|e| anyhow::anyhow!("t0 task failed: {e}"))?;
+                let r1 = h1
+                    .await
+                    .map_err(|e| anyhow::anyhow!("t1 task failed: {e}"))?;
+                Ok::<_, anyhow::Error>((r0, r1))
+            })?;
+            let _ = tx.send(res);
+            Ok(())
+        });
+
+        let wait_start = Instant::now();
+        while owner.registered_async_durability_waiters_for_test() < 2 {
+            ensure!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "async waiters did not register"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let owner_close = Arc::clone(&owner);
+        let close_barrier = Arc::clone(&barrier);
+        let closer = thread::spawn(move || {
+            close_barrier.wait();
+            owner_close.close_segment_driver()
+        });
+        let owner_poison = Arc::clone(&owner);
+        let poison_barrier = Arc::clone(&barrier);
+        let poisoner = thread::spawn(move || {
+            poison_barrier.wait();
+            owner_poison.coordinator.poison();
+        });
+
+        let (r0, r1) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .context("async waiters did not exit promptly during close/poison race")?;
+        assert!(r0.is_err());
+        assert!(r1.is_err());
+
+        let close_res = closer
+            .join()
+            .map_err(|_| anyhow::anyhow!("closer panicked"))?;
+        assert!(close_res.is_err());
+        poisoner
+            .join()
+            .map_err(|_| anyhow::anyhow!("poisoner panicked"))?;
+        waiter
+            .join()
+            .map_err(|_| anyhow::anyhow!("waiter thread panicked"))??;
+        drop(j0);
+        drop(j1);
+        drop(owner);
+        Ok(())
+    }
+
     #[cfg(feature = "bench")]
     #[test]
     fn worker_local_sync_fdatasync_mode_advances_durability_and_records_diagnostics() -> Result<()>
