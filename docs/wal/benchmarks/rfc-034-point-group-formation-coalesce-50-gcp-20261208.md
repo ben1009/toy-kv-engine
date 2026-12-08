@@ -98,11 +98,12 @@ Higher is better for Throughput and Puts/Sync; lower is better for CPU/put, P50,
 
 Note that `Sync Interval` measures the average wall-clock interval between sync completions (`duration / sync_count`) rather than direct per-group coalescing wait time.
 
-1. **`10us` is the clear throughput and P50 optimum across both `Point w=8` and `Point w=16`**:
+1. **`10us` is the best among tested budgets for throughput and P50 across both `Point w=8` and `Point w=16`**:
    - On **`Point w=8`**, `10us` (`34,432.7 puts/s`) beats both `off` (`+4.22%`, `5/5` wins) and `100us` (`+7.22%`, `5/5` wins), while reducing `CPU/put` to `38.67 us` (`-3.16%` vs `off`, `-6.29%` vs `100us`, `5/5` wins) and `P50` to `0.192 ms` (`-10.47%` vs `off`, `-12.40%` vs `100us`, `5/5` wins). Its trade-off is higher `P99` (`0.796 ms`, `+6.91%` vs `off`, `+15.31%` vs `100us`).
    - On **`Point w=16`**, `10us` (`53,723.4 puts/s`) also beats both `off` (`+3.31%`, `5/5` wins) and `100us` (`+3.85%`, `5/5` wins), with `0.247 ms` `P50` (`-4.94%` vs `off`, `-4.21%` vs `100us`, `5/5` wins) and `-1.67%` `CPU/put` vs `100us` (`5/5` wins).
-2. **`25us` is the balanced runner-up**: `25us` delivers `+2.62%` (`5/5`) over `off` / `+5.46%` (`5/5`) over `100us` on `Point w=8` (`33,668.9 puts/s`) and `+1.74%` (`5/5`) over `off` / `+1.95%` (`5/5`) over `100us` on `Point w=16` (`53,297.1 puts/s`), with lower `Point w=8` `P99` than `10us` (`0.742 ms` vs `0.796 ms`), though `Point w=16` `P99.9` was higher (`1.741 ms` median, `+26.14%` vs `off`, `+24.41%` vs `100us`, `2/5` wins).
+   - Scope note: this 50-run sweep did not include a direct `Dynamic` arm or a full `Segment` A/B comparison, so it does not by itself authorize changing the production default.
+2. **`25us` trades lower `Point w=8` `P99` for lower throughput and higher `Point w=16` `P99.9`**: `25us` delivers `+2.62%` (`5/5`) over `off` / `+5.46%` (`5/5`) over `100us` on `Point w=8` (`33,668.9 puts/s`) and `+1.74%` (`5/5`) over `off` / `+1.95%` (`5/5`) over `100us` on `Point w=16` (`53,297.1 puts/s`), with lower `Point w=8` `P99` than `10us` (`0.742 ms` vs `0.796 ms`), but `Point w=16` `P99.9` was higher (`1.741 ms` median vs `1.469 ms` on `10us`; `+26.14%` vs `off`, `+24.41%` vs `100us`, `2/5` wins).
 3. **`50us` and `100us` over-wait on `Point w=8`**: Increasing the budget beyond `25us` sharply raises `Sync Interval` (`129.1 -> 175.2 -> 217.6 us`) and `CPU/put` (`39.41 -> 40.87 -> 41.25 us`) while cutting `Point w=8` throughput (`33,668.9 -> 31,930.0 -> 31,828.5 puts/s`), even as `Puts/Sync` rises (`4.36 -> 5.59 -> 6.93`).
 4. **Next steps**:
-   - **Adaptive Group Formation**: Replace the `100 us` / `400 us` step in `coalesce_budget_from_last_sync()` with an adaptive/short-budget policy anchored in the `10–25 us` sweet spot (and verify against `Segment` baseline).
-   - **U4.3b-2 Resource Retirement**: Proceed with batching `retire_frontier_resources_from()` as an independent slice.
+   - **140-run cross-workload universality validation (P0)**: Evaluate `Dynamic`, `10us`, `25us`, and `Segment` across `Point w=1, 8, 16, 32, 64`, `Async C32`, and `Batch16 w=16` (5 counterbalanced repetitions = 140 runs) before designing any adaptive algorithm or changing production defaults.
+   - **U4.3b-2 Resource Retirement**: Proceed as an independent slice after validating short-budget generality.
