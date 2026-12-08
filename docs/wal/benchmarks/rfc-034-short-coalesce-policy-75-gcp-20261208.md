@@ -105,21 +105,25 @@
 
 ### Split Medians (5 Repetitions)
 
-| Arm | Point Ops | Point Rate (ops/s) | Point P50 (ms) | Point P99 (ms) | Point P99.9 (ms) | Batch Entries | Batch Rate (entries/s) | Batch P50 (ms) | Batch P99 (ms) | Batch P99.9 (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Dynamic` | 20,390 | 18,131.0 | 0.368 | 1.168 | 1.900 | 79,610 | 70,790.1 | 0.374 | 1.200 | 1.926 |
-| `Short` | 21,150 | 18,954.5 | 0.361 | 1.260 | 2.002 | 78,850 | 70,563.4 | 0.374 | 1.274 | 1.993 |
-| `Segment` | 20,400 | 21,538.9 | 0.349 | 0.861 | 1.697 | 79,600 | 84,064.8 | 0.355 | 0.941 | 1.761 |
+| Arm | Point Ops | Point Rate (ops/s) | Point P50 (ms) | Point P95 (ms) | Point P99 (ms) | Point P99.9 (ms) | Batch Entries | Batch Rate (entries/s) | Batch P50 (ms) | Batch P95 (ms) | Batch P99 (ms) | Batch P99.9 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Dynamic` | 20,390 | 18,131.0 | 0.368 | 0.942 | 1.168 | 1.900 | 79,610 | 70,790.1 | 0.374 | 0.900 | 1.200 | 1.926 |
+| `Short` | 21,150 | 18,954.5 | 0.361 | 0.936 | 1.260 | 2.002 | 78,850 | 70,563.4 | 0.374 | 0.958 | 1.274 | 1.993 |
+| `Segment` | 20,400 | 21,538.9 | 0.349 | 0.627 | 0.861 | 1.697 | 79,600 | 84,064.8 | 0.355 | 0.688 | 0.941 | 1.761 |
 
 ### Split Paired Comparisons (`X vs Y`, Median % & `wins/5`)
 
-| Comparison | Point Rate | Point P50 | Point P99 | Point P99.9 | Batch Rate | Batch P50 | Batch P99 | Batch P99.9 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Short vs Dynamic` | **+3.50%** (4/5) | **-4.17%** (5/5) | +2.30% (1/5) | +5.36% (2/5) | -1.12% (2/5) | -2.57% (4/5)* | +2.67% (2/5) | -1.81% (3/5) |
-| `Short vs Segment` | -12.00% (0/5) | +2.05% (1/5) | +37.65% (0/5) | +60.41% (1/5) | -16.06% (0/5) | +5.32% (1/5) | +22.54% (0/5) | +16.95% (2/5) |
-| `Dynamic vs Segment` | -13.71% (0/5) | +7.15% (0/5) | +34.56% (0/5) | +18.87% (1/5) | -13.48% (0/5) | +7.20% (0/5) | +21.58% (0/5) | -6.25% (3/5) |
+| Comparison | Point Rate | Point P50 | Point P95 | Point P99 | Point P99.9 | Batch Rate | Batch P50 | Batch P95 | Batch P99 | Batch P99.9 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Short vs Dynamic` | **+3.50%** (4/5) | **-4.17%** (5/5) | -0.64% (3/5) | +2.30% (1/5) | +5.36% (2/5) | -1.12% (2/5) | -2.57% (4/5)* | +4.08% (2/5) | +2.67% (2/5) | -1.81% (3/5) |
+| `Short vs Segment` | -12.00% (0/5) | +2.05% (1/5) | +35.59% (0/5) | +37.65% (0/5) | +60.41% (1/5) | -16.06% (0/5) | +5.32% (1/5) | +35.01% (0/5) | +22.54% (0/5) | +16.95% (2/5) |
+| `Dynamic vs Segment` | -13.71% (0/5) | +7.15% (0/5) | +35.56% (0/5) | +34.56% (0/5) | +18.87% (1/5) | -13.48% (0/5) | +7.20% (0/5) | +29.71% (0/5) | +21.58% (0/5) | -6.25% (3/5) |
 
 *\*Precision note*: On repetition 1 of `Short vs Dynamic`, Batch P50 is `0.373533 ms` vs `0.374056 ms` (raw win `4/5`, both round to `0.374 ms` at 3 decimals so displayed comparison is `3/5` with 1 tie).
+
+**Methodology caveats**:
+1. **P99.9 sample size**: With `num=100,000` and `latency_sample_every=10`, Batch requests yield only `493–499` latency samples per run (Point yields `2,039–2,122`), so Batch P99.9 sits near the sample maximum and should not be treated as a stable tail-latency indicator.
+2. **Closed-loop shared quota**: Point and Batch threads contend on a single shared atomic counter for total entries (`num=100,000`), so the fixed `8:2` thread split models a closed-loop contending workload rather than a strictly fixed Point/Batch request ratio (actual Point vs Batch counts vary slightly across arms).
 
 ---
 
