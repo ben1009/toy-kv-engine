@@ -766,16 +766,26 @@ pub struct WalCpuAttributionObservation {
     pub commit_setup_cpu_ns: u64,
     pub admission_wall_ns: u64,
     pub admission_cpu_ns: u64,
+    /// Producer admission sub-stages below are populated only for sampled V8 Point admission
+    /// operations (`AdmissionSubstageScope`); they have a different denominator from
+    /// process-wide `alloc_diagnostics` and all-call-site `mutex_lock_diagnostics`.
+    /// Time spent reserving WAL resource ledger/owner quota.
     pub admit_reserve_resources_wall_ns: u64,
     pub admit_reserve_resources_cpu_ns: u64,
-    pub admit_buffer_alloc_wall_ns: u64,
-    pub admit_buffer_alloc_cpu_ns: u64,
-    pub admit_coordinator_lock_wall_ns: u64,
-    pub admit_coordinator_lock_cpu_ns: u64,
-    pub admit_extent_register_wall_ns: u64,
-    pub admit_extent_register_cpu_ns: u64,
-    pub admit_progress_ring_init_wall_ns: u64,
-    pub admit_progress_ring_init_cpu_ns: u64,
+    /// Time spent acquiring the preallocated or freshly allocated DATA buffer.
+    pub admit_data_buffer_acquire_wall_ns: u64,
+    pub admit_data_buffer_acquire_cpu_ns: u64,
+    /// Time spent entering coordinator state (including capacity wait/checks) through acquiring
+    /// the frontier allocator lock.
+    pub admit_coordinator_enter_and_alloc_lock_wall_ns: u64,
+    pub admit_coordinator_enter_and_alloc_lock_cpu_ns: u64,
+    /// Time spent inside the admission `register` callback (including extent preparation).
+    pub admit_register_callback_wall_ns: u64,
+    pub admit_register_callback_cpu_ns: u64,
+    /// Time spent initializing the progress ring, pushing `TicketState`, and signaling waiters.
+    pub admit_ticket_publish_and_signal_wall_ns: u64,
+    pub admit_ticket_publish_and_signal_cpu_ns: u64,
+    /// Time spent locking and updating `ticket_resources` when registration is not deferred.
     pub admit_ticket_resources_wall_ns: u64,
     pub admit_ticket_resources_cpu_ns: u64,
     pub frame_finish_wall_ns: u64,
@@ -862,14 +872,14 @@ impl Drop for WalCpuAttributionSample<'_> {
 pub(crate) struct AdmissionSubstageAttribution {
     pub reserve_resources_wall_ns: u64,
     pub reserve_resources_cpu_ns: u64,
-    pub buffer_alloc_wall_ns: u64,
-    pub buffer_alloc_cpu_ns: u64,
-    pub coordinator_lock_wall_ns: u64,
-    pub coordinator_lock_cpu_ns: u64,
-    pub extent_register_wall_ns: u64,
-    pub extent_register_cpu_ns: u64,
-    pub progress_ring_init_wall_ns: u64,
-    pub progress_ring_init_cpu_ns: u64,
+    pub data_buffer_acquire_wall_ns: u64,
+    pub data_buffer_acquire_cpu_ns: u64,
+    pub coordinator_enter_and_alloc_lock_wall_ns: u64,
+    pub coordinator_enter_and_alloc_lock_cpu_ns: u64,
+    pub register_callback_wall_ns: u64,
+    pub register_callback_cpu_ns: u64,
+    pub ticket_publish_and_signal_wall_ns: u64,
+    pub ticket_publish_and_signal_cpu_ns: u64,
     pub ticket_resources_wall_ns: u64,
     pub ticket_resources_cpu_ns: u64,
 }
@@ -878,10 +888,10 @@ pub(crate) struct AdmissionSubstageAttribution {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AdmissionSubstage {
     ReserveResources,
-    BufferAlloc,
-    CoordinatorLock,
-    ExtentRegister,
-    ProgressRingInit,
+    DataBufferAcquire,
+    CoordinatorEnterAndAllocLock,
+    RegisterCallback,
+    TicketPublishAndSignal,
     TicketResources,
 }
 
@@ -894,6 +904,7 @@ thread_local! {
 #[cfg(feature = "bench")]
 pub(crate) struct AdmissionSubstageScope {
     previous: Option<AdmissionSubstageAttribution>,
+    finished: bool,
 }
 
 #[cfg(feature = "bench")]
@@ -901,10 +912,14 @@ impl AdmissionSubstageScope {
     pub(crate) fn enter() -> Self {
         let previous =
             ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.replace(Some(Default::default())));
-        Self { previous }
+        Self {
+            previous,
+            finished: false,
+        }
     }
 
     pub(crate) fn finish(mut self) -> AdmissionSubstageAttribution {
+        self.finished = true;
         let previous = self.previous.take();
         ADMISSION_SUBSTAGE_ATTRIBUTION
             .with(|cell| cell.replace(previous))
@@ -915,11 +930,11 @@ impl AdmissionSubstageScope {
 #[cfg(feature = "bench")]
 impl Drop for AdmissionSubstageScope {
     fn drop(&mut self) {
-        if let Some(previous) = self.previous.take() {
-            ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.set(Some(previous)));
-        } else {
-            ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.set(None));
+        if self.finished {
+            return;
         }
+        let previous = self.previous.take();
+        ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.set(previous));
     }
 }
 
@@ -956,29 +971,33 @@ impl AdmissionSubstageTimer {
                         stats.reserve_resources_cpu_ns =
                             stats.reserve_resources_cpu_ns.saturating_add(cpu_ns);
                     }
-                    AdmissionSubstage::BufferAlloc => {
-                        stats.buffer_alloc_wall_ns =
-                            stats.buffer_alloc_wall_ns.saturating_add(wall_ns);
-                        stats.buffer_alloc_cpu_ns =
-                            stats.buffer_alloc_cpu_ns.saturating_add(cpu_ns);
+                    AdmissionSubstage::DataBufferAcquire => {
+                        stats.data_buffer_acquire_wall_ns =
+                            stats.data_buffer_acquire_wall_ns.saturating_add(wall_ns);
+                        stats.data_buffer_acquire_cpu_ns =
+                            stats.data_buffer_acquire_cpu_ns.saturating_add(cpu_ns);
                     }
-                    AdmissionSubstage::CoordinatorLock => {
-                        stats.coordinator_lock_wall_ns =
-                            stats.coordinator_lock_wall_ns.saturating_add(wall_ns);
-                        stats.coordinator_lock_cpu_ns =
-                            stats.coordinator_lock_cpu_ns.saturating_add(cpu_ns);
+                    AdmissionSubstage::CoordinatorEnterAndAllocLock => {
+                        stats.coordinator_enter_and_alloc_lock_wall_ns = stats
+                            .coordinator_enter_and_alloc_lock_wall_ns
+                            .saturating_add(wall_ns);
+                        stats.coordinator_enter_and_alloc_lock_cpu_ns = stats
+                            .coordinator_enter_and_alloc_lock_cpu_ns
+                            .saturating_add(cpu_ns);
                     }
-                    AdmissionSubstage::ExtentRegister => {
-                        stats.extent_register_wall_ns =
-                            stats.extent_register_wall_ns.saturating_add(wall_ns);
-                        stats.extent_register_cpu_ns =
-                            stats.extent_register_cpu_ns.saturating_add(cpu_ns);
+                    AdmissionSubstage::RegisterCallback => {
+                        stats.register_callback_wall_ns =
+                            stats.register_callback_wall_ns.saturating_add(wall_ns);
+                        stats.register_callback_cpu_ns =
+                            stats.register_callback_cpu_ns.saturating_add(cpu_ns);
                     }
-                    AdmissionSubstage::ProgressRingInit => {
-                        stats.progress_ring_init_wall_ns =
-                            stats.progress_ring_init_wall_ns.saturating_add(wall_ns);
-                        stats.progress_ring_init_cpu_ns =
-                            stats.progress_ring_init_cpu_ns.saturating_add(cpu_ns);
+                    AdmissionSubstage::TicketPublishAndSignal => {
+                        stats.ticket_publish_and_signal_wall_ns = stats
+                            .ticket_publish_and_signal_wall_ns
+                            .saturating_add(wall_ns);
+                        stats.ticket_publish_and_signal_cpu_ns = stats
+                            .ticket_publish_and_signal_cpu_ns
+                            .saturating_add(cpu_ns);
                     }
                     AdmissionSubstage::TicketResources => {
                         stats.ticket_resources_wall_ns =
@@ -6877,6 +6896,62 @@ mod tests {
         assert!(samples[0].completed);
         assert_eq!(samples[1].wal_version, 7);
         assert!(!samples[1].completed);
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn admission_substage_scope_restores_on_finish_early_drop_and_nesting() {
+        use super::{AdmissionSubstage, AdmissionSubstageScope, AdmissionSubstageTimer};
+
+        assert!(super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.get().is_none()));
+
+        // Normal finish restores None.
+        let scope = AdmissionSubstageScope::enter();
+        let t = AdmissionSubstageTimer::start(AdmissionSubstage::ReserveResources);
+        t.finish();
+        let _ = scope.finish();
+        assert!(super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.get().is_none()));
+
+        // Early drop without finish restores None.
+        {
+            let _early = AdmissionSubstageScope::enter();
+            assert!(super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.get().is_some()));
+        }
+        assert!(super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.get().is_none()));
+
+        // Nested scopes: both inner finish() and inner early drop preserve outer state.
+        let outer = AdmissionSubstageScope::enter();
+        super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| {
+            let mut stats = cell.get().expect("outer scope active");
+            stats.reserve_resources_wall_ns = 123;
+            cell.set(Some(stats));
+        });
+
+        let inner = AdmissionSubstageScope::enter();
+        super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| {
+            let mut stats = cell.get().expect("inner scope active");
+            stats.data_buffer_acquire_wall_ns = 456;
+            cell.set(Some(stats));
+        });
+        let inner_stats = inner.finish();
+        assert_eq!(inner_stats.data_buffer_acquire_wall_ns, 456);
+        assert_eq!(inner_stats.reserve_resources_wall_ns, 0);
+
+        {
+            let _inner_early = AdmissionSubstageScope::enter();
+            assert_eq!(
+                super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell
+                    .get()
+                    .expect("inner early active")
+                    .reserve_resources_wall_ns),
+                0
+            );
+        }
+
+        let outer_stats = outer.finish();
+        assert_eq!(outer_stats.reserve_resources_wall_ns, 123);
+        assert_eq!(outer_stats.data_buffer_acquire_wall_ns, 0);
+        assert!(super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.get().is_none()));
     }
 
     #[cfg(target_os = "linux")]

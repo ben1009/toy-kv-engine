@@ -14022,7 +14022,7 @@ impl WalV8ParallelWriter {
         reserve_timer.finish();
         #[cfg(feature = "bench")]
         let alloc_timer = crate::mem_table::AdmissionSubstageTimer::start(
-            crate::mem_table::AdmissionSubstage::BufferAlloc,
+            crate::mem_table::AdmissionSubstage::DataBufferAcquire,
         );
         let data_buffer = preallocated_buffer
             .map(WalV8PointBufferPreallocation::into_data_buffer)
@@ -15614,6 +15614,7 @@ impl WalV8ParallelWriter {
             .map(|started| digest::thread_cpu_time_ns().saturating_sub(started))
             .unwrap_or_default();
         drop(resources);
+        drop(_ticket_resources_timer);
         let _before_retire_guard = on_before_retire();
 
         #[cfg(feature = "bench")]
@@ -15807,6 +15808,7 @@ impl WalV8ParallelWriter {
             .map(|started| digest::thread_cpu_time_ns().saturating_sub(started))
             .unwrap_or_default();
         drop(guards);
+        drop(_ticket_resources_timer);
 
         #[cfg(feature = "bench")]
         let finish_started = sample.then(digest::thread_cpu_time_ns);

@@ -18,6 +18,11 @@ mod alloc_diagnostics {
         alloc_sampled_count: AtomicU64,
         alloc_sampled_cpu_ns: AtomicU64,
         alloc_sampled_wall_ns: AtomicU64,
+        alloc_zeroed_count: AtomicU64,
+        alloc_zeroed_bytes: AtomicU64,
+        alloc_zeroed_sampled_count: AtomicU64,
+        alloc_zeroed_sampled_cpu_ns: AtomicU64,
+        alloc_zeroed_sampled_wall_ns: AtomicU64,
         dealloc_count: AtomicU64,
         dealloc_bytes: AtomicU64,
         dealloc_sampled_count: AtomicU64,
@@ -38,6 +43,11 @@ mod alloc_diagnostics {
                 alloc_sampled_count: AtomicU64::new(0),
                 alloc_sampled_cpu_ns: AtomicU64::new(0),
                 alloc_sampled_wall_ns: AtomicU64::new(0),
+                alloc_zeroed_count: AtomicU64::new(0),
+                alloc_zeroed_bytes: AtomicU64::new(0),
+                alloc_zeroed_sampled_count: AtomicU64::new(0),
+                alloc_zeroed_sampled_cpu_ns: AtomicU64::new(0),
+                alloc_zeroed_sampled_wall_ns: AtomicU64::new(0),
                 dealloc_count: AtomicU64::new(0),
                 dealloc_bytes: AtomicU64::new(0),
                 dealloc_sampled_count: AtomicU64::new(0),
@@ -57,6 +67,12 @@ mod alloc_diagnostics {
             self.alloc_sampled_count.store(0, Ordering::Relaxed);
             self.alloc_sampled_cpu_ns.store(0, Ordering::Relaxed);
             self.alloc_sampled_wall_ns.store(0, Ordering::Relaxed);
+            self.alloc_zeroed_count.store(0, Ordering::Relaxed);
+            self.alloc_zeroed_bytes.store(0, Ordering::Relaxed);
+            self.alloc_zeroed_sampled_count.store(0, Ordering::Relaxed);
+            self.alloc_zeroed_sampled_cpu_ns.store(0, Ordering::Relaxed);
+            self.alloc_zeroed_sampled_wall_ns
+                .store(0, Ordering::Relaxed);
             self.dealloc_count.store(0, Ordering::Relaxed);
             self.dealloc_bytes.store(0, Ordering::Relaxed);
             self.dealloc_sampled_count.store(0, Ordering::Relaxed);
@@ -160,6 +176,44 @@ mod alloc_diagnostics {
         }
 
         #[inline]
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let sample_every = ALLOC_SAMPLE_EVERY.load(Ordering::Relaxed);
+            if sample_every == 0 {
+                // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` contract; delegated to
+                // `System`.
+                return unsafe { System.alloc_zeroed(layout) };
+            }
+            let shard = self.shard();
+            let seq = shard.alloc_zeroed_count.fetch_add(1, Ordering::Relaxed) + 1;
+            shard
+                .alloc_zeroed_bytes
+                .fetch_add(layout.size() as u64, Ordering::Relaxed);
+            if seq.is_multiple_of(sample_every) {
+                let wall_started = Instant::now();
+                let cpu_started = thread_cpu_time_ns();
+                // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` contract; delegated to
+                // `System`.
+                let ptr = unsafe { System.alloc_zeroed(layout) };
+                let wall_ns = wall_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                let cpu_ns = thread_cpu_time_ns().saturating_sub(cpu_started);
+                shard
+                    .alloc_zeroed_sampled_count
+                    .fetch_add(1, Ordering::Relaxed);
+                shard
+                    .alloc_zeroed_sampled_wall_ns
+                    .fetch_add(wall_ns, Ordering::Relaxed);
+                shard
+                    .alloc_zeroed_sampled_cpu_ns
+                    .fetch_add(cpu_ns, Ordering::Relaxed);
+                ptr
+            } else {
+                // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` contract; delegated to
+                // `System`.
+                unsafe { System.alloc_zeroed(layout) }
+            }
+        }
+
+        #[inline]
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             let sample_every = ALLOC_SAMPLE_EVERY.load(Ordering::Relaxed);
             if sample_every == 0 {
@@ -249,6 +303,8 @@ mod alloc_diagnostics {
         };
         let mut alloc_sampled_wall_ns = 0u64;
         let mut alloc_sampled_cpu_ns = 0u64;
+        let mut alloc_zeroed_sampled_wall_ns = 0u64;
+        let mut alloc_zeroed_sampled_cpu_ns = 0u64;
         let mut dealloc_sampled_wall_ns = 0u64;
         let mut dealloc_sampled_cpu_ns = 0u64;
         let mut realloc_sampled_wall_ns = 0u64;
@@ -267,6 +323,20 @@ mod alloc_diagnostics {
                 .saturating_add(shard.alloc_sampled_wall_ns.load(Ordering::Relaxed));
             alloc_sampled_cpu_ns = alloc_sampled_cpu_ns
                 .saturating_add(shard.alloc_sampled_cpu_ns.load(Ordering::Relaxed));
+
+            s.alloc_zeroed_count = s
+                .alloc_zeroed_count
+                .saturating_add(shard.alloc_zeroed_count.load(Ordering::Relaxed));
+            s.alloc_zeroed_bytes = s
+                .alloc_zeroed_bytes
+                .saturating_add(shard.alloc_zeroed_bytes.load(Ordering::Relaxed));
+            s.sampled_alloc_zeroed_count = s
+                .sampled_alloc_zeroed_count
+                .saturating_add(shard.alloc_zeroed_sampled_count.load(Ordering::Relaxed));
+            alloc_zeroed_sampled_wall_ns = alloc_zeroed_sampled_wall_ns
+                .saturating_add(shard.alloc_zeroed_sampled_wall_ns.load(Ordering::Relaxed));
+            alloc_zeroed_sampled_cpu_ns = alloc_zeroed_sampled_cpu_ns
+                .saturating_add(shard.alloc_zeroed_sampled_cpu_ns.load(Ordering::Relaxed));
 
             s.dealloc_count = s
                 .dealloc_count
@@ -308,6 +378,16 @@ mod alloc_diagnostics {
             scale(alloc_sampled_wall_ns, s.alloc_count, s.sampled_alloc_count);
         s.estimated_alloc_cpu_ns =
             scale(alloc_sampled_cpu_ns, s.alloc_count, s.sampled_alloc_count);
+        s.estimated_alloc_zeroed_wall_ns = scale(
+            alloc_zeroed_sampled_wall_ns,
+            s.alloc_zeroed_count,
+            s.sampled_alloc_zeroed_count,
+        );
+        s.estimated_alloc_zeroed_cpu_ns = scale(
+            alloc_zeroed_sampled_cpu_ns,
+            s.alloc_zeroed_count,
+            s.sampled_alloc_zeroed_count,
+        );
         s.estimated_dealloc_wall_ns = scale(
             dealloc_sampled_wall_ns,
             s.dealloc_count,
@@ -1468,6 +1548,11 @@ struct AllocDiagnosticsSnapshot {
     sampled_alloc_count: u64,
     estimated_alloc_wall_ns: u64,
     estimated_alloc_cpu_ns: u64,
+    alloc_zeroed_count: u64,
+    alloc_zeroed_bytes: u64,
+    sampled_alloc_zeroed_count: u64,
+    estimated_alloc_zeroed_wall_ns: u64,
+    estimated_alloc_zeroed_cpu_ns: u64,
     dealloc_count: u64,
     dealloc_bytes: u64,
     sampled_dealloc_count: u64,

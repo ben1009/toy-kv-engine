@@ -1765,15 +1765,24 @@ impl LsmMvccInner {
                 let sub = scope.finish();
                 sample.observation.admit_reserve_resources_wall_ns = sub.reserve_resources_wall_ns;
                 sample.observation.admit_reserve_resources_cpu_ns = sub.reserve_resources_cpu_ns;
-                sample.observation.admit_buffer_alloc_wall_ns = sub.buffer_alloc_wall_ns;
-                sample.observation.admit_buffer_alloc_cpu_ns = sub.buffer_alloc_cpu_ns;
-                sample.observation.admit_coordinator_lock_wall_ns = sub.coordinator_lock_wall_ns;
-                sample.observation.admit_coordinator_lock_cpu_ns = sub.coordinator_lock_cpu_ns;
-                sample.observation.admit_extent_register_wall_ns = sub.extent_register_wall_ns;
-                sample.observation.admit_extent_register_cpu_ns = sub.extent_register_cpu_ns;
-                sample.observation.admit_progress_ring_init_wall_ns =
-                    sub.progress_ring_init_wall_ns;
-                sample.observation.admit_progress_ring_init_cpu_ns = sub.progress_ring_init_cpu_ns;
+                sample.observation.admit_data_buffer_acquire_wall_ns =
+                    sub.data_buffer_acquire_wall_ns;
+                sample.observation.admit_data_buffer_acquire_cpu_ns =
+                    sub.data_buffer_acquire_cpu_ns;
+                sample
+                    .observation
+                    .admit_coordinator_enter_and_alloc_lock_wall_ns =
+                    sub.coordinator_enter_and_alloc_lock_wall_ns;
+                sample
+                    .observation
+                    .admit_coordinator_enter_and_alloc_lock_cpu_ns =
+                    sub.coordinator_enter_and_alloc_lock_cpu_ns;
+                sample.observation.admit_register_callback_wall_ns = sub.register_callback_wall_ns;
+                sample.observation.admit_register_callback_cpu_ns = sub.register_callback_cpu_ns;
+                sample.observation.admit_ticket_publish_and_signal_wall_ns =
+                    sub.ticket_publish_and_signal_wall_ns;
+                sample.observation.admit_ticket_publish_and_signal_cpu_ns =
+                    sub.ticket_publish_and_signal_cpu_ns;
                 sample.observation.admit_ticket_resources_wall_ns = sub.ticket_resources_wall_ns;
                 sample.observation.admit_ticket_resources_cpu_ns = sub.ticket_resources_cpu_ns;
             }

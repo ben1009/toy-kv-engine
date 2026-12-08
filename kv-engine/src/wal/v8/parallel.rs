@@ -4830,7 +4830,7 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
 
         #[cfg(feature = "bench")]
         let coord_lock_timer = crate::mem_table::AdmissionSubstageTimer::start(
-            crate::mem_table::AdmissionSubstage::CoordinatorLock,
+            crate::mem_table::AdmissionSubstage::CoordinatorEnterAndAllocLock,
         );
         let mut state = DurabilityStateGuard::new_with_timer(
             &self.inner,
@@ -4956,7 +4956,7 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             // cursors untouched.
             #[cfg(feature = "bench")]
             let extent_register_timer = crate::mem_table::AdmissionSubstageTimer::start(
-                crate::mem_table::AdmissionSubstage::ExtentRegister,
+                crate::mem_table::AdmissionSubstage::RegisterCallback,
             );
             register(assignment)?;
             #[cfg(feature = "bench")]
@@ -4981,7 +4981,7 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
 
         #[cfg(feature = "bench")]
         let ring_init_timer = crate::mem_table::AdmissionSubstageTimer::start(
-            crate::mem_table::AdmissionSubstage::ProgressRingInit,
+            crate::mem_table::AdmissionSubstage::TicketPublishAndSignal,
         );
         if let Some(progress_ring) = &self.inner.progress_ring
             && let Err(error) = progress_ring.initialize(assignment, &plan, reserved_bytes)
