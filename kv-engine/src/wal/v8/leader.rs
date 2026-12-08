@@ -285,7 +285,7 @@ pub(crate) struct WalV8ParallelWriter {
     #[cfg(test)]
     before_close_frontier_barrier: WalV8DriverTestHook,
     #[cfg(test)]
-    before_off_lock_resource_retire_hook: WalV8DriverTestHook,
+    before_off_lock_resource_retire_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
     after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
@@ -10703,6 +10703,8 @@ struct WalV8WorkerDurabilityHandler {
     #[cfg(test)]
     after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
+    before_off_lock_resource_retire_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
     on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
     data_completion_deferred_count: usize,
@@ -10766,12 +10768,20 @@ impl WalV8WorkerDurabilityHandler {
             after_publish_before_frontier_update_hook: config
                 .after_publish_before_frontier_update_hook,
             #[cfg(test)]
+            before_off_lock_resource_retire_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
             on_data_completion_deferred_hook: config.on_data_completion_deferred_hook,
             #[cfg(test)]
             data_completion_deferred_count: 0,
             #[cfg(test)]
             shadow_local,
         }
+    }
+
+    #[cfg(test)]
+    fn with_before_off_lock_resource_retire_hook(mut self, hook: Arc<WalV8DriverTestHook>) -> Self {
+        self.before_off_lock_resource_retire_hook = hook;
+        self
     }
 
     #[cfg(feature = "bench")]
@@ -10926,6 +10936,8 @@ impl WalV8WorkerDurabilityHandler {
         let frontier = Arc::clone(&self.frontier);
         #[cfg(test)]
         let after_publish_hook = Arc::clone(&self.after_publish_before_frontier_update_hook);
+        #[cfg(test)]
+        let before_off_lock_retire_hook = Arc::clone(&self.before_off_lock_resource_retire_hook);
         let sync_latency = self.fsync_started.take().map(|started| started.elapsed());
         if let Some(latency) = sync_latency {
             self.last_sync_latency = Some(latency);
@@ -10963,6 +10975,22 @@ impl WalV8WorkerDurabilityHandler {
             }
             #[cfg(feature = "bench")]
             let retire_res_started = publish_started.map(|_| Instant::now());
+            #[cfg(test)]
+            let _ = WalV8ParallelWriter::retire_frontier_resources_from_inner(
+                has_reservation_owner,
+                &ticket_resources,
+                cycle.first_ticket,
+                cycle.ticket_end,
+                false,
+                #[cfg(feature = "bench")]
+                None,
+                || {
+                    if let Some(hook) = before_off_lock_retire_hook.lock().take() {
+                        hook();
+                    }
+                },
+            )?;
+            #[cfg(not(test))]
             let _ = WalV8ParallelWriter::retire_frontier_resources_from(
                 has_reservation_owner,
                 &ticket_resources,
@@ -12629,6 +12657,9 @@ impl WalV8LeaderWriter {
         let after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook> =
             Arc::new(Mutex::new(None));
         #[cfg(test)]
+        let before_off_lock_resource_retire_hook: Arc<WalV8DriverTestHook> =
+            Arc::new(Mutex::new(None));
+        #[cfg(test)]
         let on_data_completion_deferred_hook: Arc<WalV8DriverTestHook> = Arc::new(Mutex::new(None));
         #[cfg(all(feature = "bench", test))]
         let worker_sync_fdatasync_fail_once = Arc::new(AtomicBool::new(false));
@@ -12678,6 +12709,9 @@ impl WalV8LeaderWriter {
                 let after_publish_hook_for_handler =
                     Arc::clone(&after_publish_before_frontier_update_hook);
                 #[cfg(test)]
+                let before_off_lock_retire_hook_for_handler =
+                    Arc::clone(&before_off_lock_resource_retire_hook);
+                #[cfg(test)]
                 let on_deferred_hook_for_handler = Arc::clone(&on_data_completion_deferred_hook);
                 #[cfg(all(feature = "bench", test))]
                 let sync_fdatasync_fail_once_for_handler =
@@ -12714,6 +12748,10 @@ impl WalV8LeaderWriter {
                                 #[cfg(test)]
                                 on_data_completion_deferred_hook: on_deferred_hook_for_handler,
                             });
+                        #[cfg(test)]
+                        let handler = handler.with_before_off_lock_resource_retire_hook(
+                            before_off_lock_retire_hook_for_handler,
+                        );
                         #[cfg(feature = "bench")]
                         let handler = handler
                             .with_worker_durability_state_mode(worker_durability_state_mode)
@@ -12768,7 +12806,7 @@ impl WalV8LeaderWriter {
             #[cfg(test)]
             before_close_frontier_barrier: Mutex::new(None),
             #[cfg(test)]
-            before_off_lock_resource_retire_hook: Mutex::new(None),
+            before_off_lock_resource_retire_hook,
             #[cfg(test)]
             after_publish_before_frontier_update_hook,
             #[cfg(test)]
@@ -28528,94 +28566,156 @@ mod tests {
     #[test]
     fn retire_frontier_resources_allows_concurrent_producer_registration_and_subsequent_sync()
     -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("concurrent-registration-retire.wal");
-        let installed = install_empty(&path, header())?;
-        let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
-        let (leader, owner) = open_accounted_writer(
-            &path,
-            &installed,
-            256 * 1024,
-            1024 * 1024,
-            FRAME_LEN_U64,
-            sync_file,
-        )?;
-        let writer = match leader.into_parallel_with_worker_file_and_config(
-            OpenOptions::new().read(true).write(true).open(&path)?,
-            WalV8RequestedConfig::candidate(),
-        ) {
-            Ok(writer) => Arc::new(writer),
-            Err(error) if is_io_uring_unavailable_error(&error) => return Ok(()),
-            Err(error) => return Err(error),
-        };
-
-        let before_admit = owner.image_owner().snapshot();
-        let mut first_eight = Vec::with_capacity(8);
-        for key_seed in 1_u64..=8 {
-            let b = batch(key_seed);
-            let p = writer.preflight_batch_with_write_class(
-                &b,
-                LIVE_WAL_V5_LIMITS,
-                WalV8WriteClass::Point,
+        for worker_durability_enabled in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join(if worker_durability_enabled {
+                "concurrent-registration-worker-local.wal"
+            } else {
+                "concurrent-registration-segment.wal"
+            });
+            let installed = install_empty(&path, header())?;
+            let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+            let (leader, owner) = open_accounted_writer(
+                &path,
+                &installed,
+                256 * 1024,
+                1024 * 1024,
+                FRAME_LEN_U64,
+                sync_file,
             )?;
-            let mut s = WalV8PointAdmissionScratch::new(p);
-            assert!(writer.try_preallocate_point_buffer(&mut s));
-            let j = writer.admit_prepared_point_batch(s, b.commit_ts, b.recorded_at)?;
-            first_eight.push(j.assignment().segment_ticket);
-            let _ = j.finish()?;
-        }
-
-        let entered_off_lock = Arc::new(std::sync::Barrier::new(2));
-        let registered_t9 = Arc::new(std::sync::Barrier::new(2));
-        let entered_for_hook = Arc::clone(&entered_off_lock);
-        let registered_for_hook = Arc::clone(&registered_t9);
-        *writer.before_off_lock_resource_retire_hook.lock() = Some(Box::new(move || {
-            entered_for_hook.wait();
-            registered_for_hook.wait();
-        }));
-
-        let producer_writer = Arc::clone(&writer);
-        let producer = std::thread::spawn(move || -> Result<u64> {
-            entered_off_lock.wait();
-            let b9 = batch(9);
-            let p9 = producer_writer.preflight_batch_with_write_class(
-                &b9,
-                LIVE_WAL_V5_LIMITS,
-                WalV8WriteClass::Point,
-            )?;
-            let mut s9 = WalV8PointAdmissionScratch::new(p9);
-            assert!(producer_writer.try_preallocate_point_buffer(&mut s9));
-            let j9 =
-                producer_writer.admit_prepared_point_batch(s9, b9.commit_ts, b9.recorded_at)?;
-            let t9 = j9.assignment().segment_ticket;
-            let _ = j9.finish()?;
-            registered_t9.wait();
-            Ok(t9)
-        });
-
-        writer.sync()?;
-        let t9 = producer.join().expect("producer thread panicked")?;
-
-        {
-            let resources = writer.ticket_resources.lock();
-            for ticket in first_eight {
-                assert!(
-                    !resources.contains_key(&ticket),
-                    "retired ticket {ticket} must be removed from ticket_resources"
-                );
+            let mut config = WalV8RequestedConfig::candidate();
+            config.worker_durability_enabled = worker_durability_enabled;
+            #[cfg(feature = "bench")]
+            if worker_durability_enabled {
+                config.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
             }
-            if let Some(t9_entry) = resources.get(&t9) {
-                assert!(t9_entry.reservation.is_some());
-                assert!(t9_entry.guard.is_some());
-            }
-        }
+            let writer = match leader.into_parallel_with_worker_file_and_config(
+                OpenOptions::new().read(true).write(true).open(&path)?,
+                config,
+            ) {
+                Ok(writer) => Arc::new(writer),
+                Err(error) if is_io_uring_unavailable_error(&error) => return Ok(()),
+                Err(error) => return Err(error),
+            };
 
-        writer.sync()?;
-        assert!(writer.ticket_resources.lock().is_empty());
-        assert_eq!(
-            owner.image_owner().snapshot().buffer_memory_bytes,
-            before_admit.buffer_memory_bytes
-        );
+            let before_admit = owner.image_owner().snapshot();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+            let (registered_tx, registered_rx) = std::sync::mpsc::channel::<u64>();
+            let hook_verified = Arc::new(AtomicBool::new(false));
+            let writer_for_hook = Arc::downgrade(&writer);
+            let hook_verified_for_hook = Arc::clone(&hook_verified);
+
+            let install_hook = || {
+                *writer.before_off_lock_resource_retire_hook.lock() = Some(Box::new(move || {
+                    entered_tx
+                        .send(())
+                        .expect("notify concurrent producer to admit");
+                    let t_concurrent = registered_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("concurrent producer failed to register ticket within timeout");
+                    let writer = writer_for_hook
+                        .upgrade()
+                        .expect("writer dropped during off-lock retire hook");
+                    {
+                        let resources = writer.ticket_resources.lock();
+                        let entry = resources
+                            .get(&t_concurrent)
+                            .expect("concurrent ticket must be registered in ticket_resources");
+                        assert!(
+                            entry.reservation.is_some(),
+                            "concurrent ticket reservation must remain intact before resume"
+                        );
+                        assert!(
+                            entry.guard.is_some(),
+                            "concurrent ticket guard must remain intact before resume"
+                        );
+                    }
+                    assert!(
+                        writer.coordinator.durable_ticket_end() <= t_concurrent,
+                        "concurrent ticket must not be durable before prior prefix resumes"
+                    );
+                    hook_verified_for_hook.store(true, Ordering::Release);
+                }));
+            };
+
+            let spawn_producer = || {
+                let producer_writer = Arc::clone(&writer);
+                std::thread::spawn(move || -> Result<u64> {
+                    entered_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|err| {
+                            anyhow::anyhow!("timed out waiting for off-lock hook: {err}")
+                        })?;
+                    let b9 = batch(9);
+                    let p9 = producer_writer.preflight_batch_with_write_class(
+                        &b9,
+                        LIVE_WAL_V5_LIMITS,
+                        WalV8WriteClass::Point,
+                    )?;
+                    let mut s9 = WalV8PointAdmissionScratch::new(p9);
+                    assert!(producer_writer.try_preallocate_point_buffer(&mut s9));
+                    let j9 = producer_writer.admit_prepared_point_batch(
+                        s9,
+                        b9.commit_ts,
+                        b9.recorded_at,
+                    )?;
+                    let t_concurrent = j9.assignment().segment_ticket;
+                    let _ = j9.finish()?;
+                    registered_tx.send(t_concurrent).map_err(|err| {
+                        anyhow::anyhow!("failed to notify hook of concurrent ticket: {err}")
+                    })?;
+                    Ok(t_concurrent)
+                })
+            };
+
+            let producer = if worker_durability_enabled {
+                install_hook();
+                let producer = spawn_producer();
+                for key_seed in 1_u64..=8 {
+                    let b = batch(key_seed);
+                    let p = writer.preflight_batch_with_write_class(
+                        &b,
+                        LIVE_WAL_V5_LIMITS,
+                        WalV8WriteClass::Point,
+                    )?;
+                    let mut s = WalV8PointAdmissionScratch::new(p);
+                    assert!(writer.try_preallocate_point_buffer(&mut s));
+                    let j = writer.admit_prepared_point_batch(s, b.commit_ts, b.recorded_at)?;
+                    let _ = j.finish()?;
+                }
+                producer
+            } else {
+                for key_seed in 1_u64..=8 {
+                    let b = batch(key_seed);
+                    let p = writer.preflight_batch_with_write_class(
+                        &b,
+                        LIVE_WAL_V5_LIMITS,
+                        WalV8WriteClass::Point,
+                    )?;
+                    let mut s = WalV8PointAdmissionScratch::new(p);
+                    assert!(writer.try_preallocate_point_buffer(&mut s));
+                    let j = writer.admit_prepared_point_batch(s, b.commit_ts, b.recorded_at)?;
+                    let _ = j.finish()?;
+                }
+                install_hook();
+                spawn_producer()
+            };
+
+            writer.sync()?;
+            let t_concurrent = producer.join().expect("producer thread panicked")?;
+            assert!(
+                hook_verified.load(Ordering::Acquire),
+                "off-lock retire hook must have verified concurrent registration"
+            );
+
+            writer.sync()?;
+            assert!(writer.ticket_resources.lock().is_empty());
+            assert!(writer.coordinator.durable_ticket_end() > t_concurrent);
+            assert_eq!(
+                owner.image_owner().snapshot().buffer_memory_bytes,
+                before_admit.buffer_memory_bytes
+            );
+        }
 
         Ok(())
     }
