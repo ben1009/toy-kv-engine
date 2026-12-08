@@ -1464,6 +1464,9 @@ pub(crate) enum WalV8WorkerCoalesceMode {
     #[default]
     Dynamic,
     Off,
+    Fixed10Us,
+    Fixed25Us,
+    Fixed50Us,
     Fixed100Us,
 }
 
@@ -1479,9 +1482,12 @@ impl WalV8WorkerCoalesceMode {
         match text {
             "dynamic" => Ok(Self::Dynamic),
             "off" => Ok(Self::Off),
+            "10us" => Ok(Self::Fixed10Us),
+            "25us" => Ok(Self::Fixed25Us),
+            "50us" => Ok(Self::Fixed50Us),
             "100us" => Ok(Self::Fixed100Us),
             other => anyhow::bail!(
-                "unsupported {WAL_V8_WORKER_COALESCE_ENV}={other:?}; expected dynamic, off, or 100us"
+                "unsupported {WAL_V8_WORKER_COALESCE_ENV}={other:?}; expected dynamic, off, 10us, 25us, 50us, or 100us"
             ),
         }
     }
@@ -1494,6 +1500,9 @@ impl WalV8WorkerCoalesceMode {
         match self {
             Self::Dynamic => coalesce_budget_from_last_sync(last_sync_latency),
             Self::Off => Duration::ZERO,
+            Self::Fixed10Us => Duration::from_micros(10),
+            Self::Fixed25Us => Duration::from_micros(25),
+            Self::Fixed50Us => Duration::from_micros(50),
             Self::Fixed100Us => Duration::from_micros(100),
         }
     }
@@ -1502,6 +1511,9 @@ impl WalV8WorkerCoalesceMode {
         match self {
             Self::Dynamic => "dynamic",
             Self::Off => "off",
+            Self::Fixed10Us => "10us",
+            Self::Fixed25Us => "25us",
+            Self::Fixed50Us => "50us",
             Self::Fixed100Us => "100us",
         }
     }
@@ -31682,11 +31694,26 @@ mod tests {
             WalV8WorkerCoalesceMode::Off
         );
         assert_eq!(
+            WalV8WorkerCoalesceMode::from_value(Some(std::ffi::OsStr::new("10us")))?,
+            WalV8WorkerCoalesceMode::Fixed10Us
+        );
+        assert_eq!(
+            WalV8WorkerCoalesceMode::from_value(Some(std::ffi::OsStr::new("25us")))?,
+            WalV8WorkerCoalesceMode::Fixed25Us
+        );
+        assert_eq!(
+            WalV8WorkerCoalesceMode::from_value(Some(std::ffi::OsStr::new("50us")))?,
+            WalV8WorkerCoalesceMode::Fixed50Us
+        );
+        assert_eq!(
             WalV8WorkerCoalesceMode::from_value(Some(std::ffi::OsStr::new("100us")))?,
             WalV8WorkerCoalesceMode::Fixed100Us
         );
         assert_eq!(WalV8WorkerCoalesceMode::Dynamic.as_str(), "dynamic");
         assert_eq!(WalV8WorkerCoalesceMode::Off.as_str(), "off");
+        assert_eq!(WalV8WorkerCoalesceMode::Fixed10Us.as_str(), "10us");
+        assert_eq!(WalV8WorkerCoalesceMode::Fixed25Us.as_str(), "25us");
+        assert_eq!(WalV8WorkerCoalesceMode::Fixed50Us.as_str(), "50us");
         assert_eq!(WalV8WorkerCoalesceMode::Fixed100Us.as_str(), "100us");
         assert!(WalV8WorkerCoalesceMode::from_value(Some(std::ffi::OsStr::new("200us"))).is_err());
         assert!(
@@ -31706,6 +31733,18 @@ mod tests {
             );
             assert_eq!(WalV8WorkerCoalesceMode::Off.budget(latency), Duration::ZERO);
             assert_eq!(
+                WalV8WorkerCoalesceMode::Fixed10Us.budget(latency),
+                Duration::from_micros(10)
+            );
+            assert_eq!(
+                WalV8WorkerCoalesceMode::Fixed25Us.budget(latency),
+                Duration::from_micros(25)
+            );
+            assert_eq!(
+                WalV8WorkerCoalesceMode::Fixed50Us.budget(latency),
+                Duration::from_micros(50)
+            );
+            assert_eq!(
                 WalV8WorkerCoalesceMode::Fixed100Us.budget(latency),
                 Duration::from_micros(100)
             );
@@ -31722,6 +31761,9 @@ mod tests {
                 Some(Duration::from_micros(200)),
                 None,
             ),
+            (WalV8WorkerCoalesceMode::Fixed10Us, None, Some(10)),
+            (WalV8WorkerCoalesceMode::Fixed25Us, None, Some(25)),
+            (WalV8WorkerCoalesceMode::Fixed50Us, None, Some(50)),
             (WalV8WorkerCoalesceMode::Fixed100Us, None, Some(100)),
             (
                 WalV8WorkerCoalesceMode::Dynamic,
