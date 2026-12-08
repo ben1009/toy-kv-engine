@@ -27,6 +27,7 @@ path = "src/bin/write-perf.rs"
 
 [features]
 bench = []
+bench-alloc = ["bench"]
 chaos-testing = ["fail/failpoints"]
 compaction-setsum = ["dep:setsum"]
 hotpath-profile = ["dep:hotpath", "hotpath/hotpath", "hotpath/threads"]

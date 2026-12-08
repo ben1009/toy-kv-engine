@@ -3,7 +3,7 @@
 mod wal_timeline;
 mod wrapper;
 
-#[cfg(feature = "bench")]
+#[cfg(feature = "bench-alloc")]
 mod alloc_diagnostics {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -874,7 +874,6 @@ struct HarnessConfig {
     wal_v8_durability_sample_every: Option<u64>,
     wal_cpu_attribution_sample_every: Option<u64>,
     mutex_lock_sample_every: Option<u64>,
-    #[cfg_attr(not(feature = "bench"), allow(dead_code))]
     alloc_sample_every: Option<u64>,
     mvcc_publication_sample_every: Option<u64>,
     commit_order_trace_limit: Option<u64>,
@@ -6217,6 +6216,7 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         kv_engine_wrapper::wal::mutex_diagnostics::configure(
             cfg.mutex_lock_sample_every.unwrap_or_default(),
         );
+        #[cfg(feature = "bench-alloc")]
         alloc_diagnostics::configure(cfg.alloc_sample_every.unwrap_or_default());
         engine.set_mvcc_publication_sample_every(cfg.mvcc_publication_sample_every)?;
         engine.set_commit_order_trace_limit(cfg.commit_order_trace_limit)?;
@@ -6429,9 +6429,9 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
     let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
     #[cfg(not(feature = "bench"))]
     let mutex_lock_diagnostics = None;
-    #[cfg(feature = "bench")]
+    #[cfg(feature = "bench-alloc")]
     let alloc_diagnostics = alloc_diagnostics::snapshot();
-    #[cfg(not(feature = "bench"))]
+    #[cfg(not(feature = "bench-alloc"))]
     let alloc_diagnostics = None;
     #[cfg(all(feature = "bench", target_os = "linux"))]
     if let Some(capture) = affinity_capture {
@@ -6542,6 +6542,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         kv_engine_wrapper::wal::mutex_diagnostics::configure(
             cfg.mutex_lock_sample_every.unwrap_or_default(),
         );
+        #[cfg(feature = "bench-alloc")]
         alloc_diagnostics::configure(cfg.alloc_sample_every.unwrap_or_default());
         engine.set_mvcc_publication_sample_every(cfg.mvcc_publication_sample_every)?;
         engine.set_commit_order_trace_limit(cfg.commit_order_trace_limit)?;
@@ -6636,9 +6637,9 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
     let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
     #[cfg(not(feature = "bench"))]
     let mutex_lock_diagnostics = None;
-    #[cfg(feature = "bench")]
+    #[cfg(feature = "bench-alloc")]
     let alloc_diagnostics = alloc_diagnostics::snapshot();
-    #[cfg(not(feature = "bench"))]
+    #[cfg(not(feature = "bench-alloc"))]
     let alloc_diagnostics = None;
 
     #[cfg(feature = "bench")]
@@ -6748,6 +6749,7 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
         kv_engine_wrapper::wal::mutex_diagnostics::configure(
             cfg.mutex_lock_sample_every.unwrap_or_default(),
         );
+        #[cfg(feature = "bench-alloc")]
         alloc_diagnostics::configure(cfg.alloc_sample_every.unwrap_or_default());
         engine.set_mvcc_publication_sample_every(cfg.mvcc_publication_sample_every)?;
         engine.set_commit_order_trace_limit(cfg.commit_order_trace_limit)?;
@@ -6876,9 +6878,9 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
     let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
     #[cfg(not(feature = "bench"))]
     let mutex_lock_diagnostics = None;
-    #[cfg(feature = "bench")]
+    #[cfg(feature = "bench-alloc")]
     let alloc_diagnostics = alloc_diagnostics::snapshot();
-    #[cfg(not(feature = "bench"))]
+    #[cfg(not(feature = "bench-alloc"))]
     let alloc_diagnostics = None;
     #[cfg(feature = "bench")]
     let timeline_output = timeline
@@ -7032,6 +7034,7 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
         kv_engine_wrapper::wal::mutex_diagnostics::configure(
             cfg.mutex_lock_sample_every.unwrap_or_default(),
         );
+        #[cfg(feature = "bench-alloc")]
         alloc_diagnostics::configure(cfg.alloc_sample_every.unwrap_or_default());
         engine.set_mvcc_publication_sample_every(cfg.mvcc_publication_sample_every)?;
         engine.set_commit_order_trace_limit(cfg.commit_order_trace_limit)?;
@@ -7183,9 +7186,9 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
     let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
     #[cfg(not(feature = "bench"))]
     let mutex_lock_diagnostics = None;
-    #[cfg(feature = "bench")]
+    #[cfg(feature = "bench-alloc")]
     let alloc_diagnostics = alloc_diagnostics::snapshot();
-    #[cfg(not(feature = "bench"))]
+    #[cfg(not(feature = "bench-alloc"))]
     let alloc_diagnostics = None;
     #[cfg(feature = "bench")]
     let timeline_output = timeline
@@ -12084,6 +12087,16 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
                 )
                 && cfg.wal_io_mode == WalIoModeArg::Parallel,
             "--mutex-lock-sample-every requires PITR V7/V8 Parallel I/O"
+        );
+    }
+    if let Some(sample_every) = cfg.alloc_sample_every {
+        anyhow::ensure!(
+            sample_every > 0,
+            "--alloc-sample-every must be greater than zero"
+        );
+        anyhow::ensure!(
+            cfg!(feature = "bench-alloc"),
+            "--alloc-sample-every requires building write-perf with --features bench-alloc"
         );
     }
     if let Some(sample_every) = cfg.mvcc_publication_sample_every {
