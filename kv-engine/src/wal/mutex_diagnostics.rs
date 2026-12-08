@@ -416,11 +416,27 @@ impl Drop for MutexLockTimer {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_THREAD_ACQUISITIONS: [std::cell::Cell<u64>; 5] =
+        const { [const { std::cell::Cell::new(0) }; 5] };
+}
+
+#[cfg(test)]
+pub(crate) fn test_thread_acquisition_count(kind: MutexLockKind) -> u64 {
+    TEST_THREAD_ACQUISITIONS.with(|counts| counts[kind as usize].get())
+}
+
 #[inline]
 pub(crate) fn lock<'a, T>(
     mutex: &'a Mutex<T>,
     kind: MutexLockKind,
 ) -> (MutexLockTimer, MutexGuard<'a, T>) {
+    #[cfg(test)]
+    TEST_THREAD_ACQUISITIONS.with(|counts| {
+        let cell = &counts[kind as usize];
+        cell.set(cell.get().saturating_add(1));
+    });
     #[cfg(feature = "bench")]
     {
         let registry = registry();
