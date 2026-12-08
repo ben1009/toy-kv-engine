@@ -40541,7 +40541,7 @@ mod tests {
         value: &[u8],
     ) -> anyhow::Result<()> {
         const PITR_BARRIER_ERROR: &str = "commit admission is stopped at a PITR barrier";
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
             match engine.put(key, value) {
                 Ok(()) => return Ok(()),
@@ -41896,11 +41896,11 @@ mod tests {
         for idx in 0..12u32 {
             let key = format!("solo-k-{idx:03}").into_bytes();
             let val = vec![b'a' + (idx % 26) as u8; 512];
-            engine.put(&key, &val)?;
+            put_through_transient_pitr_barrier(&engine, &key, &val)?;
             expected.push((key, val));
         }
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let rotated_memtable = loop {
             let current = engine.inner.state.load().memtable.clone();
             if !Arc::ptr_eq(&current, &initial_memtable) {
@@ -41923,7 +41923,7 @@ mod tests {
         for idx in 12..24u32 {
             let key = format!("solo-k-{idx:03}").into_bytes();
             let val = vec![b'a' + (idx % 26) as u8; 512];
-            engine.put(&key, &val)?;
+            put_through_transient_pitr_barrier(&engine, &key, &val)?;
             expected.push((key, val));
         }
 

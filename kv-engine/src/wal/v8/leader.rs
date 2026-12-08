@@ -15587,41 +15587,30 @@ impl WalV8ParallelWriter {
         let _before_retire_guard = on_before_retire();
 
         #[cfg(feature = "bench")]
-        let mut finish_cpu_ns = 0u64;
+        let finish_started = sample.then(digest::thread_cpu_time_ns);
+        let (counts, result) = WalV7OwnedBatchReservation::retire_durable_batch(
+            extracted
+                .into_iter()
+                .enumerate()
+                .map(|(index, reservation)| (reservation, index > 0)),
+        );
         #[cfg(feature = "bench")]
-        let (mut fast_path_count, mut pinned_fallback_count) = (0u64, 0u64);
-        for (index, reservation) in extracted.into_iter().enumerate() {
-            #[cfg(feature = "bench")]
-            let step_started = sample.then(digest::thread_cpu_time_ns);
-            let outcome = reservation
-                .retire_durable(index > 0)
-                .context("retire durable v8 batch resources")?;
-            #[cfg(feature = "bench")]
-            {
-                match outcome {
-                    crate::wal::v7::admission::WalV7DurableRetirementPath::ConsolidatedFastPath => {
-                        fast_path_count += 1;
-                    }
-                    crate::wal::v7::admission::WalV7DurableRetirementPath::PinnedFallback => {
-                        pinned_fallback_count += 1;
-                    }
-                }
-                finish_cpu_ns = finish_cpu_ns.saturating_add(
-                    step_started
-                        .map(|t| digest::thread_cpu_time_ns().saturating_sub(t))
-                        .unwrap_or_default(),
-                );
-            }
-            #[cfg(not(feature = "bench"))]
-            let _ = outcome;
-        }
+        let finish_cpu_ns = finish_started
+            .map(|t| digest::thread_cpu_time_ns().saturating_sub(t))
+            .unwrap_or_default();
         drop(_before_retire_guard);
         #[cfg(feature = "bench")]
-        if (fast_path_count > 0 || pinned_fallback_count > 0)
+        if (counts.consolidated_fast_path > 0 || counts.pinned_fallback > 0)
             && let Some(profile) = profile
         {
-            profile.record_wal_v8_retire_durable_counts(fast_path_count, pinned_fallback_count);
+            profile.record_wal_v8_retire_durable_counts(
+                counts.consolidated_fast_path,
+                counts.pinned_fallback,
+            );
         }
+        #[cfg(not(feature = "bench"))]
+        let _ = counts;
+        result.context("retire durable v8 batch resources")?;
 
         #[allow(unused_mut)]
         let mut observation = WalV8RetirementObservation::default();
@@ -27641,21 +27630,22 @@ mod tests {
         assert!(!snapshot4.has_outstanding_batch_tickets);
 
         let wait_calls = Arc::new(AtomicU64::new(0));
-        let injected = Arc::new(AtomicBool::new(false));
         let (trigger_tx, trigger_rx) = crossbeam_channel::bounded::<()>(1);
         let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+        let (second_wait_tx, second_wait_rx) = crossbeam_channel::bounded::<()>(1);
         let hook_batches: Vec<_> = (0..3).map(|i| batch(next_ts + i * 10)).collect();
         next_ts += 30;
         let hook_batch_write = batch(next_ts);
         writer4.io.set_progress_wait_hook(Arc::new({
             let wait_calls = Arc::clone(&wait_calls);
-            let injected = Arc::clone(&injected);
             move |event| {
                 if matches!(event, WalV8ProgressWaitTestEvent::BeforeWait) {
-                    wait_calls.fetch_add(1, Ordering::AcqRel);
-                    if !injected.swap(true, Ordering::AcqRel) {
+                    let call = wait_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                    if call == 1 {
                         let _ = trigger_tx.send(());
                         let _ = done_rx.recv_timeout(Duration::from_secs(5));
+                    } else if call == 2 {
+                        let _ = second_wait_tx.send(());
                     }
                 }
             }
@@ -27690,7 +27680,7 @@ mod tests {
                         hook_batch_write.recorded_at,
                     )?;
                     let _ = done_tx.send(());
-                    thread::sleep(Duration::from_millis(60));
+                    let _ = second_wait_rx.recv_timeout(Duration::from_secs(2));
                     let _ = batch_job.finish()?;
                 }
                 Ok(())
@@ -27698,7 +27688,7 @@ mod tests {
             let waited = writer4.io.coalesce_progress_ring(
                 &mut driver4,
                 &mut snapshot4,
-                Duration::from_millis(40),
+                Duration::from_secs(2),
                 false,
                 #[cfg(feature = "bench")]
                 None,
@@ -28893,7 +28883,14 @@ mod tests {
                 .replace(unadmitted);
             drop(replaced);
 
+            #[cfg(feature = "bench")]
+            let profile = Arc::new(crate::mem_table::WriteProfile::default());
+            #[cfg(feature = "bench")]
+            writer.set_write_profile(Arc::clone(&profile))?;
+
             assert!(writer.retire_frontier_resources(t1, t3 + 1, false).is_err());
+            #[cfg(feature = "bench")]
+            assert_eq!(profile.snapshot().retire_durable_fast_path_count, 2);
             assert_eq!(
                 owner.image_owner().snapshot().buffer_memory_bytes,
                 before.buffer_memory_bytes

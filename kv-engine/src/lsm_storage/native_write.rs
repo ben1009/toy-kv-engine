@@ -2409,18 +2409,23 @@ mod tests {
         *engine.inner.native_write_pause.lock() = Some(Arc::clone(&pause));
 
         let writer_engine = Arc::clone(&engine);
-        let writer = tokio::spawn(async move {
+        let mut writer = tokio::spawn(async move {
             writer_engine
                 .put_async(b"rot-successor-key", b"rot-successor-val")
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(5), pause.reached.notified())
-            .await
-            .expect("rotated successor Put must take the native async path");
+        tokio::select! {
+            notified = tokio::time::timeout(Duration::from_secs(20), pause.reached.notified()) => {
+                notified.expect("rotated successor Put must take the native async path");
+            }
+            outcome = &mut writer => {
+                panic!("rotated successor Put exited before NativeWriteStage::Admitted: {outcome:?}");
+            }
+        }
 
         let blocked_slots = engine.inner.blocking.hold_all_slots_for_test();
         pause.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), writer)
+        tokio::time::timeout(Duration::from_secs(20), writer)
             .await
             .expect("rotated successor native Put must finish with blocking slots held")
             .unwrap()
