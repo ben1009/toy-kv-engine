@@ -7,11 +7,11 @@ Follow-up to the [50-run Coalesce Budget Sweep GCP report](rfc-034-point-group-f
 - **Source commit (`main`, PR #663 merged)**: `ecb22817e869eb577668e98d957ea4a7eeb2d2e3` (`write-perf` SHA-256: `2b6251f5eb492f1e9f2587a20952451bbe64b9366d11c7066e8fc27d9fbd3571`, `--features bench`)
 - **Local raw archive**: `bench-results/gcp-wal-gf140-coalesce-20261208/gf140-coalesce-140.tar.gz` (105,528 bytes), SHA-256 `d69e5bba86bb557fef5019c7efde39b83b10d072f0c6b6f23d1870c5ddaf634a`. The transferred archive checksum passed `sha256sum -c` verification against `bench-results/gcp-wal-gf140-coalesce-20261208/gf140-coalesce-140.tar.gz.sha256`, and both the archive and checksum metadata are retained locally.
 - **GCP VM & Storage**: `c4-standard-16-lssd` (`us-central1-b`, 16 vCPUs, `Intel(R) Xeon(R) 6985P-C CPU @ 2.30GHz`), image `ubuntu-2404-noble-amd64-v20261205` (Ubuntu 24.04.5 LTS, kernel `7.0.0-1021-gcp`), `50 GB hyperdisk-balanced` boot disk, data volume on 2 x 375 GiB NVMe Local SSDs in RAID0 `/dev/md127` (512K chunk, `ext4`, `mount -o discard`).
-- **Observed I/O and coalescing metadata (all 140 runs)**: `wal_io_stable=true`, `data_o_direct=true`, `frontier_o_direct=true`, `sync_o_direct=false`, `worker_fsync_mode=io_uring`, `worker_critical_path_enabled=false`, `coalesce_ready_target=8`, `coalesce_target_policy=point_only`. Per-arm modes:
-  - `A`: `gf140_wl_dynamic` (`worker_local`, `worker_coalesce_mode=dynamic`)
-  - `B`: `gf140_wl_10us` (`worker_local`, `worker_coalesce_mode=10us`)
-  - `C`: `gf140_wl_25us` (`worker_local`, `worker_coalesce_mode=25us`)
-  - `D`: `gf140_segment` (`coordinator`, `worker_coalesce_mode=dynamic`)
+- **Observed I/O and coalescing metadata (all 140 runs)**: `wal_io_stable=true`, `data_o_direct=true`, `frontier_o_direct=true`, `sync_o_direct=false`, `worker_fsync_mode=io_uring`, `worker_critical_path_enabled=false`, `coalesce_ready_target=8`, `coalesce_target_policy=point_only`. Per-arm durability driver and coalescing modes (verified in `wal_io_start`):
+  - `A`: `gf140_wl_dynamic` (`worker_durability_enabled=true`, `dedicated_durability_driver_enabled=false`, `worker_durability_state_mode=worker_local`, `worker_coalesce_mode=dynamic`)
+  - `B`: `gf140_wl_10us` (`worker_durability_enabled=true`, `dedicated_durability_driver_enabled=false`, `worker_durability_state_mode=worker_local`, `worker_coalesce_mode=10us`)
+  - `C`: `gf140_wl_25us` (`worker_durability_enabled=true`, `dedicated_durability_driver_enabled=false`, `worker_durability_state_mode=worker_local`, `worker_coalesce_mode=25us`)
+  - `D`: `gf140_segment` (`dedicated_durability_driver_enabled=true`, `worker_durability_enabled=false`, `worker_durability_state_mode=coordinator`, `worker_coalesce_mode=dynamic`)
 
 ## 1. SSD qualification gate
 
@@ -190,14 +190,15 @@ Win counts (`wins/5`) use unrounded JSON float values; pairs where raw precision
 
 ## 6. Conclusions and next steps
 
-Note that `Sync Interval` measures the average wall-clock interval between sync completions (`duration / sync_count`) rather than direct per-group coalescing wait time.
+Note that `Sync Interval` measures the average wall-clock interval between sync completions (`duration / sync_count`) rather than direct per-group coalescing wait time, and larger `Puts/Sync` is not unconditionally better — it must be evaluated jointly with `Sync Interval` and tail latency (`P99` / `P99.9`).
 
 1. **`10us` generalizes across multi-writer Point workloads and closes or beats `Segment` on throughput and CPU/put**:
    - **`Point w=8`**: `10us` (`35,198.6 puts/s`) gains `+9.99%` (`5/5` wins) over `Dynamic` (`32,077.9 puts/s`) and reaches virtual parity with `Segment` (`35,333.2 puts/s`, `-0.08%`, `2/5` wins) while using `-18.39%` (`5/5`) less `CPU/put` and `-7.03%` (`5/5`) lower `P50`, with `+20.01%` (`0/5`) higher `P99` (`0.790` vs `0.642 ms`).
    - **`Point w=16`**: `10us` (`54,510.4 puts/s`) gains `+2.93%` (`5/5`) over `Dynamic` (`52,929.9 puts/s`), narrowing the gap to `Segment` (`55,813.1 puts/s`) from `-5.37%` (`Dyn vs Seg`) to `-2.28%` (`0/5`) with `-14.15%` (`5/5`) lower `CPU/put` and `+9.11%` (`0/5`) higher `P99`.
-   - **`Point w=32` & `Point w=64`**: `10us` beats `Segment` on throughput (`+0.84%`, `5/5` at `w=32`; `+2.14%`, `5/5` at `w=64`), `CPU/put` (`-11.85%` / `-11.15%`, `5/5`), and `P50` (`-4.80%` / `-4.61%`, `5/5`).
-2. **`Batch16 w=16` sees the largest gain from replacing `Dynamic` with a short budget (`10us` or `25us`)**: Under `Dynamic`, `Batch16` sync latencies (`>= 100 us`) triggered the `400 us` coalescing step (`Sync Interval` `589.2 us`), leaving `Dynamic` (`399,200.4 puts/s`) `-6.69%` behind `Segment` (`428,983.0 puts/s`). Both `10us` (`443,435.5 puts/s`, `+11.16%` vs `Dynamic`, `+4.48%` vs `Segment`, `5/5`) and `25us` (`453,626.7 puts/s`, `+13.81%` vs `Dynamic`, `+5.84%` vs `Segment`, `5/5`) beat `Segment` across throughput, `CPU/put` (`-9.65%` / `-9.89%`), `P50` (`-5.39%` / `-7.22%`), `P99` (`-30.92%` / `-29.81%`), and `P99.9` (`-33.64%` / `-21.20%`).
+   - **`Point w=32` & `Point w=64`**: `10us` beats `Segment` on throughput (`+0.84%`, `5/5` at `w=32`; `+2.14%`, `5/5` at `w=64`), `CPU/put` (`-11.85%` / `-11.15%`, `5/5`), and `P50` (`-4.80%` / `-4.61%`, `5/5`), though `Point w=32` `10us` `P99.9` regressed `+31.76%` (`0/5` wins) vs `Segment`.
+2. **`Batch16 w=16` sees the largest gain from replacing `Dynamic` with a short budget (`10us` or `25us`)**: Under `Dynamic`, `Batch16` sync latencies (`>= 100 us`) are inferred from `coalesce_budget_from_last_sync()` and the observed `589.2 us` `Sync Interval` to have frequently triggered the `400 us` coalescing step (not directly counted in this unprofiled matrix), leaving `Dynamic` (`399,200.4 puts/s`) `-6.69%` behind `Segment` (`428,983.0 puts/s`). Both `10us` (`443,435.5 puts/s`, `+11.16%` vs `Dynamic`, `+4.48%` vs `Segment`, `5/5`) and `25us` (`453,626.7 puts/s`, `+13.81%` vs `Dynamic`, `+5.84%` vs `Segment`, `5/5`) beat `Segment` across throughput, `CPU/put` (`-9.65%` / `-9.89%`), `P50` (`-5.39%` / `-7.22%`), `P99` (`-30.92%` / `-29.81%`), and `P99.9` (`-33.64%` / `-21.20%`).
 3. **`Point w=1` and `Async C32` are insensitive to the coalescing wait budget**: `10us` and `25us` stay within `±0.25%` of `Dynamic` on both `Point w=1` (`Puts/Sync=1.00`, `-9.86%` / `-9.98%` vs `Segment`) and `Async C32` (`-2.11%` / `-1.77%` vs `Segment`), confirming those remaining gaps lie outside coalescing wait time.
-4. **Next steps**:
-   - **Evaluate adopting a short fixed/capped coalesce budget (`10–25 us`) as the Worker-local default**: `10us` maximizes `Point w=8`/`w=16` throughput while `25us` improves `Point w=8` `P99` (`0.691 ms` vs `0.790 ms`) and `Batch16` (`+5.84%` vs `Segment`); no complex feedback controller is needed.
-   - **U4.3b-2 Resource Retirement**: Proceed with batching `retire_frontier_resources_from()` as an independent slice.
+4. **Next steps** (keeping `Segment` as the production default durability driver for now):
+   - **Short Coalesce Policy (candidate)**: Evaluate a simple class-based policy (`Point` `10 us`, `Batch` `25 us`, with immediate submit for singleton / ready-target satisfied) instead of a complex feedback controller, using `Point w=8` `P99` and `Point w=32` `P99.9` as explicit acceptance gates.
+   - **U4.3b-2 Resource Retirement**: Batch `retire_frontier_resources_from()`.
+   - **`Point w=1` I/O Critical Path & Point Tail Latency**: Address the remaining `-9.86%` single-writer gap and `Point w=8`/`w=32` tail latency.
