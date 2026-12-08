@@ -163,6 +163,11 @@ Diagnostic arms enabled `TOYKV_BENCH_V8_WORKER_CRITICAL_PATH=1` and `--mutex-loc
 | `w10-mixed_p8_b2` | `Diag Base` | 88,394 | 2,914 | 17.77 | 72.89 | 93,323 | 7.81 | 29.29 |
 | `w10-mixed_p8_b2` | `Diag Head` | **67,545 (-23.52%, 5/5)** | 2,387 | 14.23 | 61.47 | **72,478 (-22.28%, 5/5)** | 6.35 | 30.34 |
 
+### Instrumentation & Retirement Path Note
+
+- **Fast-path vs Pinned-fallback counts**: On `Seg Base` and `Seg Head` across all 4 workloads (`20/20` runs each), `retire_durable_pinned_fallback_count` is `0` across every run, and `retire_durable_fast_path_count` covers all retired batch reservations (`100,000` on `w8-point` and `w16-point`, `6,256` on `w16-batch16`, and `25,324–25,465` on `w10-mixed_p8_b2`). On `worker_local` (`Short` / `Diag`), `WalV8WorkerDurabilityHandler::finish_publish` invokes `retire_frontier_resources_from(..., sample=false, ...)`, so `retire_durable_fast_path_count` and `retire_durable_pinned_fallback_count` read `0`, and flush-batch counts are not separately instrumented.
+- **Per-acquisition hold-time tradeoff**: Dividing median total hold time by median acquisition count across all instrumented call sites yields an approximate per-lock hold increase on `Diag Head vs Base`: `ReservationOwner` rises from `0.92 → 0.99 μs` (`w8-point`) and `1.04 → 1.17 μs` (`w16-point`), and `ResourceLedger` rises from `0.34 → 0.48 μs` (`w8-point`) and `0.35 → 0.52 μs` (`w16-point`), with `ReservationOwner` total wait rising on `w8-point` (`34.29 → 72.82 ms`). (These are aggregate-median ratios rather than independently sampled per-lock distributions.)
+
 ---
 
 ## 7. Key Findings & Conclusions
@@ -170,8 +175,9 @@ Diagnostic arms enabled `TOYKV_BENCH_V8_WORKER_CRITICAL_PATH=1` and `--mutex-loc
 1. **Owner-level batch retirement cuts lock acquisitions as predicted and consistently reduces `publish_retire_resources` across every workload**:
    - `ReservationOwner` acquisitions drop by **-20.74% to -27.03% (5/5)** and `ResourceLedger` acquisitions drop by **-16.71% to -27.03% (5/5)** across all four workloads, closely matching the pre-run group-size estimate (`~20.7%–27.1%`).
    - `publish_retire_resources` drops **5/5** on every workload: `-8.58%` (`4.84 → 4.43 μs`) on `w8-point`, `-15.91%` (`7.89 → 6.60 μs`) on `w16-point`, `-14.77%` (`6.81 → 5.81 μs`) on `w16-batch16`, and `-11.28%` (`5.07 → 4.45 μs`) on `w10-mixed_p8_b2`. `publish_total` also drops **5/5** on every workload (`-2.93%` to `-8.54%`).
-   - However, `publish_retire_resources` (`4.43–6.60 μs`) did not reach the suggested `≤3–4 μs` target, because the remaining `~73%–79%` of acquisitions (single-ticket groups, admission-side acquisitions, and per-ticket `ticket_resources` guard work) still dominate total retirement cost.
-2. **End-to-end throughput and CPU/put are largely neutral; `Segment` `Batch16` tail-latency risk from #666 did not reproduce**:
+   - However, `publish_retire_resources` (`4.43–6.60 μs`) did not reach the suggested `≤3–4 μs` target: because `ReservationOwner` / `ResourceLedger` acquisition counts aggregate all call sites (including producer admission and other non-retirement paths), the remaining `~73%–79%` of total acquisitions cannot be attributed directly to retirement. Instead, while batching eliminated `20.7%–27.0%` of total lock acquisitions and waiter notifications, per-lock critical sections lengthened because batch retirement still updates per-reservation `HashMap` entries and global resource accounting inside the lock, limiting `publish_retire_resources` savings to `-8.58%`–`-15.91%`.
+2. **End-to-end throughput and CPU/put are largely neutral, with a `w8-point` tail-latency regression signal**:
    - Across unprofiled `Seg` and `Short` (`Head vs Base`), throughput changes stay within `-1.41%` to `+1.55%` and CPU/put within `-1.16%` to `+0.93%`.
-   - On `w16-batch16`, `Seg Head vs Base` shows `P99 -7.27% (3/5)` and `P99.9 -4.05% (3/5)` (no repeat of #666's elevated tail latency), while `Short Head vs Base` improves `P99 -31.35% (4/5)` and `P99.9 -30.01% (5/5)`.
-3. **Production Default**: Keep `Segment` as the production default and `Short` as the bench-only Native Async candidate baseline; PR #668 is ready for review/merge with verified CI and 120-run GCP A/B data.
+   - **`w8-point` tail-latency risk**: Both `Short Head vs Base` (`P99 +12.64% (2/5)`, `P99.9 +26.70% (1/5)`) and `Seg Head vs Base` (`P95 +9.59% (1/5)`, `P99 +8.68% (1/5)`) show elevated tail latency on `w8-point`, coinciding with longer per-lock critical sections and higher `ReservationOwner` wait (`34.29 → 72.82 ms`).
+   - On `w16-batch16`, `Seg Head vs Base` shows `P99 -7.27% (3/5)` and `P99.9 -4.05% (3/5)` (the #666 elevated tail-latency risk did not reproduce), while `Short Head vs Base` improves `P99 -31.35% (4/5)` and `P99.9 -30.01% (5/5)`.
+3. **Production Default & Next Step**: Close U4.3b Resource Retirement optimization, keep `Segment` as the production default and `Short` as the bench-only Native Async candidate baseline, merge PR #668, and move next to **U4.6 Global Allocator / Admission Critical Path** diagnostics to investigate producer-side serialization and shared-lock contention.
