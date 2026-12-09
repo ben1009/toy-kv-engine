@@ -2056,6 +2056,7 @@ impl LsmMvccInner {
         }
         if let Some(frame_job) = frame_job {
             drop(_write_guard);
+            drop(_write_lock_timer);
             #[cfg(feature = "bench")]
             let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
             let finish_result = self.finish_v7_frame_job(memtable, commit_ts, frame_job);

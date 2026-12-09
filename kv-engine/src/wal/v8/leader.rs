@@ -14017,9 +14017,10 @@ impl WalV8ParallelWriter {
         let reserve_timer = crate::mem_table::AdmissionSubstageTimer::start(
             crate::mem_table::AdmissionSubstage::ReserveResources,
         );
-        let reservation = self.reserve_batch_resources(logical_bytes, frame_bytes)?;
+        let reservation = self.reserve_batch_resources(logical_bytes, frame_bytes);
         #[cfg(feature = "bench")]
         reserve_timer.finish();
+        let reservation = reservation?;
         #[cfg(feature = "bench")]
         let alloc_timer = crate::mem_table::AdmissionSubstageTimer::start(
             crate::mem_table::AdmissionSubstage::DataBufferAcquire,

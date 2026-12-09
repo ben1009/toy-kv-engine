@@ -4958,9 +4958,10 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             let extent_register_timer = crate::mem_table::AdmissionSubstageTimer::start(
                 crate::mem_table::AdmissionSubstage::RegisterCallback,
             );
-            register(assignment)?;
+            let register_result = register(assignment);
             #[cfg(feature = "bench")]
             extent_register_timer.finish();
+            register_result?;
 
             alloc.next_ticket = next_ticket;
             alloc.next_data_offset = data_end;
