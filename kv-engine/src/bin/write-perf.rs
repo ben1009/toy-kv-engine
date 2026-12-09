@@ -130,11 +130,11 @@ mod alloc_diagnostics {
                 return op();
             }
             let shard = self.shard();
-            shard.in_flight.fetch_add(1, Ordering::AcqRel);
+            shard.in_flight.fetch_add(1, Ordering::SeqCst);
             let _guard = ShardInFlightGuard(shard);
             // Re-check after publishing `in_flight` so a closing `finish()` cut sees either
             // `sample_every == 0` here or waits for this `in_flight` guard to drop.
-            let sample_every = ALLOC_SAMPLE_EVERY.load(Ordering::Acquire);
+            let sample_every = ALLOC_SAMPLE_EVERY.load(Ordering::SeqCst);
             if sample_every == 0 {
                 return op();
             }
@@ -250,7 +250,7 @@ mod alloc_diagnostics {
 
     fn wait_in_flight_zero() {
         for shard in &GLOBAL_ALLOC.shards {
-            while shard.in_flight.load(Ordering::Acquire) != 0 {
+            while shard.in_flight.load(Ordering::SeqCst) != 0 {
                 std::hint::spin_loop();
             }
         }
@@ -267,7 +267,7 @@ mod alloc_diagnostics {
                 return None;
             }
             self.sample_every = 0;
-            ALLOC_SAMPLE_EVERY.store(0, Ordering::Release);
+            ALLOC_SAMPLE_EVERY.store(0, Ordering::SeqCst);
             wait_in_flight_zero();
 
             let mut alloc = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
@@ -339,13 +339,13 @@ mod alloc_diagnostics {
     impl Drop for AllocDiagnosticsGuard {
         fn drop(&mut self) {
             if self.sample_every != 0 {
-                ALLOC_SAMPLE_EVERY.store(0, Ordering::Release);
+                ALLOC_SAMPLE_EVERY.store(0, Ordering::SeqCst);
             }
         }
     }
 
     pub fn start(sample_every: u64) -> AllocDiagnosticsGuard {
-        ALLOC_SAMPLE_EVERY.store(0, Ordering::Release);
+        ALLOC_SAMPLE_EVERY.store(0, Ordering::SeqCst);
         wait_in_flight_zero();
         for shard in &GLOBAL_ALLOC.shards {
             shard.reset();
@@ -6181,18 +6181,12 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             WalRunInfo::v4(cfg.wal_io_mode),
         )
     };
-    #[cfg(feature = "bench-alloc")]
-    let alloc_guard;
     #[cfg(feature = "bench")]
     {
         engine.reset_write_profile();
         kv_engine_wrapper::wal::mutex_diagnostics::configure(
             cfg.mutex_lock_sample_every.unwrap_or_default(),
         );
-        #[cfg(feature = "bench-alloc")]
-        {
-            alloc_guard = alloc_diagnostics::start(cfg.alloc_sample_every.unwrap_or_default());
-        }
         engine.set_mvcc_publication_sample_every(cfg.mvcc_publication_sample_every)?;
         engine.set_commit_order_trace_limit(cfg.commit_order_trace_limit)?;
         engine.set_wal_sync_diagnostics_enabled(
@@ -6253,6 +6247,14 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
     let pacing_origin = Arc::new(std::sync::OnceLock::<Instant>::new());
     let pacing_ready = offered_rate.map(|_| Arc::new(std::sync::Barrier::new(writer_threads + 1)));
     let pacing_start = offered_rate.map(|_| Arc::new(std::sync::Barrier::new(writer_threads + 1)));
+    #[cfg(feature = "bench-alloc")]
+    let mut alloc_guard = {
+        #[cfg(all(feature = "bench", target_os = "linux"))]
+        let defer_start = affinity_enabled || pacing_ready.is_some();
+        #[cfg(not(all(feature = "bench", target_os = "linux")))]
+        let defer_start = pacing_ready.is_some();
+        (!defer_start).then(|| alloc_diagnostics::start(cfg.alloc_sample_every.unwrap_or_default()))
+    };
     #[cfg(all(feature = "bench", target_os = "linux"))]
     let mut start = Instant::now();
     #[cfg(not(all(feature = "bench", target_os = "linux")))]
@@ -6359,6 +6361,12 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
     #[cfg(all(feature = "bench", target_os = "linux"))]
     if let (Some(ready), Some(start_gate)) = (affinity_ready.as_ref(), affinity_start.as_ref()) {
         ready.wait();
+        #[cfg(feature = "bench-alloc")]
+        {
+            alloc_guard = Some(alloc_diagnostics::start(
+                cfg.alloc_sample_every.unwrap_or_default(),
+            ));
+        }
         cpu_start = process_cpu_times();
         start = Instant::now();
         start_gate.wait();
@@ -6369,8 +6377,20 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         let _ = pacing_origin.set(now);
         #[cfg(all(feature = "bench", target_os = "linux"))]
         if !affinity_enabled {
+            #[cfg(feature = "bench-alloc")]
+            {
+                alloc_guard = Some(alloc_diagnostics::start(
+                    cfg.alloc_sample_every.unwrap_or_default(),
+                ));
+            }
             cpu_start = process_cpu_times();
             start = now;
+        }
+        #[cfg(all(feature = "bench-alloc", not(target_os = "linux")))]
+        {
+            alloc_guard = Some(alloc_diagnostics::start(
+                cfg.alloc_sample_every.unwrap_or_default(),
+            ));
         }
         start_gate.wait();
     }
@@ -6400,14 +6420,14 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
     let elapsed = start.elapsed();
     let (process_cpu_user_ms, process_cpu_system_ms) =
         process_cpu_delta(cpu_start, process_cpu_times());
+    #[cfg(feature = "bench-alloc")]
+    let alloc_diagnostics = alloc_guard.and_then(alloc_diagnostics::AllocDiagnosticsGuard::finish);
+    #[cfg(not(feature = "bench-alloc"))]
+    let alloc_diagnostics = None;
     #[cfg(feature = "bench")]
     let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
     #[cfg(not(feature = "bench"))]
     let mutex_lock_diagnostics = None;
-    #[cfg(feature = "bench-alloc")]
-    let alloc_diagnostics = alloc_guard.finish();
-    #[cfg(not(feature = "bench-alloc"))]
-    let alloc_diagnostics = None;
     #[cfg(all(feature = "bench", target_os = "linux"))]
     if let Some(capture) = affinity_capture {
         capture.finish(std::mem::take(&mut *affinity_writer_placements.lock()))?;
@@ -6612,14 +6632,14 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
     let (voluntary_ctx_switches, involuntary_ctx_switches) =
         process_ctx_switch_delta(cpu_start, cpu_end);
 
-    #[cfg(feature = "bench")]
-    let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
-    #[cfg(not(feature = "bench"))]
-    let mutex_lock_diagnostics = None;
     #[cfg(feature = "bench-alloc")]
     let alloc_diagnostics = alloc_guard.finish();
     #[cfg(not(feature = "bench-alloc"))]
     let alloc_diagnostics = None;
+    #[cfg(feature = "bench")]
+    let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
+    #[cfg(not(feature = "bench"))]
+    let mutex_lock_diagnostics = None;
 
     #[cfg(feature = "bench")]
     let mut wal_pipeline = wal_pipeline_record(
@@ -6857,14 +6877,14 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
     let elapsed = start.elapsed();
     let (process_cpu_user_ms, process_cpu_system_ms) =
         process_cpu_delta(cpu_start, process_cpu_times());
-    #[cfg(feature = "bench")]
-    let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
-    #[cfg(not(feature = "bench"))]
-    let mutex_lock_diagnostics = None;
     #[cfg(feature = "bench-alloc")]
     let alloc_diagnostics = alloc_guard.finish();
     #[cfg(not(feature = "bench-alloc"))]
     let alloc_diagnostics = None;
+    #[cfg(feature = "bench")]
+    let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
+    #[cfg(not(feature = "bench"))]
+    let mutex_lock_diagnostics = None;
     #[cfg(feature = "bench")]
     let timeline_output = timeline
         .map(|capture| capture.finish(timeline_spans))
@@ -7169,14 +7189,14 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
     let elapsed = start.elapsed();
     let (process_cpu_user_ms, process_cpu_system_ms) =
         process_cpu_delta(cpu_start, process_cpu_times());
-    #[cfg(feature = "bench")]
-    let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
-    #[cfg(not(feature = "bench"))]
-    let mutex_lock_diagnostics = None;
     #[cfg(feature = "bench-alloc")]
     let alloc_diagnostics = alloc_guard.finish();
     #[cfg(not(feature = "bench-alloc"))]
     let alloc_diagnostics = None;
+    #[cfg(feature = "bench")]
+    let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
+    #[cfg(not(feature = "bench"))]
+    let mutex_lock_diagnostics = None;
     #[cfg(feature = "bench")]
     let timeline_output = timeline
         .map(|capture| capture.finish(timeline_spans))
@@ -12085,6 +12105,10 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
         anyhow::ensure!(
             cfg!(feature = "bench-alloc"),
             "--alloc-sample-every requires building write-perf with --features bench-alloc"
+        );
+        anyhow::ensure!(
+            !cfg.prepare_golden,
+            "--alloc-sample-every cannot be used with --prepare-golden"
         );
     }
     if let Some(sample_every) = cfg.mvcc_publication_sample_every {

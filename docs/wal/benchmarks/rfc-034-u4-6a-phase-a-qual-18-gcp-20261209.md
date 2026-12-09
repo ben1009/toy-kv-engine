@@ -41,10 +41,16 @@
 | `w16-point` | `B: Head OFF` | 50,576.8 | 47.49 | 0.958 | `B vs A` (limit: tp ≥ -2%, cpu ≤ +2%) | -0.84% | **+3.08%** | **FAIL** |
 | `w16-point` | `C: Head ON` | 47,032.7 | 52.39 | 1.027 | `C vs B` (limit: tp ≥ -5%, cpu ≤ +5%) | **-6.20%** | **+10.28%** | **FAIL** |
 
+> Note: `Throughput (puts/s)`, `CPU/put (μs)`, and `P99 (ms)` are 3-repetition arm medians, whereas `Throughput Δ` and `CPU/put Δ` are medians of the per-repetition paired changes (not ratios of the displayed arm medians):
+> - `w8-point` `B vs A`: throughput `[+4.03%, +16.77%, -2.32%]` (median `+4.03%`), CPU/put `[+1.79%, +2.36%, +2.64%]` (median `+2.36%`)
+> - `w8-point` `C vs B`: throughput `[-2.30%, -5.62%, +1.58%]` (median `-2.30%`), CPU/put `[+12.33%, +12.27%, +11.28%]` (median `+12.27%`)
+> - `w16-point` `B vs A`: throughput `[+5.48%, -4.13%, -0.84%]` (median `-0.84%`), CPU/put `[+3.78%, +1.40%, +3.08%]` (median `+3.08%`)
+> - `w16-point` `C vs B`: throughput `[-6.20%, +1.88%, -11.17%]` (median `-6.20%`), CPU/put `[+9.63%, +10.28%, +10.33%]` (median `+10.28%`)
+
 ### Root Cause of Qualification Failure
 
 1. **`B vs A` (`Head OFF` vs `Base OFF`, +2.36% / +3.08% CPU/put)**: Installing `CountingSystemAlloc` as `#[global_allocator]` in `write-perf` (`--features bench`) inserts an atomic load on every `alloc`, `alloc_zeroed`, `dealloc`, and `realloc` even when disabled (`sample_every == 0`), alongside `mutex_diagnostics::lock` checks on `mvcc_sequencer`, `v8_coordinator_state_admission`, `v8_frontier_allocator_admission`, and `v8_ticket_resources_*`.
-2. **`C vs B` (`Head ON` vs `Head OFF`, +10.28% / +12.27% CPU/put)**: Enabling `--alloc-sample-every 16` executes shared-shard atomic `fetch_add` on ~`1.83M` `alloc + alloc_zeroed`, ~`1.33M` `dealloc`, and ~`198k` `realloc` calls per 100k puts (~`3.35M` atomic RMWs per run), plus `Instant::now()` + `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` on 1/16 of them.
+2. **`C vs B` (`Head ON` vs `Head OFF`, +10.28% / +12.27% CPU/put)**: `arm_c_head_on` enables `--wal-cpu-attribution-sample-every 16`, `--mutex-lock-sample-every 16`, `--alloc-sample-every 16`, and `TOYKV_BENCH_V8_WORKER_CRITICAL_PATH=1` simultaneously, so the `C vs B` CPU increase reflects their combined overhead rather than an isolated measurement of allocator sampling. As a likely contributor (hypothesis pending isolated measurement), `--alloc-sample-every 16` executes shared-shard atomic `fetch_add` on both `count` and `bytes` for ~`1.83M` `alloc + alloc_zeroed`, ~`1.33M` `dealloc`, and ~`198k` `realloc` calls per 100k puts (at least ~`6.7M` atomic RMWs per run for ~`3.35M` calls, before sampled timing counters using `Instant::now()` + `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` on 1/16 of calls).
 
 ---
 
