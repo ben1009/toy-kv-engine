@@ -1660,10 +1660,10 @@ impl LsmMvccInner {
         let prepared = prepared_result?;
 
         let mut point_scratch = crate::wal::v8::leader::WalV8PointAdmissionScratch::new(prepared);
-        #[cfg(feature = "bench")]
-        let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
         let point_resources_prereserved =
             memtable.try_prereserve_prepared_v8_point_resources(&mut point_scratch);
+        #[cfg(feature = "bench")]
+        let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
         let point_buffer_preallocated =
             memtable.try_preallocate_prepared_v8_point_buffer_only(&mut point_scratch);
         #[cfg(feature = "bench")]

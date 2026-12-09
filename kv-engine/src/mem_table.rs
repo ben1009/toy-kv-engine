@@ -5244,6 +5244,14 @@ impl MemTable {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_v8_point_prereserve_for_test(&self, enabled: bool) -> Result<()> {
+        self.wal
+            .as_ref()
+            .context("memtable has no WAL")?
+            .set_v8_point_prereserve_for_test(enabled)
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_v8_point_buffer_preallocation_for_test(&self, enabled: bool) -> Result<()> {
         self.wal
             .as_ref()
@@ -8356,6 +8364,147 @@ mod tests {
                     Some(crate::wal::v7::admission::WalV7ReservationError::SourceSpoolLimit { .. })
                 ),
                 "expected SourceSpoolLimit for queued put, got {put_err:#}"
+            );
+
+            Ok(())
+        })?;
+
+        memtable.wal.as_ref().unwrap().close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn v8_sequencer_held_batch_retains_quota_against_multiple_prereserving_points() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("sequencer-multi-prereserve-v8.wal");
+        let (header, empty_anchor) = install_empty_v8(&path)?;
+        let installed = recover_v8(&path, header, &[empty_anchor])?;
+
+        // Give the ledger room for 4 single-frame charges beyond the active image,
+        // then let 3 concurrent Points try off-sequencer pre-reservation while a
+        // 3-unit-equivalent batch already holds mvcc.write_lock.
+        let segment_limit = 64 * 1024;
+        let one_batch_source_charge = 2 * crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64;
+        let initial_source_charge = crate::wal::v8::WAL_V8_HEADER_LEN as u64
+            + crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64;
+        let workspace_bytes = segment_limit + initial_source_charge;
+        let max_source_spool_bytes = 1024 * 1024;
+        let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
+            max_logical_wal_bytes: segment_limit,
+            max_source_spool_bytes,
+            max_recovery_workspace_bytes: workspace_bytes,
+            max_buffer_memory_bytes: 1024 * 1024,
+            max_seal_index_bytes: 1024 * 1024,
+        })?;
+        let ledger_for_fill = ledger.clone();
+        let retained_resources = crate::wal::v7::admission::WalV7RetainedResources::new(ledger);
+        let (memtable, max_ts) = match MemTable::recover_from_v8_active_with_owner(
+            8,
+            false,
+            &path,
+            installed,
+            segment_limit,
+            WalIoMode::Parallel,
+            crate::wal::v8::leader::WalV8RequestedConfig::candidate(),
+            |installed| {
+                Ok(Arc::new(
+                    crate::wal::v8::resource::WalV8ReservationOwner::new_with_retained_resources(
+                        retained_resources,
+                        installed,
+                        initial_source_charge,
+                        workspace_bytes,
+                        crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64,
+                    )?,
+                ))
+            },
+        ) {
+            Ok(recovered) => recovered,
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io_err| io_err.raw_os_error() == Some(libc::ENOSYS))
+                }) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        memtable.set_v8_point_prereserve_for_test(true)?;
+
+        // Leave 4 * one_batch_source_charge remaining in usable source spool.
+        let snapshot = ledger_for_fill.snapshot();
+        let remaining_before_fill = max_source_spool_bytes
+            .saturating_sub(snapshot.source_spool_bytes)
+            .saturating_sub(snapshot.recovery_workspace_bytes)
+            .saturating_sub(4 * one_batch_source_charge);
+        let _fill_spool = ledger_for_fill
+            .reserve(crate::wal::v7::admission::WalV7ResourceCharge {
+                source_spool_bytes: remaining_before_fill,
+                ..Default::default()
+            })
+            .expect("fill_spool");
+
+        let mvcc = LsmMvccInner::new(max_ts);
+        let big_val = Bytes::from(vec![0x5a; 8 * 1024]);
+        let batch_entries = [(
+            Bytes::from_static(b"batch-key"),
+            big_val,
+            BatchEntryKind::PutRaw,
+        )];
+
+        std::thread::scope(|scope| -> Result<()> {
+            let write_guard = mvcc.write_lock.lock();
+            let mut competing_puts = Vec::new();
+            for idx in 0..3 {
+                let key = format!("queued-put-{idx}");
+                let mvcc_ref = &mvcc;
+                let memtable_ref = &memtable;
+                competing_puts.push(scope.spawn(move || {
+                    mvcc_ref.write_wal_only(key.as_bytes(), b"queued-val", memtable_ref)
+                }));
+            }
+
+            // Give the competing puts time to attempt off-sequencer pre-reservation
+            // and block on write_lock.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+
+            // The batch holding the sequencer must still succeed without spurious
+            // SourceSpoolLimit from off-sequencer Point pre-reservations.
+            let (_commit_ts, _publish, batch_ticket) = mvcc
+                .write_batch_wal_only_with_guard_for_test(
+                    &batch_entries,
+                    &memtable,
+                    false,
+                    write_guard,
+                )
+                .expect(
+                    "batch holding sequencer must not fail due to speculative Point pre-reserves",
+                );
+            memtable
+                .commit_wal_ticket(batch_ticket)
+                .expect("commit_wal_ticket");
+
+            let mut limit_errors = 0usize;
+            for handle in competing_puts {
+                match handle.join().expect("competing put panicked") {
+                    Ok(_) => {}
+                    Err(err)
+                        if matches!(
+                            err.downcast_ref::<crate::wal::v7::admission::WalV7ReservationError>(),
+                            Some(
+                                crate::wal::v7::admission::WalV7ReservationError::SourceSpoolLimit { .. }
+                            )
+                        ) =>
+                    {
+                        limit_errors += 1;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            assert!(
+                limit_errors >= 1,
+                "at least one queued put should observe SourceSpoolLimit after the batch consumes quota"
             );
 
             Ok(())

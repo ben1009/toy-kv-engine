@@ -327,15 +327,28 @@ pub(crate) struct WalV8ParallelWriter {
     #[cfg(feature = "bench")]
     worker_critical_path: Option<Arc<Mutex<crate::wal::WalWorkerCriticalPathSnapshot>>>,
     point_buffer_preallocation_enabled: bool,
+    point_prereserve_enabled: bool,
     effective_config: WalV8EffectiveConfig,
     #[cfg(test)]
     point_buffer_preallocation_test_override: AtomicBool,
+    #[cfg(test)]
+    point_prereserve_test_override: AtomicBool,
     #[cfg(feature = "bench")]
     point_buffer_preallocation_attempts: AtomicU64,
     #[cfg(any(test, feature = "bench"))]
     point_buffer_preallocation_hits: AtomicU64,
     #[cfg(feature = "bench")]
     point_buffer_preallocation_fallbacks: AtomicU64,
+    #[cfg(feature = "bench")]
+    point_prereserve_attempts: AtomicU64,
+    #[cfg(feature = "bench")]
+    point_prereserve_hits: AtomicU64,
+    #[cfg(feature = "bench")]
+    point_prereserve_quota_fallbacks: AtomicU64,
+    #[cfg(feature = "bench")]
+    point_prereserve_owner_mismatch: AtomicU64,
+    #[cfg(feature = "bench")]
+    point_prereserve_consumed: AtomicU64,
     point_buffer_preallocations_in_flight: Arc<AtomicUsize>,
     #[cfg(feature = "bench")]
     profile: arc_swap::ArcSwapOption<crate::mem_table::WriteProfile>,
@@ -12219,6 +12232,12 @@ impl WalV8LeaderWriter {
             point_buffer_preallocation_attempts: 0,
             point_buffer_preallocation_hits: 0,
             point_buffer_preallocation_fallbacks: 0,
+            point_prereserve_enabled: false,
+            point_prereserve_attempts: 0,
+            point_prereserve_hits: 0,
+            point_prereserve_quota_fallbacks: 0,
+            point_prereserve_owner_mismatch: 0,
+            point_prereserve_consumed: 0,
             point_resource_retirement_mode: 0,
             point_resource_retirement_detached_prefixes: 0,
             point_resource_retirement_detached_tickets: 0,
@@ -12509,7 +12528,13 @@ impl WalV8LeaderWriter {
         let point_buffer_preallocation_enabled =
             effective_config.point_buffer_preallocation_enabled;
         #[cfg(feature = "bench")]
+        let point_prereserve_enabled = std::env::var_os("TOYKV_BENCH_V8_POINT_PRERESERVE")
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+        #[cfg(not(feature = "bench"))]
+        let point_prereserve_enabled = false;
+        #[cfg(feature = "bench")]
         {
+            io_diagnostics.point_prereserve_enabled = point_prereserve_enabled;
             io_diagnostics.data = WalIoHandleMetadata::from_file(&worker_file)?;
             io_diagnostics.progress_ring_enabled = effective_config.progress_mode.uses_ring();
             io_diagnostics.progress_cursor_enabled = self.coordinator.progress_cursor_enabled();
@@ -12853,15 +12878,28 @@ impl WalV8LeaderWriter {
             #[cfg(feature = "bench")]
             worker_critical_path,
             point_buffer_preallocation_enabled,
+            point_prereserve_enabled,
             effective_config,
             #[cfg(test)]
             point_buffer_preallocation_test_override: AtomicBool::new(false),
+            #[cfg(test)]
+            point_prereserve_test_override: AtomicBool::new(false),
             #[cfg(feature = "bench")]
             point_buffer_preallocation_attempts: AtomicU64::new(0),
             #[cfg(any(test, feature = "bench"))]
             point_buffer_preallocation_hits: AtomicU64::new(0),
             #[cfg(feature = "bench")]
             point_buffer_preallocation_fallbacks: AtomicU64::new(0),
+            #[cfg(feature = "bench")]
+            point_prereserve_attempts: AtomicU64::new(0),
+            #[cfg(feature = "bench")]
+            point_prereserve_hits: AtomicU64::new(0),
+            #[cfg(feature = "bench")]
+            point_prereserve_quota_fallbacks: AtomicU64::new(0),
+            #[cfg(feature = "bench")]
+            point_prereserve_owner_mismatch: AtomicU64::new(0),
+            #[cfg(feature = "bench")]
+            point_prereserve_consumed: AtomicU64::new(0),
             point_buffer_preallocations_in_flight: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "bench")]
             profile: self.profile,
@@ -13594,6 +13632,16 @@ impl WalV8ParallelWriter {
         diagnostics.point_buffer_preallocation_fallbacks = self
             .point_buffer_preallocation_fallbacks
             .load(Ordering::Relaxed);
+        diagnostics.point_prereserve_attempts =
+            self.point_prereserve_attempts.load(Ordering::Relaxed);
+        diagnostics.point_prereserve_hits = self.point_prereserve_hits.load(Ordering::Relaxed);
+        diagnostics.point_prereserve_quota_fallbacks = self
+            .point_prereserve_quota_fallbacks
+            .load(Ordering::Relaxed);
+        diagnostics.point_prereserve_owner_mismatch =
+            self.point_prereserve_owner_mismatch.load(Ordering::Relaxed);
+        diagnostics.point_prereserve_consumed =
+            self.point_prereserve_consumed.load(Ordering::Relaxed);
         diagnostics.point_buffer_preallocations_in_flight = u64::try_from(
             self.point_buffer_preallocations_in_flight
                 .load(Ordering::Relaxed),
@@ -13604,9 +13652,30 @@ impl WalV8ParallelWriter {
             diagnostics.point_buffer_preallocation_enabled |= self
                 .point_buffer_preallocation_test_override
                 .load(Ordering::Relaxed);
+            diagnostics.point_prereserve_enabled |=
+                self.point_prereserve_test_override.load(Ordering::Relaxed);
         }
 
         diagnostics
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_point_prereserve_for_test(&self, enabled: bool) {
+        self.point_prereserve_test_override
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    fn should_prereserve_point_resources(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.point_prereserve_enabled
+                || self.point_prereserve_test_override.load(Ordering::Relaxed)
+        }
+
+        #[cfg(not(test))]
+        {
+            self.point_prereserve_enabled
+        }
     }
 
     #[cfg(test)]
@@ -13838,7 +13907,7 @@ impl WalV8ParallelWriter {
         &self,
         scratch: &mut WalV8PointAdmissionScratch<'_>,
     ) -> bool {
-        if self.is_poisoned() {
+        if !self.should_prereserve_point_resources() || self.is_poisoned() {
             return false;
         }
         if scratch.prepared.write_class() != WalV8WriteClass::Point
@@ -13855,9 +13924,17 @@ impl WalV8ParallelWriter {
         ) else {
             return false;
         };
+        #[cfg(feature = "bench")]
+        self.point_prereserve_attempts
+            .fetch_add(1, Ordering::Relaxed);
         let Ok(reservation) = owner.reserve_batch_with_headroom(logical_bytes, frame_bytes) else {
+            #[cfg(feature = "bench")]
+            self.point_prereserve_quota_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
             return false;
         };
+        #[cfg(feature = "bench")]
+        self.point_prereserve_hits.fetch_add(1, Ordering::Relaxed);
         scratch.set_prereserved_resources(reservation);
         true
     }
@@ -14066,7 +14143,7 @@ impl WalV8ParallelWriter {
         logical_bytes: u64,
         frame_bytes: u64,
         buffer_bytes: usize,
-        preallocated_buffer: Option<WalV8PointBufferPreallocation>,
+        mut preallocated_buffer: Option<WalV8PointBufferPreallocation>,
         pre_reservation: Option<WalV7OwnedBatchReservation>,
     ) -> Result<WalV8AdmissionResources> {
         #[cfg(feature = "bench")]
@@ -14080,10 +14157,19 @@ impl WalV8ParallelWriter {
                     .as_ref()
                     .is_some_and(|owner| owner.owns_batch_reservation(&res)) =>
             {
+                #[cfg(feature = "bench")]
+                self.point_prereserve_consumed
+                    .fetch_add(1, Ordering::Relaxed);
                 Ok(Some(res))
             }
             Some(foreign_res) => {
+                // Drop the preallocated DATA buffer before releasing its
+                // foreign reservation so no buffer outlives its charge.
+                drop(preallocated_buffer.take());
                 drop(foreign_res);
+                #[cfg(feature = "bench")]
+                self.point_prereserve_owner_mismatch
+                    .fetch_add(1, Ordering::Relaxed);
                 self.reserve_batch_resources(logical_bytes, frame_bytes)
             }
             None => self.reserve_batch_resources(logical_bytes, frame_bytes),
@@ -18972,6 +19058,7 @@ mod tests {
             Err(error) => return Err(error),
         };
         let quota_initial = owner.image_owner().snapshot();
+        writer.set_point_prereserve_for_test(true);
 
         // 1. Pre-reserve + preallocate, then drop before admission -> full rollback.
         let p0 = batch(10);
@@ -19056,6 +19143,8 @@ mod tests {
             2 * SEGMENT_LIMIT,
             4096,
         )?;
+        writer_a.set_point_prereserve_for_test(true);
+        writer_b.set_point_prereserve_for_test(true);
         let quota_a_initial = owner_a.image_owner().snapshot();
         let quota_b_initial = owner_b.image_owner().snapshot();
 
@@ -19109,6 +19198,7 @@ mod tests {
             Err(error) => return Err(error),
         };
         let quota_initial = owner.image_owner().snapshot();
+        writer.set_point_prereserve_for_test(true);
         let p = batch(10);
         let mut scratch =
             WalV8PointAdmissionScratch::new(writer.preflight_batch_with_write_class(
@@ -19143,7 +19233,7 @@ mod tests {
         let path = directory.path().join("point-prereserve-rotate-v8.wal");
         let installed = install_empty(&path, header())?;
         let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
-            max_logical_wal_bytes: 2 * SEGMENT_LIMIT,
+            max_logical_wal_bytes: 4 * SEGMENT_LIMIT,
             max_source_spool_bytes: 4 * 64 * 1024,
             max_recovery_workspace_bytes: SEGMENT_LIMIT,
             max_buffer_memory_bytes: 4 * SEGMENT_LIMIT,
@@ -19188,6 +19278,7 @@ mod tests {
             Err(error) => return Err(error),
         };
         writer.point_buffer_preallocation_enabled = true;
+        writer.set_point_prereserve_for_test(true);
         let p0 = batch(10);
         let s0 = WalV8PointAdmissionScratch::new(writer.preflight_batch_with_write_class(
             &p0,
@@ -19225,6 +19316,137 @@ mod tests {
         );
         assert_eq!(writer.coordinator.next_ticket(), 1);
         assert_eq!(owner.image_owner().snapshot(), quota_after_p0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn point_prereservation_cancel_and_close_zeroes_active_operations_and_charges() -> Result<()> {
+        const SEGMENT_LIMIT: u64 = 64 * 1024;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory
+            .path()
+            .join("point-prereserve-cancel-close-v8.wal");
+        let installed = install_empty(&path, header())?;
+        let (writer, owner) = match open_accounted_parallel_writer(
+            &path,
+            &installed,
+            SEGMENT_LIMIT,
+            2 * SEGMENT_LIMIT,
+            4096,
+        ) {
+            Ok(writer) => writer,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        writer.set_point_prereserve_for_test(true);
+        let quota_initial = owner.image_owner().snapshot();
+
+        let p0 = batch(10);
+        let p1 = batch(20);
+        let mut s0 = WalV8PointAdmissionScratch::new(writer.preflight_batch_with_write_class(
+            &p0,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?);
+        let mut s1 = WalV8PointAdmissionScratch::new(writer.preflight_batch_with_write_class(
+            &p1,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?);
+        assert!(writer.try_prereserve_point_resources(&mut s0));
+        assert!(writer.try_preallocate_point_buffer(&mut s0));
+        assert!(writer.try_prereserve_point_resources(&mut s1));
+        assert!(writer.try_preallocate_point_buffer(&mut s1));
+        assert_ne!(owner.image_owner().snapshot(), quota_initial);
+
+        // Simulate cancellation before sequencer entry.
+        drop(s0);
+        drop(s1);
+        assert_eq!(owner.image_owner().snapshot(), quota_initial);
+
+        // Close writer, archive logical bytes, and retire owner: active_batch_operations == 0
+        // and all charges must return to zero.
+        drop(writer);
+        owner
+            .image_owner()
+            .release_logical_after_archive(installed.selection.header.segment_id.0)?;
+        owner.image_owner().retire_after_durable_cleanup()?;
+        owner.release_recovery_workspace();
+        let final_snapshot = owner.image_owner().snapshot();
+        assert_eq!(final_snapshot.logical_wal_bytes, 0);
+        assert_eq!(final_snapshot.buffer_memory_bytes, 0);
+        assert_eq!(final_snapshot.seal_index_bytes, 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn point_prereservation_foreign_owner_failed_fallback_drops_buffer_before_release() -> Result<()>
+    {
+        const SEGMENT_LIMIT: u64 = 64 * 1024;
+        const INITIAL_SOURCE_CHARGE: u64 = HEADER_LEN_U64 + FRAME_LEN_U64;
+        const EXHAUSTED_SPOOL_LIMIT: u64 = SEGMENT_LIMIT + INITIAL_SOURCE_CHARGE;
+
+        let directory = tempfile::tempdir()?;
+        let path_a = directory.path().join("point-prereserve-fail-foreign-a.wal");
+        let path_b = directory.path().join("point-prereserve-fail-foreign-b.wal");
+        let installed_a = install_empty(&path_a, header())?;
+        let installed_b = install_empty(&path_b, header())?;
+        let (writer_a, owner_a) = match open_accounted_parallel_writer(
+            &path_a,
+            &installed_a,
+            SEGMENT_LIMIT,
+            2 * SEGMENT_LIMIT,
+            4096,
+        ) {
+            Ok(writer) => writer,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let (writer_b, owner_b) = open_accounted_parallel_writer(
+            &path_b,
+            &installed_b,
+            SEGMENT_LIMIT,
+            EXHAUSTED_SPOOL_LIMIT,
+            4096,
+        )?;
+        writer_a.set_point_prereserve_for_test(true);
+        writer_b.set_point_prereserve_for_test(true);
+        let quota_a_initial = owner_a.image_owner().snapshot();
+        let quota_b_initial = owner_b.image_owner().snapshot();
+
+        let p = batch(10);
+        let mut scratch =
+            WalV8PointAdmissionScratch::new(writer_a.preflight_batch_with_write_class(
+                &p,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?);
+        assert!(writer_a.try_prereserve_point_resources(&mut scratch));
+        assert!(writer_a.try_preallocate_point_buffer(&mut scratch));
+        assert_ne!(owner_a.image_owner().snapshot(), quota_a_initial);
+
+        let err = writer_b
+            .admit_prepared_point_batch(scratch, p.commit_ts, p.recorded_at)
+            .err()
+            .expect("writer_b exhausted quota must reject fallback reservation");
+        assert!(matches!(
+            err.downcast_ref::<crate::wal::v7::admission::WalV7ReservationError>(),
+            Some(crate::wal::v7::admission::WalV7ReservationError::SourceSpoolLimit { .. })
+        ));
+        assert_eq!(owner_a.image_owner().snapshot(), quota_a_initial);
+        assert_eq!(owner_b.image_owner().snapshot(), quota_b_initial);
+        assert!(!writer_b.is_poisoned());
+        #[cfg(feature = "bench")]
+        assert_eq!(writer_b.io_diagnostics().point_prereserve_owner_mismatch, 1);
 
         Ok(())
     }

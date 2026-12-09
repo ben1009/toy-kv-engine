@@ -214,6 +214,18 @@ pub struct WalIoDiagnostics {
     pub point_buffer_preallocation_hits: u64,
     /// Number of attempts that used the regular in-sequencer allocation path.
     pub point_buffer_preallocation_fallbacks: u64,
+    /// Whether Point batches attempt bench-gated off-sequencer resource pre-reservation.
+    pub point_prereserve_enabled: bool,
+    /// Number of eligible Point requests that attempted off-sequencer pre-reservation.
+    pub point_prereserve_attempts: u64,
+    /// Number of off-sequencer Point resource pre-reservations granted.
+    pub point_prereserve_hits: u64,
+    /// Number of off-sequencer Point pre-reservations declined by quota/headroom checks.
+    pub point_prereserve_quota_fallbacks: u64,
+    /// Number of pre-reservations dropped on owner mismatch (e.g., rotation).
+    pub point_prereserve_owner_mismatch: u64,
+    /// Number of off-sequencer Point pre-reservations consumed by serialized admission.
+    pub point_prereserve_consumed: u64,
     pub point_resource_retirement_mode: u8,
     pub point_resource_retirement_detached_prefixes: u64,
     pub point_resource_retirement_detached_tickets: u64,
@@ -3409,6 +3421,15 @@ impl Wal {
         }
 
         false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_v8_point_prereserve_for_test(&self, enabled: bool) -> Result<()> {
+        self.v8_parallel
+            .as_ref()
+            .context("v8 WAL has no Parallel writer")?
+            .set_point_prereserve_for_test(enabled);
+        Ok(())
     }
 
     #[cfg(test)]
