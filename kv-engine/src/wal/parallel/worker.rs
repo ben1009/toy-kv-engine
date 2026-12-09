@@ -3575,6 +3575,7 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
                 .fetch_add(1, Ordering::Relaxed);
         }
         while state.active_groups >= self.slots.limit() && !state.closed {
+            self.signal_worker_if_waiting();
             crate::wal::data_submit_cpu::measure!(
                 GroupSlotsCapacityWait,
                 self.slots.available.wait(&mut state)
@@ -8656,6 +8657,90 @@ mod tests {
         );
         assert!(core.is_idle());
         assert_eq!(drops.load(Ordering::Acquire), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn enqueue_group_without_wake_signals_worker_before_slot_capacity_wait() -> Result<()> {
+        let slots = Arc::new(GroupSlots::with_limit(1));
+        let wake = Arc::new(WorkerWake::new()?);
+        let sync_progress = Arc::new(WalSyncProgress::default());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let client: super::IoWorkerClient<DropProbe> = super::IoWorkerClient {
+            commands: tx,
+            slots: Arc::clone(&slots),
+            wake: Arc::clone(&wake),
+            sync_progress,
+            marker: std::marker::PhantomData,
+        };
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let make_group = |ticket: u64, fill: u8| -> WriteGroup<DropProbe> {
+            let mut writes = WriteGroupBuffers::with_capacity(1);
+            writes.push(WriteBuffer::new(
+                DropProbe::new_filled(4096, fill, Arc::clone(&drops)),
+                ticket * 4096,
+                4096,
+            ));
+            WriteGroup::new(ticket..(ticket + 1), writes).expect("build single-write group")
+        };
+
+        // Mark worker as waiting on ring/eventfd progress; the mock worker will
+        // not drain `rx` until `wake.fd` becomes readable.
+        wake.waiting_for_progress.store(true, Ordering::SeqCst);
+        let worker_wake = Arc::clone(&wake);
+        let worker_handle = std::thread::spawn(move || -> Result<Vec<u64>> {
+            let mut received = Vec::new();
+            let mut pollfd = libc::pollfd {
+                fd: worker_wake.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // Wait up to 2s for the eventfd wakeup triggered by slot-capacity wait.
+            // SAFETY: `pollfd` points to a valid `libc::pollfd` for `worker_wake.fd` with length 1.
+            let ready = unsafe { libc::poll(&mut pollfd, 1, 2_000) };
+            anyhow::ensure!(
+                ready == 1 && (pollfd.revents & libc::POLLIN) != 0,
+                "timed out waiting for worker eventfd signal during slot-capacity wait"
+            );
+            worker_wake
+                .waiting_for_progress
+                .store(false, Ordering::SeqCst);
+            worker_wake.drain()?;
+
+            // Drain group 0 first (releasing its GroupPermit so group 1 can enqueue),
+            // then drain group 1.
+            for _ in 0..2 {
+                match rx.recv_timeout(Duration::from_secs(2))? {
+                    WorkerCommand::Group { id, group, permit } => {
+                        received.push(id.0);
+                        drop(group);
+                        drop(permit);
+                    }
+                    other => anyhow::bail!(
+                        "unexpected worker command: {:?}",
+                        std::mem::discriminant(&other)
+                    ),
+                }
+            }
+
+            Ok(received)
+        });
+
+        // First enqueue fills the single slot without waking the worker.
+        let id0 = client.enqueue_group_without_wake(make_group(0, 0x11))?;
+        assert!(!wake.pending.load(Ordering::Acquire));
+
+        // Second enqueue hits `active_groups >= limit (1)` and must signal the
+        // worker before waiting on `slots.available`, avoiding deadlock.
+        let id1 = client.enqueue_group_without_wake(make_group(1, 0x22))?;
+        client.signal_worker_if_waiting();
+
+        let received = worker_handle
+            .join()
+            .map_err(|_| anyhow!("mock worker panicked"))??;
+        assert_eq!(received, vec![id0, id1]);
+        assert_eq!(drops.load(Ordering::Acquire), 2);
         Ok(())
     }
 

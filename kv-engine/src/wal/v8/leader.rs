@@ -430,7 +430,6 @@ impl WalV8ParallelOwner {
                     .join()
                     .map_err(|_| anyhow::anyhow!("v8 segment durability driver panicked"))??;
             }
-            self.io.drain_pending_credit_transfers_and_flush_slack()?;
             ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
         }
         self.io.drain_pending_credit_transfers_and_flush_slack()?;
