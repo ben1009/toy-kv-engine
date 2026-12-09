@@ -103,3 +103,84 @@ Although Phase B was halted, the 6 `arm_c_head_on` runs already establish the pr
 
 - Moved `CountingSystemAlloc` and `alloc_diagnostics` behind a separate Cargo feature (`bench-alloc = ["bench"]`) so standard `--features bench` builds have zero global-allocator wrapper overhead on `OFF`/`ON` runs, while allocator diagnostics can be measured independently in a `bench-alloc` build.
 - Next: re-run Phase A Qualification + Phase B (80-run) on `--features bench` (`--alloc-sample-every` omitted, separate `bench-alloc` arm if needed).
+
+---
+
+## 5. Retest on `d07b3785` (`--features bench`, No `bench-alloc`)
+
+After isolating `CountingSystemAlloc` behind `bench-alloc` and landing the CodeRabbit review fixes in `d07b3785`, we re-ran the 18-run Phase A Qualification on `--features bench` with diagnostic code frozen (`--alloc-sample-every` omitted):
+
+- **Base (`main`)**: `112727adc2c5d4a1704a17ddb3bdb0f9dff874d4` (`write-perf` SHA-256 `48820694e03f7495a6940f2da185d4cc93f9bbbfbd8dc438cedf992d71766d43`)
+- **Head (`d07b3785`)**: `d07b37850c56022493c95ff2cc8a89dda513a81f` (`write-perf` SHA-256 `2788b25c9568c4518ac18c0872fa90413dd35df955e1158c630475707a2a300c`)
+- **Instance & Storage**: GCP `c4-standard-16-lssd` (`walbench-u46a-retest`), 16 vCPUs (`Intel(R) Xeon(R) 6985P-C CPU @ 2.30GHz`), Linux `7.0.0-1021-gcp`, 2 × 375 GiB Local NVMe SSDs in RAID0 (`/dev/md127`, 512K chunk, ext4 `rw,relatime,discard,stripe=256`).
+- **Observed I/O Configuration (all runs)**: `wal_format_version=8`, `wal_io_mode=parallel`, `v8_data_backend=worker`, `data_o_direct=true`, `frontier_o_direct=true`, `sync_o_direct=false`, `wal_io_stable=true`.
+- **Local Result Archive**: `u46a-phase-a-retest.tar.gz` (`5,495,140` bytes, SHA-256 `56c7a281581c0ab43d92b61c5124f330ed4031fa34b9d8957e9789b1a2928684`, verified OK). `summary.json` reports `complete: true` (`18/18`), `remote-exit.json` reports `failed: false` (`runs_started: 18`), and all temporary cloud resources (VM, boot disk, firewall rule, subnet, isolated VPC) were deleted and verified absent.
+
+### SSD Qualification Gate (`Segment`, Unprofiled, `num=100,000`)
+
+| Workload | Throughput (puts/s) | CPU/put (μs) | Syncs | `wal_io_stable` | Gate |
+| --- | ---: | ---: | ---: | --- | --- |
+| `qual-w16` | 52,725.2 | 55.43 | 11,897 | `true` | **PASS** (≥ 45,000) |
+| `qual-w32` | 64,977.5 | 72.49 | 9,325 | `true` | **PASS** (≥ 58,000) |
+
+### Phase A Gate Results (`--features bench`, `worker_local` `short` `event_driven` 5 μs `io_uring`, 3 Repetitions)
+
+Arm C enables `--wal-cpu-attribution-sample-every 16 --mutex-lock-sample-every 16` and `TOYKV_BENCH_V8_WORKER_CRITICAL_PATH=1` (diagnostic only, not an unprofiled throughput score).
+
+| Workload | Arm | Throughput (puts/s) | CPU/put (μs) | P99 (ms) | Gate Comparison | Throughput Δ | CPU/put Δ | Gate |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- |
+| `w8-point` | `A: Base OFF` | 32,716.9 | 39.03 | 0.857 | — | — | — | — |
+| `w8-point` | `B: Head OFF` | 32,678.5 | 38.91 | 0.810 | `B vs A` (limit: tp ≥ -2%, cpu ≤ +2%) | +1.66% | **-0.31%** | **PASS** |
+| `w8-point` | `C: Head ON` | 32,142.5 | 42.61 | 0.838 | `C vs B` (limit: tp ≥ -5%, cpu ≤ +5%) | -1.64% | **+9.61%** | **FAIL** |
+| `w16-point` | `A: Base OFF` | 51,728.0 | 46.85 | 0.930 | — | — | — | — |
+| `w16-point` | `B: Head OFF` | 52,242.0 | 46.87 | 0.916 | `B vs A` (limit: tp ≥ -2%, cpu ≤ +2%) | +1.57% | **+0.31%** | **PASS** |
+| `w16-point` | `C: Head ON` | 49,832.1 | 51.22 | 0.942 | `C vs B` (limit: tp ≥ -5%, cpu ≤ +5%) | -4.89% | **+9.47%** | **FAIL** |
+
+> Per-repetition paired deltas (medians shown above):
+> - `w8-point` `B vs A`: throughput `[+1.66%, -3.76%, +4.55%]` (median `+1.66%`), CPU/put `[+0.95%, -0.31%, -0.75%]` (median `-0.31%`)
+> - `w8-point` `C vs B`: throughput `[-1.64%, +5.03%, -8.66%]` (median `-1.64%`), CPU/put `[+8.85%, +9.61%, +9.78%]` (median `+9.61%`)
+> - `w16-point` `B vs A`: throughput `[+3.41%, -1.03%, +1.57%]` (median `+1.57%`), CPU/put `[+0.65%, -0.37%, +0.31%]` (median `+0.31%`)
+> - `w16-point` `C vs B`: throughput `[-4.61%, -4.89%, -5.95%]` (median `-4.89%`), CPU/put `[+8.24%, +9.47%, +9.56%]` (median `+9.47%`)
+
+### Clean `--features bench` Attribution (`arm_c_head_on`, 3-Rep Medians)
+
+#### Split Mutex Lock Diagnostics (per 100,000 Puts)
+
+| Lock | `w8-point` Acq | `w8-point` Contended | `w8-point` Wait (ms) | `w8-point` Hold (ms) | `w16-point` Acq | `w16-point` Contended | `w16-point` Wait (ms) | `w16-point` Hold (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `mvcc_sequencer` | 100,000 | **28,953** | **314.70** | **453.62** | 100,000 | **54,551** | **2,310.38** | **765.47** |
+| `v8_coordinator_state_admission` | 100,000 | 5,473 | 42.06 | 132.86 | 100,000 | 10,432 | 119.86 | 186.03 |
+| `reservation_owner_admission` | 100,000 | 2,448 | 10.72 | 109.51 | 100,000 | 4,935 | 20.27 | 122.71 |
+| `resource_ledger_admission` | 100,490 | 0 | 11.96 | 39.02 | 100,450 | 0 | 12.09 | 40.58 |
+| `v8_frontier_allocator_admission` | 100,000 | 112 | 6.27 | 38.92 | 100,000 | 144 | 8.32 | 60.10 |
+| `v8_ticket_resources_producer` | 100,000 | 304 | 5.50 | 23.27 | 100,000 | 1,394 | 10.59 | 36.53 |
+| `reservation_owner_retire` | 25,262 | 400 | 17.21 | 72.08 | 15,108 | 944 | 3.44 | 58.55 |
+| `resource_ledger_retire` | 25,262 | 0 | 3.12 | 53.07 | 15,108 | 0 | 1.72 | 45.34 |
+| `v8_ticket_resources_retire` | 50,524 | 32 | 2.27 | 12.50 | 30,216 | 240 | 2.14 | 21.42 |
+
+#### Sampled Point Producer CPU Sub-stages (Mean μs/put, 3-Rep Medians)
+
+| Stage | `w8-point` CPU (μs) | `w8-point` Wall (μs) | `w16-point` CPU (μs) | `w16-point` Wall (μs) |
+| --- | ---: | ---: | ---: | ---: |
+| `input_build` | 0.49 | 0.49 | 0.66 | 0.66 |
+| `preflight` | 0.42 | 0.42 | 0.52 | 0.52 |
+| `point_buffer_preallocation` | 1.16 | 1.15 | 1.44 | 1.43 |
+| `sequencer_wait` | 1.30 | 3.28 | 3.32 | 21.73 |
+| `sequencer_hold` (total) | 7.12 | 7.41 | 9.43 | 10.68 |
+| — `commit_setup` | 0.45 | 0.45 | 0.61 | 0.62 |
+| — `admission` (total) | 5.58 | 5.86 | 7.36 | 8.52 |
+| — — `admit_reserve_resources` | 1.12 | 1.12 | 1.49 | 1.55 |
+| — — `admit_data_buffer_acquire` | 0.29 | 0.28 | 0.37 | 0.37 |
+| — — `admit_coordinator_enter_and_alloc_lock` | 0.51 | 0.75 | 0.85 | 1.88 |
+| — — `admit_register_callback` | 0.45 | 0.48 | 0.57 | 0.64 |
+| — — `admit_ticket_publish_and_signal` | 0.58 | 0.58 | 0.67 | 0.68 |
+| — — `admit_ticket_resources` | 0.00 | 0.00 | 0.00 | 0.00 |
+| `frame_finish` | 11.30 | 14.86 | 10.86 | 18.40 |
+| **`producer_total`** | **23.79** | **30.05** | **29.22** | **56.55** |
+
+### Findings & Next Steps
+
+1. **`B vs A` OFF-mode overhead is fixed**: isolating `CountingSystemAlloc` behind `bench-alloc` reduced `B vs A` CPU/put Δ from `+2.36% / +3.08%` to `-0.31% / +0.31%`, passing the `≤ +2%` gate on both workloads.
+2. **`C vs B` ON-mode overhead remains `+9.61% / +9.47%` CPU/put at `sample_every=16`**: even with `alloc_diagnostics` completely excluded, combining `--wal-cpu-attribution-sample-every 16` (including 6 nested `AdmissionSubstageScope` `Instant` + `CLOCK_THREAD_CPUTIME_ID` pairs per sampled put), `--mutex-lock-sample-every 16` across 6+ producer locks, and `TOYKV_BENCH_V8_WORKER_CRITICAL_PATH=1` exceeds the `+5%` gate, so Phase B was halted.
+3. **Producer bottleneck confirmed without allocator wrapper overhead**: `mvcc_sequencer` exhibits **29.0%** contention at `w8-point` (`314.70 ms` wait) and **54.6%** contention at `w16-point` (`2,310.38 ms` wait, `21.73 μs` wall wait), with `admission` accounting for **79.8%** (`8.52 / 10.68 μs`) of `sequencer_hold`.
+4. **Next**: either re-run Phase A → Phase B at a coarser sampling interval (e.g., `sample_every=64`) to pass the `≤ +5%` ON-mode gate, or proceed directly to **U4.6b** (shortening the `mvcc_sequencer` critical section by moving non-sequenced admission work off-lock).
