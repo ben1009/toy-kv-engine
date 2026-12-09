@@ -27,10 +27,11 @@ pub(crate) enum MutexLockKind {
     V8FrontierAllocatorAdmission,
     V8TicketResourcesProducer,
     V8TicketResourcesRetire,
+    V8DataSubmission,
 }
 
-#[cfg(feature = "bench")]
-const LOCK_KIND_COUNT: usize = 14;
+#[cfg(any(feature = "bench", test))]
+const LOCK_KIND_COUNT: usize = 15;
 #[cfg(feature = "bench")]
 const HISTOGRAM_BUCKETS: usize = 64;
 
@@ -185,6 +186,7 @@ fn lock_name(kind: MutexLockKind) -> &'static str {
         MutexLockKind::V8FrontierAllocatorAdmission => "v8_frontier_allocator_admission",
         MutexLockKind::V8TicketResourcesProducer => "v8_ticket_resources_producer",
         MutexLockKind::V8TicketResourcesRetire => "v8_ticket_resources_retire",
+        MutexLockKind::V8DataSubmission => "v8_data_submission",
     }
 }
 
@@ -348,6 +350,7 @@ pub fn snapshot() -> Option<MutexLockDiagnosticsSnapshot> {
                 MutexLockKind::V8FrontierAllocatorAdmission,
                 MutexLockKind::V8TicketResourcesProducer,
                 MutexLockKind::V8TicketResourcesRetire,
+                MutexLockKind::V8DataSubmission,
             ]
             .into_iter()
             .map(|kind| snapshot_lock(kind, &threads))
@@ -445,8 +448,8 @@ impl Drop for MutexLockTimer {
 
 #[cfg(test)]
 thread_local! {
-    static TEST_THREAD_ACQUISITIONS: [std::cell::Cell<u64>; 14] =
-        const { [const { std::cell::Cell::new(0) }; 14] };
+    static TEST_THREAD_ACQUISITIONS: [std::cell::Cell<u64>; LOCK_KIND_COUNT] =
+        const { [const { std::cell::Cell::new(0) }; LOCK_KIND_COUNT] };
 }
 
 #[cfg(test)]

@@ -3535,6 +3535,15 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
     /// Queue a preallocated group. Backpressure counts queued and in-flight
     /// groups together, not just groups already submitted to the ring.
     pub(crate) fn submit_group(&self, group: WriteGroup<B>) -> Result<u64> {
+        let group_id = self.enqueue_group_without_wake(group)?;
+        self.signal_worker_if_waiting();
+
+        Ok(group_id)
+    }
+
+    /// Queue a preallocated group without signaling the worker eventfd yet, so
+    /// callers can release outer locks before waking the I/O worker.
+    pub(crate) fn enqueue_group_without_wake(&self, group: WriteGroup<B>) -> Result<u64> {
         #[cfg(feature = "bench")]
         let mut group = group;
         #[cfg(feature = "bench")]
@@ -3594,24 +3603,7 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
             );
             drop(state);
             match send_result {
-                Ok(()) => {
-                    // The channel wakes the idle receive path. Signal the
-                    // eventfd only when the worker is about to wait on ring
-                    // progress; a wakeup failure cannot undo group admission.
-                    match crate::wal::data_submit_cpu::measure!(
-                        WorkerSignal,
-                        self.wake.signal_if_waiting()
-                    ) {
-                        Ok(wrote_eventfd) => {
-                            self.sync_progress.record_worker_eventfd_notification();
-                            if wrote_eventfd {
-                                self.sync_progress.record_worker_eventfd_write();
-                            }
-                        }
-                        Err(error) => log::error!("failed to wake WAL I/O worker: {error}"),
-                    }
-                    Ok(group_id.0)
-                }
+                Ok(()) => Ok(group_id.0),
                 Err(error) => {
                     drop(error.0);
                     Err(anyhow!("WAL I/O worker has stopped"))
@@ -3621,6 +3613,22 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
             Err(anyhow!("WAL I/O group identifier overflow"))
         }
         .with_context(|| format!("failed to enqueue WAL group for tickets {tickets:?}"))
+    }
+
+    /// Wake the I/O worker if it is currently waiting on ring/eventfd progress.
+    pub(crate) fn signal_worker_if_waiting(&self) {
+        // The channel wakes the idle receive path. Signal the eventfd only when
+        // the worker is about to wait on ring progress; a wakeup failure cannot
+        // undo group admission.
+        match crate::wal::data_submit_cpu::measure!(WorkerSignal, self.wake.signal_if_waiting()) {
+            Ok(wrote_eventfd) => {
+                self.sync_progress.record_worker_eventfd_notification();
+                if wrote_eventfd {
+                    self.sync_progress.record_worker_eventfd_write();
+                }
+            }
+            Err(error) => log::error!("failed to wake WAL I/O worker: {error}"),
+        }
     }
 
     pub(crate) fn is_quiescent(&self) -> bool {
