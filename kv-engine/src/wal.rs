@@ -3389,6 +3389,17 @@ impl Wal {
         self.finish_v8_parallel_admission(writer, job)
     }
 
+    pub(crate) fn try_prereserve_v8_point_resources(
+        &self,
+        scratch: &mut v8::leader::WalV8PointAdmissionScratch<'_>,
+    ) -> bool {
+        if let Some(writer) = &self.v8_parallel {
+            return writer.try_prereserve_point_resources(scratch);
+        }
+
+        false
+    }
+
     pub(crate) fn try_preallocate_v8_point_buffer(
         &self,
         scratch: &mut v8::leader::WalV8PointAdmissionScratch<'_>,

@@ -122,6 +122,11 @@ impl WalV8ReservationOwner {
         })
     }
 
+    /// Return whether `reservation` belongs to this image owner.
+    pub(crate) fn owns_batch_reservation(&self, reservation: &WalV7OwnedBatchReservation) -> bool {
+        reservation.belongs_to(&self.image_owner)
+    }
+
     /// Give the segment lifecycle the same image owner and retained ledger used
     /// by the writer, so source cleanup releases the matching charges.
     pub(crate) fn image_owner(&self) -> Arc<WalV7ReservationOwner> {
@@ -194,6 +199,21 @@ impl WalV8ReservationOwner {
             self.batch_charge(logical_batch_bytes, frame_buffer_bytes)?;
         self.image_owner
             .reserve_batch_charge(charge, marker_source_bytes)
+            .map_err(Into::into)
+    }
+
+    /// Speculatively reserve Point batch resources off-sequencer only when at
+    /// least one full batch of headroom remains, so a queued writer cannot steal
+    /// the last remaining quota unit from an operation holding `write_lock`.
+    pub(crate) fn reserve_batch_with_headroom(
+        self: &Arc<Self>,
+        logical_batch_bytes: u64,
+        frame_buffer_bytes: u64,
+    ) -> Result<WalV7OwnedBatchReservation> {
+        let (charge, marker_source_bytes) =
+            self.batch_charge(logical_batch_bytes, frame_buffer_bytes)?;
+        self.image_owner
+            .reserve_batch_charge_with_headroom(charge, marker_source_bytes, charge)
             .map_err(Into::into)
     }
 

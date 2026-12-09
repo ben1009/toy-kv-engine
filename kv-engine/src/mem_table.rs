@@ -4950,6 +4950,17 @@ impl MemTable {
         Ok((Some(ticket), Some(frame_job)))
     }
 
+    pub(crate) fn try_prereserve_prepared_v8_point_resources(
+        &self,
+        scratch: &mut crate::wal::v8::leader::WalV8PointAdmissionScratch<'_>,
+    ) -> bool {
+        if let Some(wal) = &self.wal {
+            return wal.try_prereserve_v8_point_resources(scratch);
+        }
+
+        false
+    }
+
     pub(crate) fn try_preallocate_prepared_v8_point_buffer_only(
         &self,
         scratch: &mut crate::wal::v8::leader::WalV8PointAdmissionScratch<'_>,

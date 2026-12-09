@@ -495,19 +495,35 @@ impl WalV7ReservationOwner {
         charge: WalV7ResourceCharge,
         frontier_source_credit: u64,
     ) -> Result<WalV7OwnedBatchReservation, WalV7ReservationError> {
+        self.reserve_batch_charge_with_headroom(
+            charge,
+            frontier_source_credit,
+            WalV7ResourceCharge::default(),
+        )
+    }
+
+    /// Reserve a checked versioned-WAL batch charge only if at least
+    /// `headroom` capacity remains after charging `charge`.
+    pub(crate) fn reserve_batch_charge_with_headroom(
+        self: &Arc<Self>,
+        charge: WalV7ResourceCharge,
+        frontier_source_credit: u64,
+        headroom: WalV7ResourceCharge,
+    ) -> Result<WalV7OwnedBatchReservation, WalV7ReservationError> {
         if charge.logical_wal_bytes < WAL_V7_FRAME_LEN as u64
             || frontier_source_credit < WAL_V7_FRAME_LEN as u64
             || charge.source_spool_bytes < frontier_source_credit
         {
             return Err(WalV7ReservationError::InvalidBatchLength);
         }
-        self.reserve_owned_batch(charge, frontier_source_credit)
+        self.reserve_owned_batch(charge, frontier_source_credit, headroom)
     }
 
     fn reserve_owned_batch(
         self: &Arc<Self>,
         charge: WalV7ResourceCharge,
         frontier_source_credit: u64,
+        headroom: WalV7ResourceCharge,
     ) -> Result<WalV7OwnedBatchReservation, WalV7ReservationError> {
         let (_owner_lock_timer, mut state) =
             mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwnerAdmission);
@@ -518,7 +534,7 @@ impl WalV7ReservationOwner {
             .active_batch_operations
             .checked_add(1)
             .ok_or(WalV7ReservationError::ArithmeticOverflow)?;
-        let reservation = self.ledger.reserve(charge)?;
+        let reservation = self.ledger.reserve_with_headroom(charge, headroom)?;
         let id = reservation.id;
         state.reservations.insert(id, reservation);
         state.active_batch_operations = active_batch_operations;
@@ -851,6 +867,11 @@ pub(crate) struct WalV7DurableBatchRetirementCounts {
 }
 
 impl WalV7OwnedBatchReservation {
+    /// Return whether this reservation was issued by `owner`.
+    pub(crate) fn belongs_to(&self, owner: &Arc<WalV7ReservationOwner>) -> bool {
+        Arc::ptr_eq(&self.operation.owner, owner)
+    }
+
     /// Mark the reservation persistent immediately after coordinates advance.
     pub(crate) fn mark_admitted(&mut self) {
         self.operation.admitted.store(true, Ordering::Release);
@@ -1152,19 +1173,29 @@ impl WalV7ResourceLedger {
         &self,
         charge: WalV7ResourceCharge,
     ) -> Result<WalV7Reservation, WalV7ReservationError> {
-        self.reserve_with_priority(charge, false)
+        self.reserve_with_priority(charge, WalV7ResourceCharge::default(), false)
+    }
+
+    /// Atomically charge `charge` only if `charge + headroom` fits within limits.
+    pub(crate) fn reserve_with_headroom(
+        &self,
+        charge: WalV7ResourceCharge,
+        headroom: WalV7ResourceCharge,
+    ) -> Result<WalV7Reservation, WalV7ReservationError> {
+        self.reserve_with_priority(charge, headroom, false)
     }
 
     pub(crate) fn reserve_maintenance(
         &self,
         charge: WalV7ResourceCharge,
     ) -> Result<WalV7Reservation, WalV7ReservationError> {
-        self.reserve_with_priority(charge, true)
+        self.reserve_with_priority(charge, WalV7ResourceCharge::default(), true)
     }
 
     fn reserve_with_priority(
         &self,
         charge: WalV7ResourceCharge,
+        headroom: WalV7ResourceCharge,
         maintenance: bool,
     ) -> Result<WalV7Reservation, WalV7ReservationError> {
         if charge.is_empty() {
@@ -1173,20 +1204,24 @@ impl WalV7ResourceLedger {
 
         let (_lock_timer, mut state) =
             mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedgerAdmission);
-        self.reserve_with_priority_locked(&mut state, charge, maintenance)
+        self.reserve_with_priority_locked(&mut state, charge, headroom, maintenance)
     }
 
     fn reserve_with_priority_locked(
         &self,
         state: &mut LedgerState,
         charge: WalV7ResourceCharge,
+        headroom: WalV7ResourceCharge,
         maintenance: bool,
     ) -> Result<WalV7Reservation, WalV7ReservationError> {
         let next = state
             .charged
             .checked_add(charge)
             .ok_or(WalV7ReservationError::ArithmeticOverflow)?;
-        self.check_charge_limits(next, maintenance, state.source_spool_generation)?;
+        let with_headroom = next
+            .checked_add(headroom)
+            .ok_or(WalV7ReservationError::ArithmeticOverflow)?;
+        self.check_charge_limits(with_headroom, maintenance, state.source_spool_generation)?;
         let next_id = state
             .next_id
             .checked_add(1)

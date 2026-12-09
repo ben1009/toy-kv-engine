@@ -86,6 +86,7 @@ struct PreparedV8PointPut<'a> {
     prefixed: Vec<u8>,
     point_scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,
     point_buffer_preallocated: bool,
+    point_resources_prereserved: bool,
 }
 
 struct AdmittedV8PointPut<'mvcc, 'mem> {
@@ -1661,6 +1662,8 @@ impl LsmMvccInner {
         let mut point_scratch = crate::wal::v8::leader::WalV8PointAdmissionScratch::new(prepared);
         #[cfg(feature = "bench")]
         let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
+        let point_resources_prereserved =
+            memtable.try_prereserve_prepared_v8_point_resources(&mut point_scratch);
         let point_buffer_preallocated =
             memtable.try_preallocate_prepared_v8_point_buffer_only(&mut point_scratch);
         #[cfg(feature = "bench")]
@@ -1681,6 +1684,7 @@ impl LsmMvccInner {
             prefixed,
             point_scratch,
             point_buffer_preallocated,
+            point_resources_prereserved,
         })
     }
 
@@ -1697,6 +1701,7 @@ impl LsmMvccInner {
             prefixed,
             point_scratch,
             point_buffer_preallocated,
+            point_resources_prereserved,
         } = prepared;
 
         #[cfg(feature = "bench")]
@@ -1740,7 +1745,7 @@ impl LsmMvccInner {
         let substage_scope = cpu_attribution
             .as_ref()
             .map(|_| crate::mem_table::AdmissionSubstageScope::enter());
-        let admission_result = if point_buffer_preallocated {
+        let admission_result = if point_buffer_preallocated || point_resources_prereserved {
             memtable.admit_prepared_v8_point_pitr_wal_batch_only_with_guard(
                 point_scratch,
                 commit_ts,
