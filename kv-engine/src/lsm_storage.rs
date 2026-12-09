@@ -41345,27 +41345,51 @@ mod tests {
         engine.inner.set_v8_point_prereserve_for_test(true)?;
 
         let source = engine.inner.state.load().memtable.clone();
-        let pause = crate::lsm_storage::native_write::NativeWritePause::new(
-            crate::lsm_storage::native_write::NativeWriteStage::BeforeWalAdmission,
-        );
-        *engine.inner.native_write_pause.lock() = Some(Arc::clone(&pause));
+        let mvcc = Arc::clone(engine.inner.mvcc.as_ref().expect("mvcc initialized"));
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let (stage1_tx, stage1_rx) = std::sync::mpsc::channel();
+        struct Stage1HookGuard {
+            mvcc: Arc<crate::mvcc::LsmMvccInner>,
+            gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        }
+        impl Drop for Stage1HookGuard {
+            fn drop(&mut self) {
+                *self.mvcc.v8_point_stage1_hook.lock() = None;
+                let mut open = self.gate.0.lock().expect("stage1 gate mutex");
+                *open = true;
+                self.gate.1.notify_all();
+            }
+        }
+        *mvcc.v8_point_stage1_hook.lock() = Some(Arc::new({
+            let gate = Arc::clone(&gate);
+            move || {
+                let _ = stage1_tx.send(());
+                let mut open = gate.0.lock().expect("stage1 gate mutex");
+                while !*open {
+                    open = gate.1.wait(open).expect("stage1 gate wait");
+                }
+            }
+        }));
 
         std::thread::scope(|scope| -> anyhow::Result<()> {
-            let _release_guard = NativeWritePauseReleaseGuard(Arc::clone(&pause));
+            let _hook_guard = Stage1HookGuard {
+                mvcc: Arc::clone(&mvcc),
+                gate: Arc::clone(&gate),
+            };
             let writer_engine = Arc::clone(&engine);
-            let writer = scope.spawn(move || {
-                writer_engine
-                    .inner
-                    .put_with_native_write_pause_before_admission_for_test(KEY, VALUE)
-            });
+            let writer = scope.spawn(move || writer_engine.put(KEY, VALUE));
 
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()?;
-            runtime.block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(5), pause.reached.notified())
-                    .await
-            })?;
+            stage1_rx.recv_timeout(std::time::Duration::from_secs(5))?;
+            assert_eq!(
+                source.v8_point_prereserve_hits_for_test(),
+                1,
+                "paused writer must hold an active off-sequencer pre-reservation at Stage 1"
+            );
+            assert_eq!(
+                source.v8_point_prereserve_consumed_for_test(),
+                0,
+                "pre-reservation must remain unconsumed while paused before sequencer"
+            );
 
             let rotation_engine = Arc::clone(&engine);
             let rotation = scope.spawn(move || rotation_engine.create_recovery_point());
@@ -41383,11 +41407,15 @@ mod tests {
                 std::thread::yield_now();
             }
 
-            pause.release_blocking();
+            {
+                let mut open = gate.0.lock().expect("stage1 gate mutex");
+                *open = true;
+                gate.1.notify_all();
+            }
             let write_result = writer.join().expect("paused writer thread must not panic");
             assert!(
                 write_result.is_err(),
-                "a write paused before admission must fail cleanly across rotation"
+                "a write paused at Stage 1 must fail cleanly at the PITR barrier and drop its pre-reservation"
             );
             assert!(matches!(
                 rotation.join().expect("rotation thread must not panic")?,
@@ -41395,15 +41423,17 @@ mod tests {
             ));
             Ok(())
         })?;
-        *engine.inner.native_write_pause.lock() = None;
 
         let successor = engine.inner.state.load().memtable.clone();
         assert!(!Arc::ptr_eq(&source, &successor));
+        assert_eq!(source.v8_point_prereserve_consumed_for_test(), 0);
         assert_eq!(engine.get(KEY)?, None);
 
         // Successor inherits pre-reserve and succeeds cleanly.
-        engine.put(KEY, VALUE)?;
-        assert_eq!(engine.get(KEY)?.as_deref(), Some(VALUE));
+        const AFTER_KEY: &[u8] = b"prereserve-after-rotation";
+        engine.put(AFTER_KEY, VALUE)?;
+        assert_eq!(engine.get(AFTER_KEY)?.as_deref(), Some(VALUE));
+        assert!(successor.v8_point_prereserve_consumed_for_test() >= 1);
         #[cfg(feature = "bench")]
         {
             let successor_diag = successor
@@ -41422,7 +41452,8 @@ mod tests {
         reopen_options.pitr_repository = Some(repository);
         let reopened =
             KvEngine::open_with_wal_io_mode(&database, reopen_options, WalIoMode::Parallel)?;
-        assert_eq!(reopened.get(KEY)?.as_deref(), Some(VALUE));
+        assert_eq!(reopened.get(KEY)?, None);
+        assert_eq!(reopened.get(AFTER_KEY)?.as_deref(), Some(VALUE));
         reopened.close()?;
 
         Ok(())

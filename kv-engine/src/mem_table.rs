@@ -5252,6 +5252,20 @@ impl MemTable {
     }
 
     #[cfg(test)]
+    pub(crate) fn v8_point_prereserve_hits_for_test(&self) -> u64 {
+        self.wal
+            .as_ref()
+            .map_or(0, Wal::v8_point_prereserve_hits_for_test)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v8_point_prereserve_consumed_for_test(&self) -> u64 {
+        self.wal
+            .as_ref()
+            .map_or(0, Wal::v8_point_prereserve_consumed_for_test)
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_v8_point_buffer_preallocation_for_test(&self, enabled: bool) -> Result<()> {
         self.wal
             .as_ref()
@@ -8380,15 +8394,17 @@ mod tests {
         let (header, empty_anchor) = install_empty_v8(&path)?;
         let installed = recover_v8(&path, header, &[empty_anchor])?;
 
-        // Give the ledger room for 4 single-frame charges beyond the active image,
-        // then let 3 concurrent Points try off-sequencer pre-reservation while a
-        // 3-unit-equivalent batch already holds mvcc.write_lock.
+        // Leave 48 KiB (25% of 192 KiB usable source spool) + 2 Point charges
+        // remaining so 2 of the 3 Points succeed off-sequencer pre-reservation,
+        // the 3rd falls back, and the 25% headroom still protects the 3-frame Batch.
         let segment_limit = 64 * 1024;
         let one_batch_source_charge = 2 * crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64;
         let initial_source_charge = crate::wal::v8::WAL_V8_HEADER_LEN as u64
             + crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64;
         let workspace_bytes = segment_limit + initial_source_charge;
-        let max_source_spool_bytes = 1024 * 1024;
+        let max_source_spool_bytes = 192 * 1024;
+        let usable_source_spool = max_source_spool_bytes - workspace_bytes;
+        let safety_headroom = usable_source_spool / 4;
         let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
             max_logical_wal_bytes: segment_limit,
             max_source_spool_bytes,
@@ -8432,12 +8448,11 @@ mod tests {
         };
         memtable.set_v8_point_prereserve_for_test(true)?;
 
-        // Leave 4 * one_batch_source_charge remaining in usable source spool.
         let snapshot = ledger_for_fill.snapshot();
         let remaining_before_fill = max_source_spool_bytes
             .saturating_sub(snapshot.source_spool_bytes)
             .saturating_sub(snapshot.recovery_workspace_bytes)
-            .saturating_sub(4 * one_batch_source_charge);
+            .saturating_sub(safety_headroom + 2 * one_batch_source_charge);
         let _fill_spool = ledger_for_fill
             .reserve(crate::wal::v7::admission::WalV7ResourceCharge {
                 source_spool_bytes: remaining_before_fill,
@@ -8446,7 +8461,7 @@ mod tests {
             .expect("fill_spool");
 
         let mvcc = LsmMvccInner::new(max_ts);
-        let big_val = Bytes::from(vec![0x5a; 8 * 1024]);
+        let big_val = Bytes::from(vec![0x5a; 20 * 1024]);
         let batch_entries = [(
             Bytes::from_static(b"batch-key"),
             big_val,
@@ -8454,6 +8469,18 @@ mod tests {
         )];
 
         std::thread::scope(|scope| -> Result<()> {
+            let (stage1_tx, stage1_rx) = std::sync::mpsc::channel();
+            struct ClearStage1Hook<'a>(&'a LsmMvccInner);
+            impl Drop for ClearStage1Hook<'_> {
+                fn drop(&mut self) {
+                    *self.0.v8_point_stage1_hook.lock() = None;
+                }
+            }
+            *mvcc.v8_point_stage1_hook.lock() = Some(Arc::new(move || {
+                let _ = stage1_tx.send(());
+            }));
+            let _clear_hook = ClearStage1Hook(&mvcc);
+
             let write_guard = mvcc.write_lock.lock();
             let mut competing_puts = Vec::new();
             for idx in 0..3 {
@@ -8465,9 +8492,15 @@ mod tests {
                 }));
             }
 
-            // Give the competing puts time to attempt off-sequencer pre-reservation
-            // and block on write_lock.
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            // Wait deterministically for all 3 competing Points to finish Stage 1
+            // (pre-reservation attempt) and queue on mvcc.write_lock.
+            for _ in 0..3 {
+                stage1_rx.recv_timeout(std::time::Duration::from_secs(5))?;
+            }
+            assert!(
+                memtable.v8_point_prereserve_hits_for_test() >= 1,
+                "expected at least one competing Point to hold an active off-sequencer pre-reservation"
+            );
 
             // The batch holding the sequencer must still succeed without spurious
             // SourceSpoolLimit from off-sequencer Point pre-reservations.

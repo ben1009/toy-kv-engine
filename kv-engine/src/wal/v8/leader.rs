@@ -341,13 +341,13 @@ pub(crate) struct WalV8ParallelWriter {
     point_buffer_preallocation_fallbacks: AtomicU64,
     #[cfg(feature = "bench")]
     point_prereserve_attempts: AtomicU64,
-    #[cfg(feature = "bench")]
+    #[cfg(any(test, feature = "bench"))]
     point_prereserve_hits: AtomicU64,
     #[cfg(feature = "bench")]
     point_prereserve_quota_fallbacks: AtomicU64,
     #[cfg(feature = "bench")]
     point_prereserve_owner_mismatch: AtomicU64,
-    #[cfg(feature = "bench")]
+    #[cfg(any(test, feature = "bench"))]
     point_prereserve_consumed: AtomicU64,
     point_buffer_preallocations_in_flight: Arc<AtomicUsize>,
     #[cfg(feature = "bench")]
@@ -12892,13 +12892,13 @@ impl WalV8LeaderWriter {
             point_buffer_preallocation_fallbacks: AtomicU64::new(0),
             #[cfg(feature = "bench")]
             point_prereserve_attempts: AtomicU64::new(0),
-            #[cfg(feature = "bench")]
+            #[cfg(any(test, feature = "bench"))]
             point_prereserve_hits: AtomicU64::new(0),
             #[cfg(feature = "bench")]
             point_prereserve_quota_fallbacks: AtomicU64::new(0),
             #[cfg(feature = "bench")]
             point_prereserve_owner_mismatch: AtomicU64::new(0),
-            #[cfg(feature = "bench")]
+            #[cfg(any(test, feature = "bench"))]
             point_prereserve_consumed: AtomicU64::new(0),
             point_buffer_preallocations_in_flight: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "bench")]
@@ -13665,6 +13665,16 @@ impl WalV8ParallelWriter {
             .store(enabled, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub(crate) fn point_prereserve_hits_for_test(&self) -> u64 {
+        self.point_prereserve_hits.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn point_prereserve_consumed_for_test(&self) -> u64 {
+        self.point_prereserve_consumed.load(Ordering::Relaxed)
+    }
+
     fn should_prereserve_point_resources(&self) -> bool {
         #[cfg(test)]
         {
@@ -13933,7 +13943,7 @@ impl WalV8ParallelWriter {
                 .fetch_add(1, Ordering::Relaxed);
             return false;
         };
-        #[cfg(feature = "bench")]
+        #[cfg(any(test, feature = "bench"))]
         self.point_prereserve_hits.fetch_add(1, Ordering::Relaxed);
         scratch.set_prereserved_resources(reservation);
         true
@@ -14157,7 +14167,7 @@ impl WalV8ParallelWriter {
                     .as_ref()
                     .is_some_and(|owner| owner.owns_batch_reservation(&res)) =>
             {
-                #[cfg(feature = "bench")]
+                #[cfg(any(test, feature = "bench"))]
                 self.point_prereserve_consumed
                     .fetch_add(1, Ordering::Relaxed);
                 Ok(Some(res))

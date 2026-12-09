@@ -3433,6 +3433,20 @@ impl Wal {
     }
 
     #[cfg(test)]
+    pub(crate) fn v8_point_prereserve_hits_for_test(&self) -> u64 {
+        self.v8_parallel
+            .as_ref()
+            .map_or(0, |writer| writer.point_prereserve_hits_for_test())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v8_point_prereserve_consumed_for_test(&self) -> u64 {
+        self.v8_parallel
+            .as_ref()
+            .map_or(0, |writer| writer.point_prereserve_consumed_for_test())
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_v8_point_buffer_preallocation_for_test(&self, enabled: bool) -> Result<()> {
         self.v8_parallel
             .as_ref()
