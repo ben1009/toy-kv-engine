@@ -56,7 +56,7 @@
 
 ## 3. Preliminary Producer Attribution (`arm_c_head_on`, 3-Rep Medians)
 
-Although Phase B was halted, the 6 `arm_c_head_on` runs already establish the primary producer bottlenecks:
+Although Phase B was halted (and ON-mode overhead did not pass the ≤ +5% gate), the 6 `arm_c_head_on` runs provide directional evidence of producer contention:
 
 ### Split Mutex Lock Diagnostics (per 100,000 Puts)
 
@@ -182,5 +182,5 @@ Arm C enables `--wal-cpu-attribution-sample-every 16 --mutex-lock-sample-every 1
 
 1. **`B vs A` OFF-mode overhead is fixed**: isolating `CountingSystemAlloc` behind `bench-alloc` reduced `B vs A` CPU/put Δ from `+2.36% / +3.08%` to `-0.31% / +0.31%`, passing the `≤ +2%` gate on both workloads.
 2. **`C vs B` ON-mode overhead remains `+9.61% / +9.47%` CPU/put at `sample_every=16`**: even with `alloc_diagnostics` completely excluded, combining `--wal-cpu-attribution-sample-every 16` (including 6 nested `AdmissionSubstageScope` `Instant` + `CLOCK_THREAD_CPUTIME_ID` pairs per sampled put), `--mutex-lock-sample-every 16` across 6+ producer locks, and `TOYKV_BENCH_V8_WORKER_CRITICAL_PATH=1` exceeds the `+5%` gate, so Phase B was halted.
-3. **Producer bottleneck confirmed without allocator wrapper overhead**: `mvcc_sequencer` exhibits **29.0%** contention at `w8-point` (`314.70 ms` wait) and **54.6%** contention at `w16-point` (`2,310.38 ms` wait, `21.73 μs` wall wait), with `admission` accounting for **79.8%** (`8.52 / 10.68 μs`) of `sequencer_hold`.
-4. **Next**: either re-run Phase A → Phase B at a coarser sampling interval (e.g., `sample_every=64`) to pass the `≤ +5%` ON-mode gate, or proceed directly to **U4.6b** (shortening the `mvcc_sequencer` critical section by moving non-sequenced admission work off-lock).
+3. **Consistent directional producer-contention signal without allocator wrapper overhead**: `mvcc_sequencer` exhibits **29.0%** contention at `w8-point` (`314.70 ms` wait) and **54.6%** contention at `w16-point` (`2,310.38 ms` wait, `21.73 μs` wall wait), with `admission` accounting for **79.8%** (`8.52 / 10.68 μs`) of `sequencer_hold`. This is directional attribution only: because ON-mode overhead did not pass the `≤ +5%` gate, it does not constitute formal ON-gate-qualified proof or imply `mvcc_sequencer` is the sole or final bottleneck.
+4. **Next**: conclude U4.6a diagnostics (skipping Phase A3 and the 80-run Phase B) and merge PR #669 with diagnostics retained (production default remains `Segment`). Proceed to **U4.6b** (off-sequencer resource reservation and `DATA` buffer acquire, keeping ticket and `commit_ts` assignment inside the sequencer), and defer Global Allocator A/B to a standalone follow-up.
