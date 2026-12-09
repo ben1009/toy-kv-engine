@@ -3,6 +3,358 @@
 mod wal_timeline;
 mod wrapper;
 
+#[cfg(feature = "bench-alloc")]
+mod alloc_diagnostics {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    const SHARD_COUNT: usize = 64;
+
+    struct OpCounters {
+        count: AtomicU64,
+        bytes: AtomicU64,
+        sampled_wall_count: AtomicU64,
+        sampled_wall_ns: AtomicU64,
+        sampled_cpu_count: AtomicU64,
+        sampled_cpu_ns: AtomicU64,
+    }
+
+    impl OpCounters {
+        const fn new() -> Self {
+            Self {
+                count: AtomicU64::new(0),
+                bytes: AtomicU64::new(0),
+                sampled_wall_count: AtomicU64::new(0),
+                sampled_wall_ns: AtomicU64::new(0),
+                sampled_cpu_count: AtomicU64::new(0),
+                sampled_cpu_ns: AtomicU64::new(0),
+            }
+        }
+
+        fn reset(&self) {
+            self.count.store(0, Ordering::Relaxed);
+            self.bytes.store(0, Ordering::Relaxed);
+            self.sampled_wall_count.store(0, Ordering::Relaxed);
+            self.sampled_wall_ns.store(0, Ordering::Relaxed);
+            self.sampled_cpu_count.store(0, Ordering::Relaxed);
+            self.sampled_cpu_ns.store(0, Ordering::Relaxed);
+        }
+
+        fn read_totals(&self) -> (u64, u64, u64, u64, u64, u64) {
+            (
+                self.count.load(Ordering::Relaxed),
+                self.bytes.load(Ordering::Relaxed),
+                self.sampled_wall_count.load(Ordering::Relaxed),
+                self.sampled_wall_ns.load(Ordering::Relaxed),
+                self.sampled_cpu_count.load(Ordering::Relaxed),
+                self.sampled_cpu_ns.load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    #[repr(align(64))]
+    struct AllocShard {
+        in_flight: AtomicUsize,
+        alloc: OpCounters,
+        alloc_zeroed: OpCounters,
+        dealloc: OpCounters,
+        realloc: OpCounters,
+    }
+
+    impl AllocShard {
+        const fn new() -> Self {
+            Self {
+                in_flight: AtomicUsize::new(0),
+                alloc: OpCounters::new(),
+                alloc_zeroed: OpCounters::new(),
+                dealloc: OpCounters::new(),
+                realloc: OpCounters::new(),
+            }
+        }
+
+        fn reset(&self) {
+            self.alloc.reset();
+            self.alloc_zeroed.reset();
+            self.dealloc.reset();
+            self.realloc.reset();
+        }
+    }
+
+    struct ShardInFlightGuard<'a>(&'a AllocShard);
+
+    impl Drop for ShardInFlightGuard<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            self.0.in_flight.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    pub struct CountingSystemAlloc {
+        shards: [AllocShard; SHARD_COUNT],
+    }
+
+    impl CountingSystemAlloc {
+        pub const fn new() -> Self {
+            Self {
+                shards: [const { AllocShard::new() }; SHARD_COUNT],
+            }
+        }
+
+        #[inline]
+        fn shard(&self) -> &AllocShard {
+            #[cfg(target_os = "linux")]
+            let tid = {
+                // SAFETY: `pthread_self()` returns the calling thread's opaque ID without
+                // allocating.
+                unsafe { libc::pthread_self() as usize }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let tid = {
+                let stack_marker = 0u8;
+                (&raw const stack_marker) as usize
+            };
+            let idx = (tid.wrapping_mul(0x9e37_79b9_7f4a_7c15usize) >> 12) & (SHARD_COUNT - 1);
+            &self.shards[idx]
+        }
+
+        #[inline]
+        fn run_sampled<R>(
+            &self,
+            bytes: usize,
+            select: impl FnOnce(&AllocShard) -> &OpCounters,
+            op: impl FnOnce() -> R,
+        ) -> R {
+            let sample_every = ALLOC_SAMPLE_EVERY.load(Ordering::Relaxed);
+            if sample_every == 0 {
+                return op();
+            }
+            let shard = self.shard();
+            shard.in_flight.fetch_add(1, Ordering::SeqCst);
+            let _guard = ShardInFlightGuard(shard);
+            // Re-check after publishing `in_flight` so a closing `finish()` cut sees either
+            // `sample_every == 0` here or waits for this `in_flight` guard to drop.
+            let sample_every = ALLOC_SAMPLE_EVERY.load(Ordering::SeqCst);
+            if sample_every == 0 {
+                return op();
+            }
+            let counters = select(shard);
+            let seq = counters.count.fetch_add(1, Ordering::Relaxed) + 1;
+            counters.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+            if !seq.is_multiple_of(sample_every) {
+                return op();
+            }
+            // Alternate CPU-only and Wall-only brackets so `Instant::now()` and
+            // `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` do not contaminate each other.
+            if (seq / sample_every).is_multiple_of(2) {
+                let cpu_started = thread_cpu_time_ns();
+                let out = op();
+                let cpu_ns = thread_cpu_time_ns().saturating_sub(cpu_started);
+                counters.sampled_cpu_count.fetch_add(1, Ordering::Relaxed);
+                counters.sampled_cpu_ns.fetch_add(cpu_ns, Ordering::Relaxed);
+                out
+            } else {
+                let wall_started = Instant::now();
+                let out = op();
+                let wall_ns = wall_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                counters.sampled_wall_count.fetch_add(1, Ordering::Relaxed);
+                counters
+                    .sampled_wall_ns
+                    .fetch_add(wall_ns, Ordering::Relaxed);
+                out
+            }
+        }
+    }
+
+    static ALLOC_SAMPLE_EVERY: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    fn thread_cpu_time_ns() -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid, aligned `timespec` out-pointer for `clock_gettime`.
+            if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
+                return (ts.tv_sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(ts.tv_nsec as u64);
+            }
+            0
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
+    // SAFETY: Every method delegates directly to `std::alloc::System` with identical layout/pointer
+    // arguments and never allocates internally.
+    unsafe impl GlobalAlloc for CountingSystemAlloc {
+        #[inline]
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            self.run_sampled(
+                layout.size(),
+                |s| &s.alloc,
+                || {
+                    // SAFETY: Caller upholds `GlobalAlloc::alloc` contract; delegated to `System`.
+                    unsafe { System.alloc(layout) }
+                },
+            )
+        }
+
+        #[inline]
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            self.run_sampled(
+                layout.size(),
+                |s| &s.alloc_zeroed,
+                || {
+                    // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` contract; delegated to
+                    // `System`.
+                    unsafe { System.alloc_zeroed(layout) }
+                },
+            )
+        }
+
+        #[inline]
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            self.run_sampled(
+                layout.size(),
+                |s| &s.dealloc,
+                || {
+                    // SAFETY: Caller upholds `GlobalAlloc::dealloc` contract; delegated to
+                    // `System`.
+                    unsafe { System.dealloc(ptr, layout) }
+                },
+            );
+        }
+
+        #[inline]
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            self.run_sampled(
+                new_size,
+                |s| &s.realloc,
+                || {
+                    // SAFETY: Caller upholds `GlobalAlloc::realloc` contract; delegated to
+                    // `System`.
+                    unsafe { System.realloc(ptr, layout, new_size) }
+                },
+            )
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL_ALLOC: CountingSystemAlloc = CountingSystemAlloc::new();
+
+    fn wait_in_flight_zero() {
+        for shard in &GLOBAL_ALLOC.shards {
+            while shard.in_flight.load(Ordering::SeqCst) != 0 {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    pub struct AllocDiagnosticsGuard {
+        sample_every: u64,
+    }
+
+    impl AllocDiagnosticsGuard {
+        pub fn finish(mut self) -> Option<super::AllocDiagnosticsSnapshot> {
+            let sample_every = self.sample_every;
+            if sample_every == 0 {
+                return None;
+            }
+            self.sample_every = 0;
+            ALLOC_SAMPLE_EVERY.store(0, Ordering::SeqCst);
+            wait_in_flight_zero();
+
+            let mut alloc = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+            let mut alloc_zeroed = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+            let mut dealloc = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+            let mut realloc = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+            let acc = |dst: &mut (u64, u64, u64, u64, u64, u64),
+                       src: (u64, u64, u64, u64, u64, u64)| {
+                dst.0 = dst.0.saturating_add(src.0);
+                dst.1 = dst.1.saturating_add(src.1);
+                dst.2 = dst.2.saturating_add(src.2);
+                dst.3 = dst.3.saturating_add(src.3);
+                dst.4 = dst.4.saturating_add(src.4);
+                dst.5 = dst.5.saturating_add(src.5);
+            };
+            for shard in &GLOBAL_ALLOC.shards {
+                acc(&mut alloc, shard.alloc.read_totals());
+                acc(&mut alloc_zeroed, shard.alloc_zeroed.read_totals());
+                acc(&mut dealloc, shard.dealloc.read_totals());
+                acc(&mut realloc, shard.realloc.read_totals());
+            }
+
+            let scale = |sampled_ns: u64, count: u64, sampled_count: u64| -> Option<u64> {
+                (sampled_count > 0).then(|| {
+                    ((sampled_ns as u128 * count as u128) / sampled_count as u128)
+                        .min(u64::MAX as u128) as u64
+                })
+            };
+
+            Some(super::AllocDiagnosticsSnapshot {
+                sample_every,
+                thread_cpu_time_supported: cfg!(target_os = "linux"),
+                alloc_count: alloc.0,
+                alloc_bytes: alloc.1,
+                sampled_alloc_wall_count: alloc.2,
+                sampled_alloc_cpu_count: alloc.4,
+                estimated_alloc_wall_ns: scale(alloc.3, alloc.0, alloc.2),
+                estimated_alloc_cpu_ns: scale(alloc.5, alloc.0, alloc.4),
+                alloc_zeroed_count: alloc_zeroed.0,
+                alloc_zeroed_bytes: alloc_zeroed.1,
+                sampled_alloc_zeroed_wall_count: alloc_zeroed.2,
+                sampled_alloc_zeroed_cpu_count: alloc_zeroed.4,
+                estimated_alloc_zeroed_wall_ns: scale(
+                    alloc_zeroed.3,
+                    alloc_zeroed.0,
+                    alloc_zeroed.2,
+                ),
+                estimated_alloc_zeroed_cpu_ns: scale(
+                    alloc_zeroed.5,
+                    alloc_zeroed.0,
+                    alloc_zeroed.4,
+                ),
+                dealloc_count: dealloc.0,
+                dealloc_bytes: dealloc.1,
+                sampled_dealloc_wall_count: dealloc.2,
+                sampled_dealloc_cpu_count: dealloc.4,
+                estimated_dealloc_wall_ns: scale(dealloc.3, dealloc.0, dealloc.2),
+                estimated_dealloc_cpu_ns: scale(dealloc.5, dealloc.0, dealloc.4),
+                realloc_count: realloc.0,
+                realloc_bytes: realloc.1,
+                sampled_realloc_wall_count: realloc.2,
+                sampled_realloc_cpu_count: realloc.4,
+                estimated_realloc_wall_ns: scale(realloc.3, realloc.0, realloc.2),
+                estimated_realloc_cpu_ns: scale(realloc.5, realloc.0, realloc.4),
+            })
+        }
+    }
+
+    impl Drop for AllocDiagnosticsGuard {
+        fn drop(&mut self) {
+            if self.sample_every != 0 {
+                ALLOC_SAMPLE_EVERY.store(0, Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub fn start(sample_every: u64) -> AllocDiagnosticsGuard {
+        ALLOC_SAMPLE_EVERY.store(0, Ordering::SeqCst);
+        wait_in_flight_zero();
+        for shard in &GLOBAL_ALLOC.shards {
+            shard.reset();
+        }
+        ALLOC_SAMPLE_EVERY.store(sample_every, Ordering::Release);
+        AllocDiagnosticsGuard { sample_every }
+    }
+}
+
 use parking_lot::Mutex;
 use std::fmt::Write as _;
 use std::fs;
@@ -359,6 +711,13 @@ struct Args {
     /// bench build and PITR V7/V8 Parallel I/O.
     #[arg(long, requires = "pitr")]
     mutex_lock_sample_every: Option<u64>,
+    /// Sample every Nth Rust global allocator operation per shard and operation kind (`alloc`,
+    /// `alloc_zeroed`, `dealloc`, `realloc`) with alternating CPU-only and wall-only brackets.
+    /// Requires building `write-perf` with `--features bench-alloc` and selecting a supported WAL
+    /// workload (`wal_concurrent`, `wal_async_point`, `wal_batch_concurrent`,
+    /// `wal_mixed_point_batch`); results are emitted in `--output json` or `--output both`.
+    #[arg(long)]
+    alloc_sample_every: Option<u64>,
     /// Sample every Nth commit timestamp through synchronous MVCC publication.
     /// Captures publication order, frontier distance, lock wait, spin, and condition-variable
     /// data.
@@ -461,6 +820,7 @@ struct HarnessConfig {
     wal_v8_durability_sample_every: Option<u64>,
     wal_cpu_attribution_sample_every: Option<u64>,
     mutex_lock_sample_every: Option<u64>,
+    alloc_sample_every: Option<u64>,
     mvcc_publication_sample_every: Option<u64>,
     commit_order_trace_limit: Option<u64>,
     vlog_override: bool,
@@ -588,6 +948,7 @@ impl HarnessConfig {
             wal_v8_durability_sample_every: args.wal_v8_durability_sample_every,
             wal_cpu_attribution_sample_every: args.wal_cpu_attribution_sample_every,
             mutex_lock_sample_every: args.mutex_lock_sample_every,
+            alloc_sample_every: args.alloc_sample_every,
             mvcc_publication_sample_every: args.mvcc_publication_sample_every,
             commit_order_trace_limit: args.commit_order_trace_limit,
             vlog_override: args.vlog,
@@ -1123,6 +1484,44 @@ struct MeasurementParams {
     parallel_scan_cache_admission: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+struct AllocDiagnosticsSnapshot {
+    sample_every: u64,
+    thread_cpu_time_supported: bool,
+    alloc_count: u64,
+    alloc_bytes: u64,
+    sampled_alloc_wall_count: u64,
+    sampled_alloc_cpu_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_alloc_wall_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_alloc_cpu_ns: Option<u64>,
+    alloc_zeroed_count: u64,
+    alloc_zeroed_bytes: u64,
+    sampled_alloc_zeroed_wall_count: u64,
+    sampled_alloc_zeroed_cpu_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_alloc_zeroed_wall_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_alloc_zeroed_cpu_ns: Option<u64>,
+    dealloc_count: u64,
+    dealloc_bytes: u64,
+    sampled_dealloc_wall_count: u64,
+    sampled_dealloc_cpu_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_dealloc_wall_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_dealloc_cpu_ns: Option<u64>,
+    realloc_count: u64,
+    realloc_bytes: u64,
+    sampled_realloc_wall_count: u64,
+    sampled_realloc_cpu_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_realloc_wall_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_realloc_cpu_ns: Option<u64>,
+}
+
 #[derive(Clone, Default, Serialize)]
 struct MeasurementResult {
     load_elapsed_ms: Option<f64>,
@@ -1173,6 +1572,8 @@ struct MeasurementResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     mutex_lock_diagnostics:
         Option<kv_engine_wrapper::wal::mutex_diagnostics::MutexLockDiagnosticsSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alloc_diagnostics: Option<AllocDiagnosticsSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     service_latency: Option<LatencyRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3773,6 +4174,19 @@ fn validate_selected_workloads(cfg: &HarnessConfig, workloads: &[&WorkloadSpec])
         );
     }
 
+    if cfg.alloc_sample_every.is_some() {
+        anyhow::ensure!(
+            workloads.iter().any(|w| matches!(
+                w.name,
+                "wal_concurrent"
+                    | "wal_async_point"
+                    | "wal_batch_concurrent"
+                    | "wal_mixed_point_batch"
+            )),
+            "--alloc-sample-every requires at least one supported WAL workload: wal_concurrent, wal_async_point, wal_batch_concurrent, or wal_mixed_point_batch"
+        );
+    }
+
     if cfg.pitr {
         anyhow::ensure!(
             workloads.len() == 1
@@ -5833,6 +6247,14 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
     let pacing_origin = Arc::new(std::sync::OnceLock::<Instant>::new());
     let pacing_ready = offered_rate.map(|_| Arc::new(std::sync::Barrier::new(writer_threads + 1)));
     let pacing_start = offered_rate.map(|_| Arc::new(std::sync::Barrier::new(writer_threads + 1)));
+    #[cfg(feature = "bench-alloc")]
+    let mut alloc_guard = {
+        #[cfg(all(feature = "bench", target_os = "linux"))]
+        let defer_start = affinity_enabled || pacing_ready.is_some();
+        #[cfg(not(all(feature = "bench", target_os = "linux")))]
+        let defer_start = pacing_ready.is_some();
+        (!defer_start).then(|| alloc_diagnostics::start(cfg.alloc_sample_every.unwrap_or_default()))
+    };
     #[cfg(all(feature = "bench", target_os = "linux"))]
     let mut start = Instant::now();
     #[cfg(not(all(feature = "bench", target_os = "linux")))]
@@ -5939,6 +6361,12 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
     #[cfg(all(feature = "bench", target_os = "linux"))]
     if let (Some(ready), Some(start_gate)) = (affinity_ready.as_ref(), affinity_start.as_ref()) {
         ready.wait();
+        #[cfg(feature = "bench-alloc")]
+        {
+            alloc_guard = Some(alloc_diagnostics::start(
+                cfg.alloc_sample_every.unwrap_or_default(),
+            ));
+        }
         cpu_start = process_cpu_times();
         start = Instant::now();
         start_gate.wait();
@@ -5949,8 +6377,20 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         let _ = pacing_origin.set(now);
         #[cfg(all(feature = "bench", target_os = "linux"))]
         if !affinity_enabled {
+            #[cfg(feature = "bench-alloc")]
+            {
+                alloc_guard = Some(alloc_diagnostics::start(
+                    cfg.alloc_sample_every.unwrap_or_default(),
+                ));
+            }
             cpu_start = process_cpu_times();
             start = now;
+        }
+        #[cfg(all(feature = "bench-alloc", not(target_os = "linux")))]
+        {
+            alloc_guard = Some(alloc_diagnostics::start(
+                cfg.alloc_sample_every.unwrap_or_default(),
+            ));
         }
         start_gate.wait();
     }
@@ -5980,6 +6420,10 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
     let elapsed = start.elapsed();
     let (process_cpu_user_ms, process_cpu_system_ms) =
         process_cpu_delta(cpu_start, process_cpu_times());
+    #[cfg(feature = "bench-alloc")]
+    let alloc_diagnostics = alloc_guard.and_then(alloc_diagnostics::AllocDiagnosticsGuard::finish);
+    #[cfg(not(feature = "bench-alloc"))]
+    let alloc_diagnostics = None;
     #[cfg(feature = "bench")]
     let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
     #[cfg(not(feature = "bench"))]
@@ -6052,6 +6496,7 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             wal_pipeline,
             wal_v8_digest,
             mutex_lock_diagnostics,
+            alloc_diagnostics,
             service_latency: offered_rate
                 .and(cfg.latency_sample_every)
                 .map(|sample_every| {
@@ -6085,6 +6530,8 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             WalRunInfo::v4(cfg.wal_io_mode),
         )
     };
+    #[cfg(feature = "bench-alloc")]
+    let alloc_guard;
     #[cfg(feature = "bench")]
     {
         engine.reset_write_profile();
@@ -6092,6 +6539,10 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         kv_engine_wrapper::wal::mutex_diagnostics::configure(
             cfg.mutex_lock_sample_every.unwrap_or_default(),
         );
+        #[cfg(feature = "bench-alloc")]
+        {
+            alloc_guard = alloc_diagnostics::start(cfg.alloc_sample_every.unwrap_or_default());
+        }
         engine.set_mvcc_publication_sample_every(cfg.mvcc_publication_sample_every)?;
         engine.set_commit_order_trace_limit(cfg.commit_order_trace_limit)?;
         engine.set_wal_sync_diagnostics_enabled(
@@ -6181,6 +6632,10 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
     let (voluntary_ctx_switches, involuntary_ctx_switches) =
         process_ctx_switch_delta(cpu_start, cpu_end);
 
+    #[cfg(feature = "bench-alloc")]
+    let alloc_diagnostics = alloc_guard.finish();
+    #[cfg(not(feature = "bench-alloc"))]
+    let alloc_diagnostics = None;
     #[cfg(feature = "bench")]
     let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
     #[cfg(not(feature = "bench"))]
@@ -6255,6 +6710,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             wal_pipeline,
             wal_v8_digest,
             mutex_lock_diagnostics,
+            alloc_diagnostics,
             ..MeasurementResult::default()
         },
         counters,
@@ -6286,12 +6742,18 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
             WalRunInfo::v4(cfg.wal_io_mode),
         )
     };
+    #[cfg(feature = "bench-alloc")]
+    let alloc_guard;
     #[cfg(feature = "bench")]
     {
         engine.reset_write_profile();
         kv_engine_wrapper::wal::mutex_diagnostics::configure(
             cfg.mutex_lock_sample_every.unwrap_or_default(),
         );
+        #[cfg(feature = "bench-alloc")]
+        {
+            alloc_guard = alloc_diagnostics::start(cfg.alloc_sample_every.unwrap_or_default());
+        }
         engine.set_mvcc_publication_sample_every(cfg.mvcc_publication_sample_every)?;
         engine.set_commit_order_trace_limit(cfg.commit_order_trace_limit)?;
         engine.set_wal_sync_diagnostics_enabled(
@@ -6415,6 +6877,10 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
     let elapsed = start.elapsed();
     let (process_cpu_user_ms, process_cpu_system_ms) =
         process_cpu_delta(cpu_start, process_cpu_times());
+    #[cfg(feature = "bench-alloc")]
+    let alloc_diagnostics = alloc_guard.finish();
+    #[cfg(not(feature = "bench-alloc"))]
+    let alloc_diagnostics = None;
     #[cfg(feature = "bench")]
     let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
     #[cfg(not(feature = "bench"))]
@@ -6487,6 +6953,7 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
             wal_pipeline,
             wal_v8_digest,
             mutex_lock_diagnostics,
+            alloc_diagnostics,
             ..MeasurementResult::default()
         },
         counters,
@@ -6564,12 +7031,18 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
             WalRunInfo::v4(cfg.wal_io_mode),
         )
     };
+    #[cfg(feature = "bench-alloc")]
+    let alloc_guard;
     #[cfg(feature = "bench")]
     {
         engine.reset_write_profile();
         kv_engine_wrapper::wal::mutex_diagnostics::configure(
             cfg.mutex_lock_sample_every.unwrap_or_default(),
         );
+        #[cfg(feature = "bench-alloc")]
+        {
+            alloc_guard = alloc_diagnostics::start(cfg.alloc_sample_every.unwrap_or_default());
+        }
         engine.set_mvcc_publication_sample_every(cfg.mvcc_publication_sample_every)?;
         engine.set_commit_order_trace_limit(cfg.commit_order_trace_limit)?;
         engine.set_wal_sync_diagnostics_enabled(
@@ -6716,6 +7189,10 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
     let elapsed = start.elapsed();
     let (process_cpu_user_ms, process_cpu_system_ms) =
         process_cpu_delta(cpu_start, process_cpu_times());
+    #[cfg(feature = "bench-alloc")]
+    let alloc_diagnostics = alloc_guard.finish();
+    #[cfg(not(feature = "bench-alloc"))]
+    let alloc_diagnostics = None;
     #[cfg(feature = "bench")]
     let mutex_lock_diagnostics = kv_engine_wrapper::wal::mutex_diagnostics::snapshot();
     #[cfg(not(feature = "bench"))]
@@ -6797,6 +7274,7 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
             wal_pipeline,
             wal_v8_digest,
             mutex_lock_diagnostics,
+            alloc_diagnostics,
             mixed_wal: Some(MixedWalResultRecord {
                 point_threads,
                 batch_threads,
@@ -11219,6 +11697,7 @@ fn finalize_path(cfg: &HarnessConfig, path: &Path) -> Result<()> {
     if cfg.cleanup {
         remove_path(path)?;
         remove_file_if_exists(&checkpoint_target_lock_path(path))?;
+
         if cfg.pitr {
             let repository = path.with_extension("pitr-repository");
             remove_path(&repository)?;
@@ -11616,6 +12095,20 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
                 )
                 && cfg.wal_io_mode == WalIoModeArg::Parallel,
             "--mutex-lock-sample-every requires PITR V7/V8 Parallel I/O"
+        );
+    }
+    if let Some(sample_every) = cfg.alloc_sample_every {
+        anyhow::ensure!(
+            sample_every > 0,
+            "--alloc-sample-every must be greater than zero"
+        );
+        anyhow::ensure!(
+            cfg!(feature = "bench-alloc"),
+            "--alloc-sample-every requires building write-perf with --features bench-alloc"
+        );
+        anyhow::ensure!(
+            !cfg.prepare_golden,
+            "--alloc-sample-every cannot be used with --prepare-golden"
         );
     }
     if let Some(sample_every) = cfg.mvcc_publication_sample_every {
@@ -13906,6 +14399,7 @@ mod tests {
             wal_v8_durability_sample_every: None,
             wal_cpu_attribution_sample_every: None,
             mutex_lock_sample_every: None,
+            alloc_sample_every: None,
             mvcc_publication_sample_every: None,
             commit_order_trace_limit: None,
             vlog_override: false,
@@ -16666,6 +17160,7 @@ mod tests {
             wal_v8_durability_sample_every: None,
             wal_cpu_attribution_sample_every: None,
             mutex_lock_sample_every: None,
+            alloc_sample_every: None,
             mvcc_publication_sample_every: None,
             commit_order_trace_limit: None,
             vlog_override: false,

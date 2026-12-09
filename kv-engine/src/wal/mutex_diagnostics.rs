@@ -14,14 +14,23 @@ use serde::Serialize;
 #[repr(usize)]
 pub(crate) enum MutexLockKind {
     ResourceLedger,
+    ResourceLedgerAdmission,
+    ResourceLedgerRetire,
     ReservationOwner,
+    ReservationOwnerAdmission,
+    ReservationOwnerRetire,
     ExtentState,
     ExtentPreparation,
     MvccPublication,
+    MvccSequencer,
+    V8CoordinatorStateAdmission,
+    V8FrontierAllocatorAdmission,
+    V8TicketResourcesProducer,
+    V8TicketResourcesRetire,
 }
 
 #[cfg(feature = "bench")]
-const LOCK_KIND_COUNT: usize = 5;
+const LOCK_KIND_COUNT: usize = 14;
 #[cfg(feature = "bench")]
 const HISTOGRAM_BUCKETS: usize = 64;
 
@@ -163,10 +172,19 @@ fn registry() -> &'static Registry {
 fn lock_name(kind: MutexLockKind) -> &'static str {
     match kind {
         MutexLockKind::ResourceLedger => "resource_ledger",
+        MutexLockKind::ResourceLedgerAdmission => "resource_ledger_admission",
+        MutexLockKind::ResourceLedgerRetire => "resource_ledger_retire",
         MutexLockKind::ReservationOwner => "reservation_owner",
+        MutexLockKind::ReservationOwnerAdmission => "reservation_owner_admission",
+        MutexLockKind::ReservationOwnerRetire => "reservation_owner_retire",
         MutexLockKind::ExtentState => "v8_extent_state",
         MutexLockKind::ExtentPreparation => "v8_extent_preparation",
         MutexLockKind::MvccPublication => "mvcc_publication",
+        MutexLockKind::MvccSequencer => "mvcc_sequencer",
+        MutexLockKind::V8CoordinatorStateAdmission => "v8_coordinator_state_admission",
+        MutexLockKind::V8FrontierAllocatorAdmission => "v8_frontier_allocator_admission",
+        MutexLockKind::V8TicketResourcesProducer => "v8_ticket_resources_producer",
+        MutexLockKind::V8TicketResourcesRetire => "v8_ticket_resources_retire",
     }
 }
 
@@ -317,10 +335,19 @@ pub fn snapshot() -> Option<MutexLockDiagnosticsSnapshot> {
             acquisition_scope: "instrumented synchronous WAL resource/extent and MVCC publication call sites",
             locks: [
                 MutexLockKind::ResourceLedger,
+                MutexLockKind::ResourceLedgerAdmission,
+                MutexLockKind::ResourceLedgerRetire,
                 MutexLockKind::ReservationOwner,
+                MutexLockKind::ReservationOwnerAdmission,
+                MutexLockKind::ReservationOwnerRetire,
                 MutexLockKind::ExtentState,
                 MutexLockKind::ExtentPreparation,
                 MutexLockKind::MvccPublication,
+                MutexLockKind::MvccSequencer,
+                MutexLockKind::V8CoordinatorStateAdmission,
+                MutexLockKind::V8FrontierAllocatorAdmission,
+                MutexLockKind::V8TicketResourcesProducer,
+                MutexLockKind::V8TicketResourcesRetire,
             ]
             .into_iter()
             .map(|kind| snapshot_lock(kind, &threads))
@@ -345,7 +372,7 @@ pub(crate) struct MutexLockTimer {
 }
 
 impl MutexLockTimer {
-    fn inactive() -> Self {
+    pub(crate) fn inactive() -> Self {
         Self {
             #[cfg(feature = "bench")]
             counters: None,
@@ -418,8 +445,8 @@ impl Drop for MutexLockTimer {
 
 #[cfg(test)]
 thread_local! {
-    static TEST_THREAD_ACQUISITIONS: [std::cell::Cell<u64>; 5] =
-        const { [const { std::cell::Cell::new(0) }; 5] };
+    static TEST_THREAD_ACQUISITIONS: [std::cell::Cell<u64>; 14] =
+        const { [const { std::cell::Cell::new(0) }; 14] };
 }
 
 #[cfg(test)]

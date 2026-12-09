@@ -766,6 +766,28 @@ pub struct WalCpuAttributionObservation {
     pub commit_setup_cpu_ns: u64,
     pub admission_wall_ns: u64,
     pub admission_cpu_ns: u64,
+    /// Producer admission sub-stages below are populated only for sampled V8 Point admission
+    /// operations (`AdmissionSubstageScope`); they have a different denominator from
+    /// process-wide `alloc_diagnostics` and all-call-site `mutex_lock_diagnostics`.
+    /// Time spent reserving WAL resource ledger/owner quota.
+    pub admit_reserve_resources_wall_ns: u64,
+    pub admit_reserve_resources_cpu_ns: u64,
+    /// Time spent acquiring the preallocated or freshly allocated DATA buffer.
+    pub admit_data_buffer_acquire_wall_ns: u64,
+    pub admit_data_buffer_acquire_cpu_ns: u64,
+    /// Time spent entering coordinator state (including capacity wait/checks) through acquiring
+    /// the frontier allocator lock.
+    pub admit_coordinator_enter_and_alloc_lock_wall_ns: u64,
+    pub admit_coordinator_enter_and_alloc_lock_cpu_ns: u64,
+    /// Time spent inside the admission `register` callback (including extent preparation).
+    pub admit_register_callback_wall_ns: u64,
+    pub admit_register_callback_cpu_ns: u64,
+    /// Time spent initializing the progress ring, pushing `TicketState`, and signaling waiters.
+    pub admit_ticket_publish_and_signal_wall_ns: u64,
+    pub admit_ticket_publish_and_signal_cpu_ns: u64,
+    /// Time spent locking and updating `ticket_resources` when registration is not deferred.
+    pub admit_ticket_resources_wall_ns: u64,
+    pub admit_ticket_resources_cpu_ns: u64,
     pub frame_finish_wall_ns: u64,
     pub frame_finish_cpu_ns: u64,
     pub v8_logical_encode_wall_ns: u64,
@@ -842,6 +864,151 @@ impl Drop for WalCpuAttributionSample<'_> {
                 crate::wal::v8::digest::thread_cpu_time_ns().saturating_sub(self.cpu_started);
             self.profile.record_wal_cpu_attribution(self.observation);
         }
+    }
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AdmissionSubstageAttribution {
+    pub reserve_resources_wall_ns: u64,
+    pub reserve_resources_cpu_ns: u64,
+    pub data_buffer_acquire_wall_ns: u64,
+    pub data_buffer_acquire_cpu_ns: u64,
+    pub coordinator_enter_and_alloc_lock_wall_ns: u64,
+    pub coordinator_enter_and_alloc_lock_cpu_ns: u64,
+    pub register_callback_wall_ns: u64,
+    pub register_callback_cpu_ns: u64,
+    pub ticket_publish_and_signal_wall_ns: u64,
+    pub ticket_publish_and_signal_cpu_ns: u64,
+    pub ticket_resources_wall_ns: u64,
+    pub ticket_resources_cpu_ns: u64,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AdmissionSubstage {
+    ReserveResources,
+    DataBufferAcquire,
+    CoordinatorEnterAndAllocLock,
+    RegisterCallback,
+    TicketPublishAndSignal,
+    TicketResources,
+}
+
+#[cfg(feature = "bench")]
+thread_local! {
+    static ADMISSION_SUBSTAGE_ATTRIBUTION: std::cell::Cell<Option<AdmissionSubstageAttribution>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "bench")]
+pub(crate) struct AdmissionSubstageScope {
+    previous: Option<AdmissionSubstageAttribution>,
+    finished: bool,
+}
+
+#[cfg(feature = "bench")]
+impl AdmissionSubstageScope {
+    pub(crate) fn enter() -> Self {
+        let previous =
+            ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.replace(Some(Default::default())));
+        Self {
+            previous,
+            finished: false,
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> AdmissionSubstageAttribution {
+        self.finished = true;
+        let previous = self.previous.take();
+        ADMISSION_SUBSTAGE_ATTRIBUTION
+            .with(|cell| cell.replace(previous))
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(feature = "bench")]
+impl Drop for AdmissionSubstageScope {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let previous = self.previous.take();
+        ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.set(previous));
+    }
+}
+
+#[cfg(feature = "bench")]
+pub(crate) struct AdmissionSubstageTimer {
+    stage: AdmissionSubstage,
+    started: Option<(Instant, u64)>,
+}
+
+#[cfg(feature = "bench")]
+impl AdmissionSubstageTimer {
+    #[inline]
+    pub(crate) fn start(stage: AdmissionSubstage) -> Self {
+        let active = ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.get().is_some());
+        Self {
+            stage,
+            started: active.then(|| (Instant::now(), crate::wal::v8::digest::thread_cpu_time_ns())),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn finish(self) {
+        let Some((wall_started, cpu_started)) = self.started else {
+            return;
+        };
+        let wall_ns = wall_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let cpu_ns = crate::wal::v8::digest::thread_cpu_time_ns().saturating_sub(cpu_started);
+        ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| {
+            if let Some(mut stats) = cell.get() {
+                match self.stage {
+                    AdmissionSubstage::ReserveResources => {
+                        stats.reserve_resources_wall_ns =
+                            stats.reserve_resources_wall_ns.saturating_add(wall_ns);
+                        stats.reserve_resources_cpu_ns =
+                            stats.reserve_resources_cpu_ns.saturating_add(cpu_ns);
+                    }
+                    AdmissionSubstage::DataBufferAcquire => {
+                        stats.data_buffer_acquire_wall_ns =
+                            stats.data_buffer_acquire_wall_ns.saturating_add(wall_ns);
+                        stats.data_buffer_acquire_cpu_ns =
+                            stats.data_buffer_acquire_cpu_ns.saturating_add(cpu_ns);
+                    }
+                    AdmissionSubstage::CoordinatorEnterAndAllocLock => {
+                        stats.coordinator_enter_and_alloc_lock_wall_ns = stats
+                            .coordinator_enter_and_alloc_lock_wall_ns
+                            .saturating_add(wall_ns);
+                        stats.coordinator_enter_and_alloc_lock_cpu_ns = stats
+                            .coordinator_enter_and_alloc_lock_cpu_ns
+                            .saturating_add(cpu_ns);
+                    }
+                    AdmissionSubstage::RegisterCallback => {
+                        stats.register_callback_wall_ns =
+                            stats.register_callback_wall_ns.saturating_add(wall_ns);
+                        stats.register_callback_cpu_ns =
+                            stats.register_callback_cpu_ns.saturating_add(cpu_ns);
+                    }
+                    AdmissionSubstage::TicketPublishAndSignal => {
+                        stats.ticket_publish_and_signal_wall_ns = stats
+                            .ticket_publish_and_signal_wall_ns
+                            .saturating_add(wall_ns);
+                        stats.ticket_publish_and_signal_cpu_ns = stats
+                            .ticket_publish_and_signal_cpu_ns
+                            .saturating_add(cpu_ns);
+                    }
+                    AdmissionSubstage::TicketResources => {
+                        stats.ticket_resources_wall_ns =
+                            stats.ticket_resources_wall_ns.saturating_add(wall_ns);
+                        stats.ticket_resources_cpu_ns =
+                            stats.ticket_resources_cpu_ns.saturating_add(cpu_ns);
+                    }
+                }
+                cell.set(Some(stats));
+            }
+        });
     }
 }
 
@@ -6729,6 +6896,62 @@ mod tests {
         assert!(samples[0].completed);
         assert_eq!(samples[1].wal_version, 7);
         assert!(!samples[1].completed);
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn admission_substage_scope_restores_on_finish_early_drop_and_nesting() {
+        use super::{AdmissionSubstage, AdmissionSubstageScope, AdmissionSubstageTimer};
+
+        assert!(super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.get().is_none()));
+
+        // Normal finish restores None.
+        let scope = AdmissionSubstageScope::enter();
+        let t = AdmissionSubstageTimer::start(AdmissionSubstage::ReserveResources);
+        t.finish();
+        let _ = scope.finish();
+        assert!(super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.get().is_none()));
+
+        // Early drop without finish restores None.
+        {
+            let _early = AdmissionSubstageScope::enter();
+            assert!(super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.get().is_some()));
+        }
+        assert!(super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.get().is_none()));
+
+        // Nested scopes: both inner finish() and inner early drop preserve outer state.
+        let outer = AdmissionSubstageScope::enter();
+        super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| {
+            let mut stats = cell.get().expect("outer scope active");
+            stats.reserve_resources_wall_ns = 123;
+            cell.set(Some(stats));
+        });
+
+        let inner = AdmissionSubstageScope::enter();
+        super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| {
+            let mut stats = cell.get().expect("inner scope active");
+            stats.data_buffer_acquire_wall_ns = 456;
+            cell.set(Some(stats));
+        });
+        let inner_stats = inner.finish();
+        assert_eq!(inner_stats.data_buffer_acquire_wall_ns, 456);
+        assert_eq!(inner_stats.reserve_resources_wall_ns, 0);
+
+        {
+            let _inner_early = AdmissionSubstageScope::enter();
+            assert_eq!(
+                super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell
+                    .get()
+                    .expect("inner early active")
+                    .reserve_resources_wall_ns),
+                0
+            );
+        }
+
+        let outer_stats = outer.finish();
+        assert_eq!(outer_stats.reserve_resources_wall_ns, 123);
+        assert_eq!(outer_stats.data_buffer_acquire_wall_ns, 0);
+        assert!(super::ADMISSION_SUBSTAGE_ATTRIBUTION.with(|cell| cell.get().is_none()));
     }
 
     #[cfg(target_os = "linux")]

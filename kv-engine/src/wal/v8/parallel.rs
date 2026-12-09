@@ -23,7 +23,14 @@ use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use smallvec::SmallVec;
 
-use crate::{pitr::RecordedAt, wal::MAX_WAL_FILE_SIZE, wal::v8::prepare::WalV8WriteClass};
+use crate::{
+    pitr::RecordedAt,
+    wal::{
+        MAX_WAL_FILE_SIZE,
+        mutex_diagnostics::{self, MutexLockKind, MutexLockTimer},
+        v8::prepare::WalV8WriteClass,
+    },
+};
 
 #[cfg(feature = "bench")]
 use crate::wal::WalV8ProgressDiagnostics;
@@ -159,6 +166,7 @@ struct DurabilityStateGuard<'a> {
     inner: &'a CoordinatorInner,
     state: Option<MutexGuard<'a, CoordinatorState>>,
     post_drop_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    lock_timer: Option<MutexLockTimer>,
 }
 
 impl<'a> DurabilityStateGuard<'a> {
@@ -167,6 +175,31 @@ impl<'a> DurabilityStateGuard<'a> {
             inner,
             state: Some(state),
             post_drop_wake: None,
+            lock_timer: None,
+        }
+    }
+
+    fn new_with_timer(
+        inner: &'a CoordinatorInner,
+        (lock_timer, state): (MutexLockTimer, MutexGuard<'a, CoordinatorState>),
+    ) -> Self {
+        Self {
+            inner,
+            state: Some(state),
+            post_drop_wake: None,
+            lock_timer: Some(lock_timer),
+        }
+    }
+
+    fn pause_for_condvar(&mut self) -> Option<Instant> {
+        self.lock_timer
+            .as_mut()
+            .and_then(MutexLockTimer::pause_for_condvar)
+    }
+
+    fn resume_after_condvar(&mut self, started: Option<Instant>) {
+        if let Some(timer) = self.lock_timer.as_mut() {
+            timer.resume_after_condvar(started);
         }
     }
 }
@@ -222,6 +255,7 @@ impl Drop for DurabilityStateGuard<'_> {
             }
         }
         drop(state);
+        drop(self.lock_timer.take());
         for waker in waking {
             waker.wake();
         }
@@ -239,6 +273,7 @@ struct AllocatorStateGuard<'a> {
     #[cfg(feature = "bench")]
     inner: &'a CoordinatorInner,
     state: Option<MutexGuard<'a, FrontierAllocatorState>>,
+    lock_timer: Option<MutexLockTimer>,
 }
 
 impl<'a> AllocatorStateGuard<'a> {
@@ -249,6 +284,21 @@ impl<'a> AllocatorStateGuard<'a> {
             #[cfg(feature = "bench")]
             inner,
             state: Some(state),
+            lock_timer: None,
+        }
+    }
+
+    fn new_with_timer(
+        inner: &'a CoordinatorInner,
+        (lock_timer, state): (MutexLockTimer, MutexGuard<'a, FrontierAllocatorState>),
+    ) -> Self {
+        #[cfg(not(feature = "bench"))]
+        let _ = inner;
+        Self {
+            #[cfg(feature = "bench")]
+            inner,
+            state: Some(state),
+            lock_timer: Some(lock_timer),
         }
     }
 }
@@ -270,6 +320,7 @@ impl DerefMut for AllocatorStateGuard<'_> {
 impl Drop for AllocatorStateGuard<'_> {
     fn drop(&mut self) {
         drop(self.state.take());
+        drop(self.lock_timer.take());
         #[cfg(feature = "bench")]
         self.inner.notify_worker_retry_if_interested();
     }
@@ -4777,7 +4828,17 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             "v8 Parallel batch exceeds the configured byte window"
         );
 
-        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
+        #[cfg(feature = "bench")]
+        let coord_lock_timer = crate::mem_table::AdmissionSubstageTimer::start(
+            crate::mem_table::AdmissionSubstage::CoordinatorEnterAndAllocLock,
+        );
+        let mut state = DurabilityStateGuard::new_with_timer(
+            &self.inner,
+            mutex_diagnostics::lock(
+                &self.inner.state,
+                MutexLockKind::V8CoordinatorStateAdmission,
+            ),
+        );
         while state.tickets.len() >= self.inner.max_inflight_tickets {
             ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
             ensure!(!state.closed, "v8 Parallel coordinator is closed");
@@ -4792,7 +4853,9 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             // waking immediately may re-contend once; the fallback timer guarantees progress.
             #[cfg(feature = "bench")]
             self.inner.notify_worker_retry_if_interested();
+            let condvar_started = state.pause_for_condvar();
             self.inner.changed.wait(&mut state);
+            state.resume_after_condvar(condvar_started);
             #[cfg(test)]
             {
                 state.ticket_admission_waiters -= 1;
@@ -4819,7 +4882,15 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             .last_recorded_at
             .map_or(plan.recorded_at, |previous| previous.max(plan.recorded_at));
         let (ticket, next_ticket, assignment, data_end) = {
-            let mut alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
+            let mut alloc = AllocatorStateGuard::new_with_timer(
+                &self.inner,
+                mutex_diagnostics::lock(
+                    &self.inner.allocator,
+                    MutexLockKind::V8FrontierAllocatorAdmission,
+                ),
+            );
+            #[cfg(feature = "bench")]
+            coord_lock_timer.finish();
             ensure!(!alloc.poisoned, "v8 Parallel coordinator is poisoned");
             let ticket = alloc.next_ticket;
             let next_ticket = ticket
@@ -4883,7 +4954,14 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             // here, so cursor mode only checks the cell in initialize after
             // registration. A failed registration leaves the cell and allocator
             // cursors untouched.
-            register(assignment)?;
+            #[cfg(feature = "bench")]
+            let extent_register_timer = crate::mem_table::AdmissionSubstageTimer::start(
+                crate::mem_table::AdmissionSubstage::RegisterCallback,
+            );
+            let register_result = register(assignment);
+            #[cfg(feature = "bench")]
+            extent_register_timer.finish();
+            register_result?;
 
             alloc.next_ticket = next_ticket;
             alloc.next_data_offset = data_end;
@@ -4902,6 +4980,10 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             hook(ticket);
         }
 
+        #[cfg(feature = "bench")]
+        let ring_init_timer = crate::mem_table::AdmissionSubstageTimer::start(
+            crate::mem_table::AdmissionSubstage::TicketPublishAndSignal,
+        );
         if let Some(progress_ring) = &self.inner.progress_ring
             && let Err(error) = progress_ring.initialize(assignment, &plan, reserved_bytes)
         {
@@ -4945,6 +5027,8 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             profile.record_commit_order_ticket_admitted(plan.commit_ts, ticket);
         }
         signal_change(&self.inner, &mut state);
+        #[cfg(feature = "bench")]
+        ring_init_timer.finish();
 
         Ok((
             assignment,
