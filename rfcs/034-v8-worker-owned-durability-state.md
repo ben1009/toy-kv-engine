@@ -233,7 +233,7 @@ Every functional stage (**U4.1b**, **U4.2**, **U4.3**) is gated by a **per-stage
 
 ### U4.6c — Ready Submit Critical-Section Reduction (PR #673, Merged)
 - Moved `signal_worker_if_waiting()` and `consume_extent_source_credit()` out of `self.submission.lock()` on the ordered single-frame and ready-ticket paths, added an atomic `prepared_end_atomic` / `failed_atomic` fast path on `WalV8ExtentPreallocator`, coalesced `release_extent_slack` in 64 KiB batches with `in_flight_detached_slack_releases` + unconditional quota retry, and added `V8DataSubmission` mutex diagnostics.
-- Verified in a 40-run A/B + 8-run `diag-s64` ([report](../docs/wal/benchmarks/rfc-034-u4-6c-ready-submit-40-gcp-20261209.md)) and a 104-run confirmation/regression matrix ([report](../docs/wal/benchmarks/rfc-034-u4-6c-ready-submit-reg-104-gcp-20261210.md)): `9/12` throughput wins, `11/12` CPU/put wins, and `8/12` P99 wins; `diag-s64` confirmed lock-acquisition reductions (`ExtentPrep -99.5%`, `ExtentState -56.9%`, `reservation_owner -93.3%`, `resource_ledger -93.7%`), `SubmissionHold` `6.82 → 4.18 µs`, and `ReadySubmit` CPU `6.41 → 5.44 µs`.
+- Verified in a 40-run A/B + 8-run `diag-s64` ([report](../docs/wal/benchmarks/rfc-034-u4-6c-ready-submit-40-gcp-20261209.md)) and a 104-run confirmation/regression matrix ([report](../docs/wal/benchmarks/rfc-034-u4-6c-ready-submit-reg-104-gcp-20261210.md)): `9/12` throughput wins, `11/12` CPU/put wins, and `8/12` P99 wins; `diag-s64` confirmed lock-acquisition reductions (`ExtentPrep -99.5%`, `ExtentState -56.9%`, and in the instrumented `reservation_owner` `-93.3%` and `resource_ledger` `-93.7%` categories, which are distinct from `reservation_owner_admission` / `resource_ledger_admission` rather than total Owner/Ledger lock acquisitions), `SubmissionHold` `6.82 → 4.18 µs`, and `ReadySubmit` CPU `6.41 → 5.44 µs`.
 
 ### U4.6d — Producer → Worker Submission Path & `GroupPermit` Atomic Retirement (PR #674, Merged)
 - Moved `ensure_extent_prepared_through` outside `self.submission.lock()`, guarded `frames_ready.notify_all()` on `submission.packing`, eliminated intermediate `Vec` allocations and moved worker wake + allocation-unit-safe coalesced credit transfer outside `self.submission.lock()` in `submit_group_locked` / `drain_ready_locked`, removed `ArcSwapOption::load_full()` on hot submission paths, and moved `GroupSlots::active_groups` to `AtomicUsize` + `capacity_waiters` so `GroupPermit::drop` avoids mutex acquisition when uncontended.
@@ -248,9 +248,9 @@ Every functional stage (**U4.1b**, **U4.2**, **U4.3**) is gated by a **per-stage
   - `admit_register_callback`: `0.61 µs`
   - `admit_ticket_publish_and_signal`: `0.78 µs`
   - Unattributed inside `admission` (wrapper dispatch, `WalV8ParallelOwner` / `Wal` bookkeeping, `pitr_reserved_end`, `Arc` / allocation overhead): `4.32 µs`
-- **Design rule**: Do **not** implement all four items together, and do **not** repeat #670's lock-shifting pattern (never pre-acquire shared Quota outside `mvcc_sequencer`). Rank by expected work reduction and validate incrementally one item (or tightly scoped pair) at a time:
-  1. **E1 — Eliminate repeated Extent Policy Registration**: `register_extent_policy` acquires `ExtentState` on every 4 KiB Point put (`admit_register_callback = 0.51–0.61 µs`) even though 255/256 consecutive frames share the same 1 MiB extent. Add an atomic `last_lookahead_extent_start` fast path invalidated on `FallocateOnly`, failure, or tail discard.
-  2. **E2 — Pre-compute Resource Charge & `RecordedAt` outside `mvcc_sequencer` without pre-acquiring Quota**: Compute `WalV7ResourceCharge` / `marker_source_bytes` and sample `SystemTime::now()` → `RecordedAt` before acquiring `self.write_lock`, keeping actual quota reservation serialized inside Admission.
+- **Design rule**: Do **not** implement all four items together, and do **not** repeat #670's lock-shifting pattern (never pre-acquire shared Quota outside `mvcc_sequencer`). Start with targeted attribution of the `4.32 µs` unattributed `admission` slice (plus the `1.95 µs` `hold - setup - admission` slice) before committing to E3/E4. Rank by expected work reduction and validate incrementally one item (or tightly scoped pair) at a time:
+  1. **E1 — Eliminate repeated Extent Policy Registration**: `register_extent_policy` acquires `ExtentState` on every 4 KiB Point put (`admit_register_callback = 0.51–0.61 µs`) even though 255/256 consecutive frames share the same 1 MiB extent. Under first-owner semantics, the first admitted frame in an extent window establishes the extent's policy (`Lookahead` vs `FallocateOnly`). Add an atomic `last_lookahead_extent_start` fast path that caches an extent only after `ExtentState` confirms its recorded policy is `Lookahead`, never overrides `FallocateOnly`, and invalidates on `FallocateOnly`, failure, or tail discard.
+  2. **E2 — Pre-compute Resource Charge outside `mvcc_sequencer` without pre-acquiring Quota**: Compute `WalV7ResourceCharge` / `marker_source_bytes` before acquiring `self.write_lock`, keeping actual quota reservation serialized inside Admission. Explicitly keep `SystemTime::now()` → `RecordedAt` inside `mvcc_sequencer` so commit-order timestamp/clock semantics remain unchanged.
   3. **E3 — Reduce Reservation Owner / Ledger & Coordinator redundant management**: Eliminate unnecessary mutex/condvar work inside Admission (`Wal::pitr_reserved_end: Mutex<u64> → AtomicU64`, `CoordinatorInner::changed` guarded by `changed_waiters > 0`, and evaluate collapsing redundant Owner/Ledger lock hops only if E1/E2 measurements justify it).
   4. **E4 — Reduce Admission memory allocations & `Arc` operations**: Replace `self.inner.profile.load_full()` with borrowed `ArcSwapOption` guards in `admit_and_publish_with`, and audit `Arc::clone` / `DirectBufAllocation` / `WalV8ParallelAdmissionGuard` allocations on the admission path.
 
@@ -279,11 +279,11 @@ The targets below are **stretch challenge goals** (not performance predictions),
 
 ## Exit Criteria (RFC 034 Closeout Gate)
 
-RFC 034 closes after **U4.6e** validation without extending into an open-ended micro-optimization cycle or starting RFC 035 prematurely. The following are **proposed acceptance targets** for `Point32 Short` (not predicted gains):
+RFC 034 closes after **U4.6e** validation without extending into an open-ended micro-optimization cycle or starting RFC 035 prematurely. All Exit Criteria performance gates are evaluated via **same-host paired Base vs Head** A/B on the same GCP VM; the U4.6d Head numbers below are reference baselines only and must never be used for cross-VM comparisons. The following are **proposed acceptance targets** for `Point32 Short` (not predicted gains):
 
-| Metric | `Point32 Short` Baseline (U4.6d Head) | Proposed Acceptance Target |
+| Metric | `Point32 Short` Reference Baseline (U4.6d Head) | Proposed Acceptance Target (Same-Host Paired A/B) |
 | --- | ---: | --- |
-| `Sequencer Hold CPU` | `12.05 µs` | `≤ 8–10 µs` |
+| `Sequencer Hold CPU` | `12.05 µs` | `≤ 9.5 µs` |
 | `CPU/put` | `61.71 µs` | Reduce by `≥ 3%` |
 | `Throughput` | `68,349 puts/s` | Increase by `≥ 5%` |
 | `Correctness` | All CI green | Maintain all CI green (unit, integration, sanitizers, rolling, coverage, typos) + no V7/Batch regression |
