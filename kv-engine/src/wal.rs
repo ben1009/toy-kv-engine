@@ -3523,6 +3523,10 @@ impl Wal {
         writer: &v8::leader::WalV8ParallelWriter,
         job: v8::leader::WalV8FrameJob<'a>,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
+        #[cfg(feature = "bench")]
+        let wal_finish_timer = crate::mem_table::AdmissionSubstageTimer::start(
+            crate::mem_table::AdmissionSubstage::WalFinishAdmission,
+        );
         let assignment = job.assignment();
         let data_end = assignment
             .first_data_offset
@@ -3535,6 +3539,9 @@ impl Wal {
             .fetch_max(data_end, Ordering::Release);
         let mut reserved_end = self.pitr_reserved_end.lock();
         *reserved_end = (*reserved_end).max(data_end);
+        drop(reserved_end);
+        #[cfg(feature = "bench")]
+        wal_finish_timer.finish();
 
         Ok((assignment.segment_ticket, job))
     }

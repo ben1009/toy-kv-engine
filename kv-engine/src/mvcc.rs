@@ -1785,6 +1785,12 @@ impl LsmMvccInner {
                     sub.ticket_publish_and_signal_cpu_ns;
                 sample.observation.admit_ticket_resources_wall_ns = sub.ticket_resources_wall_ns;
                 sample.observation.admit_ticket_resources_cpu_ns = sub.ticket_resources_cpu_ns;
+                sample.observation.admit_frame_job_construct_wall_ns =
+                    sub.frame_job_construct_wall_ns;
+                sample.observation.admit_frame_job_construct_cpu_ns =
+                    sub.frame_job_construct_cpu_ns;
+                sample.observation.admit_wal_finish_wall_ns = sub.wal_finish_wall_ns;
+                sample.observation.admit_wal_finish_cpu_ns = sub.wal_finish_cpu_ns;
             }
         }
         let (ticket, frame_job) = match admission_result {

@@ -2874,6 +2874,7 @@ struct WalV8ExtentPreallocator {
     state: Arc<Mutex<WalV8ExtentPreallocationState>>,
     prepared_end_atomic: Arc<std::sync::atomic::AtomicU64>,
     failed_atomic: Arc<std::sync::atomic::AtomicBool>,
+    last_lookahead_extent_start: Arc<std::sync::atomic::AtomicU64>,
     in_flight_detached_slack_releases: std::sync::atomic::AtomicUsize,
     prepared: Arc<Condvar>,
     preparation_lock: Arc<Mutex<()>>,
@@ -3075,6 +3076,7 @@ impl WalV8ExtentPreallocator {
         }));
         let prepared_end_atomic = Arc::new(std::sync::atomic::AtomicU64::new(start_offset));
         let failed_atomic = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let last_lookahead_extent_start = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let prepared = Arc::new(Condvar::new());
         let preparation_lock = Arc::new(Mutex::new(()));
         #[cfg(test)]
@@ -3086,6 +3088,7 @@ impl WalV8ExtentPreallocator {
             let worker_state = Arc::clone(&state);
             let worker_prepared_end_atomic = Arc::clone(&prepared_end_atomic);
             let worker_failed_atomic = Arc::clone(&failed_atomic);
+            let worker_last_lookahead_extent_start = Arc::clone(&last_lookahead_extent_start);
             let worker_prepared = Arc::clone(&prepared);
             let worker_preparation_lock = Arc::clone(&preparation_lock);
             #[cfg(test)]
@@ -3126,6 +3129,8 @@ impl WalV8ExtentPreallocator {
                         let (_extent_state_timer, mut state) =
                             mutex_diagnostics::lock(&worker_state, MutexLockKind::ExtentState);
                         worker_failed_atomic.store(true, std::sync::atomic::Ordering::Release);
+                        worker_last_lookahead_extent_start
+                            .store(u64::MAX, std::sync::atomic::Ordering::Release);
                         state.failure = Some(failure);
                         worker_prepared.notify_all();
                     }
@@ -3149,6 +3154,7 @@ impl WalV8ExtentPreallocator {
             state,
             prepared_end_atomic,
             failed_atomic,
+            last_lookahead_extent_start,
             in_flight_detached_slack_releases: std::sync::atomic::AtomicUsize::new(0),
             prepared,
             preparation_lock,
@@ -3240,17 +3246,33 @@ impl WalV8ExtentPreallocator {
                 && end.is_multiple_of(FRAME_LEN_U64),
             "invalid V8 frame range for extent policy registration"
         );
+        let first_extent_start = self.extent_window_start(start)?;
+        if policy == WalV8ExtentPolicy::Lookahead
+            && !self
+                .failed_atomic
+                .load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .last_lookahead_extent_start
+                .load(std::sync::atomic::Ordering::Acquire)
+                == first_extent_start
+            && first_extent_start
+                .checked_add(self.window_bytes)
+                .is_some_and(|window_end| end <= window_end)
+        {
+            return Ok(());
+        }
         let (_extent_state_timer, mut state) =
             mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
         if let Some(failure) = &state.failure {
             anyhow::bail!("V8 extent lookahead failed: {failure}");
         }
         let prepared_end = state.prepared_end;
-        let mut extent_start = self.extent_window_start(start)?;
+        let mut last_recorded: Option<(u64, WalV8ExtentPolicy)> = None;
+        let mut extent_start = first_extent_start;
         while extent_start < end {
             // Preserve the first owner and never initialize an extent that
             // preparation has already passed.
-            state.extent_policies.insert_if_absent(
+            let selected = state.extent_policies.insert_if_absent(
                 extent_start,
                 if extent_start < prepared_end {
                     WalV8ExtentPolicy::FallocateOnly
@@ -3258,9 +3280,22 @@ impl WalV8ExtentPreallocator {
                     policy
                 },
             )?;
+            last_recorded = Some((extent_start, selected));
             extent_start = extent_start
                 .checked_add(self.window_bytes)
                 .context("V8 extent policy cursor overflows")?;
+        }
+        match last_recorded {
+            Some((cached_start, WalV8ExtentPolicy::Lookahead))
+                if policy == WalV8ExtentPolicy::Lookahead =>
+            {
+                self.last_lookahead_extent_start
+                    .store(cached_start, std::sync::atomic::Ordering::Release);
+            }
+            _ => {
+                self.last_lookahead_extent_start
+                    .store(u64::MAX, std::sync::atomic::Ordering::Release);
+            }
         }
 
         #[cfg(feature = "bench")]
@@ -3761,6 +3796,8 @@ impl WalV8ExtentPreallocator {
         let (_extent_state_timer, mut state) =
             mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
         state.window_preallocation_disabled = true;
+        self.last_lookahead_extent_start
+            .store(u64::MAX, std::sync::atomic::Ordering::Release);
         if state.slack.iter().all(|window| window.charged_bytes == 0) {
             return Ok(());
         }
@@ -14435,9 +14472,13 @@ impl WalV8ParallelWriter {
             }
             None
         };
+        #[cfg(feature = "bench")]
+        let frame_job_timer = crate::mem_table::AdmissionSubstageTimer::start(
+            crate::mem_table::AdmissionSubstage::FrameJobConstruct,
+        );
         after_admission();
 
-        Ok(WalV8FrameJob {
+        let job = WalV8FrameJob {
             admitted: Some(admitted),
             assignment,
             expected_frame_bytes,
@@ -14449,7 +14490,10 @@ impl WalV8ParallelWriter {
             reservation,
             #[cfg(feature = "bench")]
             profile: self.profile.load_full(),
-        })
+        };
+        #[cfg(feature = "bench")]
+        frame_job_timer.finish();
+        Ok(job)
     }
 
     fn wait_for_solo_target_durable(
@@ -17344,6 +17388,201 @@ mod tests {
         let mut contents = [0; 17];
         file.read_exact_at(&mut contents, start)?;
         assert_eq!(&contents, b"existing contents");
+        Ok(())
+    }
+
+    #[test]
+    fn extent_policy_atomic_fast_path_skips_mutex_for_same_lookahead_extent() -> Result<()> {
+        const SEGMENT_LIMIT: u64 = 1024 * 1024;
+        const WINDOW_BYTES: u64 = WAL_V8_EXTENT_PREPARATION_CHUNK_BYTES as u64;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("extent-policy-fast-path.wal");
+        let fixture = point_only_extent_preallocator_fixture(&path, SEGMENT_LIMIT, WINDOW_BYTES)?;
+        let preallocator = &fixture.preallocator;
+        let window0 = fixture.start_offset;
+        let window1 = fixture.window_end;
+
+        preallocator.register_data_range(
+            window0,
+            window0 + FRAME_LEN_U64,
+            WalV8WriteClass::Point,
+            FRAME_LEN_U64,
+        )?;
+        assert_eq!(
+            preallocator
+                .last_lookahead_extent_start
+                .load(std::sync::atomic::Ordering::Acquire),
+            window0
+        );
+
+        // Hold `state` across the second registration in `window0` to prove the
+        // atomic fast path returns without acquiring `ExtentState`.
+        let state_guard = preallocator.state.lock();
+        preallocator.register_data_range(
+            window0 + FRAME_LEN_U64,
+            window0 + FRAME_LEN_U64 * 2,
+            WalV8WriteClass::Point,
+            FRAME_LEN_U64,
+        )?;
+        drop(state_guard);
+
+        preallocator.register_data_range(
+            window1,
+            window1 + FRAME_LEN_U64,
+            WalV8WriteClass::Point,
+            FRAME_LEN_U64,
+        )?;
+        assert_eq!(
+            preallocator
+                .last_lookahead_extent_start
+                .load(std::sync::atomic::Ordering::Acquire),
+            window1
+        );
+        assert_eq!(
+            preallocator.state.lock().extent_policies.get(window1),
+            Some(WalV8ExtentPolicy::Lookahead)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extent_policy_atomic_fast_path_preserves_first_owner_and_invalidates() -> Result<()> {
+        const SEGMENT_LIMIT: u64 = 2 * 1024 * 1024;
+        const WINDOW_BYTES: u64 = WAL_V8_EXTENT_PREPARATION_CHUNK_BYTES as u64;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory
+            .path()
+            .join("extent-policy-fast-path-invalidation.wal");
+        let fixture = point_only_extent_preallocator_fixture(&path, SEGMENT_LIMIT, WINDOW_BYTES)?;
+        let preallocator = &fixture.preallocator;
+        let window0 = fixture.start_offset;
+        let window1 = fixture.window_end;
+        let window2 = window1 + WINDOW_BYTES;
+
+        // 1. Batch (`FallocateOnly`) registers first in `window0`; subsequent
+        // Point in `window0` must keep `FallocateOnly` and not populate cache.
+        preallocator.register_data_range(
+            window0,
+            window0 + FRAME_LEN_U64,
+            WalV8WriteClass::Batch,
+            FRAME_LEN_U64,
+        )?;
+        assert_eq!(
+            preallocator
+                .last_lookahead_extent_start
+                .load(std::sync::atomic::Ordering::Acquire),
+            u64::MAX
+        );
+        preallocator.register_data_range(
+            window0 + FRAME_LEN_U64,
+            window0 + FRAME_LEN_U64 * 2,
+            WalV8WriteClass::Point,
+            FRAME_LEN_U64,
+        )?;
+        assert_eq!(
+            preallocator.state.lock().extent_policies.get(window0),
+            Some(WalV8ExtentPolicy::FallocateOnly)
+        );
+        assert_eq!(
+            preallocator
+                .last_lookahead_extent_start
+                .load(std::sync::atomic::Ordering::Acquire),
+            u64::MAX
+        );
+
+        // 2. Point registers first in `window1`; subsequent Batch in `window1`
+        // preserves `Lookahead` in `extent_policies` and invalidates cache.
+        preallocator.register_data_range(
+            window1,
+            window1 + FRAME_LEN_U64,
+            WalV8WriteClass::Point,
+            FRAME_LEN_U64,
+        )?;
+        assert_eq!(
+            preallocator
+                .last_lookahead_extent_start
+                .load(std::sync::atomic::Ordering::Acquire),
+            window1
+        );
+        preallocator.register_data_range(
+            window1 + FRAME_LEN_U64,
+            window1 + FRAME_LEN_U64 * 2,
+            WalV8WriteClass::Batch,
+            FRAME_LEN_U64,
+        )?;
+        assert_eq!(
+            preallocator.state.lock().extent_policies.get(window1),
+            Some(WalV8ExtentPolicy::Lookahead)
+        );
+        assert_eq!(
+            preallocator
+                .last_lookahead_extent_start
+                .load(std::sync::atomic::Ordering::Acquire),
+            u64::MAX
+        );
+
+        // 3. Point registering in an already-prepared extent records
+        // `FallocateOnly` and leaves `last_lookahead_extent_start == u64::MAX`.
+        preallocator.state.lock().prepared_end = window2 + WINDOW_BYTES;
+        preallocator.register_data_range(
+            window2,
+            window2 + FRAME_LEN_U64,
+            WalV8WriteClass::Point,
+            FRAME_LEN_U64,
+        )?;
+        assert_eq!(
+            preallocator.state.lock().extent_policies.get(window2),
+            Some(WalV8ExtentPolicy::FallocateOnly)
+        );
+        assert_eq!(
+            preallocator
+                .last_lookahead_extent_start
+                .load(std::sync::atomic::Ordering::Acquire),
+            u64::MAX
+        );
+
+        // 4. `discard_speculative_tail` invalidates a cached `last_lookahead_extent_start`.
+        let window3 = window2 + WINDOW_BYTES;
+        preallocator.register_data_range(
+            window3,
+            window3 + FRAME_LEN_U64,
+            WalV8WriteClass::Point,
+            FRAME_LEN_U64,
+        )?;
+        assert_eq!(
+            preallocator
+                .last_lookahead_extent_start
+                .load(std::sync::atomic::Ordering::Acquire),
+            window3
+        );
+        preallocator.discard_speculative_tail(window3 + FRAME_LEN_U64)?;
+        assert_eq!(
+            preallocator
+                .last_lookahead_extent_start
+                .load(std::sync::atomic::Ordering::Acquire),
+            u64::MAX
+        );
+
+        // 5. Lookahead failure (`failed_atomic = true`) bypasses the fast path
+        // even if `last_lookahead_extent_start` matches and returns `Err`.
+        preallocator
+            .last_lookahead_extent_start
+            .store(window3, std::sync::atomic::Ordering::Release);
+        preallocator
+            .failed_atomic
+            .store(true, std::sync::atomic::Ordering::Release);
+        preallocator.state.lock().failure = Some("injected failure".to_owned());
+        let err = preallocator
+            .register_data_range(
+                window3 + FRAME_LEN_U64,
+                window3 + FRAME_LEN_U64 * 2,
+                WalV8WriteClass::Point,
+                FRAME_LEN_U64,
+            )
+            .expect_err("failed lookahead must bypass fast path");
+        assert!(err.to_string().contains("injected failure"));
         Ok(())
     }
 

@@ -788,6 +788,13 @@ pub struct WalCpuAttributionObservation {
     /// Time spent locking and updating `ticket_resources` when registration is not deferred.
     pub admit_ticket_resources_wall_ns: u64,
     pub admit_ticket_resources_cpu_ns: u64,
+    /// Time spent constructing `WalV8FrameJob` (cloning coordinator/io/ticket_resources/profile).
+    pub admit_frame_job_construct_wall_ns: u64,
+    pub admit_frame_job_construct_cpu_ns: u64,
+    /// Time spent in `finish_v8_parallel_admission` (atomic `fetch_max` + `pitr_reserved_end`
+    /// lock).
+    pub admit_wal_finish_wall_ns: u64,
+    pub admit_wal_finish_cpu_ns: u64,
     pub frame_finish_wall_ns: u64,
     pub frame_finish_cpu_ns: u64,
     pub v8_logical_encode_wall_ns: u64,
@@ -882,6 +889,10 @@ pub(crate) struct AdmissionSubstageAttribution {
     pub ticket_publish_and_signal_cpu_ns: u64,
     pub ticket_resources_wall_ns: u64,
     pub ticket_resources_cpu_ns: u64,
+    pub frame_job_construct_wall_ns: u64,
+    pub frame_job_construct_cpu_ns: u64,
+    pub wal_finish_wall_ns: u64,
+    pub wal_finish_cpu_ns: u64,
 }
 
 #[cfg(feature = "bench")]
@@ -893,6 +904,8 @@ pub(crate) enum AdmissionSubstage {
     RegisterCallback,
     TicketPublishAndSignal,
     TicketResources,
+    FrameJobConstruct,
+    WalFinishAdmission,
 }
 
 #[cfg(feature = "bench")]
@@ -1004,6 +1017,16 @@ impl AdmissionSubstageTimer {
                             stats.ticket_resources_wall_ns.saturating_add(wall_ns);
                         stats.ticket_resources_cpu_ns =
                             stats.ticket_resources_cpu_ns.saturating_add(cpu_ns);
+                    }
+                    AdmissionSubstage::FrameJobConstruct => {
+                        stats.frame_job_construct_wall_ns =
+                            stats.frame_job_construct_wall_ns.saturating_add(wall_ns);
+                        stats.frame_job_construct_cpu_ns =
+                            stats.frame_job_construct_cpu_ns.saturating_add(cpu_ns);
+                    }
+                    AdmissionSubstage::WalFinishAdmission => {
+                        stats.wal_finish_wall_ns = stats.wal_finish_wall_ns.saturating_add(wall_ns);
+                        stats.wal_finish_cpu_ns = stats.wal_finish_cpu_ns.saturating_add(cpu_ns);
                     }
                 }
                 cell.set(Some(stats));
