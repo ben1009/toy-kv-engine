@@ -221,6 +221,39 @@ Every functional stage (**U4.1b**, **U4.2**, **U4.3**) is gated by a **per-stage
 - Run full same-host qualification on `c4-standard-16-lssd` across `Point w=1`, `Point w=16`, `Point w=32`, `Async C16` (plus high-concurrency async `C = 32..128`), and **`Batch16` / `Batch64` non-regression gates**.
 - Re-evaluate `worker_coalesce_mode` (`dynamic` vs `off`) once shared-lock contention is eliminated.
 
+### U4.6a — Admission Bottleneck Diagnosis (PR #669, Merged)
+- Isolated custom global allocator instrumentation behind `bench-alloc` and ran two 18-run qualification rounds (Phase A + Phase A2).
+- `OFF` CPU/put overhead passed the `+2%` gate (`-0.31%` at `Point8`, `+0.31%` at `Point16` in Phase A2); `ON` overhead remained ~`+9.5%`, so diagnostic runs are directional attribution only rather than formal throughput scores.
+- Both rounds consistently identified `mvcc_sequencer` as the dominant Producer lock (`53.3%–54.6%` contention at `Point16`, `2,106–2,310 ms` cumulative wait per 100k puts, `10.15–10.68 µs` hold, with Admission accounting for `8.06–8.52 µs` ≈ `79.8%` of hold).
+
+### U4.6b — Off-Sequencer Resource Reservation (PR #670 Unmerged / PR #672 Report Merged — Explicitly Abandoned)
+- Evaluated moving `reserve_batch` + buffer preallocation outside `mvcc_sequencer` behind `TOYKV_BENCH_V8_POINT_PRERESERVE=1` in an 80-run same-host GCP A/B ([report](../docs/wal/benchmarks/rfc-034-u4-6b-off-sequencer-reservation-80-gcp-20261209.md)).
+- Mechanism achieved `100%` hit and consumption across all 40 `ON` runs and reduced `mvcc_sequencer` Hold by `-44.5%` and Wait by `-40.6%` at `Point16`, but observed contention shifted to `reservation_owner` (`5.83×` wait, `106.34 → 620.12 ms`) and `frame_finish` / `v8_frames_ready_submit` wall time increased (`+4.08 µs` / `+3.88 µs`), missing throughput targets (`Point16 Segment +1.28%`, `Point16 Short -0.74%`).
+- **Status: Explicitly abandoned.** PR #670 remains an unmerged experimental branch and is not pursued further.
+
+### U4.6c — Ready Submit Critical-Section Reduction (PR #673, Merged)
+- Moved `signal_worker_if_waiting()` and `consume_extent_source_credit()` out of `self.submission.lock()` on the ordered single-frame and ready-ticket paths, added an atomic `prepared_end_atomic` / `failed_atomic` fast path on `WalV8ExtentPreallocator`, coalesced `release_extent_slack` in 64 KiB batches with `in_flight_detached_slack_releases` + unconditional quota retry, and added `V8DataSubmission` mutex diagnostics.
+- Verified in a 40-run A/B + 8-run `diag-s64` ([report](../docs/wal/benchmarks/rfc-034-u4-6c-ready-submit-40-gcp-20261209.md)) and a 104-run confirmation/regression matrix ([report](../docs/wal/benchmarks/rfc-034-u4-6c-ready-submit-reg-104-gcp-20261210.md)): `9/12` throughput wins, `11/12` CPU/put wins, and `8/12` P99 wins; `diag-s64` confirmed lock-acquisition reductions (`ExtentPrep -99.5%`, `ExtentState -56.9%`, `reservation_owner -93.3%`, `resource_ledger -93.7%`), `SubmissionHold` `6.82 → 4.18 µs`, and `ReadySubmit` CPU `6.41 → 5.44 µs`.
+
+### U4.6d — Producer → Worker Submission Path & `GroupPermit` Atomic Retirement (PR #674, Merged)
+- Moved `ensure_extent_prepared_through` outside `self.submission.lock()`, guarded `frames_ready.notify_all()` on `submission.packing`, eliminated intermediate `Vec` allocations and moved worker wake + allocation-unit-safe coalesced credit transfer outside `self.submission.lock()` in `submit_group_locked` / `drain_ready_locked`, removed `ArcSwapOption::load_full()` on hot submission paths, and moved `GroupSlots::active_groups` to `AtomicUsize` + `capacity_waiters` so `GroupPermit::drop` avoids mutex acquisition when uncontended.
+- Verified in a 60-run A/B + 12-run `diag-s64` ([report](../docs/wal/benchmarks/rfc-034-u4-6d-submission-path-60-gcp-20261210.md)) and a 40-run component ablation + 20-run V7 regression ([report](../docs/wal/benchmarks/rfc-034-u4-6d-ablation-v7-reg-60-gcp-20261210.md)): `v8_data_submission` Wait dropped `-94.7%` to `-96.4%` (`658.34 → 23.98 ms` at `Point16`, `786.96 → 30.51 ms` at `Point32`), Hold dropped `-44.5%` to `-57.4%`, Contended dropped `-48.6%` to `-63.1%`, and V7 regression was clean (`v7-w16-point -0.11%`, `v7-batch16 -0.61%`).
+- **Remaining performance risks**: End-to-end ≥3% targets were not met (`mvcc_sequencer` Wait at `1.93 s` / `12.22 s` per 100k puts at `Point16` / `Point32` is now `401×` `v8_data_submission` Wait at `Point32`), and `w8-point` `Segment` showed a P99 regression in both rounds (`+10.64%` in `ab-60`, `+5.59%` in `ablation-40`) that remains open to monitor.
+
+### U4.6e — MVCC Admission Critical-Section Optimization Design (Final Optimization Stage of RFC 034)
+- Based on U4.6d `diag-s64` (`Point32 Short` Head), Producer `sequencer_hold_cpu` is **`12.05 µs`** (`commit_setup = 0.81 µs`, `admission = 9.28 µs`, `hold - setup - admission = 1.95 µs`), broken down inside `admission` as:
+  - `admit_reserve_resources`: `1.67 µs`
+  - `admit_data_buffer_acquire`: `0.57 µs`
+  - `admit_coordinator_enter_and_alloc_lock`: `1.26 µs`
+  - `admit_register_callback`: `0.61 µs`
+  - `admit_ticket_publish_and_signal`: `0.78 µs`
+  - Unattributed inside `admission` (wrapper dispatch, `WalV8ParallelOwner` / `Wal` bookkeeping, `pitr_reserved_end`, `Arc` / allocation overhead): `4.32 µs`
+- **Design rule**: Do **not** implement all four items together, and do **not** repeat #670's lock-shifting pattern (never pre-acquire shared Quota outside `mvcc_sequencer`). Rank by expected work reduction and validate incrementally one item (or tightly scoped pair) at a time:
+  1. **E1 — Eliminate repeated Extent Policy Registration**: `register_extent_policy` acquires `ExtentState` on every 4 KiB Point put (`admit_register_callback = 0.51–0.61 µs`) even though 255/256 consecutive frames share the same 1 MiB extent. Add an atomic `last_lookahead_extent_start` fast path invalidated on `FallocateOnly`, failure, or tail discard.
+  2. **E2 — Pre-compute Resource Charge & `RecordedAt` outside `mvcc_sequencer` without pre-acquiring Quota**: Compute `WalV7ResourceCharge` / `marker_source_bytes` and sample `SystemTime::now()` → `RecordedAt` before acquiring `self.write_lock`, keeping actual quota reservation serialized inside Admission.
+  3. **E3 — Reduce Reservation Owner / Ledger & Coordinator redundant management**: Eliminate unnecessary mutex/condvar work inside Admission (`Wal::pitr_reserved_end: Mutex<u64> → AtomicU64`, `CoordinatorInner::changed` guarded by `changed_waiters > 0`, and evaluate collapsing redundant Owner/Ledger lock hops only if E1/E2 measurements justify it).
+  4. **E4 — Reduce Admission memory allocations & `Arc` operations**: Replace `self.inner.profile.load_full()` with borrowed `ArcSwapOption` guards in `admit_and_publish_with`, and audit `Arc::clone` / `DirectBufAllocation` / `WalV8ParallelAdmissionGuard` allocations on the admission path.
+
 ## Correctness Invariants & Testing Strategy
 
 - **Ordered visibility**: Ticket `k` becomes `ready` only after all tickets `< k` have completed `DATA` writes, `TicketProgressRing` `Acquire` reads, and ordered BLAKE3 prefix folding.
@@ -243,3 +276,14 @@ The targets below are **stretch challenge goals** (not performance predictions),
 | `Async C16` | 52,144 | 57,276 | 65,000 puts/s (stretch) |
 | `Batch16` | — (same-host control) | — (same-host control) | Non-regression gate (tput drop ≤ 3%, CPU/put Δ ≤ +3%) |
 | `Batch64` | — (same-host control) | — (same-host control) | Non-regression gate (tput drop ≤ 3%, CPU/put Δ ≤ +3%) |
+
+## Exit Criteria (RFC 034 Closeout Gate)
+
+RFC 034 closes after **U4.6e** validation without extending into an open-ended micro-optimization cycle or starting RFC 035 prematurely. The following are **proposed acceptance targets** for `Point32 Short` (not predicted gains):
+
+| Metric | `Point32 Short` Baseline (U4.6d Head) | Proposed Acceptance Target |
+| --- | ---: | --- |
+| `Sequencer Hold CPU` | `12.05 µs` | `≤ 8–10 µs` |
+| `CPU/put` | `61.71 µs` | Reduce by `≥ 3%` |
+| `Throughput` | `68,349 puts/s` | Increase by `≥ 5%` |
+| `Correctness` | All CI green | Maintain all CI green (unit, integration, sanitizers, rolling, coverage, typos) + no V7/Batch regression |
