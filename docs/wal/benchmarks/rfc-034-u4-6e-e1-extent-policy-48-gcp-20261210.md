@@ -2,7 +2,7 @@
 
 Date: 2026-12-10  
 PR: #678 (`perf/rfc-034-u4-6e-e1-extent-policy-fast-path`)  
-Base commit: `e811836e698f2c9a6f6ad75d11d9e4879abf138b` (`main`, exact parent of PR #678)  
+Base commit: `e811836e698f2c9a6f6ad75d11d9e4879abf138b` (`main` at branch creation; `origin/main` later advanced to `d16e4785` with a `.github/workflows/scheduled.yml` update unrelated to WAL benchmarks)  
 Head commit: `533ade797de999d555234753345569f660480903`
 
 ## Environment & Protocol
@@ -61,5 +61,5 @@ Head commit: `533ade797de999d555234753345569f660480903`
 ## 3. Interpretation & Next Steps
 
 1. **E1 mechanism verified**: `last_lookahead_extent_start` eliminated ~98.5k `v8_extent_state` acquisitions per 100k puts (`-44.2%`), cut `v8_extent_state` wait by `69.1%`, cut `v8_frontier_allocator_admission` hold by `63.3%`, and reduced `admit_register_callback` CPU from `0.627 → 0.427 µs` at `w32-point` (where the remaining `0.427 µs` includes `AdmissionSubstageTimer` overhead under `diag-s64`).
-2. **`diag-s64` probe overhead note**: Head's `+1.26 µs` higher `admission_cpu` in `diag-s64` (`w32-point`) is due to the two additional `AdmissionSubstageTimer` (`Instant::now()` + `thread_cpu_time_ns()`) probes active only under `diag-s64`; with Diagnostics OFF (`ab-40`), `CPU/put` improved across all 4 cells.
+2. **`diag-s64` probe overhead note**: Head's `+1.26 µs` higher `admission_cpu` in `diag-s64` (`w32-point`) is likely influenced by the two additional `AdmissionSubstageTimer` (`Instant::now()` + `thread_cpu_time_ns()`) probes active only under `diag-s64` (not independently isolated in this run); future diagnostic runs should keep identical attribution instrumentation in Base and Head. With Diagnostics OFF (`ab-40`), `CPU/put` improved across all 4 cells.
 3. **Where the remaining Sequencer Hold CPU sits**: `admit_frame_job_construct` (`0.49 µs`) + `admit_wal_finish` (`0.43 µs`) account for `0.92 µs`, while `4.76 µs` inside `admission` (plus `1.91 µs` in `hold - setup - admission`) remains unattributed on `w32-point` (partially inflated by `AdmissionSubstageTimer` syscalls when `diag-s64` is enabled). E1 should be merged as-is, and the next U4.6e step should target the remaining uninstrumented Admission/Sequencer work (E3/E4/E2).
