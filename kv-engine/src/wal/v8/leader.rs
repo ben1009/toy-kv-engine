@@ -2882,6 +2882,8 @@ struct WalV8ExtentPreallocator {
     worker_hook_for_test: WalV8LookaheadWorkerHook,
     #[cfg(test)]
     quiesce_hook_for_test: WalV8LookaheadWorkerHook,
+    #[cfg(test)]
+    before_detached_slack_release_hook: WalV8LookaheadWorkerHook,
 }
 
 impl WalV8ExtentPreallocator {
@@ -3153,7 +3155,17 @@ impl WalV8ExtentPreallocator {
             worker_hook_for_test,
             #[cfg(test)]
             quiesce_hook_for_test: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_detached_slack_release_hook: Arc::new(Mutex::new(None)),
         })
+    }
+
+    #[cfg(test)]
+    fn set_before_detached_slack_release_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self.before_detached_slack_release_hook.lock() = hook;
     }
 
     #[cfg(test)]
@@ -3613,6 +3625,12 @@ impl WalV8ExtentPreallocator {
                 .then(|| CreditTransferGuard::enter(&self.in_flight_detached_slack_releases));
             (to_release, guard)
         };
+        #[cfg(test)]
+        if !to_release.is_empty()
+            && let Some(hook) = self.before_detached_slack_release_hook.lock().clone()
+        {
+            hook();
+        }
         for (reservation_id, released_bytes) in to_release {
             owner.release_extent_slack(reservation_id, released_bytes)?;
         }
@@ -14209,11 +14227,15 @@ impl WalV8ParallelWriter {
             )
             && let Some(preallocator) = &self.io.extent_preallocator
         {
-            if preallocator.flush_pending_slack_releases()? {
-                let retried = owner.reserve_batch(logical_bytes, frame_bytes);
-                if retried.is_ok() {
-                    return retried.map(Some);
-                }
+            preallocator.flush_pending_slack_releases()?;
+            match owner.reserve_batch(logical_bytes, frame_bytes) {
+                Ok(retried) => return Ok(Some(retried)),
+                Err(retry_error)
+                    if matches!(
+                        retry_error.downcast_ref::<WalV7ReservationError>(),
+                        Some(WalV7ReservationError::SourceSpoolLimit { .. })
+                    ) => {}
+                Err(retry_error) => return Err(retry_error),
             }
             self.coordinator
                 .with_allocation_tail(|tail| preallocator.discard_speculative_tail(tail))?;
@@ -16924,33 +16946,92 @@ mod tests {
     fn flush_pending_slack_releases_waits_for_in_flight_detached_release() -> Result<()> {
         const SEGMENT_LIMIT: u64 = 256 * 1024;
         const WINDOW_BYTES: u64 = FRAME_LEN_U64 * 32; // 128 KiB window
+        const TIMEOUT: Duration = Duration::from_secs(2);
 
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("detached-wait-v8.wal");
         let fixture =
             accounted_extent_preallocator_fixture(&path, SEGMENT_LIMIT, WINDOW_BYTES, false)?;
         let preallocator = Arc::new(fixture.preallocator);
+        let owner = Arc::clone(&fixture.owner);
         preallocator.ensure_prepared_through(fixture.required_end)?;
 
-        // Simulate an in-flight detached release that has already debited
-        // `ExtentState` and is about to call `owner.release_extent_slack(...)`.
-        let guard = CreditTransferGuard::enter(&preallocator.in_flight_detached_slack_releases);
-        let preallocator_waiter = Arc::clone(&preallocator);
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let waiter = std::thread::spawn(move || {
-            let _ = entered_tx.send(());
-            preallocator_waiter.flush_pending_slack_releases()
-        });
-        entered_rx.recv().expect("waiter thread started");
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(!waiter.is_finished());
+        // The 128 KiB window already fills the fixture's source spool limit,
+        // so a new 64 KiB reservation hits SourceSpoolLimit until the detached
+        // release completes.
+        assert!(matches!(
+            owner.reserve_extent_slack(WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES),
+            Err(WalV7ReservationError::SourceSpoolLimit { .. })
+        ));
 
-        drop(guard);
-        let flushed_or_waited = waiter
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        preallocator.set_before_detached_slack_release_hook_for_test(Some(Arc::new(move || {
+            let _ = paused_tx.send(());
+            release_rx
+                .lock()
+                .recv_timeout(TIMEOUT)
+                .expect("timed out waiting to resume detached slack release");
+        })));
+
+        // Thread A consumes a full 64 KiB batch, debits ExtentState, increments
+        // `in_flight_detached_slack_releases`, and pauses right before
+        // `owner.release_extent_slack(...)`.
+        let preallocator_a = Arc::clone(&preallocator);
+        let required_end = fixture.required_end;
+        let thread_a = std::thread::spawn(move || {
+            preallocator_a.consume_source_credit(
+                required_end,
+                required_end + WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES,
+            )
+        });
+        paused_rx
+            .recv_timeout(TIMEOUT)
+            .expect("Thread A did not reach detached release pause hook");
+
+        // While paused, the quota is still at the limit.
+        assert!(matches!(
+            owner.reserve_extent_slack(WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES),
+            Err(WalV7ReservationError::SourceSpoolLimit { .. })
+        ));
+
+        // Thread B simulates quota pressure: `flush_pending_slack_releases()`
+        // waits for Thread A's in-flight detached release, then retries without
+        // falling back to `discard_speculative_tail`.
+        let preallocator_b = Arc::clone(&preallocator);
+        let owner_b = Arc::clone(&owner);
+        let (b_started_tx, b_started_rx) = std::sync::mpsc::channel();
+        let thread_b = std::thread::spawn(move || -> Result<(bool, u64)> {
+            let _ = b_started_tx.send(());
+            let waited = preallocator_b.flush_pending_slack_releases()?;
+            let retried_id =
+                owner_b.reserve_extent_slack(WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES)?;
+            Ok((waited, retried_id))
+        });
+        b_started_rx
+            .recv_timeout(TIMEOUT)
+            .expect("Thread B did not start");
+
+        // Unblock Thread A so its detached release completes and wakes Thread B.
+        release_tx.send(()).expect("unblock Thread A");
+        thread_a
             .join()
-            .map_err(|_| anyhow::anyhow!("waiter thread panicked"))??;
-        assert!(flushed_or_waited);
-        assert!(!preallocator.flush_pending_slack_releases()?);
+            .map_err(|_| anyhow::anyhow!("Thread A panicked"))??;
+        let (waited, retried_id) = thread_b
+            .join()
+            .map_err(|_| anyhow::anyhow!("Thread B panicked"))??;
+        assert!(waited);
+        assert!(!preallocator.state.lock().window_preallocation_disabled);
+
+        owner.release_extent_slack(retried_id, WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES)?;
+        let expected_remaining = FIXED_IMAGE_TEST_BYTES
+            + (fixture.window_end - fixture.required_end)
+            - WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES;
+        assert_eq!(
+            owner.image_owner().snapshot().source_spool_bytes,
+            expected_remaining
+        );
 
         Ok(())
     }
