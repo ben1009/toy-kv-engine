@@ -60,6 +60,7 @@
 
 ## 4. Findings & Recommendation
 
-1. **Earlier regressions did not reproduce**: Neither `w8-point` `Segment` (`+0.85%` paired median TP, `4/5` wins) nor `w16-point` `Short` (`+4.59%` paired median TP, `3/5` wins, `-9.79%` P99) reproduced the `-1.80%` / `-2.45%` regressions seen in `ab-60`, indicating run-to-run variance on those cells rather than a deterministic regression from either the V8 submission changes or `GroupPermit` atomic retirement.
-2. **V7 regression check clean**: Neither `v7-w16-point` (`-0.11%` TP, `-2.43%` P99) nor `v7-batch16` (`-0.61%` TP, `8.10 → 8.10 μs` CPU/put) showed a material regression from the shared `GroupPermit` change.
-3. **Recommendation**: PR #674's lock-reduction cleanups (`v8_data_submission` contention -95–96%, `GroupPermit::drop` mutex removal) are safe to merge; shift the next optimization effort to **U4.6e (`mvcc_sequencer` admission critical-section reduction)**.
+1. **Earlier throughput regressions did not reproduce**: Neither `w8-point` `Segment` (`+0.85%` paired median TP, `4/5` wins) nor `w16-point` `Short` (`+4.59%` paired median TP, `3/5` wins, `-9.79%` P99) reproduced the `-1.80%` / `-2.45%` throughput regressions seen in `ab-60`. However, because different VM placement, workload timing, and interactions between the V8 submission and `GroupPermit` changes cannot be ruled out, the earlier dips should not be attributed solely to random variance.
+2. **Retained `w8-point` `Segment` tail-latency risk**: `w8-point` `Segment` showed a P99 regression in both rounds (`+10.64%` in `ab-60` and `+5.59%` in `ablation-40`); this tail-latency risk remains open to monitor.
+3. **V7 regression check clean**: Neither `v7-w16-point` (`-0.11%` TP, `-2.43%` P99) nor `v7-batch16` (`-0.61%` TP, `8.10 → 8.10 μs` CPU/put) showed a material regression from the shared `GroupPermit` change.
+4. **Recommendation**: PR #674's lock-reduction cleanups (`v8_data_submission` contention -95–96%, `GroupPermit::drop` mutex removal) are safe to merge with the `w8-point` `Segment` P99 risk noted; shift the next optimization effort to **U4.6e (`mvcc_sequencer` admission critical-section reduction)**.
