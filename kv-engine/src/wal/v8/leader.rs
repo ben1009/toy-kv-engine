@@ -414,6 +414,7 @@ impl WalV8ParallelOwner {
             // Also wait for any covering frontier cycle to finish post-publication
             // guard retirement and FRONTIER metadata update before returning.
             drop(self.frontier.lock());
+            self.io.drain_pending_credit_transfers_and_flush_slack()?;
             ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
             return Ok(());
         }
@@ -431,6 +432,7 @@ impl WalV8ParallelOwner {
             }
             ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
         }
+        self.io.drain_pending_credit_transfers_and_flush_slack()?;
         Ok(())
     }
 }
@@ -2520,11 +2522,14 @@ fn extent_window_start(start_offset: u64, window_bytes: u64, offset: u64) -> Res
         .context("V8 extent window start overflows")
 }
 
+const WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES: u64 = 64 * 1024;
+
 struct WalV8ExtentSlack {
     start: u64,
     end: u64,
     reservation_id: u64,
     charged_bytes: u64,
+    pending_release_bytes: u64,
 }
 
 struct WalV8ExtentPreallocationState {
@@ -2867,6 +2872,9 @@ struct WalV8ExtentPreallocator {
     reservation_owner: Option<Arc<WalV8ReservationOwner>>,
     strategy: WalV8ExtentPreparationStrategy,
     state: Arc<Mutex<WalV8ExtentPreallocationState>>,
+    prepared_end_atomic: Arc<std::sync::atomic::AtomicU64>,
+    failed_atomic: Arc<std::sync::atomic::AtomicBool>,
+    in_flight_detached_slack_releases: std::sync::atomic::AtomicUsize,
     prepared: Arc<Condvar>,
     preparation_lock: Arc<Mutex<()>>,
     worker_handle: WalV8ExtentWorkerHandle<()>,
@@ -2874,6 +2882,10 @@ struct WalV8ExtentPreallocator {
     worker_hook_for_test: WalV8LookaheadWorkerHook,
     #[cfg(test)]
     quiesce_hook_for_test: WalV8LookaheadWorkerHook,
+    #[cfg(test)]
+    before_detached_slack_release_hook: WalV8LookaheadWorkerHook,
+    #[cfg(test)]
+    before_wait_detached_release_hook: WalV8LookaheadWorkerHook,
 }
 
 impl WalV8ExtentPreallocator {
@@ -3061,6 +3073,8 @@ impl WalV8ExtentPreallocator {
             #[cfg(feature = "bench")]
             lookahead_worker_cpu_ns: 0,
         }));
+        let prepared_end_atomic = Arc::new(std::sync::atomic::AtomicU64::new(start_offset));
+        let failed_atomic = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let prepared = Arc::new(Condvar::new());
         let preparation_lock = Arc::new(Mutex::new(()));
         #[cfg(test)]
@@ -3070,6 +3084,8 @@ impl WalV8ExtentPreallocator {
                 .try_clone()
                 .context("clone V8 WAL handle for extent lookahead")?;
             let worker_state = Arc::clone(&state);
+            let worker_prepared_end_atomic = Arc::clone(&prepared_end_atomic);
+            let worker_failed_atomic = Arc::clone(&failed_atomic);
             let worker_prepared = Arc::clone(&prepared);
             let worker_preparation_lock = Arc::clone(&preparation_lock);
             #[cfg(test)]
@@ -3088,6 +3104,7 @@ impl WalV8ExtentPreallocator {
                             data_file: worker_file,
                             requests: request_receiver,
                             state: worker_state.clone(),
+                            prepared_end_atomic: worker_prepared_end_atomic,
                             prepared: worker_prepared.clone(),
                             preparation_lock: worker_preparation_lock,
                             owner: worker_owner,
@@ -3108,6 +3125,7 @@ impl WalV8ExtentPreallocator {
                     if let Some(failure) = failure {
                         let (_extent_state_timer, mut state) =
                             mutex_diagnostics::lock(&worker_state, MutexLockKind::ExtentState);
+                        worker_failed_atomic.store(true, std::sync::atomic::Ordering::Release);
                         state.failure = Some(failure);
                         worker_prepared.notify_all();
                     }
@@ -3129,6 +3147,9 @@ impl WalV8ExtentPreallocator {
             reservation_owner,
             strategy,
             state,
+            prepared_end_atomic,
+            failed_atomic,
+            in_flight_detached_slack_releases: std::sync::atomic::AtomicUsize::new(0),
             prepared,
             preparation_lock,
             worker_handle: WalV8ExtentWorkerHandle::new(request_sender, worker),
@@ -3136,7 +3157,27 @@ impl WalV8ExtentPreallocator {
             worker_hook_for_test,
             #[cfg(test)]
             quiesce_hook_for_test: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_detached_slack_release_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_wait_detached_release_hook: Arc::new(Mutex::new(None)),
         })
+    }
+
+    #[cfg(test)]
+    fn set_before_detached_slack_release_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self.before_detached_slack_release_hook.lock() = hook;
+    }
+
+    #[cfg(test)]
+    fn set_before_wait_detached_release_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self.before_wait_detached_release_hook.lock() = hook;
     }
 
     #[cfg(test)]
@@ -3318,7 +3359,16 @@ impl WalV8ExtentPreallocator {
             anyhow::bail!("V8 extent preparation failed: {failure}");
         }
         if required_end <= state.prepared_end {
-            self.consume_source_credit_locked(&mut state, start, required_end)?;
+            let pending =
+                self.consume_source_credit_collect_locked(&mut state, start, required_end)?;
+            let _detached_guard = (!pending.is_empty())
+                .then(|| CreditTransferGuard::enter(&self.in_flight_detached_slack_releases));
+            drop(state);
+            if let Some(owner) = &self.reservation_owner {
+                for (reservation_id, bytes) in pending {
+                    owner.release_extent_slack(reservation_id, bytes)?;
+                }
+            }
             return Ok(ExtentReadiness::Ready);
         }
         if self.strategy.uses_lookahead() {
@@ -3338,7 +3388,22 @@ impl WalV8ExtentPreallocator {
         Ok(ExtentReadiness::NeedsPreparation)
     }
 
+    #[inline]
+    fn is_prepared_fast(&self, required_end: u64) -> bool {
+        required_end <= self.max_file_size
+            && !self
+                .failed_atomic
+                .load(std::sync::atomic::Ordering::Acquire)
+            && required_end
+                <= self
+                    .prepared_end_atomic
+                    .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn ensure_prepared_through(&self, required_end: u64) -> Result<()> {
+        if self.is_prepared_fast(required_end) {
+            return Ok(());
+        }
         if self.strategy.uses_lookahead()
             && (!self.strategy.is_point_only() || {
                 let (_extent_state_timer, mut state) =
@@ -3430,6 +3495,7 @@ impl WalV8ExtentPreallocator {
                 end: target_end,
                 reservation_id,
                 charged_bytes,
+                pending_release_bytes: 0,
             });
         }
         #[cfg(feature = "bench")]
@@ -3465,6 +3531,8 @@ impl WalV8ExtentPreallocator {
 
         state.allocated_end = target_end;
         state.prepared_end = target_end;
+        self.prepared_end_atomic
+            .store(target_end, std::sync::atomic::Ordering::Release);
         #[cfg(feature = "bench")]
         {
             state.allocated_bytes = state.allocated_bytes.saturating_add(allocated_bytes);
@@ -3483,6 +3551,9 @@ impl WalV8ExtentPreallocator {
             self.strategy.uses_lookahead(),
             "V8 background extent preparation is not enabled"
         );
+        if self.is_prepared_fast(required_end) {
+            return Ok(());
+        }
         ensure!(
             required_end <= self.max_file_size,
             "V8 sliding extent preparation exceeds the WAL segment limit"
@@ -3547,27 +3618,9 @@ impl WalV8ExtentPreallocator {
     }
 
     /// Transfer quota coverage for a unique DATA or FRONTIER write range from
-    /// window slack to the write's existing batch reservation.
+    /// window slack to the write's existing batch reservation, coalescing
+    /// small releases and dropping `ExtentState` before calling `release_extent_slack`.
     fn consume_source_credit(&self, start: u64, end: u64) -> Result<()> {
-        ensure!(start <= end, "V8 extent source-credit range is reversed");
-        if start == end {
-            return Ok(());
-        }
-
-        let Some(_owner) = &self.reservation_owner else {
-            return Ok(());
-        };
-        let (_extent_state_timer, mut state) =
-            mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
-        self.consume_source_credit_locked(&mut state, start, end)
-    }
-
-    fn consume_source_credit_locked(
-        &self,
-        state: &mut WalV8ExtentPreallocationState,
-        start: u64,
-        end: u64,
-    ) -> Result<()> {
         ensure!(start <= end, "V8 extent source-credit range is reversed");
         if start == end {
             return Ok(());
@@ -3576,6 +3629,39 @@ impl WalV8ExtentPreallocator {
         let Some(owner) = &self.reservation_owner else {
             return Ok(());
         };
+        let (to_release, _detached_guard) = {
+            let (_extent_state_timer, mut state) =
+                mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
+            let to_release = self.consume_source_credit_collect_locked(&mut state, start, end)?;
+            let guard = (!to_release.is_empty())
+                .then(|| CreditTransferGuard::enter(&self.in_flight_detached_slack_releases));
+            (to_release, guard)
+        };
+        #[cfg(test)]
+        if !to_release.is_empty()
+            && let Some(hook) = self.before_detached_slack_release_hook.lock().clone()
+        {
+            hook();
+        }
+        for (reservation_id, released_bytes) in to_release {
+            owner.release_extent_slack(reservation_id, released_bytes)?;
+        }
+
+        Ok(())
+    }
+
+    fn consume_source_credit_collect_locked(
+        &self,
+        state: &mut WalV8ExtentPreallocationState,
+        start: u64,
+        end: u64,
+    ) -> Result<smallvec::SmallVec<[(u64, u64); 2]>> {
+        ensure!(start <= end, "V8 extent source-credit range is reversed");
+        let mut to_release = smallvec::SmallVec::new();
+        if start == end || self.reservation_owner.is_none() {
+            return Ok(to_release);
+        }
+
         let first = state.slack.partition_point(|window| window.end <= start);
         for window in &mut state.slack[first..] {
             if window.start >= end {
@@ -3583,18 +3669,74 @@ impl WalV8ExtentPreallocator {
             }
             let overlap_start = start.max(window.start);
             let overlap_end = end.min(window.end);
-            if overlap_start >= overlap_end || window.charged_bytes == 0 {
+            let available = window
+                .charged_bytes
+                .saturating_sub(window.pending_release_bytes);
+            if overlap_start >= overlap_end || available == 0 {
                 continue;
             }
             let overlap_bytes = overlap_end - overlap_start;
             let released_bytes =
-                round_up_extent_charge(overlap_bytes, self.source_allocation_unit)?
-                    .min(window.charged_bytes);
-            owner.release_extent_slack(window.reservation_id, released_bytes)?;
-            window.charged_bytes -= released_bytes;
+                round_up_extent_charge(overlap_bytes, self.source_allocation_unit)?.min(available);
+            window.pending_release_bytes += released_bytes;
+            if window.pending_release_bytes >= WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES
+                || window.pending_release_bytes == window.charged_bytes
+            {
+                let flush_bytes = window.pending_release_bytes;
+                window.charged_bytes -= flush_bytes;
+                window.pending_release_bytes = 0;
+                to_release.push((window.reservation_id, flush_bytes));
+            }
         }
 
-        Ok(())
+        Ok(to_release)
+    }
+
+    fn flush_pending_slack_releases(&self) -> Result<bool> {
+        let Some(owner) = &self.reservation_owner else {
+            return Ok(false);
+        };
+        let mut to_release = smallvec::SmallVec::<[(u64, u64); 4]>::new();
+        let local_guard = {
+            let (_extent_state_timer, mut state) =
+                mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
+            for window in &mut state.slack {
+                if window.pending_release_bytes == 0 {
+                    continue;
+                }
+                let flush_bytes = window.pending_release_bytes.min(window.charged_bytes);
+                window.charged_bytes -= flush_bytes;
+                window.pending_release_bytes = 0;
+                if flush_bytes > 0 {
+                    to_release.push((window.reservation_id, flush_bytes));
+                }
+            }
+            (!to_release.is_empty())
+                .then(|| CreditTransferGuard::enter(&self.in_flight_detached_slack_releases))
+        };
+        let flushed_any = !to_release.is_empty();
+        for (reservation_id, bytes) in to_release {
+            owner.release_extent_slack(reservation_id, bytes)?;
+        }
+        drop(local_guard);
+
+        let mut waited_for_detached = false;
+        while self
+            .in_flight_detached_slack_releases
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            if !waited_for_detached {
+                waited_for_detached = true;
+                #[cfg(test)]
+                if let Some(hook) = self.before_wait_detached_release_hook.lock().take() {
+                    hook();
+                }
+            }
+            thread::yield_now();
+        }
+
+        Ok(flushed_any || waited_for_detached)
     }
 
     /// Discard unused physical space before retrying quota admission. The
@@ -3628,6 +3770,8 @@ impl WalV8ExtentPreallocator {
         // the speculative suffix may be removed, and its charge stays held
         // until that removal is durable.
         state.prepared_end = state.prepared_end.min(allocated_tail);
+        self.prepared_end_atomic
+            .store(state.prepared_end, std::sync::atomic::Ordering::Release);
         state.allocated_end = state.allocated_end.min(allocated_tail);
         state.requested_end = state.requested_end.min(allocated_tail);
         state.extent_policies.truncate_before(allocated_tail);
@@ -3640,6 +3784,7 @@ impl WalV8ExtentPreallocator {
         for window in &mut state.slack {
             owner.release_extent_slack(window.reservation_id, window.charged_bytes)?;
             window.charged_bytes = 0;
+            window.pending_release_bytes = 0;
         }
         state.slack.clear();
 
@@ -3689,6 +3834,7 @@ impl WalV8ExtentPreallocator {
 impl Drop for WalV8ExtentPreallocator {
     fn drop(&mut self) {
         self.quiesce();
+        let _ = self.flush_pending_slack_releases();
     }
 }
 
@@ -3696,6 +3842,7 @@ struct WalV8ExtentLookaheadWorker {
     data_file: File,
     requests: mpsc::Receiver<()>,
     state: Arc<Mutex<WalV8ExtentPreallocationState>>,
+    prepared_end_atomic: Arc<std::sync::atomic::AtomicU64>,
     prepared: Arc<Condvar>,
     preparation_lock: Arc<Mutex<()>>,
     owner: Arc<WalV8ReservationOwner>,
@@ -3713,6 +3860,7 @@ impl WalV8ExtentLookaheadWorker {
             data_file,
             requests,
             state,
+            prepared_end_atomic,
             prepared,
             preparation_lock,
             owner,
@@ -3778,6 +3926,7 @@ impl WalV8ExtentLookaheadWorker {
                         end: target_end,
                         reservation_id,
                         charged_bytes,
+                        pending_release_bytes: 0,
                     });
                 }
                 let allocated_start = state_guard.allocated_end;
@@ -3858,6 +4007,7 @@ impl WalV8ExtentLookaheadWorker {
                     };
                     if extent_policy == WalV8ExtentPolicy::FallocateOnly {
                         state_guard.prepared_end = extent_end;
+                        prepared_end_atomic.store(extent_end, std::sync::atomic::Ordering::Release);
                         prepared.notify_all();
                         continue;
                     }
@@ -3894,6 +4044,10 @@ impl WalV8ExtentLookaheadWorker {
                     #[allow(unused_mut)]
                     let (extent_state_timer, mut state_guard) =
                         mutex_diagnostics::lock(&state, MutexLockKind::ExtentState);
+                    prepared_end_atomic.store(
+                        state_guard.prepared_end,
+                        std::sync::atomic::Ordering::Release,
+                    );
                     ensure!(
                         state_guard.prepared_end == initialized_end,
                         "V8 extent lookahead failed to publish its initialized prefix"
@@ -6890,14 +7044,21 @@ impl WalV8DataBackend {
     }
 
     fn submit_group(&self, group: WriteGroup<WalV8DataBuffer>) -> Result<u64> {
+        let group_id = self.enqueue_group_without_wake(group)?;
+        self.signal_worker_if_waiting();
+
+        Ok(group_id)
+    }
+
+    fn enqueue_group_without_wake(&self, group: WriteGroup<WalV8DataBuffer>) -> Result<u64> {
         match self {
-            Self::Worker { client, .. } => client.submit_group(group),
+            Self::Worker { client, .. } => client.enqueue_group_without_wake(group),
             Self::Adaptive(adaptive) => {
                 let result = adaptive
                     .client
                     .get()
                     .context("Adaptive DATA worker is not initialized")?
-                    .submit_group(group);
+                    .enqueue_group_without_wake(group);
                 #[cfg(feature = "bench")]
                 if adaptive.diagnostics.is_some()
                     && result.is_ok()
@@ -6913,6 +7074,18 @@ impl WalV8DataBackend {
                 result
             }
             Self::SoloDirect { .. } => anyhow::bail!("Solo DATA has no worker"),
+        }
+    }
+
+    fn signal_worker_if_waiting(&self) {
+        match self {
+            Self::Worker { client, .. } => client.signal_worker_if_waiting(),
+            Self::Adaptive(adaptive) => {
+                if let Some(client) = adaptive.client.get() {
+                    client.signal_worker_if_waiting();
+                }
+            }
+            Self::SoloDirect { .. } => {}
         }
     }
 
@@ -6983,10 +7156,31 @@ impl WalV8DataBackend {
     }
 }
 
+struct CreditTransferGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> CreditTransferGuard<'a> {
+    fn enter(counter: &'a std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for CreditTransferGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+struct DrainReadyTicketsOutcome {
+    submitted_credits: smallvec::SmallVec<[(u64, u64); 4]>,
+    result: Result<()>,
+}
+
 /// Owns the DATA backend and the coordinator resources shared with durability.
 struct WalV8ParallelIo {
     data_backend: WalV8DataBackend,
     submission: Mutex<WalV8SubmissionState>,
+    in_flight_credit_transfers: std::sync::atomic::AtomicUsize,
     /// Lock-free queue of FRONTIER frame offsets reserved by the non-blocking
     /// durability scheduler without acquiring `self.submission`.
     ///
@@ -7422,6 +7616,7 @@ impl WalV8ParallelIo {
                 #[cfg(feature = "bench")]
                 data_submit_hol: None,
             }),
+            in_flight_credit_transfers: std::sync::atomic::AtomicUsize::new(0),
             pending_frontier_offsets,
             frames_ready,
             #[cfg(test)]
@@ -7970,6 +8165,21 @@ impl WalV8ParallelIo {
         Ok(())
     }
 
+    fn drain_pending_credit_transfers_and_flush_slack(&self) -> Result<()> {
+        while self
+            .in_flight_credit_transfers
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            thread::yield_now();
+        }
+        if let Some(preallocator) = &self.extent_preallocator {
+            preallocator.flush_pending_slack_releases()?;
+        }
+
+        Ok(())
+    }
+
     fn consume_extent_source_credit(&self, start: u64, end: u64) -> Result<()> {
         if let Some(preallocator) = &self.extent_preallocator {
             preallocator.consume_source_credit(start, end)?;
@@ -8116,12 +8326,39 @@ impl WalV8ParallelIo {
         // This callback holds the coordinator's admission lock. An elected
         // packer will observe the gap after waking; otherwise drain ready
         // work directly without acquiring the coordinator in reverse order.
-        if submission.submit_any_ready_ticket {
-            self.drain_ready_tickets_locked(&mut submission)
+        let (credit_guard, drain_outcome) = if submission.submit_any_ready_ticket {
+            let guard = CreditTransferGuard::enter(&self.in_flight_credit_transfers);
+            let outcome = self.drain_ready_tickets_locked(&mut submission);
+            (Some(guard), Some(outcome))
+        } else {
+            if !submission.packing {
+                self.drain_ready_locked(&mut submission)
+                    .context("submit v8 DATA after registering a FRONTIER gap")?;
+            }
+            (None, None)
+        };
+        drop(submission);
+        if let Some(outcome) = drain_outcome {
+            let mut credit_result = Ok(());
+            if !outcome.submitted_credits.is_empty() {
+                self.data_backend.signal_worker_if_waiting();
+                for (start, end) in outcome.submitted_credits {
+                    let res = crate::wal::data_submit_cpu::measure!(
+                        CreditConsume,
+                        self.consume_extent_source_credit(start, end)
+                    );
+                    if credit_result.is_ok()
+                        && let Err(error) = res
+                    {
+                        credit_result = Err(error);
+                    }
+                }
+            }
+            drop(credit_guard);
+            outcome
+                .result
                 .context("submit v8 DATA after registering a FRONTIER gap")?;
-        } else if !submission.packing {
-            self.drain_ready_locked(&mut submission)
-                .context("submit v8 DATA after registering a FRONTIER gap")?;
+            credit_result?;
         }
 
         Ok(())
@@ -8217,8 +8454,10 @@ impl WalV8ParallelIo {
         #[cfg(not(feature = "bench"))]
         let _ = frame_ready_at;
 
-        let mut submission =
-            crate::wal::data_submit_cpu::measure!(SubmissionWait, self.submission.lock());
+        let (_submission_timer, mut submission) = crate::wal::data_submit_cpu::measure!(
+            SubmissionWait,
+            mutex_diagnostics::lock(&self.submission, MutexLockKind::V8DataSubmission)
+        );
         self.absorb_pending_frontier_offsets(&mut submission)?;
         #[cfg(feature = "bench")]
         let hold = crate::wal::data_submit_cpu::Timer::new(
@@ -8266,7 +8505,9 @@ impl WalV8ParallelIo {
                     if let Some(sample) = &mut cpu_sample {
                         sample.ordered = true;
                     }
-                    return self.submit_ordered_single_frame_locked(
+                    let _credit_guard =
+                        CreditTransferGuard::enter(&self.in_flight_credit_transfers);
+                    self.submit_ordered_single_frame_locked(
                         &mut submission,
                         ticket,
                         file_offset,
@@ -8274,7 +8515,18 @@ impl WalV8ParallelIo {
                         &frontier_offsets,
                         #[cfg(feature = "bench")]
                         frame_ready_at,
-                    );
+                    )?;
+                    #[cfg(feature = "bench")]
+                    drop(hold);
+                    drop(submission);
+                    drop(_submission_timer);
+                    self.data_backend.signal_worker_if_waiting();
+                    crate::wal::data_submit_cpu::measure!(
+                        CreditConsume,
+                        self.consume_extent_source_credit(file_offset, allocation_end)
+                    )?;
+
+                    return Ok(());
                 }
                 #[cfg(feature = "bench")]
                 if let Some(profile) = self.profile.load_full() {
@@ -8303,7 +8555,29 @@ impl WalV8ParallelIo {
             self.update_data_submit_hol(&mut submission);
         }
         if submission.submit_any_ready_ticket {
-            return self.drain_ready_tickets_locked(&mut submission);
+            let _credit_guard = CreditTransferGuard::enter(&self.in_flight_credit_transfers);
+            let outcome = self.drain_ready_tickets_locked(&mut submission);
+            #[cfg(feature = "bench")]
+            drop(hold);
+            drop(submission);
+            drop(_submission_timer);
+            let mut credit_result = Ok(());
+            if !outcome.submitted_credits.is_empty() {
+                self.data_backend.signal_worker_if_waiting();
+                for (start, end) in outcome.submitted_credits {
+                    let res = crate::wal::data_submit_cpu::measure!(
+                        CreditConsume,
+                        self.consume_extent_source_credit(start, end)
+                    );
+                    if credit_result.is_ok()
+                        && let Err(error) = res
+                    {
+                        credit_result = Err(error);
+                    }
+                }
+            }
+            outcome.result?;
+            return credit_result;
         }
         if submission.packing || !submission.pending.contains_key(&submission.next_ticket) {
             return Ok(());
@@ -8324,6 +8598,7 @@ impl WalV8ParallelIo {
         #[cfg(feature = "bench")]
         drop(hold);
         drop(submission);
+        drop(_submission_timer);
 
         self.pack_admitted_group(first_ticket, join_budget)
     }
@@ -8532,10 +8807,6 @@ impl WalV8ParallelIo {
             ExtentEnsure,
             self.ensure_extent_prepared_through(allocation_end)
         )?;
-        crate::wal::data_submit_cpu::measure!(
-            CreditConsume,
-            self.consume_extent_source_credit(file_offset, allocation_end)
-        )?;
         #[cfg(feature = "bench")]
         let build_buffers =
             crate::wal::data_submit_cpu::Timer::new(crate::wal::data_submit_cpu::Phase::GroupBuild);
@@ -8575,7 +8846,7 @@ impl WalV8ParallelIo {
                 frontier_offsets: frontier_offsets.to_vec(),
             });
         self.data_backend
-            .submit_group(group)
+            .enqueue_group_without_wake(group)
             .context("submit v8 DATA worker group")?;
         crate::wal::data_submit_cpu::measure!(CursorUpdate, {
             for offset in frontier_offsets {
@@ -8590,7 +8861,7 @@ impl WalV8ParallelIo {
             state.ordered_single_frame_submit_count += 1;
         }
         #[cfg(feature = "bench")]
-        if let Some(profile) = self.profile.load_full() {
+        if let Some(profile) = self.profile.load().as_ref() {
             profile.record_wal_v8_ordered_single_frame_submit();
             profile.record_wal_v8_data_group_size(1);
         }
@@ -8602,64 +8873,75 @@ impl WalV8ParallelIo {
 
     /// Submit every currently ready ticket separately, preserving each
     /// admission-assigned offset while allowing later tickets to pass a
-    /// producer whose DATA buffer is not ready yet.
-    fn drain_ready_tickets_locked(&self, state: &mut WalV8SubmissionState) -> Result<()> {
-        self.absorb_pending_frontier_offsets(state)?;
-        let admitted_end = self.coordinator.admitted_ticket_end();
-        while let Some((&ticket, _)) = state.pending.first_key_value() {
-            ensure!(
-                ticket < admitted_end,
-                "v8 pending DATA ticket has not been admitted"
-            );
-            let pending = state
-                .pending
-                .remove(&ticket)
-                .context("v8 ready DATA ticket disappeared")?;
-            let write_len = pending.buffer.len();
-            let allocation_end = pending
-                .file_offset
-                .checked_add(u64::try_from(write_len)?)
-                .context("v8 out-of-order DATA allocation end overflows")?;
-            let ticket_end = ticket
-                .checked_add(1)
-                .context("v8 out-of-order DATA ticket overflows")?;
-            crate::wal::data_submit_cpu::measure!(
-                ExtentEnsure,
-                self.ensure_extent_prepared_through(allocation_end)
-            )?;
-            crate::wal::data_submit_cpu::measure!(
-                CreditConsume,
-                self.consume_extent_source_credit(pending.file_offset, allocation_end)
-            )?;
-            #[cfg(feature = "bench")]
-            let build_buffers = crate::wal::data_submit_cpu::Timer::new(
-                crate::wal::data_submit_cpu::Phase::GroupBuild,
-            );
-            let write = WriteBuffer::new(pending.buffer, pending.file_offset, write_len);
-            let mut writes = WriteGroupBuffers::with_capacity(1);
-            writes.push(write);
-            #[cfg(feature = "bench")]
-            drop(build_buffers);
-            let group = crate::wal::data_submit_cpu::measure!(
-                GroupBuild,
-                WriteGroup::new(ticket..ticket_end, writes)
-            )
-            .map_err(|error| anyhow::anyhow!("build v8 out-of-order DATA group: {error:?}"))?;
-            self.data_backend
-                .submit_group(group)
-                .context("submit out-of-order v8 DATA ticket")?;
-            crate::wal::data_submit_cpu::measure!(CursorUpdate, {
-                state.next_file_offset = Some(
-                    state
-                        .next_file_offset
-                        .map_or(allocation_end, |next_offset| {
-                            next_offset.max(allocation_end)
-                        }),
+    /// producer whose DATA buffer is not ready yet. Returns any already-submitted
+    /// `(start, end)` ranges alongside the loop result so callers always release
+    /// extent source credit and wake the worker after dropping `self.submission`,
+    /// even on partial failure.
+    fn drain_ready_tickets_locked(
+        &self,
+        state: &mut WalV8SubmissionState,
+    ) -> DrainReadyTicketsOutcome {
+        let mut submitted_credits = smallvec::SmallVec::new();
+        let result = (|| -> Result<()> {
+            self.absorb_pending_frontier_offsets(state)?;
+            let admitted_end = self.coordinator.admitted_ticket_end();
+            while let Some((&ticket, _)) = state.pending.first_key_value() {
+                ensure!(
+                    ticket < admitted_end,
+                    "v8 pending DATA ticket has not been admitted"
                 );
-            });
-        }
+                let pending = state
+                    .pending
+                    .remove(&ticket)
+                    .context("v8 ready DATA ticket disappeared")?;
+                let write_len = pending.buffer.len();
+                let allocation_end = pending
+                    .file_offset
+                    .checked_add(u64::try_from(write_len)?)
+                    .context("v8 out-of-order DATA allocation end overflows")?;
+                let ticket_end = ticket
+                    .checked_add(1)
+                    .context("v8 out-of-order DATA ticket overflows")?;
+                crate::wal::data_submit_cpu::measure!(
+                    ExtentEnsure,
+                    self.ensure_extent_prepared_through(allocation_end)
+                )?;
+                #[cfg(feature = "bench")]
+                let build_buffers = crate::wal::data_submit_cpu::Timer::new(
+                    crate::wal::data_submit_cpu::Phase::GroupBuild,
+                );
+                let write = WriteBuffer::new(pending.buffer, pending.file_offset, write_len);
+                let mut writes = WriteGroupBuffers::with_capacity(1);
+                writes.push(write);
+                #[cfg(feature = "bench")]
+                drop(build_buffers);
+                let group = crate::wal::data_submit_cpu::measure!(
+                    GroupBuild,
+                    WriteGroup::new(ticket..ticket_end, writes)
+                )
+                .map_err(|error| anyhow::anyhow!("build v8 out-of-order DATA group: {error:?}"))?;
+                self.data_backend
+                    .enqueue_group_without_wake(group)
+                    .context("submit out-of-order v8 DATA ticket")?;
+                submitted_credits.push((pending.file_offset, allocation_end));
+                crate::wal::data_submit_cpu::measure!(CursorUpdate, {
+                    state.next_file_offset = Some(
+                        state
+                            .next_file_offset
+                            .map_or(allocation_end, |next_offset| {
+                                next_offset.max(allocation_end)
+                            }),
+                    );
+                });
+            }
 
-        Ok(())
+            Ok(())
+        })();
+
+        DrainReadyTicketsOutcome {
+            submitted_credits,
+            result,
+        }
     }
 
     fn pack_admitted_group(&self, first_ticket: u64, budget: Duration) -> Result<()> {
@@ -13963,6 +14245,16 @@ impl WalV8ParallelWriter {
             )
             && let Some(preallocator) = &self.io.extent_preallocator
         {
+            preallocator.flush_pending_slack_releases()?;
+            match owner.reserve_batch(logical_bytes, frame_bytes) {
+                Ok(retried) => return Ok(Some(retried)),
+                Err(retry_error)
+                    if matches!(
+                        retry_error.downcast_ref::<WalV7ReservationError>(),
+                        Some(WalV7ReservationError::SourceSpoolLimit { .. })
+                    ) => {}
+                Err(retry_error) => return Err(retry_error),
+            }
             self.coordinator
                 .with_allocation_tail(|tail| preallocator.discard_speculative_tail(tail))?;
 
@@ -15992,8 +16284,17 @@ impl WalV8ParallelWriter {
     }
 
     pub(crate) fn quiesce_extent_preparation(&self) {
+        while self
+            .io
+            .in_flight_credit_transfers
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            thread::yield_now();
+        }
         if let Some(preallocator) = &self.io.extent_preallocator {
             preallocator.quiesce();
+            let _ = preallocator.flush_pending_slack_releases();
         }
         #[cfg(feature = "bench")]
         if let Some(preparation) = &self.io.extent_preparation {
@@ -16506,6 +16807,324 @@ mod tests {
         );
         let probe = fixture.owner.reserve_extent_slack(FRAME_LEN_U64)?;
         fixture.owner.release_extent_slack(probe, FRAME_LEN_U64)?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn extent_preallocator_atomic_fast_path_skips_mutex_and_respects_discard_and_failure()
+    -> Result<()> {
+        const SEGMENT_LIMIT: u64 = 128 * 1024;
+        const WINDOW_BYTES: u64 = FRAME_LEN_U64 * 8;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("fast-path-v8.wal");
+        let fixture =
+            accounted_extent_preallocator_fixture(&path, SEGMENT_LIMIT, WINDOW_BYTES, false)?;
+        fixture
+            .preallocator
+            .ensure_prepared_through(fixture.required_end)?;
+        assert!(fixture.preallocator.is_prepared_fast(fixture.required_end));
+        assert!(fixture.preallocator.is_prepared_fast(fixture.window_end));
+
+        let state_before = mutex_diagnostics::test_thread_acquisition_count(
+            mutex_diagnostics::MutexLockKind::ExtentState,
+        );
+        let prep_before = mutex_diagnostics::test_thread_acquisition_count(
+            mutex_diagnostics::MutexLockKind::ExtentPreparation,
+        );
+        fixture
+            .preallocator
+            .ensure_prepared_through(fixture.required_end)?;
+        fixture
+            .preallocator
+            .ensure_prepared_through(fixture.window_end)?;
+        assert_eq!(
+            mutex_diagnostics::test_thread_acquisition_count(
+                mutex_diagnostics::MutexLockKind::ExtentState
+            ),
+            state_before
+        );
+        assert_eq!(
+            mutex_diagnostics::test_thread_acquisition_count(
+                mutex_diagnostics::MutexLockKind::ExtentPreparation
+            ),
+            prep_before
+        );
+
+        fixture
+            .preallocator
+            .discard_speculative_tail(fixture.required_end)?;
+        assert!(fixture.preallocator.is_prepared_fast(fixture.required_end));
+        assert!(!fixture.preallocator.is_prepared_fast(fixture.window_end));
+
+        // Lookahead failure injection: once the background worker fails,
+        // `failed_atomic` must invalidate the fast path even for already-
+        // prepared offsets (such as `start_offset`), and subsequent calls must
+        // surface the error instead of short-circuiting.
+        let fail_path = directory.path().join("fast-path-fail-v8.wal");
+        let fail_fixture =
+            accounted_extent_preallocator_fixture(&fail_path, SEGMENT_LIMIT, WINDOW_BYTES, false)?;
+        let AccountedExtentPreallocatorFixture {
+            owner: fail_owner,
+            preallocator: unused_preallocator,
+            start_offset: fail_start,
+            required_end: fail_required_end,
+            ..
+        } = fail_fixture;
+        drop(unused_preallocator);
+        let ro_data_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&fail_path)?;
+        let ro_sync_file = OpenOptions::new().read(true).write(true).open(&fail_path)?;
+        let failing_preallocator = WalV8ExtentPreallocator::new_with_lookahead(
+            ro_data_file,
+            &ro_sync_file,
+            fail_start,
+            SEGMENT_LIMIT,
+            WINDOW_BYTES,
+            Some(fail_owner),
+            true,
+        )?;
+        assert!(failing_preallocator.is_prepared_fast(fail_start));
+        assert!(
+            failing_preallocator
+                .ensure_prepared_through(fail_required_end)
+                .is_err()
+        );
+        assert!(
+            failing_preallocator
+                .failed_atomic
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        assert!(!failing_preallocator.is_prepared_fast(fail_start));
+        assert!(
+            failing_preallocator
+                .ensure_prepared_through(fail_start)
+                .is_err()
+        );
+        assert!(
+            failing_preallocator
+                .queue_background_preparation(fail_start)
+                .is_err()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn detached_credit_release_concurrent_with_discard_speculative_tail_keeps_quota_consistent()
+    -> Result<()> {
+        const SEGMENT_LIMIT: u64 = 256 * 1024;
+        const WINDOW_BYTES: u64 = FRAME_LEN_U64 * 32; // 128 KiB window
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("detached-discard-v8.wal");
+        let fixture =
+            accounted_extent_preallocator_fixture(&path, SEGMENT_LIMIT, WINDOW_BYTES, false)?;
+        fixture
+            .preallocator
+            .ensure_prepared_through(fixture.required_end)?;
+
+        // Collect a 64 KiB batch under ExtentState without releasing it to the
+        // owner yet, simulating a producer that has dropped ExtentState and is
+        // about to call owner.release_extent_slack(...).
+        let detached = {
+            let mut state = fixture.preallocator.state.lock();
+            fixture.preallocator.consume_source_credit_collect_locked(
+                &mut state,
+                fixture.required_end,
+                fixture.required_end + WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES,
+            )?
+        };
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].1, WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES);
+
+        // Concurrent discard_speculative_tail runs before the detached release
+        // executes; it must only release the remaining charged_bytes.
+        fixture.preallocator.discard_speculative_tail(
+            fixture.required_end + WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES,
+        )?;
+
+        // Now the detached release completes without double-releasing, and the
+        // ledger returns cleanly to FIXED_IMAGE_TEST_BYTES.
+        for (reservation_id, bytes) in detached {
+            fixture.owner.release_extent_slack(reservation_id, bytes)?;
+        }
+        assert_eq!(
+            fixture.owner.image_owner().snapshot().source_spool_bytes,
+            FIXED_IMAGE_TEST_BYTES
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn flush_pending_slack_releases_waits_for_in_flight_detached_release() -> Result<()> {
+        const SEGMENT_LIMIT: u64 = 256 * 1024;
+        const WINDOW_BYTES: u64 = FRAME_LEN_U64 * 32; // 128 KiB window
+        const TIMEOUT: Duration = Duration::from_secs(2);
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("detached-wait-v8.wal");
+        let fixture =
+            accounted_extent_preallocator_fixture(&path, SEGMENT_LIMIT, WINDOW_BYTES, false)?;
+        let preallocator = Arc::new(fixture.preallocator);
+        let owner = Arc::clone(&fixture.owner);
+        preallocator.ensure_prepared_through(fixture.required_end)?;
+
+        // The 128 KiB window already fills the fixture's source spool limit,
+        // so a new 64 KiB reservation hits SourceSpoolLimit until the detached
+        // release completes.
+        assert!(matches!(
+            owner.reserve_extent_slack(WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES),
+            Err(WalV7ReservationError::SourceSpoolLimit { .. })
+        ));
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        preallocator.set_before_detached_slack_release_hook_for_test(Some(Arc::new(move || {
+            let _ = paused_tx.send(());
+            release_rx
+                .lock()
+                .recv_timeout(TIMEOUT)
+                .expect("timed out waiting to resume detached slack release");
+        })));
+
+        // Thread A consumes a full 64 KiB batch, debits ExtentState, increments
+        // `in_flight_detached_slack_releases`, and pauses right before
+        // `owner.release_extent_slack(...)`.
+        let preallocator_a = Arc::clone(&preallocator);
+        let required_end = fixture.required_end;
+        let thread_a = std::thread::spawn(move || {
+            preallocator_a.consume_source_credit(
+                required_end,
+                required_end + WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES,
+            )
+        });
+        paused_rx
+            .recv_timeout(TIMEOUT)
+            .expect("Thread A did not reach detached release pause hook");
+
+        // While paused, the quota is still at the limit.
+        assert!(matches!(
+            owner.reserve_extent_slack(WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES),
+            Err(WalV7ReservationError::SourceSpoolLimit { .. })
+        ));
+
+        // Thread B simulates quota pressure: `flush_pending_slack_releases()`
+        // waits for Thread A's in-flight detached release, then retries without
+        // falling back to `discard_speculative_tail`.
+        let (b_waiting_tx, b_waiting_rx) = std::sync::mpsc::channel();
+        preallocator.set_before_wait_detached_release_hook_for_test(Some(Arc::new(move || {
+            let _ = b_waiting_tx.send(());
+        })));
+        let preallocator_b = Arc::clone(&preallocator);
+        let owner_b = Arc::clone(&owner);
+        let thread_b = std::thread::spawn(move || -> Result<(bool, u64)> {
+            let waited = preallocator_b.flush_pending_slack_releases()?;
+            let retried_id =
+                owner_b.reserve_extent_slack(WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES)?;
+            Ok((waited, retried_id))
+        });
+        b_waiting_rx
+            .recv_timeout(TIMEOUT)
+            .expect("Thread B did not observe in-flight detached release");
+
+        // Unblock Thread A so its detached release completes and wakes Thread B.
+        release_tx.send(()).expect("unblock Thread A");
+        thread_a
+            .join()
+            .map_err(|_| anyhow::anyhow!("Thread A panicked"))??;
+        let (waited, retried_id) = thread_b
+            .join()
+            .map_err(|_| anyhow::anyhow!("Thread B panicked"))??;
+        assert!(waited);
+        assert!(!preallocator.state.lock().window_preallocation_disabled);
+
+        owner.release_extent_slack(retried_id, WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES)?;
+        let expected_remaining = FIXED_IMAGE_TEST_BYTES
+            + (fixture.window_end - fixture.required_end)
+            - WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES;
+        assert_eq!(
+            owner.image_owner().snapshot().source_spool_bytes,
+            expected_remaining
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn extent_slack_credit_coalesces_releases_and_flushes_on_threshold_and_quota_pressure()
+    -> Result<()> {
+        const SEGMENT_LIMIT: u64 = 256 * 1024;
+        const WINDOW_BYTES: u64 = FRAME_LEN_U64 * 32; // 128 KiB window
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("slack-batch-v8.wal");
+        let fixture =
+            accounted_extent_preallocator_fixture(&path, SEGMENT_LIMIT, WINDOW_BYTES, false)?;
+        fixture
+            .preallocator
+            .ensure_prepared_through(fixture.required_end)?;
+        let expected_after_prepare =
+            FIXED_IMAGE_TEST_BYTES + (fixture.window_end - fixture.required_end);
+        assert_eq!(
+            fixture.owner.image_owner().snapshot().source_spool_bytes,
+            expected_after_prepare
+        );
+
+        // Consume 15 x 4 KiB frames (60 KiB < 64 KiB batch threshold): no owner
+        // lock acquisitions should occur yet.
+        let owner_before = mutex_diagnostics::test_thread_acquisition_count(
+            mutex_diagnostics::MutexLockKind::ReservationOwner,
+        );
+        for step in 0..15 {
+            let start = fixture.required_end + step * FRAME_LEN_U64;
+            fixture
+                .preallocator
+                .consume_source_credit(start, start + FRAME_LEN_U64)?;
+        }
+        assert_eq!(
+            mutex_diagnostics::test_thread_acquisition_count(
+                mutex_diagnostics::MutexLockKind::ReservationOwner
+            ),
+            owner_before
+        );
+        assert_eq!(
+            fixture.owner.image_owner().snapshot().source_spool_bytes,
+            expected_after_prepare
+        );
+
+        // The 16th frame hits 64 KiB and flushes the coalesced batch.
+        let sixteenth_start = fixture.required_end + 15 * FRAME_LEN_U64;
+        fixture
+            .preallocator
+            .consume_source_credit(sixteenth_start, sixteenth_start + FRAME_LEN_U64)?;
+        assert!(
+            mutex_diagnostics::test_thread_acquisition_count(
+                mutex_diagnostics::MutexLockKind::ReservationOwner
+            ) > owner_before
+        );
+        assert_eq!(
+            fixture.owner.image_owner().snapshot().source_spool_bytes,
+            expected_after_prepare - WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES
+        );
+
+        // Consume one more 4 KiB frame (accumulating in pending_release_bytes),
+        // then explicitly flush on quota pressure.
+        let seventeenth_start = fixture.required_end + 16 * FRAME_LEN_U64;
+        fixture
+            .preallocator
+            .consume_source_credit(seventeenth_start, seventeenth_start + FRAME_LEN_U64)?;
+        assert!(fixture.preallocator.flush_pending_slack_releases()?);
+        assert_eq!(
+            fixture.owner.image_owner().snapshot().source_spool_bytes,
+            expected_after_prepare - WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES - FRAME_LEN_U64
+        );
+        assert!(!fixture.preallocator.flush_pending_slack_releases()?);
 
         Ok(())
     }
@@ -20492,14 +21111,28 @@ mod tests {
             assert_eq!(commit.first_data_offset, previous_frontier_end);
             previous_frontier_end = commit.frontier_offset + FRAME_LEN_U64;
 
-            let prepared_end = preallocator.state.lock().prepared_end;
+            let (prepared_end, pending_release_bytes) = {
+                let state = preallocator.state.lock();
+                let pending: u64 = state
+                    .slack
+                    .iter()
+                    .map(|window| window.pending_release_bytes)
+                    .sum();
+                (state.prepared_end, pending)
+            };
             assert_eq!(std::fs::metadata(&path)?.len(), prepared_end);
             assert_eq!(
                 owner.image_owner().snapshot().source_spool_bytes,
-                prepared_end,
+                prepared_end + pending_release_bytes,
                 "DATA submission must leave the unused extent suffix charged after commit {commit_ts}"
             );
         }
+        preallocator.flush_pending_slack_releases()?;
+        let final_prepared_end = preallocator.state.lock().prepared_end;
+        assert_eq!(
+            owner.image_owner().snapshot().source_spool_bytes,
+            final_prepared_end
+        );
         assert!(previous_frontier_end > installed.image_len + 2 * WINDOW_BYTES);
 
         Ok(())
@@ -20540,19 +21173,32 @@ mod tests {
                 batch.recorded_at,
             )?;
 
-            let state = preallocator.state.lock();
-            let allocated_end = state.allocated_end;
-            assert!(state.prepared_end >= writer.image_len()?);
-            assert!(state.prepared_end <= allocated_end);
-            drop(state);
+            let (allocated_end, pending_release_bytes) = {
+                let state = preallocator.state.lock();
+                let allocated_end = state.allocated_end;
+                let pending: u64 = state
+                    .slack
+                    .iter()
+                    .map(|window| window.pending_release_bytes)
+                    .sum();
+                assert!(state.prepared_end >= writer.image_len()?);
+                assert!(state.prepared_end <= allocated_end);
+                (allocated_end, pending)
+            };
             assert_eq!(std::fs::metadata(&path)?.len(), allocated_end);
             assert_eq!(
                 owner.image_owner().snapshot().source_spool_bytes,
-                allocated_end,
+                allocated_end + pending_release_bytes,
                 "lookahead suffix must remain charged after commit {}",
                 batch.commit_ts
             );
         }
+        preallocator.flush_pending_slack_releases()?;
+        let final_allocated_end = preallocator.state.lock().allocated_end;
+        assert_eq!(
+            owner.image_owner().snapshot().source_spool_bytes,
+            final_allocated_end
+        );
 
         let (_, boundary) = writer.active_boundaries()?;
         assert!(preallocator.state.lock().allocated_end > installed.image_len + 2 * WINDOW_BYTES);
