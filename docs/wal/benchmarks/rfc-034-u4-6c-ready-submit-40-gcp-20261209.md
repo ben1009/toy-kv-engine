@@ -45,7 +45,17 @@
 | `w16-point` | `Short` | `Base` | 54,145.9 | 47.73 | 0.667 | 0.871 | 14,995 | — | — | — | — |
 | `w16-point` | `Short` | `Head` | **55,698.9** | **46.68** | 0.644 | 0.851 | 14,956 | **+2.13%** (4/5) | **-2.50%** (5/5) | -2.57% | **-1.19%** |
 
-> **Outlier note**: `w8-point` `Short` Head included one outlier run in repetition 5 (`r5-w8-point-arm_d_short_head`: `29,926.5 puts/s`, `1.550 ms` P99, while `CPU/put` remained `38.91 μs`), accounting for the `2/5` throughput win count and `+2.03%` P99 delta in that cell.
+> **Per-repetition breakdown (`w8-point` `Short`, all raw runs retained)**:
+>
+> | Rep | Base TP (puts/s) | Head TP (puts/s) | TP Δ | Base CPU (μs) | Head CPU (μs) | CPU Δ | Base P99 (ms) | Head P99 (ms) | P99 Δ |
+> | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+> | 1 | 35,894.3 | 35,780.7 | -0.32% | 39.09 | 38.89 | -0.50% | 0.773 | 0.747 | -3.39% |
+> | 2 | 36,259.4 | 35,820.4 | -1.21% | 38.80 | 38.95 | +0.38% | 0.751 | 0.779 | +3.70% |
+> | 3 | 36,340.6 | 36,804.6 | +1.28% | 39.25 | 38.48 | -1.94% | 0.762 | 0.775 | +1.69% |
+> | 4 | 35,549.1 | 35,756.9 | +0.58% | 38.92 | 38.52 | -1.04% | 0.759 | 0.775 | +2.03% |
+> | 5 | 35,178.0 | 29,926.5 | -14.93% | 39.40 | 38.91 | -1.26% | 0.792 | 1.550 | +95.82% |
+>
+> While repetition 5 is a clear outlier (`29,926.5 puts/s`, `1.550 ms` P99), repetitions 1–2 were also slightly negative (`-0.32%`, `-1.21%`), so repetition 5 alone does not explain the `2/5` throughput win rate or paired median delta.
 
 ---
 
@@ -90,14 +100,18 @@
 | `mvcc_sequencer` | 100,000 / 236.21 / 444.99 | 100,000 / 468.21 / 405.07 | 100,000 / 2,472.05 / 723.16 | 100,000 / 2,133.79 / 717.81 | 0.0% |
 | `v8_data_submission` *(new)* | — | 100,000 / 297.33 / 166.51 | — | 100,000 / 531.85 / 177.35 | — |
 
+> **Diagnostic scope caveats**:
+> - `reservation_owner` (`-93.3%`) and `resource_ledger` (`-93.7%`) reflect only those specific instrumented lock categories (covering slack-release call sites), not total acquisitions across all Owner/Ledger categories (`reservation_owner_admission`, `reservation_owner_retire`, `resource_ledger_admission`, and `resource_ledger_retire` are tracked separately).
+> - `v8_data_submission` was newly instrumented in Head with no corresponding Base baseline, so `531.85 ms` at `w16-point` documents current Head contention only rather than a Base-vs-Head change; moreover, sampled cumulative wait time is lock-wait wall time, not directly eliminable CPU time.
+
 ---
 
 ## 4. Conclusions
 
-1. **Ready-submit lock work dropped sharply as designed**: at `w16-point`, `v8_extent_preparation` acquisitions fell **-99.5%**, `reservation_owner` and `resource_ledger` acquisitions fell **-93.3% / -93.7%** (due to 64 KiB slack coalescing), `v8_extent_state` acquisitions fell **-56.9%**, `submission_lock_hold` fell **-38.7%** (`6.82 μs → 4.18 μs`), and `v8_frames_ready_submit` fell **-15.1% CPU / -16.8% Wall** (`6.41 / 13.67 μs → 5.44 / 11.37 μs`).
+1. **Ready-submit lock work dropped sharply as designed**: at `w16-point`, `v8_extent_preparation` acquisitions fell **-99.5%**, the instrumented `reservation_owner` and `resource_ledger` lock categories (slack-release call sites) fell **-93.3% / -93.7%** due to 64 KiB slack coalescing, `v8_extent_state` acquisitions fell **-56.9%**, `submission_lock_hold` fell **-38.7%** (`6.82 μs → 4.18 μs`), and `v8_frames_ready_submit` fell **-15.1% CPU / -16.8% Wall** (`6.41 / 13.67 μs → 5.44 / 11.37 μs`).
 2. **End-to-end throughput, CPU/put, and P99 improved cleanly on `w16-point` and `w8-point Segment`**:
    - `w16-point Segment`: **+2.10% TP** (5/5), **-2.91% CPU/put** (5/5), **-1.57% P99**.
    - `w16-point Short`: **+2.13% TP** (4/5), **-2.50% CPU/put** (5/5), **-1.19% P99**.
    - `w8-point Segment`: **+2.37% TP** (5/5), **-2.20% CPU/put** (5/5), **-1.05% P99**.
-   - `w8-point Short`: **-1.04% CPU/put** (4/5), `-0.32%` TP and `+2.03%` P99 (affected by one outlier in rep 5).
-3. **Target assessment & next steps**: U4.6c delivers consistent real CPU/put (`-2.2%` to `-2.9%`) and throughput (`+2.1%` to `+2.4%`) gains with improved P99 on `w16-point`, though below the aspirational `+5%` throughput / `-5%` CPU/put stretch target. Guardrail workloads (`Point1`, `Batch16`, `Mixed`) have not yet been run on GCP, and the new `v8_data_submission` diagnostics highlight `531.85 ms` of residual submission wait at `w16-point` alongside `2,133.79 ms` on `mvcc_sequencer`.
+   - `w8-point Short`: **-1.04% CPU/put** (4/5), `-0.32%` TP (`2/5` wins) and `+2.03%` P99 (including slightly negative reps 1–2 and the rep 5 outlier).
+3. **Target assessment & next steps**: U4.6c delivers consistent real CPU/put (`-2.2%` to `-2.9%`) and throughput (`+2.1%` to `+2.4%`) gains with improved P99 on `w16-point` and `w8-point Segment`, though below the aspirational `+5%` throughput / `-5%` CPU/put stretch target. Regression guardrails (`Point1`, `Point32`, `Batch16`, `Mixed`) have not yet been run on GCP, and `diag-s64` shows remaining Head lock-wait wall time concentrated on `mvcc_sequencer` (`2,133.79 ms` at `w16-point`) and the newly instrumented `v8_data_submission` (`531.85 ms`, with no Base baseline for delta comparison).
