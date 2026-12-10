@@ -8189,6 +8189,14 @@ impl WalV8ParallelIo {
         Ok(())
     }
 
+    fn can_coalesce_extent_source_credit(&self) -> bool {
+        self.extent_preallocator
+            .as_ref()
+            .is_none_or(|preallocator| {
+                FRAME_LEN_U64.is_multiple_of(preallocator.source_allocation_unit)
+            })
+    }
+
     fn request_extent_preparation_through(&self, required_end: u64) -> Result<()> {
         if let Some(preallocator) = &self.extent_preallocator
             && preallocator.strategy.uses_lookahead()
@@ -9124,6 +9132,8 @@ impl WalV8ParallelIo {
                 return Ok(0);
             }
 
+            let coalesce_credit =
+                frontier_offsets.is_empty() && self.can_coalesce_extent_source_credit();
             let mut writes = crate::wal::data_submit_cpu::measure!(
                 GroupBuild,
                 WriteGroupBuffers::with_capacity(selected_count)
@@ -9132,7 +9142,7 @@ impl WalV8ParallelIo {
             for ticket in state.next_ticket..next_ticket {
                 let (write, write_start, write_end) = self.take_pending_write(state, ticket)?;
                 crate::wal::data_submit_cpu::measure!(GroupBuild, writes.push(write));
-                if !frontier_offsets.is_empty() {
+                if !coalesce_credit {
                     group_credits.push((write_start, write_end));
                 }
             }
@@ -9159,7 +9169,7 @@ impl WalV8ParallelIo {
             self.data_backend
                 .enqueue_group_without_wake(group)
                 .context("submit v8 DATA worker group")?;
-            if frontier_offsets.is_empty() {
+            if coalesce_credit {
                 submitted_credits.push((allocation_start, cursor));
             } else {
                 submitted_credits.extend(group_credits);
@@ -33619,95 +33629,152 @@ mod tests {
 
     #[test]
     fn ordered_multi_ticket_drain_accounts_source_spool_cleanly() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("u4-6d-ordered-drain-quota.wal");
-        let wal_header = header();
-        let installed = install_empty(&path, wal_header)?;
-        let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
-        let (leader, quota_owner) = open_accounted_writer(
-            &path,
-            &installed,
-            MAX_WAL_FILE_SIZE,
-            MAX_WAL_FILE_SIZE * 2,
-            FRAME_LEN_U64,
-            sync_file,
-        )?;
-        let worker_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_DIRECT)
-            .open(&path)?;
-        let writer = match leader.into_parallel_with_worker_file_config_and_overrides(
-            worker_file,
-            WalV8RequestedConfig::candidate().with_worker_durability(true),
-            None,
-            Some((
-                WalV8ExtentPreparationStrategy::PointOnlyLookahead,
-                16 * 1024,
-            )),
-        ) {
-            Ok(writer) => writer,
-            Err(error) if is_io_uring_unavailable_error(&error) => {
-                eprintln!("skipping test (io_uring unavailable): {error:#}");
-                return Ok(());
+        for (allocation_unit, expected_credit_ranges, expected_released_bytes) in [
+            (4 * 1024_u64, 1usize, 8 * 1024_u64),
+            (8 * 1024_u64, 3usize, 16 * 1024_u64),
+            (16 * 1024_u64, 3usize, 32 * 1024_u64),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir
+                .path()
+                .join(format!("u4-6d-ordered-drain-quota-{allocation_unit}.wal"));
+            let wal_header = header();
+            let installed = install_empty(&path, wal_header)?;
+            let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+            let (leader, quota_owner) = open_accounted_writer(
+                &path,
+                &installed,
+                MAX_WAL_FILE_SIZE,
+                MAX_WAL_FILE_SIZE * 2,
+                allocation_unit,
+                sync_file,
+            )?;
+            let worker_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(&path)?;
+            let writer = match leader.into_parallel_with_worker_file_config_and_overrides(
+                worker_file,
+                WalV8RequestedConfig::candidate().with_worker_durability(true),
+                None,
+                Some((
+                    WalV8ExtentPreparationStrategy::PointOnlyLookahead,
+                    32 * 1024,
+                )),
+            ) {
+                Ok(writer) => writer,
+                Err(error) if is_io_uring_unavailable_error(&error) => {
+                    eprintln!("skipping test (io_uring unavailable): {error:#}");
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let owner = Arc::new(WalV8ParallelOwner::open(writer)?);
+
+            let b0 = batch(10);
+            let p0 = owner.preflight_batch_with_write_class(
+                &b0,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let mut s0 = WalV8PointAdmissionScratch::new(p0);
+            assert!(owner.try_preallocate_point_buffer(&mut s0));
+            let j0 = owner.admit_prepared_point_batch(s0, b0.commit_ts, b0.recorded_at)?;
+
+            let b1 = batch(20);
+            let p1 = owner.preflight_batch_with_write_class(
+                &b1,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let mut s1 = WalV8PointAdmissionScratch::new(p1);
+            assert!(owner.try_preallocate_point_buffer(&mut s1));
+            let j1 = owner.admit_prepared_point_batch(s1, b1.commit_ts, b1.recorded_at)?;
+
+            let b2 = batch(30);
+            let p2 = owner.preflight_batch_with_write_class(
+                &b2,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let mut s2 = WalV8PointAdmissionScratch::new(p2);
+            assert!(owner.try_preallocate_point_buffer(&mut s2));
+            let j2 = owner.admit_prepared_point_batch(s2, b2.commit_ts, b2.recorded_at)?;
+
+            let t0 = j0.assignment().segment_ticket;
+            let off0 = j0.assignment().first_data_offset;
+            let t1 = j1.assignment().segment_ticket;
+            let off1 = j1.assignment().first_data_offset;
+            let t2 = j2.assignment().segment_ticket;
+            let off2 = j2.assignment().first_data_offset;
+
+            // Prepare `off0 + 4 KiB` so the 32 KiB window creates a slack
+            // reservation covering `[off1..off2 + 4 KiB]` (`[8 KiB..36 KiB]`).
+            owner
+                .io
+                .request_extent_preparation_through(off0 + FRAME_LEN_U64)?;
+            owner
+                .io
+                .ensure_extent_prepared_through(off0 + FRAME_LEN_U64)?;
+
+            let mut buf0 = WalV8DataBuffer(DirectBuf::new(WAL_V8_FRAME_LEN));
+            buf0.set_len(WAL_V8_FRAME_LEN);
+            let mut buf1 = WalV8DataBuffer(DirectBuf::new(WAL_V8_FRAME_LEN));
+            buf1.set_len(WAL_V8_FRAME_LEN);
+            let mut buf2 = WalV8DataBuffer(DirectBuf::new(WAL_V8_FRAME_LEN));
+            buf2.set_len(WAL_V8_FRAME_LEN);
+
+            let credit_guard = CreditTransferGuard::enter(&owner.io.in_flight_credit_transfers);
+            let mut submission = owner.io.submission.lock();
+            for (ticket, file_offset, buffer) in
+                [(t0, off0, buf0), (t1, off1, buf1), (t2, off2, buf2)]
+            {
+                submission.pending.insert(
+                    ticket,
+                    PendingV8DataWrite {
+                        file_offset,
+                        buffer,
+                        #[cfg(feature = "bench")]
+                        frame_ready_at: None,
+                    },
+                );
             }
-            Err(error) => return Err(error),
-        };
-        let initial_spool = quota_owner.image_owner().snapshot().source_spool_bytes;
-        let owner = Arc::new(WalV8ParallelOwner::open(writer)?);
+            let outcome = owner.io.drain_ready_locked(&mut submission);
+            assert_eq!(
+                outcome.submitted_credits.len(),
+                expected_credit_ranges,
+                "unexpected credit range count for allocation_unit={allocation_unit}"
+            );
+            drop(submission);
 
-        let b0 = batch(10);
-        let p0 = owner.preflight_batch_with_write_class(
-            &b0,
-            LIVE_WAL_V5_LIMITS,
-            WalV8WriteClass::Point,
-        )?;
-        let mut s0 = WalV8PointAdmissionScratch::new(p0);
-        assert!(owner.try_preallocate_point_buffer(&mut s0));
-        let j0 = owner.admit_prepared_point_batch(s0, b0.commit_ts, b0.recorded_at)?;
+            let spool_before = quota_owner.image_owner().snapshot().source_spool_bytes;
+            owner
+                .io
+                .finish_submitted_credits_unlocked(outcome.submitted_credits)?;
+            drop(credit_guard);
+            outcome.result?;
+            if let Some(preallocator) = &owner.io.extent_preallocator {
+                let _ = preallocator.flush_pending_slack_releases()?;
+            }
+            let spool_after = quota_owner.image_owner().snapshot().source_spool_bytes;
+            assert_eq!(
+                spool_before - spool_after,
+                expected_released_bytes,
+                "credit release mismatch for allocation_unit={allocation_unit}"
+            );
 
-        let b1 = batch(20);
-        let p1 = owner.preflight_batch_with_write_class(
-            &b1,
-            LIVE_WAL_V5_LIMITS,
-            WalV8WriteClass::Point,
-        )?;
-        let mut s1 = WalV8PointAdmissionScratch::new(p1);
-        assert!(owner.try_preallocate_point_buffer(&mut s1));
-        let j1 = owner.admit_prepared_point_batch(s1, b1.commit_ts, b1.recorded_at)?;
-
-        let b2 = batch(30);
-        let p2 = owner.preflight_batch_with_write_class(
-            &b2,
-            LIVE_WAL_V5_LIMITS,
-            WalV8WriteClass::Point,
-        )?;
-        let mut s2 = WalV8PointAdmissionScratch::new(p2);
-        assert!(owner.try_preallocate_point_buffer(&mut s2));
-        let j2 = owner.admit_prepared_point_batch(s2, b2.commit_ts, b2.recorded_at)?;
-
-        // Complete j2 before j1 so `j1.finish()` drains `[j1, j2]` via
-        // `drain_ready_locked` -> `submit_group_locked` and coalesces credit
-        // consumption outside `self.submission.lock()`.
-        j0.finish()?;
-        j2.finish()?;
-        j1.finish()?;
-
-        owner.sync()?;
-        owner.close_segment_driver()?;
-        assert_eq!(
-            owner.io.in_flight_credit_transfers.load(Ordering::Acquire),
-            0
-        );
-        let quota_snap = quota_owner.image_owner().snapshot();
-        assert_eq!(quota_snap.buffer_memory_bytes, 0);
-        // 4 KiB header + 3 DATA frames + 1 sync FRONTIER frame = 20 KiB, which
-        // spans two 16 KiB extent windows (32 KiB).
-        assert_eq!(
-            quota_snap.source_spool_bytes,
-            initial_spool + 32 * 1024,
-            "ordered multi-ticket drain leaked or double-counted source spool bytes"
-        );
+            drop(j0);
+            drop(j1);
+            drop(j2);
+            owner.coordinator.poison();
+            let _ = owner.close_segment_driver();
+            assert_eq!(
+                owner.io.in_flight_credit_transfers.load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(quota_owner.image_owner().snapshot().buffer_memory_bytes, 0);
+        }
         Ok(())
     }
 
@@ -33800,10 +33867,8 @@ mod tests {
         let outcome = owner.io.drain_ready_locked(&mut submission);
         assert_eq!(outcome.submitted_credits.len(), 1);
         let submitted_range = outcome.submitted_credits[0];
-        assert_eq!(
-            submitted_range.1 - submitted_range.0,
-            MAX_GROUP_TICKETS as u64 * FRAME_LEN_U64
-        );
+        let submitted_bytes = MAX_GROUP_TICKETS as u64 * FRAME_LEN_U64;
+        assert_eq!(submitted_range.1 - submitted_range.0, submitted_bytes);
         let err = outcome
             .result
             .expect_err("second group with unregistered offset gap must fail");
@@ -33815,6 +33880,7 @@ mod tests {
         submission.pending.clear();
         drop(submission);
 
+        let spool_before_credit_finish = quota_owner.image_owner().snapshot().source_spool_bytes;
         owner
             .io
             .finish_submitted_credits_unlocked(outcome.submitted_credits)?;
@@ -33823,10 +33889,132 @@ mod tests {
             owner.io.in_flight_credit_transfers.load(Ordering::Acquire),
             0
         );
-        // Cleanly shut down the worker; ignore error from unadmitted/cleared tail.
-        let _ = owner.sync();
+        if let Some(preallocator) = &owner.io.extent_preallocator {
+            let _ = preallocator.flush_pending_slack_releases()?;
+        }
+        let spool_after_credit_finish = quota_owner.image_owner().snapshot().source_spool_bytes;
+        assert!(
+            spool_before_credit_finish > spool_after_credit_finish,
+            "submitted group's source credit was not released on partial drain failure (before={spool_before_credit_finish}, after={spool_after_credit_finish})"
+        );
+
+        // Verify the worker was woken, processed the first group, and released its GroupPermit.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let worker_quiescent = loop {
+            let is_quiescent = match &owner.io.data_backend {
+                WalV8DataBackend::Worker { client, .. } => client.is_quiescent(),
+                _ => unreachable!("test uses Worker backend"),
+            };
+            if is_quiescent {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::yield_now();
+        };
+        assert!(
+            worker_quiescent,
+            "worker did not wake and finish the already-submitted group after partial drain failure"
+        );
+
+        owner.coordinator.poison();
         drop(owner);
-        let _ = quota_owner.image_owner().snapshot();
+        assert_eq!(
+            quota_owner.image_owner().snapshot().buffer_memory_bytes,
+            0,
+            "buffer memory leaked after partial drain failure and shutdown"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn out_of_order_extent_ensure_before_submission_lock_survives_tail_discard() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("u4-6d-ooo-extent-ensure-discard.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+        let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let (leader, quota_owner) = open_accounted_writer(
+            &path,
+            &installed,
+            MAX_WAL_FILE_SIZE,
+            MAX_WAL_FILE_SIZE * 2,
+            FRAME_LEN_U64,
+            sync_file,
+        )?;
+        let worker_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)?;
+        let writer = match leader.into_parallel_with_worker_file_config_and_overrides(
+            worker_file,
+            WalV8RequestedConfig::candidate().with_worker_durability(true),
+            None,
+            Some((
+                WalV8ExtentPreparationStrategy::PointOnlyLookahead,
+                16 * 1024,
+            )),
+        ) {
+            Ok(writer) => writer,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let owner = Arc::new(WalV8ParallelOwner::open(writer)?);
+
+        let b0 = batch(10);
+        let p0 = owner.preflight_batch_with_write_class(
+            &b0,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let mut s0 = WalV8PointAdmissionScratch::new(p0);
+        assert!(owner.try_preallocate_point_buffer(&mut s0));
+        let j0 = owner.admit_prepared_point_batch(s0, b0.commit_ts, b0.recorded_at)?;
+
+        let b1 = batch(20);
+        let p1 = owner.preflight_batch_with_write_class(
+            &b1,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let mut s1 = WalV8PointAdmissionScratch::new(p1);
+        assert!(owner.try_preallocate_point_buffer(&mut s1));
+        let j1 = owner.admit_prepared_point_batch(s1, b1.commit_ts, b1.recorded_at)?;
+        let t1_end = j1.assignment().first_data_offset + FRAME_LEN_U64;
+
+        // Finish j1 before j0 so j1 runs `ensure_extent_prepared_through` outside
+        // `self.submission.lock()` and parks in `submission.pending`.
+        j1.finish()?;
+        if let Some(preallocator) = &owner.io.extent_preallocator {
+            owner
+                .coordinator
+                .with_allocation_tail(|tail| preallocator.discard_speculative_tail(tail))?;
+            assert!(
+                preallocator.prepared_end_atomic.load(Ordering::Acquire) >= t1_end,
+                "tail discard shrunk prepared extent below already-admitted T1"
+            );
+        }
+
+        j0.finish()?;
+        owner.sync()?;
+        owner.close_segment_driver()?;
+        assert_eq!(quota_owner.image_owner().snapshot().buffer_memory_bytes, 0);
+        let durable_frontier = owner.frontier.lock().frontier;
+        drop(owner);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(replayed_batches(&path, &recovered)?, vec![b0, b1]);
         Ok(())
     }
 
