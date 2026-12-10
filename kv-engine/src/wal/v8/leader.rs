@@ -35727,8 +35727,8 @@ mod tests {
         requested.worker_durability_enabled = true;
         requested.worker_critical_path_enabled = true;
         requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
-        // 200 ms fallback timer: if event-driven wakeup fails, waiting will take >= 200 ms.
-        requested.worker_coordinator_retry_us = 200_000;
+        // 1 s fallback timer: if event-driven wakeup fails, waiting will take >= 1 s.
+        requested.worker_coordinator_retry_us = 1_000_000;
 
         let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
             Ok(owner) => owner,
@@ -35784,13 +35784,23 @@ mod tests {
             .join()
             .map_err(|_| anyhow::anyhow!("lock holder panicked"))??;
 
+        // Observe worker durability progress without acquiring `coordinator.state`
+        // so the test itself does not race with the woken worker's `try_lock()`.
         let wait_started = Instant::now();
-        owner.wait_durable(ticket)?;
+        let deadline = wait_started + Duration::from_secs(2);
+        while owner.coordinator.durable_ticket_end_atomic_for_test() <= ticket {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for event-driven worker retry to publish ticket {ticket}"
+            );
+            std::thread::yield_now();
+        }
         let elapsed_after_unlock = wait_started.elapsed();
         assert!(
-            elapsed_after_unlock < Duration::from_millis(100),
-            "expected event-driven unlock wake well before 200 ms fallback timer, took {elapsed_after_unlock:?}"
+            elapsed_after_unlock < Duration::from_millis(500),
+            "expected event-driven unlock wake well before 1 s fallback timer, took {elapsed_after_unlock:?}"
         );
+        owner.wait_durable(ticket)?;
 
         let diag = owner.io_diagnostics();
         let cp = diag

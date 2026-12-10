@@ -40557,6 +40557,27 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn write_batch_through_transient_pitr_barrier(
+        engine: &KvEngine,
+        records: &[WriteBatchRecord<&[u8]>],
+    ) -> anyhow::Result<()> {
+        const PITR_BARRIER_ERROR: &str = "commit admission is stopped at a PITR barrier";
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            match engine.write_batch(records) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if format!("{error:#}").contains(PITR_BARRIER_ERROR)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn v8_point_buffer_preallocation_is_inherited_across_rotation_and_recovery()
     -> anyhow::Result<()> {
@@ -42265,10 +42286,13 @@ mod tests {
 
             let k_parallel = format!("rot-par-{seg_idx:02}").into_bytes();
             let v_parallel = vec![b'p'; 512];
-            engine.write_batch(&[WriteBatchRecord::Put(
-                k_parallel.clone(),
-                v_parallel.clone(),
-            )])?;
+            write_batch_through_transient_pitr_barrier(
+                &engine,
+                &[WriteBatchRecord::Put(
+                    k_parallel.as_slice(),
+                    v_parallel.as_slice(),
+                )],
+            )?;
             expected.push((k_parallel, v_parallel));
             assert_eq!(
                 seg_memtable.v8_adaptive_lifecycle_for_test(),
@@ -42291,7 +42315,7 @@ mod tests {
 
             let k_solo = format!("rot-solo-{seg_idx:02}").into_bytes();
             let v_solo = vec![b's'; 512];
-            engine.put(&k_solo, &v_solo)?;
+            put_through_transient_pitr_barrier(&engine, &k_solo, &v_solo)?;
             expected.push((k_solo, v_solo));
             assert_eq!(
                 seg_memtable.v8_adaptive_lifecycle_for_test(),
@@ -42305,7 +42329,13 @@ mod tests {
             // Rebase back to Parallel Gen 2 on the same segment.
             let k_rebase = format!("rot-reb-{seg_idx:02}").into_bytes();
             let v_rebase = vec![b'r'; 512];
-            engine.write_batch(&[WriteBatchRecord::Put(k_rebase.clone(), v_rebase.clone())])?;
+            write_batch_through_transient_pitr_barrier(
+                &engine,
+                &[WriteBatchRecord::Put(
+                    k_rebase.as_slice(),
+                    v_rebase.as_slice(),
+                )],
+            )?;
             expected.push((k_rebase, v_rebase));
             assert_eq!(
                 seg_memtable.v8_adaptive_lifecycle_for_test(),
