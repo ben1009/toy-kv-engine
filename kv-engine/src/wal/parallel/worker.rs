@@ -12,7 +12,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
 };
@@ -2727,26 +2727,43 @@ impl<B: WorkerBuffer> Drop for WorkerCore<B> {
 }
 
 struct SlotState {
-    active_groups: usize,
     next_group_id: u64,
     closed: bool,
 }
 
 pub(crate) struct GroupSlots {
     state: Mutex<SlotState>,
+    active_groups: AtomicUsize,
+    capacity_waiters: AtomicUsize,
     available: Condvar,
     #[cfg(test)]
     limit: usize,
+}
+
+struct GroupSlotWaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> GroupSlotWaiterGuard<'a> {
+    fn enter(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for GroupSlotWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 impl GroupSlots {
     pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(SlotState {
-                active_groups: 0,
                 next_group_id: 0,
                 closed: false,
             }),
+            active_groups: AtomicUsize::new(0),
+            capacity_waiters: AtomicUsize::new(0),
             available: Condvar::new(),
             #[cfg(test)]
             limit: MAX_INFLIGHT_GROUPS,
@@ -2762,10 +2779,11 @@ impl GroupSlots {
         );
         Self {
             state: Mutex::new(SlotState {
-                active_groups: 0,
                 next_group_id: 0,
                 closed: false,
             }),
+            active_groups: AtomicUsize::new(0),
+            capacity_waiters: AtomicUsize::new(0),
             available: Condvar::new(),
             limit,
         }
@@ -2789,9 +2807,15 @@ pub(crate) struct GroupPermit {
 
 impl Drop for GroupPermit {
     fn drop(&mut self) {
-        let mut state = self.slots.state.lock();
-        state.active_groups -= 1;
-        self.slots.available.notify_one();
+        let prev = self.slots.active_groups.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(
+            prev > 0,
+            "WAL worker GroupPermit dropped with active_groups == 0"
+        );
+        if self.slots.capacity_waiters.load(Ordering::SeqCst) > 0 {
+            let _state = self.slots.state.lock();
+            self.slots.available.notify_one();
+        }
     }
 }
 
@@ -3449,7 +3473,7 @@ impl<B: WorkerBuffer> IoWorker<B> {
 
     #[cfg(test)]
     pub(crate) fn active_group_count_for_test(&self) -> usize {
-        self.slots.state.lock().active_groups
+        self.slots.active_groups.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -3562,31 +3586,33 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
                 "WAL write length exceeds its owned DirectBuf"
             );
         }
+        let limit = self.slots.limit();
         let mut state =
             crate::wal::data_submit_cpu::measure!(GroupSlotsWait, self.slots.state.lock());
-        #[cfg(feature = "bench")]
-        if state.active_groups >= self.slots.limit()
-            && !state.closed
-            && completion_cycle_diagnostics_enabled()
-            && let Some(profile) = self.sync_progress.profile()
-        {
-            profile
-                .wal_worker_group_slot_waits
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        while state.active_groups >= self.slots.limit() && !state.closed {
-            self.signal_worker_if_waiting();
-            crate::wal::data_submit_cpu::measure!(
-                GroupSlotsCapacityWait,
-                self.slots.available.wait(&mut state)
-            );
+        if self.slots.active_groups.load(Ordering::Acquire) >= limit && !state.closed {
+            #[cfg(feature = "bench")]
+            if completion_cycle_diagnostics_enabled()
+                && let Some(profile) = self.sync_progress.profile()
+            {
+                profile
+                    .wal_worker_group_slot_waits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let _waiter_guard = GroupSlotWaiterGuard::enter(&self.slots.capacity_waiters);
+            while self.slots.active_groups.load(Ordering::SeqCst) >= limit && !state.closed {
+                self.signal_worker_if_waiting();
+                crate::wal::data_submit_cpu::measure!(
+                    GroupSlotsCapacityWait,
+                    self.slots.available.wait(&mut state)
+                );
+            }
         }
         ensure!(!state.closed, "WAL I/O worker is closed");
 
         if let Some(id) = state.next_group_id.checked_add(1) {
             let group_id = GroupId(state.next_group_id);
             state.next_group_id = id;
-            state.active_groups += 1;
+            self.slots.active_groups.fetch_add(1, Ordering::AcqRel);
             let permit = GroupPermit {
                 slots: Arc::clone(&self.slots),
             };
@@ -3634,17 +3660,21 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
 
     pub(crate) fn is_quiescent(&self) -> bool {
         let state = self.slots.state.lock();
-        state.active_groups == 0 && !state.closed
+        self.slots.active_groups.load(Ordering::Acquire) == 0 && !state.closed
     }
 
     #[cfg(test)]
     pub(crate) fn acquire_group_permit_for_test(&self) -> Result<GroupPermit> {
+        let limit = self.slots.limit();
         let mut state = self.slots.state.lock();
-        while state.active_groups >= self.slots.limit() && !state.closed {
-            self.slots.available.wait(&mut state);
+        if self.slots.active_groups.load(Ordering::Acquire) >= limit && !state.closed {
+            let _waiter_guard = GroupSlotWaiterGuard::enter(&self.slots.capacity_waiters);
+            while self.slots.active_groups.load(Ordering::SeqCst) >= limit && !state.closed {
+                self.slots.available.wait(&mut state);
+            }
         }
         ensure!(!state.closed, "WAL I/O worker is closed");
-        state.active_groups += 1;
+        self.slots.active_groups.fetch_add(1, Ordering::AcqRel);
         Ok(GroupPermit {
             slots: Arc::clone(&self.slots),
         })
@@ -3658,10 +3688,10 @@ impl<B: WorkerBuffer> IoWorkerClient<B> {
         let (ack_tx, ack_rx) = bounded(1);
         let state = self.slots.state.lock();
         ensure!(!state.closed, "WAL I/O worker is closed");
+        let active_groups = self.slots.active_groups.load(Ordering::Acquire);
         ensure!(
-            state.active_groups == 0,
-            "WAL I/O worker is not quiescent for rebase (active_groups={})",
-            state.active_groups
+            active_groups == 0,
+            "WAL I/O worker is not quiescent for rebase (active_groups={active_groups})",
         );
         self.commands
             .send(WorkerCommand::Rebase {
@@ -5145,7 +5175,7 @@ mod tests {
     ) -> anyhow::Result<()> {
         let group_id = GroupId(1);
         let mut group_permits = std::collections::HashMap::new();
-        slots.state.lock().active_groups += 1;
+        slots.active_groups.fetch_add(1, Ordering::AcqRel);
         group_permits.insert(
             group_id,
             GroupPermit {
@@ -6281,10 +6311,11 @@ mod tests {
 
         let slots = Arc::new(GroupSlots {
             state: Mutex::new(SlotState {
-                active_groups: 2,
                 next_group_id: 4,
                 closed: false,
             }),
+            active_groups: AtomicUsize::new(2),
+            capacity_waiters: AtomicUsize::new(0),
             available: Condvar::new(),
             limit: MAX_INFLIGHT_GROUPS,
         });
@@ -6329,7 +6360,7 @@ mod tests {
         assert_eq!(second_rejected_group.tickets, 3..4);
         assert!(second_rejected_group.error.is_some());
         assert!(slots.state.lock().closed);
-        assert_eq!(slots.state.lock().active_groups, 0);
+        assert_eq!(slots.active_groups.load(Ordering::Acquire), 0);
         assert_eq!(core.group_count(), 1);
         assert_eq!(core.inflight_group_count(), 1);
 
@@ -6713,7 +6744,7 @@ mod tests {
             "retired DATA buffer was not dropped"
         );
         assert_eq!(
-            slots.state.lock().active_groups,
+            slots.active_groups.load(Ordering::Acquire),
             0,
             "group permit was not released"
         );
@@ -6751,7 +6782,7 @@ mod tests {
         };
         let drops = Arc::new(AtomicUsize::new(0));
         let slots = direct_completion_slots();
-        slots.state.lock().active_groups = 2;
+        slots.active_groups.store(2, Ordering::Release);
         let mut core = WorkerCore::new();
         let mut permits = std::collections::HashMap::new();
         for ticket in 0..2 {
@@ -6808,7 +6839,7 @@ mod tests {
             assert_eq!(diagnostics.token_accepts, 1);
         }
         assert!(progress_tokens.try_recv().is_err());
-        assert_eq!(slots.state.lock().active_groups, 0);
+        assert_eq!(slots.active_groups.load(Ordering::Acquire), 0);
         Ok(())
     }
 
@@ -6858,7 +6889,7 @@ mod tests {
         process_one_direct_completion(&completion_sender, &slots, &drops)?;
 
         assert_eq!(drops.load(Ordering::Relaxed), 1);
-        assert_eq!(slots.state.lock().active_groups, 0);
+        assert_eq!(slots.active_groups.load(Ordering::Acquire), 0);
         assert_eq!(progress_tokens.try_recv(), Ok(()));
         let completion = completion_rx.try_recv()?;
         assert_eq!(completion.result, direct_completion_result(1, 1));
@@ -6969,7 +7000,7 @@ mod tests {
     {
         let (coordinator, _progress_tokens) = cursor_completion_coordinator()?;
         let slots = direct_completion_slots();
-        slots.state.lock().active_groups = 1;
+        slots.active_groups.store(1, Ordering::Release);
         let active_permit = GroupPermit {
             slots: Arc::clone(&slots),
         };
@@ -7001,7 +7032,7 @@ mod tests {
         assert!(slots.state.lock().closed);
         assert!(coordinator.is_poisoned());
         drop(active_permit);
-        assert_eq!(slots.state.lock().active_groups, 0);
+        assert_eq!(slots.active_groups.load(Ordering::Acquire), 0);
 
         let (clean_coordinator, _progress_tokens) = cursor_completion_coordinator()?;
         let clean_slots = direct_completion_slots();
@@ -7399,7 +7430,7 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        while worker.slots.state.lock().active_groups > 0 {
+        while worker.slots.active_groups.load(Ordering::Acquire) > 0 {
             anyhow::ensure!(
                 std::time::Instant::now() < deadline,
                 "timed out waiting for active_groups == 0"
@@ -7482,7 +7513,7 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        while worker.slots.state.lock().active_groups > 0 {
+        while worker.slots.active_groups.load(Ordering::Acquire) > 0 {
             anyhow::ensure!(
                 std::time::Instant::now() < deadline,
                 "timed out waiting for active_groups == 0"
@@ -7860,7 +7891,7 @@ mod tests {
         let group_id = core
             .enqueue(make_group(0..1, 0, 1, 4096, &drops))
             .expect("enqueue data");
-        slots.state.lock().active_groups += 1;
+        slots.active_groups.fetch_add(1, Ordering::AcqRel);
         group_permits.insert(
             group_id,
             GroupPermit {
@@ -8294,7 +8325,7 @@ mod tests {
                 .map_err(|e| anyhow!("build DATA group: {e:?}"))?,
             )
             .map_err(|e| anyhow!("enqueue DATA group: {e:?}"))?;
-        slots.state.lock().active_groups += 1;
+        slots.active_groups.fetch_add(1, Ordering::AcqRel);
         group_permits.insert(
             group_id,
             GroupPermit {
@@ -8675,10 +8706,11 @@ mod tests {
         };
 
         let drops = Arc::new(AtomicUsize::new(0));
-        let make_group = |ticket: u64, fill: u8| -> WriteGroup<DropProbe> {
+        let drops_for_group = Arc::clone(&drops);
+        let make_group = move |ticket: u64, fill: u8| -> WriteGroup<DropProbe> {
             let mut writes = WriteGroupBuffers::with_capacity(1);
             writes.push(WriteBuffer::new(
-                DropProbe::new_filled(4096, fill, Arc::clone(&drops)),
+                DropProbe::new_filled(4096, fill, Arc::clone(&drops_for_group)),
                 ticket * 4096,
                 4096,
             ));
@@ -8902,6 +8934,91 @@ mod tests {
         );
         assert!(shutdown_rx.try_recv()?.is_ok());
         assert!(core.is_idle());
+        Ok(())
+    }
+
+    #[test]
+    fn group_permit_drop_wakes_capacity_waiter_without_missed_wakeup() -> Result<()> {
+        let slots = Arc::new(GroupSlots::with_limit(1));
+        let wake = Arc::new(WorkerWake::new()?);
+        let sync_progress = Arc::new(WalSyncProgress::default());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let client: super::IoWorkerClient<DropProbe> = super::IoWorkerClient {
+            commands: tx,
+            slots: Arc::clone(&slots),
+            wake: Arc::clone(&wake),
+            sync_progress,
+            marker: std::marker::PhantomData,
+        };
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let drops_for_group = Arc::clone(&drops);
+        let make_group = move |ticket: u64, fill: u8| -> WriteGroup<DropProbe> {
+            let mut writes = WriteGroupBuffers::with_capacity(1);
+            writes.push(WriteBuffer::new(
+                DropProbe::new_filled(4096, fill, Arc::clone(&drops_for_group)),
+                ticket * 4096,
+                4096,
+            ));
+            WriteGroup::new(ticket..(ticket + 1), writes).expect("build single-write group")
+        };
+
+        let id0 = client.enqueue_group_without_wake(make_group(0, 0x11))?;
+        assert_eq!(slots.active_groups.load(Ordering::Acquire), 1);
+
+        let waiter_slots = Arc::clone(&slots);
+        let (done_tx, done_rx) = bounded(1);
+        let waiter = std::thread::spawn(move || -> Result<u64> {
+            let id1 = client.enqueue_group_without_wake(make_group(1, 0x22))?;
+            done_tx
+                .send(id1)
+                .map_err(|_| anyhow!("waiter completion receiver dropped"))?;
+            Ok(id1)
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while waiter_slots.capacity_waiters.load(Ordering::Acquire) == 0 {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for capacity_waiters > 0"
+            );
+            std::thread::yield_now();
+        }
+
+        // Dropping the first group's permit must wake the blocked waiter even
+        // though `GroupPermit::drop` only locks `slots.state` when
+        // `capacity_waiters > 0`.
+        match rx.recv_timeout(Duration::from_secs(1))? {
+            WorkerCommand::Group { id, group, permit } => {
+                assert_eq!(id.0, id0);
+                drop(group);
+                drop(permit);
+            }
+            other => anyhow::bail!(
+                "unexpected worker command: {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+
+        let id1 = done_rx.recv_timeout(Duration::from_secs(2))?;
+        waiter
+            .join()
+            .map_err(|_| anyhow!("waiter thread panicked"))??;
+        assert_eq!(slots.capacity_waiters.load(Ordering::Acquire), 0);
+
+        match rx.recv_timeout(Duration::from_secs(1))? {
+            WorkerCommand::Group { id, group, permit } => {
+                assert_eq!(id.0, id1);
+                drop(group);
+                drop(permit);
+            }
+            other => anyhow::bail!(
+                "unexpected worker command: {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+        assert_eq!(slots.active_groups.load(Ordering::Acquire), 0);
+        assert_eq!(drops.load(Ordering::Acquire), 2);
         Ok(())
     }
 }
