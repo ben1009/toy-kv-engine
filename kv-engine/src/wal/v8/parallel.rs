@@ -10205,6 +10205,7 @@ mod tests {
         while coord.inner.state.lock().changed_waiters == 0 {
             if std::time::Instant::now() >= deadline {
                 coord.close();
+                coord.inner.changed.notify_all();
                 let _ = driver.join();
                 anyhow::bail!("timed out waiting for segment_driver_work to register waiter");
             }
@@ -10217,6 +10218,7 @@ mod tests {
             Ok(res) => res,
             Err(err) => {
                 coord.close();
+                coord.inner.changed.notify_all();
                 let _ = driver.join();
                 return Err(err).context("timed out waiting for segment_driver_work wakeup");
             }
