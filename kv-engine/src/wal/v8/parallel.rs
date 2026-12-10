@@ -869,6 +869,7 @@ struct CoordinatorState {
     /// on `allocator.lock()`.
     last_frontier_ticket_end: u64,
     change_generation: u64,
+    changed_waiters: usize,
     durability_generation: u64,
     durability_driver_active: bool,
     durability_driver_waiters: u64,
@@ -1788,6 +1789,7 @@ impl WalV8ParallelCoordinator {
                     outstanding_batch_tickets: 0,
                     last_frontier_ticket_end: config.next_ticket,
                     change_generation: 0,
+                    changed_waiters: 0,
                     durability_generation: 0,
                     durability_driver_active: false,
                     durability_driver_waiters: 0,
@@ -4125,7 +4127,9 @@ impl WalV8ParallelCoordinator {
             // waking immediately may re-contend once; the fallback timer guarantees progress.
             #[cfg(feature = "bench")]
             self.inner.notify_worker_retry_if_interested();
+            state.changed_waiters += 1;
             self.inner.changed.wait(&mut state);
+            state.changed_waiters -= 1;
         }
     }
 
@@ -4646,7 +4650,9 @@ impl WalV8ParallelCoordinator {
     ) -> WalV8CoordinatorWake {
         let mut state = self.inner.state.lock();
         if state.change_generation == observed_generation && !state.closed && !state.poisoned {
+            state.changed_waiters += 1;
             self.inner.changed.wait_for(&mut state, timeout);
+            state.changed_waiters -= 1;
         }
 
         WalV8CoordinatorWake {
@@ -4859,7 +4865,9 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             #[cfg(feature = "bench")]
             self.inner.notify_worker_retry_if_interested();
             let condvar_started = state.pause_for_condvar();
+            state.changed_waiters += 1;
             self.inner.changed.wait(&mut state);
+            state.changed_waiters -= 1;
             state.resume_after_condvar(condvar_started);
             #[cfg(test)]
             {
@@ -5028,7 +5036,7 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             .admitted_ticket_end
             .store(next_ticket, Ordering::Release);
         #[cfg(feature = "bench")]
-        if let Some(profile) = self.inner.profile.load_full() {
+        if let Some(profile) = self.inner.profile.load().as_ref() {
             profile.record_commit_order_ticket_admitted(plan.commit_ts, ticket);
         }
         signal_change(&self.inner, &mut state);
@@ -5633,7 +5641,9 @@ fn validate_plan(plan: WalV8AdmissionPlan) -> Result<()> {
 
 fn signal_change(inner: &CoordinatorInner, state: &mut CoordinatorState) {
     state.change_generation = state.change_generation.wrapping_add(1);
-    inner.changed.notify_all();
+    if state.changed_waiters > 0 {
+        inner.changed.notify_all();
+    }
 }
 
 fn signal_durability_progress(inner: &CoordinatorInner, state: &mut CoordinatorState) {
@@ -10169,6 +10179,43 @@ mod tests {
         assert!(coord.is_poisoned());
         assert!(coord.inner.state.lock().poisoned);
         assert!(coord.inner.allocator.lock().poisoned);
+        Ok(())
+    }
+
+    #[test]
+    fn signal_change_wakes_registered_waiters_and_restores_waiter_count() -> Result<()> {
+        let coord = coordinator(100)?;
+        assert_eq!(coord.inner.state.lock().changed_waiters, 0);
+
+        let timeout_wake = coord.wait_for_change(0, Duration::from_millis(5));
+        assert_eq!(timeout_wake.change_generation, 0);
+        assert_eq!(coord.inner.state.lock().changed_waiters, 0);
+
+        let driver_coord = coord.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let driver = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            driver_coord.segment_driver_work()
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("driver thread did not start")?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while coord.inner.state.lock().changed_waiters == 0 {
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("timed out waiting for segment_driver_work to register waiter");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let batch0 = batch(10);
+        let _admitted = admit(&batch0, &coord)?;
+        let woke = driver
+            .join()
+            .expect("driver thread panicked")
+            .context("segment_driver_work failed")?;
+        assert_eq!(woke, Some(1));
+        assert_eq!(coord.inner.state.lock().changed_waiters, 0);
         Ok(())
     }
 }
