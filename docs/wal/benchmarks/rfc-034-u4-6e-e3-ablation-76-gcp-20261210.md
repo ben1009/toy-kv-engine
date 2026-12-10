@@ -53,13 +53,13 @@ Head commit: `6c3d02c75357cd7063f6f0bb335eab087fc5690b`
 | Stage (`w32-point-short`) | Arm A | Arm B | Arm C | Arm D |
 | --- | ---: | ---: | ---: | ---: |
 | `sequencer_wait_wall` | `115.849 µs` | `111.527 µs` | `105.697 µs` | **`102.160 µs`** |
-| `sequencer_hold_cpu` | `13.835 µs` | `12.974 µs` | `12.627 µs` | **`12.728 µs`** |
-| `admission_cpu` | `11.126 µs` | `10.298 µs` | `10.004 µs` | **`10.007 µs`** |
+| `sequencer_hold_cpu` | `13.835 µs` | `12.974 µs` | **`12.627 µs`** | `12.728 µs` |
+| `admission_cpu` | `11.126 µs` | `10.298 µs` | **`10.004 µs`** | `10.007 µs` |
 | `admit_reserve_resources` | `2.148 µs` | `1.487 µs` | `1.291 µs` | **`1.256 µs`** |
 | `admit_coordinator_enter_and_alloc_lock` | `1.263 µs` | `1.200 µs` | `1.277 µs` | `1.293 µs` |
 | `admit_ticket_publish_and_signal` | `0.753 µs` | `0.730 µs` | `0.721 µs` | **`0.697 µs`** |
-| `admit_wal_finish` | `0.433 µs` | `0.408 µs` | `0.391 µs` | **`0.395 µs`** |
-| `producer_total_cpu` | `36.780 µs` | `35.901 µs` | `35.623 µs` | **`35.884 µs`** |
+| `admit_wal_finish` | `0.433 µs` | `0.408 µs` | **`0.391 µs`** | `0.395 µs` |
+| `producer_total_cpu` | `36.780 µs` | `35.901 µs` | **`35.623 µs`** | `35.884 µs` |
 
 ### Mutex Wait / Hold (`ms` per 100k puts, 2-Run Mean)
 
@@ -88,9 +88,21 @@ Head commit: `6c3d02c75357cd7063f6f0bb335eab087fc5690b`
 | `v7-w16-point` | 48,708.4/s | 48,296.0/s | `+0.07%` (3/5) | 52.96 µs | 53.13 µs | `+0.16%` (2/5) | `-0.95%` |
 | `v7-batch16` | 259,471.4/s | 259,350.9/s | `+0.09%` (3/5) | 8.09 µs | 8.10 µs | `+0.04%` (2/5) | `+0.00%` |
 
-## 4. Conclusions
+## 4. `seg-reg-40` V8 Segment / Batch16 / Mixed Regression (Separate Ephemeral Host)
+
+- **Environment**: Separate `c4-standard-16-lssd` (`us-central1-a`), `Intel(R) Xeon(R) 6985P-C CPU @ 2.30GHz`, 58 GiB RAM, kernel `7.0.0-1021-gcp`, 2× 375 GiB NVMe RAID0 `/dev/md0` (`ext4`, `rw,noatime,discard,stripe=256`), `rustc 1.102.0-nightly (75a3786af 2026-11-30)`.
+- **Verification**: `qual` (`2/2` passed: `qual-w16` `53,981.0/s`, `qual-w32` `66,644.5/s`), `seg-reg-40` (`40/40` passed, Diagnostics OFF, `Segment` driver, 5 counterbalanced reps), archive SHA-256 `61005874e83d9cbb5dccef3e5ab9cacbb5b36bec4c4db6a50bcee10fe4c404e0` verified locally; temporary VM, firewall rule, VPC, and subnet destroyed and verified absent.
+
+| Workload | Base TP | Head TP | Paired TP (Wins) | Base CPU/put | Head CPU/put | Paired CPU/put (Wins) | Paired P95 | Paired P99 (Wins) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `w8-point-segment` | 34,219.9/s | 35,658.2/s | **`+2.64%` (5/5)** | 48.34 µs | 46.33 µs | **`-3.33%` (5/5)** | `-1.16%` | `+4.22%` (2/5) |
+| `w32-point-segment` | 66,511.1/s | 68,686.5/s | **`+1.88%` (4/5)** | 69.40 µs | 69.54 µs | `-0.31%` (4/5) | `-1.82%` | **`-2.31%` (5/5)** |
+| `w16-batch16-segment` | 409,033.3/s | 412,764.1/s | **`+3.66%` (4/5)** | 7.81 µs | 7.72 µs | `-2.37%` (4/5) | **`-8.63%`** | **`-11.73%` (3/5)** |
+| `w10-mixed_p8_b2-segment` | 109,271.9/s | 111,644.4/s | `+0.52%` (4/5) | 16.20 µs | 15.81 µs | **`-0.94%` (5/5)** | `-2.34%` | `+1.52%` (2/5) |
+
+## 5. Conclusions
 
 1. **Full E3 (`Arm D`) delivers consistent gains on `Short`**: `+3.84%` throughput (5/5), `-1.07%` CPU/put (4/5), and `-8.08%` P99 (4/5) at `w32-point-short`; `-2.64%` CPU/put (5/5) and `+0.93%` throughput (4/5) at `w16-point-short`.
-2. **Reservation coalescing (`Arm C`) is the primary driver and reduces both Admission and Retirement lock hold**: Keeping the durable reservation `AHashMap` bounded to `O(1 + N_active + N_fallback)` rather than `O(N)` cut `admit_reserve_resources` CPU by `41.5%` (`2.148 → 1.256 µs` at `w32-point-short`) and reduced `reservation_owner_retire` / `resource_ledger_retire` hold times by `17–28%` across `w16`/`w32` (confirming no cost shift to Durability Retirement).
+2. **Reservation coalescing (`Arm C`) is the primary driver and reduces both Admission and Retirement lock hold**: Keeping the durable reservation `AHashMap` bounded to `O(1 + N_active + N_fallback)` rather than `O(N)` cut `admit_reserve_resources` CPU by `39.9%` in `Arm C` (`2.148 → 1.291 µs`) and `41.5%` in `Arm D` (`2.148 → 1.256 µs`) at `w32-point-short`, while reducing `reservation_owner_retire` / `resource_ledger_retire` hold times by `17–28%` across `w16`/`w32` (confirming no cost shift to Durability Retirement).
 3. **`Arm B` adds clean incremental gains**: `changed_waiters`, `profile.load().as_ref()`, and removing `pitr_reserved_end.lock()` reduced `admit_ticket_publish_and_signal` and `admit_wal_finish` CPU and contributed `+1.03%` (5/5) throughput and `-3.22%` (5/5) P99 at `w32-point-short`.
-4. **V7 regression is clean**: Both `v7-w16-point` (`+0.07%` TP) and `v7-batch16` (`+0.09%` TP) show no regression.
+4. **V7 and V8 Segment regressions are clean**: Both `v7-reg-20` (`v7-w16-point` `+0.07%` TP, `v7-batch16` `+0.09%` TP) and `seg-reg-40` (`w8-point-segment` `+2.64%`, `w32-point-segment` `+1.88%`, `w16-batch16-segment` `+3.66%`, `w10-mixed_p8_b2-segment` `+0.52%`, all 4 with lower CPU/put) show positive or neutral results with no regression.
