@@ -276,6 +276,7 @@ struct WalV7ReservationOwnerState {
     retired: bool,
     active_batch_operations: u64,
     active_source_spool_preparations: u64,
+    durable_retained_id: Option<u64>,
     reservations: AHashMap<u64, WalV7Reservation>,
 }
 
@@ -421,6 +422,7 @@ impl WalV7ReservationOwner {
                 retired: false,
                 active_batch_operations: 0,
                 active_source_spool_preparations: 0,
+                durable_retained_id: None,
                 reservations,
             }),
         })
@@ -736,13 +738,19 @@ impl WalV7ReservationOwner {
         }
         let (_owner_lock_timer, mut state) =
             mutex_diagnostics::lock(&self.state, MutexLockKind::ReservationOwnerRetire);
-        let (finished, result) = self
-            .ledger
-            .finish_durable_batches(&mut state.reservations, items);
+        let WalV7ReservationOwnerState {
+            reservations,
+            durable_retained_id,
+            active_batch_operations,
+            ..
+        } = &mut *state;
+        let (finished, result) =
+            self.ledger
+                .finish_durable_batches(reservations, durable_retained_id, items);
         let operation_result = u64::try_from(items.len())
             .ok()
-            .and_then(|count| state.active_batch_operations.checked_sub(count))
-            .map(|active_batch_operations| state.active_batch_operations = active_batch_operations)
+            .and_then(|count| active_batch_operations.checked_sub(count))
+            .map(|remaining| *active_batch_operations = remaining)
             .ok_or(WalV7ReservationError::AccountingUnderflow);
         release_retired_reservations(&mut state);
         drop(state);
@@ -1094,6 +1102,7 @@ fn release_retired_reservations(state: &mut WalV7ReservationOwnerState) -> bool 
     // Update the ledger under the owner lock so concurrent cleanup cannot return
     // early. The caller handles notification after unlocking.
     let mut source_spool_released = false;
+    state.durable_retained_id = None;
     for (_, mut reservation) in std::mem::take(&mut state.reservations) {
         if reservation.active {
             reservation.active = false;
@@ -1480,6 +1489,7 @@ impl WalV7ResourceLedger {
     fn finish_durable_batches(
         &self,
         owner_reservations: &mut AHashMap<u64, WalV7Reservation>,
+        durable_retained_id: &mut Option<u64>,
         items: &[(u64, Option<u64>)],
     ) -> (u64, Result<(), WalV7ReservationError>) {
         if items.is_empty() {
@@ -1504,6 +1514,31 @@ impl WalV7ResourceLedger {
                 Ok(used_credit) => {
                     finished += 1;
                     any_frontier_credit |= used_credit;
+                    let retained = owner_reservations
+                        .get(&id)
+                        .map_or(WalV7ResourceCharge::default(), |r| r.charge);
+                    if retained.is_empty() {
+                        owner_reservations.remove(&id);
+                        if *durable_retained_id == Some(id) {
+                            *durable_retained_id = None;
+                        }
+                    } else if let Some(anchor_id) = *durable_retained_id
+                        && anchor_id != id
+                        && let Some(anchor_ledger_charge) =
+                            state.reservations.get(&anchor_id).copied()
+                        && let Some(merged) = anchor_ledger_charge.checked_add(retained)
+                        && let Some(anchor_owner) = owner_reservations.get_mut(&anchor_id)
+                        && anchor_owner.charge == anchor_ledger_charge
+                    {
+                        state.reservations.insert(anchor_id, merged);
+                        state.reservations.remove(&id);
+                        anchor_owner.charge = merged;
+                        if let Some(mut removed) = owner_reservations.remove(&id) {
+                            removed.active = false;
+                        }
+                    } else {
+                        *durable_retained_id = Some(id);
+                    }
                 }
                 Err(err) => {
                     if first_error.is_none() {
@@ -2211,6 +2246,7 @@ mod tests {
                 retired: false,
                 active_batch_operations: 0,
                 active_source_spool_preparations: 0,
+                durable_retained_id: None,
                 reservations: AHashMap::new(),
             }),
         });
@@ -2259,6 +2295,7 @@ mod tests {
                 retired: false,
                 active_batch_operations: 0,
                 active_source_spool_preparations: 0,
+                durable_retained_id: None,
                 reservations: AHashMap::new(),
             }),
         });
@@ -2377,6 +2414,7 @@ mod tests {
                 retired: false,
                 active_batch_operations: 0,
                 active_source_spool_preparations: 0,
+                durable_retained_id: None,
                 reservations: AHashMap::from([(reservation.id, reservation)]),
             }),
         });
@@ -2777,6 +2815,7 @@ mod tests {
                 retired: false,
                 active_batch_operations: 0,
                 active_source_spool_preparations: 0,
+                durable_retained_id: None,
                 reservations: AHashMap::new(),
             }),
         });
@@ -2835,6 +2874,7 @@ mod tests {
                     retired: false,
                     active_batch_operations: 0,
                     active_source_spool_preparations: 0,
+                    durable_retained_id: None,
                     reservations: AHashMap::new(),
                 }),
             })
@@ -3012,6 +3052,7 @@ mod tests {
                 retired: false,
                 active_batch_operations: 0,
                 active_source_spool_preparations: 0,
+                durable_retained_id: None,
                 reservations: AHashMap::new(),
             }),
         });
@@ -3065,6 +3106,7 @@ mod tests {
                     retired: false,
                     active_batch_operations: 0,
                     active_source_spool_preparations: 0,
+                    durable_retained_id: None,
                     reservations: AHashMap::new(),
                 }),
             })
@@ -3125,6 +3167,7 @@ mod tests {
                 retired: false,
                 active_batch_operations: 0,
                 active_source_spool_preparations: 0,
+                durable_retained_id: None,
                 reservations: AHashMap::new(),
             }),
         });
@@ -3177,5 +3220,443 @@ mod tests {
                 - ledger_retire_before,
             1
         );
+    }
+
+    #[test]
+    fn finish_durable_batches_coalesces_retained_entries_and_releases_cleanly() {
+        let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
+            max_logical_wal_bytes: 64 * 1024 * 1024,
+            max_source_spool_bytes: 64 * 1024 * 1024,
+            max_recovery_workspace_bytes: 64 * 1024 * 1024,
+            max_buffer_memory_bytes: 64 * 1024 * 1024,
+            max_seal_index_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let owner = Arc::new(WalV7ReservationOwner {
+            ledger: ledger.clone(),
+            retained_resources: None,
+            installed_dev: 0,
+            installed_ino: 0,
+            state: Mutex::new(WalV7ReservationOwnerState {
+                retired: false,
+                active_batch_operations: 0,
+                active_source_spool_preparations: 0,
+                durable_retained_id: None,
+                reservations: AHashMap::new(),
+            }),
+        });
+
+        let single_charge = WalV7ResourceCharge::for_batch(4096).unwrap();
+
+        const TOTAL_BATCHES: usize = 1_000;
+        let mut released_frontier_count: u64 = 0;
+        for chunk in 0..(TOTAL_BATCHES / 8) {
+            let mut batch_res = Vec::with_capacity(8);
+            for i in 0..8 {
+                let mut r = owner.reserve_batch(4096).unwrap();
+                r.mark_admitted();
+                let release_frontier = (chunk * 8 + i) % 3 != 0;
+                if release_frontier {
+                    released_frontier_count += 1;
+                }
+                batch_res.push((r, release_frontier));
+            }
+            let (finished, res) = WalV7OwnedBatchReservation::retire_durable_batch(batch_res);
+            res.unwrap();
+            assert_eq!(
+                finished.consolidated_fast_path + finished.pinned_fallback,
+                8
+            );
+        }
+
+        let expected_logical = single_charge.logical_wal_bytes * TOTAL_BATCHES as u64
+            - released_frontier_count * WAL_V7_FRAME_LEN as u64;
+        let expected_spool = single_charge.source_spool_bytes * TOTAL_BATCHES as u64
+            - released_frontier_count * WAL_V7_FRAME_LEN as u64;
+
+        assert!(owner.state.lock().reservations.len() <= 2);
+        assert!(ledger.inner.state.lock().reservations.len() <= 2);
+        let snap = owner.snapshot();
+        assert_eq!(
+            snap,
+            WalV7ResourceCharge {
+                logical_wal_bytes: expected_logical,
+                source_spool_bytes: expected_spool,
+                recovery_workspace_bytes: single_charge.recovery_workspace_bytes
+                    * TOTAL_BATCHES as u64,
+                buffer_memory_bytes: 0,
+                seal_index_bytes: single_charge.seal_index_bytes * TOTAL_BATCHES as u64,
+            }
+        );
+
+        owner.release_logical_after_archive(1).unwrap();
+        assert_eq!(
+            owner.snapshot(),
+            WalV7ResourceCharge {
+                logical_wal_bytes: 0,
+                source_spool_bytes: expected_spool,
+                recovery_workspace_bytes: single_charge.recovery_workspace_bytes
+                    * TOTAL_BATCHES as u64,
+                buffer_memory_bytes: 0,
+                seal_index_bytes: single_charge.seal_index_bytes * TOTAL_BATCHES as u64,
+            }
+        );
+
+        owner.retire_after_durable_cleanup().unwrap();
+        assert_eq!(owner.snapshot(), WalV7ResourceCharge::default());
+        assert!(owner.state.lock().reservations.is_empty());
+        assert!(ledger.inner.state.lock().reservations.is_empty());
+    }
+
+    #[test]
+    fn finish_durable_batches_mixed_pinned_and_unpinned_stays_consistent() {
+        let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
+            max_logical_wal_bytes: 64 * 1024 * 1024,
+            max_source_spool_bytes: 64 * 1024 * 1024,
+            max_recovery_workspace_bytes: 64 * 1024 * 1024,
+            max_buffer_memory_bytes: 64 * 1024 * 1024,
+            max_seal_index_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let owner = Arc::new(WalV7ReservationOwner {
+            ledger: ledger.clone(),
+            retained_resources: None,
+            installed_dev: 0,
+            installed_ino: 0,
+            state: Mutex::new(WalV7ReservationOwnerState {
+                retired: false,
+                active_batch_operations: 0,
+                active_source_spool_preparations: 0,
+                durable_retained_id: None,
+                reservations: AHashMap::new(),
+            }),
+        });
+
+        let single_charge = WalV7ResourceCharge::for_batch(4096).unwrap();
+        let mut batch_res = Vec::new();
+        let mut pins = Vec::new();
+        let mut released_frontier_count = 0_u64;
+        for i in 0..32_usize {
+            let mut r = owner.reserve_batch(4096).unwrap();
+            r.mark_admitted();
+            if i % 4 == 0 {
+                pins.push(r.pin_buffer());
+            }
+            let release_frontier = i % 2 == 0;
+            if release_frontier {
+                released_frontier_count += 1;
+            }
+            batch_res.push((r, release_frontier));
+        }
+
+        let (counts, res) = WalV7OwnedBatchReservation::retire_durable_batch(batch_res);
+        res.unwrap();
+        assert_eq!(counts.consolidated_fast_path, 24);
+        assert_eq!(counts.pinned_fallback, 8);
+        assert_eq!(pins.len(), 8);
+
+        // Buffer charges for pinned batches stay held until their pins drop.
+        assert_eq!(
+            owner.snapshot().buffer_memory_bytes,
+            single_charge.buffer_memory_bytes * 8
+        );
+        drop(pins);
+
+        let expected_logical = single_charge.logical_wal_bytes * 32
+            - released_frontier_count * WAL_V7_FRAME_LEN as u64;
+        let expected_spool = single_charge.source_spool_bytes * 32
+            - released_frontier_count * WAL_V7_FRAME_LEN as u64;
+        assert_eq!(
+            owner.snapshot(),
+            WalV7ResourceCharge {
+                logical_wal_bytes: expected_logical,
+                source_spool_bytes: expected_spool,
+                recovery_workspace_bytes: single_charge.recovery_workspace_bytes * 32,
+                buffer_memory_bytes: 0,
+                seal_index_bytes: single_charge.seal_index_bytes * 32,
+            }
+        );
+
+        owner.release_logical_after_archive(1).unwrap();
+        assert_eq!(owner.snapshot().logical_wal_bytes, 0);
+        assert_eq!(owner.snapshot().source_spool_bytes, expected_spool);
+
+        owner.retire_after_durable_cleanup().unwrap();
+        assert_eq!(owner.snapshot(), WalV7ResourceCharge::default());
+        assert!(owner.state.lock().reservations.is_empty());
+        assert!(ledger.inner.state.lock().reservations.is_empty());
+    }
+
+    #[test]
+    fn finish_durable_batches_multi_owner_shared_ledger_interleaved_cleanup() {
+        let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
+            max_logical_wal_bytes: 64 * 1024 * 1024,
+            max_source_spool_bytes: 64 * 1024 * 1024,
+            max_recovery_workspace_bytes: 64 * 1024 * 1024,
+            max_buffer_memory_bytes: 64 * 1024 * 1024,
+            max_seal_index_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let make_owner = || {
+            Arc::new(WalV7ReservationOwner {
+                ledger: ledger.clone(),
+                retained_resources: None,
+                installed_dev: 0,
+                installed_ino: 0,
+                state: Mutex::new(WalV7ReservationOwnerState {
+                    retired: false,
+                    active_batch_operations: 0,
+                    active_source_spool_preparations: 0,
+                    durable_retained_id: None,
+                    reservations: AHashMap::new(),
+                }),
+            })
+        };
+        let owner_a = make_owner();
+        let owner_b = make_owner();
+
+        let single_charge = WalV7ResourceCharge::for_batch(4096).unwrap();
+        let per_batch_retained = WalV7ResourceCharge {
+            logical_wal_bytes: single_charge.logical_wal_bytes - WAL_V7_FRAME_LEN as u64,
+            source_spool_bytes: single_charge.source_spool_bytes - WAL_V7_FRAME_LEN as u64,
+            recovery_workspace_bytes: single_charge.recovery_workspace_bytes,
+            buffer_memory_bytes: 0,
+            seal_index_bytes: single_charge.seal_index_bytes,
+        };
+
+        let retire_n = |owner: &Arc<WalV7ReservationOwner>, n: usize| {
+            let mut batch_res = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut r = owner.reserve_batch(4096).unwrap();
+                r.mark_admitted();
+                batch_res.push((r, true));
+            }
+            let (counts, res) = WalV7OwnedBatchReservation::retire_durable_batch(batch_res);
+            res.unwrap();
+            assert_eq!(counts.consolidated_fast_path, n as u64);
+        };
+
+        retire_n(&owner_a, 16);
+        retire_n(&owner_b, 12);
+        assert!(owner_a.state.lock().reservations.len() <= 2);
+        assert!(owner_b.state.lock().reservations.len() <= 2);
+
+        owner_a.release_logical_after_archive(1).unwrap();
+        retire_n(&owner_b, 8);
+        owner_a.retire_after_durable_cleanup().unwrap();
+
+        assert_eq!(
+            ledger.snapshot(),
+            WalV7ResourceCharge {
+                logical_wal_bytes: per_batch_retained.logical_wal_bytes * 20,
+                source_spool_bytes: per_batch_retained.source_spool_bytes * 20,
+                recovery_workspace_bytes: per_batch_retained.recovery_workspace_bytes * 20,
+                buffer_memory_bytes: 0,
+                seal_index_bytes: per_batch_retained.seal_index_bytes * 20,
+            }
+        );
+
+        owner_b.release_logical_after_archive(2).unwrap();
+        owner_b.retire_after_durable_cleanup().unwrap();
+        assert_eq!(ledger.snapshot(), WalV7ResourceCharge::default());
+        assert!(ledger.inner.state.lock().reservations.is_empty());
+    }
+
+    #[test]
+    fn finish_durable_batches_partial_failure_preserves_anchor_and_ledger_consistency() {
+        let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
+            max_logical_wal_bytes: 64 * 1024 * 1024,
+            max_source_spool_bytes: 64 * 1024 * 1024,
+            max_recovery_workspace_bytes: 64 * 1024 * 1024,
+            max_buffer_memory_bytes: 64 * 1024 * 1024,
+            max_seal_index_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let owner = Arc::new(WalV7ReservationOwner {
+            ledger: ledger.clone(),
+            retained_resources: None,
+            installed_dev: 0,
+            installed_ino: 0,
+            state: Mutex::new(WalV7ReservationOwnerState {
+                retired: false,
+                active_batch_operations: 0,
+                active_source_spool_preparations: 0,
+                durable_retained_id: None,
+                reservations: AHashMap::new(),
+            }),
+        });
+
+        let mut ops = Vec::new();
+        for _ in 0..4 {
+            let mut r = owner.reserve_batch(4096).unwrap();
+            r.mark_admitted();
+            ops.push(r);
+        }
+        let ids: Vec<u64> = ops.iter().map(|r| r.operation.id).collect();
+
+        // Mark operations finished so Drop does not re-run `finish_batch_operation`
+        // while we drive `ledger.finish_durable_batches` directly.
+        for r in &mut ops {
+            if let Some(op) = Arc::get_mut(&mut r.operation) {
+                op.finished = true;
+            }
+        }
+
+        let sum_charges = |charges: &[WalV7ResourceCharge]| -> WalV7ResourceCharge {
+            charges
+                .iter()
+                .copied()
+                .fold(WalV7ResourceCharge::default(), |acc, c| {
+                    acc.checked_add(c).unwrap()
+                })
+        };
+        let assert_maps_match_snapshot = || {
+            let owner_state = owner.state.lock();
+            let ledger_state = ledger.inner.state.lock();
+            let owner_sum = sum_charges(
+                &owner_state
+                    .reservations
+                    .values()
+                    .map(|r| r.charge)
+                    .collect::<Vec<_>>(),
+            );
+            let ledger_sum = sum_charges(
+                &ledger_state
+                    .reservations
+                    .values()
+                    .copied()
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(owner_sum, ledger_state.charged);
+            assert_eq!(ledger_sum, ledger_state.charged);
+        };
+
+        {
+            let mut state = owner.state.lock();
+            let WalV7ReservationOwnerState {
+                reservations,
+                durable_retained_id,
+                ..
+            } = &mut *state;
+            let (finished, res) =
+                ledger.finish_durable_batches(reservations, durable_retained_id, &[(ids[0], None)]);
+            assert_eq!(finished, 1);
+            res.unwrap();
+
+            // Partial failure with unknown ID in the middle of valid IDs.
+            let (finished, res) = ledger.finish_durable_batches(
+                reservations,
+                durable_retained_id,
+                &[
+                    (ids[1], Some(WAL_V7_FRAME_LEN as u64)),
+                    (u64::MAX, Some(WAL_V7_FRAME_LEN as u64)),
+                    (ids[2], Some(WAL_V7_FRAME_LEN as u64)),
+                ],
+            );
+            assert_eq!(finished, 2);
+            assert_eq!(res, Err(WalV7ReservationError::UnknownReservation));
+
+            // Underflow frontier credit on ids[3] reclaims buffer memory but returns error.
+            let (finished, res) = ledger.finish_durable_batches(
+                reservations,
+                durable_retained_id,
+                &[(ids[3], Some(1024 * 1024))],
+            );
+            assert_eq!(finished, 0);
+            assert_eq!(res, Err(WalV7ReservationError::AccountingUnderflow));
+        }
+        assert_maps_match_snapshot();
+
+        // Complete ids[3] cleanly without frontier credit and clear active ops for cleanup.
+        {
+            let mut state = owner.state.lock();
+            let WalV7ReservationOwnerState {
+                reservations,
+                durable_retained_id,
+                active_batch_operations,
+                ..
+            } = &mut *state;
+            let (finished, res) =
+                ledger.finish_durable_batches(reservations, durable_retained_id, &[(ids[3], None)]);
+            assert_eq!(finished, 1);
+            res.unwrap();
+            *active_batch_operations = 0;
+        }
+        assert_maps_match_snapshot();
+
+        owner.release_logical_after_archive(1).unwrap();
+        owner.retire_after_durable_cleanup().unwrap();
+        assert_eq!(ledger.snapshot(), WalV7ResourceCharge::default());
+        assert!(owner.state.lock().reservations.is_empty());
+        assert!(ledger.inner.state.lock().reservations.is_empty());
+    }
+
+    #[test]
+    fn finish_durable_batches_v8_large_allocation_unit_coalesces_cleanly() {
+        for unit in [8192_u64, 16384_u64] {
+            let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
+                max_logical_wal_bytes: 64 * 1024 * 1024,
+                max_source_spool_bytes: 64 * 1024 * 1024,
+                max_recovery_workspace_bytes: 64 * 1024 * 1024,
+                max_buffer_memory_bytes: 64 * 1024 * 1024,
+                max_seal_index_bytes: 16 * 1024 * 1024,
+            })
+            .unwrap();
+            let owner = Arc::new(WalV7ReservationOwner {
+                ledger: ledger.clone(),
+                retained_resources: None,
+                installed_dev: 0,
+                installed_ino: 0,
+                state: Mutex::new(WalV7ReservationOwnerState {
+                    retired: false,
+                    active_batch_operations: 0,
+                    active_source_spool_preparations: 0,
+                    durable_retained_id: None,
+                    reservations: AHashMap::new(),
+                }),
+            });
+
+            let mut charge = WalV7ResourceCharge::for_batch(4096).unwrap();
+            charge.source_spool_bytes = unit * 2;
+
+            const TOTAL: usize = 64;
+            let mut released_frontier_count = 0_u64;
+            for chunk in 0..(TOTAL / 8) {
+                let mut batch_res = Vec::with_capacity(8);
+                for i in 0..8 {
+                    let mut r = owner.reserve_batch_charge(charge, unit).unwrap();
+                    r.mark_admitted();
+                    let release_frontier = (chunk * 8 + i) % 2 == 0;
+                    if release_frontier {
+                        released_frontier_count += 1;
+                    }
+                    batch_res.push((r, release_frontier));
+                }
+                let (counts, res) = WalV7OwnedBatchReservation::retire_durable_batch(batch_res);
+                res.unwrap();
+                assert_eq!(counts.consolidated_fast_path, 8);
+            }
+
+            assert!(owner.state.lock().reservations.len() <= 2);
+            assert!(ledger.inner.state.lock().reservations.len() <= 2);
+            assert_eq!(
+                owner.snapshot(),
+                WalV7ResourceCharge {
+                    logical_wal_bytes: charge.logical_wal_bytes * TOTAL as u64
+                        - released_frontier_count * WAL_V7_FRAME_LEN as u64,
+                    source_spool_bytes: charge.source_spool_bytes * TOTAL as u64
+                        - released_frontier_count * unit,
+                    recovery_workspace_bytes: charge.recovery_workspace_bytes * TOTAL as u64,
+                    buffer_memory_bytes: 0,
+                    seal_index_bytes: charge.seal_index_bytes * TOTAL as u64,
+                }
+            );
+
+            owner.release_logical_after_archive(1).unwrap();
+            owner.retire_after_durable_cleanup().unwrap();
+            assert_eq!(owner.snapshot(), WalV7ResourceCharge::default());
+            assert!(owner.state.lock().reservations.is_empty());
+            assert!(ledger.inner.state.lock().reservations.is_empty());
+        }
     }
 }

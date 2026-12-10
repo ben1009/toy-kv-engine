@@ -3537,9 +3537,8 @@ impl Wal {
         self.alloc_offset.fetch_max(data_end, Ordering::Release);
         self.preallocated_size
             .fetch_max(data_end, Ordering::Release);
-        let mut reserved_end = self.pitr_reserved_end.lock();
-        *reserved_end = (*reserved_end).max(data_end);
-        drop(reserved_end);
+        // `pitr_reserved_end` is V5-only; V7/V8 track physical/logical bounds in
+        // their own coordinators and resource ledgers.
         #[cfg(feature = "bench")]
         wal_finish_timer.finish();
 
@@ -3606,8 +3605,6 @@ impl Wal {
             .fetch_max(append_offset, Ordering::Release);
         self.preallocated_size
             .fetch_max(append_offset, Ordering::Release);
-        let mut reserved_end = self.pitr_reserved_end.lock();
-        *reserved_end = (*reserved_end).max(append_offset);
         self.completion_state
             .durable_ticket
             .fetch_max(ticket_end, Ordering::Release);
