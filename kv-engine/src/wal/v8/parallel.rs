@@ -10193,9 +10193,10 @@ mod tests {
 
         let driver_coord = coord.clone();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let driver = std::thread::spawn(move || {
             let _ = started_tx.send(());
-            driver_coord.segment_driver_work()
+            let _ = done_tx.send(driver_coord.segment_driver_work());
         });
         started_rx
             .recv_timeout(Duration::from_secs(2))
@@ -10203,6 +10204,8 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while coord.inner.state.lock().changed_waiters == 0 {
             if std::time::Instant::now() >= deadline {
+                coord.close();
+                let _ = driver.join();
                 anyhow::bail!("timed out waiting for segment_driver_work to register waiter");
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -10210,10 +10213,16 @@ mod tests {
 
         let batch0 = batch(10);
         let _admitted = admit(&batch0, &coord)?;
-        let woke = driver
-            .join()
-            .expect("driver thread panicked")
-            .context("segment_driver_work failed")?;
+        let woke_result = match done_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => res,
+            Err(err) => {
+                coord.close();
+                let _ = driver.join();
+                return Err(err).context("timed out waiting for segment_driver_work wakeup");
+            }
+        };
+        driver.join().expect("driver thread panicked");
+        let woke = woke_result.context("segment_driver_work failed")?;
         assert_eq!(woke, Some(1));
         assert_eq!(coord.inner.state.lock().changed_waiters, 0);
         Ok(())
