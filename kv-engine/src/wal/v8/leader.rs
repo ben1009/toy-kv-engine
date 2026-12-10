@@ -12063,13 +12063,9 @@ pub(crate) struct WalV8FrameJob<'a> {
     assignment: WalV8BatchAssignment,
     expected_frame_bytes: usize,
     execution_mode: WalV8ExecutionMode,
-    coordinator: WalV8ParallelCoordinator,
-    ticket_resources: Arc<Mutex<BTreeMap<u64, WalV8TicketResources>>>,
-    io: Arc<WalV8ParallelIo>,
+    writer: &'a WalV8ParallelWriter,
     data_buffer: Option<DirectBufAllocation>,
     reservation: Option<WalV7OwnedBatchReservation>,
-    #[cfg(feature = "bench")]
-    profile: Option<Arc<crate::mem_table::WriteProfile>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -12095,7 +12091,7 @@ impl WalV8FrameJob<'_> {
 
     pub(crate) fn finish(self) -> Result<digest::WalV8DigestMetrics> {
         #[cfg(feature = "bench")]
-        let enabled = self.io.point_direct_frame_enabled;
+        let enabled = self.writer.io.point_direct_frame_enabled;
         #[cfg(not(feature = "bench"))]
         let enabled = false;
         self.finish_with_point_direct_frame(enabled)
@@ -12106,7 +12102,7 @@ impl WalV8FrameJob<'_> {
         self,
     ) -> Result<(digest::WalV8DigestMetrics, WalV8ProducerCpuPhases)> {
         let mut phases = WalV8ProducerCpuPhases::default();
-        let enabled = self.io.point_direct_frame_enabled;
+        let enabled = self.writer.io.point_direct_frame_enabled;
         let metrics = self.finish_with_point_direct_frame_and_phases(enabled, Some(&mut phases))?;
         Ok((metrics, phases))
     }
@@ -12129,8 +12125,8 @@ impl WalV8FrameJob<'_> {
             .take()
             .context("v8 producer job lost its admitted batch")?;
         let single_frame_point = admitted.can_encode_point_single_frame();
-        let merge_digest_and_frames_ready = self.coordinator.progress_ring_enabled()
-            && self.coordinator.progress_cursor_enabled()
+        let merge_digest_and_frames_ready = self.writer.coordinator.progress_ring_enabled()
+            && self.writer.coordinator.progress_cursor_enabled()
             && single_frame_point;
         // The selector is injectable in unit tests. Production only enables it
         // through the bench-only OnceLock above.
@@ -12165,7 +12161,7 @@ impl WalV8FrameJob<'_> {
         let mut encoded = match encode_result {
             Ok(encoded) => encoded,
             Err(error) => {
-                self.coordinator.poison();
+                self.writer.coordinator.poison();
                 return Err(error);
             }
         };
@@ -12178,6 +12174,7 @@ impl WalV8FrameJob<'_> {
                 .as_ref()
                 .map(|_| (Instant::now(), digest::thread_cpu_time_ns()));
             let cpu_ns = self
+                .writer
                 .coordinator
                 .mark_digest_ready_before_data(digest_ready)?;
             if let (Some(phases), Some((wall_started, cpu_started))) =
@@ -12192,7 +12189,8 @@ impl WalV8FrameJob<'_> {
         };
         #[cfg(not(feature = "bench"))]
         if !merge_digest_and_frames_ready {
-            self.coordinator
+            self.writer
+                .coordinator
                 .mark_digest_ready_before_data(digest_ready)?;
         }
         #[cfg(feature = "bench")]
@@ -12218,11 +12216,11 @@ impl WalV8FrameJob<'_> {
             .map(|_| (Instant::now(), digest::thread_cpu_time_ns()));
         if direct_point {
             if let Err(error) = encoded.finish_point_frame_in_place(data_buffer.as_mut_slice()) {
-                self.coordinator.poison();
+                self.writer.coordinator.poison();
                 return Err(error).context("finish v8 direct Point DATA frame");
             }
             #[cfg(feature = "bench")]
-            if let Some(profile) = &self.profile {
+            if let Some(profile) = self.writer.profile.load().as_ref() {
                 profile.record_v8_point_direct_frame_encoded();
             }
         }
@@ -12252,43 +12250,50 @@ impl WalV8FrameJob<'_> {
             .as_ref()
             .map(|_| (Instant::now(), digest::thread_cpu_time_ns()));
         #[cfg(feature = "bench")]
+        let profile_guard = self.writer.profile.load();
+        #[cfg(feature = "bench")]
         let frame_ready_at = {
-            let sample_every = self.profile.as_ref().map_or(0, |profile| {
+            let sample_every = profile_guard.as_ref().map_or(0, |profile| {
                 profile.wal_v8_completion_timeline_sample_every()
             });
             let sample_timeline =
                 sample_every > 0 && self.assignment.segment_ticket.is_multiple_of(sample_every);
             if merge_digest_and_frames_ready {
                 let frame_ready_at = self
+                    .writer
                     .coordinator
                     .publish_digest_and_frames_ready_before_data(digest_ready, sample_timeline)?;
-                if let Some(profile) = &self.profile {
+                if let Some(profile) = profile_guard.as_ref() {
                     profile.record_wal_v8_merged_digest_frames_ready();
                 }
                 frame_ready_at
             } else {
-                self.coordinator.mark_frames_ready_with_timeline_sample(
-                    self.assignment.segment_ticket,
-                    sample_timeline,
-                )?
+                self.writer
+                    .coordinator
+                    .mark_frames_ready_with_timeline_sample(
+                        self.assignment.segment_ticket,
+                        sample_timeline,
+                    )?
             }
         };
         #[cfg(not(feature = "bench"))]
         let frame_ready_at = if merge_digest_and_frames_ready {
-            self.coordinator
+            self.writer
+                .coordinator
                 .publish_digest_and_frames_ready_before_data(digest_ready, false)?
         } else {
-            self.coordinator
+            self.writer
+                .coordinator
                 .mark_frames_ready(self.assignment.segment_ticket)?;
             None
         };
         #[cfg(feature = "bench")]
-        if self
-            .profile
+        if profile_guard
             .as_ref()
             .is_some_and(|profile| profile.wal_sync_diagnostics_enabled())
         {
-            self.coordinator
+            self.writer
+                .coordinator
                 .mark_data_write_started(self.assignment.segment_ticket)?;
         }
         let ticket = self.assignment.segment_ticket;
@@ -12296,7 +12301,7 @@ impl WalV8FrameJob<'_> {
         let reservation = self.reservation.take();
         {
             let (_ticket_resources_timer, mut ticket_resources) = mutex_diagnostics::lock(
-                &self.ticket_resources,
+                &self.writer.ticket_resources,
                 MutexLockKind::V8TicketResourcesProducer,
             );
             match ticket_resources.entry(ticket) {
@@ -12305,14 +12310,14 @@ impl WalV8FrameJob<'_> {
                     if entry.guard.is_some() {
                         drop(ticket_resources);
                         drop(_ticket_resources_timer);
-                        self.coordinator.poison();
+                        self.writer.coordinator.poison();
                         anyhow::bail!("v8 Parallel ticket already owns a producer guard");
                     }
                     if reservation.is_some() {
                         if entry.reservation.is_some() {
                             drop(ticket_resources);
                             drop(_ticket_resources_timer);
-                            self.coordinator.poison();
+                            self.writer.coordinator.poison();
                             anyhow::bail!("v8 Parallel ticket already owns a resource reservation");
                         }
                         entry.reservation = reservation;
@@ -12327,7 +12332,7 @@ impl WalV8FrameJob<'_> {
                 }
             }
         }
-        let write_result = self.io.publish_data_with_expected_range(
+        let write_result = self.writer.io.publish_data_with_expected_range(
             ticket,
             self.assignment.first_data_offset,
             data_buffer,
@@ -12336,7 +12341,7 @@ impl WalV8FrameJob<'_> {
             Some((self.assignment.first_data_offset, self.expected_frame_bytes)),
         );
         if let Err(error) = write_result {
-            self.coordinator.poison();
+            self.writer.coordinator.poison();
             return Err(error).context("submit v8 Parallel DATA frames");
         }
 
@@ -14159,7 +14164,7 @@ impl WalV8ParallelWriter {
     /// encoding or I/O. The caller can release the MVCC sequencer before
     /// finishing this job, allowing later tickets to be admitted concurrently.
     pub(crate) fn admit_prepared_batch<'a>(
-        &self,
+        &'a self,
         prepared: WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -14168,7 +14173,7 @@ impl WalV8ParallelWriter {
     }
 
     pub(crate) fn admit_prepared_batch_with_guard<'a>(
-        &self,
+        &'a self,
         prepared: WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -14254,7 +14259,7 @@ impl WalV8ParallelWriter {
     /// Admit a Point scratch object using ordered quota reservation and then
     /// consume its optional speculative DATA buffer.
     pub(crate) fn admit_prepared_point_batch<'a>(
-        &self,
+        &'a self,
         scratch: WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -14263,7 +14268,7 @@ impl WalV8ParallelWriter {
     }
 
     pub(crate) fn admit_prepared_point_batch_with_guard<'a>(
-        &self,
+        &'a self,
         scratch: WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -14273,7 +14278,7 @@ impl WalV8ParallelWriter {
     }
 
     fn admit_prepared_point_batch_inner<'a>(
-        &self,
+        &'a self,
         scratch: WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -14343,7 +14348,7 @@ impl WalV8ParallelWriter {
     }
 
     fn admit_prepared_batch_inner<'a, F>(
-        &self,
+        &'a self,
         prepared: WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -14411,7 +14416,7 @@ impl WalV8ParallelWriter {
 
     #[expect(clippy::too_many_arguments)]
     fn admit_prepared_batch_with_resources<'a, F>(
-        &self,
+        &'a self,
         prepared: WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -14483,13 +14488,9 @@ impl WalV8ParallelWriter {
             assignment,
             expected_frame_bytes,
             execution_mode,
-            coordinator: self.coordinator.clone(),
-            ticket_resources: Arc::clone(&self.ticket_resources),
-            io: Arc::clone(&self.io),
+            writer: self,
             data_buffer: Some(resources.data_buffer),
             reservation,
-            #[cfg(feature = "bench")]
-            profile: self.profile.load_full(),
         };
         #[cfg(feature = "bench")]
         frame_job_timer.finish();
@@ -29838,12 +29839,12 @@ mod tests {
             let after_admit = owner.image_owner().snapshot();
 
             let pin = {
-                let resources = writer.ticket_resources.lock();
+                let mut resources = writer.ticket_resources.lock();
                 resources
-                    .get(&t2)
+                    .get_mut(&t2)
                     .expect("t2 entry")
                     .reservation
-                    .as_ref()
+                    .as_mut()
                     .expect("t2 reservation")
                     .pin_buffer()
             };

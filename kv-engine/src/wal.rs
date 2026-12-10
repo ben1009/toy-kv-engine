@@ -3338,7 +3338,7 @@ impl Wal {
 
     #[allow(dead_code)]
     pub(crate) fn admit_v8_prepared_parallel_batch<'a>(
-        &self,
+        &'a self,
         prepared: v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -3348,7 +3348,7 @@ impl Wal {
 
     #[allow(dead_code)]
     pub(crate) fn admit_v8_prepared_parallel_batch_with_guard<'a>(
-        &self,
+        &'a self,
         prepared: v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -3358,7 +3358,7 @@ impl Wal {
     }
 
     fn admit_v8_prepared_parallel_batch_inner<'a>(
-        &self,
+        &'a self,
         prepared: v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -3468,7 +3468,7 @@ impl Wal {
 
     #[allow(dead_code)]
     pub(crate) fn admit_v8_prepared_parallel_point_batch<'a>(
-        &self,
+        &'a self,
         scratch: v8::leader::WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -3477,7 +3477,7 @@ impl Wal {
     }
 
     pub(crate) fn admit_v8_prepared_parallel_point_batch_with_guard<'a>(
-        &self,
+        &'a self,
         scratch: v8::leader::WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -3487,7 +3487,7 @@ impl Wal {
     }
 
     fn admit_v8_prepared_parallel_point_batch_inner<'a>(
-        &self,
+        &'a self,
         scratch: v8::leader::WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
