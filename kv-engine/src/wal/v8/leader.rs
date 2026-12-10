@@ -2884,6 +2884,8 @@ struct WalV8ExtentPreallocator {
     quiesce_hook_for_test: WalV8LookaheadWorkerHook,
     #[cfg(test)]
     before_detached_slack_release_hook: WalV8LookaheadWorkerHook,
+    #[cfg(test)]
+    before_wait_detached_release_hook: WalV8LookaheadWorkerHook,
 }
 
 impl WalV8ExtentPreallocator {
@@ -3157,6 +3159,8 @@ impl WalV8ExtentPreallocator {
             quiesce_hook_for_test: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             before_detached_slack_release_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_wait_detached_release_hook: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -3166,6 +3170,14 @@ impl WalV8ExtentPreallocator {
         hook: Option<Arc<dyn Fn() + Send + Sync>>,
     ) {
         *self.before_detached_slack_release_hook.lock() = hook;
+    }
+
+    #[cfg(test)]
+    fn set_before_wait_detached_release_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self.before_wait_detached_release_hook.lock() = hook;
     }
 
     #[cfg(test)]
@@ -3714,7 +3726,13 @@ impl WalV8ExtentPreallocator {
             .load(std::sync::atomic::Ordering::Acquire)
             > 0
         {
-            waited_for_detached = true;
+            if !waited_for_detached {
+                waited_for_detached = true;
+                #[cfg(test)]
+                if let Some(hook) = self.before_wait_detached_release_hook.lock().take() {
+                    hook();
+                }
+            }
             thread::yield_now();
         }
 
@@ -16999,19 +17017,21 @@ mod tests {
         // Thread B simulates quota pressure: `flush_pending_slack_releases()`
         // waits for Thread A's in-flight detached release, then retries without
         // falling back to `discard_speculative_tail`.
+        let (b_waiting_tx, b_waiting_rx) = std::sync::mpsc::channel();
+        preallocator.set_before_wait_detached_release_hook_for_test(Some(Arc::new(move || {
+            let _ = b_waiting_tx.send(());
+        })));
         let preallocator_b = Arc::clone(&preallocator);
         let owner_b = Arc::clone(&owner);
-        let (b_started_tx, b_started_rx) = std::sync::mpsc::channel();
         let thread_b = std::thread::spawn(move || -> Result<(bool, u64)> {
-            let _ = b_started_tx.send(());
             let waited = preallocator_b.flush_pending_slack_releases()?;
             let retried_id =
                 owner_b.reserve_extent_slack(WAL_V8_EXTENT_SLACK_RELEASE_BATCH_BYTES)?;
             Ok((waited, retried_id))
         });
-        b_started_rx
+        b_waiting_rx
             .recv_timeout(TIMEOUT)
-            .expect("Thread B did not start");
+            .expect("Thread B did not observe in-flight detached release");
 
         // Unblock Thread A so its detached release completes and wakes Thread B.
         release_tx.send(()).expect("unblock Thread A");
