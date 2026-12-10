@@ -2874,6 +2874,7 @@ struct WalV8ExtentPreallocator {
     state: Arc<Mutex<WalV8ExtentPreallocationState>>,
     prepared_end_atomic: Arc<std::sync::atomic::AtomicU64>,
     failed_atomic: Arc<std::sync::atomic::AtomicBool>,
+    in_flight_detached_slack_releases: std::sync::atomic::AtomicUsize,
     prepared: Arc<Condvar>,
     preparation_lock: Arc<Mutex<()>>,
     worker_handle: WalV8ExtentWorkerHandle<()>,
@@ -3144,6 +3145,7 @@ impl WalV8ExtentPreallocator {
             state,
             prepared_end_atomic,
             failed_atomic,
+            in_flight_detached_slack_releases: std::sync::atomic::AtomicUsize::new(0),
             prepared,
             preparation_lock,
             worker_handle: WalV8ExtentWorkerHandle::new(request_sender, worker),
@@ -3335,6 +3337,8 @@ impl WalV8ExtentPreallocator {
         if required_end <= state.prepared_end {
             let pending =
                 self.consume_source_credit_collect_locked(&mut state, start, required_end)?;
+            let _detached_guard = (!pending.is_empty())
+                .then(|| CreditTransferGuard::enter(&self.in_flight_detached_slack_releases));
             drop(state);
             if let Some(owner) = &self.reservation_owner {
                 for (reservation_id, bytes) in pending {
@@ -3601,10 +3605,13 @@ impl WalV8ExtentPreallocator {
         let Some(owner) = &self.reservation_owner else {
             return Ok(());
         };
-        let to_release = {
+        let (to_release, _detached_guard) = {
             let (_extent_state_timer, mut state) =
                 mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
-            self.consume_source_credit_collect_locked(&mut state, start, end)?
+            let to_release = self.consume_source_credit_collect_locked(&mut state, start, end)?;
+            let guard = (!to_release.is_empty())
+                .then(|| CreditTransferGuard::enter(&self.in_flight_detached_slack_releases));
+            (to_release, guard)
         };
         for (reservation_id, released_bytes) in to_release {
             owner.release_extent_slack(reservation_id, released_bytes)?;
@@ -3660,7 +3667,7 @@ impl WalV8ExtentPreallocator {
             return Ok(false);
         };
         let mut to_release = smallvec::SmallVec::<[(u64, u64); 4]>::new();
-        {
+        let local_guard = {
             let (_extent_state_timer, mut state) =
                 mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
             for window in &mut state.slack {
@@ -3674,13 +3681,26 @@ impl WalV8ExtentPreallocator {
                     to_release.push((window.reservation_id, flush_bytes));
                 }
             }
-        }
+            (!to_release.is_empty())
+                .then(|| CreditTransferGuard::enter(&self.in_flight_detached_slack_releases))
+        };
         let flushed_any = !to_release.is_empty();
         for (reservation_id, bytes) in to_release {
             owner.release_extent_slack(reservation_id, bytes)?;
         }
+        drop(local_guard);
 
-        Ok(flushed_any)
+        let mut waited_for_detached = false;
+        while self
+            .in_flight_detached_slack_releases
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            waited_for_detached = true;
+            thread::yield_now();
+        }
+
+        Ok(flushed_any || waited_for_detached)
     }
 
     /// Discard unused physical space before retrying quota admission. The
@@ -16896,6 +16916,41 @@ mod tests {
             fixture.owner.image_owner().snapshot().source_spool_bytes,
             FIXED_IMAGE_TEST_BYTES
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn flush_pending_slack_releases_waits_for_in_flight_detached_release() -> Result<()> {
+        const SEGMENT_LIMIT: u64 = 256 * 1024;
+        const WINDOW_BYTES: u64 = FRAME_LEN_U64 * 32; // 128 KiB window
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("detached-wait-v8.wal");
+        let fixture =
+            accounted_extent_preallocator_fixture(&path, SEGMENT_LIMIT, WINDOW_BYTES, false)?;
+        let preallocator = Arc::new(fixture.preallocator);
+        preallocator.ensure_prepared_through(fixture.required_end)?;
+
+        // Simulate an in-flight detached release that has already debited
+        // `ExtentState` and is about to call `owner.release_extent_slack(...)`.
+        let guard = CreditTransferGuard::enter(&preallocator.in_flight_detached_slack_releases);
+        let preallocator_waiter = Arc::clone(&preallocator);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            preallocator_waiter.flush_pending_slack_releases()
+        });
+        entered_rx.recv().expect("waiter thread started");
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!waiter.is_finished());
+
+        drop(guard);
+        let flushed_or_waited = waiter
+            .join()
+            .map_err(|_| anyhow::anyhow!("waiter thread panicked"))??;
+        assert!(flushed_or_waited);
+        assert!(!preallocator.flush_pending_slack_releases()?);
 
         Ok(())
     }
