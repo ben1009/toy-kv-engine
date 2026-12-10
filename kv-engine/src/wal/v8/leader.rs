@@ -14472,12 +14472,12 @@ impl WalV8ParallelWriter {
             }
             None
         };
+        after_admission();
+
         #[cfg(feature = "bench")]
         let frame_job_timer = crate::mem_table::AdmissionSubstageTimer::start(
             crate::mem_table::AdmissionSubstage::FrameJobConstruct,
         );
-        after_admission();
-
         let job = WalV8FrameJob {
             admitted: Some(admitted),
             assignment,
@@ -17399,7 +17399,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("extent-policy-fast-path.wal");
         let fixture = point_only_extent_preallocator_fixture(&path, SEGMENT_LIMIT, WINDOW_BYTES)?;
-        let preallocator = &fixture.preallocator;
+        let preallocator = Arc::new(fixture.preallocator);
         let window0 = fixture.start_offset;
         let window1 = fixture.window_end;
 
@@ -17416,16 +17416,25 @@ mod tests {
             window0
         );
 
-        // Hold `state` across the second registration in `window0` to prove the
-        // atomic fast path returns without acquiring `ExtentState`.
+        // Hold `state` on the main thread while another thread registers a second
+        // frame in `window0`; wait with a timeout and always drop `state_guard`
+        // so any regression fails cleanly instead of deadlocking.
         let state_guard = preallocator.state.lock();
-        preallocator.register_data_range(
-            window0 + FRAME_LEN_U64,
-            window0 + FRAME_LEN_U64 * 2,
-            WalV8WriteClass::Point,
-            FRAME_LEN_U64,
-        )?;
+        let (tx, rx) = mpsc::channel();
+        let worker_preallocator = Arc::clone(&preallocator);
+        let worker = thread::spawn(move || {
+            let result = worker_preallocator.register_data_range(
+                window0 + FRAME_LEN_U64,
+                window0 + FRAME_LEN_U64 * 2,
+                WalV8WriteClass::Point,
+                FRAME_LEN_U64,
+            );
+            let _ = tx.send(result);
+        });
+        let fast_path_result = rx.recv_timeout(Duration::from_secs(2));
         drop(state_guard);
+        worker.join().expect("fast-path test thread panicked");
+        fast_path_result.context("fast-path registration timed out waiting on ExtentState")??;
 
         preallocator.register_data_range(
             window1,
@@ -17543,30 +17552,88 @@ mod tests {
             u64::MAX
         );
 
-        // 4. `discard_speculative_tail` invalidates a cached `last_lookahead_extent_start`.
-        let window3 = window2 + WINDOW_BYTES;
-        preallocator.register_data_range(
-            window3,
-            window3 + FRAME_LEN_U64,
+        // 4. `discard_speculative_tail` with non-empty slack truncates extent
+        // policies, invalidates `last_lookahead_extent_start`, and allows
+        // clean re-registration of the truncated extent.
+        let discard_directory = tempfile::tempdir()?;
+        let discard_path = discard_directory
+            .path()
+            .join("extent-policy-fast-path-discard.wal");
+        let discard_fixture =
+            point_only_extent_preallocator_fixture(&discard_path, SEGMENT_LIMIT, WINDOW_BYTES)?;
+        let discard_preallocator = &discard_fixture.preallocator;
+        let discard_window0 = discard_fixture.start_offset;
+        let discard_window1 = discard_fixture.window_end;
+        let discard_tail = discard_window0 + FRAME_LEN_U64;
+
+        discard_preallocator.register_data_range(
+            discard_window0,
+            discard_tail,
+            WalV8WriteClass::Point,
+            FRAME_LEN_U64,
+        )?;
+        discard_preallocator.ensure_prepared_through(discard_tail)?;
+        discard_preallocator.quiesce();
+        assert!(!discard_preallocator.state.lock().slack.is_empty());
+
+        discard_preallocator.register_data_range(
+            discard_window1,
+            discard_window1 + FRAME_LEN_U64,
             WalV8WriteClass::Point,
             FRAME_LEN_U64,
         )?;
         assert_eq!(
-            preallocator
+            discard_preallocator
                 .last_lookahead_extent_start
                 .load(std::sync::atomic::Ordering::Acquire),
-            window3
+            discard_window1
         );
-        preallocator.discard_speculative_tail(window3 + FRAME_LEN_U64)?;
         assert_eq!(
-            preallocator
+            discard_preallocator
+                .state
+                .lock()
+                .extent_policies
+                .get(discard_window1),
+            Some(WalV8ExtentPolicy::Lookahead)
+        );
+
+        discard_preallocator.discard_speculative_tail(discard_tail)?;
+        assert_eq!(
+            discard_preallocator
                 .last_lookahead_extent_start
                 .load(std::sync::atomic::Ordering::Acquire),
             u64::MAX
         );
+        {
+            let state = discard_preallocator.state.lock();
+            assert!(state.slack.is_empty());
+            assert_eq!(state.extent_policies.get(discard_window1), None);
+        }
+
+        discard_preallocator.register_data_range(
+            discard_window1,
+            discard_window1 + FRAME_LEN_U64,
+            WalV8WriteClass::Point,
+            FRAME_LEN_U64,
+        )?;
+        assert_eq!(
+            discard_preallocator
+                .state
+                .lock()
+                .extent_policies
+                .get(discard_window1),
+            Some(WalV8ExtentPolicy::Lookahead)
+        );
+        assert_eq!(
+            discard_preallocator
+                .last_lookahead_extent_start
+                .load(std::sync::atomic::Ordering::Acquire),
+            discard_window1
+        );
 
         // 5. Lookahead failure (`failed_atomic = true`) bypasses the fast path
         // even if `last_lookahead_extent_start` matches and returns `Err`.
+        let window3 = window2 + WINDOW_BYTES;
         preallocator
             .last_lookahead_extent_start
             .store(window3, std::sync::atomic::Ordering::Release);
