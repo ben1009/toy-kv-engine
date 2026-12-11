@@ -92,7 +92,24 @@ Head commit: `29cb2e7f4b84be8db67d0dc6cfd1d85f0850c18e`
 | `v7-w16-point` | 48,594.1/s | 48,218.8/s | `+0.24%` (3/5) | 52.66 µs | 53.36 µs | `+1.29%` (0/5) | `-1.00%` |
 | `v7-batch16` | 255,901.2/s | 255,945.8/s | `+0.03%` (4/5) | 8.13 µs | 8.23 µs | `+1.49%` (0/5) | `+0.00%` |
 
-## 4. Conclusions
+## 4. `final-reg-60` Final V7/V8 Regression (Converged Head `a2c7b0eb` vs Base `d29601a2`, Separate Ephemeral Host)
+
+- **Environment**: Separate `c4-standard-16-lssd` (`us-central1-a`), `Intel(R) Xeon(R) 6985P-C CPU @ 2.30GHz`, kernel `7.0.0-1021-gcp`, 2× 375 GiB NVMe RAID0 `/dev/md0` (`ext4`, `rw,relatime,discard,stripe=256`, 512 KiB chunks).
+- **Verification**: `qual` (`2/2` passed: `qual-w16` `50,952.3/s`, `qual-w32` `69,817.3/s`), `final-reg-60` (`60/60` passed, Diagnostics OFF, 5 counterbalanced reps), archive SHA-256 `8547989fa46705fd855288587eec43d5542ff9d66900ecce6b3139153bfb8a92` verified locally; temporary VM, firewall rule, VPC, and subnet destroyed and verified absent.
+
+| Workload | Base TP | Head TP | Paired TP (Wins) | Base CPU/put | Head CPU/put | Paired CPU/put (Wins) | Paired P95 (Wins) | Paired P99 (Wins) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v7-w16-point` | 46,250.2/s | 47,101.9/s | **`+1.84%` (4/5)** | 52.86 µs | 53.48 µs | `+0.48%` (2/5) | **`-3.02%` (4/5)** | **`-5.83%` (5/5)** |
+| `v7-batch16` | 256,555.2/s | 256,612.5/s | `+0.03%` (3/5) | 8.09 µs | 8.07 µs | **`-0.47%` (3/5)** | — | — |
+| `w8-point-segment` | 33,995.1/s | 34,520.2/s | `+0.19%` (3/5) | 45.66 µs | 44.93 µs | **`-1.79%` (4/5)** | **`-3.38%` (4/5)** | **`-2.55%` (4/5)** |
+| `w32-point-segment` | 68,105.3/s | 68,918.7/s | **`+1.22%` (5/5)** | 69.27 µs | 69.24 µs | `-0.02%` (3/5) | `+0.57%` (2/5) | **`-1.83%` (4/5)** |
+| `w32-point-short` | 70,472.4/s | 70,182.6/s | `-0.30%` (2/5) | 60.84 µs | 60.71 µs | `-0.20%` (3/5) | `-0.78%` (4/5) | **`-3.84%` (4/5)** |
+| `w16-batch16-segment` | 396,009.8/s | 400,548.2/s | `+0.68%` (4/5) | 7.60 µs | 7.68 µs | `+1.00%` (1/5) | `-0.72%` (3/5) | `+63.07%` (0/5) |
+
+- **V7 CPU/put regression resolved**: With Lazy `WalV7BatchOperationHandle` reverted, `v7-batch16` CPU/put improved to `-0.47%` (`3/5` wins, vs `+1.49%` `0/5` in `v7-reg-20`) and `v7-w16-point` CPU/put settled to `+0.48%` (`2/5` wins, vs `+1.29%` `0/5`) alongside `+1.84%` throughput (`4/5`) and `-5.83%` P99 (`5/5`).
+- **`w16-batch16-segment` P99 note**: Throughput (`+0.68%`, `4/5`) and P95 (`-0.72%`, `3/5`) improved slightly, while P99 increased across all 5 reps (`1.054 → 1.616 ms` median, `+63.07%`, `0/5`).
+
+## 5. Conclusions
 
 1. **Borrowed `WalV8FrameJob` (`Arm C`) is the clearest win**: Eliminating the four `Arc` clones during frame job construction reduced `admit_frame_job_construct` CPU by `35.5%` on `w16-point-short` (`0.484 → 0.312 µs` in Full, `0.300 µs` in `Arm C`) and `33.8%` on `w32-point-short` (`0.512 → 0.339 µs` in Full, `0.333 µs` in `Arm C`), delivering `-1.46%` CPU/put (`5/5`) on `w16-point-short` and `+1.57%` throughput (`5/5`) with `-2.88%` P99 (`5/5`) on `w32-point-short`.
 2. **Full E4 (`Arm D`) adds modest V8 gains**: On `w32-point-short`, `Arm D` achieves `+1.67%` throughput (`5/5`), `-0.52%` CPU/put (`5/5`), `-3.22%` P95, and `-1.31%` P99 (`4/5`). On `w16-point-short`, `Arm D` achieves `+0.22%` throughput (`4/5`) and `-1.22%` CPU/put (`4/5`).
