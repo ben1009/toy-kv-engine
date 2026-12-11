@@ -1,6 +1,6 @@
 # RFC 034 — V8 Worker-Owned Durability State
 
-Status: Proposed
+Status: Closed (RFC 034 implementation and evaluation complete; Native Async production-default qualification remains open)
 
 ## Motivation & Empirical Evidence
 
@@ -249,10 +249,10 @@ Every functional stage (**U4.1b**, **U4.2**, **U4.3**) is gated by a **per-stage
   - `admit_ticket_publish_and_signal`: `0.78 µs`
   - Unattributed inside `admission` (wrapper dispatch, `WalV8ParallelOwner` / `Wal` bookkeeping, `pitr_reserved_end`, `Arc` / allocation overhead): `4.32 µs`
 - **Design rule**: Do **not** implement all four items together, and do **not** repeat #670's lock-shifting pattern (never pre-acquire shared Quota outside `mvcc_sequencer`). Start with targeted attribution of the `4.32 µs` unattributed `admission` slice (plus the `1.95 µs` `hold - setup - admission` slice) before committing to E3/E4. Rank by expected work reduction and validate incrementally one item (or tightly scoped pair) at a time:
-  1. **E1 — Eliminate repeated Extent Policy Registration**: `register_extent_policy` acquires `ExtentState` on every 4 KiB Point put (`admit_register_callback = 0.51–0.61 µs`) even though 255/256 consecutive frames share the same 1 MiB extent. Under first-owner semantics, the first admitted frame in an extent window establishes the extent's policy (`Lookahead` vs `FallocateOnly`). Add an atomic `last_lookahead_extent_start` fast path that caches an extent only after `ExtentState` confirms its recorded policy is `Lookahead`, never overrides `FallocateOnly`, and invalidates on `FallocateOnly`, failure, or tail discard.
-  2. **E2 — Pre-compute Resource Charge outside `mvcc_sequencer` without pre-acquiring Quota**: Compute `WalV7ResourceCharge` / `marker_source_bytes` before acquiring `self.write_lock`, keeping actual quota reservation serialized inside Admission. Explicitly keep `SystemTime::now()` → `RecordedAt` inside `mvcc_sequencer` so commit-order timestamp/clock semantics remain unchanged.
-  3. **E3 — Reduce Reservation Owner / Ledger & Coordinator redundant management**: Eliminate unnecessary mutex/condvar work inside Admission (`Wal::pitr_reserved_end: Mutex<u64> → AtomicU64`, `CoordinatorInner::changed` guarded by `changed_waiters > 0`, and evaluate collapsing redundant Owner/Ledger lock hops only if E1/E2 measurements justify it).
-  4. **E4 — Reduce Admission memory allocations & `Arc` operations**: Replace `self.inner.profile.load_full()` with borrowed `ArcSwapOption` guards in `admit_and_publish_with`, and audit `Arc::clone` / `DirectBufAllocation` / `WalV8ParallelAdmissionGuard` allocations on the admission path.
+  1. **E1 — Eliminate repeated Extent Policy Registration (PR #678, Merged)**: Added atomic `last_lookahead_extent_start` fast path + admission sub-stage attribution ([E1 report](../docs/wal/benchmarks/rfc-034-u4-6e-e1-extent-policy-48-gcp-20261210.md)).
+  2. **E2 — Pre-compute Resource Charge outside `mvcc_sequencer` (Skipped)**: Skipped at closeout after E1/E3/E4 measurements showed diminishing returns relative to the `9.5 µs` target.
+  3. **E3 — Reduce Reservation Owner / Ledger & Coordinator redundant management (PR #679, Merged)**: Added `changed_waiters`-guarded coordinator wakeup, borrowed `profile.load()`, removed dead V8 `pitr_reserved_end.lock()`, and coalesced durable reservations ([E3 report](../docs/wal/benchmarks/rfc-034-u4-6e-e3-ablation-76-gcp-20261210.md)).
+  4. **E4 — Reduce Admission memory allocations & `Arc` operations (PR #680, Merged)**: Retained borrowed `&'a WalV8ParallelWriter` in `WalV8FrameJob` and power-of-two `round_up`; reverted Lazy `WalV7BatchOperationHandle` after ablation showed a V7 CPU/put trade-off ([E4 report](../docs/wal/benchmarks/rfc-034-u4-6e-e4-ablation-76-gcp-20261210.md)).
 
 ## Correctness Invariants & Testing Strategy
 
@@ -287,3 +287,18 @@ RFC 034 closes after **U4.6e** validation without extending into an open-ended m
 | `CPU/put` | `61.71 µs` | Reduce by `≥ 3%` |
 | `Throughput` | `68,349 puts/s` | Increase by `≥ 5%` |
 | `Correctness` | All CI green | Maintain all CI green (unit, integration, sanitizers, rolling, coverage, typos) + no V7/Batch regression |
+
+## Closeout Evaluation & Final Decision (2026-12-11)
+
+RFC 034 is **closed as an implementation and evaluation stage**, not as completion of the Native Async production-default goal, following the **194-run same-host GCP closeout matrix** ([closeout report](../docs/wal/benchmarks/rfc-034-closeout-194-gcp-20261211.md)):
+
+- **U4.6e Acceptance (`Point32 Short`, `final_head` `43922429` vs `u46d_head` `9e534230`)**:
+  - Throughput: **`+6.20%` (`5/5` wins)** (`68,104.3 → 72,622.7 puts/s`) — **Met** (`≥ +5%`).
+  - CPU/put: **`-2.43%` (`5/5` wins)** (`61.01 → 59.82 µs`) — **Missed** (`≥ -3%`).
+  - `Sequencer Hold CPU` (`diag-s64`, reported same attribution probes; exact E1-disabled build recipe not yet documented, so attribution is directional): `13.023 → 12.063 µs` (`-7.38%`), `sequencer_wait_wall` `116.787 → 85.535 µs` (`-26.76%`) — **Missed** (`≤ 9.5 µs`).
+  - `Batch16` / `Batch64` non-regression & CI: **Met**.
+- **RFC 034 Stretch Goals**: Missed on `Point1` (`6,405.8/s` Short / `6,890.0/s` Segment vs `8,000/s`), `Point16` (`53,926.2/s` / `56,462.2/s` vs `65,000/s`), `Point32` (`72,028.2/s` / `72,224.0/s` vs `80,000/s`), and `Async C16` (`54,628.6/s` / `60,638.0/s` vs `65,000/s`).
+- **Interim Default Strategy Decision**:
+  - **`V8 Segment` remains the interim production default**: It leads `V8 Short` on throughput and paired P99 across `Point1`, `Point8`, `Point16`, and `Mixed`, and on throughput across `Async C16–C128`; Short has lower paired P99 at Async C32/C64. Point32 throughput is effectively tied (`-0.05%` for Short). Segment improves V7 Point1–32 throughput (`+4.9%` to `+16.2%`) and Batch16 (`+56.1%` TP, `-41.3%` P99), but V7 retains its Point1 tail-latency advantage.
+  - **Native Async remains the intended production default after qualification.** Short remains bench-only experimental at this stage. It delivers strong CPU/put savings (`-9.75%` to `-16.70%` vs `V8 Segment` on Point/Mixed) and `Batch16` gains (`+7.33%` TP, `-24.73%` P99), but must close the low/mid-concurrency throughput and tail-latency gaps before default promotion.
+- **Next-Step Boundary**: End RFC 034 micro-optimization work, not Native Async development. The proposed RFC 035 should first diagnose the Native Async-specific durability pipeline gap against Segment, then evaluate measured opportunities in linked FRONTIER/Fsync submission, next-cycle preparation and worker blocking without changing durability guarantees. Keep unified worker-local io_uring; Hybrid and synchronous fdatasync are not the target. MVCC Sequencer / Admission architecture remains a separate shared bottleneck to address if justified, not a prerequisite to targeted pipeline diagnosis. The follow-up must define default-switch throughput, CPU, tail-latency and correctness gates; see the proposed criteria in the closeout report. Do not retire Segment until promotion and operational validation succeed.
