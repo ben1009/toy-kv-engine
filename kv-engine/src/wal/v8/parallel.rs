@@ -1060,6 +1060,8 @@ pub(crate) struct WalV8DurabilityPublishMetrics {
     pub(crate) publish_cpu_ns: u64,
     pub(crate) notify_all_wall_ns: u64,
     pub(crate) followers_waiting: u64,
+    #[cfg(feature = "bench")]
+    pub(crate) durable_published_at: Option<Instant>,
 }
 
 struct TicketState {
@@ -3422,7 +3424,7 @@ impl WalV8ParallelCoordinator {
         self.publish_durable_frontier_with_validated_prefix_metrics(reservation, prefix, true)
     }
 
-    fn publish_durable_frontier_with_validated_prefix_metrics(
+    pub(crate) fn publish_durable_frontier_with_validated_prefix_metrics(
         &self,
         reservation: WalV8FrontierReservation,
         prefix: super::worker_durability::ValidatedReadyPrefix,
@@ -3555,7 +3557,7 @@ impl WalV8ParallelCoordinator {
         )
     }
 
-    fn publish_durable_frontier_with_metrics(
+    pub(crate) fn publish_durable_frontier_with_metrics(
         &self,
         reservation: WalV8FrontierReservation,
         sample: bool,
@@ -3782,11 +3784,11 @@ impl WalV8ParallelCoordinator {
             alloc.last_frontier_ticket_end = reservation.preceding_ticket_end;
             alloc.pending_frontier = None;
         }
+        #[cfg(feature = "bench")]
+        let durable_published_at = Instant::now();
         self.inner
             .durable_ticket_end_atomic
             .store(reservation.ticket_end, Ordering::Release);
-        #[cfg(feature = "bench")]
-        let durable_published_at = Instant::now();
         #[cfg(feature = "bench")]
         if let Some(profile) = self.inner.profile.load_full() {
             profile.record_commit_order_frontier_published(
@@ -3998,6 +4000,7 @@ impl WalV8ParallelCoordinator {
                     .unwrap_or_default(),
                 notify_all_wall_ns,
                 followers_waiting,
+                durable_published_at: Some(durable_published_at),
             };
 
             Ok(metrics)
