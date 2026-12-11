@@ -45,7 +45,7 @@ This report records the verified 40-run GCP diagnostic study for [RFC 035](../..
 | `AsyncC16` | `v8_segment` | 24.49 | 1.01 | 126.57 | 153.98 | 438.40 |
 | `AsyncC16` | `v8_short` | 41.12 | 24.17 | 149.38 | 201.54 | 589.26 |
 
-Even in `Point1` (single-writer, zero concurrency, zero overlap), `v8_short` `t5_to_t6` P50 is `28.81 µs` vs `0.77 µs` on `v8_segment` (`37.4×`), and mean is `32.47 µs` vs `6.30 µs` (`+26.17 µs`). This directly accounts for the `Point1` throughput gap (`-8.05%`, `144 µs` vs `133 µs` P50) and confirms the `~22–28 µs` median `io_uring` `FSYNC` Submit→CQE overhead is intrinsic to the per-cycle `io_uring` Fsync path rather than contention.
+Even in `Point1` (single-writer, zero concurrency, zero overlap), `v8_short` `t5_to_t6` P50 is `28.81 µs` vs `0.77 µs` on `v8_segment` (`37.4×`), and mean is `32.47 µs` vs `6.30 µs` (`+26.17 µs`). Because `v8_short` is faster in non-Fsync stages (notably `t0_first_to_t1_observed` at `0.18 µs` vs `12.47 µs` median), those savings offset roughly half of the `+26.17 µs` mean Fsync gap, leaving an inverse-throughput per-op latency gap of `~12.65 µs` (`156.97 µs` vs `144.32 µs`, `-8.05%` throughput). This confirms the `~22–28 µs` median `io_uring` `FSYNC` Submit→CQE overhead is intrinsic to the per-cycle `io_uring` Fsync path rather than contention.
 
 ## Deep-Dive 2: Tickets per Durability Cycle & Group Sizes (5-Rep Medians)
 
@@ -59,6 +59,8 @@ Even in `Point1` (single-writer, zero concurrency, zero overlap), `v8_short` `t5
 | `Point16` | `v8_short` | 14,583 | 6.86 | 732 | `85,428 / 3,364 / 1,372 / 511` |
 | `AsyncC16` | `v8_segment` | 11,689 | 8.56 | 243 | `85,173 / 3,844 / 1,463 / 380` |
 | `AsyncC16` | `v8_short` | 13,629 | 7.34 | 291 | `86,887 / 3,266 / 1,145 / 440` |
+
+Higher per-cycle Fsync cost on `v8_short` compounds with more durability cycles (`+81.5%` on `Point8`, `+24.8%` on `Point16`, `+16.6%` on `AsyncC16`), raising estimated amortized Fsync wall time per ticket (`mean t5_to_t6 / tickets_per_cycle`) to `32.47` vs `6.30 µs` (`Point1`), `9.52` vs `2.72 µs` (`Point8`), `5.38` vs `2.98 µs` (`Point16`), and `5.60` vs `2.86 µs` (`AsyncC16`).
 
 ## Deep-Dive 3: `T0–T8` Stage Breakdown (`p50 / p95 / p99 / max` in µs, 5-Rep Medians)
 
@@ -104,7 +106,7 @@ Even in `Point1` (single-writer, zero concurrency, zero overlap), `v8_short` `t5
 | `t7_to_t8` | 31.24 / 71.64 / 95.76 / 360.44 | 41.39 / 74.52 / 97.60 / 320.20 | 32.46 / 63.41 / 87.02 / 240.75 | 33.76 / 57.49 / 70.28 / 166.53 |
 | `prev_t7_to_t3` | 63.30 / 207.79 / 283.08 / 792.49 | 21.11 / 97.97 / 319.74 / 624.97 | 44.11 / 212.61 / 285.22 / 605.29 | 22.51 / 111.65 / 333.12 / 599.89 |
 
-## Deep-Dive 4: Extent Preparation & Slowest-Request Correlation (Pooled Across 5 Reps)
+## Deep-Dive 4: Extent Preparation & Sampled Slowest WAL Waits (Pooled Across 5 Reps, Capped at 50/Run)
 
 | Workload | Driver | Slow Waits (`n`) | With `prev_cycle` | Wait Med / Max (µs) | Cycle Fsync Med (µs) | Prev Cycle Fsync Med (µs) | `prev_wait` Med (µs) | `extent_prepare >= 50 µs` Hit Rate |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -119,7 +121,7 @@ Even in `Point1` (single-writer, zero concurrency, zero overlap), `v8_short` `t5
 
 ## Key Findings for U2 Optimization Prioritization
 
-1. **Per-cycle `io_uring` `FSYNC` overhead (`t5_to_t6`) is the #1 throughput and P50/P99 differentiator**: Even on `Point1` (1 writer, 0 overlap, 0 coalescing), `v8_short` spends `28.81 µs` median (`32.47 µs` mean) in `t5_to_t6` vs `0.77 µs` median (`6.30 µs` mean) on `v8_segment`, accounting for `-8.05%` throughput and `+17.52%` P99. Across `Point8`, `Point16`, and `AsyncC16`, `v8_short` maintains `22.75–28.37 µs` median `t5_to_t6` vs `0.94–1.01 µs` on `v8_segment`.
-2. **Slowest-1% client waits are dominated by Fsync spikes and predecessor-cycle overlap, not `extent_prepare`**: In `Point8`, `Point16`, and `AsyncC16`, `84–94%` of `slowest_recorded_wal_waits` occur behind a predecessor cycle (`prev_wait` median `508–605 µs` on `v8_short`, `332–446 µs` on `v8_segment`) where both the current cycle Fsync (`334–460 µs` median) and predecessor cycle Fsync (`287–462 µs` median) are in the `~300–460 µs` tail. By contrast, `extent_prepare >= 50 µs` appears in only `0.8–1.2%` of slowest waits on `v8_short` (`Point8`, `AsyncC16`) and `10.4%` on `Point16`.
+1. **Per-cycle `io_uring` `FSYNC` overhead (`t5_to_t6`) is the #1 throughput and P50/P99 differentiator**: Even on `Point1` (1 writer, 0 overlap, 0 coalescing), `v8_short` spends `28.81 µs` median (`32.47 µs` mean) in `t5_to_t6` vs `0.77 µs` median (`6.30 µs` mean) on `v8_segment` (`+26.17 µs` mean gap, partially offset by faster non-Fsync stages to yield a `~12.65 µs` inverse-throughput per-op gap and `-8.05%` throughput). Across `Point8`, `Point16`, and `AsyncC16`, `v8_short` maintains `22.75–28.37 µs` median `t5_to_t6` vs `0.94–1.01 µs` on `v8_segment`.
+2. **Sampled slowest recorded WAL waits (capped at 50 per run) are dominated by Fsync spikes and predecessor-cycle overlap, not `extent_prepare`**: In `Point8`, `Point16`, and `AsyncC16`, `84–94%` of sampled `slowest_recorded_wal_waits` record a `prev_cycle`—and while having a `prev_cycle` alone does not prove blocking, the observed `prev_wait` medians (`508–605 µs` on `v8_short`, `332–446 µs` on `v8_segment`) show direct predecessor-cycle wait alongside `~300–460 µs` tail Fsyncs in both current (`334–460 µs` median) and predecessor (`287–462 µs` median) cycles. By contrast, `extent_prepare >= 50 µs` appears in only `0.8–1.2%` of sampled slowest waits on `v8_short` (`Point8`, `AsyncC16`) and `10.4%` on `Point16`.
 3. **Cross-cycle overlap (`prev_cycle_overlap_from_t0`) is larger on `v8_short` at high concurrency**: `v8_short` median `prev_cycle_overlap_from_t0` is `37.27 µs` (`Point16`) / `37.16 µs` (`AsyncC16`) vs `23.19 µs` / `16.98 µs` on `v8_segment`, and `p99` reaches `396.63 µs` / `400.27 µs` vs `297.18 µs` / `222.76 µs`.
 4. **CPU/put advantage of `v8_short` remains clear**: `v8_short` uses `-4.80%` to `-15.38%` less CPU/put than `v8_segment` across all four workloads, confirming the worker-local state machine itself is lighter-weight once Fsync execution and cross-cycle pipeline overlap are addressed.
