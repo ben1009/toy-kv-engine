@@ -13466,11 +13466,15 @@ mod tests {
             ])
             .expect("parse zero client sample cadence"),
         );
+        let zero_sample_error = validate_config(&zero_sample).unwrap_err().to_string();
+        let expected_zero_sample_error = if cfg!(feature = "bench") {
+            "must be greater than zero"
+        } else {
+            "requires a bench build"
+        };
         assert!(
-            validate_config(&zero_sample)
-                .unwrap_err()
-                .to_string()
-                .contains("must be greater than zero")
+            zero_sample_error.contains(expected_zero_sample_error),
+            "{zero_sample_error}"
         );
         assert!(Args::try_parse_from(["write-perf", "--wal-durability-cycle-trace"]).is_err());
     }

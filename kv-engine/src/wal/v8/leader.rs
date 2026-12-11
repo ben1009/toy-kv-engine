@@ -12011,12 +12011,6 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             DurabilityPhase::ExtentPending { .. }
         );
         #[cfg(feature = "bench")]
-        let cycle_trace_enabled = self
-            .progress
-            .profile()
-            .as_ref()
-            .is_some_and(|p| p.wal_v8_durability_cycle_trace_enabled());
-        #[cfg(feature = "bench")]
         let mut selected_t2_at: Option<Instant> = None;
         #[cfg(feature = "bench")]
         let mut retry_events = self
