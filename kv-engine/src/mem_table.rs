@@ -444,6 +444,14 @@ pub struct WriteProfile {
     wal_v8_client_resumes_total_observed: AtomicU64,
     #[cfg(feature = "bench")]
     wal_v8_client_resumes_slow_count: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_v8_fsync_cqe_backlog_samples: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_v8_fsync_cqe_ready_tickets_sum: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_v8_fsync_cqe_inflight_data_sqes_sum: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_v8_fsync_cqe_empty_queue_count: AtomicU64,
 }
 
 /// One logical `fdatasync` call and the WAL progress observed while it ran.
@@ -2640,6 +2648,14 @@ impl WriteProfile {
             .store(0, std::sync::atomic::Ordering::Release);
         self.wal_v8_client_resumes_slow_count
             .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_fsync_cqe_backlog_samples
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_fsync_cqe_ready_tickets_sum
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_fsync_cqe_inflight_data_sqes_sum
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_fsync_cqe_empty_queue_count
+            .store(0, std::sync::atomic::Ordering::Release);
         self.wal_v8_client_resume_sample_every
             .store(client_sample_every, std::sync::atomic::Ordering::Release);
         self.wal_v8_durability_cycle_trace_enabled
@@ -2738,6 +2754,38 @@ impl WriteProfile {
             self.wal_v8_client_resumes_slow_count
                 .load(std::sync::atomic::Ordering::Acquire),
             self.wal_v8_client_resume_sample_every(),
+        )
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_fsync_cqe_backlog(
+        &self,
+        ready_tickets: u64,
+        inflight_data_sqes: u64,
+    ) {
+        self.wal_v8_fsync_cqe_backlog_samples
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.wal_v8_fsync_cqe_ready_tickets_sum
+            .fetch_add(ready_tickets, std::sync::atomic::Ordering::Relaxed);
+        self.wal_v8_fsync_cqe_inflight_data_sqes_sum
+            .fetch_add(inflight_data_sqes, std::sync::atomic::Ordering::Relaxed);
+        if ready_tickets == 0 && inflight_data_sqes == 0 {
+            self.wal_v8_fsync_cqe_empty_queue_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn wal_v8_fsync_cqe_backlog_stats(&self) -> (u64, u64, u64, u64) {
+        (
+            self.wal_v8_fsync_cqe_backlog_samples
+                .load(std::sync::atomic::Ordering::Acquire),
+            self.wal_v8_fsync_cqe_ready_tickets_sum
+                .load(std::sync::atomic::Ordering::Acquire),
+            self.wal_v8_fsync_cqe_inflight_data_sqes_sum
+                .load(std::sync::atomic::Ordering::Acquire),
+            self.wal_v8_fsync_cqe_empty_queue_count
+                .load(std::sync::atomic::Ordering::Acquire),
         )
     }
 

@@ -38,6 +38,14 @@ type TicketTimestampRing = Box<[Option<(u64, std::time::Instant)>]>;
 #[cfg(feature = "bench")]
 type ReadyTimestampRing = Box<[Option<(u64, std::time::Instant, Option<std::time::Instant>)>]>;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct BoundedAdvanceOutcome {
+    pub(crate) folded_tickets: usize,
+    pub(crate) ready_tickets_advanced: usize,
+    pub(crate) budget_exhausted: bool,
+}
+
 /// Worker-owned durability state tracking ordered BLAKE3 digest folding,
 /// `DATA` completion, and the contiguous ready prefix without locking
 /// `CoordinatorState`.
@@ -308,11 +316,35 @@ impl WorkerLocalDurabilityState {
         coordinator: &WalV8ParallelCoordinator,
         #[cfg(feature = "bench")] capture_ready_timestamps: bool,
     ) -> Result<()> {
+        let _ = self.advance_from_coordinator_ring_bounded(
+            coordinator,
+            #[cfg(feature = "bench")]
+            capture_ready_timestamps,
+            #[cfg(not(feature = "bench"))]
+            false,
+            usize::MAX,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn advance_from_coordinator_ring_bounded(
+        &mut self,
+        coordinator: &WalV8ParallelCoordinator,
+        #[cfg(feature = "bench")] capture_ready_timestamps: bool,
+        #[cfg(not(feature = "bench"))] _capture_ready_timestamps: bool,
+        max_steps: usize,
+    ) -> Result<BoundedAdvanceOutcome> {
         ensure!(!self.poisoned, "worker-local durability state is poisoned");
         ensure!(
             coordinator.segment_incarnation() == self.segment_incarnation,
             "worker-local durability state does not match coordinator segment incarnation"
         );
+
+        let mut outcome = BoundedAdvanceOutcome::default();
+        if max_steps == 0 {
+            return Ok(outcome);
+        }
+        let mut steps_used = 0usize;
 
         // 1. Fold contiguous producer digests in strict ticket order.
         loop {
@@ -323,6 +355,10 @@ impl WorkerLocalDurabilityState {
             let Some(digest_ready) = payload.digest_ready else {
                 break;
             };
+            if steps_used >= max_steps {
+                outcome.budget_exhausted = true;
+                return Ok(outcome);
+            }
             ensure!(
                 payload.identity
                     == Some(TicketCellIdentity {
@@ -349,6 +385,8 @@ impl WorkerLocalDurabilityState {
             self.folded_digests.push_back(next_prefix);
             self.folded_prefix_digest = next_prefix;
             self.folded_ticket_end = next_ticket;
+            steps_used += 1;
+            outcome.folded_tickets += 1;
         }
 
         // 2. Advance `ready_ticket_end` across tickets that are folded, `frames_ready`, and
@@ -365,6 +403,10 @@ impl WorkerLocalDurabilityState {
             };
             if !payload.frames_ready {
                 break;
+            }
+            if steps_used >= max_steps {
+                outcome.budget_exhausted = true;
+                return Ok(outcome);
             }
             let assignment = payload
                 .assignment
@@ -415,9 +457,17 @@ impl WorkerLocalDurabilityState {
                 });
                 slots[idx] = Some((ticket, ready_now, payload.producer_inputs_ready_at));
             }
+            steps_used += 1;
+            outcome.ready_tickets_advanced += 1;
         }
 
-        Ok(())
+        Ok(outcome)
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn ready_ticket_count(&self) -> u64 {
+        self.ready_ticket_end
+            .saturating_sub(self.durable_ticket_end)
     }
 
     /// Return the folded prefix digest at an exact ticket boundary `ticket_end`
@@ -1256,6 +1306,83 @@ mod tests {
         coord.poison();
         local.poison();
         drop(e1);
+        Ok(())
+    }
+
+    #[test]
+    fn advance_from_coordinator_ring_bounded_respects_budget_and_preserves_floor() -> Result<()> {
+        let coord = coordinator_cursor(8, 0, test_header(20, 0x93))?;
+        let mut local = new_local(&coord);
+        let mut guards = Vec::new();
+        for seq in 1..=3_u64 {
+            let b = test_batch(seq);
+            let encoded = admit_and_encode(&b, &coord)?;
+            publish_ready_ticket(&coord, &encoded)?;
+            guards.push(encoded);
+        }
+        local.on_data_group_completed(&coord, 0..3)?;
+
+        let zero = local.advance_from_coordinator_ring_bounded(&coord, false, 0)?;
+        assert_eq!(zero, BoundedAdvanceOutcome::default());
+
+        let step1 = local.advance_from_coordinator_ring_bounded(&coord, false, 2)?;
+        assert_eq!(
+            step1,
+            BoundedAdvanceOutcome {
+                folded_tickets: 2,
+                ready_tickets_advanced: 0,
+                budget_exhausted: true,
+            }
+        );
+
+        let step2 = local.advance_from_coordinator_ring_bounded(&coord, false, 2)?;
+        assert_eq!(
+            step2,
+            BoundedAdvanceOutcome {
+                folded_tickets: 1,
+                ready_tickets_advanced: 1,
+                budget_exhausted: true,
+            }
+        );
+
+        let step3 = local.advance_from_coordinator_ring_bounded(&coord, false, 10)?;
+        assert_eq!(
+            step3,
+            BoundedAdvanceOutcome {
+                folded_tickets: 0,
+                ready_tickets_advanced: 2,
+                budget_exhausted: false,
+            }
+        );
+        assert_eq!(local.folded_ticket_end(), 3);
+        assert_eq!(local.ready_ticket_end(), 3);
+
+        // Publish [0, 1) with preceding_ticket_end == 3 and verify tickets 1..3 remain
+        // pre-folded/ready while still obeying the physical boundary floor.
+        let p0 = local
+            .validated_ready_prefix_at(1)
+            .expect("prefix 0..1 ready");
+        let r0 = coord
+            .try_reserve_frontier_with_validated_prefix(p0, |_| Ok(()))?
+            .expect("reserve 0..1");
+        assert_eq!(r0.preceding_ticket_end, 3);
+        coord.publish_durable_frontier_with_validated_prefix(r0, p0)?;
+        local.on_durable_published_with_frontier_floor(
+            p0.ticket_end,
+            r0.preceding_ticket_end,
+            p0.prefix_digest,
+        )?;
+        assert_eq!(local.folded_ticket_end(), 3);
+        assert_eq!(local.ready_ticket_end(), 3);
+        let p1 = local
+            .eligible_ready_prefix()
+            .expect("1..3 covers physical boundary floor 3");
+        assert_eq!(p1.ticket_start, 1);
+        assert_eq!(p1.ticket_end, 3);
+
+        coord.poison();
+        local.poison();
+        drop(guards);
         Ok(())
     }
 }

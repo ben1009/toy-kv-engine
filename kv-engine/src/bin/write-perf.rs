@@ -1861,6 +1861,10 @@ struct WalV8DurabilityCycleTraceSummary {
     prev_t7_to_t3: WalV8DurabilityCycleStageSummary,
     slowest_recorded_wal_waits_sort_by: String,
     slowest_recorded_wal_waits: Vec<WalV8SlowestRequestCorrelation>,
+    fsync_cqe_backlog_samples: u64,
+    ready_tickets_at_fsync_cqe_mean: f64,
+    inflight_data_at_fsync_cqe_mean: f64,
+    empty_queue_on_fsync_cqe_pct: f64,
 }
 
 #[cfg(feature = "bench")]
@@ -2206,6 +2210,10 @@ fn summarize_wal_v8_durability_cycle_trace(
         prev_t7_to_t3: summarize_ns_samples(prev_t7_to_t3),
         slowest_recorded_wal_waits_sort_by: "wal_wait_ns_desc".to_string(),
         slowest_recorded_wal_waits: correlated,
+        fsync_cqe_backlog_samples: 0,
+        ready_tickets_at_fsync_cqe_mean: 0.0,
+        inflight_data_at_fsync_cqe_mean: 0.0,
+        empty_queue_on_fsync_cqe_pct: 0.0,
     }
 }
 
@@ -3411,7 +3419,7 @@ fn wal_pipeline_record(
         let (resumes, dropped_client_resumes) = engine.write_profile_v8_client_resumes();
         let (total_observed_client_waits, slow_client_wait_count, client_sample_every) =
             engine.write_profile_v8_client_resume_stats();
-        summarize_wal_v8_durability_cycle_trace(
+        let mut summary = summarize_wal_v8_durability_cycle_trace(
             cycles,
             dropped_cycles,
             resumes,
@@ -3419,7 +3427,17 @@ fn wal_pipeline_record(
             total_observed_client_waits,
             slow_client_wait_count,
             client_sample_every,
-        )
+        );
+        let (backlog_samples, ready_sum, inflight_sum, empty_count) =
+            engine.write_profile_v8_fsync_cqe_backlog_stats();
+        summary.fsync_cqe_backlog_samples = backlog_samples;
+        if backlog_samples > 0 {
+            summary.ready_tickets_at_fsync_cqe_mean = ready_sum as f64 / backlog_samples as f64;
+            summary.inflight_data_at_fsync_cqe_mean = inflight_sum as f64 / backlog_samples as f64;
+            summary.empty_queue_on_fsync_cqe_pct =
+                (empty_count as f64 * 100.0) / backlog_samples as f64;
+        }
+        summary
     });
     let completion_handoff_timeline =
         completion_timeline_enabled.then(|| WalCompletionHandoffTimelineRunRecord {

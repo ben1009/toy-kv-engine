@@ -10528,6 +10528,13 @@ impl KvEngine {
         self.inner.write_profile.wal_v8_client_resume_stats()
     }
 
+    /// Returns `(samples, ready_tickets_sum, inflight_data_sqes_sum, empty_queue_count)`
+    /// sampled after draining the CQE batch on V8 `FSYNC` completions.
+    #[cfg(feature = "bench")]
+    pub fn write_profile_v8_fsync_cqe_backlog_stats(&self) -> (u64, u64, u64, u64) {
+        self.inner.write_profile.wal_v8_fsync_cqe_backlog_stats()
+    }
+
     /// Snapshot bytes for WAL files currently present in the database directory.
     ///
     /// The state lock serializes this scan with background flush and WAL

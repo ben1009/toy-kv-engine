@@ -1290,6 +1290,16 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
         Ok(DurabilityNextOp::None)
     }
 
+    fn poll_prepare_next_cycle(&mut self, now: Instant) -> Result<bool> {
+        let _ = now;
+        Ok(false)
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_post_cqe_batch_after_fsync(&mut self, inflight_data_sqes: usize) {
+        let _ = inflight_data_sqes;
+    }
+
     fn next_durability_deadline(&self) -> Option<Instant> {
         None
     }
@@ -2572,6 +2582,15 @@ impl<B: WorkerBuffer> WorkerCore<B> {
 
     fn outstanding_sqe_count(&self) -> usize {
         self.outstanding_sqes
+    }
+
+    #[cfg(feature = "bench")]
+    fn inflight_data_sqe_count(&self) -> usize {
+        let active_durability_sqe =
+            usize::from(self.durability_op.as_ref().is_some_and(|op| {
+                matches!(op.state, WriteState::Submitted | WriteState::Ambiguous)
+            }));
+        self.outstanding_sqes.saturating_sub(active_durability_sqe)
     }
 
     fn inflight_group_count(&self) -> usize {
@@ -4069,18 +4088,28 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
             completion_count
         };
 
-        if let Some(handler) = durability_handler.as_deref_mut()
-            && !core.has_active_durability_op()
+        #[cfg(feature = "bench")]
+        if completion_count > 0
+            && let Some(handler) = durability_handler.as_deref_mut()
         {
-            let next_op = handler.poll_durability(Instant::now())?;
-            let op_id = next_op.identity();
-            if let Err(error) = core.apply_durability_next_op(next_op) {
-                if let Some((kind, token)) = op_id {
-                    handler.on_durability_enqueue_failed(kind, token);
+            handler.on_post_cqe_batch_after_fsync(core.inflight_data_sqe_count());
+        }
+
+        let mut prepare_has_more_work = false;
+        if let Some(handler) = durability_handler.as_deref_mut() {
+            if core.has_active_durability_op() {
+                prepare_has_more_work = handler.poll_prepare_next_cycle(Instant::now())?;
+            } else {
+                let next_op = handler.poll_durability(Instant::now())?;
+                let op_id = next_op.identity();
+                if let Err(error) = core.apply_durability_next_op(next_op) {
+                    if let Some((kind, token)) = op_id {
+                        handler.on_durability_enqueue_failed(kind, token);
+                    }
+                    return Err(anyhow!(
+                        "failed to enqueue scheduled WAL durability SQE: {error:?}"
+                    ));
                 }
-                return Err(anyhow!(
-                    "failed to enqueue scheduled WAL durability SQE: {error:?}"
-                ));
             }
         }
 
@@ -4185,6 +4214,7 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
         if completion_count == 0
             && ring_staged.is_empty()
             && !core.has_ready_durability_op()
+            && !prepare_has_more_work
             && (core.outstanding_sqe_count() > 0 || durability_deadline.is_some())
         {
             // Wake on either a later group, a CQE, or the next durability deadline.
