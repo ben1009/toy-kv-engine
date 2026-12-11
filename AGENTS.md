@@ -332,6 +332,10 @@ retains Worker as the default V8 DATA backend and Adaptive as opt-in in
 builds with the `bench` feature.
 [RFC 031](rfcs/031-v8-parallel-point-tail-latency.md) closed with the Point
 tail-latency targets unmet.
+[RFC 034](rfcs/034-v8-worker-owned-durability-state.md) closed with `V8 Segment`
+retained as the interim production default and `V8 Native Async Short` retained
+as a `bench`-only experimental mode; [RFC 035](rfcs/035-native-async-durability-pipeline-and-default.md)
+tracks Native Async durability-pipeline optimization and default promotion.
 V7/V8 embed DATA/FRONTIER frames with one WAL sync per durability advance.
 V8 uses RFC 026's encode-time BLAKE3 entry digest and fixed-size ordered link.
 Active recovery validates prefixes above hard manifest anchors before fallback
