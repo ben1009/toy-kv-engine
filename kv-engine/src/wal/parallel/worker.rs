@@ -2981,15 +2981,71 @@ impl<B: WorkerBuffer> Clone for IoWorkerClient<B> {
 
 #[cfg(all(feature = "bench", target_os = "linux"))]
 fn configure_bench_io_worker_affinity() -> Result<Option<(String, libc::cpu_set_t)>> {
+    const IO_WORKER_CPU_ENV: &str = "TOYKV_BENCH_IO_WORKER_CPU";
     const IOWQ_AFFINITY_ENV: &str = "TOYKV_BENCH_IOWQ_AFFINITY";
 
-    let Ok(iowq_affinity) = std::env::var(IOWQ_AFFINITY_ENV) else {
-        return Ok(None);
-    };
+    let worker_cpu = std::env::var(IO_WORKER_CPU_ENV).ok();
+    let iowq_affinity = std::env::var(IOWQ_AFFINITY_ENV).ok();
+    configure_bench_io_worker_affinity_from_values(worker_cpu.as_deref(), iowq_affinity.as_deref())
+}
 
+#[cfg(all(feature = "bench", target_os = "linux"))]
+fn configure_bench_io_worker_affinity_from_values(
+    worker_cpu: Option<&str>,
+    iowq_affinity: Option<&str>,
+) -> Result<Option<(String, libc::cpu_set_t)>> {
+    const IO_WORKER_CPU_ENV: &str = "TOYKV_BENCH_IO_WORKER_CPU";
+
+    if worker_cpu.is_none() && iowq_affinity.is_none() {
+        return Ok(None);
+    }
+
+    // Capture the unrestricted thread affinity before pinning the WAL worker
+    // so `io-wq` can still be registered against the original CPU mask.
     let inherited_mask = current_cpu_affinity()?;
 
-    Ok(Some((iowq_affinity, inherited_mask)))
+    if let Some(worker_cpu_raw) = worker_cpu {
+        let cpu = worker_cpu_raw
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("invalid CPU in {IO_WORKER_CPU_ENV}={worker_cpu_raw:?}"))?;
+        ensure!(
+            cpu < libc::CPU_SETSIZE as usize,
+            "{IO_WORKER_CPU_ENV} contains a CPU ID outside cpu_set_t"
+        );
+        // SAFETY: `cpu` was bounds-checked against `CPU_SETSIZE` and `inherited_mask` is
+        // initialized.
+        let allowed = unsafe { libc::CPU_ISSET(cpu, &inherited_mask) };
+        ensure!(
+            allowed,
+            "{IO_WORKER_CPU_ENV}={cpu} is outside the WAL worker's inherited affinity mask"
+        );
+        // SAFETY: `cpu_set_t` is an integer bitset, so zero is a valid empty mask.
+        let mut worker_mask = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+        // SAFETY: `cpu` was bounds-checked against `CPU_SETSIZE` and `worker_mask` is writable.
+        unsafe { libc::CPU_SET(cpu, &mut worker_mask) };
+        // SAFETY: `worker_mask` is initialized and pid 0 targets the current WAL worker thread
+        // only.
+        let result = unsafe {
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &worker_mask)
+        };
+        ensure!(
+            result == 0,
+            "pin WAL worker to CPU {cpu}: {}",
+            io::Error::last_os_error()
+        );
+        if std::env::var_os("TOYKV_BENCH_IOWQ_DEBUG").is_some() {
+            eprintln!("benchmark WAL I/O worker pinned to CPU {cpu}");
+        }
+    }
+
+    let resolved_iowq = match (worker_cpu, iowq_affinity) {
+        (_, Some(value)) => Some(value.to_string()),
+        (Some(_), None) => Some("all".to_string()),
+        (None, None) => None,
+    };
+
+    Ok(resolved_iowq.map(|value| (value, inherited_mask)))
 }
 
 #[cfg(all(feature = "bench", target_os = "linux"))]
@@ -9020,5 +9076,61 @@ mod tests {
         assert_eq!(slots.active_groups.load(Ordering::Acquire), 0);
         assert_eq!(drops.load(Ordering::Acquire), 2);
         Ok(())
+    }
+
+    #[cfg(all(feature = "bench", target_os = "linux"))]
+    #[test]
+    fn bench_io_worker_affinity_preserves_inherited_mask_when_worker_pinned() -> Result<()> {
+        use super::{configure_bench_io_worker_affinity_from_values, current_cpu_affinity};
+
+        let handle = std::thread::spawn(|| -> Result<()> {
+            let original_mask = current_cpu_affinity()?;
+            let first_cpu = (0..libc::CPU_SETSIZE as usize)
+                // SAFETY: `cpu` is bounded by `CPU_SETSIZE` and `original_mask` is initialized.
+                .find(|cpu| unsafe { libc::CPU_ISSET(*cpu, &original_mask) })
+                .context("expected at least one CPU in affinity mask")?;
+            let cpu_str = first_cpu.to_string();
+
+            let (iowq_value, inherited_mask) =
+                configure_bench_io_worker_affinity_from_values(Some(&cpu_str), None)?
+                    .context("expected io-wq affinity config when worker is pinned")?;
+            assert_eq!(iowq_value, "all");
+
+            let current_mask = current_cpu_affinity()?;
+            let current_cpus = (0..libc::CPU_SETSIZE as usize)
+                // SAFETY: `cpu` is bounded by `CPU_SETSIZE` and `current_mask` is initialized.
+                .filter(|cpu| unsafe { libc::CPU_ISSET(*cpu, &current_mask) })
+                .collect::<Vec<_>>();
+            assert_eq!(current_cpus, vec![first_cpu]);
+
+            for cpu in 0..libc::CPU_SETSIZE as usize {
+                // SAFETY: `cpu` is bounded by `CPU_SETSIZE` and both masks are initialized.
+                let was_allowed = unsafe { libc::CPU_ISSET(cpu, &original_mask) };
+                // SAFETY: `cpu` is bounded by `CPU_SETSIZE` and both masks are initialized.
+                let is_preserved = unsafe { libc::CPU_ISSET(cpu, &inherited_mask) };
+                assert_eq!(was_allowed, is_preserved);
+            }
+            Ok(())
+        });
+
+        handle
+            .join()
+            .map_err(|_| anyhow!("affinity test thread panicked"))??;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "bench", target_os = "linux"))]
+    #[test]
+    fn bench_io_worker_affinity_rejects_invalid_or_disallowed_cpu() {
+        use super::configure_bench_io_worker_affinity_from_values;
+
+        assert!(configure_bench_io_worker_affinity_from_values(Some("not-a-cpu"), None).is_err());
+        let too_large = (libc::CPU_SETSIZE as usize).to_string();
+        assert!(configure_bench_io_worker_affinity_from_values(Some(&too_large), None).is_err());
+        assert!(
+            configure_bench_io_worker_affinity_from_values(None, None)
+                .expect("none/none should succeed")
+                .is_none()
+        );
     }
 }
