@@ -1,7 +1,7 @@
 # RFC 035 U3b: Pipelined Durability Scheduling & Group-Commit Efficiency
 
 > [!NOTE]
-> Design specification for **RFC 035 U3b** following the [U3a 3-layer queue-depth study](benchmarks/rfc-035-u3a-device-queue-depth-gcp-20261211.md). This document defines single-`Fsync` pipelining (**U3b-1**) and group-commit / backlog observability improvements (**U3b-2**) within the constraints of [RFC 035](../../rfcs/035-native-async-durability-pipeline-and-default.md), and records why multi-in-flight `FRONTIER`/`FSYNC` (**U3c**) is deferred pending a separate RFC 035 amendment.
+> Design specification for **RFC 035 U3b** following the [U3a 3-layer queue-depth study](benchmarks/rfc-035-u3a-device-queue-depth-gcp-20261211.md). This document defines single-`Fsync` pipelining (**U3b-1**) and group-commit / backlog observability (**U3b-0 / U3b-2**) within the constraints of [RFC 035](../../rfcs/035-native-async-durability-pipeline-and-default.md), and records why multi-in-flight `FRONTIER`/`FSYNC` (**U3c**) is deferred pending a separate RFC 035 amendment.
 
 ## 1. Motivation & U3a Evidence
 
@@ -16,18 +16,33 @@ The `u3a-diag-18` `tracefs` + `u3a-fio` measurements establish four architectura
    - `Tickets / Fsync`: `6.77–12.29` (`v8_native_pinned`) vs `9.10–14.28` (`v8_segment`).
    - `Wait Prev Cycle` mean: `9.6–27.3 µs` (`v8_native_pinned`) vs `0.0 µs` (`v8_segment`).
    - `T5 → T6` (`FSYNC` submit→CQE) mean: `50.8–82.1 µs` (`v8_native_pinned`) vs `35.0–55.6 µs` (`v8_segment`).
-4. **Causal scope**: Low `NVMe tw-QD` and `Wait Prev Cycle` point to durability scheduling and batching efficiency as primary targets, but they do not alone prove that Single Active Durability Cycle is the sole bottleneck — closed-loop client latency, producer refill rate, `mvcc_sequencer` serialization, and `DATA` submission scheduling can also limit in-flight depth. U3b therefore pairs scheduling/batching changes with explicit backlog observability at `T2`.
+4. **Causal scope**: Low `NVMe tw-QD` and `Wait Prev Cycle` point to durability scheduling and batching efficiency as primary targets, but they do not alone prove that Single Active Durability Cycle is the sole bottleneck — closed-loop client latency, producer refill rate, `mvcc_sequencer` serialization, and `DATA` submission scheduling can also limit in-flight depth. U3b therefore begins with explicit backlog observability (**U3b-0**) before scheduling changes.
 
 ## 2. Current Single-Active-Cycle Architecture
 
 In the current `worker_local` Native Async durability path:
 
 - **`worker.rs` (`!core.has_active_durability_op()`)**: The `wal-io-worker` event loop gates `handler.poll_durability(Instant::now())` behind `!core.has_active_durability_op()`. Whenever a `FRONTIER` write SQE or an `FSYNC` SQE is in flight on `io_uring`, `poll_durability()` is not invoked at all.
-- **`leader.rs` (`WalV8DurabilityStateMachine` / `DurabilityPhase`)**: A single state machine tracks `Idle → Coalescing → ExtentPending → FrontierWritePending → FsyncPending → Publishing → Idle` (or `Poisoned`). `poll_schedule_worker_local()` snapshots the eligible ready prefix, evaluates `coalesce_policy`, runs `prepare(prefix, now)` (prefix digest folding and `FRONTIER` payload preparation), checks extent readiness, and emits `DurabilityNextOp`.
-- **`worker_durability.rs` (`WorkerLocalDurabilityState`)**: Holds `ready_tickets` and `folded_digests` for the worker-local durability state.
+- **`leader.rs` (`WalV8DurabilityStateMachine` / `DurabilityPhase`)**: A single state machine tracks `Idle → Coalescing → ExtentPending → FrontierWritePending → FsyncPending → Publishing → Idle` (or `Poisoned`). `poll_schedule_worker_local()` snapshots the eligible ready prefix, evaluates `coalesce_policy`, runs `prepare(prefix, now)`, checks extent readiness, and emits `DurabilityNextOp`.
+- **`worker_durability.rs` (`WorkerLocalDurabilityState`)**: Already maintains incremental progress and digest state:
+  - `durable_ticket_end`
+  - `folded_ticket_end`, `folded_prefix_digest`, `folded_digests`
+  - `ready_ticket_end`, `ready_tickets`
+  - `advance_from_coordinator_ring_with_trace()` (which consumes `DATA` completions, though currently it is only driven when `poll_durability()` runs).
+  - `eligible_ready_prefix()` (`worker_durability.rs:425–455`), which enforces the physical boundary floor:
+    ```rust
+    pub(crate) fn eligible_ready_prefix(&self) -> Option<ValidatedReadyPrefix> {
+        self.validated_ready_prefix()
+            .filter(|prefix| prefix.ticket_end >= self.last_frontier_ticket_end)
+    }
+    ```
+- **`parallel.rs` (`try_reserve_frontier_with_validated_prefix`, `parallel.rs:3336`)**: Performs physical `FRONTIER` reservation and requires:
+  - `alloc.pending_frontier.is_none()` (`"v8 FRONTIER cycle is already in progress"`), and
+  - `prefix.ticket_start == alloc.durable_ticket_end`.
+  - Crucially, reservation mutates `next_data_offset`, `pending_frontier`, the physical `FRONTIER` offset/extent, and resource/credit accounting, with `preceding_ticket_end` drawn from `alloc.next_ticket` (which can exceed the current durable `ticket_end`).
 
 Because polling is completely suppressed during `FrontierWritePending` and `FsyncPending`:
-1. **Zero preparation overlap**: Digest folding, coalescing deadline evaluation, extent-readiness checks, and `FRONTIER` buffer construction for the next prefix cannot start until after the active `FSYNC` completes and `Publishing` finishes.
+1. **Zero preparation overlap**: `advance_from_coordinator_ring_with_trace()` and digest folding for tickets completing during `FSYNC` wait until after `FSYNC` completes and `Publishing` finishes.
 2. **Eager small-cycle launch**: As soon as the active cycle finishes and `poll_durability()` runs, any small ready prefix that accumulated during `FSYNC` can immediately trigger a new `FRONTIER` + `FSYNC` cycle (`6.77–12.29` `Tickets / Fsync`), paying another `50.8–82.1 µs` `FSYNC` round-trip instead of coalescing concurrent waiters cleanly.
 
 ## 3. RFC 035 Constraint & Scope Split
@@ -36,73 +51,95 @@ Because polling is completely suppressed during `FrontierWritePending` and `Fsyn
 
 > **Do not introduce concurrent `Fsync` operations.**
 
-Accordingly, work is split into two single-`Fsync` stages under **U3b** and one deferred multi-`Fsync` stage under **U3c**:
+Accordingly, work is split into single-`Fsync` stages under **U3b** and a deferred multi-`Fsync` stage under **U3c**:
 
 | Stage | Scope | Concurrent `FSYNC`? | Requires RFC 035 Amendment? |
 | --- | --- | --- | --- |
-| **U3b-1** | Next-Cycle Preparation Overlap during `FsyncPending` | **No** (strictly 1 active `FSYNC`) | No |
-| **U3b-2** | Ready Prefix Merging / Group-Commit Efficiency + `T2` Backlog Observability | **No** (strictly 1 active `FSYNC`) | No |
+| **U3b-0** | Post-CQE-batch backlog observability (baseline) | **No** | No |
+| **U3b-1a** | Advance `WorkerLocalDurabilityState` progress ring & digest folding during `FSYNC` (bounded budget) | **No** (strictly 1 active `FSYNC`) | No |
+| **U3b-1b** | `StagedPrefix` candidate preparation (no early `FRONTIER` reservation) | **No** (strictly 1 active `FSYNC`) | No |
+| **U3b-2** | Ready Prefix merging & 3-state in-flight-aware group commit | **No** (strictly 1 active `FSYNC`) | No |
 | **U3c** *(Deferred)* | Multi-In-Flight Durability Cycles (overlapping `FRONTIER`/`FSYNC` I/O) | **Yes** | **Yes** (separate RFC PR required first) |
 
 ## 4. U3b-1: Next-Cycle Preparation Overlap (Single-`Fsync`)
 
-### 4.1 Design Goal
-Eliminate the CPU/metadata/extent-check gap between the completion of cycle $N$ (`FSYNC` CQE + `Publishing`) and the `FRONTIER` SQE submission of cycle $N+1$ (`Prev T7 → T3`), without issuing concurrent `FRONTIER` or `FSYNC` I/O.
+### 4.1 Design Principle: Reuse `WorkerLocalDurabilityState` & Separate `StagedPrefix` from `PendingDurabilityCycle`
 
-### 4.2 State Separation: Active I/O Cycle vs. Staged Next Cycle
-Separate the durability state machine into:
-1. **Active I/O Slot** (`FrontierWritePending` or `FsyncPending` for cycle $N$): owns the in-flight `FRONTIER` buffer/extent/FSYNC SQE and the sealed upper bound `active_end_seq` (and `active_frontier_digest`).
-2. **Staged Next-Cycle Slot** (`Idle | Coalescing | ExtentPending | Prepared` for cycle $N+1$): allowed to advance whenever `active_io` is in `FsyncPending` (or `Idle`).
+U3b-1 does **not** build a parallel digest state machine or perform early `FRONTIER` reservation. Instead, it reuses `WorkerLocalDurabilityState` (`durable_ticket_end`, `folded_ticket_end`, `folded_prefix_digest`, `folded_digests`, `ready_ticket_end`, `ready_tickets`) and strictly separates:
 
-### 4.3 Allowed Overlap While `FSYNC` ($N$) Is In Flight
-While cycle $N$ is in `FsyncPending`, `wal-io-worker` may call `poll_prepare_next_cycle()` (instead of skipping `poll_durability()` completely) to perform **purely non-sync / pre-`FRONTIER` work**:
-- **Ready-prefix advancement & digest folding**: Fold newly `DATA`-completed tickets above `active_end_seq` into `WorkerLocalDurabilityState` incrementally, rather than deferring all folding until after `FSYNC` CQE.
-- **Coalescing deadline evaluation**: Track the next cycle's coalescing window (`Short` / `Coalescing`) against `now` while `FSYNC` ($N$) is already on the device.
-- **Extent readiness & `FRONTIER` buffer materialization**: Pre-check extent readiness (`ExtentPending` → `Prepared`) and materialize the next `FRONTIER` frame chained onto cycle $N$'s `active_frontier_digest` (the deterministic prefix link after cycle $N$ commits).
-- **Immediate handoff on `FSYNC` ($N$) CQE**: When `FSYNC` ($N$) completes and publishes `active_end_seq`, if the staged next cycle is `Prepared` (and no new tickets arrived that should be merged, or after a quick non-blocking drain), `wal-io-worker` submits `FRONTIER` ($N+1$) in the **same worker tick** (`Prev T7 → T3 → T4` collapses to near-zero CPU gap).
+1. **`PendingDurabilityCycle` (Active I/O Slot)**: Owns the single in-flight `FRONTIER` reservation (`alloc.pending_frontier`), `FrontierWritePending` / `FsyncPending` SQEs, resource credits, and `Publishing`.
+2. **`StagedPrefix` (Candidate Preparation Slot — No Reservation)**: Holds only pure, non-mutating candidate metadata prepared while Cycle $N$ is in `FsyncPending`:
+   ```rust
+   struct StagedPrefix {
+       segment_incarnation: [u8; 16],
+       expected_predecessor_end: u64,
+       candidate_ticket_end: u64,
+       prefix_digest: WalV8Digest,
+       coalesce_deadline: Option<Instant>,
+   }
+   ```
+   - `StagedPrefix` **never** calls `try_reserve_frontier_with_validated_prefix()`, **never** mutates `next_data_offset` or `pending_frontier`, **never** reserves a physical `FRONTIER` offset, and **never** consumes allocator credits.
+   - A `StagedPrefix` is **never** used directly as a `ValidatedReadyPrefix`.
 
-### 4.4 Strict Guardrails for U3b-1
-- **No concurrent `FRONTIER` write or `FSYNC` SQE**: `Prepared` never submits `FRONTIER` ($N+1$) until `FSYNC` ($N$) has completed and published.
-- **No extra `fdatasync` / `FUA` / `io_uring` flags**: `FRONTIER` ($N+1$) and `FSYNC` ($N+1$) use the exact same `io_uring` opcodes and flags as today.
-- **Cancel/invalidate on poison or segment roll**: If cycle $N$ fails (`Poisoned`) or the WAL rolls/rotates segments, any `Prepared` staged state for $N+1$ is discarded cleanly without leaking tickets or leaving orphaned `FRONTIER` metadata.
+### 4.2 Worker Poll Split & Bounded Execution Budget
+In `wal-io-worker`:
+```rust
+if core.has_active_durability_op() {
+    handler.poll_prepare_next_cycle(now)?;
+} else {
+    handler.poll_durability(now)?;
+}
+```
+- **Bounded execution budget**: `poll_prepare_next_cycle(now)` must enforce an explicit per-tick work budget (bounded ring entries / digest steps per iteration) so advancing digests or preparing a `StagedPrefix` never starves or delays `DATA` CQE reaping on the `wal-io-worker` loop.
 
-## 5. U3b-2: Ready Prefix Merging & Group-Commit Efficiency
+### 4.3 Mandatory Post-Publish Validation & Physical Boundary Floor
+Because `preceding_ticket_end` in a real `FRONTIER` reservation is taken from `alloc.next_ticket` (which can be greater than Cycle $N$'s `durable_ticket_end`), a contiguous `DATA`-ready prefix prepared during `FsyncPending` may not yet satisfy `eligible_ready_prefix()` (`prefix.ticket_end >= self.last_frontier_ticket_end`).
 
-### 5.1 Design Goal
-Close the `Tickets / Fsync` gap (`6.77–12.29` on `v8_native_pinned` vs `9.10–14.28` on `v8_segment`) and reduce `P99` tail latency on `Point16`/`Point32`/`AsyncC16`/`AsyncC32`/`AsyncC64` without regressing `Point1` or `Point8`.
+Therefore, the mandatory lifecycle is:
+1. **`Fsync N` in-flight**: `poll_prepare_next_cycle(now)` advances `advance_from_coordinator_ring_with_trace()` (within budget), folds digests into `WorkerLocalDurabilityState`, and updates `StagedPrefix` (candidate range, folded digest, and `coalesce_deadline`).
+2. **`Fsync N` succeeds & `Publish` completes**: Cycle $N$ releases `alloc.pending_frontier` and advances `alloc.durable_ticket_end`.
+3. **Re-validate after `Publish`**:
+   - Verify `segment_incarnation` matches the active segment (invalidate `StagedPrefix` on rotation or poison).
+   - Verify `expected_predecessor_end == alloc.durable_ticket_end`.
+   - Re-check the **Physical Boundary Floor** via `eligible_ready_prefix()` (`prefix.ticket_end >= self.last_frontier_ticket_end`).
+4. **Refresh, Reserve, Encode, Submit**: Refresh/extend the prefix with any additional contiguous `DATA`-ready tickets, call real `try_reserve_frontier_with_validated_prefix()`, encode the final `FRONTIER` frame, and submit Cycle $N+1$.
 
-### 5.2 Diagnosis Needed First (`T2` Backlog vs. Empty Queue)
-Before tuning coalescing thresholds, U3b must distinguish two very different regimes during `FSYNC` ($N$) completion:
-- **Regime A (Backlog present at `T2`)**: Multiple tickets are already `DATA`-ready (or `DATA`-in-flight with imminent completion) when `FSYNC` ($N$) finishes, yet the cycle only grabs a partial/early prefix or triggers another tiny cycle immediately.
-- **Regime B (Empty queue / Refill-limited)**: No tickets are `DATA`-ready when `FSYNC` ($N$) finishes because closed-loop producers are waiting on `Publishing` or `mvcc_sequencer` / `DATA` submission, so NVMe `QD = 0` reflects upstream starvation rather than durability serialization.
+## 5. U3b-0 & U3b-2: Backlog Observability and Group-Commit Efficiency
 
-U3b-2 adds lightweight (compile/bench-gated or atomic counter) **backlog observability at `FSYNC` completion**:
-- `ready_tickets_at_fsync_cqe` (histogram / mean): how many `DATA`-completed tickets are already queued above `active_end_seq` when `FSYNC` ($N$) completes.
-- `inflight_data_at_fsync_cqe`: how many `DATA` SQEs are still in flight when `FSYNC` ($N$) completes.
+### 5.1 U3b-0: Post-CQE-Batch Backlog Observability
+To distinguish `T2` durability backlog from upstream refill starvation, U3b-0 adds lightweight counters sampled **after** draining the full current `io_uring` CQE batch (so `DATA` CQEs that completed in the same batch as `FSYNC` are accounted for before sampling):
+- `ready_tickets_at_fsync_cqe`: number of contiguous `DATA`-ready tickets queued above `active_end_seq` after the CQE batch drain.
+- `inflight_data_at_fsync_cqe`: number of `DATA` SQEs still in flight after the CQE batch drain.
 - `empty_queue_on_fsync_cqe_pct`: fraction of `FSYNC` completions where `ready_tickets == 0 && inflight_data == 0`.
 
-### 5.3 Scheduling Mechanisms (Single-`Fsync`)
-1. **Whole-Ready-Prefix Merge at `FSYNC` CQE**: When `FSYNC` ($N$) completes and a staged cycle $N+1$ was `Prepared` earlier during `FsyncPending`, **refresh/extend** the staged prefix to include *all* contiguous `DATA`-ready tickets that finished between preparation and `FSYNC` CQE before submitting `FRONTIER` ($N+1$), rather than freezing $N+1$ at an older, smaller prefix.
-2. **In-Flight `DATA` Coalescing Awareness**: When `FSYNC` ($N$) completes with a small ready prefix (e.g. `1–2` tickets) *and* `inflight_data_at_fsync_cqe > 0` (meaning concurrent writers already have `DATA` I/O on the wire), evaluate bounded coalescing (`Short` window / `DATA` completion drain) so concurrent waiters merge into one `FSYNC` instead of launching back-to-back tiny cycles — while ensuring **`Point1` (`inflight_data == 0`) submits immediately with zero added wait**.
+### 5.2 U3b-2: Three-State In-Flight-Aware Scheduling (No Fixed Wait on `Point1`)
+Rather than introducing a fixed timer delay, U3b-2 distinguishes three scheduling states once `eligible_ready_prefix()` is satisfied:
 
-## 6. U3c (Deferred): Multi-In-Flight Durability Protocol
+| State | Condition | Scheduling Policy |
+| --- | --- | --- |
+| **1. Ready Prefix Large Enough** | Ready prefix meets/exceeds target batch threshold | **Submit immediately** (`try_reserve_frontier_with_validated_prefix` → `FRONTIER`) |
+| **2. Ready Prefix Small, `DATA` In-Flight** | Small ready prefix (`inflight_data > 0`) | **Bounded wait or drain CQEs first** so concurrent writers merge into one `FSYNC` |
+| **3. Ready Prefix Small, No Other Work** | Small ready prefix (`inflight_data == 0`, e.g. `Point1`) | **Submit immediately** with **zero** artificial wait |
 
-If U3b-1 and U3b-2 close the preparation gap and group-commit efficiency yet high-concurrency `AsyncC32/64` or `Point32` remains limited by single-`Fsync` serialization (`T5 → T6` `50–82 µs`), **U3c** would explore overlapping multiple durability cycles (e.g., pipelining `FRONTIER` ($N+1$) write behind `FSYNC` ($N$), or bounded concurrent `FSYNC` epochs).
+When a `StagedPrefix` was prepared during `FsyncPending`, U3b-2 also refreshes/extends it at `FSYNC` ($N$) completion to absorb all contiguous `DATA`-ready tickets before calling `try_reserve_frontier_with_validated_prefix()`.
 
-**Prerequisites before any U3c code**:
-1. U3b-1 and U3b-2 must be benchmarked on GCP (`c4-standard-16-lssd`) to quantify how much headroom remains after single-`Fsync` pipelining and prefix merging.
-2. A **separate RFC 035 amendment PR** must formally specify:
-   - On-disk / recovery semantics if `FRONTIER` ($N+1$) lands before `FSYNC` ($N$) or out of order across crash boundaries.
-   - Prefix digest chaining and `active_end_seq` publication ordering under concurrent durability epochs.
-   - Rollback/poisoning rules if cycle $N$ fails while cycle $N+1$ is already in flight.
+## 6. Phased Implementation Sequence
+
+| Phase | Deliverable | Gate / Purpose |
+| --- | --- | --- |
+| **U3b-0** | Post-CQE-batch backlog observability | Establish `ready_tickets_at_fsync_cqe` / `inflight_data_at_fsync_cqe` / `empty_queue` baseline |
+| **U3b-1a** | Advance `WorkerLocalDurabilityState` progress ring & digest folding during `FSYNC` (bounded budget) | Measure gain from progress/digest overlap alone before adding `StagedPrefix` |
+| **U3b-1b** | `StagedPrefix` candidate preparation + post-`Publish` re-validation (`segment_incarnation`, `durable_ticket_end`, `eligible_ready_prefix()` floor) | Collapse `Prev T7 → T3` CPU gap without touching `FRONTIER` reservation invariants |
+| **U3b-2** | Whole-ready-prefix refresh + 3-state in-flight-aware scheduling | Close `Tickets / Fsync` and high-concurrency `P99` gap without regressing `Point1` |
+| **U3c** | Multi-in-flight durability protocol *(deferred)* | Only if U3b GCP results justify modifying the single-`Fsync` protocol (requires separate RFC 035 amendment PR) |
 
 ## 7. Safety Invariants (U3b-1 & U3b-2)
 
-All U3b changes must preserve V8's existing durability and PITR invariants:
-1. **Prefix monotonicity**: Cycle $N+1$'s `start_seq` equals cycle $N$'s `end_seq + 1`; no ticket is skipped or double-folded.
-2. **BLAKE3 prefix chain**: Cycle $N+1$'s `FRONTIER` digest chains deterministically from cycle $N$'s `FRONTIER` digest; if cycle $N+1$'s prefix is extended at `FSYNC` ($N$) CQE, the digest is updated incrementally over the newly appended ready tickets.
-3. **Publication ordering**: No ticket in cycle $N+1$ is published durable before both `FSYNC` ($N$) and `FSYNC` ($N+1$) have completed.
-4. **Crash recovery**: Because strictly one `FRONTIER` write and one `FSYNC` are in flight at a time, on-disk `FRONTIER` ordering and crash-recovery semantics remain identical to [RFC 025](../../rfcs/025-parallel-wal-embedded-frontiers.md) and [RFC 026](../../rfcs/026-composable-wal-prefix-digest.md).
+All U3b changes preserve V8's existing durability and PITR invariants:
+1. **Single active `FRONTIER` reservation**: `try_reserve_frontier_with_validated_prefix()` is only ever called when `alloc.pending_frontier.is_none()` and `prefix.ticket_start == alloc.durable_ticket_end`.
+2. **Physical boundary floor**: Every submitted cycle must pass `eligible_ready_prefix()` (`prefix.ticket_end >= self.last_frontier_ticket_end`).
+3. **BLAKE3 prefix chain**: Cycle $N+1$'s `FRONTIER` digest chains deterministically from Cycle $N$'s `FRONTIER` digest; if Cycle $N+1$'s prefix is extended after `FSYNC` ($N$) CQE, the digest is updated incrementally over the newly appended ready tickets.
+4. **Publication & crash recovery**: No ticket in Cycle $N+1$ is published durable before `FSYNC` ($N+1$) completes, and on-disk `FRONTIER` ordering and crash-recovery semantics remain identical to [RFC 025](../../rfcs/025-parallel-wal-embedded-frontiers.md) and [RFC 026](../../rfcs/026-composable-wal-prefix-digest.md).
 
 ## 8. Verification & GCP Qualification Plan
 
@@ -110,7 +147,7 @@ All U3b changes must preserve V8's existing durability and PITR invariants:
    - `cargo make check` (`fmt`, `clippy`, `typos`, `machete`, `dep-sort`, unit/integration tests including failpoint and crash-recovery tests).
    - Verify `Safety` sanitizers (ASan / LSan) pass with zero leaks or UB.
 2. **GCP `c4-standard-16-lssd` Qualification (Trace OFF + `tracefs` Diagnostic)**:
-   - **Ablation**: `v8_native_pinned` (U3a baseline) vs `U3b-1` vs `U3b-1 + U3b-2` vs `v8_segment` on `Point1`, `Point8`, `Point16`, `Point32`, `AsyncC16`, `AsyncC32`, `AsyncC64`, `Batch16`, `Mixed` (counterbalanced paired reps, trace OFF).
+   - **Ablation**: `v8_native_pinned` (U3a baseline) vs `U3b-1a` vs `U3b-1a+1b` vs `U3b-1+U3b-2` vs `v8_segment` across `Point1`, `Point8`, `Point16`, `Point32`, `AsyncC16`, `AsyncC32`, `AsyncC64`, `Batch16`, `Mixed` (counterbalanced paired reps, trace OFF).
    - **Diagnostic (`tracefs`)**: Confirm `Prev T7 → T3` reduction, `Tickets / Fsync` parity with `v8_segment` (`>= 9.1–14.3`), `ready_tickets_at_fsync_cqe` / `empty_queue_on_fsync_cqe_pct` breakdown, and `0` async blocking fallbacks.
    - **Success criteria**:
      - Eliminate `AsyncC32/64` throughput deficit (`>= 0%` vs `v8_segment`).
