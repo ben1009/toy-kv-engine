@@ -17,9 +17,9 @@
 
 ## Summary: Why `io_uring` `FSYNC` Takes ~28–29 µs P50 vs ~1.5 µs for `fdatasync`
 
-1. **`ext4_sync_file` itself is identical (`1.0 µs` P50) on both drivers**: The filesystem `fdatasync` execution (`ext4_sync_file_enter → ext4_sync_file_exit`) has `p50 = 1.0 µs` on both `v8_segment` and `v8_short` in `Point1` and `AsyncC16` (and `mean = 24.12 µs` vs `26.73 µs` in `AsyncC16`).
+1. **`ext4_sync_file` has the same `1.0 µs` P50 on both drivers, while tail latencies differ**: The filesystem `fdatasync` execution (`ext4_sync_file_enter → ext4_sync_file_exit`) has `p50 = 1.0 µs` on both `v8_segment` and `v8_short` in `Point1` and `AsyncC16` (and `mean = 24.12 µs` vs `26.73 µs` in `AsyncC16`, with `P99 = 334.0 µs` vs `132.0 µs` in `Point1` and `216.0 µs` vs `278.0 µs` in `AsyncC16`).
 2. **100.00% `io-wq` punt & cross-CPU dispatch (`10–15 µs` P50)**: Every single `IORING_OP_FSYNC` SQE (`5,000/5,000` in `Point1`, `2,663/2,663` in `AsyncC16`) is immediately punted to `io-wq` (`io_uring_queue_async_work`) and executed on an `io-wq` worker thread on a **different CPU** (`same_cpu = 1/5,000` in `Point1`, `2/2,663` in `AsyncC16`). `queue_async_work → ext4_sync_file_enter` takes **`15.0 µs` P50 (`13.37 µs` mean)** in `Point1` and **`10.0 µs` P50 (`10.22 µs` mean)** in `AsyncC16`.
-3. **Cross-CPU CQE wakeup & worker reap (`13.5–15.1 µs` P50)**: Comparing userspace `t5_to_t6` against kernel `io_uring_submit_req → io_uring_complete` shows **`+13.45 µs` P50 (`+13.57 µs` mean)** in `Point1` and **`+15.08 µs` P50 (`+11.70 µs` mean)** in `AsyncC16` between `io_uring_complete` (posted on the `io-wq` worker's CPU) and the worker reaping the CQE under `.setup_coop_taskrun()` + `.setup_single_issuer()` (compared to `+0.49 µs` P50 / `+0.29 µs` mean for `sys_fdatasync` return to userspace).
+3. **Userspace-vs-kernel timing gap (`13.5–15.1 µs` P50; exact attribution pending verification)**: Comparing userspace `t5_to_t6` against kernel `io_uring_submit_req → io_uring_complete` shows **`+13.45 µs` P50 (`+13.57 µs` mean)** in `Point1` and **`+15.08 µs` P50 (`+11.70 µs` mean)** in `AsyncC16` between `io_uring_complete` (posted on the `io-wq` worker's CPU) and the worker reaping the CQE under `.setup_coop_taskrun()` + `.setup_single_issuer()` (compared to `+0.49 µs` P50 / `+0.29 µs` mean for `sys_fdatasync` return to userspace).
 
 ## Stage-by-Stage Kernel Attribution (µs)
 
@@ -34,7 +34,7 @@
 | `ext4_sync_file_exit → complete` / `sys_exit` | `0.12 / 0.00 / 1.00 / 1.00 / 6.00` | `0.31 / 0.00 / 1.00 / 1.00 / 6.00` |
 | **Total Kernel** (`sys_fdatasync` / `submit_req → complete`) | `6.33 / 1.00 / 2.00 / 132.00 / 515.00` | `22.21 / 16.00 / 18.00 / 357.00 / 872.00` |
 | **Userspace `t5_to_t6`** (Submit → Reap) | `6.62 / 1.49 / 2.64 / 133.00 / 515.88` | `35.78 / 29.45 / 36.88 / 370.78 / 1,022.90` |
-| **Post-Complete → Userspace Reap** (`t5_to_t6 - Kernel`) | `+0.29` mean (`+0.49` P50) | **`+13.57` mean (`+13.45` P50)** |
+| **Userspace-vs-Kernel Timing Gap** (`t5_to_t6 - Kernel`) | `+0.29` mean (`+0.49` P50) | **`+13.57` mean (`+13.45` P50)** |
 
 ### `AsyncC16` (`--num 20000`, 2,280 / 2,663 Durability Cycles)
 
@@ -47,14 +47,14 @@
 | `ext4_sync_file_exit → complete` / `sys_exit` | `0.21 / 0.00 / 1.00 / 1.00 / 4.00` | `0.36 / 0.00 / 1.00 / 1.00 / 6.00` |
 | **Total Kernel** (`sys_fdatasync` / `submit_req → complete`) | `27.20 / 1.00 / 139.00 / 278.00 / 529.00` | `34.99 / 13.00 / 144.00 / 225.00 / 560.00` |
 | **Userspace `t5_to_t6`** (Submit → Reap) | `27.67 / 1.60 / 139.82 / 279.73 / 529.91` | `46.69 / 28.08 / 156.73 / 243.65 / 577.47` |
-| **Post-Complete → Userspace Reap** (`t5_to_t6 - Kernel`) | `+0.47` mean (`+0.60` P50) | **`+11.70` mean (`+15.08` P50)** |
+| **Userspace-vs-Kernel Timing Gap** (`t5_to_t6 - Kernel`) | `+0.47` mean (`+0.60` P50) | **`+11.70` mean (`+15.08` P50)** |
 
 ## Implications for U2b Optimization
 
-1. **The `~25–29 µs` P50 gap is 100% kernel `io-wq` punt + cross-CPU CQE wakeup overhead**, not filesystem `fdatasync` (`1.0 µs` P50 in both paths).
+1. **`io-wq` dispatch (`10–15 µs` P50) is one confirmed major additional cost alongside the `13.5–15.1 µs` userspace-vs-kernel timing gap**, while filesystem `ext4_sync_file` has the same `1.0 µs` P50 in both paths (with different tail latencies).
 2. **Why `setup_coop_taskrun` + `setup_single_issuer` + `IORING_OP_FSYNC` pays twice**:
    - Linux's `io_uring` `IORING_OP_FSYNC` always punts to `io-wq` (`REQ_F_FORCE_ASYNC` / blocking fsync semantics), incurring a `10–15 µs` cross-CPU `io-wq` dispatch.
-   - The `io-wq` worker then completes the request on a remote CPU, incurring another `12–15 µs` cross-CPU wakeup/reap latency back to the `wal-io-worker` thread.
+   - The `io-wq` worker then completes the request on a remote CPU, with an observed `11.7–13.6 µs` mean (`13.5–15.1 µs` P50) userspace-vs-kernel timing gap between `io_uring_complete` and userspace CQE reap (exact wakeup/reap attribution pending verification).
 3. **Why Linked SQE (`WRITE + FSYNC`) alone will only help at the margin unless it changes wakeup**: Linked SQE eliminates the `0.7–1.3 µs` userspace `t4_to_t5` hop, whereas eliminating the `io-wq` punt and/or cross-CPU wakeup targets `23–28 µs` per cycle.
 4. **Candidate U2b directions** (to evaluate without regressing Native Async overlap or CPU/put):
    - **Ring flags / wakeup path** (e.g., removing `setup_coop_taskrun` or testing `setup_defer_taskrun` / `setup_sqpoll` / `IOSQE_ASYNC` behavior) to cut the `12–15 µs` post-complete wakeup latency.
