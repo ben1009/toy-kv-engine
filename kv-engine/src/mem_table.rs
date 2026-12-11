@@ -2757,6 +2757,12 @@ impl WriteProfile {
         )
     }
 
+    /// Record post-`FSYNC` CQE-batch backlog state.
+    ///
+    /// `ready_tickets == 0 && inflight_data_sqes == 0` counts batches with neither a contiguous
+    /// ready prefix nor in-flight DATA SQEs; it does not rule out out-of-order completed DATA
+    /// blocked behind a predecessor ticket, admitted-but-unsubmitted DATA, or queued worker
+    /// commands.
     #[cfg(feature = "bench")]
     pub(crate) fn record_wal_v8_fsync_cqe_backlog(
         &self,

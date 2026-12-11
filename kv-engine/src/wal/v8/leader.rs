@@ -12036,6 +12036,9 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 && cycle_trace_enabled
                 && let Some(profile) = self.progress.profile()
             {
+                // Measures post-FSYNC CQE-batch absence of a contiguous ready prefix and
+                // in-flight DATA SQEs; does not rule out out-of-order completed DATA blocked by
+                // a predecessor ticket, admitted-but-unsubmitted DATA, or queued worker commands.
                 profile.record_wal_v8_fsync_cqe_backlog(
                     local.ready_ticket_count(),
                     inflight_data_sqes as u64,
@@ -12356,35 +12359,33 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         }
     }
 
-    fn poll_prepare_next_cycle(&mut self, _now: Instant) -> Result<bool> {
-        #[cfg(feature = "bench")]
+    #[cfg(feature = "bench")]
+    fn poll_prepare_next_cycle(&mut self) -> Result<bool> {
+        if self.prepare_overlap_budget == 0
+            || !matches!(
+                self.state_machine.phase,
+                DurabilityPhase::FsyncPending { .. }
+            )
+            || self.state_machine.is_poisoned()
+            || self.state_machine.coordinator.is_poisoned()
         {
-            if self.prepare_overlap_budget == 0
-                || !matches!(
-                    self.state_machine.phase,
-                    DurabilityPhase::FsyncPending { .. }
-                )
-                || self.state_machine.is_poisoned()
-                || self.state_machine.coordinator.is_poisoned()
-            {
-                return Ok(false);
-            }
-            let cycle_trace_enabled = self
-                .progress
-                .profile()
-                .as_ref()
-                .is_some_and(|p| p.wal_v8_durability_cycle_trace_enabled());
-            if let Some(local) = self.worker_local.as_mut() {
-                match local.advance_from_coordinator_ring_bounded(
-                    &self.state_machine.coordinator,
-                    cycle_trace_enabled,
-                    self.prepare_overlap_budget,
-                ) {
-                    Ok(outcome) => return Ok(outcome.budget_exhausted),
-                    Err(error) => {
-                        self.poison_and_wake();
-                        return Err(error);
-                    }
+            return Ok(false);
+        }
+        let cycle_trace_enabled = self
+            .progress
+            .profile()
+            .as_ref()
+            .is_some_and(|p| p.wal_v8_durability_cycle_trace_enabled());
+        if let Some(local) = self.worker_local.as_mut() {
+            match local.advance_from_coordinator_ring_bounded(
+                &self.state_machine.coordinator,
+                cycle_trace_enabled,
+                self.prepare_overlap_budget,
+            ) {
+                Ok(outcome) => return Ok(outcome.budget_exhausted),
+                Err(error) => {
+                    self.poison_and_wake();
+                    return Err(error);
                 }
             }
         }
@@ -38508,13 +38509,13 @@ mod tests {
             write_bytes: 8192,
             error: None,
         })?;
-        let more_after_first = handler.poll_prepare_next_cycle(Instant::now())?;
+        let more_after_first = handler.poll_prepare_next_cycle()?;
         assert!(more_after_first);
         assert!(matches!(
             handler.state_machine.phase,
             DurabilityPhase::FsyncPending { .. }
         ));
-        let more_after_second = handler.poll_prepare_next_cycle(Instant::now())?;
+        let more_after_second = handler.poll_prepare_next_cycle()?;
         assert!(!more_after_second);
         assert_eq!(
             handler.worker_local.as_ref().unwrap().folded_ticket_end(),

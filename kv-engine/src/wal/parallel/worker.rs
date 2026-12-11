@@ -1290,8 +1290,8 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
         Ok(DurabilityNextOp::None)
     }
 
-    fn poll_prepare_next_cycle(&mut self, now: Instant) -> Result<bool> {
-        let _ = now;
+    #[cfg(feature = "bench")]
+    fn poll_prepare_next_cycle(&mut self) -> Result<bool> {
         Ok(false)
     }
 
@@ -4095,10 +4095,16 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
             handler.on_post_cqe_batch_after_fsync(core.inflight_data_sqe_count());
         }
 
-        let mut prepare_has_more_work = false;
-        if let Some(handler) = durability_handler.as_deref_mut() {
+        let prepare_has_more_work = if let Some(handler) = durability_handler.as_deref_mut() {
             if core.has_active_durability_op() {
-                prepare_has_more_work = handler.poll_prepare_next_cycle(Instant::now())?;
+                #[cfg(feature = "bench")]
+                {
+                    handler.poll_prepare_next_cycle()?
+                }
+                #[cfg(not(feature = "bench"))]
+                {
+                    false
+                }
             } else {
                 let next_op = handler.poll_durability(Instant::now())?;
                 let op_id = next_op.identity();
@@ -4110,8 +4116,11 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                         "failed to enqueue scheduled WAL durability SQE: {error:?}"
                     ));
                 }
+                false
             }
-        }
+        } else {
+            false
+        };
 
         let durability_idle = durability_handler
             .as_deref()
@@ -9162,5 +9171,136 @@ mod tests {
                 .expect("none/none should succeed")
                 .is_none()
         );
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_loop_continues_bounded_prepare_until_caught_up_without_new_cqes_or_commands()
+    -> Result<()> {
+        use std::sync::atomic::AtomicBool;
+
+        struct BoundedPrepareLoopHandler {
+            prepare_calls: Arc<AtomicUsize>,
+            done_tx: Option<crossbeam_channel::Sender<()>>,
+            exit_now: Arc<AtomicBool>,
+        }
+
+        impl super::DurabilityCqeHandler<DropProbe> for BoundedPrepareLoopHandler {
+            fn on_durability_terminal(
+                &mut self,
+                _terminal: super::DurabilityTerminal<DropProbe>,
+            ) -> Result<super::DurabilityNextOp<DropProbe>> {
+                Ok(super::DurabilityNextOp::None)
+            }
+
+            fn on_durability_enqueue_failed(
+                &mut self,
+                _kind: super::DurabilitySqeKind,
+                _token: u64,
+            ) {
+                panic!("unexpected enqueue failure");
+            }
+
+            fn poll_prepare_next_cycle(&mut self) -> Result<bool> {
+                if self.exit_now.load(Ordering::Acquire) {
+                    anyhow::bail!("test exit");
+                }
+                let call = self.prepare_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                if call <= 3 {
+                    Ok(true)
+                } else {
+                    if let Some(tx) = self.done_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    Ok(false)
+                }
+            }
+
+            fn durability_is_idle(&self) -> bool {
+                false
+            }
+        }
+
+        let mut ring = match io_uring::IoUring::new(16) {
+            Ok(ring) => ring,
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                if io_uring_unavailable(&error) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+
+        let mut core = WorkerCore::<DropProbe>::new();
+        core.enqueue_durability_fsync(1)
+            .map_err(|e| anyhow!("enqueue Ready Fsync: {e:?}"))?;
+        let staged = core
+            .stage_sqes(4)
+            .map_err(|e| anyhow!("stage Fsync SQE: {e:?}"))?;
+        assert_eq!(staged.len(), 1);
+        core.mark_tag_submitted(WorkerSqeTag::fsync(1))
+            .map_err(|e| anyhow!("mark Fsync submitted: {e:?}"))?;
+        assert!(core.has_active_durability_op());
+        assert_eq!(core.outstanding_sqe_count(), 1);
+
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let exit_now = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = bounded(1);
+        let mut handler = BoundedPrepareLoopHandler {
+            prepare_calls: Arc::clone(&prepare_calls),
+            done_tx: Some(done_tx),
+            exit_now: Arc::clone(&exit_now),
+        };
+
+        let buffer_pool = ArrayQueue::new(1);
+        let (_cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (comp_tx, _comp_rx) = crossbeam_channel::unbounded();
+        let completions = WorkerCompletionSender::Relay(comp_tx);
+        let slots = GroupSlots::new();
+        let wake = Arc::new(WorkerWake::new()?);
+        let wake_for_thread = Arc::clone(&wake);
+        let sync_progress = WalSyncProgress::default();
+        let mut group_permits = std::collections::HashMap::new();
+        let mut ring_staged = VecDeque::new();
+        let mut shutdown_reply = None;
+        let mut stopping = false;
+
+        let handle = std::thread::spawn(move || {
+            super::run_worker_loop(
+                &mut ring,
+                &buffer_pool,
+                &cmd_rx,
+                &completions,
+                &slots,
+                &wake_for_thread,
+                &sync_progress,
+                None,
+                &mut core,
+                &mut group_permits,
+                &mut ring_staged,
+                &mut shutdown_reply,
+                &mut stopping,
+                Some(&mut handler),
+            )
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .context("timed out waiting for bounded prepare loop to catch up")?;
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(prepare_calls.load(Ordering::Acquire), 4);
+
+        exit_now.store(true, Ordering::Release);
+        wake.signal()?;
+        let result = handle
+            .join()
+            .map_err(|_| anyhow!("bounded prepare loop thread panicked"))?;
+        let error = result.expect_err("expected sentinel test exit error");
+        assert!(
+            error.to_string().contains("test exit"),
+            "unexpected worker loop error: {error:#}"
+        );
+        Ok(())
     }
 }

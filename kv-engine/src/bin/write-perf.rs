@@ -1864,6 +1864,10 @@ struct WalV8DurabilityCycleTraceSummary {
     fsync_cqe_backlog_samples: u64,
     ready_tickets_at_fsync_cqe_mean: f64,
     inflight_data_at_fsync_cqe_mean: f64,
+    /// Percentage of post-FSYNC CQE-batch samples with `ready_tickets == 0 && inflight_data_sqes
+    /// == 0` (absence of a contiguous ready prefix and in-flight DATA SQEs; does not rule out
+    /// out-of-order completed DATA blocked by a predecessor ticket, admitted-but-unsubmitted DATA,
+    /// or queued worker commands).
     empty_queue_on_fsync_cqe_pct: f64,
 }
 
