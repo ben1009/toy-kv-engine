@@ -33,6 +33,11 @@ struct ReadyTicketAccounting {
     is_batch: bool,
 }
 
+#[cfg(feature = "bench")]
+type TicketTimestampRing = Box<[Option<(u64, std::time::Instant)>]>;
+#[cfg(feature = "bench")]
+type ReadyTimestampRing = Box<[Option<(u64, std::time::Instant, Option<std::time::Instant>)>]>;
+
 /// Worker-owned durability state tracking ordered BLAKE3 digest folding,
 /// `DATA` completion, and the contiguous ready prefix without locking
 /// `CoordinatorState`.
@@ -52,6 +57,10 @@ pub(crate) struct WorkerLocalDurabilityState {
     last_frontier_ticket_end: u64,
     /// Fixed-capacity ticket-indexed completion ring (O(1), zero heap growth).
     completed_slots: Box<[Option<u64>]>,
+    #[cfg(feature = "bench")]
+    completed_observed_at: Option<TicketTimestampRing>,
+    #[cfg(feature = "bench")]
+    ready_observed_at: Option<ReadyTimestampRing>,
     poisoned: bool,
 }
 
@@ -78,6 +87,10 @@ impl WorkerLocalDurabilityState {
             ready_tail: None,
             last_frontier_ticket_end: durable_ticket_end,
             completed_slots: vec![None; capacity].into_boxed_slice(),
+            #[cfg(feature = "bench")]
+            completed_observed_at: None,
+            #[cfg(feature = "bench")]
+            ready_observed_at: None,
             poisoned: false,
         }
     }
@@ -125,6 +138,62 @@ impl WorkerLocalDurabilityState {
         if self.completed_slots[idx] == Some(ticket) {
             self.completed_slots[idx] = None;
         }
+        #[cfg(feature = "bench")]
+        if let Some(slots) = self.completed_observed_at.as_mut()
+            && slots[idx].is_some_and(|(t, _)| t == ticket)
+        {
+            slots[idx] = None;
+        }
+        #[cfg(feature = "bench")]
+        if let Some(slots) = self.ready_observed_at.as_mut()
+            && slots[idx].is_some_and(|(t, _, _)| t == ticket)
+        {
+            slots[idx] = None;
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn cycle_t0_t1_timestamps(
+        &self,
+        ticket_start: u64,
+        ticket_end: u64,
+    ) -> (
+        Option<std::time::Instant>,
+        Option<std::time::Instant>,
+        Option<std::time::Instant>,
+        Option<std::time::Instant>,
+    ) {
+        let mut t0_first: Option<std::time::Instant> = None;
+        let mut t0_last: Option<std::time::Instant> = None;
+        let mut t0_ticket_start: Option<std::time::Instant> = None;
+        if let Some(slots) = self.completed_observed_at.as_ref() {
+            for ticket in ticket_start..ticket_end {
+                let idx = self.slot_index(ticket);
+                if let Some((t, ts)) = slots[idx]
+                    && t == ticket
+                {
+                    if ticket == ticket_start {
+                        t0_ticket_start = Some(ts);
+                    }
+                    t0_first = Some(t0_first.map_or(ts, |prev| prev.min(ts)));
+                    t0_last = Some(t0_last.map_or(ts, |prev| prev.max(ts)));
+                }
+            }
+        }
+        let (t1_observed_ready, producer_inputs_ready_at) = self
+            .ready_observed_at
+            .as_ref()
+            .and_then(|slots| {
+                let idx = self.slot_index(ticket_start);
+                slots[idx]
+                    .and_then(|(t, obs, prod)| (t == ticket_start).then_some((Some(obs), prod)))
+            })
+            .unwrap_or((None, None));
+        let t1_inputs_ready = match (t0_ticket_start, producer_inputs_ready_at) {
+            (Some(t0), Some(prod)) => Some(t0.max(prod)),
+            _ => None,
+        };
+        (t0_first, t0_last, t1_inputs_ready, t1_observed_ready)
     }
 
     /// Validate and record completed `DATA` tickets from an `io_uring` `DATA` CQE group.
@@ -138,6 +207,20 @@ impl WorkerLocalDurabilityState {
         &mut self,
         coordinator: &WalV8ParallelCoordinator,
         tickets: Range<u64>,
+    ) -> Result<()> {
+        self.on_data_group_completed_with_observed_at(
+            coordinator,
+            tickets,
+            #[cfg(feature = "bench")]
+            None,
+        )
+    }
+
+    pub(crate) fn on_data_group_completed_with_observed_at(
+        &mut self,
+        coordinator: &WalV8ParallelCoordinator,
+        tickets: Range<u64>,
+        #[cfg(feature = "bench")] observed_at: Option<std::time::Instant>,
     ) -> Result<()> {
         ensure!(!self.poisoned, "worker-local durability state is poisoned");
         ensure!(
@@ -195,6 +278,14 @@ impl WorkerLocalDurabilityState {
 
         for ticket in tickets {
             self.set_data_complete(ticket);
+            #[cfg(feature = "bench")]
+            if let Some(ts) = observed_at {
+                let idx = self.slot_index(ticket);
+                let slots = self.completed_observed_at.get_or_insert_with(|| {
+                    vec![None; self.completed_slots.len()].into_boxed_slice()
+                });
+                slots[idx] = Some((ticket, ts));
+            }
         }
         Ok(())
     }
@@ -204,6 +295,18 @@ impl WorkerLocalDurabilityState {
     pub(crate) fn advance_from_coordinator_ring(
         &mut self,
         coordinator: &WalV8ParallelCoordinator,
+    ) -> Result<()> {
+        self.advance_from_coordinator_ring_with_trace(
+            coordinator,
+            #[cfg(feature = "bench")]
+            false,
+        )
+    }
+
+    pub(crate) fn advance_from_coordinator_ring_with_trace(
+        &mut self,
+        coordinator: &WalV8ParallelCoordinator,
+        #[cfg(feature = "bench")] capture_ready_timestamps: bool,
     ) -> Result<()> {
         ensure!(!self.poisoned, "worker-local durability state is poisoned");
         ensure!(
@@ -250,6 +353,8 @@ impl WorkerLocalDurabilityState {
 
         // 2. Advance `ready_ticket_end` across tickets that are folded, `frames_ready`, and
         //    `DATA`-complete.
+        #[cfg(feature = "bench")]
+        let mut batch_ready_now: Option<std::time::Instant> = None;
         while self.ready_ticket_end < self.folded_ticket_end {
             let ticket = self.ready_ticket_end;
             if !self.is_data_complete(ticket) {
@@ -301,6 +406,15 @@ impl WorkerLocalDurabilityState {
             self.ready_ticket_end = ticket
                 .checked_add(1)
                 .context("worker-local ready ticket end overflows")?;
+            #[cfg(feature = "bench")]
+            if capture_ready_timestamps {
+                let ready_now = *batch_ready_now.get_or_insert_with(std::time::Instant::now);
+                let idx = self.slot_index(ticket);
+                let slots = self.ready_observed_at.get_or_insert_with(|| {
+                    vec![None; self.completed_slots.len()].into_boxed_slice()
+                });
+                slots[idx] = Some((ticket, ready_now, payload.producer_inputs_ready_at));
+            }
         }
 
         Ok(())
@@ -468,6 +582,14 @@ impl WorkerLocalDurabilityState {
     pub(crate) fn poison(&mut self) {
         self.poisoned = true;
         self.completed_slots.fill(None);
+        #[cfg(feature = "bench")]
+        if let Some(slots) = self.completed_observed_at.as_mut() {
+            slots.fill(None);
+        }
+        #[cfg(feature = "bench")]
+        if let Some(slots) = self.ready_observed_at.as_mut() {
+            slots.fill(None);
+        }
         self.folded_digests.clear();
         self.ready_tickets.clear();
         self.ready_reserved_bytes = 0;
@@ -1057,6 +1179,83 @@ mod tests {
         floor_coord.poison();
         floor_local.poison();
         drop(floor_guards);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_local_trace_preserves_cross_cycle_t1_and_skips_alloc_when_off() -> Result<()> {
+        // 1. OFF-mode fast path allocates neither timestamp ring.
+        let off_coord = coordinator_cursor(4, 0, test_header(18, 0x91))?;
+        let mut off_local = new_local(&off_coord);
+        let b0 = test_batch(1);
+        let e0 = admit_and_encode(&b0, &off_coord)?;
+        publish_ready_ticket(&off_coord, &e0)?;
+        off_local.on_data_group_completed(&off_coord, 0..1)?;
+        off_local.advance_from_coordinator_ring(&off_coord)?;
+        assert!(off_local.completed_observed_at.is_none());
+        assert!(off_local.ready_observed_at.is_none());
+        off_coord.poison();
+        off_local.poison();
+        drop(e0);
+
+        // 2. Cross-cycle T1 preservation: tickets 0 and 1 both become ready before cycle 1
+        //    publishes ticket 0; after publishing [0, 1), ticket 1 retains its original T1.
+        let coord = coordinator_cursor(4, 0, test_header(19, 0x92))?;
+        coord.set_durability_cycle_trace_enabled(true);
+        let mut local = new_local(&coord);
+        let b0 = test_batch(1);
+        let b1 = test_batch(2);
+        let mut e0 = admit_and_encode(&b0, &coord)?;
+        let e1 = admit_and_encode(&b1, &coord)?;
+        publish_ready_ticket(&coord, &e0)?;
+        publish_ready_ticket(&coord, &e1)?;
+
+        let t0_ts = std::time::Instant::now();
+        local.on_data_group_completed_with_observed_at(&coord, 0..2, Some(t0_ts))?;
+        local.advance_from_coordinator_ring_with_trace(&coord, true)?;
+        let (_, _, t1_in_ticket0, t1_obs_ticket0) = local.cycle_t0_t1_timestamps(0, 1);
+        let (_, _, t1_in_ticket1_before, t1_obs_ticket1_before) =
+            local.cycle_t0_t1_timestamps(1, 2);
+        assert!(t1_in_ticket0.is_some());
+        assert!(t1_obs_ticket0.is_some());
+        assert!(t1_in_ticket0.unwrap() <= t1_obs_ticket0.unwrap());
+        assert_eq!(t1_in_ticket1_before, t1_in_ticket0);
+        assert_eq!(t1_obs_ticket1_before, t1_obs_ticket0);
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let p0 = local
+            .validated_ready_prefix_at(1)
+            .expect("prefix 0..1 must be ready");
+        let r0 = coord
+            .try_reserve_frontier_with_validated_prefix(p0, |_| Ok(()))?
+            .expect("reserve 0..1");
+        coord.publish_durable_frontier_with_validated_prefix(r0, p0)?;
+        local.on_durable_published_with_frontier_floor(
+            p0.ticket_end,
+            r0.preceding_ticket_end,
+            p0.prefix_digest,
+        )?;
+        let post_publish = std::time::Instant::now();
+
+        let (t0_after, _, t1_in_ticket1_after, t1_obs_ticket1_after) =
+            local.cycle_t0_t1_timestamps(1, 2);
+        assert_eq!(t0_after, Some(t0_ts));
+        assert_eq!(
+            t1_in_ticket1_after, t1_in_ticket1_before,
+            "ticket 1's T1 inputs_ready must not be overwritten on cycle 0 publish"
+        );
+        assert_eq!(
+            t1_obs_ticket1_after, t1_obs_ticket1_before,
+            "ticket 1's T1 observed_ready must not be overwritten on cycle 0 publish"
+        );
+        assert!(t1_obs_ticket1_after.expect("t1_obs present") < post_publish);
+
+        let check = coord.poison_ticket_prefix_if_pending(1);
+        e0.disarm_after_durable_prefix_check(&check);
+        coord.poison();
+        local.poison();
+        drop(e1);
         Ok(())
     }
 }

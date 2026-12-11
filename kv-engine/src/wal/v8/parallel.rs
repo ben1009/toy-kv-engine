@@ -455,6 +455,8 @@ struct CoordinatorInner {
     /// diagnostics are enabled for this WAL.
     #[cfg(feature = "bench")]
     data_completion_timestamps_enabled: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "bench")]
+    durability_cycle_trace_enabled: AtomicBool,
     /// Collect cursor progress counters without enabling detailed snapshots.
     #[cfg(feature = "bench")]
     progress_counters_enabled: AtomicBool,
@@ -529,6 +531,8 @@ pub(crate) struct TicketProgressPayload {
     pub(crate) write_class: Option<WalV8WriteClass>,
     pub(crate) digest_ready: Option<WalV8DigestReady>,
     pub(crate) frames_ready: bool,
+    #[cfg(feature = "bench")]
+    pub(crate) producer_inputs_ready_at: Option<Instant>,
 }
 
 /// Successful completion of one physical DATA worker group. The containing
@@ -640,7 +644,11 @@ impl TicketProgressRing {
         Ok(())
     }
 
-    fn publish_digest(&self, digest: WalV8DigestReady) -> Result<bool> {
+    fn publish_digest(
+        &self,
+        digest: WalV8DigestReady,
+        #[cfg(feature = "bench")] capture_trace_timestamps: bool,
+    ) -> Result<bool> {
         let mut payload = self.cell(digest.segment_ticket)?.payload.lock();
         self.validate_digest_locked(
             &payload,
@@ -651,10 +659,21 @@ impl TicketProgressRing {
             return Ok(false);
         }
         payload.digest_ready = Some(digest);
+        #[cfg(feature = "bench")]
+        if capture_trace_timestamps
+            && payload.frames_ready
+            && payload.producer_inputs_ready_at.is_none()
+        {
+            payload.producer_inputs_ready_at = Some(Instant::now());
+        }
         Ok(true)
     }
 
-    fn publish_digest_and_frames_ready(&self, digest: WalV8DigestReady) -> Result<bool> {
+    fn publish_digest_and_frames_ready(
+        &self,
+        digest: WalV8DigestReady,
+        #[cfg(feature = "bench")] capture_trace_timestamps: bool,
+    ) -> Result<bool> {
         let mut payload = self.cell(digest.segment_ticket)?.payload.lock();
         self.validate_digest_locked(
             &payload,
@@ -668,10 +687,19 @@ impl TicketProgressRing {
             return Ok(false);
         }
         payload.frames_ready = true;
+        #[cfg(feature = "bench")]
+        if capture_trace_timestamps && payload.producer_inputs_ready_at.is_none() {
+            payload.producer_inputs_ready_at = Some(Instant::now());
+        }
         Ok(true)
     }
 
-    fn mark_frames_ready(&self, segment_incarnation: [u8; 16], ticket: u64) -> Result<bool> {
+    fn mark_frames_ready(
+        &self,
+        segment_incarnation: [u8; 16],
+        ticket: u64,
+        #[cfg(feature = "bench")] capture_trace_timestamps: bool,
+    ) -> Result<bool> {
         let mut payload = self.cell(ticket)?.payload.lock();
         ensure!(
             !self.poisoned.load(Ordering::Acquire),
@@ -690,6 +718,13 @@ impl TicketProgressRing {
             return Ok(false);
         }
         payload.frames_ready = true;
+        #[cfg(feature = "bench")]
+        if capture_trace_timestamps
+            && payload.digest_ready.is_some()
+            && payload.producer_inputs_ready_at.is_none()
+        {
+            payload.producer_inputs_ready_at = Some(Instant::now());
+        }
         Ok(true)
     }
 
@@ -842,6 +877,14 @@ struct FrontierAllocatorState {
     poisoned: bool,
 }
 
+#[cfg(feature = "bench")]
+#[derive(Debug, Default)]
+pub(super) struct SegmentDurabilityCycleTrace {
+    pub(super) ticket_t0_observed_at: std::collections::BTreeMap<u64, Instant>,
+    pub(super) prev_t7_at: Option<Instant>,
+    pub(super) first_ready_at: Option<(u64, Instant)>,
+}
+
 struct CoordinatorState {
     durable_ticket_end: u64,
     durable_prefix_digest: WalV8Digest,
@@ -854,6 +897,8 @@ struct CoordinatorState {
     completion_batch: Option<Vec<WalV8CompletedGroupEvent>>,
     #[cfg(feature = "bench")]
     progress_diagnostics: WalV8ProgressDiagnostics,
+    #[cfg(feature = "bench")]
+    cycle_trace_state: Option<SegmentDurabilityCycleTrace>,
     #[cfg(feature = "bench")]
     last_scanned_ready_ticket_end: u64,
     next_ticket: u64,
@@ -1015,6 +1060,8 @@ pub(crate) struct WalV8DurabilityPublishMetrics {
     pub(crate) publish_cpu_ns: u64,
     pub(crate) notify_all_wall_ns: u64,
     pub(crate) followers_waiting: u64,
+    #[cfg(feature = "bench")]
+    pub(crate) durable_published_at: Option<Instant>,
 }
 
 struct TicketState {
@@ -1597,7 +1644,11 @@ impl WalV8ParallelCoordinator {
         let Some(progress_ring) = &self.inner.progress_ring else {
             anyhow::bail!("v8 per-ticket progress ring is disabled");
         };
-        let changed = match progress_ring.publish_digest(digest) {
+        let changed = match progress_ring.publish_digest(
+            digest,
+            #[cfg(feature = "bench")]
+            self.durability_cycle_trace_enabled(),
+        ) {
             Ok(changed) => changed,
             Err(error) => {
                 self.poison();
@@ -1619,7 +1670,12 @@ impl WalV8ParallelCoordinator {
         };
         // Buffer insertion wakes the submitter. The owner cannot use this
         // frame until the Reaper enqueues its DATA completion.
-        match progress_ring.mark_frames_ready(self.inner.segment_incarnation, ticket) {
+        match progress_ring.mark_frames_ready(
+            self.inner.segment_incarnation,
+            ticket,
+            #[cfg(feature = "bench")]
+            self.durability_cycle_trace_enabled(),
+        ) {
             Ok(changed) => Ok(changed),
             Err(error) => {
                 self.poison();
@@ -1643,7 +1699,11 @@ impl WalV8ParallelCoordinator {
         let Some(progress_ring) = &self.inner.progress_ring else {
             anyhow::bail!("v8 per-ticket progress ring is disabled");
         };
-        let changed = match progress_ring.publish_digest_and_frames_ready(digest) {
+        let changed = match progress_ring.publish_digest_and_frames_ready(
+            digest,
+            #[cfg(feature = "bench")]
+            self.durability_cycle_trace_enabled(),
+        ) {
             Ok(changed) => changed,
             Err(error) => {
                 self.poison();
@@ -1779,6 +1839,8 @@ impl WalV8ParallelCoordinator {
                     #[cfg(feature = "bench")]
                     progress_diagnostics: WalV8ProgressDiagnostics::default(),
                     #[cfg(feature = "bench")]
+                    cycle_trace_state: None,
+                    #[cfg(feature = "bench")]
                     last_scanned_ready_ticket_end: config.next_ticket,
                     next_ticket: config.next_ticket,
                     last_commit_ts: config.last_commit_ts,
@@ -1837,6 +1899,8 @@ impl WalV8ParallelCoordinator {
                 outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(feature = "bench")]
                 data_completion_timestamps_enabled: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "bench")]
+                durability_cycle_trace_enabled: AtomicBool::new(false),
                 #[cfg(feature = "bench")]
                 progress_counters_enabled: AtomicBool::new(false),
                 #[cfg(feature = "bench")]
@@ -1946,11 +2010,30 @@ impl WalV8ParallelCoordinator {
     }
 
     #[cfg(feature = "bench")]
-    pub(crate) fn capture_data_completion_time(&self) -> Option<Instant> {
+    pub(crate) fn set_durability_cycle_trace_enabled(&self, enabled: bool) {
         self.inner
+            .durability_cycle_trace_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn durability_cycle_trace_enabled(&self) -> bool {
+        self.inner
+            .durability_cycle_trace_enabled
+            .load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn capture_data_completion_time(&self) -> Option<Instant> {
+        (self
+            .inner
             .data_completion_timestamps_enabled
             .load(Ordering::Acquire)
-            .then(Instant::now)
+            || self
+                .inner
+                .durability_cycle_trace_enabled
+                .load(Ordering::Acquire))
+        .then(Instant::now)
     }
 
     #[cfg(feature = "bench")]
@@ -3341,7 +3424,7 @@ impl WalV8ParallelCoordinator {
         self.publish_durable_frontier_with_validated_prefix_metrics(reservation, prefix, true)
     }
 
-    fn publish_durable_frontier_with_validated_prefix_metrics(
+    pub(crate) fn publish_durable_frontier_with_validated_prefix_metrics(
         &self,
         reservation: WalV8FrontierReservation,
         prefix: super::worker_durability::ValidatedReadyPrefix,
@@ -3474,7 +3557,7 @@ impl WalV8ParallelCoordinator {
         )
     }
 
-    fn publish_durable_frontier_with_metrics(
+    pub(crate) fn publish_durable_frontier_with_metrics(
         &self,
         reservation: WalV8FrontierReservation,
         sample: bool,
@@ -3701,11 +3784,11 @@ impl WalV8ParallelCoordinator {
             alloc.last_frontier_ticket_end = reservation.preceding_ticket_end;
             alloc.pending_frontier = None;
         }
+        #[cfg(feature = "bench")]
+        let durable_published_at = Instant::now();
         self.inner
             .durable_ticket_end_atomic
             .store(reservation.ticket_end, Ordering::Release);
-        #[cfg(feature = "bench")]
-        let durable_published_at = Instant::now();
         #[cfg(feature = "bench")]
         if let Some(profile) = self.inner.profile.load_full() {
             profile.record_commit_order_frontier_published(
@@ -3917,6 +4000,7 @@ impl WalV8ParallelCoordinator {
                     .unwrap_or_default(),
                 notify_all_wall_ns,
                 followers_waiting,
+                durable_published_at: Some(durable_published_at),
             };
 
             Ok(metrics)
@@ -4441,6 +4525,8 @@ impl WalV8ParallelCoordinator {
             }
             if can_drive && !state.durability_driver_active {
                 let completion_batch = state.completion_batch.take();
+                #[cfg(feature = "bench")]
+                let cycle_trace_state = state.cycle_trace_state.take();
                 if completion_batch.is_none() && self.progress_cursor_enabled() {
                     poison_locked(&self.inner, &mut state);
                     anyhow::bail!("v8 durability driver completion buffer is missing");
@@ -4450,6 +4536,8 @@ impl WalV8ParallelCoordinator {
                     coordinator: self.clone(),
                     completed: false,
                     completion_batch,
+                    #[cfg(feature = "bench")]
+                    cycle_trace_state,
                 };
                 break Some(driver);
             }
@@ -4717,6 +4805,8 @@ pub(crate) struct WalV8DurabilityDriver {
     coordinator: WalV8ParallelCoordinator,
     completed: bool,
     pub(super) completion_batch: Option<Vec<WalV8CompletedGroupEvent>>,
+    #[cfg(feature = "bench")]
+    pub(super) cycle_trace_state: Option<SegmentDurabilityCycleTrace>,
 }
 
 impl WalV8DurabilityDriver {
@@ -4735,6 +4825,10 @@ impl Drop for WalV8DurabilityDriver {
         if let Some(mut batch) = self.completion_batch.take() {
             batch.clear();
             state.completion_batch = Some(batch);
+        }
+        #[cfg(feature = "bench")]
+        if let Some(cycle_trace_state) = self.cycle_trace_state.take() {
+            state.cycle_trace_state = Some(cycle_trace_state);
         }
         state.durability_driver_active = false;
         let inner = &self.coordinator.inner;
@@ -7099,7 +7193,15 @@ mod tests {
             .progress_ring
             .as_ref()
             .expect("test enables progress ring");
-        assert!(progress_ring.publish_digest(digest).is_err());
+        assert!(
+            progress_ring
+                .publish_digest(
+                    digest,
+                    #[cfg(feature = "bench")]
+                    false,
+                )
+                .is_err()
+        );
         assert_eq!(progress_ring.snapshot(0)?, before);
         assert!(coordinator.mark_digest_ready(digest).is_err());
         assert!(coordinator.is_poisoned());
@@ -7134,7 +7236,15 @@ mod tests {
             .progress_ring
             .as_ref()
             .expect("test enables progress ring");
-        assert!(progress_ring.publish_digest(digest).is_err());
+        assert!(
+            progress_ring
+                .publish_digest(
+                    digest,
+                    #[cfg(feature = "bench")]
+                    false,
+                )
+                .is_err()
+        );
         assert_eq!(progress_ring.snapshot(0)?, before);
         assert!(coordinator.mark_digest_ready(digest).is_err());
         assert!(coordinator.is_poisoned());
@@ -7252,7 +7362,9 @@ mod tests {
             progress_ring
                 .mark_frames_ready(
                     stale_digest.segment_incarnation,
-                    stale_digest.segment_ticket
+                    stale_digest.segment_ticket,
+                    #[cfg(feature = "bench")]
+                    false,
                 )
                 .is_err()
         );

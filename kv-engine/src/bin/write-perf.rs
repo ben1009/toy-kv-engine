@@ -687,6 +687,12 @@ struct Args {
     /// Requires a bench build and PITR V8 (the default when `--pitr` is used).
     #[arg(long, requires = "pitr")]
     wal_sync_diagnostics: bool,
+    /// Capture unified T0-T8 durability-cycle trace and slowest-1% request correlation.
+    #[arg(long, requires = "pitr")]
+    wal_durability_cycle_trace: bool,
+    /// Client resume (`T8`) sampling cadence for `--wal-durability-cycle-trace` (default: 16).
+    #[arg(long, requires = "wal_durability_cycle_trace")]
+    wal_durability_cycle_client_sample_every: Option<u64>,
     /// Capture V8 submission, digest, and durable-prefix ordering HOL waits.
     /// Requires a bench build with PITR V8 Parallel I/O.
     #[arg(long, requires = "pitr")]
@@ -814,6 +820,10 @@ struct HarnessConfig {
     wal_io_mode_explicit: bool,
     expected_v8_data_backend: Option<V8DataBackendArg>,
     wal_sync_diagnostics: bool,
+    #[cfg_attr(not(feature = "bench"), allow(dead_code))]
+    wal_durability_cycle_trace: bool,
+    #[cfg_attr(not(feature = "bench"), allow(dead_code))]
+    wal_durability_cycle_client_sample_every: u64,
     wal_hol_diagnostics: bool,
     wal_completion_timeline: bool,
     wal_completion_timeline_sample_every: Option<u64>,
@@ -942,6 +952,10 @@ impl HarnessConfig {
             wal_io_mode_explicit,
             expected_v8_data_backend: args.expected_v8_data_backend,
             wal_sync_diagnostics: args.wal_sync_diagnostics,
+            wal_durability_cycle_trace: args.wal_durability_cycle_trace,
+            wal_durability_cycle_client_sample_every: args
+                .wal_durability_cycle_client_sample_every
+                .unwrap_or(16),
             wal_hol_diagnostics: args.wal_hol_diagnostics,
             wal_completion_timeline: args.wal_completion_timeline,
             wal_completion_timeline_sample_every: args.wal_completion_timeline_sample_every,
@@ -1761,6 +1775,438 @@ struct WalPipelineRecord {
     #[cfg(feature = "bench")]
     #[serde(skip_serializing_if = "Option::is_none")]
     worker_critical_path: Option<kv_engine::wal::WalWorkerCriticalPathSummary>,
+    #[cfg(feature = "bench")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    durability_cycle_trace: Option<WalV8DurabilityCycleTraceSummary>,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+struct WalV8DurabilityCycleStageSummary {
+    count: usize,
+    mean_ns: f64,
+    p50_ns: u64,
+    p95_ns: u64,
+    p99_ns: u64,
+    max_ns: u64,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+struct WalV8SlowestRequestCorrelation {
+    segment_incarnation: String,
+    ticket: u64,
+    wait_ns: u64,
+    cycle_id: u64,
+    prev_cycle_id: Option<u64>,
+    t7_to_t8_ns: u64,
+    cycle_head_ticket_inputs_ready_to_observed_ready_ns: Option<u64>,
+    cycle_t1_observed_to_t2_ns: Option<u64>,
+    cycle_t1_to_t2_attribution_overflow: bool,
+    cycle_wait_prev_cycle_from_head_ticket_inputs_ready_ns: Option<u64>,
+    cycle_wait_prev_cycle_observed_ns: Option<u64>,
+    cycle_wait_coalesce_ns: Option<u64>,
+    cycle_wait_coordinator_retry_ns: Option<u64>,
+    cycle_extent_prepare_ns: u64,
+    cycle_wait_t1_to_t2_residual_ns: Option<u64>,
+    cycle_t3_to_t4_ns: Option<u64>,
+    cycle_t4_to_t5_ns: Option<u64>,
+    cycle_t5_to_t6_ns: Option<u64>,
+    cycle_t6_to_t7_ns: Option<u64>,
+    prev_cycle_t5_to_t6_ns: Option<u64>,
+    prev_cycle_t6_to_t7_ns: Option<u64>,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+struct WalV8DurabilityCycleTraceSummary {
+    cycle_count: usize,
+    dropped_cycles: u64,
+    invalid_cycle_order_count: usize,
+    t1_to_t2_attribution_overflow_count: usize,
+    missing_t0_cycle_count: usize,
+    missing_head_ticket_inputs_ready_cycle_count: usize,
+    missing_t1_observed_ready_cycle_count: usize,
+    total_observed_client_waits: u64,
+    client_sample_every: u64,
+    slow_wait_threshold_ns: u64,
+    slow_client_wait_count: u64,
+    client_resume_count: usize,
+    dropped_client_resumes: u64,
+    matched_client_resumes: usize,
+    valid_trace_matched_client_resumes: usize,
+    matched_invalid_cycle_client_resumes: usize,
+    unmatched_client_resumes: usize,
+    invalid_client_resume_order_count: usize,
+    match_ratio: f64,
+    valid_trace_match_ratio: f64,
+    drivers: Vec<String>,
+    t0_first_to_t1_observed: WalV8DurabilityCycleStageSummary,
+    t0_last_to_t1_observed: WalV8DurabilityCycleStageSummary,
+    head_ticket_inputs_ready_to_observed_ready: WalV8DurabilityCycleStageSummary,
+    t1_observed_to_t2: WalV8DurabilityCycleStageSummary,
+    wait_prev_cycle_from_head_ticket_inputs_ready: WalV8DurabilityCycleStageSummary,
+    wait_prev_cycle_observed: WalV8DurabilityCycleStageSummary,
+    prev_cycle_overlap_from_t0: WalV8DurabilityCycleStageSummary,
+    wait_coalesce: WalV8DurabilityCycleStageSummary,
+    wait_coordinator_retry: WalV8DurabilityCycleStageSummary,
+    extent_prepare: WalV8DurabilityCycleStageSummary,
+    wait_t1_to_t2_residual: WalV8DurabilityCycleStageSummary,
+    t2_to_t3: WalV8DurabilityCycleStageSummary,
+    t3_to_t4: WalV8DurabilityCycleStageSummary,
+    t4_to_t5: WalV8DurabilityCycleStageSummary,
+    t5_to_t6: WalV8DurabilityCycleStageSummary,
+    t6_to_t7: WalV8DurabilityCycleStageSummary,
+    t7_to_t8: WalV8DurabilityCycleStageSummary,
+    prev_t7_to_t3: WalV8DurabilityCycleStageSummary,
+    slowest_recorded_wal_waits_sort_by: String,
+    slowest_recorded_wal_waits: Vec<WalV8SlowestRequestCorrelation>,
+}
+
+#[cfg(feature = "bench")]
+fn summarize_ns_samples(mut values: Vec<u64>) -> WalV8DurabilityCycleStageSummary {
+    if values.is_empty() {
+        return WalV8DurabilityCycleStageSummary::default();
+    }
+    values.sort_unstable();
+    let count = values.len();
+    let sum: u128 = values.iter().map(|&v| u128::from(v)).sum();
+    let pct = |num: usize, den: usize| -> u64 {
+        let idx = ((count - 1) * num) / den;
+        values[idx]
+    };
+    WalV8DurabilityCycleStageSummary {
+        count,
+        mean_ns: sum as f64 / count as f64,
+        p50_ns: pct(50, 100),
+        p95_ns: pct(95, 100),
+        p99_ns: pct(99, 100),
+        max_ns: values[count - 1],
+    }
+}
+
+#[cfg(feature = "bench")]
+fn hex_incarnation(inc: [u8; 16]) -> String {
+    let mut out = String::with_capacity(32);
+    for byte in inc {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(feature = "bench")]
+fn summarize_wal_v8_durability_cycle_trace(
+    cycles: Vec<kv_engine::mem_table::WalV8DurabilityCycleRecord>,
+    dropped_cycles: u64,
+    resumes: Vec<kv_engine::mem_table::WalV8ClientRequestRecord>,
+    dropped_client_resumes: u64,
+    total_observed_client_waits: u64,
+    slow_client_wait_count: u64,
+    client_sample_every: u64,
+) -> WalV8DurabilityCycleTraceSummary {
+    use std::collections::{BTreeSet, HashMap};
+
+    let mut drivers_set = BTreeSet::new();
+    let mut invalid_cycle_order_count = 0usize;
+    let mut t1_to_t2_attribution_overflow_count = 0usize;
+    let mut missing_t0_cycle_count = 0usize;
+    let mut missing_head_ticket_inputs_ready_cycle_count = 0usize;
+    let mut missing_t1_observed_ready_cycle_count = 0usize;
+    let mut cycle_valid = vec![false; cycles.len()];
+    let mut t0_first_to_t1_observed = Vec::new();
+    let mut t0_last_to_t1_observed = Vec::new();
+    let mut head_ticket_inputs_ready_to_observed_ready = Vec::new();
+    let mut t1_observed_to_t2 = Vec::new();
+    let mut wait_prev_cycle_from_head_ticket_inputs_ready = Vec::new();
+    let mut wait_prev_cycle_observed = Vec::with_capacity(cycles.len());
+    let mut prev_cycle_overlap_from_t0 = Vec::with_capacity(cycles.len());
+    let mut wait_coalesce = Vec::with_capacity(cycles.len());
+    let mut wait_coordinator_retry = Vec::with_capacity(cycles.len());
+    let mut extent_prepare = Vec::with_capacity(cycles.len());
+    let mut wait_t1_to_t2_residual = Vec::with_capacity(cycles.len());
+    let mut t2_to_t3 = Vec::with_capacity(cycles.len());
+    let mut t3_to_t4 = Vec::with_capacity(cycles.len());
+    let mut t4_to_t5 = Vec::with_capacity(cycles.len());
+    let mut t5_to_t6 = Vec::with_capacity(cycles.len());
+    let mut t6_to_t7 = Vec::with_capacity(cycles.len());
+    let mut prev_t7_to_t3 = Vec::new();
+
+    let mut by_incarnation: HashMap<[u8; 16], Vec<usize>> = HashMap::new();
+    for (idx, c) in cycles.iter().enumerate() {
+        drivers_set.insert(
+            match c.driver {
+                kv_engine::mem_table::WalV8DurabilityDriverKind::Segment => "segment",
+                kv_engine::mem_table::WalV8DurabilityDriverKind::WorkerLocal => "worker_local",
+            }
+            .to_string(),
+        );
+        by_incarnation
+            .entry(c.segment_incarnation)
+            .or_default()
+            .push(idx);
+
+        if c.t0_first_data_cqe_observed_ns.is_none() || c.t0_last_data_cqe_observed_ns.is_none() {
+            missing_t0_cycle_count += 1;
+        }
+        if c.head_ticket_inputs_ready_ns.is_none() {
+            missing_head_ticket_inputs_ready_cycle_count += 1;
+        }
+        if c.t1_observed_ready_ns.is_none() {
+            missing_t1_observed_ready_cycle_count += 1;
+        }
+
+        let (Some(t2), Some(t3), Some(t4), Some(t5), Some(t6)) = (
+            c.t2_group_selected_ns,
+            c.t3_frontier_submitted_ns,
+            c.t4_frontier_cqe_observed_ns,
+            c.t5_fsync_submitted_ns,
+            c.t6_fsync_cqe_observed_ns,
+        ) else {
+            invalid_cycle_order_count += 1;
+            continue;
+        };
+        let t0_order_ok = match (
+            c.t0_first_data_cqe_observed_ns,
+            c.t0_last_data_cqe_observed_ns,
+        ) {
+            (Some(first), Some(last)) => first <= last,
+            _ => true,
+        };
+        let t1_inputs_order_ok = match (c.head_ticket_inputs_ready_ns, c.t1_observed_ready_ns) {
+            (Some(t1_in), Some(t1_obs)) => t1_in <= t1_obs,
+            (Some(t1_in), None) => t1_in <= t2,
+            _ => true,
+        };
+        let t1_order_ok = c.t1_observed_ready_ns.is_none_or(|t1| t1 <= t2);
+        let stage_order_ok =
+            t2 <= t3 && t3 <= t4 && t4 <= t5 && t5 <= t6 && t6 <= c.t7_durable_published_ns;
+        if !t0_order_ok || !t1_inputs_order_ok || !t1_order_ok || !stage_order_ok {
+            invalid_cycle_order_count += 1;
+            continue;
+        }
+        cycle_valid[idx] = true;
+
+        if let (Some(t0_first), Some(t1_obs)) =
+            (c.t0_first_data_cqe_observed_ns, c.t1_observed_ready_ns)
+            && let Some(delta) = t1_obs.checked_sub(t0_first)
+        {
+            t0_first_to_t1_observed.push(delta);
+        }
+        if let (Some(t0_last), Some(t1_obs)) =
+            (c.t0_last_data_cqe_observed_ns, c.t1_observed_ready_ns)
+            && let Some(delta) = t1_obs.checked_sub(t0_last)
+        {
+            t0_last_to_t1_observed.push(delta);
+        }
+        if let (Some(t1_in), Some(t1_obs)) = (c.head_ticket_inputs_ready_ns, c.t1_observed_ready_ns)
+        {
+            head_ticket_inputs_ready_to_observed_ready.push(t1_obs - t1_in);
+        }
+        if let Some(t1_obs) = c.t1_observed_ready_ns {
+            t1_observed_to_t2.push(t2 - t1_obs);
+        }
+        if let Some(wait_inputs) = c.wait_prev_cycle_from_head_ticket_inputs_ready_ns {
+            wait_prev_cycle_from_head_ticket_inputs_ready.push(wait_inputs);
+        }
+        prev_cycle_overlap_from_t0.push(c.prev_cycle_overlap_from_t0_ns);
+        extent_prepare.push(c.extent_prepare_ns);
+        if c.t1_to_t2_attribution_overflow {
+            t1_to_t2_attribution_overflow_count += 1;
+        } else {
+            wait_prev_cycle_observed.push(c.wait_prev_cycle_observed_ns);
+            wait_coalesce.push(c.wait_coalesce_ns);
+            wait_coordinator_retry.push(c.wait_coordinator_retry_ns);
+            wait_t1_to_t2_residual.push(c.wait_t1_to_t2_residual_ns);
+        }
+        t2_to_t3.push(t3 - t2);
+        t3_to_t4.push(t4 - t3);
+        t4_to_t5.push(t5 - t4);
+        t5_to_t6.push(t6 - t5);
+        t6_to_t7.push(c.t7_durable_published_ns - t6);
+        if let Some(gap) = c.prev_t7_to_t3_ns {
+            prev_t7_to_t3.push(gap);
+        }
+    }
+    for indices in by_incarnation.values_mut() {
+        indices.sort_by_key(|&idx| cycles[idx].ticket_start);
+    }
+
+    let mut matched_client_resumes = 0usize;
+    let mut valid_trace_matched_client_resumes = 0usize;
+    let mut matched_invalid_cycle_client_resumes = 0usize;
+    let mut unmatched_client_resumes = 0usize;
+    let mut invalid_client_resume_order_count = 0usize;
+    let mut t7_to_t8 = Vec::new();
+    let mut correlated = Vec::new();
+
+    for req in &resumes {
+        let Some(indices) = by_incarnation.get(&req.segment_incarnation) else {
+            unmatched_client_resumes += 1;
+            continue;
+        };
+        let pos = indices.partition_point(|&idx| cycles[idx].ticket_end <= req.ticket);
+        let Some(&cycle_idx) = indices.get(pos) else {
+            unmatched_client_resumes += 1;
+            continue;
+        };
+        let cycle = &cycles[cycle_idx];
+        if req.ticket < cycle.ticket_start || req.ticket >= cycle.ticket_end {
+            unmatched_client_resumes += 1;
+            continue;
+        }
+        matched_client_resumes += 1;
+        if !cycle_valid[cycle_idx] {
+            matched_invalid_cycle_client_resumes += 1;
+            continue;
+        }
+        let Some(t7_to_t8_ns) = req
+            .t8_client_resumed_ns
+            .checked_sub(cycle.t7_durable_published_ns)
+        else {
+            invalid_client_resume_order_count += 1;
+            continue;
+        };
+        valid_trace_matched_client_resumes += 1;
+        t7_to_t8.push(t7_to_t8_ns);
+        let prev_cycle = pos.checked_sub(1).and_then(|p| {
+            let prev_idx = indices[p];
+            let candidate = &cycles[prev_idx];
+            (cycle_valid[prev_idx] && candidate.ticket_end == cycle.ticket_start)
+                .then_some(candidate)
+        });
+        correlated.push(WalV8SlowestRequestCorrelation {
+            segment_incarnation: hex_incarnation(req.segment_incarnation),
+            ticket: req.ticket,
+            wait_ns: req.wait_ns,
+            cycle_id: cycle.cycle_id,
+            prev_cycle_id: prev_cycle.map(|p| p.cycle_id),
+            t7_to_t8_ns,
+            cycle_head_ticket_inputs_ready_to_observed_ready_ns: match (
+                cycle.head_ticket_inputs_ready_ns,
+                cycle.t1_observed_ready_ns,
+            ) {
+                (Some(t1_in), Some(t1_obs)) => t1_obs.checked_sub(t1_in),
+                _ => None,
+            },
+            cycle_t1_observed_to_t2_ns: match (
+                cycle.t1_observed_ready_ns,
+                cycle.t2_group_selected_ns,
+            ) {
+                (Some(t1_obs), Some(t2)) => t2.checked_sub(t1_obs),
+                _ => None,
+            },
+            cycle_t1_to_t2_attribution_overflow: cycle.t1_to_t2_attribution_overflow,
+            cycle_wait_prev_cycle_from_head_ticket_inputs_ready_ns: cycle
+                .wait_prev_cycle_from_head_ticket_inputs_ready_ns,
+            cycle_wait_prev_cycle_observed_ns: (!cycle.t1_to_t2_attribution_overflow)
+                .then_some(cycle.wait_prev_cycle_observed_ns),
+            cycle_wait_coalesce_ns: (!cycle.t1_to_t2_attribution_overflow)
+                .then_some(cycle.wait_coalesce_ns),
+            cycle_wait_coordinator_retry_ns: (!cycle.t1_to_t2_attribution_overflow)
+                .then_some(cycle.wait_coordinator_retry_ns),
+            cycle_extent_prepare_ns: cycle.extent_prepare_ns,
+            cycle_wait_t1_to_t2_residual_ns: (!cycle.t1_to_t2_attribution_overflow)
+                .then_some(cycle.wait_t1_to_t2_residual_ns),
+            cycle_t3_to_t4_ns: match (
+                cycle.t3_frontier_submitted_ns,
+                cycle.t4_frontier_cqe_observed_ns,
+            ) {
+                (Some(t3), Some(t4)) => t4.checked_sub(t3),
+                _ => None,
+            },
+            cycle_t4_to_t5_ns: match (
+                cycle.t4_frontier_cqe_observed_ns,
+                cycle.t5_fsync_submitted_ns,
+            ) {
+                (Some(t4), Some(t5)) => t5.checked_sub(t4),
+                _ => None,
+            },
+            cycle_t5_to_t6_ns: match (cycle.t5_fsync_submitted_ns, cycle.t6_fsync_cqe_observed_ns) {
+                (Some(t5), Some(t6)) => t6.checked_sub(t5),
+                _ => None,
+            },
+            cycle_t6_to_t7_ns: cycle
+                .t6_fsync_cqe_observed_ns
+                .and_then(|t6| cycle.t7_durable_published_ns.checked_sub(t6)),
+            prev_cycle_t5_to_t6_ns: prev_cycle.and_then(|p| {
+                match (p.t5_fsync_submitted_ns, p.t6_fsync_cqe_observed_ns) {
+                    (Some(t5), Some(t6)) => t6.checked_sub(t5),
+                    _ => None,
+                }
+            }),
+            prev_cycle_t6_to_t7_ns: prev_cycle.and_then(|p| {
+                p.t6_fsync_cqe_observed_ns
+                    .and_then(|t6| p.t7_durable_published_ns.checked_sub(t6))
+            }),
+        });
+    }
+
+    correlated.sort_by(|a, b| {
+        b.wait_ns
+            .cmp(&a.wait_ns)
+            .then_with(|| b.ticket.cmp(&a.ticket))
+    });
+    let tail_count = correlated.len().div_ceil(100).min(50);
+    correlated.truncate(tail_count);
+    let match_ratio = if resumes.is_empty() {
+        1.0
+    } else {
+        matched_client_resumes as f64 / resumes.len() as f64
+    };
+    let valid_trace_match_ratio = if resumes.is_empty() {
+        1.0
+    } else {
+        valid_trace_matched_client_resumes as f64 / resumes.len() as f64
+    };
+
+    WalV8DurabilityCycleTraceSummary {
+        cycle_count: cycles.len(),
+        dropped_cycles,
+        invalid_cycle_order_count,
+        t1_to_t2_attribution_overflow_count,
+        missing_t0_cycle_count,
+        missing_head_ticket_inputs_ready_cycle_count,
+        missing_t1_observed_ready_cycle_count,
+        total_observed_client_waits,
+        client_sample_every,
+        slow_wait_threshold_ns: kv_engine::mem_table::WAL_V8_CLIENT_SLOW_WAIT_THRESHOLD_NS,
+        slow_client_wait_count,
+        client_resume_count: resumes.len(),
+        dropped_client_resumes,
+        matched_client_resumes,
+        valid_trace_matched_client_resumes,
+        matched_invalid_cycle_client_resumes,
+        unmatched_client_resumes,
+        invalid_client_resume_order_count,
+        match_ratio,
+        valid_trace_match_ratio,
+        drivers: drivers_set.into_iter().collect(),
+        t0_first_to_t1_observed: summarize_ns_samples(t0_first_to_t1_observed),
+        t0_last_to_t1_observed: summarize_ns_samples(t0_last_to_t1_observed),
+        head_ticket_inputs_ready_to_observed_ready: summarize_ns_samples(
+            head_ticket_inputs_ready_to_observed_ready,
+        ),
+        t1_observed_to_t2: summarize_ns_samples(t1_observed_to_t2),
+        wait_prev_cycle_from_head_ticket_inputs_ready: summarize_ns_samples(
+            wait_prev_cycle_from_head_ticket_inputs_ready,
+        ),
+        wait_prev_cycle_observed: summarize_ns_samples(wait_prev_cycle_observed),
+        prev_cycle_overlap_from_t0: summarize_ns_samples(prev_cycle_overlap_from_t0),
+        wait_coalesce: summarize_ns_samples(wait_coalesce),
+        wait_coordinator_retry: summarize_ns_samples(wait_coordinator_retry),
+        extent_prepare: summarize_ns_samples(extent_prepare),
+        wait_t1_to_t2_residual: summarize_ns_samples(wait_t1_to_t2_residual),
+        t2_to_t3: summarize_ns_samples(t2_to_t3),
+        t3_to_t4: summarize_ns_samples(t3_to_t4),
+        t4_to_t5: summarize_ns_samples(t4_to_t5),
+        t5_to_t6: summarize_ns_samples(t5_to_t6),
+        t6_to_t7: summarize_ns_samples(t6_to_t7),
+        t7_to_t8: summarize_ns_samples(t7_to_t8),
+        prev_t7_to_t3: summarize_ns_samples(prev_t7_to_t3),
+        slowest_recorded_wal_waits_sort_by: "wal_wait_ns_desc".to_string(),
+        slowest_recorded_wal_waits: correlated,
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -2917,11 +3363,13 @@ impl From<kv_engine_wrapper::mem_table::WalSyncObservation> for WalSyncObservati
 }
 
 #[cfg(feature = "bench")]
+#[allow(clippy::too_many_arguments)]
 fn wal_pipeline_record(
     engine: &KvEngine,
     detailed: bool,
     hol_diagnostics_enabled: bool,
     completion_timeline_enabled: bool,
+    durability_cycle_trace_enabled: bool,
     wal_run_info: WalRunInfo,
     wal_io_start: Option<WalIoDiagnosticsRecord>,
     wal_cpu_attribution_sample_every: Option<u64>,
@@ -2957,6 +3405,21 @@ fn wal_pipeline_record(
             .into_iter()
             .map(WalSyncObservationRecord::from)
             .collect()
+    });
+    let durability_cycle_trace = durability_cycle_trace_enabled.then(|| {
+        let (cycles, dropped_cycles) = engine.write_profile_v8_durability_cycles();
+        let (resumes, dropped_client_resumes) = engine.write_profile_v8_client_resumes();
+        let (total_observed_client_waits, slow_client_wait_count, client_sample_every) =
+            engine.write_profile_v8_client_resume_stats();
+        summarize_wal_v8_durability_cycle_trace(
+            cycles,
+            dropped_cycles,
+            resumes,
+            dropped_client_resumes,
+            total_observed_client_waits,
+            slow_client_wait_count,
+            client_sample_every,
+        )
     });
     let completion_handoff_timeline =
         completion_timeline_enabled.then(|| WalCompletionHandoffTimelineRunRecord {
@@ -3184,6 +3647,7 @@ fn wal_pipeline_record(
         async_point_native_count: Some(profile.async_point_native_count),
         blocking_executor: None,
         worker_critical_path,
+        durability_cycle_trace,
     }))
 }
 
@@ -6192,6 +6656,10 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         engine.set_wal_sync_diagnostics_enabled(
             (cfg.profile || cfg.wal_sync_diagnostics) && wal_run_info.runtime_counters_available(),
         )?;
+        engine.set_wal_v8_durability_cycle_trace(
+            cfg.wal_durability_cycle_trace && wal_run_info.runtime_counters_available(),
+            cfg.wal_durability_cycle_client_sample_every,
+        )?;
         engine.set_wal_hol_diagnostics_enabled(cfg.wal_hol_diagnostics)?;
         engine.set_wal_v8_completion_timeline_sample_every(
             cfg.wal_completion_timeline
@@ -6438,6 +6906,7 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         cfg.profile || cfg.wal_sync_diagnostics,
         cfg.wal_hol_diagnostics,
         cfg.wal_completion_timeline,
+        cfg.wal_durability_cycle_trace,
         wal_run_info,
         wal_io_start,
         cfg.wal_cpu_attribution_sample_every,
@@ -6548,6 +7017,10 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         engine.set_wal_sync_diagnostics_enabled(
             (cfg.profile || cfg.wal_sync_diagnostics) && wal_run_info.runtime_counters_available(),
         )?;
+        engine.set_wal_v8_durability_cycle_trace(
+            cfg.wal_durability_cycle_trace && wal_run_info.runtime_counters_available(),
+            cfg.wal_durability_cycle_client_sample_every,
+        )?;
         engine.set_wal_hol_diagnostics_enabled(cfg.wal_hol_diagnostics)?;
         engine.set_wal_v8_completion_timeline_sample_every(
             cfg.wal_completion_timeline
@@ -6647,6 +7120,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         cfg.profile || cfg.wal_sync_diagnostics,
         cfg.wal_hol_diagnostics,
         cfg.wal_completion_timeline,
+        cfg.wal_durability_cycle_trace,
         wal_run_info,
         wal_io_start,
         cfg.wal_cpu_attribution_sample_every,
@@ -6758,6 +7232,10 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
         engine.set_commit_order_trace_limit(cfg.commit_order_trace_limit)?;
         engine.set_wal_sync_diagnostics_enabled(
             (cfg.profile || cfg.wal_sync_diagnostics) && wal_run_info.runtime_counters_available(),
+        )?;
+        engine.set_wal_v8_durability_cycle_trace(
+            cfg.wal_durability_cycle_trace && wal_run_info.runtime_counters_available(),
+            cfg.wal_durability_cycle_client_sample_every,
         )?;
         engine.set_wal_hol_diagnostics_enabled(cfg.wal_hol_diagnostics)?;
         engine.set_wal_v8_completion_timeline_sample_every(
@@ -6895,6 +7373,7 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
         cfg.profile || cfg.wal_sync_diagnostics,
         cfg.wal_hol_diagnostics,
         cfg.wal_completion_timeline,
+        cfg.wal_durability_cycle_trace,
         wal_run_info,
         wal_io_start,
         cfg.wal_cpu_attribution_sample_every,
@@ -7047,6 +7526,10 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
         engine.set_commit_order_trace_limit(cfg.commit_order_trace_limit)?;
         engine.set_wal_sync_diagnostics_enabled(
             (cfg.profile || cfg.wal_sync_diagnostics) && wal_run_info.runtime_counters_available(),
+        )?;
+        engine.set_wal_v8_durability_cycle_trace(
+            cfg.wal_durability_cycle_trace && wal_run_info.runtime_counters_available(),
+            cfg.wal_durability_cycle_client_sample_every,
         )?;
         engine.set_wal_hol_diagnostics_enabled(cfg.wal_hol_diagnostics)?;
         engine.set_wal_v8_completion_timeline_sample_every(
@@ -7207,6 +7690,7 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
         cfg.profile || cfg.wal_sync_diagnostics,
         cfg.wal_hol_diagnostics,
         cfg.wal_completion_timeline,
+        cfg.wal_durability_cycle_trace,
         wal_run_info,
         wal_io_start,
         cfg.wal_cpu_attribution_sample_every,
@@ -12017,6 +12501,22 @@ fn validate_config(cfg: &HarnessConfig) -> Result<()> {
             "--wal-hol-diagnostics requires PITR V8 Parallel I/O"
         );
     }
+    if cfg.wal_durability_cycle_trace {
+        anyhow::ensure!(
+            cfg!(feature = "bench"),
+            "--wal-durability-cycle-trace requires a bench build"
+        );
+        anyhow::ensure!(
+            cfg.pitr
+                && cfg.pitr_format.unwrap_or(PitrFormatArg::V8) == PitrFormatArg::V8
+                && cfg.wal_io_mode == WalIoModeArg::Parallel,
+            "--wal-durability-cycle-trace requires PITR V8 Parallel I/O"
+        );
+        anyhow::ensure!(
+            cfg.wal_durability_cycle_client_sample_every > 0,
+            "--wal-durability-cycle-client-sample-every must be greater than zero"
+        );
+    }
     if cfg.wal_completion_timeline {
         anyhow::ensure!(
             cfg!(feature = "bench"),
@@ -12895,6 +13395,88 @@ mod tests {
             "{leader_error}"
         );
         assert!(Args::try_parse_from(["write-perf", "--wal-hol-diagnostics"]).is_err());
+    }
+
+    #[test]
+    fn wal_durability_cycle_trace_requires_bench_build_and_v8_parallel() {
+        let parallel = HarnessConfig::from_args(
+            Args::try_parse_from([
+                "write-perf",
+                "--pitr",
+                "--wal-io-mode",
+                "parallel",
+                "--wal-durability-cycle-trace",
+            ])
+            .expect("parse V8 durability cycle trace option"),
+        );
+        let result = validate_config(&parallel);
+        if cfg!(feature = "bench") {
+            result.expect("bench build can capture V8 durability cycle trace");
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("requires a bench build")
+            );
+        }
+
+        let v7 = HarnessConfig::from_args(
+            Args::try_parse_from([
+                "write-perf",
+                "--pitr",
+                "--pitr-format",
+                "v7",
+                "--wal-io-mode",
+                "parallel",
+                "--wal-durability-cycle-trace",
+            ])
+            .expect("parse V7 durability cycle trace option"),
+        );
+        let v7_error = validate_config(&v7).unwrap_err().to_string();
+        let expected_v7_error = if cfg!(feature = "bench") {
+            "requires PITR V8 Parallel I/O"
+        } else {
+            "requires a bench build"
+        };
+        assert!(v7_error.contains(expected_v7_error), "{v7_error}");
+
+        let leader = HarnessConfig::from_args(
+            Args::try_parse_from([
+                "write-perf",
+                "--pitr",
+                "--wal-io-mode",
+                "leader",
+                "--wal-durability-cycle-trace",
+            ])
+            .expect("parse Leader durability cycle trace option"),
+        );
+        let leader_error = validate_config(&leader).unwrap_err().to_string();
+        assert!(leader_error.contains(expected_v7_error), "{leader_error}");
+
+        let zero_sample = HarnessConfig::from_args(
+            Args::try_parse_from([
+                "write-perf",
+                "--pitr",
+                "--wal-io-mode",
+                "parallel",
+                "--wal-durability-cycle-trace",
+                "--wal-durability-cycle-client-sample-every",
+                "0",
+            ])
+            .expect("parse zero client sample cadence"),
+        );
+        let zero_sample_error = validate_config(&zero_sample).unwrap_err().to_string();
+        let expected_zero_sample_error = if cfg!(feature = "bench") {
+            "must be greater than zero"
+        } else {
+            "requires a bench build"
+        };
+        assert!(
+            zero_sample_error.contains(expected_zero_sample_error),
+            "{zero_sample_error}"
+        );
+        assert!(Args::try_parse_from(["write-perf", "--wal-durability-cycle-trace"]).is_err());
     }
 
     #[test]
@@ -14393,6 +14975,8 @@ mod tests {
             wal_io_mode_explicit: false,
             expected_v8_data_backend: None,
             wal_sync_diagnostics: false,
+            wal_durability_cycle_trace: false,
+            wal_durability_cycle_client_sample_every: 16,
             wal_hol_diagnostics: false,
             wal_completion_timeline: false,
             wal_completion_timeline_sample_every: None,
@@ -17154,6 +17738,8 @@ mod tests {
             wal_io_mode_explicit: false,
             expected_v8_data_backend: None,
             wal_sync_diagnostics: false,
+            wal_durability_cycle_trace: false,
+            wal_durability_cycle_client_sample_every: 16,
             wal_hol_diagnostics: false,
             wal_completion_timeline: false,
             wal_completion_timeline_sample_every: None,
@@ -17565,5 +18151,307 @@ mod tests {
         assert!(mixed["point_latency"]["p50_ms"].as_f64().is_some());
         assert!(mixed["batch_latency"]["p50_ms"].as_f64().is_some());
         Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn wal_v8_durability_cycle_trace_correlates_slowest_p99_requests() {
+        use kv_engine::mem_table::{
+            WalV8ClientRequestRecord, WalV8DurabilityCycleRecord, WalV8DurabilityDriverKind,
+        };
+
+        let inc = [0xAB; 16];
+        let cycles = vec![
+            WalV8DurabilityCycleRecord {
+                driver: WalV8DurabilityDriverKind::WorkerLocal,
+                segment_incarnation: inc,
+                cycle_id: 1,
+                ticket_start: 0,
+                ticket_end: 40,
+                t0_first_data_cqe_observed_ns: Some(1_000),
+                t0_last_data_cqe_observed_ns: Some(2_000),
+                head_ticket_inputs_ready_ns: Some(2_200),
+                t1_observed_ready_ns: Some(2_500),
+                t2_group_selected_ns: Some(3_000),
+                t3_frontier_submitted_ns: Some(3_500),
+                t4_frontier_cqe_observed_ns: Some(4_500),
+                t5_fsync_submitted_ns: Some(5_000),
+                t6_fsync_cqe_observed_ns: Some(25_000),
+                t7_durable_published_ns: 26_000,
+                prev_cycle_published_ns: None,
+                prev_t7_to_t3_ns: None,
+                wait_prev_cycle_from_head_ticket_inputs_ready_ns: Some(0),
+                wait_prev_cycle_observed_ns: 0,
+                prev_cycle_overlap_from_t0_ns: 0,
+                wait_coalesce_ns: 300,
+                wait_coordinator_retry_ns: 0,
+                extent_prepare_ns: 0,
+                wait_t1_to_t2_residual_ns: 200,
+                t1_to_t2_attribution_overflow: false,
+            },
+            WalV8DurabilityCycleRecord {
+                driver: WalV8DurabilityDriverKind::WorkerLocal,
+                segment_incarnation: inc,
+                cycle_id: 2,
+                ticket_start: 40,
+                ticket_end: 80,
+                t0_first_data_cqe_observed_ns: Some(24_000),
+                t0_last_data_cqe_observed_ns: Some(27_000),
+                head_ticket_inputs_ready_ns: Some(25_500),
+                t1_observed_ready_ns: Some(27_500),
+                t2_group_selected_ns: Some(29_000),
+                t3_frontier_submitted_ns: Some(29_500),
+                t4_frontier_cqe_observed_ns: Some(30_500),
+                t5_fsync_submitted_ns: Some(31_000),
+                t6_fsync_cqe_observed_ns: Some(61_000),
+                t7_durable_published_ns: 62_000,
+                prev_cycle_published_ns: Some(26_000),
+                prev_t7_to_t3_ns: Some(3_500),
+                wait_prev_cycle_from_head_ticket_inputs_ready_ns: Some(500),
+                wait_prev_cycle_observed_ns: 0,
+                prev_cycle_overlap_from_t0_ns: 2_000,
+                wait_coalesce_ns: 1_000,
+                wait_coordinator_retry_ns: 0,
+                extent_prepare_ns: 0,
+                wait_t1_to_t2_residual_ns: 500,
+                t1_to_t2_attribution_overflow: false,
+            },
+            WalV8DurabilityCycleRecord {
+                driver: WalV8DurabilityDriverKind::WorkerLocal,
+                segment_incarnation: inc,
+                cycle_id: 3,
+                ticket_start: 80,
+                ticket_end: 100,
+                t0_first_data_cqe_observed_ns: Some(60_000),
+                t0_last_data_cqe_observed_ns: Some(63_000),
+                head_ticket_inputs_ready_ns: Some(61_500),
+                t1_observed_ready_ns: Some(63_500),
+                t2_group_selected_ns: Some(64_500),
+                t3_frontier_submitted_ns: Some(65_000),
+                t4_frontier_cqe_observed_ns: Some(66_000),
+                t5_fsync_submitted_ns: Some(66_500),
+                t6_fsync_cqe_observed_ns: Some(96_500),
+                t7_durable_published_ns: 97_500,
+                prev_cycle_published_ns: Some(62_000),
+                prev_t7_to_t3_ns: Some(3_000),
+                wait_prev_cycle_from_head_ticket_inputs_ready_ns: Some(500),
+                wait_prev_cycle_observed_ns: 0,
+                prev_cycle_overlap_from_t0_ns: 2_000,
+                wait_coalesce_ns: 800,
+                wait_coordinator_retry_ns: 0,
+                extent_prepare_ns: 0,
+                wait_t1_to_t2_residual_ns: 200,
+                t1_to_t2_attribution_overflow: false,
+            },
+        ];
+
+        let mut resumes = Vec::new();
+        for ticket in 0..100u64 {
+            let (t7, wait_ns): (u64, u64) = if ticket < 40 {
+                (26_000, 10_000 + ticket)
+            } else if ticket < 80 {
+                (
+                    62_000,
+                    if ticket == 77 {
+                        900_000
+                    } else {
+                        20_000 + ticket
+                    },
+                )
+            } else {
+                (97_500, 30_000 + ticket)
+            };
+            resumes.push(WalV8ClientRequestRecord {
+                segment_incarnation: inc,
+                ticket,
+                wait_started_ns: t7.saturating_sub(5_000),
+                t8_client_resumed_ns: t7 + 1_500,
+                wait_ns,
+            });
+        }
+
+        let summary = summarize_wal_v8_durability_cycle_trace(cycles, 0, resumes, 0, 100, 1, 16);
+        assert_eq!(summary.cycle_count, 3);
+        assert_eq!(summary.invalid_cycle_order_count, 0);
+        assert_eq!(summary.missing_t0_cycle_count, 0);
+        assert_eq!(summary.missing_head_ticket_inputs_ready_cycle_count, 0);
+        assert_eq!(summary.missing_t1_observed_ready_cycle_count, 0);
+        assert_eq!(summary.total_observed_client_waits, 100);
+        assert_eq!(summary.slow_client_wait_count, 1);
+        assert_eq!(summary.client_sample_every, 16);
+        assert_eq!(summary.matched_client_resumes, 100);
+        assert_eq!(summary.valid_trace_matched_client_resumes, 100);
+        assert_eq!(summary.matched_invalid_cycle_client_resumes, 0);
+        assert_eq!(summary.unmatched_client_resumes, 0);
+        assert_eq!(summary.invalid_client_resume_order_count, 0);
+        assert!((summary.match_ratio - 1.0).abs() < f64::EPSILON);
+        assert!((summary.valid_trace_match_ratio - 1.0).abs() < f64::EPSILON);
+        assert_eq!(summary.drivers, vec!["worker_local".to_string()]);
+        assert_eq!(summary.t7_to_t8.p50_ns, 1_500);
+        assert_eq!(
+            summary.slowest_recorded_wal_waits_sort_by,
+            "wal_wait_ns_desc"
+        );
+        assert_eq!(summary.slowest_recorded_wal_waits.len(), 1);
+        let slowest = &summary.slowest_recorded_wal_waits[0];
+        assert_eq!(slowest.ticket, 77);
+        assert_eq!(slowest.cycle_id, 2);
+        assert_eq!(slowest.prev_cycle_id, Some(1));
+        assert_eq!(slowest.t7_to_t8_ns, 1_500);
+        assert_eq!(
+            slowest.cycle_head_ticket_inputs_ready_to_observed_ready_ns,
+            Some(2_000)
+        );
+        assert_eq!(
+            slowest.cycle_wait_prev_cycle_from_head_ticket_inputs_ready_ns,
+            Some(500)
+        );
+        assert_eq!(slowest.prev_cycle_t5_to_t6_ns, Some(20_000));
+        assert_eq!(slowest.cycle_t5_to_t6_ns, Some(30_000));
+
+        let record = WalPipelineRecord {
+            durability_cycle_trace: Some(summary),
+            ..WalPipelineRecord::default()
+        };
+        let json = serde_json::to_value(record).expect("serialize durability cycle trace");
+        assert_eq!(json["durability_cycle_trace"]["cycle_count"], 3);
+        assert_eq!(
+            json["durability_cycle_trace"]["slowest_recorded_wal_waits"][0]["cycle_id"],
+            2
+        );
+
+        // Invalid cycles must be excluded from correlation and stage stats; non-contiguous
+        // predecessors must not be reported as `prev_cycle_id`.
+        let invalid_and_gap_cycles = vec![
+            WalV8DurabilityCycleRecord {
+                driver: WalV8DurabilityDriverKind::Segment,
+                segment_incarnation: inc,
+                cycle_id: 1,
+                ticket_start: 0,
+                ticket_end: 10,
+                t0_first_data_cqe_observed_ns: Some(1_000),
+                t0_last_data_cqe_observed_ns: Some(1_500),
+                head_ticket_inputs_ready_ns: Some(1_800),
+                t1_observed_ready_ns: Some(2_000),
+                t2_group_selected_ns: None,
+                t3_frontier_submitted_ns: Some(3_000),
+                t4_frontier_cqe_observed_ns: Some(4_000),
+                t5_fsync_submitted_ns: Some(5_000),
+                t6_fsync_cqe_observed_ns: Some(6_000),
+                t7_durable_published_ns: 7_000,
+                ..WalV8DurabilityCycleRecord::default()
+            },
+            WalV8DurabilityCycleRecord {
+                driver: WalV8DurabilityDriverKind::Segment,
+                segment_incarnation: inc,
+                cycle_id: 2,
+                ticket_start: 20,
+                ticket_end: 30,
+                t0_first_data_cqe_observed_ns: None,
+                t0_last_data_cqe_observed_ns: None,
+                head_ticket_inputs_ready_ns: None,
+                t1_observed_ready_ns: Some(12_000),
+                t2_group_selected_ns: Some(12_500),
+                t3_frontier_submitted_ns: Some(13_000),
+                t4_frontier_cqe_observed_ns: Some(14_000),
+                t5_fsync_submitted_ns: Some(15_000),
+                t6_fsync_cqe_observed_ns: Some(16_000),
+                t7_durable_published_ns: 17_000,
+                ..WalV8DurabilityCycleRecord::default()
+            },
+        ];
+        let invalid_resumes = vec![
+            WalV8ClientRequestRecord {
+                segment_incarnation: inc,
+                ticket: 5,
+                wait_started_ns: 1_000,
+                t8_client_resumed_ns: 7_500,
+                wait_ns: 900_000,
+            },
+            WalV8ClientRequestRecord {
+                segment_incarnation: inc,
+                ticket: 25,
+                wait_started_ns: 10_000,
+                t8_client_resumed_ns: 17_500,
+                wait_ns: 800_000,
+            },
+        ];
+        let invalid_summary = summarize_wal_v8_durability_cycle_trace(
+            invalid_and_gap_cycles,
+            0,
+            invalid_resumes,
+            0,
+            2,
+            2,
+            16,
+        );
+        assert_eq!(invalid_summary.invalid_cycle_order_count, 1);
+        assert_eq!(invalid_summary.missing_t0_cycle_count, 1);
+        assert_eq!(
+            invalid_summary.missing_head_ticket_inputs_ready_cycle_count,
+            1
+        );
+        assert_eq!(invalid_summary.matched_client_resumes, 2);
+        assert_eq!(invalid_summary.matched_invalid_cycle_client_resumes, 1);
+        assert_eq!(invalid_summary.valid_trace_matched_client_resumes, 1);
+        assert_eq!(invalid_summary.t7_to_t8.count, 1);
+        assert_eq!(invalid_summary.slowest_recorded_wal_waits.len(), 1);
+        assert_eq!(invalid_summary.slowest_recorded_wal_waits[0].ticket, 25);
+        assert_eq!(
+            invalid_summary.slowest_recorded_wal_waits[0].prev_cycle_id,
+            None
+        );
+
+        // Overflow in T1->T2 attribution must exclude the wait breakdown while
+        // preserving valid I/O stage timings and client correlation.
+        let overflow_cycle = vec![WalV8DurabilityCycleRecord {
+            driver: WalV8DurabilityDriverKind::WorkerLocal,
+            segment_incarnation: inc,
+            cycle_id: 4,
+            ticket_start: 100,
+            ticket_end: 110,
+            t0_first_data_cqe_observed_ns: Some(1_000),
+            t0_last_data_cqe_observed_ns: Some(1_500),
+            head_ticket_inputs_ready_ns: Some(1_800),
+            t1_observed_ready_ns: Some(2_000),
+            t2_group_selected_ns: Some(2_500),
+            t3_frontier_submitted_ns: Some(3_000),
+            t4_frontier_cqe_observed_ns: Some(4_000),
+            t5_fsync_submitted_ns: Some(5_000),
+            t6_fsync_cqe_observed_ns: Some(25_000),
+            t7_durable_published_ns: 26_000,
+            wait_prev_cycle_observed_ns: 400,
+            wait_coalesce_ns: 300,
+            wait_coordinator_retry_ns: 0,
+            wait_t1_to_t2_residual_ns: 0,
+            t1_to_t2_attribution_overflow: true,
+            ..WalV8DurabilityCycleRecord::default()
+        }];
+        let overflow_resumes = vec![WalV8ClientRequestRecord {
+            segment_incarnation: inc,
+            ticket: 105,
+            wait_started_ns: 1_500,
+            t8_client_resumed_ns: 27_000,
+            wait_ns: 900_000,
+        }];
+        let overflow_summary = summarize_wal_v8_durability_cycle_trace(
+            overflow_cycle,
+            0,
+            overflow_resumes,
+            0,
+            1,
+            1,
+            16,
+        );
+        assert_eq!(overflow_summary.invalid_cycle_order_count, 0);
+        assert_eq!(overflow_summary.t1_to_t2_attribution_overflow_count, 1);
+        assert_eq!(overflow_summary.t5_to_t6.count, 1);
+        assert_eq!(overflow_summary.t5_to_t6.p50_ns, 20_000);
+        assert_eq!(overflow_summary.wait_coalesce.count, 0);
+        assert_eq!(overflow_summary.valid_trace_matched_client_resumes, 1);
+        let overflow_corr = &overflow_summary.slowest_recorded_wal_waits[0];
+        assert!(overflow_corr.cycle_t1_to_t2_attribution_overflow);
+        assert_eq!(overflow_corr.cycle_wait_coalesce_ns, None);
+        assert_eq!(overflow_corr.cycle_t5_to_t6_ns, Some(20_000));
     }
 }

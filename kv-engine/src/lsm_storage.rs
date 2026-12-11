@@ -10229,6 +10229,21 @@ impl KvEngine {
     }
 
     #[cfg(feature = "bench")]
+    pub fn set_wal_v8_durability_cycle_trace(
+        &self,
+        enabled: bool,
+        client_sample_every: u64,
+    ) -> Result<()> {
+        let _active_memtable = self.inner.active_memtable_lock.read();
+
+        self.inner
+            .state
+            .load()
+            .memtable
+            .set_wal_v8_durability_cycle_trace(enabled, client_sample_every)
+    }
+
+    #[cfg(feature = "bench")]
     fn configure_v8_wal_diagnostic(
         &self,
         enabling: bool,
@@ -10487,6 +10502,30 @@ impl KvEngine {
     #[cfg(feature = "bench")]
     pub fn write_profile_sync_observations(&self) -> Vec<crate::mem_table::WalSyncObservation> {
         self.inner.write_profile.wal_sync_observations()
+    }
+
+    /// Unified T0–T7 V8 durability-cycle trace records captured during the last workload.
+    #[cfg(feature = "bench")]
+    pub fn write_profile_v8_durability_cycles(
+        &self,
+    ) -> (Vec<crate::mem_table::WalV8DurabilityCycleRecord>, u64) {
+        self.inner.write_profile.wal_v8_durability_cycles()
+    }
+
+    /// Sampled (or slow-tail) client durability resume records (`T8`) captured during the last
+    /// workload.
+    #[cfg(feature = "bench")]
+    pub fn write_profile_v8_client_resumes(
+        &self,
+    ) -> (Vec<crate::mem_table::WalV8ClientRequestRecord>, u64) {
+        self.inner.write_profile.wal_v8_client_resumes()
+    }
+
+    /// Returns `(total_observed_client_waits, slow_client_wait_count, sample_every)` for the
+    /// unified V8 durability-cycle trace.
+    #[cfg(feature = "bench")]
+    pub fn write_profile_v8_client_resume_stats(&self) -> (u64, u64, u64) {
+        self.inner.write_profile.wal_v8_client_resume_stats()
     }
 
     /// Snapshot bytes for WAL files currently present in the database directory.
