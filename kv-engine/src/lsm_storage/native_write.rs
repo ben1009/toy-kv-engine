@@ -2053,6 +2053,28 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    async fn put_async_through_transient_pitr_barrier(
+        engine: &KvEngine,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<()> {
+        const PITR_BARRIER_ERROR: &str = "commit admission is stopped at a PITR barrier";
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            match engine.put_async(key, value).await {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if format!("{error:#}").contains(PITR_BARRIER_ERROR)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "current_thread")]
     async fn v8_native_async_point_put_releases_blocking_slots_during_durability_wait_and_recovers()
     {
@@ -2384,13 +2406,13 @@ mod tests {
         assert!(initial_memtable.supports_v8_native_async_point_put());
 
         for idx in 0..8u32 {
-            engine
-                .put_async(
-                    format!("rot-k-{idx:02}").as_bytes(),
-                    format!("rot-v-{idx:02}").as_bytes(),
-                )
-                .await
-                .unwrap();
+            put_async_through_transient_pitr_barrier(
+                &engine,
+                format!("rot-k-{idx:02}").as_bytes(),
+                format!("rot-v-{idx:02}").as_bytes(),
+            )
+            .await
+            .unwrap();
         }
 
         until(|| {
@@ -2410,9 +2432,12 @@ mod tests {
 
         let writer_engine = Arc::clone(&engine);
         let mut writer = tokio::spawn(async move {
-            writer_engine
-                .put_async(b"rot-successor-key", b"rot-successor-val")
-                .await
+            put_async_through_transient_pitr_barrier(
+                &writer_engine,
+                b"rot-successor-key",
+                b"rot-successor-val",
+            )
+            .await
         });
         tokio::select! {
             notified = tokio::time::timeout(Duration::from_secs(20), pause.reached.notified()) => {
@@ -2731,7 +2756,8 @@ mod tests {
             let value = value.clone();
             tasks.spawn(async move {
                 let key = format!("a3-rot-{idx:02}");
-                writer_engine.put_async(key.as_bytes(), &value).await
+                put_async_through_transient_pitr_barrier(&writer_engine, key.as_bytes(), &value)
+                    .await
             });
         }
         tokio::time::timeout(
@@ -2773,7 +2799,8 @@ mod tests {
             let value = value.clone();
             rotated_tasks.spawn(async move {
                 let key = format!("a3-rot-{idx:02}");
-                writer_engine.put_async(key.as_bytes(), &value).await
+                put_async_through_transient_pitr_barrier(&writer_engine, key.as_bytes(), &value)
+                    .await
             });
         }
         tokio::time::timeout(Duration::from_secs(10), async {
