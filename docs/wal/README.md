@@ -17,7 +17,8 @@ Per the [RFC 034 closeout](../../rfcs/034-v8-worker-owned-durability-state.md)
 remains a `bench`-only experimental mode while
 [RFC 035](../../rfcs/035-native-async-durability-pipeline-and-default.md)
 ([U1a 24-run baseline qualification](benchmarks/rfc-035-u1a-diagnostics-qualification-24-gcp-20261211.md),
-[U1a 36-run trace qualification](benchmarks/rfc-035-u1a-diagnostics-qualification-36-gcp-20261211.md))
+[U1a 36-run trace qualification](benchmarks/rfc-035-u1a-diagnostics-qualification-36-gcp-20261211.md),
+[U1b 40-run diagnostic study](benchmarks/rfc-035-u1b-diagnostic-study-40-gcp-20261211.md))
 qualifies Native Async durability-pipeline optimizations for production default.
 
 [RFC 025](../../rfcs/025-parallel-wal-embedded-frontiers.md) defines V7's
