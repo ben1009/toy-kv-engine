@@ -35,6 +35,8 @@ struct ReadyTicketAccounting {
 
 #[cfg(feature = "bench")]
 type TicketTimestampRing = Box<[Option<(u64, std::time::Instant)>]>;
+#[cfg(feature = "bench")]
+type ReadyTimestampRing = Box<[Option<(u64, std::time::Instant, Option<std::time::Instant>)>]>;
 
 /// Worker-owned durability state tracking ordered BLAKE3 digest folding,
 /// `DATA` completion, and the contiguous ready prefix without locking
@@ -58,7 +60,7 @@ pub(crate) struct WorkerLocalDurabilityState {
     #[cfg(feature = "bench")]
     completed_observed_at: Option<TicketTimestampRing>,
     #[cfg(feature = "bench")]
-    ready_observed_at: Option<TicketTimestampRing>,
+    ready_observed_at: Option<ReadyTimestampRing>,
     poisoned: bool,
 }
 
@@ -144,7 +146,7 @@ impl WorkerLocalDurabilityState {
         }
         #[cfg(feature = "bench")]
         if let Some(slots) = self.ready_observed_at.as_mut()
-            && slots[idx].is_some_and(|(t, _)| t == ticket)
+            && slots[idx].is_some_and(|(t, _, _)| t == ticket)
         {
             slots[idx] = None;
         }
@@ -159,25 +161,39 @@ impl WorkerLocalDurabilityState {
         Option<std::time::Instant>,
         Option<std::time::Instant>,
         Option<std::time::Instant>,
+        Option<std::time::Instant>,
     ) {
         let mut t0_first: Option<std::time::Instant> = None;
         let mut t0_last: Option<std::time::Instant> = None;
+        let mut t0_ticket_start: Option<std::time::Instant> = None;
         if let Some(slots) = self.completed_observed_at.as_ref() {
             for ticket in ticket_start..ticket_end {
                 let idx = self.slot_index(ticket);
                 if let Some((t, ts)) = slots[idx]
                     && t == ticket
                 {
+                    if ticket == ticket_start {
+                        t0_ticket_start = Some(ts);
+                    }
                     t0_first = Some(t0_first.map_or(ts, |prev| prev.min(ts)));
                     t0_last = Some(t0_last.map_or(ts, |prev| prev.max(ts)));
                 }
             }
         }
-        let t1 = self.ready_observed_at.as_ref().and_then(|slots| {
-            let idx = self.slot_index(ticket_start);
-            slots[idx].and_then(|(t, ts)| (t == ticket_start).then_some(ts))
-        });
-        (t0_first, t0_last, t1)
+        let (t1_observed_ready, producer_inputs_ready_at) = self
+            .ready_observed_at
+            .as_ref()
+            .and_then(|slots| {
+                let idx = self.slot_index(ticket_start);
+                slots[idx]
+                    .and_then(|(t, obs, prod)| (t == ticket_start).then_some((Some(obs), prod)))
+            })
+            .unwrap_or((None, None));
+        let t1_inputs_ready = match (t0_ticket_start, producer_inputs_ready_at) {
+            (Some(t0), Some(prod)) => Some(t0.max(prod)),
+            _ => None,
+        };
+        (t0_first, t0_last, t1_inputs_ready, t1_observed_ready)
     }
 
     /// Validate and record completed `DATA` tickets from an `io_uring` `DATA` CQE group.
@@ -397,7 +413,7 @@ impl WorkerLocalDurabilityState {
                 let slots = self.ready_observed_at.get_or_insert_with(|| {
                     vec![None; self.completed_slots.len()].into_boxed_slice()
                 });
-                slots[idx] = Some((ticket, ready_now));
+                slots[idx] = Some((ticket, ready_now, payload.producer_inputs_ready_at));
             }
         }
 
@@ -1186,6 +1202,7 @@ mod tests {
         // 2. Cross-cycle T1 preservation: tickets 0 and 1 both become ready before cycle 1
         //    publishes ticket 0; after publishing [0, 1), ticket 1 retains its original T1.
         let coord = coordinator_cursor(4, 0, test_header(19, 0x92))?;
+        coord.set_durability_cycle_trace_enabled(true);
         let mut local = new_local(&coord);
         let b0 = test_batch(1);
         let b1 = test_batch(2);
@@ -1197,10 +1214,14 @@ mod tests {
         let t0_ts = std::time::Instant::now();
         local.on_data_group_completed_with_observed_at(&coord, 0..2, Some(t0_ts))?;
         local.advance_from_coordinator_ring_with_trace(&coord, true)?;
-        let (_, _, t1_ticket0) = local.cycle_t0_t1_timestamps(0, 1);
-        let (_, _, t1_ticket1_before) = local.cycle_t0_t1_timestamps(1, 2);
-        assert!(t1_ticket0.is_some());
-        assert_eq!(t1_ticket1_before, t1_ticket0);
+        let (_, _, t1_in_ticket0, t1_obs_ticket0) = local.cycle_t0_t1_timestamps(0, 1);
+        let (_, _, t1_in_ticket1_before, t1_obs_ticket1_before) =
+            local.cycle_t0_t1_timestamps(1, 2);
+        assert!(t1_in_ticket0.is_some());
+        assert!(t1_obs_ticket0.is_some());
+        assert!(t1_in_ticket0.unwrap() <= t1_obs_ticket0.unwrap());
+        assert_eq!(t1_in_ticket1_before, t1_in_ticket0);
+        assert_eq!(t1_obs_ticket1_before, t1_obs_ticket0);
 
         std::thread::sleep(std::time::Duration::from_millis(2));
         let p0 = local
@@ -1217,13 +1238,18 @@ mod tests {
         )?;
         let post_publish = std::time::Instant::now();
 
-        let (t0_after, _, t1_ticket1_after) = local.cycle_t0_t1_timestamps(1, 2);
+        let (t0_after, _, t1_in_ticket1_after, t1_obs_ticket1_after) =
+            local.cycle_t0_t1_timestamps(1, 2);
         assert_eq!(t0_after, Some(t0_ts));
         assert_eq!(
-            t1_ticket1_after, t1_ticket1_before,
-            "ticket 1's T1 must not be overwritten on cycle 0 publish"
+            t1_in_ticket1_after, t1_in_ticket1_before,
+            "ticket 1's T1 inputs_ready must not be overwritten on cycle 0 publish"
         );
-        assert!(t1_ticket1_after.expect("t1 present") < post_publish);
+        assert_eq!(
+            t1_obs_ticket1_after, t1_obs_ticket1_before,
+            "ticket 1's T1 observed_ready must not be overwritten on cycle 0 publish"
+        );
+        assert!(t1_obs_ticket1_after.expect("t1_obs present") < post_publish);
 
         let check = coord.poison_ticket_prefix_if_pending(1);
         e0.disarm_after_durable_prefix_check(&check);

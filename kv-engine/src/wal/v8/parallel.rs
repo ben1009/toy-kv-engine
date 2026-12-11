@@ -531,6 +531,8 @@ pub(crate) struct TicketProgressPayload {
     pub(crate) write_class: Option<WalV8WriteClass>,
     pub(crate) digest_ready: Option<WalV8DigestReady>,
     pub(crate) frames_ready: bool,
+    #[cfg(feature = "bench")]
+    pub(crate) producer_inputs_ready_at: Option<Instant>,
 }
 
 /// Successful completion of one physical DATA worker group. The containing
@@ -642,7 +644,11 @@ impl TicketProgressRing {
         Ok(())
     }
 
-    fn publish_digest(&self, digest: WalV8DigestReady) -> Result<bool> {
+    fn publish_digest(
+        &self,
+        digest: WalV8DigestReady,
+        #[cfg(feature = "bench")] capture_trace_timestamps: bool,
+    ) -> Result<bool> {
         let mut payload = self.cell(digest.segment_ticket)?.payload.lock();
         self.validate_digest_locked(
             &payload,
@@ -653,10 +659,21 @@ impl TicketProgressRing {
             return Ok(false);
         }
         payload.digest_ready = Some(digest);
+        #[cfg(feature = "bench")]
+        if capture_trace_timestamps
+            && payload.frames_ready
+            && payload.producer_inputs_ready_at.is_none()
+        {
+            payload.producer_inputs_ready_at = Some(Instant::now());
+        }
         Ok(true)
     }
 
-    fn publish_digest_and_frames_ready(&self, digest: WalV8DigestReady) -> Result<bool> {
+    fn publish_digest_and_frames_ready(
+        &self,
+        digest: WalV8DigestReady,
+        #[cfg(feature = "bench")] capture_trace_timestamps: bool,
+    ) -> Result<bool> {
         let mut payload = self.cell(digest.segment_ticket)?.payload.lock();
         self.validate_digest_locked(
             &payload,
@@ -670,10 +687,19 @@ impl TicketProgressRing {
             return Ok(false);
         }
         payload.frames_ready = true;
+        #[cfg(feature = "bench")]
+        if capture_trace_timestamps && payload.producer_inputs_ready_at.is_none() {
+            payload.producer_inputs_ready_at = Some(Instant::now());
+        }
         Ok(true)
     }
 
-    fn mark_frames_ready(&self, segment_incarnation: [u8; 16], ticket: u64) -> Result<bool> {
+    fn mark_frames_ready(
+        &self,
+        segment_incarnation: [u8; 16],
+        ticket: u64,
+        #[cfg(feature = "bench")] capture_trace_timestamps: bool,
+    ) -> Result<bool> {
         let mut payload = self.cell(ticket)?.payload.lock();
         ensure!(
             !self.poisoned.load(Ordering::Acquire),
@@ -692,6 +718,13 @@ impl TicketProgressRing {
             return Ok(false);
         }
         payload.frames_ready = true;
+        #[cfg(feature = "bench")]
+        if capture_trace_timestamps
+            && payload.digest_ready.is_some()
+            && payload.producer_inputs_ready_at.is_none()
+        {
+            payload.producer_inputs_ready_at = Some(Instant::now());
+        }
         Ok(true)
     }
 
@@ -1609,7 +1642,11 @@ impl WalV8ParallelCoordinator {
         let Some(progress_ring) = &self.inner.progress_ring else {
             anyhow::bail!("v8 per-ticket progress ring is disabled");
         };
-        let changed = match progress_ring.publish_digest(digest) {
+        let changed = match progress_ring.publish_digest(
+            digest,
+            #[cfg(feature = "bench")]
+            self.durability_cycle_trace_enabled(),
+        ) {
             Ok(changed) => changed,
             Err(error) => {
                 self.poison();
@@ -1631,7 +1668,12 @@ impl WalV8ParallelCoordinator {
         };
         // Buffer insertion wakes the submitter. The owner cannot use this
         // frame until the Reaper enqueues its DATA completion.
-        match progress_ring.mark_frames_ready(self.inner.segment_incarnation, ticket) {
+        match progress_ring.mark_frames_ready(
+            self.inner.segment_incarnation,
+            ticket,
+            #[cfg(feature = "bench")]
+            self.durability_cycle_trace_enabled(),
+        ) {
             Ok(changed) => Ok(changed),
             Err(error) => {
                 self.poison();
@@ -1655,7 +1697,11 @@ impl WalV8ParallelCoordinator {
         let Some(progress_ring) = &self.inner.progress_ring else {
             anyhow::bail!("v8 per-ticket progress ring is disabled");
         };
-        let changed = match progress_ring.publish_digest_and_frames_ready(digest) {
+        let changed = match progress_ring.publish_digest_and_frames_ready(
+            digest,
+            #[cfg(feature = "bench")]
+            self.durability_cycle_trace_enabled(),
+        ) {
             Ok(changed) => changed,
             Err(error) => {
                 self.poison();
@@ -7144,7 +7190,15 @@ mod tests {
             .progress_ring
             .as_ref()
             .expect("test enables progress ring");
-        assert!(progress_ring.publish_digest(digest).is_err());
+        assert!(
+            progress_ring
+                .publish_digest(
+                    digest,
+                    #[cfg(feature = "bench")]
+                    false,
+                )
+                .is_err()
+        );
         assert_eq!(progress_ring.snapshot(0)?, before);
         assert!(coordinator.mark_digest_ready(digest).is_err());
         assert!(coordinator.is_poisoned());
@@ -7179,7 +7233,15 @@ mod tests {
             .progress_ring
             .as_ref()
             .expect("test enables progress ring");
-        assert!(progress_ring.publish_digest(digest).is_err());
+        assert!(
+            progress_ring
+                .publish_digest(
+                    digest,
+                    #[cfg(feature = "bench")]
+                    false,
+                )
+                .is_err()
+        );
         assert_eq!(progress_ring.snapshot(0)?, before);
         assert!(coordinator.mark_digest_ready(digest).is_err());
         assert!(coordinator.is_poisoned());
@@ -7297,7 +7359,9 @@ mod tests {
             progress_ring
                 .mark_frames_ready(
                     stale_digest.segment_incarnation,
-                    stale_digest.segment_ticket
+                    stale_digest.segment_ticket,
+                    #[cfg(feature = "bench")]
+                    false,
                 )
                 .is_err()
         );

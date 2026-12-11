@@ -11546,10 +11546,10 @@ impl WalV8WorkerDurabilityHandler {
                 if let Some(profile) = progress.profile()
                     && profile.wal_v8_durability_cycle_trace_enabled()
                 {
-                    let (t0_first, t0_last, t1_at) = self
+                    let (t0_first, t0_last, t1_inputs_ready_at, t1_observed_ready_at) = self
                         .worker_local
                         .as_ref()
-                        .map_or((None, None, None), |local| {
+                        .map_or((None, None, None, None), |local| {
                             local.cycle_t0_t1_timestamps(first_ticket, ticket_end)
                         });
                     let prev_t7_at = self.cycle_trace.prev_t7_at;
@@ -11568,9 +11568,18 @@ impl WalV8WorkerDurabilityHandler {
                         ),
                         _ => None,
                     };
-                    let wait_prev_cycle_ns = match (prev_t7_at, t1_at) {
-                        (Some(prev_t7), Some(t1)) if prev_t7 > t1 => prev_t7
-                            .saturating_duration_since(t1)
+                    let wait_prev_cycle_from_inputs_ready_ns =
+                        t1_inputs_ready_at.map(|t1_in| match prev_t7_at {
+                            Some(prev_t7) if prev_t7 > t1_in => prev_t7
+                                .saturating_duration_since(t1_in)
+                                .as_nanos()
+                                .min(u64::MAX as u128)
+                                as u64,
+                            _ => 0,
+                        });
+                    let wait_prev_cycle_observed_ns = match (prev_t7_at, t1_observed_ready_at) {
+                        (Some(prev_t7), Some(t1_obs)) if prev_t7 > t1_obs => prev_t7
+                            .saturating_duration_since(t1_obs)
                             .as_nanos()
                             .min(u64::MAX as u128)
                             as u64,
@@ -11584,9 +11593,9 @@ impl WalV8WorkerDurabilityHandler {
                             as u64,
                         _ => 0,
                     };
-                    let t1_to_t2_ns = match (t1_at, t2_at) {
-                        (Some(t1), Some(t2)) if t2 >= t1 => {
-                            t2.saturating_duration_since(t1)
+                    let t1_to_t2_ns = match (t1_observed_ready_at, t2_at) {
+                        (Some(t1_obs), Some(t2)) if t2 >= t1_obs => {
+                            t2.saturating_duration_since(t1_obs)
                                 .as_nanos()
                                 .min(u64::MAX as u128) as u64
                         }
@@ -11595,10 +11604,10 @@ impl WalV8WorkerDurabilityHandler {
                     let wait_coalesce_ns = self.cycle_trace.wait_coalesce_ns;
                     let wait_coordinator_retry_ns = self.cycle_trace.wait_coordinator_retry_ns;
                     let extent_prepare_ns = self.cycle_trace.extent_prepare_ns;
-                    let attributed_wait_ns = wait_prev_cycle_ns
+                    let attributed_wait_ns = wait_prev_cycle_observed_ns
                         .saturating_add(wait_coalesce_ns)
                         .saturating_add(wait_coordinator_retry_ns);
-                    let (wait_scheduling_ns, t1_to_t2_attribution_overflow) =
+                    let (wait_t1_to_t2_residual_ns, t1_to_t2_attribution_overflow) =
                         if attributed_wait_ns > t1_to_t2_ns {
                             (0, true)
                         } else {
@@ -11615,7 +11624,10 @@ impl WalV8WorkerDurabilityHandler {
                                 .map(|ts| profile.monotonic_ns(ts)),
                             t0_last_data_cqe_observed_ns: t0_last
                                 .map(|ts| profile.monotonic_ns(ts)),
-                            t1_ordered_prefix_eligible_ns: t1_at.map(|ts| profile.monotonic_ns(ts)),
+                            t1_inputs_ready_ns: t1_inputs_ready_at
+                                .map(|ts| profile.monotonic_ns(ts)),
+                            t1_observed_ready_ns: t1_observed_ready_at
+                                .map(|ts| profile.monotonic_ns(ts)),
                             t2_group_selected_ns: t2_at.map(|ts| profile.monotonic_ns(ts)),
                             t3_frontier_submitted_ns: t3_at.map(|ts| profile.monotonic_ns(ts)),
                             t4_frontier_cqe_observed_ns: t4_at.map(|ts| profile.monotonic_ns(ts)),
@@ -11624,12 +11636,13 @@ impl WalV8WorkerDurabilityHandler {
                             t7_durable_published_ns: t7_ns,
                             prev_cycle_published_ns,
                             prev_t7_to_t3_ns,
-                            wait_prev_cycle_ns,
+                            wait_prev_cycle_from_inputs_ready_ns,
+                            wait_prev_cycle_observed_ns,
                             prev_cycle_overlap_from_t0_ns,
                             wait_coalesce_ns,
                             wait_coordinator_retry_ns,
                             extent_prepare_ns,
-                            wait_scheduling_ns,
+                            wait_t1_to_t2_residual_ns,
                             t1_to_t2_attribution_overflow,
                         },
                     );
@@ -15272,6 +15285,16 @@ impl WalV8ParallelWriter {
             #[cfg(feature = "bench")]
             let (phase_fdatasync_wall_ns, phase_fdatasync_cpu_ns) =
                 (sync_outcome.phase_wall_ns, sync_outcome.phase_cpu_ns);
+            #[cfg(feature = "bench")]
+            let segment_producer_inputs_ready_at = if cycle_trace_enabled {
+                self.coordinator
+                    .try_read_progress_ring_admitted(first_ticket)
+                    .ok()
+                    .flatten()
+                    .and_then(|payload| payload.producer_inputs_ready_at)
+            } else {
+                None
+            };
             let publish_outcome = self.publish_durability_cycle(
                 cycle,
                 &mut previous,
@@ -15290,7 +15313,7 @@ impl WalV8ParallelWriter {
                 let t5_ns = sync_outcome.t5_at.map(|ts| profile.monotonic_ns(ts));
                 let t6_ns = sync_outcome.t6_at.map(|ts| profile.monotonic_ns(ts));
                 if let Some(t7_at) = publish_outcome.t7_at {
-                    let (t0_first, t0_last, t1_at, prev_t7_at) =
+                    let (t0_first, t0_last, t0_first_ticket, t1_observed_ready_at, prev_t7_at) =
                         if let Some(trace) = driver.cycle_trace_state.as_mut() {
                             let mut t0_first: Option<Instant> = None;
                             let mut t0_last: Option<Instant> = None;
@@ -15301,23 +15324,45 @@ impl WalV8ParallelWriter {
                                 t0_first = Some(t0_first.map_or(ts, |prev| prev.min(ts)));
                                 t0_last = Some(t0_last.map_or(ts, |prev| prev.max(ts)));
                             }
+                            let t0_first_ticket =
+                                trace.ticket_t0_observed_at.get(&first_ticket).copied();
                             trace
                                 .ticket_t0_observed_at
                                 .retain(|&ticket, _| ticket >= frontier_ticket_end);
-                            let t1_at = trace
+                            let t1_observed_ready_at = trace
                                 .first_ready_at
                                 .take()
                                 .filter(|(t, _)| *t == first_ticket)
                                 .map(|(_, ts)| ts);
                             let prev_t7 = trace.prev_t7_at.replace(t7_at);
-                            (t0_first, t0_last, t1_at, prev_t7)
+                            (
+                                t0_first,
+                                t0_last,
+                                t0_first_ticket,
+                                t1_observed_ready_at,
+                                prev_t7,
+                            )
                         } else {
-                            (None, None, None, None)
+                            (None, None, None, None, None)
+                        };
+                    let t1_inputs_ready_at =
+                        match (t0_first_ticket, segment_producer_inputs_ready_at) {
+                            (Some(t0), Some(prod)) => Some(t0.max(prod)),
+                            _ => None,
                         };
                     let prev_cycle_published_ns = prev_t7_at.map(|ts| profile.monotonic_ns(ts));
-                    let wait_prev_cycle_ns = match (prev_t7_at, t1_at) {
-                        (Some(prev_t7), Some(t1)) if prev_t7 > t1 => prev_t7
-                            .saturating_duration_since(t1)
+                    let wait_prev_cycle_from_inputs_ready_ns =
+                        t1_inputs_ready_at.map(|t1_in| match prev_t7_at {
+                            Some(prev_t7) if prev_t7 > t1_in => prev_t7
+                                .saturating_duration_since(t1_in)
+                                .as_nanos()
+                                .min(u64::MAX as u128)
+                                as u64,
+                            _ => 0,
+                        });
+                    let wait_prev_cycle_observed_ns = match (prev_t7_at, t1_observed_ready_at) {
+                        (Some(prev_t7), Some(t1_obs)) if prev_t7 > t1_obs => prev_t7
+                            .saturating_duration_since(t1_obs)
                             .as_nanos()
                             .min(u64::MAX as u128)
                             as u64,
@@ -15334,18 +15379,18 @@ impl WalV8ParallelWriter {
                     let wait_coalesce_ns = segment_coalesce_wait_ns;
                     let wait_coordinator_retry_ns = 0_u64;
                     let extent_prepare_ns = segment_extent_wait_ns;
-                    let t1_to_t2_ns = match (t1_at, segment_t2_at) {
-                        (Some(t1), Some(t2)) if t2 >= t1 => {
-                            t2.saturating_duration_since(t1)
+                    let t1_to_t2_ns = match (t1_observed_ready_at, segment_t2_at) {
+                        (Some(t1_obs), Some(t2)) if t2 >= t1_obs => {
+                            t2.saturating_duration_since(t1_obs)
                                 .as_nanos()
                                 .min(u64::MAX as u128) as u64
                         }
                         _ => 0,
                     };
-                    let attributed_wait_ns = wait_prev_cycle_ns
+                    let attributed_wait_ns = wait_prev_cycle_observed_ns
                         .saturating_add(wait_coalesce_ns)
                         .saturating_add(wait_coordinator_retry_ns);
-                    let (wait_scheduling_ns, t1_to_t2_attribution_overflow) =
+                    let (wait_t1_to_t2_residual_ns, t1_to_t2_attribution_overflow) =
                         if attributed_wait_ns > t1_to_t2_ns {
                             (0, true)
                         } else {
@@ -15370,7 +15415,10 @@ impl WalV8ParallelWriter {
                                 .map(|ts| profile.monotonic_ns(ts)),
                             t0_last_data_cqe_observed_ns: t0_last
                                 .map(|ts| profile.monotonic_ns(ts)),
-                            t1_ordered_prefix_eligible_ns: t1_at.map(|ts| profile.monotonic_ns(ts)),
+                            t1_inputs_ready_ns: t1_inputs_ready_at
+                                .map(|ts| profile.monotonic_ns(ts)),
+                            t1_observed_ready_ns: t1_observed_ready_at
+                                .map(|ts| profile.monotonic_ns(ts)),
                             t2_group_selected_ns: t2_ns,
                             t3_frontier_submitted_ns: t3_ns,
                             t4_frontier_cqe_observed_ns: t4_ns,
@@ -15379,12 +15427,13 @@ impl WalV8ParallelWriter {
                             t7_durable_published_ns: profile.monotonic_ns(t7_at),
                             prev_cycle_published_ns,
                             prev_t7_to_t3_ns,
-                            wait_prev_cycle_ns,
+                            wait_prev_cycle_from_inputs_ready_ns,
+                            wait_prev_cycle_observed_ns,
                             prev_cycle_overlap_from_t0_ns,
                             wait_coalesce_ns,
                             wait_coordinator_retry_ns,
                             extent_prepare_ns,
-                            wait_scheduling_ns,
+                            wait_t1_to_t2_residual_ns,
                             t1_to_t2_attribution_overflow,
                         },
                     );
@@ -37976,7 +38025,8 @@ mod tests {
             assert!(c.ticket_start < c.ticket_end);
             assert!(c.t0_first_data_cqe_observed_ns.is_some());
             assert!(c.t0_last_data_cqe_observed_ns.is_some());
-            assert!(c.t1_ordered_prefix_eligible_ns.is_some());
+            assert!(c.t1_inputs_ready_ns.is_some());
+            assert!(c.t1_observed_ready_ns.is_some());
             assert!(c.t2_group_selected_ns.is_some());
             assert!(c.t3_frontier_submitted_ns.is_some());
             assert!(c.t4_frontier_cqe_observed_ns.is_some());
@@ -37985,25 +38035,27 @@ mod tests {
             assert!(!c.t1_to_t2_attribution_overflow);
             let t0_first = c.t0_first_data_cqe_observed_ns.unwrap();
             let t0_last = c.t0_last_data_cqe_observed_ns.unwrap();
-            let t1 = c.t1_ordered_prefix_eligible_ns.unwrap();
+            let t1_in = c.t1_inputs_ready_ns.unwrap();
+            let t1_obs = c.t1_observed_ready_ns.unwrap();
             let t2 = c.t2_group_selected_ns.unwrap();
             let t3 = c.t3_frontier_submitted_ns.unwrap();
             let t4 = c.t4_frontier_cqe_observed_ns.unwrap();
             let t5 = c.t5_fsync_submitted_ns.unwrap();
             let t6 = c.t6_fsync_cqe_observed_ns.unwrap();
             assert!(t0_first <= t0_last);
-            assert!(t1 <= t2);
+            assert!(t1_in <= t1_obs);
+            assert!(t1_obs <= t2);
             assert!(t2 <= t3);
             assert!(t3 <= t4);
             assert!(t4 <= t5);
             assert!(t5 <= t6);
             assert!(t6 <= c.t7_durable_published_ns);
             assert_eq!(
-                c.wait_prev_cycle_ns
+                c.wait_prev_cycle_observed_ns
                     + c.wait_coalesce_ns
                     + c.wait_coordinator_retry_ns
-                    + c.wait_scheduling_ns,
-                t2 - t1
+                    + c.wait_t1_to_t2_residual_ns,
+                t2 - t1_obs
             );
         }
         for req in resumes {
