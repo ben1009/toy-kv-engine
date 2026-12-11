@@ -2767,6 +2767,20 @@ impl Wal {
     }
 
     #[cfg(feature = "bench")]
+    pub(crate) fn v8_segment_incarnation(&self) -> Option<[u8; 16]> {
+        self.v8_parallel
+            .as_ref()
+            .map(|writer| writer.segment_incarnation())
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn set_wal_v8_durability_cycle_trace_enabled(&self, enabled: bool) {
+        if let Some(writer) = &self.v8_parallel {
+            writer.set_wal_v8_durability_cycle_trace_enabled(enabled);
+        }
+    }
+
+    #[cfg(feature = "bench")]
     pub(crate) fn set_wal_sync_diagnostics_enabled(
         &self,
         profile: &crate::mem_table::WriteProfile,

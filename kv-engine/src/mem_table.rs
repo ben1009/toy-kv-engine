@@ -426,6 +426,20 @@ pub struct WriteProfile {
     commit_order_trace_dropped_records: AtomicU64,
     #[cfg(feature = "bench")]
     commit_order_trace: Mutex<CommitOrderTraceState>,
+    #[cfg(feature = "bench")]
+    origin: std::sync::OnceLock<Instant>,
+    #[cfg(feature = "bench")]
+    wal_v8_durability_cycle_trace_enabled: AtomicBool,
+    #[cfg(feature = "bench")]
+    wal_v8_client_resume_sample_every: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_v8_durability_cycles: Mutex<Vec<WalV8DurabilityCycleRecord>>,
+    #[cfg(feature = "bench")]
+    wal_v8_durability_cycles_dropped: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_v8_client_resumes: Mutex<Vec<WalV8ClientRequestRecord>>,
+    #[cfg(feature = "bench")]
+    wal_v8_client_resumes_dropped: AtomicU64,
 }
 
 /// One logical `fdatasync` call and the WAL progress observed while it ran.
@@ -501,6 +515,52 @@ pub struct WalSyncObservation {
     /// fdatasync duration (retained under its historical name for compatibility).
     pub duration_ns: u64,
     pub succeeded: bool,
+}
+
+/// Which V8 durability driver produced a `WalV8DurabilityCycleRecord`.
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WalV8DurabilityDriverKind {
+    #[default]
+    Segment,
+    WorkerLocal,
+}
+
+/// Unified T0–T7 durability-cycle trace record for RFC 035 U1a/U1b.
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalV8DurabilityCycleRecord {
+    pub driver: WalV8DurabilityDriverKind,
+    pub segment_incarnation: [u8; 16],
+    pub cycle_id: u64,
+    pub ticket_start: u64,
+    pub ticket_end: u64,
+    pub t0_first_data_cqe_observed_ns: Option<u64>,
+    pub t0_last_data_cqe_observed_ns: Option<u64>,
+    pub t1_ordered_prefix_eligible_ns: Option<u64>,
+    pub t2_group_selected_ns: u64,
+    pub t3_frontier_submitted_ns: u64,
+    pub t4_frontier_cqe_observed_ns: u64,
+    pub t5_fsync_submitted_ns: u64,
+    pub t6_fsync_cqe_observed_ns: u64,
+    pub t7_durable_published_ns: u64,
+    pub prev_t7_to_t3_ns: Option<u64>,
+    pub wait_prev_fsync_ns: u64,
+    pub wait_coalesce_ns: u64,
+    pub wait_coordinator_retry_ns: u64,
+    pub wait_extent_pending_ns: u64,
+    pub wait_scheduling_ns: u64,
+}
+
+/// Sampled (or slow-tail) client durability resume record (`T8`) for RFC 035 U1a/U1b.
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalV8ClientRequestRecord {
+    pub segment_incarnation: [u8; 16],
+    pub ticket: u64,
+    pub wait_started_ns: u64,
+    pub t8_client_resumed_ns: u64,
+    pub wait_ns: u64,
 }
 
 /// One sampled V8 DATA request and the group/frontier stages that followed it.
@@ -2537,6 +2597,85 @@ impl WriteProfile {
     pub(crate) fn wal_sync_diagnostics_enabled(&self) -> bool {
         self.wal_sync_diagnostics_enabled
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn monotonic_ns(&self, at: Instant) -> u64 {
+        let origin = *self.origin.get_or_init(Instant::now);
+        at.saturating_duration_since(origin)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn set_wal_v8_durability_cycle_trace(
+        &self,
+        enabled: bool,
+        client_sample_every: u64,
+    ) {
+        if enabled {
+            let _ = self.origin.get_or_init(Instant::now);
+        }
+        self.wal_v8_client_resume_sample_every
+            .store(client_sample_every, std::sync::atomic::Ordering::Release);
+        self.wal_v8_durability_cycle_trace_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn wal_v8_durability_cycle_trace_enabled(&self) -> bool {
+        self.wal_v8_durability_cycle_trace_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn wal_v8_client_resume_sample_every(&self) -> u64 {
+        let every = self
+            .wal_v8_client_resume_sample_every
+            .load(std::sync::atomic::Ordering::Acquire);
+        if every == 0 { 16 } else { every }
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_durability_cycle(&self, record: WalV8DurabilityCycleRecord) {
+        const MAX_RECORDS: usize = 65_536;
+        let mut guard = self.wal_v8_durability_cycles.lock();
+        if guard.len() >= MAX_RECORDS {
+            self.wal_v8_durability_cycles_dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        guard.push(record);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_client_resume(&self, record: WalV8ClientRequestRecord) {
+        const MAX_RECORDS: usize = 65_536;
+        let mut guard = self.wal_v8_client_resumes.lock();
+        if guard.len() >= MAX_RECORDS {
+            self.wal_v8_client_resumes_dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        guard.push(record);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn wal_v8_durability_cycles(&self) -> (Vec<WalV8DurabilityCycleRecord>, u64) {
+        (
+            self.wal_v8_durability_cycles.lock().clone(),
+            self.wal_v8_durability_cycles_dropped
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn wal_v8_client_resumes(&self) -> (Vec<WalV8ClientRequestRecord>, u64) {
+        (
+            self.wal_v8_client_resumes.lock().clone(),
+            self.wal_v8_client_resumes_dropped
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     #[cfg(feature = "bench")]
@@ -5223,6 +5362,34 @@ impl MemTable {
             .ok_or_else(|| anyhow::anyhow!("memtable has no WAL"))?;
         let started = Instant::now();
         let result = wal.wait_durable_async(ticket).await;
+        #[cfg(feature = "bench")]
+        {
+            let profile = self.write_profile.load();
+            let finished = Instant::now();
+            let wait_ns = finished
+                .saturating_duration_since(started)
+                .as_nanos()
+                .min(u64::MAX as u128) as u64;
+            profile
+                .wal_sync_ns
+                .fetch_add(wait_ns, std::sync::atomic::Ordering::Relaxed);
+            if result.is_ok()
+                && profile.wal_v8_durability_cycle_trace_enabled()
+                && let Some(segment_incarnation) = wal.v8_segment_incarnation()
+            {
+                let sample_every = profile.wal_v8_client_resume_sample_every();
+                if sample_every <= 1 || ticket.is_multiple_of(sample_every) || wait_ns >= 500_000 {
+                    profile.record_wal_v8_client_resume(WalV8ClientRequestRecord {
+                        segment_incarnation,
+                        ticket,
+                        wait_started_ns: profile.monotonic_ns(started),
+                        t8_client_resumed_ns: profile.monotonic_ns(finished),
+                        wait_ns,
+                    });
+                }
+            }
+        }
+        #[cfg(not(feature = "bench"))]
         self.write_profile.load().wal_sync_ns.fetch_add(
             started.elapsed().as_nanos() as u64,
             std::sync::atomic::Ordering::Relaxed,
@@ -6182,10 +6349,31 @@ impl MemTable {
                     "wal.submit_and_commit",
                     wal.submit_and_commit_profiled(ticket, &write_profile)
                 )?;
-                write_profile.wal_sync_ns.fetch_add(
-                    t.elapsed().as_nanos() as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                let finished = Instant::now();
+                let wait_ns = finished
+                    .saturating_duration_since(t)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64;
+                write_profile
+                    .wal_sync_ns
+                    .fetch_add(wait_ns, std::sync::atomic::Ordering::Relaxed);
+                if write_profile.wal_v8_durability_cycle_trace_enabled()
+                    && let Some(segment_incarnation) = wal.v8_segment_incarnation()
+                {
+                    let sample_every = write_profile.wal_v8_client_resume_sample_every();
+                    if sample_every <= 1
+                        || ticket.is_multiple_of(sample_every)
+                        || wait_ns >= 500_000
+                    {
+                        write_profile.record_wal_v8_client_resume(WalV8ClientRequestRecord {
+                            segment_incarnation,
+                            ticket,
+                            wait_started_ns: write_profile.monotonic_ns(t),
+                            t8_client_resumed_ns: write_profile.monotonic_ns(finished),
+                            wait_ns,
+                        });
+                    }
+                }
             }
             #[cfg(not(feature = "bench"))]
             {
@@ -6222,10 +6410,28 @@ impl MemTable {
         let profile = self.write_profile.load();
         let published_at =
             wal.submit_and_commit_profiled_with_publish_timestamp(ticket, &profile, guard)?;
-        profile.wal_sync_ns.fetch_add(
-            started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let finished = Instant::now();
+        let wait_ns = finished
+            .saturating_duration_since(started)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        profile
+            .wal_sync_ns
+            .fetch_add(wait_ns, std::sync::atomic::Ordering::Relaxed);
+        if profile.wal_v8_durability_cycle_trace_enabled()
+            && let Some(segment_incarnation) = wal.v8_segment_incarnation()
+        {
+            let sample_every = profile.wal_v8_client_resume_sample_every();
+            if sample_every <= 1 || ticket.is_multiple_of(sample_every) || wait_ns >= 500_000 {
+                profile.record_wal_v8_client_resume(WalV8ClientRequestRecord {
+                    segment_incarnation,
+                    ticket,
+                    wait_started_ns: profile.monotonic_ns(started),
+                    t8_client_resumed_ns: profile.monotonic_ns(finished),
+                    wait_ns,
+                });
+            }
+        }
 
         Ok(published_at)
     }
@@ -6399,6 +6605,20 @@ impl MemTable {
             profile.set_wal_sync_diagnostics_enabled(enabled);
             Ok(())
         }
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn set_wal_v8_durability_cycle_trace(
+        &self,
+        enabled: bool,
+        client_sample_every: u64,
+    ) -> Result<()> {
+        let profile = self.write_profile.load_full();
+        profile.set_wal_v8_durability_cycle_trace(enabled, client_sample_every);
+        if let Some(wal) = &self.wal {
+            wal.set_wal_v8_durability_cycle_trace_enabled(enabled);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "bench")]

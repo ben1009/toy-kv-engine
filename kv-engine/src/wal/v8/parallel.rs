@@ -455,6 +455,8 @@ struct CoordinatorInner {
     /// diagnostics are enabled for this WAL.
     #[cfg(feature = "bench")]
     data_completion_timestamps_enabled: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "bench")]
+    durability_cycle_trace_enabled: AtomicBool,
     /// Collect cursor progress counters without enabling detailed snapshots.
     #[cfg(feature = "bench")]
     progress_counters_enabled: AtomicBool,
@@ -842,6 +844,14 @@ struct FrontierAllocatorState {
     poisoned: bool,
 }
 
+#[cfg(feature = "bench")]
+#[derive(Debug, Default)]
+pub(super) struct SegmentDurabilityCycleTrace {
+    pub(super) ticket_t0_observed_at: std::collections::BTreeMap<u64, Instant>,
+    pub(super) prev_t7_at: Option<Instant>,
+    pub(super) first_ready_at: Option<(u64, Instant)>,
+}
+
 struct CoordinatorState {
     durable_ticket_end: u64,
     durable_prefix_digest: WalV8Digest,
@@ -854,6 +864,8 @@ struct CoordinatorState {
     completion_batch: Option<Vec<WalV8CompletedGroupEvent>>,
     #[cfg(feature = "bench")]
     progress_diagnostics: WalV8ProgressDiagnostics,
+    #[cfg(feature = "bench")]
+    cycle_trace_state: Option<SegmentDurabilityCycleTrace>,
     #[cfg(feature = "bench")]
     last_scanned_ready_ticket_end: u64,
     next_ticket: u64,
@@ -1779,6 +1791,8 @@ impl WalV8ParallelCoordinator {
                     #[cfg(feature = "bench")]
                     progress_diagnostics: WalV8ProgressDiagnostics::default(),
                     #[cfg(feature = "bench")]
+                    cycle_trace_state: Some(SegmentDurabilityCycleTrace::default()),
+                    #[cfg(feature = "bench")]
                     last_scanned_ready_ticket_end: config.next_ticket,
                     next_ticket: config.next_ticket,
                     last_commit_ts: config.last_commit_ts,
@@ -1837,6 +1851,8 @@ impl WalV8ParallelCoordinator {
                 outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(feature = "bench")]
                 data_completion_timestamps_enabled: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "bench")]
+                durability_cycle_trace_enabled: AtomicBool::new(false),
                 #[cfg(feature = "bench")]
                 progress_counters_enabled: AtomicBool::new(false),
                 #[cfg(feature = "bench")]
@@ -1946,11 +1962,30 @@ impl WalV8ParallelCoordinator {
     }
 
     #[cfg(feature = "bench")]
-    pub(crate) fn capture_data_completion_time(&self) -> Option<Instant> {
+    pub(crate) fn set_durability_cycle_trace_enabled(&self, enabled: bool) {
         self.inner
+            .durability_cycle_trace_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn durability_cycle_trace_enabled(&self) -> bool {
+        self.inner
+            .durability_cycle_trace_enabled
+            .load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn capture_data_completion_time(&self) -> Option<Instant> {
+        (self
+            .inner
             .data_completion_timestamps_enabled
             .load(Ordering::Acquire)
-            .then(Instant::now)
+            || self
+                .inner
+                .durability_cycle_trace_enabled
+                .load(Ordering::Acquire))
+        .then(Instant::now)
     }
 
     #[cfg(feature = "bench")]
@@ -4441,6 +4476,8 @@ impl WalV8ParallelCoordinator {
             }
             if can_drive && !state.durability_driver_active {
                 let completion_batch = state.completion_batch.take();
+                #[cfg(feature = "bench")]
+                let cycle_trace_state = state.cycle_trace_state.take();
                 if completion_batch.is_none() && self.progress_cursor_enabled() {
                     poison_locked(&self.inner, &mut state);
                     anyhow::bail!("v8 durability driver completion buffer is missing");
@@ -4450,6 +4487,8 @@ impl WalV8ParallelCoordinator {
                     coordinator: self.clone(),
                     completed: false,
                     completion_batch,
+                    #[cfg(feature = "bench")]
+                    cycle_trace_state,
                 };
                 break Some(driver);
             }
@@ -4717,6 +4756,8 @@ pub(crate) struct WalV8DurabilityDriver {
     coordinator: WalV8ParallelCoordinator,
     completed: bool,
     pub(super) completion_batch: Option<Vec<WalV8CompletedGroupEvent>>,
+    #[cfg(feature = "bench")]
+    pub(super) cycle_trace_state: Option<SegmentDurabilityCycleTrace>,
 }
 
 impl WalV8DurabilityDriver {
@@ -4735,6 +4776,10 @@ impl Drop for WalV8DurabilityDriver {
         if let Some(mut batch) = self.completion_batch.take() {
             batch.clear();
             state.completion_batch = Some(batch);
+        }
+        #[cfg(feature = "bench")]
+        if let Some(cycle_trace_state) = self.cycle_trace_state.take() {
+            state.cycle_trace_state = Some(cycle_trace_state);
         }
         state.durability_driver_active = false;
         let inner = &self.coordinator.inner;

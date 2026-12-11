@@ -687,6 +687,12 @@ struct Args {
     /// Requires a bench build and PITR V8 (the default when `--pitr` is used).
     #[arg(long, requires = "pitr")]
     wal_sync_diagnostics: bool,
+    /// Capture unified T0-T8 durability-cycle trace and slowest-1% request correlation.
+    #[arg(long, requires = "pitr")]
+    wal_durability_cycle_trace: bool,
+    /// Client resume (`T8`) sampling cadence for `--wal-durability-cycle-trace` (default: 16).
+    #[arg(long, requires = "wal_durability_cycle_trace")]
+    wal_durability_cycle_client_sample_every: Option<u64>,
     /// Capture V8 submission, digest, and durable-prefix ordering HOL waits.
     /// Requires a bench build with PITR V8 Parallel I/O.
     #[arg(long, requires = "pitr")]
@@ -814,6 +820,10 @@ struct HarnessConfig {
     wal_io_mode_explicit: bool,
     expected_v8_data_backend: Option<V8DataBackendArg>,
     wal_sync_diagnostics: bool,
+    #[cfg_attr(not(feature = "bench"), allow(dead_code))]
+    wal_durability_cycle_trace: bool,
+    #[cfg_attr(not(feature = "bench"), allow(dead_code))]
+    wal_durability_cycle_client_sample_every: u64,
     wal_hol_diagnostics: bool,
     wal_completion_timeline: bool,
     wal_completion_timeline_sample_every: Option<u64>,
@@ -942,6 +952,10 @@ impl HarnessConfig {
             wal_io_mode_explicit,
             expected_v8_data_backend: args.expected_v8_data_backend,
             wal_sync_diagnostics: args.wal_sync_diagnostics,
+            wal_durability_cycle_trace: args.wal_durability_cycle_trace,
+            wal_durability_cycle_client_sample_every: args
+                .wal_durability_cycle_client_sample_every
+                .unwrap_or(16),
             wal_hol_diagnostics: args.wal_hol_diagnostics,
             wal_completion_timeline: args.wal_completion_timeline,
             wal_completion_timeline_sample_every: args.wal_completion_timeline_sample_every,
@@ -1761,6 +1775,288 @@ struct WalPipelineRecord {
     #[cfg(feature = "bench")]
     #[serde(skip_serializing_if = "Option::is_none")]
     worker_critical_path: Option<kv_engine::wal::WalWorkerCriticalPathSummary>,
+    #[cfg(feature = "bench")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    durability_cycle_trace: Option<WalV8DurabilityCycleTraceSummary>,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+struct WalV8DurabilityCycleStageSummary {
+    count: usize,
+    mean_ns: f64,
+    p50_ns: u64,
+    p95_ns: u64,
+    p99_ns: u64,
+    max_ns: u64,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+struct WalV8SlowestRequestCorrelation {
+    segment_incarnation: String,
+    ticket: u64,
+    wait_ns: u64,
+    cycle_id: u64,
+    prev_cycle_id: Option<u64>,
+    t7_to_t8_ns: u64,
+    cycle_t1_to_t2_ns: Option<u64>,
+    cycle_wait_prev_fsync_ns: u64,
+    cycle_wait_coalesce_ns: u64,
+    cycle_wait_coordinator_retry_ns: u64,
+    cycle_wait_extent_pending_ns: u64,
+    cycle_wait_scheduling_ns: u64,
+    cycle_t3_to_t4_ns: u64,
+    cycle_t4_to_t5_ns: u64,
+    cycle_t5_to_t6_ns: u64,
+    cycle_t6_to_t7_ns: u64,
+    prev_cycle_t5_to_t6_ns: Option<u64>,
+    prev_cycle_t6_to_t7_ns: Option<u64>,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+struct WalV8DurabilityCycleTraceSummary {
+    cycle_count: usize,
+    dropped_cycles: u64,
+    client_resume_count: usize,
+    dropped_client_resumes: u64,
+    matched_client_resumes: usize,
+    unmatched_client_resumes: usize,
+    drivers: Vec<String>,
+    t0_first_to_t1: WalV8DurabilityCycleStageSummary,
+    t0_last_to_t1: WalV8DurabilityCycleStageSummary,
+    t1_to_t2: WalV8DurabilityCycleStageSummary,
+    wait_prev_fsync: WalV8DurabilityCycleStageSummary,
+    wait_coalesce: WalV8DurabilityCycleStageSummary,
+    wait_coordinator_retry: WalV8DurabilityCycleStageSummary,
+    wait_extent_pending: WalV8DurabilityCycleStageSummary,
+    wait_scheduling: WalV8DurabilityCycleStageSummary,
+    t2_to_t3: WalV8DurabilityCycleStageSummary,
+    t3_to_t4: WalV8DurabilityCycleStageSummary,
+    t4_to_t5: WalV8DurabilityCycleStageSummary,
+    t5_to_t6: WalV8DurabilityCycleStageSummary,
+    t6_to_t7: WalV8DurabilityCycleStageSummary,
+    t7_to_t8: WalV8DurabilityCycleStageSummary,
+    prev_t7_to_t3: WalV8DurabilityCycleStageSummary,
+    slowest_p99_requests: Vec<WalV8SlowestRequestCorrelation>,
+}
+
+#[cfg(feature = "bench")]
+fn summarize_ns_samples(mut values: Vec<u64>) -> WalV8DurabilityCycleStageSummary {
+    if values.is_empty() {
+        return WalV8DurabilityCycleStageSummary::default();
+    }
+    values.sort_unstable();
+    let count = values.len();
+    let sum: u128 = values.iter().map(|&v| u128::from(v)).sum();
+    let pct = |num: usize, den: usize| -> u64 {
+        let idx = ((count - 1) * num) / den;
+        values[idx]
+    };
+    WalV8DurabilityCycleStageSummary {
+        count,
+        mean_ns: sum as f64 / count as f64,
+        p50_ns: pct(50, 100),
+        p95_ns: pct(95, 100),
+        p99_ns: pct(99, 100),
+        max_ns: values[count - 1],
+    }
+}
+
+#[cfg(feature = "bench")]
+fn hex_incarnation(inc: [u8; 16]) -> String {
+    let mut out = String::with_capacity(32);
+    for byte in inc {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(feature = "bench")]
+fn summarize_wal_v8_durability_cycle_trace(
+    cycles: Vec<kv_engine::mem_table::WalV8DurabilityCycleRecord>,
+    dropped_cycles: u64,
+    resumes: Vec<kv_engine::mem_table::WalV8ClientRequestRecord>,
+    dropped_client_resumes: u64,
+) -> WalV8DurabilityCycleTraceSummary {
+    use std::collections::{BTreeSet, HashMap};
+
+    let mut drivers_set = BTreeSet::new();
+    let mut t0_first_to_t1 = Vec::new();
+    let mut t0_last_to_t1 = Vec::new();
+    let mut t1_to_t2 = Vec::new();
+    let mut wait_prev_fsync = Vec::with_capacity(cycles.len());
+    let mut wait_coalesce = Vec::with_capacity(cycles.len());
+    let mut wait_coordinator_retry = Vec::with_capacity(cycles.len());
+    let mut wait_extent_pending = Vec::with_capacity(cycles.len());
+    let mut wait_scheduling = Vec::with_capacity(cycles.len());
+    let mut t2_to_t3 = Vec::with_capacity(cycles.len());
+    let mut t3_to_t4 = Vec::with_capacity(cycles.len());
+    let mut t4_to_t5 = Vec::with_capacity(cycles.len());
+    let mut t5_to_t6 = Vec::with_capacity(cycles.len());
+    let mut t6_to_t7 = Vec::with_capacity(cycles.len());
+    let mut prev_t7_to_t3 = Vec::new();
+
+    let mut by_incarnation: HashMap<[u8; 16], Vec<usize>> = HashMap::new();
+    for (idx, c) in cycles.iter().enumerate() {
+        drivers_set.insert(
+            match c.driver {
+                kv_engine::mem_table::WalV8DurabilityDriverKind::Segment => "segment",
+                kv_engine::mem_table::WalV8DurabilityDriverKind::WorkerLocal => "worker_local",
+            }
+            .to_string(),
+        );
+        if let (Some(t0_first), Some(t1)) = (
+            c.t0_first_data_cqe_observed_ns,
+            c.t1_ordered_prefix_eligible_ns,
+        ) {
+            t0_first_to_t1.push(t1.saturating_sub(t0_first));
+        }
+        if let (Some(t0_last), Some(t1)) = (
+            c.t0_last_data_cqe_observed_ns,
+            c.t1_ordered_prefix_eligible_ns,
+        ) {
+            t0_last_to_t1.push(t1.saturating_sub(t0_last));
+        }
+        if let Some(t1) = c.t1_ordered_prefix_eligible_ns {
+            t1_to_t2.push(c.t2_group_selected_ns.saturating_sub(t1));
+        }
+        wait_prev_fsync.push(c.wait_prev_fsync_ns);
+        wait_coalesce.push(c.wait_coalesce_ns);
+        wait_coordinator_retry.push(c.wait_coordinator_retry_ns);
+        wait_extent_pending.push(c.wait_extent_pending_ns);
+        wait_scheduling.push(c.wait_scheduling_ns);
+        t2_to_t3.push(
+            c.t3_frontier_submitted_ns
+                .saturating_sub(c.t2_group_selected_ns),
+        );
+        t3_to_t4.push(
+            c.t4_frontier_cqe_observed_ns
+                .saturating_sub(c.t3_frontier_submitted_ns),
+        );
+        t4_to_t5.push(
+            c.t5_fsync_submitted_ns
+                .saturating_sub(c.t4_frontier_cqe_observed_ns),
+        );
+        t5_to_t6.push(
+            c.t6_fsync_cqe_observed_ns
+                .saturating_sub(c.t5_fsync_submitted_ns),
+        );
+        t6_to_t7.push(
+            c.t7_durable_published_ns
+                .saturating_sub(c.t6_fsync_cqe_observed_ns),
+        );
+        if let Some(gap) = c.prev_t7_to_t3_ns {
+            prev_t7_to_t3.push(gap);
+        }
+        by_incarnation
+            .entry(c.segment_incarnation)
+            .or_default()
+            .push(idx);
+    }
+    for indices in by_incarnation.values_mut() {
+        indices.sort_by_key(|&idx| cycles[idx].ticket_start);
+    }
+
+    let mut matched_client_resumes = 0usize;
+    let mut unmatched_client_resumes = 0usize;
+    let mut t7_to_t8 = Vec::new();
+    let mut correlated = Vec::new();
+
+    for req in &resumes {
+        let Some(indices) = by_incarnation.get(&req.segment_incarnation) else {
+            unmatched_client_resumes += 1;
+            continue;
+        };
+        let pos = indices.partition_point(|&idx| cycles[idx].ticket_end <= req.ticket);
+        let Some(&cycle_idx) = indices.get(pos) else {
+            unmatched_client_resumes += 1;
+            continue;
+        };
+        let cycle = &cycles[cycle_idx];
+        if req.ticket < cycle.ticket_start || req.ticket >= cycle.ticket_end {
+            unmatched_client_resumes += 1;
+            continue;
+        }
+        matched_client_resumes += 1;
+        let t7_to_t8_ns = req
+            .t8_client_resumed_ns
+            .saturating_sub(cycle.t7_durable_published_ns);
+        t7_to_t8.push(t7_to_t8_ns);
+        let prev_cycle = pos.checked_sub(1).map(|p| &cycles[indices[p]]);
+        correlated.push(WalV8SlowestRequestCorrelation {
+            segment_incarnation: hex_incarnation(req.segment_incarnation),
+            ticket: req.ticket,
+            wait_ns: req.wait_ns,
+            cycle_id: cycle.cycle_id,
+            prev_cycle_id: prev_cycle.map(|p| p.cycle_id),
+            t7_to_t8_ns,
+            cycle_t1_to_t2_ns: cycle
+                .t1_ordered_prefix_eligible_ns
+                .map(|t1| cycle.t2_group_selected_ns.saturating_sub(t1)),
+            cycle_wait_prev_fsync_ns: cycle.wait_prev_fsync_ns,
+            cycle_wait_coalesce_ns: cycle.wait_coalesce_ns,
+            cycle_wait_coordinator_retry_ns: cycle.wait_coordinator_retry_ns,
+            cycle_wait_extent_pending_ns: cycle.wait_extent_pending_ns,
+            cycle_wait_scheduling_ns: cycle.wait_scheduling_ns,
+            cycle_t3_to_t4_ns: cycle
+                .t4_frontier_cqe_observed_ns
+                .saturating_sub(cycle.t3_frontier_submitted_ns),
+            cycle_t4_to_t5_ns: cycle
+                .t5_fsync_submitted_ns
+                .saturating_sub(cycle.t4_frontier_cqe_observed_ns),
+            cycle_t5_to_t6_ns: cycle
+                .t6_fsync_cqe_observed_ns
+                .saturating_sub(cycle.t5_fsync_submitted_ns),
+            cycle_t6_to_t7_ns: cycle
+                .t7_durable_published_ns
+                .saturating_sub(cycle.t6_fsync_cqe_observed_ns),
+            prev_cycle_t5_to_t6_ns: prev_cycle.map(|p| {
+                p.t6_fsync_cqe_observed_ns
+                    .saturating_sub(p.t5_fsync_submitted_ns)
+            }),
+            prev_cycle_t6_to_t7_ns: prev_cycle.map(|p| {
+                p.t7_durable_published_ns
+                    .saturating_sub(p.t6_fsync_cqe_observed_ns)
+            }),
+        });
+    }
+
+    correlated.sort_by(|a, b| {
+        b.wait_ns
+            .cmp(&a.wait_ns)
+            .then_with(|| b.ticket.cmp(&a.ticket))
+    });
+    let tail_count = correlated.len().div_ceil(100).min(50);
+    correlated.truncate(tail_count);
+
+    WalV8DurabilityCycleTraceSummary {
+        cycle_count: cycles.len(),
+        dropped_cycles,
+        client_resume_count: resumes.len(),
+        dropped_client_resumes,
+        matched_client_resumes,
+        unmatched_client_resumes,
+        drivers: drivers_set.into_iter().collect(),
+        t0_first_to_t1: summarize_ns_samples(t0_first_to_t1),
+        t0_last_to_t1: summarize_ns_samples(t0_last_to_t1),
+        t1_to_t2: summarize_ns_samples(t1_to_t2),
+        wait_prev_fsync: summarize_ns_samples(wait_prev_fsync),
+        wait_coalesce: summarize_ns_samples(wait_coalesce),
+        wait_coordinator_retry: summarize_ns_samples(wait_coordinator_retry),
+        wait_extent_pending: summarize_ns_samples(wait_extent_pending),
+        wait_scheduling: summarize_ns_samples(wait_scheduling),
+        t2_to_t3: summarize_ns_samples(t2_to_t3),
+        t3_to_t4: summarize_ns_samples(t3_to_t4),
+        t4_to_t5: summarize_ns_samples(t4_to_t5),
+        t5_to_t6: summarize_ns_samples(t5_to_t6),
+        t6_to_t7: summarize_ns_samples(t6_to_t7),
+        t7_to_t8: summarize_ns_samples(t7_to_t8),
+        prev_t7_to_t3: summarize_ns_samples(prev_t7_to_t3),
+        slowest_p99_requests: correlated,
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -2917,11 +3213,13 @@ impl From<kv_engine_wrapper::mem_table::WalSyncObservation> for WalSyncObservati
 }
 
 #[cfg(feature = "bench")]
+#[allow(clippy::too_many_arguments)]
 fn wal_pipeline_record(
     engine: &KvEngine,
     detailed: bool,
     hol_diagnostics_enabled: bool,
     completion_timeline_enabled: bool,
+    durability_cycle_trace_enabled: bool,
     wal_run_info: WalRunInfo,
     wal_io_start: Option<WalIoDiagnosticsRecord>,
     wal_cpu_attribution_sample_every: Option<u64>,
@@ -2957,6 +3255,16 @@ fn wal_pipeline_record(
             .into_iter()
             .map(WalSyncObservationRecord::from)
             .collect()
+    });
+    let durability_cycle_trace = durability_cycle_trace_enabled.then(|| {
+        let (cycles, dropped_cycles) = engine.write_profile_v8_durability_cycles();
+        let (resumes, dropped_client_resumes) = engine.write_profile_v8_client_resumes();
+        summarize_wal_v8_durability_cycle_trace(
+            cycles,
+            dropped_cycles,
+            resumes,
+            dropped_client_resumes,
+        )
     });
     let completion_handoff_timeline =
         completion_timeline_enabled.then(|| WalCompletionHandoffTimelineRunRecord {
@@ -3184,6 +3492,7 @@ fn wal_pipeline_record(
         async_point_native_count: Some(profile.async_point_native_count),
         blocking_executor: None,
         worker_critical_path,
+        durability_cycle_trace,
     }))
 }
 
@@ -6192,6 +6501,10 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         engine.set_wal_sync_diagnostics_enabled(
             (cfg.profile || cfg.wal_sync_diagnostics) && wal_run_info.runtime_counters_available(),
         )?;
+        engine.set_wal_v8_durability_cycle_trace(
+            cfg.wal_durability_cycle_trace && wal_run_info.runtime_counters_available(),
+            cfg.wal_durability_cycle_client_sample_every,
+        )?;
         engine.set_wal_hol_diagnostics_enabled(cfg.wal_hol_diagnostics)?;
         engine.set_wal_v8_completion_timeline_sample_every(
             cfg.wal_completion_timeline
@@ -6438,6 +6751,7 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         cfg.profile || cfg.wal_sync_diagnostics,
         cfg.wal_hol_diagnostics,
         cfg.wal_completion_timeline,
+        cfg.wal_durability_cycle_trace,
         wal_run_info,
         wal_io_start,
         cfg.wal_cpu_attribution_sample_every,
@@ -6548,6 +6862,10 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         engine.set_wal_sync_diagnostics_enabled(
             (cfg.profile || cfg.wal_sync_diagnostics) && wal_run_info.runtime_counters_available(),
         )?;
+        engine.set_wal_v8_durability_cycle_trace(
+            cfg.wal_durability_cycle_trace && wal_run_info.runtime_counters_available(),
+            cfg.wal_durability_cycle_client_sample_every,
+        )?;
         engine.set_wal_hol_diagnostics_enabled(cfg.wal_hol_diagnostics)?;
         engine.set_wal_v8_completion_timeline_sample_every(
             cfg.wal_completion_timeline
@@ -6647,6 +6965,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         cfg.profile || cfg.wal_sync_diagnostics,
         cfg.wal_hol_diagnostics,
         cfg.wal_completion_timeline,
+        cfg.wal_durability_cycle_trace,
         wal_run_info,
         wal_io_start,
         cfg.wal_cpu_attribution_sample_every,
@@ -6758,6 +7077,10 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
         engine.set_commit_order_trace_limit(cfg.commit_order_trace_limit)?;
         engine.set_wal_sync_diagnostics_enabled(
             (cfg.profile || cfg.wal_sync_diagnostics) && wal_run_info.runtime_counters_available(),
+        )?;
+        engine.set_wal_v8_durability_cycle_trace(
+            cfg.wal_durability_cycle_trace && wal_run_info.runtime_counters_available(),
+            cfg.wal_durability_cycle_client_sample_every,
         )?;
         engine.set_wal_hol_diagnostics_enabled(cfg.wal_hol_diagnostics)?;
         engine.set_wal_v8_completion_timeline_sample_every(
@@ -6895,6 +7218,7 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
         cfg.profile || cfg.wal_sync_diagnostics,
         cfg.wal_hol_diagnostics,
         cfg.wal_completion_timeline,
+        cfg.wal_durability_cycle_trace,
         wal_run_info,
         wal_io_start,
         cfg.wal_cpu_attribution_sample_every,
@@ -7047,6 +7371,10 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
         engine.set_commit_order_trace_limit(cfg.commit_order_trace_limit)?;
         engine.set_wal_sync_diagnostics_enabled(
             (cfg.profile || cfg.wal_sync_diagnostics) && wal_run_info.runtime_counters_available(),
+        )?;
+        engine.set_wal_v8_durability_cycle_trace(
+            cfg.wal_durability_cycle_trace && wal_run_info.runtime_counters_available(),
+            cfg.wal_durability_cycle_client_sample_every,
         )?;
         engine.set_wal_hol_diagnostics_enabled(cfg.wal_hol_diagnostics)?;
         engine.set_wal_v8_completion_timeline_sample_every(
@@ -7207,6 +7535,7 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
         cfg.profile || cfg.wal_sync_diagnostics,
         cfg.wal_hol_diagnostics,
         cfg.wal_completion_timeline,
+        cfg.wal_durability_cycle_trace,
         wal_run_info,
         wal_io_start,
         cfg.wal_cpu_attribution_sample_every,
@@ -14393,6 +14722,8 @@ mod tests {
             wal_io_mode_explicit: false,
             expected_v8_data_backend: None,
             wal_sync_diagnostics: false,
+            wal_durability_cycle_trace: false,
+            wal_durability_cycle_client_sample_every: 16,
             wal_hol_diagnostics: false,
             wal_completion_timeline: false,
             wal_completion_timeline_sample_every: None,
@@ -17154,6 +17485,8 @@ mod tests {
             wal_io_mode_explicit: false,
             expected_v8_data_backend: None,
             wal_sync_diagnostics: false,
+            wal_durability_cycle_trace: false,
+            wal_durability_cycle_client_sample_every: 16,
             wal_hol_diagnostics: false,
             wal_completion_timeline: false,
             wal_completion_timeline_sample_every: None,
@@ -17565,5 +17898,134 @@ mod tests {
         assert!(mixed["point_latency"]["p50_ms"].as_f64().is_some());
         assert!(mixed["batch_latency"]["p50_ms"].as_f64().is_some());
         Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn wal_v8_durability_cycle_trace_correlates_slowest_p99_requests() {
+        use kv_engine::mem_table::{
+            WalV8ClientRequestRecord, WalV8DurabilityCycleRecord, WalV8DurabilityDriverKind,
+        };
+
+        let inc = [0xAB; 16];
+        let cycles = vec![
+            WalV8DurabilityCycleRecord {
+                driver: WalV8DurabilityDriverKind::WorkerLocal,
+                segment_incarnation: inc,
+                cycle_id: 1,
+                ticket_start: 0,
+                ticket_end: 40,
+                t0_first_data_cqe_observed_ns: Some(1_000),
+                t0_last_data_cqe_observed_ns: Some(2_000),
+                t1_ordered_prefix_eligible_ns: Some(2_500),
+                t2_group_selected_ns: 3_000,
+                t3_frontier_submitted_ns: 3_500,
+                t4_frontier_cqe_observed_ns: 4_500,
+                t5_fsync_submitted_ns: 5_000,
+                t6_fsync_cqe_observed_ns: 25_000,
+                t7_durable_published_ns: 26_000,
+                prev_t7_to_t3_ns: None,
+                wait_prev_fsync_ns: 0,
+                wait_coalesce_ns: 300,
+                wait_coordinator_retry_ns: 0,
+                wait_extent_pending_ns: 0,
+                wait_scheduling_ns: 200,
+            },
+            WalV8DurabilityCycleRecord {
+                driver: WalV8DurabilityDriverKind::WorkerLocal,
+                segment_incarnation: inc,
+                cycle_id: 2,
+                ticket_start: 40,
+                ticket_end: 80,
+                t0_first_data_cqe_observed_ns: Some(24_000),
+                t0_last_data_cqe_observed_ns: Some(27_000),
+                t1_ordered_prefix_eligible_ns: Some(27_500),
+                t2_group_selected_ns: 29_000,
+                t3_frontier_submitted_ns: 29_500,
+                t4_frontier_cqe_observed_ns: 30_500,
+                t5_fsync_submitted_ns: 31_000,
+                t6_fsync_cqe_observed_ns: 61_000,
+                t7_durable_published_ns: 62_000,
+                prev_t7_to_t3_ns: Some(3_500),
+                wait_prev_fsync_ns: 0,
+                wait_coalesce_ns: 1_000,
+                wait_coordinator_retry_ns: 0,
+                wait_extent_pending_ns: 0,
+                wait_scheduling_ns: 500,
+            },
+            WalV8DurabilityCycleRecord {
+                driver: WalV8DurabilityDriverKind::WorkerLocal,
+                segment_incarnation: inc,
+                cycle_id: 3,
+                ticket_start: 80,
+                ticket_end: 100,
+                t0_first_data_cqe_observed_ns: Some(60_000),
+                t0_last_data_cqe_observed_ns: Some(63_000),
+                t1_ordered_prefix_eligible_ns: Some(63_500),
+                t2_group_selected_ns: 64_500,
+                t3_frontier_submitted_ns: 65_000,
+                t4_frontier_cqe_observed_ns: 66_000,
+                t5_fsync_submitted_ns: 66_500,
+                t6_fsync_cqe_observed_ns: 96_500,
+                t7_durable_published_ns: 97_500,
+                prev_t7_to_t3_ns: Some(3_000),
+                wait_prev_fsync_ns: 0,
+                wait_coalesce_ns: 800,
+                wait_coordinator_retry_ns: 0,
+                wait_extent_pending_ns: 0,
+                wait_scheduling_ns: 200,
+            },
+        ];
+
+        let mut resumes = Vec::new();
+        for ticket in 0..100u64 {
+            let (t7, wait_ns): (u64, u64) = if ticket < 40 {
+                (26_000, 10_000 + ticket)
+            } else if ticket < 80 {
+                (
+                    62_000,
+                    if ticket == 77 {
+                        900_000
+                    } else {
+                        20_000 + ticket
+                    },
+                )
+            } else {
+                (97_500, 30_000 + ticket)
+            };
+            resumes.push(WalV8ClientRequestRecord {
+                segment_incarnation: inc,
+                ticket,
+                wait_started_ns: t7.saturating_sub(5_000),
+                t8_client_resumed_ns: t7 + 1_500,
+                wait_ns,
+            });
+        }
+
+        let summary = summarize_wal_v8_durability_cycle_trace(cycles, 0, resumes, 0);
+        assert_eq!(summary.cycle_count, 3);
+        assert_eq!(summary.matched_client_resumes, 100);
+        assert_eq!(summary.unmatched_client_resumes, 0);
+        assert_eq!(summary.drivers, vec!["worker_local".to_string()]);
+        assert_eq!(summary.t7_to_t8.p50_ns, 1_500);
+        assert_eq!(summary.slowest_p99_requests.len(), 1);
+        let slowest = &summary.slowest_p99_requests[0];
+        assert_eq!(slowest.ticket, 77);
+        assert_eq!(slowest.cycle_id, 2);
+        assert_eq!(slowest.prev_cycle_id, Some(1));
+        assert_eq!(slowest.t7_to_t8_ns, 1_500);
+        assert_eq!(slowest.prev_cycle_t5_to_t6_ns, Some(20_000));
+        assert_eq!(slowest.cycle_t5_to_t6_ns, 30_000);
+
+        let record = WalPipelineRecord {
+            durability_cycle_trace: Some(summary),
+            ..WalPipelineRecord::default()
+        };
+        let json = serde_json::to_value(record).expect("serialize durability cycle trace");
+        assert_eq!(json["durability_cycle_trace"]["cycle_count"], 3);
+        assert_eq!(
+            json["durability_cycle_trace"]["slowest_p99_requests"][0]["cycle_id"],
+            2
+        );
     }
 }

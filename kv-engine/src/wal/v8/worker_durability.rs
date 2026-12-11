@@ -52,6 +52,10 @@ pub(crate) struct WorkerLocalDurabilityState {
     last_frontier_ticket_end: u64,
     /// Fixed-capacity ticket-indexed completion ring (O(1), zero heap growth).
     completed_slots: Box<[Option<u64>]>,
+    #[cfg(feature = "bench")]
+    completed_observed_at: Box<[Option<(u64, std::time::Instant)>]>,
+    #[cfg(feature = "bench")]
+    first_eligible_at: Option<(u64, std::time::Instant)>,
     poisoned: bool,
 }
 
@@ -78,6 +82,10 @@ impl WorkerLocalDurabilityState {
             ready_tail: None,
             last_frontier_ticket_end: durable_ticket_end,
             completed_slots: vec![None; capacity].into_boxed_slice(),
+            #[cfg(feature = "bench")]
+            completed_observed_at: vec![None; capacity].into_boxed_slice(),
+            #[cfg(feature = "bench")]
+            first_eligible_at: None,
             poisoned: false,
         }
     }
@@ -125,6 +133,35 @@ impl WorkerLocalDurabilityState {
         if self.completed_slots[idx] == Some(ticket) {
             self.completed_slots[idx] = None;
         }
+        #[cfg(feature = "bench")]
+        if self.completed_observed_at[idx].is_some_and(|(t, _)| t == ticket) {
+            self.completed_observed_at[idx] = None;
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn cycle_t0_t1_timestamps(
+        &self,
+        ticket_start: u64,
+        ticket_end: u64,
+    ) -> (
+        Option<std::time::Instant>,
+        Option<std::time::Instant>,
+        Option<std::time::Instant>,
+    ) {
+        let mut t0_first: Option<std::time::Instant> = None;
+        let mut t0_last: Option<std::time::Instant> = None;
+        for ticket in ticket_start..ticket_end {
+            let idx = self.slot_index(ticket);
+            if let Some((t, ts)) = self.completed_observed_at[idx]
+                && t == ticket
+            {
+                t0_first = Some(t0_first.map_or(ts, |prev| prev.min(ts)));
+                t0_last = Some(t0_last.map_or(ts, |prev| prev.max(ts)));
+            }
+        }
+        let t1 = self.first_eligible_at.map(|(_, ts)| ts);
+        (t0_first, t0_last, t1)
     }
 
     /// Validate and record completed `DATA` tickets from an `io_uring` `DATA` CQE group.
@@ -138,6 +175,20 @@ impl WorkerLocalDurabilityState {
         &mut self,
         coordinator: &WalV8ParallelCoordinator,
         tickets: Range<u64>,
+    ) -> Result<()> {
+        self.on_data_group_completed_with_observed_at(
+            coordinator,
+            tickets,
+            #[cfg(feature = "bench")]
+            None,
+        )
+    }
+
+    pub(crate) fn on_data_group_completed_with_observed_at(
+        &mut self,
+        coordinator: &WalV8ParallelCoordinator,
+        tickets: Range<u64>,
+        #[cfg(feature = "bench")] observed_at: Option<std::time::Instant>,
     ) -> Result<()> {
         ensure!(!self.poisoned, "worker-local durability state is poisoned");
         ensure!(
@@ -195,6 +246,11 @@ impl WorkerLocalDurabilityState {
 
         for ticket in tickets {
             self.set_data_complete(ticket);
+            #[cfg(feature = "bench")]
+            if let Some(ts) = observed_at {
+                let idx = self.slot_index(ticket);
+                self.completed_observed_at[idx] = Some((ticket, ts));
+            }
         }
         Ok(())
     }
@@ -301,6 +357,12 @@ impl WorkerLocalDurabilityState {
             self.ready_ticket_end = ticket
                 .checked_add(1)
                 .context("worker-local ready ticket end overflows")?;
+            #[cfg(feature = "bench")]
+            if self.first_eligible_at.is_none()
+                && self.ready_ticket_end >= self.last_frontier_ticket_end
+            {
+                self.first_eligible_at = Some((self.ready_ticket_end, std::time::Instant::now()));
+            }
         }
 
         Ok(())
@@ -461,6 +523,17 @@ impl WorkerLocalDurabilityState {
         self.durable_prefix_digest = expected_prefix_digest;
         if self.ready_ticket_end == self.durable_ticket_end {
             self.ready_tail = None;
+            #[cfg(feature = "bench")]
+            {
+                self.first_eligible_at = None;
+            }
+        } else {
+            #[cfg(feature = "bench")]
+            if self.ready_ticket_end >= self.last_frontier_ticket_end {
+                self.first_eligible_at = Some((self.ready_ticket_end, std::time::Instant::now()));
+            } else {
+                self.first_eligible_at = None;
+            }
         }
         Ok(())
     }

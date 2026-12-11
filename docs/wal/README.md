@@ -16,6 +16,7 @@ Per the [RFC 034 closeout](../../rfcs/034-v8-worker-owned-durability-state.md)
 `V8 Segment` remains the interim production default and `V8 Native Async Short`
 remains a `bench`-only experimental mode while
 [RFC 035](../../rfcs/035-native-async-durability-pipeline-and-default.md)
+([U1a 24-run baseline qualification](benchmarks/rfc-035-u1a-diagnostics-qualification-24-gcp-20261211.md))
 qualifies Native Async durability-pipeline optimizations for production default.
 
 [RFC 025](../../rfcs/025-parallel-wal-embedded-frontiers.md) defines V7's
