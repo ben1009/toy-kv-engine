@@ -284,40 +284,9 @@ struct WalV7ReservationOwnerState {
 /// before allocating the batch and frame buffers so they drop before its
 /// buffer charge retires, including when an assigned append unwinds.
 pub(crate) struct WalV7OwnedBatchReservation {
-    operation: WalV7BatchOperationHandle,
+    operation: Arc<WalV7BatchOperation>,
     frontier_credit_held: bool,
     frontier_source_credit: u64,
-}
-
-enum WalV7BatchOperationHandle {
-    Inline(Option<WalV7BatchOperation>),
-    Shared(Arc<WalV7BatchOperation>),
-}
-
-impl WalV7BatchOperationHandle {
-    #[inline]
-    fn as_ref(&self) -> &WalV7BatchOperation {
-        match self {
-            Self::Inline(slot) => slot.as_ref().expect("inline batch operation missing"),
-            Self::Shared(arc) => arc,
-        }
-    }
-
-    #[cfg(test)]
-    fn as_mut(&mut self) -> Option<&mut WalV7BatchOperation> {
-        match self {
-            Self::Inline(slot) => slot.as_mut(),
-            Self::Shared(arc) => Arc::get_mut(arc),
-        }
-    }
-
-    #[inline]
-    fn into_unshared(self) -> Result<WalV7BatchOperation, Arc<WalV7BatchOperation>> {
-        match self {
-            Self::Inline(mut slot) => Ok(slot.take().expect("inline batch operation missing")),
-            Self::Shared(arc) => Arc::try_unwrap(arc),
-        }
-    }
 }
 
 struct WalV7BatchOperation {
@@ -558,12 +527,12 @@ impl WalV7ReservationOwner {
         drop(state);
 
         Ok(WalV7OwnedBatchReservation {
-            operation: WalV7BatchOperationHandle::Inline(Some(WalV7BatchOperation {
+            operation: Arc::new(WalV7BatchOperation {
                 owner: Arc::clone(self),
                 id,
                 admitted: AtomicBool::new(false),
                 finished: false,
-            })),
+            }),
             frontier_credit_held: true,
             frontier_source_credit,
         })
@@ -892,38 +861,27 @@ pub(crate) struct WalV7DurableBatchRetirementCounts {
 impl WalV7OwnedBatchReservation {
     /// Mark the reservation persistent immediately after coordinates advance.
     pub(crate) fn mark_admitted(&mut self) {
-        self.operation
-            .as_ref()
-            .admitted
-            .store(true, Ordering::Release);
+        self.operation.admitted.store(true, Ordering::Release);
     }
 
-    pub(crate) fn pin_buffer(&mut self) -> WalV7BatchBufferPin {
-        let arc = match &mut self.operation {
-            WalV7BatchOperationHandle::Inline(slot) => {
-                let op = slot.take().expect("inline batch operation missing");
-                let arc = Arc::new(op);
-                self.operation = WalV7BatchOperationHandle::Shared(Arc::clone(&arc));
-                arc
-            }
-            WalV7BatchOperationHandle::Shared(arc) => Arc::clone(arc),
-        };
-        WalV7BatchBufferPin { _operation: arc }
+    pub(crate) fn pin_buffer(&self) -> WalV7BatchBufferPin {
+        WalV7BatchBufferPin {
+            _operation: Arc::clone(&self.operation),
+        }
     }
 
     /// Retire this ticket's unused marker credit after a coalesced frontier
     /// has durably consumed another ticket's reserved marker frame.
     pub(crate) fn release_unused_frontier_credit(&mut self) -> Result<(), WalV7ReservationError> {
-        let operation = self.operation.as_ref();
-        if !operation.admitted.load(Ordering::Acquire) {
+        if !self.operation.admitted.load(Ordering::Acquire) {
             return Err(WalV7ReservationError::ReservationMismatch);
         }
         if !self.frontier_credit_held {
             return Ok(());
         }
-        operation
+        self.operation
             .owner
-            .release_frontier_credit(operation.id, self.frontier_source_credit)?;
+            .release_frontier_credit(self.operation.id, self.frontier_source_credit)?;
         self.frontier_credit_held = false;
 
         Ok(())
@@ -933,11 +891,11 @@ impl WalV7OwnedBatchReservation {
     /// Any remaining buffer pin defers transient retirement until that DATA
     /// allocation is released. Persistent charges remain in the image owner.
     pub(crate) fn finish_after_io(self) -> Result<(), WalV7ReservationError> {
-        if !self.operation.as_ref().admitted.load(Ordering::Acquire) {
+        if !self.operation.admitted.load(Ordering::Acquire) {
             return Err(WalV7ReservationError::ReservationMismatch);
         }
 
-        match self.operation.into_unshared() {
+        match Arc::try_unwrap(self.operation) {
             Ok(operation) => operation.finish(),
             Err(operation) => {
                 drop(operation);
@@ -954,12 +912,12 @@ impl WalV7OwnedBatchReservation {
         self,
         release_unused_frontier_credit: bool,
     ) -> Result<WalV7DurableRetirementPath, WalV7ReservationError> {
-        if !self.operation.as_ref().admitted.load(Ordering::Acquire) {
+        if !self.operation.admitted.load(Ordering::Acquire) {
             return Err(WalV7ReservationError::ReservationMismatch);
         }
         let frontier_credit_held = self.frontier_credit_held;
         let frontier_source_credit = self.frontier_source_credit;
-        match self.operation.into_unshared() {
+        match Arc::try_unwrap(self.operation) {
             Ok(mut operation) => {
                 let credit = (release_unused_frontier_credit && frontier_credit_held)
                     .then_some(frontier_source_credit);
@@ -969,7 +927,7 @@ impl WalV7OwnedBatchReservation {
             }
             Err(operation) => {
                 let mut pinned = Self {
-                    operation: WalV7BatchOperationHandle::Shared(operation),
+                    operation,
                     frontier_credit_held,
                     frontier_source_credit,
                 };
@@ -1003,12 +961,7 @@ impl WalV7OwnedBatchReservation {
         };
 
         for (reservation, release_unused_frontier_credit) in reservations {
-            if !reservation
-                .operation
-                .as_ref()
-                .admitted
-                .load(Ordering::Acquire)
-            {
+            if !reservation.operation.admitted.load(Ordering::Acquire) {
                 // Dropping the unadmitted reservation rolls back its pre-admission
                 // charge; keep processing queued and remaining reservations so
                 // their unused frontier credits are never leaked.
@@ -1017,7 +970,7 @@ impl WalV7OwnedBatchReservation {
             }
             let frontier_credit_held = reservation.frontier_credit_held;
             let frontier_source_credit = reservation.frontier_source_credit;
-            match reservation.operation.into_unshared() {
+            match Arc::try_unwrap(reservation.operation) {
                 Ok(operation) => {
                     let credit = (release_unused_frontier_credit && frontier_credit_held)
                         .then_some(frontier_source_credit);
@@ -1038,7 +991,7 @@ impl WalV7OwnedBatchReservation {
                         record_err(err);
                     }
                     let mut pinned = Self {
-                        operation: WalV7BatchOperationHandle::Shared(operation),
+                        operation,
                         frontier_credit_held,
                         frontier_source_credit,
                     };
@@ -3539,12 +3492,12 @@ mod tests {
             r.mark_admitted();
             ops.push(r);
         }
-        let ids: Vec<u64> = ops.iter().map(|r| r.operation.as_ref().id).collect();
+        let ids: Vec<u64> = ops.iter().map(|r| r.operation.id).collect();
 
         // Mark operations finished so Drop does not re-run `finish_batch_operation`
         // while we drive `ledger.finish_durable_batches` directly.
         for r in &mut ops {
-            if let Some(op) = r.operation.as_mut() {
+            if let Some(op) = Arc::get_mut(&mut r.operation) {
                 op.finished = true;
             }
         }
@@ -3705,68 +3658,5 @@ mod tests {
             assert!(owner.state.lock().reservations.is_empty());
             assert!(ledger.inner.state.lock().reservations.is_empty());
         }
-    }
-
-    #[test]
-    fn inline_batch_operation_avoids_arc_and_upgrades_cleanly_on_pin() {
-        let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
-            max_logical_wal_bytes: 64 * 1024 * 1024,
-            max_source_spool_bytes: 64 * 1024 * 1024,
-            max_recovery_workspace_bytes: 64 * 1024 * 1024,
-            max_buffer_memory_bytes: 64 * 1024 * 1024,
-            max_seal_index_bytes: 16 * 1024 * 1024,
-        })
-        .unwrap();
-        let owner = WalV7ReservationOwner::new_image(
-            ledger.clone(),
-            None,
-            1,
-            1,
-            WalV7ResourceCharge::default(),
-        )
-        .unwrap();
-        let owner = Arc::new(owner);
-
-        // 1. Unpinned reservation starts Inline and retires on ConsolidatedFastPath.
-        let mut r0 = owner.reserve_batch(4096).unwrap();
-        assert!(matches!(
-            r0.operation,
-            WalV7BatchOperationHandle::Inline(Some(_))
-        ));
-        r0.mark_admitted();
-        assert_eq!(
-            r0.retire_durable(false).unwrap(),
-            WalV7DurableRetirementPath::ConsolidatedFastPath
-        );
-
-        // 2. Unadmitted Inline drop rolls back pre-admission charge cleanly.
-        let r_unadmitted = owner.reserve_batch(4096).unwrap();
-        assert!(matches!(
-            r_unadmitted.operation,
-            WalV7BatchOperationHandle::Inline(Some(_))
-        ));
-        drop(r_unadmitted);
-        assert_eq!(owner.snapshot().buffer_memory_bytes, 0);
-
-        // 3. `pin_buffer(&mut self)` upgrades Inline -> Shared and holds buffer charge until pin
-        //    drop.
-        let mut r1 = owner.reserve_batch(4096).unwrap();
-        r1.mark_admitted();
-        let pin = r1.pin_buffer();
-        assert!(matches!(r1.operation, WalV7BatchOperationHandle::Shared(_)));
-        let expected_buf = WalV7ResourceCharge::for_batch(4096)
-            .unwrap()
-            .buffer_memory_bytes;
-        assert_eq!(
-            r1.retire_durable(false).unwrap(),
-            WalV7DurableRetirementPath::PinnedFallback
-        );
-        assert_eq!(owner.snapshot().buffer_memory_bytes, expected_buf);
-        drop(pin);
-        assert_eq!(owner.snapshot().buffer_memory_bytes, 0);
-
-        owner.release_logical_after_archive(1).unwrap();
-        owner.retire_after_durable_cleanup().unwrap();
-        assert_eq!(owner.snapshot(), WalV7ResourceCharge::default());
     }
 }

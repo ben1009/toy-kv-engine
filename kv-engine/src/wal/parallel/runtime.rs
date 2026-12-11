@@ -1415,7 +1415,7 @@ impl ParallelWalRuntime {
     fn allocate_v7_buffer(
         &self,
         capacity: usize,
-        reservation: &mut WalV7OwnedBatchReservation,
+        reservation: &WalV7OwnedBatchReservation,
     ) -> Result<ParallelBuffer> {
         ensure!(
             capacity > 0 && capacity.is_multiple_of(WAL_V7_FRAME_LEN),
@@ -1505,7 +1505,7 @@ impl ParallelWalRuntime {
 
         // Charge persistent frames, marker headroom, seal index, and all batch
         // buffers before allocating a direct buffer or assigning coordinates.
-        let mut reservation = match owner.reserve_batch(encoded_batch_bytes) {
+        let reservation = match owner.reserve_batch(encoded_batch_bytes) {
             Ok(reservation) => reservation,
             Err(resource_error) => {
                 // Concurrent producers can consume the remaining segment space
@@ -1519,7 +1519,7 @@ impl ParallelWalRuntime {
         };
         let encoded_entries = prepared.encode_entry_stream()?;
         drop(preparation);
-        let buffer = self.allocate_v7_buffer(frame_bytes, &mut reservation)?;
+        let buffer = self.allocate_v7_buffer(frame_bytes, &reservation)?;
 
         Ok(WalV7PreparedBatch {
             encoded_entries,

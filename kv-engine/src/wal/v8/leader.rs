@@ -29839,12 +29839,12 @@ mod tests {
             let after_admit = owner.image_owner().snapshot();
 
             let pin = {
-                let mut resources = writer.ticket_resources.lock();
+                let resources = writer.ticket_resources.lock();
                 resources
-                    .get_mut(&t2)
+                    .get(&t2)
                     .expect("t2 entry")
                     .reservation
-                    .as_mut()
+                    .as_ref()
                     .expect("t2 reservation")
                     .pin_buffer()
             };
