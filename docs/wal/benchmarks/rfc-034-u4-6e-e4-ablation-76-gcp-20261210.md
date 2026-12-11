@@ -109,7 +109,32 @@ Head commit: `29cb2e7f4b84be8db67d0dc6cfd1d85f0850c18e`
 - **V7 CPU/put regression resolved**: With Lazy `WalV7BatchOperationHandle` reverted, `v7-batch16` CPU/put improved to `-0.47%` (`3/5` wins, vs `+1.49%` `0/5` in `v7-reg-20`) and `v7-w16-point` CPU/put settled to `+0.48%` (`2/5` wins, vs `+1.29%` `0/5`) alongside `+1.84%` throughput (`4/5`) and `-5.83%` P99 (`5/5`).
 - **`w16-batch16-segment` P99 note**: Throughput (`+0.68%`, `4/5`) and P95 (`-0.72%`, `3/5`) improved slightly, while P99 increased across all 5 reps (`1.054 → 1.616 ms` median, `+63.07%`, `0/5`).
 
-## 5. Conclusions
+## 5. `batch16-ablation-28` Batch16 Segment P99 Ablation (Separate Ephemeral Host)
+
+- **Environment**: Separate `c4-standard-16-lssd` (`us-central1-a`), `Intel(R) Xeon(R) 6985P-C CPU @ 2.30GHz`, kernel `7.0.0-1021-gcp`, 2× 375 GiB NVMe RAID0 `/dev/md0` (`ext4`, `rw,relatime,discard,stripe=256`, 512 KiB chunks).
+- **Arms**:
+  - **Arm A (`Base`)**: `d29601a2be152d8dcd460498be46924adbe4c1fa`
+  - **Arm B (`Borrowed Only`)**: `d29601a2` + Borrowed `WalV8FrameJob` (`wal/v8/leader.rs`, `wal.rs`, `mem_table.rs`)
+  - **Arm C (`Round Up Only`)**: `d29601a2` + power-of-two `round_up` (`wal/v8/resource.rs`)
+  - **Arm D (`Head`)**: `a2c7b0eb118bee1f7bf1470e4e30b4630e6a3411`
+- **Verification**: `qual` (`2/2` passed: `qual-w16` `55,103.4/s`, `qual-w32` `69,806.3/s`), `batch16-ablation-20` (`20/20` passed, Diagnostics OFF, 5 counterbalanced reps), `batch16-diag-8` (`8/8` passed, `--mutex-lock-sample-every 64`; `--wal-cpu-attribution-sample-every` requires `--bench wal_concurrent`), archive SHA-256 `8c4be0449c42959776c6e6cfd737650096136086750f80e392130b1f8f9b6a6d` verified locally; temporary VM, firewall rule, VPC, and subnet destroyed and verified absent.
+
+| Arm | Median TP | Paired TP (Wins) | Median CPU/put | Paired CPU (Wins) | Median P95 | Paired P95 | Median P99 | Paired P99 (Wins) | Median P99.9 | Paired P99.9 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **A: Base** | 407,625.8/s | — | 7.75 µs | — | 0.821 ms | — | 1.567 ms | — | 2.105 ms | — |
+| **B: Borrowed Only** | 409,956.6/s | **`+2.51%` (4/5)** | 7.77 µs | **`-1.82%` (3/5)** | **0.792 ms** | `-0.57%` | **1.000 ms** | **`-40.43%` (4/5)** | **1.095 ms** | **`-51.23%`** |
+| **C: Round Up Only** | **423,235.5/s** | `+0.74%` (3/5) | **7.63 µs** | `-1.49%` (3/5) | 0.803 ms | `-1.42%` | 1.125 ms | `-28.16%` (4/5) | 1.490 ms | `-29.22%` |
+| **D: Head (`a2c7b0eb`)** | 401,389.1/s | `+1.34%` (3/5) | 7.70 µs | `+0.48%` (2/5) | 0.797 ms | **`-2.91%`** | 1.124 ms | `-2.34%` (3/5) | 2.062 ms | `-2.06%` |
+
+- **Per-rep P99 / P99.9 (ms)**:
+  - Rep 1: `A=1.033/1.475` | `B=1.115/1.342` | `C=1.028/1.279` | `D=1.124/1.675`
+  - Rep 2: `A=1.038/1.219` | `B=1.000/1.081` | `C=1.971/2.236` | `D=1.014/27.446`
+  - Rep 3: `A=1.567/6.753` | `B=0.933/1.095` | `C=1.125/2.303` | `D=1.794/2.202`
+  - Rep 4: `A=1.635/2.105` | `B=0.932/1.027` | `C=1.169/1.490` | `D=1.343/2.062`
+  - Rep 5: `A=1.879/2.588` | `B=1.083/1.177` | `C=1.120/1.473` | `D=1.002/1.162`
+- **No reproduction & no structural shift**: The `+63.07%` P99 regression from `final-reg-60` did not reproduce; `Arm D` passed all acceptance thresholds (`+1.34%` TP, `+0.48%` CPU/put, `-2.34%` P99). `wal_pipeline` 5-run means across all 4 arms showed stable group-size distributions (`size 1`: `1439–1523`, `size 2`: `2654–2707`, `size 3–4`: `1493–1519`, `size 5–8`: `138–154`), `commit_groups` (`1005–1074`), `fdatasync_ns` (`111.8–117.1 ms`), and `fallback_out_of_order_count` (`6654–6749`), and `batch16-diag-8` showed no `mvcc_sequencer` lock-contention regression (`821.5w/162.1h` vs `844.9w/160.7h` ms).
+
+## 6. Conclusions
 
 1. **Borrowed `WalV8FrameJob` (`Arm C`) is the clearest win**: Eliminating the four `Arc` clones during frame job construction reduced `admit_frame_job_construct` CPU by `35.5%` on `w16-point-short` (`0.484 → 0.312 µs` in Full, `0.300 µs` in `Arm C`) and `33.8%` on `w32-point-short` (`0.512 → 0.339 µs` in Full, `0.333 µs` in `Arm C`), delivering `-1.46%` CPU/put (`5/5`) on `w16-point-short` and `+1.57%` throughput (`5/5`) with `-2.88%` P99 (`5/5`) on `w32-point-short`.
 2. **Full E4 (`Arm D`) adds modest V8 gains**: On `w32-point-short`, `Arm D` achieves `+1.67%` throughput (`5/5`), `-0.52%` CPU/put (`5/5`), `-3.22%` P95, and `-1.31%` P99 (`4/5`). On `w16-point-short`, `Arm D` achieves `+0.22%` throughput (`4/5`) and `-1.22%` CPU/put (`4/5`).
