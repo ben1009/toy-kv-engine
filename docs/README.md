@@ -22,10 +22,17 @@ V6/V7 available as explicit compatibility preferences. V8 Worker remains the
 default DATA backend. Adaptive is opt-in in builds with the `bench` feature.
 Dated reports describe their
 measured revisions. See the [RFC 031 closeout](../rfcs/031-v8-parallel-point-tail-latency.md)
-for the final Point tail-latency decision.
+for the earlier Point tail-latency decision, the
+[RFC 034 closeout](../rfcs/034-v8-worker-owned-durability-state.md) for the
+`V8 Segment` interim default decision, and
+[RFC 035](../rfcs/035-native-async-durability-pipeline-and-default.md) for the
+Native Async durability-pipeline optimization and default-promotion plan.
 
 ## WAL implementation
 
+- [RFC 035: Native Async Durability Pipeline & Production Default (proposed)](../rfcs/035-native-async-durability-pipeline-and-default.md)
+- [RFC 034 closeout: V8 Worker-Owned Durability State](../rfcs/034-v8-worker-owned-durability-state.md)
+- [RFC 034 Closeout 194-run GCP final acceptance report, 2026-12-11](wal/benchmarks/rfc-034-closeout-194-gcp-20261211.md)
 - [RFC 031 closeout: V8 Parallel Point tail latency](../rfcs/031-v8-parallel-point-tail-latency.md)
 - [RFC 030 B9 final V7/V8 qualification](wal/benchmarks/rfc-030-v8-b9-final-qualification.md)
 - [RFC 031 T3 inline completion qualification and offline analysis](wal/benchmarks/rfc-031-t3-inline-worker-completion.md)

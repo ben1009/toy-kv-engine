@@ -40557,14 +40557,13 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn write_batch_through_transient_pitr_barrier(
-        engine: &KvEngine,
-        records: &[WriteBatchRecord<&[u8]>],
+    fn retry_through_transient_pitr_barrier(
+        mut op: impl FnMut() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         const PITR_BARRIER_ERROR: &str = "commit admission is stopped at a PITR barrier";
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
-            match engine.write_batch(records) {
+            match op() {
                 Ok(()) => return Ok(()),
                 Err(error)
                     if format!("{error:#}").contains(PITR_BARRIER_ERROR)
@@ -40575,6 +40574,13 @@ mod tests {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    fn write_batch_through_transient_pitr_barrier(
+        engine: &KvEngine,
+        records: &[WriteBatchRecord<&[u8]>],
+    ) -> anyhow::Result<()> {
+        retry_through_transient_pitr_barrier(|| engine.write_batch(records))
     }
 
     #[cfg(target_os = "linux")]
@@ -42160,20 +42166,26 @@ mod tests {
             WalV8DataBackendKind::Adaptive
         );
 
-        engine.put(b"k-put", b"v-put")?;
-        engine.put_with_ttl(b"k-ttl", b"v-ttl", std::time::Duration::from_secs(3600))?;
-        engine.put(b"k-del", b"v-del")?;
-        engine.delete(b"k-del")?;
-        engine.write_batch(&[
-            WriteBatchRecord::Put(b"k-batch-keep".to_vec(), b"v-keep".to_vec()),
-            WriteBatchRecord::Put(b"k-batch-del".to_vec(), b"v-del".to_vec()),
-            WriteBatchRecord::Put(b"k-range-a".to_vec(), b"v-ra".to_vec()),
-            WriteBatchRecord::Put(b"k-range-b".to_vec(), b"v-rb".to_vec()),
-        ])?;
+        retry_through_transient_pitr_barrier(|| engine.put(b"k-put", b"v-put"))?;
+        retry_through_transient_pitr_barrier(|| {
+            engine.put_with_ttl(b"k-ttl", b"v-ttl", std::time::Duration::from_secs(3600))
+        })?;
+        retry_through_transient_pitr_barrier(|| engine.put(b"k-del", b"v-del"))?;
+        retry_through_transient_pitr_barrier(|| engine.delete(b"k-del"))?;
+        retry_through_transient_pitr_barrier(|| {
+            engine.write_batch(&[
+                WriteBatchRecord::Put(b"k-batch-keep".to_vec(), b"v-keep".to_vec()),
+                WriteBatchRecord::Put(b"k-batch-del".to_vec(), b"v-del".to_vec()),
+                WriteBatchRecord::Put(b"k-range-a".to_vec(), b"v-ra".to_vec()),
+                WriteBatchRecord::Put(b"k-range-b".to_vec(), b"v-rb".to_vec()),
+            ])
+        })?;
         // Delete-only write_batch path.
-        engine.write_batch(&[WriteBatchRecord::Del(b"k-batch-del".to_vec())])?;
+        retry_through_transient_pitr_barrier(|| {
+            engine.write_batch(&[WriteBatchRecord::Del(b"k-batch-del".to_vec())])
+        })?;
         // Range tombstone path.
-        engine.delete_range(b"k-range-a", b"k-range-c")?;
+        retry_through_transient_pitr_barrier(|| engine.delete_range(b"k-range-a", b"k-range-c"))?;
 
         engine.close()?;
         drop(engine);

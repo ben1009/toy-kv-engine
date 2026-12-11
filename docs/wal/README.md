@@ -11,6 +11,13 @@ build with `--features bench` and set `TOYKV_WAL_V8_DATA_BACKEND=adaptive`.
 Builds without `bench` use Worker regardless of this variable.
 Medium-concurrency Point P99 remains above V7 in B9.
 
+Per the [RFC 034 closeout](../../rfcs/034-v8-worker-owned-durability-state.md)
+([194-run closeout report](benchmarks/rfc-034-closeout-194-gcp-20261211.md)),
+`V8 Segment` remains the interim production default and `V8 Native Async Short`
+remains a `bench`-only experimental mode while
+[RFC 035](../../rfcs/035-native-async-durability-pipeline-and-default.md)
+qualifies Native Async durability-pipeline optimizations for production default.
+
 [RFC 025](../../rfcs/025-parallel-wal-embedded-frontiers.md) defines V7's
 embedded DATA/FRONTIER frames and single-sync durability protocol.
 [RFC 026](../../rfcs/026-composable-wal-prefix-digest.md) retains that protocol

@@ -382,6 +382,11 @@ records the storage-state limits of the earlier comparison. The
 kept V8 Worker as the default DATA backend and Adaptive as an explicit option in builds with the `bench` feature.
 Medium-concurrency Point P99 remains a known gap after the
 [RFC 031 closeout](rfcs/031-v8-parallel-point-tail-latency.md).
+[RFC 034](rfcs/034-v8-worker-owned-durability-state.md) closed with `V8 Segment`
+retained as the interim production default and `V8 Native Async Short` retained
+as a `bench`-only experimental mode, while
+[RFC 035](rfcs/035-native-async-durability-pipeline-and-default.md) tracks Native
+Async durability-pipeline optimization and production default promotion.
 
 The current benchmark reports compare ToyKV with Fjall, RocksDB, Redb, and
 SurrealKV through `crud-bench` using roughly matched embedded adapter settings.
@@ -485,6 +490,9 @@ requires both p95 and p99 to pass, and allows at most 5% regression per metric.
 - [RFC 030: Adaptive V8 DATA Backend](rfcs/030-v8-adaptive-data-backend.md)
 - [RFC 031: V8 Parallel Point Tail Latency Optimization (closed)](rfcs/031-v8-parallel-point-tail-latency.md)
 - [RFC 032: V8 Native Async WAL Pipeline (proposed)](rfcs/032-v8-native-async-wal-pipeline.md)
+- [RFC 033: V8 Unified Native Async I/O Engine](rfcs/033-v8-unified-native-async-io-engine.md)
+- [RFC 034: V8 Worker-Owned Durability State (closed)](rfcs/034-v8-worker-owned-durability-state.md)
+- [RFC 035: Native Async Durability Pipeline & Production Default (proposed)](rfcs/035-native-async-durability-pipeline-and-default.md)
 
 ## License
 
