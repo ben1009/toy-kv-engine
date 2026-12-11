@@ -1,6 +1,6 @@
 # RFC 035 U1a Diagnostics Qualification (24-Run Baseline, 2026-12-11)
 
-This report records the verified 24-run GCP baseline diagnostics qualification for [RFC 035](../../rfcs/035-native-async-durability-pipeline-and-default.md) U1a on `main` (`259d918f`), together with the exact diagnostic gaps that motivate the unified sampled `T0–T8` durability-cycle trace.
+This report records the verified 24-run GCP baseline diagnostics qualification for [RFC 035](../../../rfcs/035-native-async-durability-pipeline-and-default.md) U1a on `main` (`259d918f`), together with the exact diagnostic gaps that motivate the unified sampled `T0–T8` durability-cycle trace.
 
 ## Environment and Artifact Verification
 

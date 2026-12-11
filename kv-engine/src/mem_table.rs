@@ -2630,6 +2630,12 @@ impl WriteProfile {
         if enabled {
             let _ = self.origin.get_or_init(Instant::now);
         }
+        self.wal_v8_durability_cycles.lock().clear();
+        self.wal_v8_durability_cycles_dropped
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_client_resumes.lock().clear();
+        self.wal_v8_client_resumes_dropped
+            .store(0, std::sync::atomic::Ordering::Release);
         self.wal_v8_client_resumes_total_observed
             .store(0, std::sync::atomic::Ordering::Release);
         self.wal_v8_client_resumes_slow_count
