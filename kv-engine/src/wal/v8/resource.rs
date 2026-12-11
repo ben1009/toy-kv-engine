@@ -221,6 +221,13 @@ impl WalV8ReservationOwner {
 
 fn round_up(bytes: u64, unit: u64) -> Result<u64> {
     ensure!(unit > 0, "v8 source allocation unit is zero");
+    if unit.is_power_of_two() {
+        let mask = unit - 1;
+        return bytes
+            .checked_add(mask)
+            .map(|sum| sum & !mask)
+            .context("v8 source allocation rounding overflows");
+    }
     let blocks = bytes
         .checked_add(unit - 1)
         .context("v8 source allocation rounding overflows")?

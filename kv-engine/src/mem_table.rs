@@ -4918,7 +4918,7 @@ impl MemTable {
 
     #[allow(dead_code)]
     pub(crate) fn admit_prepared_v8_pitr_wal_batch_only<'a>(
-        &self,
+        &'a self,
         prepared: crate::wal::v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -4931,7 +4931,7 @@ impl MemTable {
 
     #[allow(dead_code)]
     pub(crate) fn admit_prepared_v8_pitr_wal_batch_only_with_guard<'a>(
-        &self,
+        &'a self,
         prepared: crate::wal::v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -4944,7 +4944,7 @@ impl MemTable {
     }
 
     fn admit_prepared_v8_pitr_wal_batch_only_inner<'a>(
-        &self,
+        &'a self,
         prepared: crate::wal::v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -4985,7 +4985,7 @@ impl MemTable {
     }
 
     pub(crate) fn admit_prepared_v8_point_pitr_wal_batch_only_with_guard<'a>(
-        &self,
+        &'a self,
         scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
@@ -5003,7 +5003,7 @@ impl MemTable {
     }
 
     fn admit_prepared_v8_point_pitr_wal_batch_only_inner<'a>(
-        &self,
+        &'a self,
         scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
