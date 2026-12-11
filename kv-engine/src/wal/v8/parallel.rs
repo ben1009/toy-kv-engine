@@ -1791,7 +1791,7 @@ impl WalV8ParallelCoordinator {
                     #[cfg(feature = "bench")]
                     progress_diagnostics: WalV8ProgressDiagnostics::default(),
                     #[cfg(feature = "bench")]
-                    cycle_trace_state: Some(SegmentDurabilityCycleTrace::default()),
+                    cycle_trace_state: None,
                     #[cfg(feature = "bench")]
                     last_scanned_ready_ticket_end: config.next_ticket,
                     next_ticket: config.next_ticket,

@@ -33,6 +33,9 @@ struct ReadyTicketAccounting {
     is_batch: bool,
 }
 
+#[cfg(feature = "bench")]
+type TicketTimestampRing = Box<[Option<(u64, std::time::Instant)>]>;
+
 /// Worker-owned durability state tracking ordered BLAKE3 digest folding,
 /// `DATA` completion, and the contiguous ready prefix without locking
 /// `CoordinatorState`.
@@ -53,9 +56,9 @@ pub(crate) struct WorkerLocalDurabilityState {
     /// Fixed-capacity ticket-indexed completion ring (O(1), zero heap growth).
     completed_slots: Box<[Option<u64>]>,
     #[cfg(feature = "bench")]
-    completed_observed_at: Box<[Option<(u64, std::time::Instant)>]>,
+    completed_observed_at: Option<TicketTimestampRing>,
     #[cfg(feature = "bench")]
-    first_eligible_at: Option<(u64, std::time::Instant)>,
+    ready_observed_at: Option<TicketTimestampRing>,
     poisoned: bool,
 }
 
@@ -83,9 +86,9 @@ impl WorkerLocalDurabilityState {
             last_frontier_ticket_end: durable_ticket_end,
             completed_slots: vec![None; capacity].into_boxed_slice(),
             #[cfg(feature = "bench")]
-            completed_observed_at: vec![None; capacity].into_boxed_slice(),
+            completed_observed_at: None,
             #[cfg(feature = "bench")]
-            first_eligible_at: None,
+            ready_observed_at: None,
             poisoned: false,
         }
     }
@@ -134,8 +137,16 @@ impl WorkerLocalDurabilityState {
             self.completed_slots[idx] = None;
         }
         #[cfg(feature = "bench")]
-        if self.completed_observed_at[idx].is_some_and(|(t, _)| t == ticket) {
-            self.completed_observed_at[idx] = None;
+        if let Some(slots) = self.completed_observed_at.as_mut()
+            && slots[idx].is_some_and(|(t, _)| t == ticket)
+        {
+            slots[idx] = None;
+        }
+        #[cfg(feature = "bench")]
+        if let Some(slots) = self.ready_observed_at.as_mut()
+            && slots[idx].is_some_and(|(t, _)| t == ticket)
+        {
+            slots[idx] = None;
         }
     }
 
@@ -151,16 +162,21 @@ impl WorkerLocalDurabilityState {
     ) {
         let mut t0_first: Option<std::time::Instant> = None;
         let mut t0_last: Option<std::time::Instant> = None;
-        for ticket in ticket_start..ticket_end {
-            let idx = self.slot_index(ticket);
-            if let Some((t, ts)) = self.completed_observed_at[idx]
-                && t == ticket
-            {
-                t0_first = Some(t0_first.map_or(ts, |prev| prev.min(ts)));
-                t0_last = Some(t0_last.map_or(ts, |prev| prev.max(ts)));
+        if let Some(slots) = self.completed_observed_at.as_ref() {
+            for ticket in ticket_start..ticket_end {
+                let idx = self.slot_index(ticket);
+                if let Some((t, ts)) = slots[idx]
+                    && t == ticket
+                {
+                    t0_first = Some(t0_first.map_or(ts, |prev| prev.min(ts)));
+                    t0_last = Some(t0_last.map_or(ts, |prev| prev.max(ts)));
+                }
             }
         }
-        let t1 = self.first_eligible_at.map(|(_, ts)| ts);
+        let t1 = self.ready_observed_at.as_ref().and_then(|slots| {
+            let idx = self.slot_index(ticket_start);
+            slots[idx].and_then(|(t, ts)| (t == ticket_start).then_some(ts))
+        });
         (t0_first, t0_last, t1)
     }
 
@@ -249,7 +265,10 @@ impl WorkerLocalDurabilityState {
             #[cfg(feature = "bench")]
             if let Some(ts) = observed_at {
                 let idx = self.slot_index(ticket);
-                self.completed_observed_at[idx] = Some((ticket, ts));
+                let slots = self.completed_observed_at.get_or_insert_with(|| {
+                    vec![None; self.completed_slots.len()].into_boxed_slice()
+                });
+                slots[idx] = Some((ticket, ts));
             }
         }
         Ok(())
@@ -260,6 +279,18 @@ impl WorkerLocalDurabilityState {
     pub(crate) fn advance_from_coordinator_ring(
         &mut self,
         coordinator: &WalV8ParallelCoordinator,
+    ) -> Result<()> {
+        self.advance_from_coordinator_ring_with_trace(
+            coordinator,
+            #[cfg(feature = "bench")]
+            false,
+        )
+    }
+
+    pub(crate) fn advance_from_coordinator_ring_with_trace(
+        &mut self,
+        coordinator: &WalV8ParallelCoordinator,
+        #[cfg(feature = "bench")] capture_ready_timestamps: bool,
     ) -> Result<()> {
         ensure!(!self.poisoned, "worker-local durability state is poisoned");
         ensure!(
@@ -306,6 +337,8 @@ impl WorkerLocalDurabilityState {
 
         // 2. Advance `ready_ticket_end` across tickets that are folded, `frames_ready`, and
         //    `DATA`-complete.
+        #[cfg(feature = "bench")]
+        let mut batch_ready_now: Option<std::time::Instant> = None;
         while self.ready_ticket_end < self.folded_ticket_end {
             let ticket = self.ready_ticket_end;
             if !self.is_data_complete(ticket) {
@@ -358,10 +391,13 @@ impl WorkerLocalDurabilityState {
                 .checked_add(1)
                 .context("worker-local ready ticket end overflows")?;
             #[cfg(feature = "bench")]
-            if self.first_eligible_at.is_none()
-                && self.ready_ticket_end >= self.last_frontier_ticket_end
-            {
-                self.first_eligible_at = Some((self.ready_ticket_end, std::time::Instant::now()));
+            if capture_ready_timestamps {
+                let ready_now = *batch_ready_now.get_or_insert_with(std::time::Instant::now);
+                let idx = self.slot_index(ticket);
+                let slots = self.ready_observed_at.get_or_insert_with(|| {
+                    vec![None; self.completed_slots.len()].into_boxed_slice()
+                });
+                slots[idx] = Some((ticket, ready_now));
             }
         }
 
@@ -523,17 +559,6 @@ impl WorkerLocalDurabilityState {
         self.durable_prefix_digest = expected_prefix_digest;
         if self.ready_ticket_end == self.durable_ticket_end {
             self.ready_tail = None;
-            #[cfg(feature = "bench")]
-            {
-                self.first_eligible_at = None;
-            }
-        } else {
-            #[cfg(feature = "bench")]
-            if self.ready_ticket_end >= self.last_frontier_ticket_end {
-                self.first_eligible_at = Some((self.ready_ticket_end, std::time::Instant::now()));
-            } else {
-                self.first_eligible_at = None;
-            }
         }
         Ok(())
     }
@@ -541,6 +566,14 @@ impl WorkerLocalDurabilityState {
     pub(crate) fn poison(&mut self) {
         self.poisoned = true;
         self.completed_slots.fill(None);
+        #[cfg(feature = "bench")]
+        if let Some(slots) = self.completed_observed_at.as_mut() {
+            slots.fill(None);
+        }
+        #[cfg(feature = "bench")]
+        if let Some(slots) = self.ready_observed_at.as_mut() {
+            slots.fill(None);
+        }
         self.folded_digests.clear();
         self.ready_tickets.clear();
         self.ready_reserved_bytes = 0;
@@ -1130,6 +1163,73 @@ mod tests {
         floor_coord.poison();
         floor_local.poison();
         drop(floor_guards);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_local_trace_preserves_cross_cycle_t1_and_skips_alloc_when_off() -> Result<()> {
+        // 1. OFF-mode fast path allocates neither timestamp ring.
+        let off_coord = coordinator_cursor(4, 0, test_header(18, 0x91))?;
+        let mut off_local = new_local(&off_coord);
+        let b0 = test_batch(1);
+        let e0 = admit_and_encode(&b0, &off_coord)?;
+        publish_ready_ticket(&off_coord, &e0)?;
+        off_local.on_data_group_completed(&off_coord, 0..1)?;
+        off_local.advance_from_coordinator_ring(&off_coord)?;
+        assert!(off_local.completed_observed_at.is_none());
+        assert!(off_local.ready_observed_at.is_none());
+        off_coord.poison();
+        off_local.poison();
+        drop(e0);
+
+        // 2. Cross-cycle T1 preservation: tickets 0 and 1 both become ready before cycle 1
+        //    publishes ticket 0; after publishing [0, 1), ticket 1 retains its original T1.
+        let coord = coordinator_cursor(4, 0, test_header(19, 0x92))?;
+        let mut local = new_local(&coord);
+        let b0 = test_batch(1);
+        let b1 = test_batch(2);
+        let mut e0 = admit_and_encode(&b0, &coord)?;
+        let e1 = admit_and_encode(&b1, &coord)?;
+        publish_ready_ticket(&coord, &e0)?;
+        publish_ready_ticket(&coord, &e1)?;
+
+        let t0_ts = std::time::Instant::now();
+        local.on_data_group_completed_with_observed_at(&coord, 0..2, Some(t0_ts))?;
+        local.advance_from_coordinator_ring_with_trace(&coord, true)?;
+        let (_, _, t1_ticket0) = local.cycle_t0_t1_timestamps(0, 1);
+        let (_, _, t1_ticket1_before) = local.cycle_t0_t1_timestamps(1, 2);
+        assert!(t1_ticket0.is_some());
+        assert_eq!(t1_ticket1_before, t1_ticket0);
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let p0 = local
+            .validated_ready_prefix_at(1)
+            .expect("prefix 0..1 must be ready");
+        let r0 = coord
+            .try_reserve_frontier_with_validated_prefix(p0, |_| Ok(()))?
+            .expect("reserve 0..1");
+        coord.publish_durable_frontier_with_validated_prefix(r0, p0)?;
+        local.on_durable_published_with_frontier_floor(
+            p0.ticket_end,
+            r0.preceding_ticket_end,
+            p0.prefix_digest,
+        )?;
+        let post_publish = std::time::Instant::now();
+
+        let (t0_after, _, t1_ticket1_after) = local.cycle_t0_t1_timestamps(1, 2);
+        assert_eq!(t0_after, Some(t0_ts));
+        assert_eq!(
+            t1_ticket1_after, t1_ticket1_before,
+            "ticket 1's T1 must not be overwritten on cycle 0 publish"
+        );
+        assert!(t1_ticket1_after.expect("t1 present") < post_publish);
+
+        let check = coord.poison_ticket_prefix_if_pending(1);
+        e0.disarm_after_durable_prefix_check(&check);
+        coord.poison();
+        local.poison();
+        drop(e1);
         Ok(())
     }
 }

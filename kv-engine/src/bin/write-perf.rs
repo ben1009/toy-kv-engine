@@ -1801,15 +1801,15 @@ struct WalV8SlowestRequestCorrelation {
     prev_cycle_id: Option<u64>,
     t7_to_t8_ns: u64,
     cycle_t1_to_t2_ns: Option<u64>,
-    cycle_wait_prev_fsync_ns: u64,
+    cycle_wait_prev_cycle_ns: u64,
     cycle_wait_coalesce_ns: u64,
     cycle_wait_coordinator_retry_ns: u64,
-    cycle_wait_extent_pending_ns: u64,
+    cycle_extent_prepare_ns: u64,
     cycle_wait_scheduling_ns: u64,
-    cycle_t3_to_t4_ns: u64,
-    cycle_t4_to_t5_ns: u64,
-    cycle_t5_to_t6_ns: u64,
-    cycle_t6_to_t7_ns: u64,
+    cycle_t3_to_t4_ns: Option<u64>,
+    cycle_t4_to_t5_ns: Option<u64>,
+    cycle_t5_to_t6_ns: Option<u64>,
+    cycle_t6_to_t7_ns: Option<u64>,
     prev_cycle_t5_to_t6_ns: Option<u64>,
     prev_cycle_t6_to_t7_ns: Option<u64>,
 }
@@ -1819,18 +1819,26 @@ struct WalV8SlowestRequestCorrelation {
 struct WalV8DurabilityCycleTraceSummary {
     cycle_count: usize,
     dropped_cycles: u64,
+    invalid_cycle_order_count: usize,
+    total_observed_client_waits: u64,
+    client_sample_every: u64,
+    slow_wait_threshold_ns: u64,
+    slow_client_wait_count: u64,
     client_resume_count: usize,
     dropped_client_resumes: u64,
     matched_client_resumes: usize,
     unmatched_client_resumes: usize,
+    invalid_client_resume_order_count: usize,
+    match_ratio: f64,
     drivers: Vec<String>,
     t0_first_to_t1: WalV8DurabilityCycleStageSummary,
     t0_last_to_t1: WalV8DurabilityCycleStageSummary,
     t1_to_t2: WalV8DurabilityCycleStageSummary,
-    wait_prev_fsync: WalV8DurabilityCycleStageSummary,
+    wait_prev_cycle: WalV8DurabilityCycleStageSummary,
+    prev_cycle_overlap_from_t0: WalV8DurabilityCycleStageSummary,
     wait_coalesce: WalV8DurabilityCycleStageSummary,
     wait_coordinator_retry: WalV8DurabilityCycleStageSummary,
-    wait_extent_pending: WalV8DurabilityCycleStageSummary,
+    extent_prepare: WalV8DurabilityCycleStageSummary,
     wait_scheduling: WalV8DurabilityCycleStageSummary,
     t2_to_t3: WalV8DurabilityCycleStageSummary,
     t3_to_t4: WalV8DurabilityCycleStageSummary,
@@ -1839,7 +1847,8 @@ struct WalV8DurabilityCycleTraceSummary {
     t6_to_t7: WalV8DurabilityCycleStageSummary,
     t7_to_t8: WalV8DurabilityCycleStageSummary,
     prev_t7_to_t3: WalV8DurabilityCycleStageSummary,
-    slowest_p99_requests: Vec<WalV8SlowestRequestCorrelation>,
+    slowest_recorded_wal_waits_sort_by: String,
+    slowest_recorded_wal_waits: Vec<WalV8SlowestRequestCorrelation>,
 }
 
 #[cfg(feature = "bench")]
@@ -1880,17 +1889,22 @@ fn summarize_wal_v8_durability_cycle_trace(
     dropped_cycles: u64,
     resumes: Vec<kv_engine::mem_table::WalV8ClientRequestRecord>,
     dropped_client_resumes: u64,
+    total_observed_client_waits: u64,
+    slow_client_wait_count: u64,
+    client_sample_every: u64,
 ) -> WalV8DurabilityCycleTraceSummary {
     use std::collections::{BTreeSet, HashMap};
 
     let mut drivers_set = BTreeSet::new();
+    let mut invalid_cycle_order_count = 0usize;
     let mut t0_first_to_t1 = Vec::new();
     let mut t0_last_to_t1 = Vec::new();
     let mut t1_to_t2 = Vec::new();
-    let mut wait_prev_fsync = Vec::with_capacity(cycles.len());
+    let mut wait_prev_cycle = Vec::with_capacity(cycles.len());
+    let mut prev_cycle_overlap_from_t0 = Vec::with_capacity(cycles.len());
     let mut wait_coalesce = Vec::with_capacity(cycles.len());
     let mut wait_coordinator_retry = Vec::with_capacity(cycles.len());
-    let mut wait_extent_pending = Vec::with_capacity(cycles.len());
+    let mut extent_prepare = Vec::with_capacity(cycles.len());
     let mut wait_scheduling = Vec::with_capacity(cycles.len());
     let mut t2_to_t3 = Vec::with_capacity(cycles.len());
     let mut t3_to_t4 = Vec::with_capacity(cycles.len());
@@ -1908,53 +1922,67 @@ fn summarize_wal_v8_durability_cycle_trace(
             }
             .to_string(),
         );
-        if let (Some(t0_first), Some(t1)) = (
-            c.t0_first_data_cqe_observed_ns,
-            c.t1_ordered_prefix_eligible_ns,
-        ) {
-            t0_first_to_t1.push(t1.saturating_sub(t0_first));
-        }
-        if let (Some(t0_last), Some(t1)) = (
-            c.t0_last_data_cqe_observed_ns,
-            c.t1_ordered_prefix_eligible_ns,
-        ) {
-            t0_last_to_t1.push(t1.saturating_sub(t0_last));
-        }
-        if let Some(t1) = c.t1_ordered_prefix_eligible_ns {
-            t1_to_t2.push(c.t2_group_selected_ns.saturating_sub(t1));
-        }
-        wait_prev_fsync.push(c.wait_prev_fsync_ns);
-        wait_coalesce.push(c.wait_coalesce_ns);
-        wait_coordinator_retry.push(c.wait_coordinator_retry_ns);
-        wait_extent_pending.push(c.wait_extent_pending_ns);
-        wait_scheduling.push(c.wait_scheduling_ns);
-        t2_to_t3.push(
-            c.t3_frontier_submitted_ns
-                .saturating_sub(c.t2_group_selected_ns),
-        );
-        t3_to_t4.push(
-            c.t4_frontier_cqe_observed_ns
-                .saturating_sub(c.t3_frontier_submitted_ns),
-        );
-        t4_to_t5.push(
-            c.t5_fsync_submitted_ns
-                .saturating_sub(c.t4_frontier_cqe_observed_ns),
-        );
-        t5_to_t6.push(
-            c.t6_fsync_cqe_observed_ns
-                .saturating_sub(c.t5_fsync_submitted_ns),
-        );
-        t6_to_t7.push(
-            c.t7_durable_published_ns
-                .saturating_sub(c.t6_fsync_cqe_observed_ns),
-        );
-        if let Some(gap) = c.prev_t7_to_t3_ns {
-            prev_t7_to_t3.push(gap);
-        }
         by_incarnation
             .entry(c.segment_incarnation)
             .or_default()
             .push(idx);
+
+        let (Some(t2), Some(t3), Some(t4), Some(t5), Some(t6)) = (
+            c.t2_group_selected_ns,
+            c.t3_frontier_submitted_ns,
+            c.t4_frontier_cqe_observed_ns,
+            c.t5_fsync_submitted_ns,
+            c.t6_fsync_cqe_observed_ns,
+        ) else {
+            invalid_cycle_order_count += 1;
+            continue;
+        };
+        let t0_order_ok = match (
+            c.t0_first_data_cqe_observed_ns,
+            c.t0_last_data_cqe_observed_ns,
+        ) {
+            (Some(first), Some(last)) => first <= last,
+            _ => true,
+        };
+        let t1_order_ok = c.t1_ordered_prefix_eligible_ns.is_none_or(|t1| t1 <= t2);
+        let stage_order_ok =
+            t2 <= t3 && t3 <= t4 && t4 <= t5 && t5 <= t6 && t6 <= c.t7_durable_published_ns;
+        if c.t1_to_t2_attribution_overflow || !t0_order_ok || !t1_order_ok || !stage_order_ok {
+            invalid_cycle_order_count += 1;
+            continue;
+        }
+
+        if let (Some(t0_first), Some(t1)) = (
+            c.t0_first_data_cqe_observed_ns,
+            c.t1_ordered_prefix_eligible_ns,
+        ) && let Some(delta) = t1.checked_sub(t0_first)
+        {
+            t0_first_to_t1.push(delta);
+        }
+        if let (Some(t0_last), Some(t1)) = (
+            c.t0_last_data_cqe_observed_ns,
+            c.t1_ordered_prefix_eligible_ns,
+        ) && let Some(delta) = t1.checked_sub(t0_last)
+        {
+            t0_last_to_t1.push(delta);
+        }
+        if let Some(t1) = c.t1_ordered_prefix_eligible_ns {
+            t1_to_t2.push(t2 - t1);
+        }
+        wait_prev_cycle.push(c.wait_prev_cycle_ns);
+        prev_cycle_overlap_from_t0.push(c.prev_cycle_overlap_from_t0_ns);
+        wait_coalesce.push(c.wait_coalesce_ns);
+        wait_coordinator_retry.push(c.wait_coordinator_retry_ns);
+        extent_prepare.push(c.extent_prepare_ns);
+        wait_scheduling.push(c.wait_scheduling_ns);
+        t2_to_t3.push(t3 - t2);
+        t3_to_t4.push(t4 - t3);
+        t4_to_t5.push(t5 - t4);
+        t5_to_t6.push(t6 - t5);
+        t6_to_t7.push(c.t7_durable_published_ns - t6);
+        if let Some(gap) = c.prev_t7_to_t3_ns {
+            prev_t7_to_t3.push(gap);
+        }
     }
     for indices in by_incarnation.values_mut() {
         indices.sort_by_key(|&idx| cycles[idx].ticket_start);
@@ -1962,6 +1990,7 @@ fn summarize_wal_v8_durability_cycle_trace(
 
     let mut matched_client_resumes = 0usize;
     let mut unmatched_client_resumes = 0usize;
+    let mut invalid_client_resume_order_count = 0usize;
     let mut t7_to_t8 = Vec::new();
     let mut correlated = Vec::new();
 
@@ -1981,9 +2010,13 @@ fn summarize_wal_v8_durability_cycle_trace(
             continue;
         }
         matched_client_resumes += 1;
-        let t7_to_t8_ns = req
+        let Some(t7_to_t8_ns) = req
             .t8_client_resumed_ns
-            .saturating_sub(cycle.t7_durable_published_ns);
+            .checked_sub(cycle.t7_durable_published_ns)
+        else {
+            invalid_client_resume_order_count += 1;
+            continue;
+        };
         t7_to_t8.push(t7_to_t8_ns);
         let prev_cycle = pos.checked_sub(1).map(|p| &cycles[indices[p]]);
         correlated.push(WalV8SlowestRequestCorrelation {
@@ -1993,33 +2026,48 @@ fn summarize_wal_v8_durability_cycle_trace(
             cycle_id: cycle.cycle_id,
             prev_cycle_id: prev_cycle.map(|p| p.cycle_id),
             t7_to_t8_ns,
-            cycle_t1_to_t2_ns: cycle
-                .t1_ordered_prefix_eligible_ns
-                .map(|t1| cycle.t2_group_selected_ns.saturating_sub(t1)),
-            cycle_wait_prev_fsync_ns: cycle.wait_prev_fsync_ns,
+            cycle_t1_to_t2_ns: match (
+                cycle.t1_ordered_prefix_eligible_ns,
+                cycle.t2_group_selected_ns,
+            ) {
+                (Some(t1), Some(t2)) => t2.checked_sub(t1),
+                _ => None,
+            },
+            cycle_wait_prev_cycle_ns: cycle.wait_prev_cycle_ns,
             cycle_wait_coalesce_ns: cycle.wait_coalesce_ns,
             cycle_wait_coordinator_retry_ns: cycle.wait_coordinator_retry_ns,
-            cycle_wait_extent_pending_ns: cycle.wait_extent_pending_ns,
+            cycle_extent_prepare_ns: cycle.extent_prepare_ns,
             cycle_wait_scheduling_ns: cycle.wait_scheduling_ns,
-            cycle_t3_to_t4_ns: cycle
-                .t4_frontier_cqe_observed_ns
-                .saturating_sub(cycle.t3_frontier_submitted_ns),
-            cycle_t4_to_t5_ns: cycle
-                .t5_fsync_submitted_ns
-                .saturating_sub(cycle.t4_frontier_cqe_observed_ns),
-            cycle_t5_to_t6_ns: cycle
-                .t6_fsync_cqe_observed_ns
-                .saturating_sub(cycle.t5_fsync_submitted_ns),
+            cycle_t3_to_t4_ns: match (
+                cycle.t3_frontier_submitted_ns,
+                cycle.t4_frontier_cqe_observed_ns,
+            ) {
+                (Some(t3), Some(t4)) => t4.checked_sub(t3),
+                _ => None,
+            },
+            cycle_t4_to_t5_ns: match (
+                cycle.t4_frontier_cqe_observed_ns,
+                cycle.t5_fsync_submitted_ns,
+            ) {
+                (Some(t4), Some(t5)) => t5.checked_sub(t4),
+                _ => None,
+            },
+            cycle_t5_to_t6_ns: match (cycle.t5_fsync_submitted_ns, cycle.t6_fsync_cqe_observed_ns) {
+                (Some(t5), Some(t6)) => t6.checked_sub(t5),
+                _ => None,
+            },
             cycle_t6_to_t7_ns: cycle
-                .t7_durable_published_ns
-                .saturating_sub(cycle.t6_fsync_cqe_observed_ns),
-            prev_cycle_t5_to_t6_ns: prev_cycle.map(|p| {
-                p.t6_fsync_cqe_observed_ns
-                    .saturating_sub(p.t5_fsync_submitted_ns)
+                .t6_fsync_cqe_observed_ns
+                .and_then(|t6| cycle.t7_durable_published_ns.checked_sub(t6)),
+            prev_cycle_t5_to_t6_ns: prev_cycle.and_then(|p| {
+                match (p.t5_fsync_submitted_ns, p.t6_fsync_cqe_observed_ns) {
+                    (Some(t5), Some(t6)) => t6.checked_sub(t5),
+                    _ => None,
+                }
             }),
-            prev_cycle_t6_to_t7_ns: prev_cycle.map(|p| {
-                p.t7_durable_published_ns
-                    .saturating_sub(p.t6_fsync_cqe_observed_ns)
+            prev_cycle_t6_to_t7_ns: prev_cycle.and_then(|p| {
+                p.t6_fsync_cqe_observed_ns
+                    .and_then(|t6| p.t7_durable_published_ns.checked_sub(t6))
             }),
         });
     }
@@ -2031,22 +2079,35 @@ fn summarize_wal_v8_durability_cycle_trace(
     });
     let tail_count = correlated.len().div_ceil(100).min(50);
     correlated.truncate(tail_count);
+    let match_ratio = if resumes.is_empty() {
+        1.0
+    } else {
+        matched_client_resumes as f64 / resumes.len() as f64
+    };
 
     WalV8DurabilityCycleTraceSummary {
         cycle_count: cycles.len(),
         dropped_cycles,
+        invalid_cycle_order_count,
+        total_observed_client_waits,
+        client_sample_every,
+        slow_wait_threshold_ns: kv_engine::mem_table::WAL_V8_CLIENT_SLOW_WAIT_THRESHOLD_NS,
+        slow_client_wait_count,
         client_resume_count: resumes.len(),
         dropped_client_resumes,
         matched_client_resumes,
         unmatched_client_resumes,
+        invalid_client_resume_order_count,
+        match_ratio,
         drivers: drivers_set.into_iter().collect(),
         t0_first_to_t1: summarize_ns_samples(t0_first_to_t1),
         t0_last_to_t1: summarize_ns_samples(t0_last_to_t1),
         t1_to_t2: summarize_ns_samples(t1_to_t2),
-        wait_prev_fsync: summarize_ns_samples(wait_prev_fsync),
+        wait_prev_cycle: summarize_ns_samples(wait_prev_cycle),
+        prev_cycle_overlap_from_t0: summarize_ns_samples(prev_cycle_overlap_from_t0),
         wait_coalesce: summarize_ns_samples(wait_coalesce),
         wait_coordinator_retry: summarize_ns_samples(wait_coordinator_retry),
-        wait_extent_pending: summarize_ns_samples(wait_extent_pending),
+        extent_prepare: summarize_ns_samples(extent_prepare),
         wait_scheduling: summarize_ns_samples(wait_scheduling),
         t2_to_t3: summarize_ns_samples(t2_to_t3),
         t3_to_t4: summarize_ns_samples(t3_to_t4),
@@ -2055,7 +2116,8 @@ fn summarize_wal_v8_durability_cycle_trace(
         t6_to_t7: summarize_ns_samples(t6_to_t7),
         t7_to_t8: summarize_ns_samples(t7_to_t8),
         prev_t7_to_t3: summarize_ns_samples(prev_t7_to_t3),
-        slowest_p99_requests: correlated,
+        slowest_recorded_wal_waits_sort_by: "wal_wait_ns_desc".to_string(),
+        slowest_recorded_wal_waits: correlated,
     }
 }
 
@@ -3259,11 +3321,16 @@ fn wal_pipeline_record(
     let durability_cycle_trace = durability_cycle_trace_enabled.then(|| {
         let (cycles, dropped_cycles) = engine.write_profile_v8_durability_cycles();
         let (resumes, dropped_client_resumes) = engine.write_profile_v8_client_resumes();
+        let (total_observed_client_waits, slow_client_wait_count, client_sample_every) =
+            engine.write_profile_v8_client_resume_stats();
         summarize_wal_v8_durability_cycle_trace(
             cycles,
             dropped_cycles,
             resumes,
             dropped_client_resumes,
+            total_observed_client_waits,
+            slow_client_wait_count,
+            client_sample_every,
         )
     });
     let completion_handoff_timeline =
@@ -17918,18 +17985,21 @@ mod tests {
                 t0_first_data_cqe_observed_ns: Some(1_000),
                 t0_last_data_cqe_observed_ns: Some(2_000),
                 t1_ordered_prefix_eligible_ns: Some(2_500),
-                t2_group_selected_ns: 3_000,
-                t3_frontier_submitted_ns: 3_500,
-                t4_frontier_cqe_observed_ns: 4_500,
-                t5_fsync_submitted_ns: 5_000,
-                t6_fsync_cqe_observed_ns: 25_000,
+                t2_group_selected_ns: Some(3_000),
+                t3_frontier_submitted_ns: Some(3_500),
+                t4_frontier_cqe_observed_ns: Some(4_500),
+                t5_fsync_submitted_ns: Some(5_000),
+                t6_fsync_cqe_observed_ns: Some(25_000),
                 t7_durable_published_ns: 26_000,
+                prev_cycle_published_ns: None,
                 prev_t7_to_t3_ns: None,
-                wait_prev_fsync_ns: 0,
+                wait_prev_cycle_ns: 0,
+                prev_cycle_overlap_from_t0_ns: 0,
                 wait_coalesce_ns: 300,
                 wait_coordinator_retry_ns: 0,
-                wait_extent_pending_ns: 0,
+                extent_prepare_ns: 0,
                 wait_scheduling_ns: 200,
+                t1_to_t2_attribution_overflow: false,
             },
             WalV8DurabilityCycleRecord {
                 driver: WalV8DurabilityDriverKind::WorkerLocal,
@@ -17940,18 +18010,21 @@ mod tests {
                 t0_first_data_cqe_observed_ns: Some(24_000),
                 t0_last_data_cqe_observed_ns: Some(27_000),
                 t1_ordered_prefix_eligible_ns: Some(27_500),
-                t2_group_selected_ns: 29_000,
-                t3_frontier_submitted_ns: 29_500,
-                t4_frontier_cqe_observed_ns: 30_500,
-                t5_fsync_submitted_ns: 31_000,
-                t6_fsync_cqe_observed_ns: 61_000,
+                t2_group_selected_ns: Some(29_000),
+                t3_frontier_submitted_ns: Some(29_500),
+                t4_frontier_cqe_observed_ns: Some(30_500),
+                t5_fsync_submitted_ns: Some(31_000),
+                t6_fsync_cqe_observed_ns: Some(61_000),
                 t7_durable_published_ns: 62_000,
+                prev_cycle_published_ns: Some(26_000),
                 prev_t7_to_t3_ns: Some(3_500),
-                wait_prev_fsync_ns: 0,
+                wait_prev_cycle_ns: 0,
+                prev_cycle_overlap_from_t0_ns: 2_000,
                 wait_coalesce_ns: 1_000,
                 wait_coordinator_retry_ns: 0,
-                wait_extent_pending_ns: 0,
+                extent_prepare_ns: 0,
                 wait_scheduling_ns: 500,
+                t1_to_t2_attribution_overflow: false,
             },
             WalV8DurabilityCycleRecord {
                 driver: WalV8DurabilityDriverKind::WorkerLocal,
@@ -17962,18 +18035,21 @@ mod tests {
                 t0_first_data_cqe_observed_ns: Some(60_000),
                 t0_last_data_cqe_observed_ns: Some(63_000),
                 t1_ordered_prefix_eligible_ns: Some(63_500),
-                t2_group_selected_ns: 64_500,
-                t3_frontier_submitted_ns: 65_000,
-                t4_frontier_cqe_observed_ns: 66_000,
-                t5_fsync_submitted_ns: 66_500,
-                t6_fsync_cqe_observed_ns: 96_500,
+                t2_group_selected_ns: Some(64_500),
+                t3_frontier_submitted_ns: Some(65_000),
+                t4_frontier_cqe_observed_ns: Some(66_000),
+                t5_fsync_submitted_ns: Some(66_500),
+                t6_fsync_cqe_observed_ns: Some(96_500),
                 t7_durable_published_ns: 97_500,
+                prev_cycle_published_ns: Some(62_000),
                 prev_t7_to_t3_ns: Some(3_000),
-                wait_prev_fsync_ns: 0,
+                wait_prev_cycle_ns: 0,
+                prev_cycle_overlap_from_t0_ns: 2_000,
                 wait_coalesce_ns: 800,
                 wait_coordinator_retry_ns: 0,
-                wait_extent_pending_ns: 0,
+                extent_prepare_ns: 0,
                 wait_scheduling_ns: 200,
+                t1_to_t2_attribution_overflow: false,
             },
         ];
 
@@ -18002,20 +18078,30 @@ mod tests {
             });
         }
 
-        let summary = summarize_wal_v8_durability_cycle_trace(cycles, 0, resumes, 0);
+        let summary = summarize_wal_v8_durability_cycle_trace(cycles, 0, resumes, 0, 100, 1, 16);
         assert_eq!(summary.cycle_count, 3);
+        assert_eq!(summary.invalid_cycle_order_count, 0);
+        assert_eq!(summary.total_observed_client_waits, 100);
+        assert_eq!(summary.slow_client_wait_count, 1);
+        assert_eq!(summary.client_sample_every, 16);
         assert_eq!(summary.matched_client_resumes, 100);
         assert_eq!(summary.unmatched_client_resumes, 0);
+        assert_eq!(summary.invalid_client_resume_order_count, 0);
+        assert!((summary.match_ratio - 1.0).abs() < f64::EPSILON);
         assert_eq!(summary.drivers, vec!["worker_local".to_string()]);
         assert_eq!(summary.t7_to_t8.p50_ns, 1_500);
-        assert_eq!(summary.slowest_p99_requests.len(), 1);
-        let slowest = &summary.slowest_p99_requests[0];
+        assert_eq!(
+            summary.slowest_recorded_wal_waits_sort_by,
+            "wal_wait_ns_desc"
+        );
+        assert_eq!(summary.slowest_recorded_wal_waits.len(), 1);
+        let slowest = &summary.slowest_recorded_wal_waits[0];
         assert_eq!(slowest.ticket, 77);
         assert_eq!(slowest.cycle_id, 2);
         assert_eq!(slowest.prev_cycle_id, Some(1));
         assert_eq!(slowest.t7_to_t8_ns, 1_500);
         assert_eq!(slowest.prev_cycle_t5_to_t6_ns, Some(20_000));
-        assert_eq!(slowest.cycle_t5_to_t6_ns, 30_000);
+        assert_eq!(slowest.cycle_t5_to_t6_ns, Some(30_000));
 
         let record = WalPipelineRecord {
             durability_cycle_trace: Some(summary),
@@ -18024,8 +18110,46 @@ mod tests {
         let json = serde_json::to_value(record).expect("serialize durability cycle trace");
         assert_eq!(json["durability_cycle_trace"]["cycle_count"], 3);
         assert_eq!(
-            json["durability_cycle_trace"]["slowest_p99_requests"][0]["cycle_id"],
+            json["durability_cycle_trace"]["slowest_recorded_wal_waits"][0]["cycle_id"],
             2
         );
+
+        // Invalid cycle and client-resume ordering must be counted explicitly rather than hidden.
+        let invalid_cycles = vec![WalV8DurabilityCycleRecord {
+            driver: WalV8DurabilityDriverKind::Segment,
+            segment_incarnation: inc,
+            cycle_id: 1,
+            ticket_start: 0,
+            ticket_end: 10,
+            t0_first_data_cqe_observed_ns: Some(1_000),
+            t0_last_data_cqe_observed_ns: Some(1_500),
+            t1_ordered_prefix_eligible_ns: Some(2_000),
+            t2_group_selected_ns: None,
+            t3_frontier_submitted_ns: Some(3_000),
+            t4_frontier_cqe_observed_ns: Some(4_000),
+            t5_fsync_submitted_ns: Some(5_000),
+            t6_fsync_cqe_observed_ns: Some(6_000),
+            t7_durable_published_ns: 7_000,
+            ..WalV8DurabilityCycleRecord::default()
+        }];
+        let invalid_resumes = vec![WalV8ClientRequestRecord {
+            segment_incarnation: inc,
+            ticket: 5,
+            wait_started_ns: 1_000,
+            t8_client_resumed_ns: 6_500,
+            wait_ns: 5_500,
+        }];
+        let invalid_summary = summarize_wal_v8_durability_cycle_trace(
+            invalid_cycles,
+            0,
+            invalid_resumes,
+            0,
+            1,
+            0,
+            16,
+        );
+        assert_eq!(invalid_summary.invalid_cycle_order_count, 1);
+        assert_eq!(invalid_summary.invalid_client_resume_order_count, 1);
+        assert_eq!(invalid_summary.t7_to_t8.count, 0);
     }
 }

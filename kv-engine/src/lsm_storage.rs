@@ -10521,6 +10521,13 @@ impl KvEngine {
         self.inner.write_profile.wal_v8_client_resumes()
     }
 
+    /// Returns `(total_observed_client_waits, slow_client_wait_count, sample_every)` for the
+    /// unified V8 durability-cycle trace.
+    #[cfg(feature = "bench")]
+    pub fn write_profile_v8_client_resume_stats(&self) -> (u64, u64, u64) {
+        self.inner.write_profile.wal_v8_client_resume_stats()
+    }
+
     /// Snapshot bytes for WAL files currently present in the database directory.
     ///
     /// The state lock serializes this scan with background flush and WAL
