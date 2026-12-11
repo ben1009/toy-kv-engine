@@ -20,7 +20,8 @@ remains a `bench`-only experimental mode while
 [U1a 36-run trace qualification](benchmarks/rfc-035-u1a-diagnostics-qualification-36-gcp-20261211.md),
 [U1b 40-run diagnostic study](benchmarks/rfc-035-u1b-diagnostic-study-40-gcp-20261211.md),
 [U2a `io_uring` Fsync kernel attribution](benchmarks/rfc-035-u2a-fsync-kernel-attribution-gcp-20261211.md),
-[U2b `io-wq` affinity ablation](benchmarks/rfc-035-u2b-iowq-affinity-ablation-30-gcp-20261211.md))
+[U2b `io-wq` affinity ablation](benchmarks/rfc-035-u2b-iowq-affinity-ablation-30-gcp-20261211.md),
+[U3a device queue depth](benchmarks/rfc-035-u3a-device-queue-depth-gcp-20261211.md))
 qualifies Native Async durability-pipeline optimizations for production default.
 
 [RFC 025](../../rfcs/025-parallel-wal-embedded-frontiers.md) defines V7's
