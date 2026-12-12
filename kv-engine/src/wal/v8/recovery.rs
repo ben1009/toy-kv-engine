@@ -3135,4 +3135,31 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn u3c_2_out_of_order_persistence_missing_predecessor_frontier_stops_before_successor()
+    -> Result<()> {
+        let fixture = overlapped_floor_two_cycle_image()?;
+        let dir = tempfile::tempdir()?;
+        let wal_path = dir.path().join("u3c2_ooo_missing_f1.wal");
+
+        // Simulate Fsync 2 completing before Cycle 1's FRONTIER F1 reached disk:
+        // F2 is intact, F1 is zeroed, and the hard anchor is at F0.
+        let mut img = fixture.bytes.clone();
+        let off_f1 = usize::try_from(fixture.first_frontier_offset)?;
+        img[off_f1..off_f1 + usize::try_from(FRAME_LEN_U64)?].fill(0);
+        std::fs::write(&wal_path, img)?;
+
+        let rec = crate::wal::v8::install::recover_and_install_active(
+            &wal_path,
+            &[active_boundary(fixture.generation_zero)],
+            test_header().predecessor,
+            LIVE_WAL_V5_LIMITS,
+            crate::wal::MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(rec.frontier.generation, 0);
+        assert_eq!(rec.frontier.ticket_end, 0);
+        assert!(installed_batches(&wal_path, &rec)?.is_empty());
+        Ok(())
+    }
 }

@@ -1878,6 +1878,14 @@ struct WalV8DurabilityCycleTraceSummary {
     window_full_pct: f64,
     max_unretired_cycles: u64,
     max_inflight_fsyncs: u64,
+    dual_fsync_cycle_ratio: f64,
+    max_submitted_inflight_fsyncs: u64,
+    dual_fsync_inflight_ns: u64,
+    dual_fsync_cycle_count: u64,
+    completed_wait_predecessor_ns: u64,
+    fsync_completion_count: u64,
+    fsync_completion_batch_count: u64,
+    retired_cycle_count: u64,
 }
 
 #[cfg(feature = "bench")]
@@ -2244,6 +2252,14 @@ fn summarize_wal_v8_durability_cycle_trace(
         window_full_pct: 0.0,
         max_unretired_cycles: 0,
         max_inflight_fsyncs: 0,
+        dual_fsync_cycle_ratio: 0.0,
+        max_submitted_inflight_fsyncs: 0,
+        dual_fsync_inflight_ns: 0,
+        dual_fsync_cycle_count: 0,
+        completed_wait_predecessor_ns: 0,
+        fsync_completion_count: 0,
+        fsync_completion_batch_count: 0,
+        retired_cycle_count: 0,
     }
 }
 
@@ -3471,6 +3487,17 @@ fn wal_pipeline_record(
             engine.write_profile_v8_durability_window_stats();
         summary.max_unretired_cycles = max_unretired_cycles;
         summary.max_inflight_fsyncs = max_inflight_fsyncs;
+        let stats = engine.write_profile_v8_fsync_stats();
+        summary.dual_fsync_cycle_ratio =
+            stats.dual_fsync_cycle_count as f64 / stats.retired_cycle_count.max(1) as f64;
+        summary.max_submitted_inflight_fsyncs = stats.max_submitted_inflight_fsyncs;
+        summary.dual_fsync_inflight_ns = stats.dual_fsync_inflight_ns;
+        summary.dual_fsync_cycle_count = stats.dual_fsync_cycle_count;
+        summary.completed_wait_predecessor_ns = stats.completed_wait_predecessor_ns;
+        summary.fsync_completion_count = stats.fsync_completion_count;
+        summary.fsync_completion_batch_count = stats.fsync_completion_batch_count;
+        summary.retired_cycle_count = stats.retired_cycle_count;
+
         if window_active_ns > 0 {
             summary.window_full_pct = (window_full_ns as f64 * 100.0) / window_active_ns as f64;
         }
