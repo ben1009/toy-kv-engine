@@ -1470,11 +1470,35 @@ mod tests {
             16,
         );
         let mut guards = Vec::new();
-        for ts in 1..=4 {
-            let encoded =
-                admit_and_encode_with_class(&test_batch(ts), &coord, WalV8WriteClass::Batch)?;
+        let write_classes = [
+            WalV8WriteClass::Batch,
+            WalV8WriteClass::Point,
+            WalV8WriteClass::Batch,
+            WalV8WriteClass::Batch,
+        ];
+        let mut expected_prefix = header.initial_prefix_digest()?;
+        let mut expected_prefixes = Vec::with_capacity(write_classes.len());
+        let mut ticket_reserved_bytes = Vec::with_capacity(write_classes.len());
+        let mut ticket_data_bytes = Vec::with_capacity(write_classes.len());
+
+        for (idx, write_class) in write_classes.into_iter().enumerate() {
+            let ticket = u64::try_from(idx)?;
+            let ts = ticket + 1;
+            let encoded = admit_and_encode_with_class(&test_batch(ts), &coord, write_class)?;
             let digest = encoded.digest_ready()?;
+            expected_prefix = digest::advance_prefix(
+                &expected_prefix,
+                digest.segment_ticket,
+                digest.logical_batch_bytes,
+                &digest.batch_digest,
+            );
+            expected_prefixes.push(expected_prefix);
             coord.publish_digest_and_frames_ready_before_data(digest, false)?;
+            let payload = coord
+                .try_read_progress_ring_admitted(ticket)?
+                .expect("admitted ticket payload");
+            ticket_reserved_bytes.push(payload.reserved_bytes);
+            ticket_data_bytes.push(u64::try_from(encoded.frame_buffer_bytes())?);
             guards.push(encoded);
         }
 
@@ -1486,7 +1510,13 @@ mod tests {
             .expect("0..2 ready and unreserved");
         assert_eq!(p0.ticket_start, 0);
         assert_eq!(p0.ticket_end, 2);
-        assert_eq!(p0.batch_ticket_count, 2);
+        assert_eq!(p0.batch_ticket_count, 1);
+        assert_eq!(
+            p0.reserved_bytes,
+            ticket_reserved_bytes[0] + ticket_reserved_bytes[1]
+        );
+        assert_eq!(p0.data_bytes, ticket_data_bytes[0] + ticket_data_bytes[1]);
+        assert_eq!(p0.prefix_digest, expected_prefixes[1]);
 
         let r0 = coord
             .try_reserve_frontier_with_validated_prefix(p0, |_| Ok(()))?
@@ -1512,13 +1542,20 @@ mod tests {
         assert_eq!(p1.ticket_end, 4);
         assert_eq!(p1.batch_ticket_count, 2);
         assert_eq!(
-            p1.data_bytes,
-            u64::try_from(guards[2].frame_buffer_bytes() + guards[3].frame_buffer_bytes())?
+            p1.reserved_bytes,
+            ticket_reserved_bytes[2] + ticket_reserved_bytes[3]
         );
-        assert!(p1.reserved_bytes >= p1.data_bytes);
+        assert_eq!(p1.data_bytes, ticket_data_bytes[2] + ticket_data_bytes[3]);
+        assert_eq!(p1.prefix_digest, expected_prefixes[3]);
+        assert_ne!(p0.prefix_digest, p1.prefix_digest);
         assert_eq!(
-            p1.prefix_digest,
-            coord.prefix_digest_at(4).unwrap_or(p1.prefix_digest)
+            local.ready_reserved_bytes,
+            p0.reserved_bytes + p1.reserved_bytes
+        );
+        assert_eq!(local.ready_data_bytes, p0.data_bytes + p1.data_bytes);
+        assert_eq!(
+            local.ready_batch_ticket_count,
+            p0.batch_ticket_count + p1.batch_ticket_count
         );
 
         let r1 = coord
@@ -1537,6 +1574,10 @@ mod tests {
         assert_eq!(local.durable_ticket_end(), 2);
         assert_eq!(local.reserved_ticket_end(), 4);
         assert!(local.eligible_unreserved_prefix().is_none());
+        assert_eq!(local.ready_reserved_bytes, p1.reserved_bytes);
+        assert_eq!(local.ready_data_bytes, p1.data_bytes);
+        assert_eq!(local.ready_batch_ticket_count, p1.batch_ticket_count);
+        assert_eq!(local.ready_tickets.len(), 2);
 
         // Retire Cycle 1 ([2, 4)).
         coord.publish_durable_frontier_with_validated_prefix(r1, p1)?;
@@ -1547,6 +1588,11 @@ mod tests {
         )?;
         assert_eq!(local.durable_ticket_end(), 4);
         assert_eq!(local.reserved_ticket_end(), 4);
+        assert_eq!(local.ready_reserved_bytes, 0);
+        assert_eq!(local.ready_data_bytes, 0);
+        assert_eq!(local.ready_batch_ticket_count, 0);
+        assert!(local.ready_tickets.is_empty());
+        assert!(local.folded_digests.is_empty());
 
         for guard in &mut guards {
             guard.disarm_after_durable();
