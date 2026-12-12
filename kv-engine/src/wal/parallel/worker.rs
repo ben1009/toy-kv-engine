@@ -1300,6 +1300,11 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
         let _ = inflight_data_sqes;
     }
 
+    #[cfg(feature = "bench")]
+    fn set_inflight_data_sqes(&mut self, inflight_data_sqes: usize) {
+        let _ = inflight_data_sqes;
+    }
+
     fn next_durability_deadline(&self) -> Option<Instant> {
         None
     }
@@ -4106,6 +4111,8 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                     false
                 }
             } else {
+                #[cfg(feature = "bench")]
+                handler.set_inflight_data_sqes(core.inflight_data_sqe_count());
                 let next_op = handler.poll_durability(Instant::now())?;
                 let op_id = next_op.identity();
                 if let Err(error) = core.apply_durability_next_op(next_op) {

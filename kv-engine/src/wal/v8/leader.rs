@@ -1497,6 +1497,7 @@ pub(crate) enum WalV8WorkerCoalesceMode {
     Dynamic,
     Off,
     Short,
+    InflightAware,
     Fixed10Us,
     Fixed25Us,
     Fixed50Us,
@@ -1516,12 +1517,13 @@ impl WalV8WorkerCoalesceMode {
             "dynamic" => Ok(Self::Dynamic),
             "off" => Ok(Self::Off),
             "short" => Ok(Self::Short),
+            "inflight_aware" => Ok(Self::InflightAware),
             "10us" => Ok(Self::Fixed10Us),
             "25us" => Ok(Self::Fixed25Us),
             "50us" => Ok(Self::Fixed50Us),
             "100us" => Ok(Self::Fixed100Us),
             other => anyhow::bail!(
-                "unsupported {WAL_V8_WORKER_COALESCE_ENV}={other:?}; expected dynamic, off, short, 10us, 25us, 50us, or 100us"
+                "unsupported {WAL_V8_WORKER_COALESCE_ENV}={other:?}; expected dynamic, off, short, inflight_aware, 10us, 25us, 50us, or 100us"
             ),
         }
     }
@@ -1541,6 +1543,7 @@ impl WalV8WorkerCoalesceMode {
                     Duration::from_micros(10)
                 }
             }
+            Self::InflightAware => Duration::from_micros(50),
             Self::Fixed10Us => Duration::from_micros(10),
             Self::Fixed25Us => Duration::from_micros(25),
             Self::Fixed50Us => Duration::from_micros(50),
@@ -1553,6 +1556,7 @@ impl WalV8WorkerCoalesceMode {
             Self::Dynamic => "dynamic",
             Self::Off => "off",
             Self::Short => "short",
+            Self::InflightAware => "inflight_aware",
             Self::Fixed10Us => "10us",
             Self::Fixed25Us => "25us",
             Self::Fixed50Us => "50us",
@@ -9970,6 +9974,7 @@ impl WalV8DurabilityStateMachine {
         worker_coalesce_mode: WalV8WorkerCoalesceMode,
         last_sync_latency: Option<Duration>,
         coalesce_policy: WalV8CoalesceTargetPolicy,
+        inflight_data_sqes: usize,
         eligible_prefix: Option<super::worker_durability::ValidatedReadyPrefix>,
         prepare: P,
         check_and_consume_extent: E,
@@ -9984,6 +9989,12 @@ impl WalV8DurabilityStateMachine {
         E: FnOnce(u64, u64) -> Result<ExtentReadiness>,
         F: FnOnce(u64, u64) -> Result<()>,
     {
+        // Default experimental target when `coalesce_policy ==
+        // WalV8CoalesceTargetPolicy::Disabled`. An explicit `PointOnly(target)` policy with
+        // `has_batch == true` keeps `target_reached == false` so batch-active cycles do not bypass
+        // coalescing at 12.
+        const INFLIGHT_AWARE_READY_TARGET: usize = 12;
+
         if self.sync_external_poison() {
             return Ok(DurabilityNextOp::None);
         }
@@ -10017,15 +10028,23 @@ impl WalV8DurabilityStateMachine {
                         || matches!(worker_coalesce_mode, WalV8WorkerCoalesceMode::Short);
                 let has_batch =
                     needs_batch && self.coordinator.has_outstanding_batch_tickets_atomic();
+                let inflight_aware =
+                    matches!(worker_coalesce_mode, WalV8WorkerCoalesceMode::InflightAware);
                 let target_reached = match coalesce_policy {
-                    WalV8CoalesceTargetPolicy::Disabled => false,
+                    WalV8CoalesceTargetPolicy::Disabled => {
+                        inflight_aware && ready_len >= INFLIGHT_AWARE_READY_TARGET
+                    }
                     WalV8CoalesceTargetPolicy::Always(target) => ready_len >= target,
                     WalV8CoalesceTargetPolicy::PointOnly(target) => {
                         !has_batch && ready_len >= target
                     }
                 };
                 let coalesce_budget = worker_coalesce_mode.budget(last_sync_latency, has_batch);
-                if !coalesce_budget.is_zero() && !target_reached && has_more_admitted {
+                let should_coalesce = !coalesce_budget.is_zero()
+                    && !target_reached
+                    && has_more_admitted
+                    && (!inflight_aware || inflight_data_sqes > 0);
+                if should_coalesce {
                     self.enter_coalescing(now + coalesce_budget)?;
                     return Ok(DurabilityNextOp::None);
                 }
@@ -10044,14 +10063,22 @@ impl WalV8DurabilityStateMachine {
                 let admitted_ticket_end = self.coordinator.admitted_ticket_end();
                 let has_more_admitted = admitted_ticket_end > prefix.ticket_end;
                 let has_batch = self.coordinator.has_outstanding_batch_tickets_atomic();
+                let inflight_aware =
+                    matches!(worker_coalesce_mode, WalV8WorkerCoalesceMode::InflightAware);
                 let target_reached = match coalesce_policy {
-                    WalV8CoalesceTargetPolicy::Disabled => false,
+                    WalV8CoalesceTargetPolicy::Disabled => {
+                        inflight_aware && ready_len >= INFLIGHT_AWARE_READY_TARGET
+                    }
                     WalV8CoalesceTargetPolicy::Always(target) => ready_len >= target,
                     WalV8CoalesceTargetPolicy::PointOnly(target) => {
                         !has_batch && ready_len >= target
                     }
                 };
-                if now < deadline && !target_reached && has_more_admitted {
+                if now < deadline
+                    && !target_reached
+                    && has_more_admitted
+                    && (!inflight_aware || inflight_data_sqes > 0)
+                {
                     return Ok(DurabilityNextOp::None);
                 }
                 let outcome = prepare(prefix, now)?;
@@ -11161,6 +11188,8 @@ struct WalV8WorkerDurabilityHandler {
     fsync_completed_in_batch: bool,
     #[cfg(feature = "bench")]
     post_fsync_inflight_data_sqes: Option<usize>,
+    #[cfg(feature = "bench")]
+    current_inflight_data_sqes: usize,
     #[cfg(all(feature = "bench", test))]
     sync_fdatasync_fail_once: Arc<AtomicBool>,
     #[cfg(all(feature = "bench", test))]
@@ -11233,6 +11262,8 @@ impl WalV8WorkerDurabilityHandler {
             fsync_completed_in_batch: false,
             #[cfg(feature = "bench")]
             post_fsync_inflight_data_sqes: None,
+            #[cfg(feature = "bench")]
+            current_inflight_data_sqes: 0,
             #[cfg(all(feature = "bench", test))]
             sync_fdatasync_fail_once: Arc::new(AtomicBool::new(false)),
             #[cfg(all(feature = "bench", test))]
@@ -12088,6 +12119,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 self.worker_coalesce_mode,
                 self.last_sync_latency,
                 self.coalesce_policy,
+                self.current_inflight_data_sqes,
                 eligible_prefix,
                 |prefix, now| {
                     let previous = frontier.lock();
@@ -12357,6 +12389,11 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             self.fsync_completed_in_batch = false;
             self.post_fsync_inflight_data_sqes = Some(inflight_data_sqes);
         }
+    }
+
+    #[cfg(feature = "bench")]
+    fn set_inflight_data_sqes(&mut self, inflight_data_sqes: usize) {
+        self.current_inflight_data_sqes = inflight_data_sqes;
     }
 
     #[cfg(feature = "bench")]
@@ -33972,6 +34009,10 @@ mod tests {
             WalV8WorkerCoalesceMode::Short
         );
         assert_eq!(
+            WalV8WorkerCoalesceMode::from_value(Some(std::ffi::OsStr::new("inflight_aware")))?,
+            WalV8WorkerCoalesceMode::InflightAware
+        );
+        assert_eq!(
             WalV8WorkerCoalesceMode::from_value(Some(std::ffi::OsStr::new("10us")))?,
             WalV8WorkerCoalesceMode::Fixed10Us
         );
@@ -33990,6 +34031,10 @@ mod tests {
         assert_eq!(WalV8WorkerCoalesceMode::Dynamic.as_str(), "dynamic");
         assert_eq!(WalV8WorkerCoalesceMode::Off.as_str(), "off");
         assert_eq!(WalV8WorkerCoalesceMode::Short.as_str(), "short");
+        assert_eq!(
+            WalV8WorkerCoalesceMode::InflightAware.as_str(),
+            "inflight_aware"
+        );
         assert_eq!(WalV8WorkerCoalesceMode::Fixed10Us.as_str(), "10us");
         assert_eq!(WalV8WorkerCoalesceMode::Fixed25Us.as_str(), "25us");
         assert_eq!(WalV8WorkerCoalesceMode::Fixed50Us.as_str(), "50us");
@@ -34022,6 +34067,10 @@ mod tests {
                     } else {
                         Duration::from_micros(10)
                     }
+                );
+                assert_eq!(
+                    WalV8WorkerCoalesceMode::InflightAware.budget(latency, has_batch),
+                    Duration::from_micros(50)
                 );
                 assert_eq!(
                     WalV8WorkerCoalesceMode::Fixed10Us.budget(latency, has_batch),
@@ -34159,6 +34208,284 @@ mod tests {
                 handler.poison_and_wake();
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn inflight_aware_coalesce_three_state_scheduling() -> Result<()> {
+        let make_handler = |writer: &Arc<WalV8ParallelWriter>| {
+            WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+                coordinator: writer.coordinator.clone(),
+                pending_frontier_offsets: Arc::clone(&writer.io.pending_frontier_offsets),
+                frames_ready: Arc::clone(&writer.io.frames_ready),
+                extent_preallocator: writer.io.extent_preallocator.clone(),
+                extent_preparation: writer.io.extent_preparation.clone(),
+                progress: Arc::clone(&writer.io.progress),
+                ticket_resources: Arc::clone(&writer.ticket_resources),
+                frontier: Arc::clone(&writer.frontier),
+                has_reservation_owner: writer.reservation_owner.is_some(),
+                physical_header_digest: writer.physical_header_digest,
+                initial_prefix_digest: writer.initial_prefix_digest,
+                max_file_size: writer.max_file_size,
+                coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+                worker_coalesce_mode: WalV8WorkerCoalesceMode::InflightAware,
+                worker_coordinator_retry_us: DEFAULT_WORKER_COORDINATOR_RETRY_US,
+                worker_critical_path: None,
+                after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+                on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+            })
+            .with_worker_durability_state_mode(WalV8WorkerDurabilityStateMode::WorkerLocal)
+        };
+
+        // Case 1 & 2: Small prefix (ready_len = 1 < 12) + has_more_admitted.
+        // - With inflight_data_sqes > 0: coalesces with 50us deadline.
+        // - Once inflight_data_sqes drops to 0 before deadline: submits immediately.
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("u3b2-inflight-drain.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = Arc::new(open_parallel_with_progress_mode(
+                &path,
+                &installed,
+                WalV8ProgressMode::Cursor,
+            )?);
+            writer.coordinator.enable_segment_driver();
+
+            let b0 = batch(10);
+            let p0 = writer.preflight_batch_with_write_class(
+                &b0,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let j0 = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p0),
+                10,
+                b0.recorded_at,
+            )?;
+            j0.finish()?;
+
+            let b1 = batch(20);
+            let p1 = writer.preflight_batch_with_write_class(
+                &b1,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let _j1_inflight = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p1),
+                20,
+                b1.recorded_at,
+            )?;
+
+            let mut handler = make_handler(&writer);
+            handler.on_data_group_finished(&GroupWriteResult {
+                group_id: 0,
+                tickets: 0..1,
+                write_count: 1,
+                write_bytes: WAL_V8_FRAME_LEN as u64,
+                error: None,
+            })?;
+
+            // Small prefix + in-flight DATA SQE -> enters Coalescing (50us).
+            let t0 = Instant::now();
+            handler.set_inflight_data_sqes(1);
+            let op0 = handler.poll_durability(t0)?;
+            assert!(matches!(op0, DurabilityNextOp::None));
+            assert_eq!(
+                handler.next_durability_deadline(),
+                Some(t0 + Duration::from_micros(50))
+            );
+
+            // Still before deadline and in-flight DATA SQE remains -> stays Coalescing.
+            let op1 = handler.poll_durability(t0 + Duration::from_micros(10))?;
+            assert!(matches!(op1, DurabilityNextOp::None));
+            assert_eq!(
+                handler.next_durability_deadline(),
+                Some(t0 + Duration::from_micros(50))
+            );
+
+            // In-flight DATA SQEs drain to 0 before deadline -> submits immediately.
+            handler.set_inflight_data_sqes(0);
+            let op2 = handler.poll_durability(t0 + Duration::from_micros(15))?;
+            assert!(matches!(op2, DurabilityNextOp::EnqueueFrontierWrite { .. }));
+            assert_eq!(handler.next_durability_deadline(), None);
+            handler.poison_and_wake();
+        }
+
+        // Case 2b: Small prefix + inflight_data_sqes == 0 from Idle -> submits immediately.
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("u3b2-idle-no-inflight.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = Arc::new(open_parallel_with_progress_mode(
+                &path,
+                &installed,
+                WalV8ProgressMode::Cursor,
+            )?);
+            writer.coordinator.enable_segment_driver();
+
+            let b0 = batch(10);
+            let p0 = writer.preflight_batch_with_write_class(
+                &b0,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let j0 = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p0),
+                10,
+                b0.recorded_at,
+            )?;
+            j0.finish()?;
+
+            let b1 = batch(20);
+            let p1 = writer.preflight_batch_with_write_class(
+                &b1,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let _j1_unsubmitted = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p1),
+                20,
+                b1.recorded_at,
+            )?;
+
+            let mut handler = make_handler(&writer);
+            handler.on_data_group_finished(&GroupWriteResult {
+                group_id: 0,
+                tickets: 0..1,
+                write_count: 1,
+                write_bytes: WAL_V8_FRAME_LEN as u64,
+                error: None,
+            })?;
+
+            handler.set_inflight_data_sqes(0);
+            let op = handler.poll_durability(Instant::now())?;
+            assert!(matches!(op, DurabilityNextOp::EnqueueFrontierWrite { .. }));
+            assert_eq!(handler.next_durability_deadline(), None);
+            handler.poison_and_wake();
+        }
+
+        // Case 3: Large prefix (ready_len = 12 >= 12) + inflight_data_sqes > 0 + has_more_admitted
+        // -> submits immediately without coalescing.
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("u3b2-large-prefix.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = Arc::new(open_parallel_with_progress_mode(
+                &path,
+                &installed,
+                WalV8ProgressMode::Cursor,
+            )?);
+            writer.coordinator.enable_segment_driver();
+
+            for i in 0..12u64 {
+                let b = batch(10 + i);
+                let p = writer.preflight_batch_with_write_class(
+                    &b,
+                    LIVE_WAL_V5_LIMITS,
+                    WalV8WriteClass::Point,
+                )?;
+                let j = writer.admit_prepared_point_batch(
+                    WalV8PointAdmissionScratch::new(p),
+                    10 + i,
+                    b.recorded_at,
+                )?;
+                j.finish()?;
+            }
+            let b_extra = batch(99);
+            let p_extra = writer.preflight_batch_with_write_class(
+                &b_extra,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let _j_extra = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p_extra),
+                99,
+                b_extra.recorded_at,
+            )?;
+
+            let mut handler = make_handler(&writer);
+            handler.on_data_group_finished(&GroupWriteResult {
+                group_id: 0,
+                tickets: 0..12,
+                write_count: 12,
+                write_bytes: (12 * WAL_V8_FRAME_LEN) as u64,
+                error: None,
+            })?;
+
+            handler.set_inflight_data_sqes(3);
+            let op = handler.poll_durability(Instant::now())?;
+            assert!(matches!(op, DurabilityNextOp::EnqueueFrontierWrite { .. }));
+            assert_eq!(handler.next_durability_deadline(), None);
+            handler.poison_and_wake();
+        }
+
+        // Case 4: Deadline expiry with continuous in-flight DATA (`inflight_data_sqes = 2`
+        // held constant): enters Coalescing with 50us deadline, does not extend deadline at
+        // 49us, and submits immediately at 50us while clearing the deadline.
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("u3b2-deadline-expiry.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = Arc::new(open_parallel_with_progress_mode(
+                &path,
+                &installed,
+                WalV8ProgressMode::Cursor,
+            )?);
+            writer.coordinator.enable_segment_driver();
+
+            let b0 = batch(10);
+            let p0 = writer.preflight_batch_with_write_class(
+                &b0,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let j0 = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p0),
+                10,
+                b0.recorded_at,
+            )?;
+            j0.finish()?;
+
+            let b1 = batch(20);
+            let p1 = writer.preflight_batch_with_write_class(
+                &b1,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let _j1_inflight = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p1),
+                20,
+                b1.recorded_at,
+            )?;
+
+            let mut handler = make_handler(&writer);
+            handler.on_data_group_finished(&GroupWriteResult {
+                group_id: 0,
+                tickets: 0..1,
+                write_count: 1,
+                write_bytes: WAL_V8_FRAME_LEN as u64,
+                error: None,
+            })?;
+
+            let t0 = Instant::now();
+            let expected_deadline = t0 + Duration::from_micros(50);
+            handler.set_inflight_data_sqes(2);
+
+            let op0 = handler.poll_durability(t0)?;
+            assert!(matches!(op0, DurabilityNextOp::None));
+            assert_eq!(handler.next_durability_deadline(), Some(expected_deadline));
+
+            let op1 = handler.poll_durability(t0 + Duration::from_micros(49))?;
+            assert!(matches!(op1, DurabilityNextOp::None));
+            assert_eq!(handler.next_durability_deadline(), Some(expected_deadline));
+
+            let op2 = handler.poll_durability(expected_deadline)?;
+            assert!(matches!(op2, DurabilityNextOp::EnqueueFrontierWrite { .. }));
+            assert_eq!(handler.next_durability_deadline(), None);
+            handler.poison_and_wake();
+        }
+
         Ok(())
     }
 
