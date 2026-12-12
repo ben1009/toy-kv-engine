@@ -22,9 +22,9 @@ Same-host paired A/B/C evaluation of **RFC 035 U3b-2** (PR #691, commit `cd7377f
 
 ## 2. Unprofiled 90-Run Matrix (`u3b2-perf-90`, Trace OFF)
 
-5 counterbalanced repetitions across `A_short`, `B_inflight_aware`, and `C_segment` (`Point1`, `Point8`, `Point16`, `Point32`, `AsyncC64`, `Mixed`; 100,000 1 KiB puts per run; `--compaction none --wal --pitr --pitr-format v8 --wal-io-mode parallel --latency-sample-every 10`). Values below are **medians across 5 paired reps**.
+5 counterbalanced repetitions across `A_short`, `B_inflight_aware`, and `C_segment` (`Point1`, `Point8`, `Point16`, `Point32`, `AsyncC64`, `Mixed`; 100,000 1 KiB puts per run; `--compaction none --wal --pitr --pitr-format v8 --wal-io-mode parallel --latency-sample-every 10`). Values below are **medians across 5 paired reps**. `Ops/Fsync` is computed as `result.ops / sync_count`, which equals `Tickets/Fsync` on `Point*` and `AsyncC64`, whereas on `Mixed` (`--wal-batch-size 16`) `result.ops = 100,000` counts total entries rather than batched WAL tickets.
 
-| Workload | Arm | Throughput (ops/s) | P50 (μs) | P95 (μs) | P99 (μs) | CPU/put (μs) | Tickets/Fsync | Fsyncs |
+| Workload | Arm | Throughput (ops/s) | P50 (μs) | P95 (μs) | P99 (μs) | CPU/put (μs) | Ops/Fsync | Fsyncs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Point1** | `A_short` | 8,080.3 | 113.7 | 137.7 | 559.5 | 55.09 | 1.00 | 100,000 |
 | **Point1** | `B_inflight_aware` | 8,141.4 | 114.1 | 138.4 | 456.6 | 55.46 | 1.00 | 100,000 |
@@ -49,7 +49,7 @@ Same-host paired A/B/C evaluation of **RFC 035 U3b-2** (PR #691, commit `cd7377f
 
 Values below are the **median of per-repetition paired relative deltas** across `r = 1..5` (`median_r((new_r - old_r) / old_r)`), with `[min..max]` ranges shown in brackets.
 
-| Workload | Throughput | P99 | CPU/put | Tickets/Fsync | Fsyncs |
+| Workload | Throughput | P99 | CPU/put | Ops/Fsync | Fsyncs |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **Point1** | +0.27% [-0.29%..+2.17%] | -9.59% [-18.76%..+0.51%] | +0.34% [-0.45%..+1.40%] | +0.00% | +0.00% |
 | **Point8** | -4.74% [-10.07%..-2.32%] | -1.92% [-9.74%..+4.82%] | +4.09% [+3.50%..+5.18%] | +31.56% [+30.09%..+37.50%] | -23.99% [-27.27%..-23.13%] |
@@ -60,7 +60,7 @@ Values below are the **median of per-repetition paired relative deltas** across 
 
 ### Paired Deltas (`B_inflight_aware` vs `C_segment`)
 
-| Workload | Throughput | P99 | CPU/put | Tickets/Fsync | Fsyncs |
+| Workload | Throughput | P99 | CPU/put | Ops/Fsync | Fsyncs |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **Point1** | +14.13% [+9.68%..+15.95%] | -11.51% [-32.46%..+9.54%] | -28.67% [-29.52%..-25.77%] | +0.00% | +0.00% |
 | **Point8** | +1.94% [-1.73%..+10.50%] | +5.93% [-9.72%..+12.04%] | -19.07% [-19.78%..-17.98%] | -21.07% [-22.54%..-18.99%] | +26.69% [+23.44%..+29.09%] |
@@ -84,6 +84,6 @@ Values below are the **median of per-repetition paired relative deltas** across 
 
 ## 4. Conclusions & Next Steps
 
-1. **Larger groups (`+5.28%` to `+31.56%` `Tickets/Fsync`, `-5.02%` to `-23.99%` `Fsyncs`) did not translate to higher throughput**: `B_inflight_aware` vs `A_short` lowered `Point8` throughput (`-4.74%`, `+4.09%` `CPU/put`) and remained flat on `Point16` (`-0.32%`), `Point32` (`+0.26%`), `AsyncC64` (`+0.52%`), and `Mixed` (`-0.01%`), while median P99 improved slightly (`-0.12%` to `-9.59%`).
-2. **NVMe queue depth remains bounded by `Durability Window = 1`**: In `u3b2-diag-18`, NVMe TW QD moved from `1.178 -> 1.271` on `Point16`, `1.465 -> 1.367` on `Point32`, and `1.764 -> 1.515` on `AsyncC64`.
+1. **Larger groups (`+5.28%` to `+31.56%` `Ops/Fsync`, `-5.02%` to `-23.99%` `Fsyncs`) did not translate to higher throughput**: `B_inflight_aware` vs `A_short` lowered `Point8` throughput (`-4.74%`, `+4.09%` `CPU/put`) and remained flat on `Point16` (`-0.32%`), `Point32` (`+0.26%`), `AsyncC64` (`+0.52%`), and `Mixed` (`-0.01%`), while median P99 improved slightly (`-0.12%` to `-9.59%`).
+2. **Single-cycle group commit tuning did not raise overall NVMe queue depth**: In `u3b2-diag-18`, NVMe TW QD moved from `1.178 -> 1.271` on `Point16`, `1.465 -> 1.367` on `Point32`, and `1.764 -> 1.515` on `AsyncC64`. While `Durability Window = 1` serialization is a leading candidate bottleneck, these single-cycle scheduling results alone do not prove it is the sole bottleneck.
 3. **Decision**: Keep `Short` as the `W = 1` baseline, retain `InflightAware` as an opt-in `bench`-only mode, and proceed directly to **RFC 036 (`U3c-1a` -> `U3c-1b`)** to overlap `FRONTIER` / multi-epoch durability I/O across cycles.
