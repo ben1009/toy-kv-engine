@@ -9703,6 +9703,8 @@ struct DurabilityCycleRing {
     next_epoch: u64,
     poisoned: bool,
     #[cfg(feature = "bench")]
+    window_accounting_enabled: bool,
+    #[cfg(feature = "bench")]
     window_state_changed_at: Option<Instant>,
     #[cfg(feature = "bench")]
     window_active_ns: u64,
@@ -9725,6 +9727,8 @@ impl DurabilityCycleRing {
             next_epoch: 1,
             poisoned: false,
             #[cfg(feature = "bench")]
+            window_accounting_enabled: false,
+            #[cfg(feature = "bench")]
             window_state_changed_at: None,
             #[cfg(feature = "bench")]
             window_active_ns: 0,
@@ -9738,16 +9742,31 @@ impl DurabilityCycleRing {
     }
 
     #[cfg(feature = "bench")]
-    fn account_window_occupancy(&mut self, now: Instant) {
+    fn set_window_accounting_enabled(&mut self, enabled: bool) {
+        if self.window_accounting_enabled == enabled {
+            return;
+        }
+        self.window_accounting_enabled = enabled;
+        if !enabled {
+            self.window_state_changed_at = None;
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    fn account_window_transition(&mut self, prev_len: usize) {
+        if !self.window_accounting_enabled {
+            return;
+        }
+        let now = Instant::now();
         if let Some(prev) = self.window_state_changed_at {
             let elapsed_ns = now
                 .saturating_duration_since(prev)
                 .as_nanos()
                 .min(u64::MAX as u128) as u64;
-            if self.len >= 1 {
+            if prev_len >= 1 {
                 self.window_active_ns = self.window_active_ns.saturating_add(elapsed_ns);
             }
-            if self.len >= 2 {
+            if prev_len == self.window_size {
                 self.window_full_ns = self.window_full_ns.saturating_add(elapsed_ns);
             }
         }
@@ -9758,11 +9777,26 @@ impl DurabilityCycleRing {
 
     #[cfg(not(feature = "bench"))]
     #[inline]
-    fn account_window_occupancy(&mut self, _now: Instant) {}
+    fn account_window_transition(&mut self, _prev_len: usize) {}
 
     #[cfg(feature = "bench")]
-    fn take_window_stats(&mut self, now: Instant) -> (u64, u64, u64, u64) {
-        self.account_window_occupancy(now);
+    fn account_fsync_inflight(&mut self) {
+        if !self.window_accounting_enabled {
+            return;
+        }
+        self.max_inflight_fsyncs = self.max_inflight_fsyncs.max(self.inflight_fsync_count());
+    }
+
+    #[cfg(not(feature = "bench"))]
+    #[inline]
+    fn account_fsync_inflight(&mut self) {}
+
+    #[cfg(feature = "bench")]
+    fn take_window_stats(&mut self) -> (u64, u64, u64, u64) {
+        if !self.window_accounting_enabled {
+            return (0, 0, 0, 0);
+        }
+        self.account_window_transition(self.len);
         let active_ns = std::mem::take(&mut self.window_active_ns);
         let full_ns = std::mem::take(&mut self.window_full_ns);
         (
@@ -9811,13 +9845,13 @@ impl DurabilityCycleRing {
             self.can_accept_cycle(),
             "cannot push cycle into full or poisoned DurabilityCycleRing"
         );
-        self.account_window_occupancy(Instant::now());
+        let prev_len = self.len;
         let idx = self.slot_index(self.len);
         let epoch = self.next_epoch;
         self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
         self.slots[idx] = CycleSlot { epoch, state };
         self.len += 1;
-        self.account_window_occupancy(Instant::now());
+        self.account_window_transition(prev_len);
         Ok(epoch)
     }
 
@@ -9825,11 +9859,11 @@ impl DurabilityCycleRing {
         if self.len == 0 {
             return None;
         }
-        self.account_window_occupancy(Instant::now());
+        let prev_len = self.len;
         let slot = std::mem::replace(&mut self.slots[self.head], CycleSlot::free());
         self.head = (self.head + 1) % MAX_DURABILITY_WINDOW;
         self.len -= 1;
-        self.account_window_occupancy(Instant::now());
+        self.account_window_transition(prev_len);
         Some(slot)
     }
 
@@ -9939,7 +9973,7 @@ impl DurabilityCycleRing {
     }
 
     fn poison(&mut self) {
-        self.account_window_occupancy(Instant::now());
+        let prev_len = self.len;
         self.poisoned = true;
         for offset in 0..self.len {
             let idx = self.slot_index(offset);
@@ -9967,6 +10001,7 @@ impl DurabilityCycleRing {
             };
         }
         self.compact_free_front();
+        self.account_window_transition(prev_len);
     }
 }
 
@@ -10795,11 +10830,11 @@ impl WalV8DurabilityStateMachine {
                             cycle,
                             token: next_token,
                         };
-                        self.ring.account_window_occupancy(Instant::now());
+                        self.ring.account_fsync_inflight();
                         Ok(DurabilityNextOp::EnqueueFsync { token: next_token })
                     } else {
                         #[cfg(feature = "bench")]
-                        {
+                        if self.ring.window_accounting_enabled {
                             cycle.trace.waiting_fsync_turn_started_at = Some(Instant::now());
                         }
                         self.ring.slots[slot_idx].state =
@@ -10900,6 +10935,8 @@ impl WalV8DurabilityStateMachine {
             anyhow::bail!("coordinator poisoned before promoting waiting Fsync turn");
         }
         let next_token = self.alloc_token();
+        #[cfg(feature = "bench")]
+        let window_accounting_enabled = self.ring.window_accounting_enabled;
         let front_mut = self.ring.front_mut().expect("front slot exists");
         let prev = std::mem::replace(&mut front_mut.state, CycleSlotState::Free);
         let CycleSlotState::FrontierCompletedWaitingFsyncTurn { mut cycle } = prev else {
@@ -10908,14 +10945,14 @@ impl WalV8DurabilityStateMachine {
         let now = Instant::now();
         cycle.fsync_started = Some(now);
         #[cfg(feature = "bench")]
-        {
+        if window_accounting_enabled {
             cycle.trace.fsync_turn_promoted_at = Some(now);
         }
         front_mut.state = CycleSlotState::FsyncInflight {
             cycle,
             token: next_token,
         };
-        self.ring.account_window_occupancy(now);
+        self.ring.account_fsync_inflight();
         Ok(DurabilityNextOp::EnqueueFsync { token: next_token })
     }
 
@@ -12109,9 +12146,11 @@ impl WalV8WorkerDurabilityHandler {
                 self.last_sync_latency = Some(latency);
             }
             #[cfg(feature = "bench")]
-            if let Some(profile) = progress.profile() {
+            if let Some(profile) = progress.profile()
+                && profile.wal_v8_durability_cycle_trace_enabled()
+            {
                 let (active_ns, full_ns, max_unretired_cycles, max_inflight_fsyncs) =
-                    self.state_machine.ring.take_window_stats(Instant::now());
+                    self.state_machine.ring.take_window_stats();
                 profile.record_wal_v8_durability_window_stats(
                     active_ns,
                     full_ns,
@@ -12181,6 +12220,18 @@ impl WalV8WorkerDurabilityHandler {
                                 as u64,
                             _ => 0,
                         }
+                    };
+                    let pre_sched_unattributed_wait_ns = if overlapped_before_prev_publish {
+                        match (first_sched_at, t1_observed_ready_at) {
+                            (Some(sched), Some(t1_obs)) if sched > t1_obs => sched
+                                .saturating_duration_since(t1_obs)
+                                .as_nanos()
+                                .min(u64::MAX as u128)
+                                as u64,
+                            _ => 0,
+                        }
+                    } else {
+                        0
                     };
                     let prev_cycle_overlap_from_t0_ns = match (prev_t7_at, t0_first) {
                         (Some(prev_t7), Some(t0)) if prev_t7 > t0 => prev_t7
@@ -12268,6 +12319,7 @@ impl WalV8WorkerDurabilityHandler {
                             t1_to_t2_attribution_overflow,
                             frontier_overlap_ns,
                             fsync_turn_wait_ns,
+                            pre_sched_unattributed_wait_ns,
                         },
                     );
                 }
@@ -12341,6 +12393,14 @@ impl WalV8WorkerDurabilityHandler {
         terminal: DurabilityTerminal<WalV8DataBuffer>,
         cq_ring_len: Option<&dyn Fn() -> usize>,
     ) -> Result<DurabilityNextOp<WalV8DataBuffer>> {
+        let cycle_trace_enabled = self
+            .progress
+            .profile()
+            .as_ref()
+            .is_some_and(|p| p.wal_v8_durability_cycle_trace_enabled());
+        self.state_machine
+            .ring
+            .set_window_accounting_enabled(cycle_trace_enabled);
         let is_fsync_completed = matches!(
             &terminal,
             DurabilityTerminal::Completed(op) if op.kind == DurabilitySqeKind::Fsync
@@ -12555,6 +12615,10 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             .as_ref()
             .is_some_and(|p| p.wal_v8_durability_cycle_trace_enabled());
         #[cfg(feature = "bench")]
+        self.state_machine
+            .ring
+            .set_window_accounting_enabled(cycle_trace_enabled);
+        #[cfg(feature = "bench")]
         let observed_at = cycle_trace_enabled.then(Instant::now);
         #[cfg(feature = "bench")]
         let handled_worker_local = if let Some(local) = self.worker_local.as_mut() {
@@ -12611,6 +12675,10 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             .profile()
             .as_ref()
             .is_some_and(|p| p.wal_v8_durability_cycle_trace_enabled());
+        #[cfg(feature = "bench")]
+        self.state_machine
+            .ring
+            .set_window_accounting_enabled(cycle_trace_enabled);
         #[cfg(feature = "bench")]
         let worker_local_eligible = if let Some(local) = self.worker_local.as_mut() {
             if let Err(error) = local.advance_from_coordinator_ring_with_trace(
@@ -13120,9 +13188,11 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
 impl Drop for WalV8WorkerDurabilityHandler {
     fn drop(&mut self) {
         #[cfg(feature = "bench")]
-        if let Some(profile) = self.progress.profile() {
+        if let Some(profile) = self.progress.profile()
+            && profile.wal_v8_durability_cycle_trace_enabled()
+        {
             let (active_ns, full_ns, max_unretired_cycles, max_inflight_fsyncs) =
-                self.state_machine.ring.take_window_stats(Instant::now());
+                self.state_machine.ring.take_window_stats();
             profile.record_wal_v8_durability_window_stats(
                 active_ns,
                 full_ns,
@@ -16228,6 +16298,7 @@ impl WalV8ParallelWriter {
                             t1_to_t2_attribution_overflow,
                             frontier_overlap_ns: 0,
                             fsync_turn_wait_ns: 0,
+                            pre_sched_unattributed_wait_ns: 0,
                         },
                     );
                 }
@@ -40158,7 +40229,9 @@ mod tests {
     fn u3c_1b_w2_trace_attribution_records_overlap_and_avoids_overflow() -> Result<()> {
         let (coordinator, ticket_resources, _frontier, mut handler) =
             build_u3c_1b_test_handler(16)?;
+        assert!(!handler.state_machine.ring.window_accounting_enabled);
         let profile = Arc::new(crate::mem_table::WriteProfile::default());
+        assert_eq!(profile.wal_v8_durability_window_stats(), (0, 0, 0, 0));
         profile.set_wal_v8_durability_cycle_trace(true, 1);
         handler.progress.set_profile(Arc::clone(&profile));
 
@@ -40307,6 +40380,7 @@ mod tests {
             cycles[1]
         );
         assert_eq!(cycles[1].wait_prev_cycle_observed_ns, 0);
+        assert!(cycles[1].pre_sched_unattributed_wait_ns > 0);
         assert!(!cycles[1].t1_to_t2_attribution_overflow);
 
         let (active_ns, full_ns, max_unretired_cycles, max_inflight_fsyncs) =

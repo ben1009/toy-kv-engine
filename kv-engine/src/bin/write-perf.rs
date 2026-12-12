@@ -1871,7 +1871,10 @@ struct WalV8DurabilityCycleTraceSummary {
     empty_queue_on_fsync_cqe_pct: f64,
     frontier_overlap: WalV8DurabilityCycleStageSummary,
     fsync_turn_wait: WalV8DurabilityCycleStageSummary,
+    pre_sched_unattributed_wait: WalV8DurabilityCycleStageSummary,
     overlapped_cycle_count: usize,
+    /// Percentage of active durability-window time (`ring.len >= 1`) during which the
+    /// ring was full (`ring.len == window_size`), not percentage of total benchmark wall time.
     window_full_pct: f64,
     max_unretired_cycles: u64,
     max_inflight_fsyncs: u64,
@@ -1947,6 +1950,7 @@ fn summarize_wal_v8_durability_cycle_trace(
     let mut prev_t7_to_t3 = Vec::new();
     let mut frontier_overlap = Vec::with_capacity(cycles.len());
     let mut fsync_turn_wait = Vec::with_capacity(cycles.len());
+    let mut pre_sched_unattributed_wait = Vec::with_capacity(cycles.len());
     let mut overlapped_cycle_count = 0usize;
 
     let mut by_incarnation: HashMap<[u8; 16], Vec<usize>> = HashMap::new();
@@ -2032,6 +2036,7 @@ fn summarize_wal_v8_durability_cycle_trace(
             t1_to_t2_attribution_overflow_count += 1;
         } else {
             wait_prev_cycle_observed.push(c.wait_prev_cycle_observed_ns);
+            pre_sched_unattributed_wait.push(c.pre_sched_unattributed_wait_ns);
             wait_coalesce.push(c.wait_coalesce_ns);
             wait_coordinator_retry.push(c.wait_coordinator_retry_ns);
             wait_t1_to_t2_residual.push(c.wait_t1_to_t2_residual_ns);
@@ -2234,6 +2239,7 @@ fn summarize_wal_v8_durability_cycle_trace(
         empty_queue_on_fsync_cqe_pct: 0.0,
         frontier_overlap: summarize_ns_samples(frontier_overlap),
         fsync_turn_wait: summarize_ns_samples(fsync_turn_wait),
+        pre_sched_unattributed_wait: summarize_ns_samples(pre_sched_unattributed_wait),
         overlapped_cycle_count,
         window_full_pct: 0.0,
         max_unretired_cycles: 0,
@@ -18239,6 +18245,7 @@ mod tests {
                 t1_to_t2_attribution_overflow: false,
                 frontier_overlap_ns: 0,
                 fsync_turn_wait_ns: 0,
+                pre_sched_unattributed_wait_ns: 0,
             },
             WalV8DurabilityCycleRecord {
                 driver: WalV8DurabilityDriverKind::WorkerLocal,
@@ -18268,6 +18275,7 @@ mod tests {
                 t1_to_t2_attribution_overflow: false,
                 frontier_overlap_ns: 1_500,
                 fsync_turn_wait_ns: 500,
+                pre_sched_unattributed_wait_ns: 0,
             },
             WalV8DurabilityCycleRecord {
                 driver: WalV8DurabilityDriverKind::WorkerLocal,
@@ -18297,6 +18305,7 @@ mod tests {
                 t1_to_t2_attribution_overflow: false,
                 frontier_overlap_ns: 0,
                 fsync_turn_wait_ns: 0,
+                pre_sched_unattributed_wait_ns: 0,
             },
         ];
 

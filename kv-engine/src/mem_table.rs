@@ -582,6 +582,7 @@ pub struct WalV8DurabilityCycleRecord {
     pub t1_to_t2_attribution_overflow: bool,
     pub frontier_overlap_ns: u64,
     pub fsync_turn_wait_ns: u64,
+    pub pre_sched_unattributed_wait_ns: u64,
 }
 
 /// Sampled (or slow-tail) client durability resume record (`T8`) for RFC 035 U1a/U1b.
