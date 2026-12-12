@@ -1680,6 +1680,10 @@ impl WriteProfile {
             self.wal_v8_ack_dropped_samples.store(0, o);
             self.wal_v8_follower_waits.lock().clear();
             self.wal_v8_follower_wait_dropped_samples.store(0, o);
+            self.wal_v8_window_active_ns.store(0, o);
+            self.wal_v8_window_full_ns.store(0, o);
+            self.wal_v8_max_unretired_cycles.store(0, o);
+            self.wal_v8_max_inflight_fsyncs.store(0, o);
             self.configure_commit_order_trace(commit_order_trace_limit);
         }
         self.wal_worker_completion_notification_cycles.store(0, o);

@@ -9747,14 +9747,16 @@ impl DurabilityCycleRing {
             return;
         }
         self.window_accounting_enabled = enabled;
-        if !enabled {
-            self.window_state_changed_at = None;
-        }
+        self.window_state_changed_at = None;
+        self.window_active_ns = 0;
+        self.window_full_ns = 0;
+        self.max_unretired_cycles = 0;
+        self.max_inflight_fsyncs = 0;
     }
 
     #[cfg(feature = "bench")]
     fn account_window_transition(&mut self, prev_len: usize) {
-        if !self.window_accounting_enabled {
+        if !self.window_accounting_enabled || self.poisoned {
             return;
         }
         let now = Instant::now();
@@ -9974,7 +9976,14 @@ impl DurabilityCycleRing {
 
     fn poison(&mut self) {
         let prev_len = self.len;
+        if !self.poisoned {
+            self.account_window_transition(prev_len);
+        }
         self.poisoned = true;
+        #[cfg(feature = "bench")]
+        {
+            self.window_state_changed_at = None;
+        }
         for offset in 0..self.len {
             let idx = self.slot_index(offset);
             let prev = std::mem::replace(&mut self.slots[idx].state, CycleSlotState::Free);
@@ -10001,7 +10010,6 @@ impl DurabilityCycleRing {
             };
         }
         self.compact_free_front();
-        self.account_window_transition(prev_len);
     }
 }
 
@@ -12257,7 +12265,7 @@ impl WalV8WorkerDurabilityHandler {
                     };
                     let fsync_turn_wait_ns = match (
                         cycle_trace.waiting_fsync_turn_started_at,
-                        t5_at.or(cycle_trace.fsync_turn_promoted_at),
+                        cycle_trace.fsync_turn_promoted_at,
                     ) {
                         (Some(wait_start), Some(turn_end)) if turn_end > wait_start => turn_end
                             .saturating_duration_since(wait_start)
@@ -14214,6 +14222,13 @@ impl WalV8LeaderWriter {
                 crate::wal::WalWorkerCriticalPathSnapshot::default(),
             ))
         });
+        #[cfg(feature = "bench")]
+        if requested.worker_durability_window > 1 && !worker_durability_enabled {
+            anyhow::bail!(
+                "{WAL_V8_WORKER_DURABILITY_WINDOW_ENV}={} requires embedded worker durability (TOYKV_WAL_V8_WORKER_DURABILITY=1) with worker_local durability state and io_uring fsync mode",
+                requested.worker_durability_window
+            );
+        }
         let worker_durability_factory: Option<WalV8WorkerDurabilityFactory> =
             if worker_durability_enabled {
                 self.coordinator.enable_segment_driver();
