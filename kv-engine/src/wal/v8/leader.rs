@@ -9577,12 +9577,11 @@ enum NonblockingPrepareOutcome {
     },
 }
 
+const MAX_DURABILITY_WINDOW: usize = 2;
+
 #[allow(dead_code)]
-enum DurabilityPhase {
-    Idle,
-    Coalescing {
-        deadline: Instant,
-    },
+enum CycleSlotState {
+    Free,
     ExtentPending {
         cycle: PendingDurabilityCycle,
         required_end: u64,
@@ -9590,32 +9589,215 @@ enum DurabilityPhase {
     },
     /// `WorkerCore` owns the `DirectBuf` and all SQE submission accounting for
     /// this cycle; `cycle.frontier_buffer` is `None`.
-    FrontierWritePending {
+    FrontierInflight {
         cycle: PendingDurabilityCycle,
         token: u64,
     },
-    FsyncPending {
+    FsyncInflight {
         cycle: PendingDurabilityCycle,
         token: u64,
     },
-    Publishing {
+    CompletedWaitPredecessor {
         cycle: PendingDurabilityCycle,
     },
     /// `pending_token` tracks an in-flight SQE still owned by `WorkerCore` so
     /// a late CQE can be drained cleanly without advancing durability.
-    Poisoned {
+    PoisonedDrain {
         pending_token: Option<(DurabilitySqeKind, u64)>,
     },
 }
 
-/// Event-driven state machine for a single V8 FRONTIER write, fsync, and
-/// durable-prefix publication cycle (RFC 033 U1.2 / U2.2a).
+struct CycleSlot {
+    epoch: u64,
+    state: CycleSlotState,
+}
+
+impl CycleSlot {
+    const fn free() -> Self {
+        Self {
+            epoch: 0,
+            state: CycleSlotState::Free,
+        }
+    }
+}
+
+struct DurabilityCycleRing {
+    slots: [CycleSlot; MAX_DURABILITY_WINDOW],
+    window_size: usize,
+    head: usize,
+    len: usize,
+    next_epoch: u64,
+    poisoned: bool,
+}
+
+#[allow(dead_code)]
+impl DurabilityCycleRing {
+    fn new(window_size: usize) -> Self {
+        Self {
+            slots: std::array::from_fn(|_| CycleSlot::free()),
+            window_size: window_size.clamp(1, MAX_DURABILITY_WINDOW),
+            head: 0,
+            len: 0,
+            next_epoch: 1,
+            poisoned: false,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn can_accept_cycle(&self) -> bool {
+        !self.poisoned && self.len < self.window_size
+    }
+
+    fn active_cycle_count(&self) -> usize {
+        if self.poisoned { 0 } else { self.len }
+    }
+
+    fn inflight_fsync_count(&self) -> usize {
+        (0..self.len)
+            .filter(|&offset| {
+                let idx = (self.head + offset) % MAX_DURABILITY_WINDOW;
+                matches!(self.slots[idx].state, CycleSlotState::FsyncInflight { .. })
+            })
+            .count()
+    }
+
+    fn slot_index(&self, offset: usize) -> usize {
+        (self.head + offset) % MAX_DURABILITY_WINDOW
+    }
+
+    fn front(&self) -> Option<&CycleSlot> {
+        (self.len > 0).then(|| &self.slots[self.head])
+    }
+
+    fn front_mut(&mut self) -> Option<&mut CycleSlot> {
+        (self.len > 0).then(|| &mut self.slots[self.head])
+    }
+
+    fn push_slot(&mut self, state: CycleSlotState) -> Result<u64> {
+        ensure!(
+            self.can_accept_cycle(),
+            "cannot push cycle into full or poisoned DurabilityCycleRing"
+        );
+        let idx = self.slot_index(self.len);
+        let epoch = self.next_epoch;
+        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+        self.slots[idx] = CycleSlot { epoch, state };
+        self.len += 1;
+        Ok(epoch)
+    }
+
+    fn pop_front(&mut self) -> Option<CycleSlot> {
+        if self.len == 0 {
+            return None;
+        }
+        let slot = std::mem::replace(&mut self.slots[self.head], CycleSlot::free());
+        self.head = (self.head + 1) % MAX_DURABILITY_WINDOW;
+        self.len -= 1;
+        Some(slot)
+    }
+
+    fn find_slot_index_by_token(&self, kind: DurabilitySqeKind, token: u64) -> Option<usize> {
+        for offset in 0..self.len {
+            let idx = self.slot_index(offset);
+            let matches = match &self.slots[idx].state {
+                CycleSlotState::FrontierInflight {
+                    token: slot_token, ..
+                } => kind == DurabilitySqeKind::FrontierWrite && *slot_token == token,
+                CycleSlotState::FsyncInflight {
+                    token: slot_token, ..
+                } => kind == DurabilitySqeKind::Fsync && *slot_token == token,
+                CycleSlotState::PoisonedDrain {
+                    pending_token: Some((pending_kind, pending_tok)),
+                } => *pending_kind == kind && *pending_tok == token,
+                _ => false,
+            };
+            if matches {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn find_by_token_mut(&mut self, kind: DurabilitySqeKind, token: u64) -> Option<&mut CycleSlot> {
+        let idx = self.find_slot_index_by_token(kind, token)?;
+        Some(&mut self.slots[idx])
+    }
+
+    fn has_pending_drain(&self) -> bool {
+        (0..self.len).any(|offset| {
+            let idx = self.slot_index(offset);
+            matches!(
+                self.slots[idx].state,
+                CycleSlotState::FrontierInflight { .. }
+                    | CycleSlotState::FsyncInflight { .. }
+                    | CycleSlotState::PoisonedDrain {
+                        pending_token: Some(_)
+                    }
+            )
+        })
+    }
+
+    fn has_pending_poison_token(&self) -> bool {
+        (0..self.len).any(|offset| {
+            let idx = self.slot_index(offset);
+            matches!(
+                self.slots[idx].state,
+                CycleSlotState::PoisonedDrain {
+                    pending_token: Some(_)
+                }
+            )
+        })
+    }
+
+    fn compact_free_front(&mut self) {
+        while self.len > 0 && matches!(self.slots[self.head].state, CycleSlotState::Free) {
+            let _ = self.pop_front();
+        }
+    }
+
+    fn poison(&mut self) {
+        self.poisoned = true;
+        for offset in 0..self.len {
+            let idx = self.slot_index(offset);
+            let prev = std::mem::replace(&mut self.slots[idx].state, CycleSlotState::Free);
+            self.slots[idx].state = match prev {
+                CycleSlotState::FrontierInflight { cycle, token } => {
+                    drop(cycle);
+                    CycleSlotState::PoisonedDrain {
+                        pending_token: Some((DurabilitySqeKind::FrontierWrite, token)),
+                    }
+                }
+                CycleSlotState::FsyncInflight { cycle, token } => {
+                    drop(cycle);
+                    CycleSlotState::PoisonedDrain {
+                        pending_token: Some((DurabilitySqeKind::Fsync, token)),
+                    }
+                }
+                CycleSlotState::PoisonedDrain { pending_token } => {
+                    CycleSlotState::PoisonedDrain { pending_token }
+                }
+                other => {
+                    drop(other);
+                    CycleSlotState::Free
+                }
+            };
+        }
+        self.compact_free_front();
+    }
+}
+
+/// Event-driven state machine for V8 FRONTIER write, fsync, and
+/// durable-prefix publication cycles via `DurabilityCycleRing` (RFC 036 U3c-1a: `W = 1`).
 ///
 /// `WorkerCore<DirectBuf>` is the single source of truth for SQE submission
 /// accounting and in-flight `DirectBuf` ownership.
 #[allow(dead_code)]
 struct WalV8DurabilityStateMachine {
-    phase: DurabilityPhase,
+    ring: DurabilityCycleRing,
+    coalescing_deadline: Option<Instant>,
     next_token: u64,
     coordinator: WalV8ParallelCoordinator,
     coordinator_retry_after: Option<Instant>,
@@ -9634,7 +9816,8 @@ struct PollScheduleRetryEvents {
 impl WalV8DurabilityStateMachine {
     fn new(coordinator: WalV8ParallelCoordinator) -> Self {
         Self {
-            phase: DurabilityPhase::Idle,
+            ring: DurabilityCycleRing::new(1),
+            coalescing_deadline: None,
             next_token: 1,
             coordinator,
             coordinator_retry_after: None,
@@ -9660,15 +9843,66 @@ impl WalV8DurabilityStateMachine {
     }
 
     fn is_idle(&self) -> bool {
-        matches!(self.phase, DurabilityPhase::Idle)
+        !self.ring.poisoned && self.ring.is_empty() && self.coalescing_deadline.is_none()
+    }
+
+    fn is_coalescing(&self) -> bool {
+        !self.ring.poisoned && self.coalescing_deadline.is_some()
+    }
+
+    fn is_extent_pending(&self) -> bool {
+        !self.ring.poisoned
+            && self
+                .ring
+                .front()
+                .is_some_and(|slot| matches!(slot.state, CycleSlotState::ExtentPending { .. }))
+    }
+
+    fn is_frontier_write_pending(&self) -> bool {
+        !self.ring.poisoned
+            && self
+                .ring
+                .front()
+                .is_some_and(|slot| matches!(slot.state, CycleSlotState::FrontierInflight { .. }))
+    }
+
+    fn is_fsync_pending(&self) -> bool {
+        !self.ring.poisoned && self.ring.inflight_fsync_count() > 0
+    }
+
+    fn has_active_cycle(&self) -> bool {
+        !self.ring.poisoned
+            && self.ring.front().is_some_and(|slot| {
+                matches!(
+                    slot.state,
+                    CycleSlotState::FrontierInflight { .. }
+                        | CycleSlotState::FsyncInflight { .. }
+                        | CycleSlotState::CompletedWaitPredecessor { .. }
+                )
+            })
+    }
+
+    fn active_cycle_count(&self) -> usize {
+        self.ring.active_cycle_count()
+    }
+
+    fn inflight_fsync_count(&self) -> usize {
+        self.ring.inflight_fsync_count()
     }
 
     fn is_poisoned(&self) -> bool {
-        matches!(self.phase, DurabilityPhase::Poisoned { .. })
+        self.ring.poisoned
+    }
+
+    fn has_pending_poison_token(&self) -> bool {
+        self.ring.poisoned && self.ring.has_pending_poison_token()
     }
 
     fn is_ready_to_publish(&self) -> bool {
-        matches!(self.phase, DurabilityPhase::Publishing { .. })
+        !self.ring.poisoned
+            && self.ring.front().is_some_and(|slot| {
+                matches!(slot.state, CycleSlotState::CompletedWaitPredecessor { .. })
+            })
     }
 
     fn set_coordinator_retry_after(&mut self, retry_after: Instant) {
@@ -9676,22 +9910,15 @@ impl WalV8DurabilityStateMachine {
     }
 
     fn durability_cycle_is_drained(&self) -> bool {
-        matches!(
-            self.phase,
-            DurabilityPhase::Idle
-                | DurabilityPhase::Poisoned {
-                    pending_token: None
-                }
-        )
+        if self.ring.poisoned {
+            !self.ring.has_pending_drain()
+        } else {
+            self.ring.is_empty() && self.coalescing_deadline.is_none()
+        }
     }
 
     fn durability_is_idle(&self) -> bool {
-        self.durability_cycle_is_drained()
-            && matches!(
-                self.phase,
-                DurabilityPhase::Idle | DurabilityPhase::Poisoned { .. }
-            )
-            && self.coordinator_retry_after.is_none()
+        self.durability_cycle_is_drained() && self.coordinator_retry_after.is_none()
     }
 
     fn sync_external_poison(&mut self) -> bool {
@@ -9704,20 +9931,27 @@ impl WalV8DurabilityStateMachine {
     }
 
     fn coalescing_deadline(&self) -> Option<Instant> {
-        match self.phase {
-            DurabilityPhase::Coalescing { deadline } => Some(deadline),
-            _ => None,
+        if self.ring.poisoned {
+            None
+        } else {
+            self.coalescing_deadline
         }
     }
 
     fn next_durability_deadline(&self) -> Option<Instant> {
-        match self.phase {
-            DurabilityPhase::Idle => self.coordinator_retry_after,
-            DurabilityPhase::Coalescing { deadline } => {
-                Some(self.coordinator_retry_after.unwrap_or(deadline))
-            }
-            DurabilityPhase::ExtentPending { retry_after, .. } => Some(retry_after),
-            _ => None,
+        if self.ring.poisoned {
+            return None;
+        }
+        if let Some(slot) = self.ring.front() {
+            return match slot.state {
+                CycleSlotState::ExtentPending { retry_after, .. } => Some(retry_after),
+                _ => None,
+            };
+        }
+        if let Some(deadline) = self.coalescing_deadline {
+            Some(self.coordinator_retry_after.unwrap_or(deadline))
+        } else {
+            self.coordinator_retry_after
         }
     }
 
@@ -9726,10 +9960,10 @@ impl WalV8DurabilityStateMachine {
             anyhow::bail!("cannot enter durability coalescing while coordinator is poisoned");
         }
         ensure!(
-            matches!(self.phase, DurabilityPhase::Idle),
+            self.is_idle(),
             "cannot enter durability coalescing from non-Idle phase"
         );
-        self.phase = DurabilityPhase::Coalescing { deadline };
+        self.coalescing_deadline = Some(deadline);
         Ok(())
     }
 
@@ -9743,18 +9977,16 @@ impl WalV8DurabilityStateMachine {
             drop(cycle);
             anyhow::bail!("cannot defer durability cycle for extent while coordinator is poisoned");
         }
-        if !matches!(
-            self.phase,
-            DurabilityPhase::Idle | DurabilityPhase::Coalescing { .. }
-        ) {
+        if !self.ring.can_accept_cycle() {
             self.poison();
             anyhow::bail!("cannot defer durability cycle for extent from busy/poisoned phase");
         }
-        self.phase = DurabilityPhase::ExtentPending {
+        self.coalescing_deadline = None;
+        self.ring.push_slot(CycleSlotState::ExtentPending {
             cycle,
             required_end,
             retry_after,
-        };
+        })?;
         Ok(())
     }
 
@@ -9762,20 +9994,20 @@ impl WalV8DurabilityStateMachine {
         if self.sync_external_poison() {
             anyhow::bail!("cannot resume durability cycle while coordinator is poisoned");
         }
-        let prev = std::mem::replace(
-            &mut self.phase,
-            DurabilityPhase::Poisoned {
-                pending_token: None,
-            },
-        );
-        let DurabilityPhase::ExtentPending { mut cycle, .. } = prev else {
-            self.phase = prev;
+        let Some(slot) = self.ring.front_mut() else {
+            self.poison();
+            anyhow::bail!("cannot resume extent pending when phase is not ExtentPending");
+        };
+        let prev = std::mem::replace(&mut slot.state, CycleSlotState::Free);
+        let CycleSlotState::ExtentPending { mut cycle, .. } = prev else {
+            slot.state = prev;
             self.poison();
             anyhow::bail!("cannot resume extent pending when phase is not ExtentPending");
         };
         if cycle.extent_credit_consumed {
             self.coordinator.poison();
             drop(cycle);
+            self.ring.poison();
             anyhow::bail!("ExtentPending cycle already consumed extent source credit");
         }
         cycle.extent_credit_consumed = true;
@@ -9785,7 +10017,8 @@ impl WalV8DurabilityStateMachine {
             .context("ExtentPending cycle missing frontier buffer")?;
         let token = self.alloc_token();
         let file_offset = cycle.reservation.frame_offset;
-        self.phase = DurabilityPhase::FrontierWritePending { cycle, token };
+        self.ring.front_mut().expect("slot exists").state =
+            CycleSlotState::FrontierInflight { cycle, token };
         Ok(DurabilityNextOp::EnqueueFrontierWrite {
             token,
             file_offset,
@@ -9867,10 +10100,8 @@ impl WalV8DurabilityStateMachine {
         if self.coordinator.take_worker_retry_notified() {
             self.coordinator_retry_after = None;
         }
-        if matches!(
-            self.phase,
-            DurabilityPhase::Idle | DurabilityPhase::Coalescing { .. }
-        ) && let Some(retry) = self.coordinator_retry_after
+        if (self.is_idle() || self.is_coalescing())
+            && let Some(retry) = self.coordinator_retry_after
         {
             if now < retry {
                 return Ok(DurabilityNextOp::None);
@@ -9880,89 +10111,90 @@ impl WalV8DurabilityStateMachine {
                 events.retry_deadline_hit = events.retry_deadline_hit.saturating_add(1);
             }
         }
-        match &self.phase {
-            DurabilityPhase::Idle => {
-                let Some(snapshot) = self.coordinator.try_frontier_ready_snapshot() else {
-                    #[cfg(feature = "bench")]
-                    if let Some(events) = retry_events.as_mut() {
-                        events.ready_snapshot_busy = events.ready_snapshot_busy.saturating_add(1);
-                    }
-                    self.coordinator_retry_after = Some(now + self.coordinator_retry_budget);
-                    return Ok(DurabilityNextOp::None);
-                };
-                self.coordinator_retry_after = None;
-                if snapshot.poisoned {
-                    self.poison();
-                    anyhow::bail!("v8 coordinator poisoned while idle");
+        if self.ring.poisoned {
+            return Ok(DurabilityNextOp::None);
+        }
+        if self.is_extent_pending() {
+            return self.poll_extent_pending(
+                now,
+                check_and_consume_extent,
+                prepare_extent_fallback,
+            );
+        }
+        if !self.ring.can_accept_cycle() {
+            return Ok(DurabilityNextOp::None);
+        }
+        if let Some(deadline) = self.coalescing_deadline {
+            let Some(snapshot) = self.coordinator.try_frontier_ready_snapshot() else {
+                #[cfg(feature = "bench")]
+                if let Some(events) = retry_events.as_mut() {
+                    events.ready_snapshot_busy = events.ready_snapshot_busy.saturating_add(1);
                 }
-                if snapshot.ready_prefix.is_empty() {
-                    return Ok(DurabilityNextOp::None);
-                }
-                let target_reached = coalesce_policy
-                    .target_for_snapshot(&snapshot)
-                    .is_some_and(|target| snapshot.ready_prefix.len() >= target);
-                let coalesce_budget =
-                    coalesce_budget_for_batch(snapshot.has_outstanding_batch_tickets);
-                if !coalesce_budget.is_zero()
-                    && !target_reached
-                    && snapshot.admitted_ticket_count > snapshot.ready_prefix.len()
-                {
-                    self.enter_coalescing(now + coalesce_budget)?;
-                    return Ok(DurabilityNextOp::None);
-                }
-                let outcome = prepare(snapshot.durable_ticket_end, &snapshot.ready_prefix, now)?;
-                self.handle_prepare_outcome(
-                    outcome,
-                    now,
-                    prepare_extent_fallback,
-                    #[cfg(feature = "bench")]
-                    retry_events,
-                )
+                self.coordinator_retry_after = Some(now + self.coordinator_retry_budget);
+                return Ok(DurabilityNextOp::None);
+            };
+            self.coordinator_retry_after = None;
+            if snapshot.poisoned {
+                self.poison();
+                anyhow::bail!("v8 coordinator poisoned during coalescing");
             }
-            DurabilityPhase::Coalescing { deadline } => {
-                let deadline = *deadline;
-                let Some(snapshot) = self.coordinator.try_frontier_ready_snapshot() else {
-                    #[cfg(feature = "bench")]
-                    if let Some(events) = retry_events.as_mut() {
-                        events.ready_snapshot_busy = events.ready_snapshot_busy.saturating_add(1);
-                    }
-                    self.coordinator_retry_after = Some(now + self.coordinator_retry_budget);
-                    return Ok(DurabilityNextOp::None);
-                };
-                self.coordinator_retry_after = None;
-                if snapshot.poisoned {
-                    self.poison();
-                    anyhow::bail!("v8 coordinator poisoned during coalescing");
-                }
-                if snapshot.ready_prefix.is_empty() {
-                    self.phase = DurabilityPhase::Idle;
-                    return Ok(DurabilityNextOp::None);
-                }
-                let target_reached = coalesce_policy
-                    .target_for_snapshot(&snapshot)
-                    .is_some_and(|target| snapshot.ready_prefix.len() >= target);
-                if now < deadline
-                    && !target_reached
-                    && snapshot.ready_prefix.len() < snapshot.admitted_ticket_count
-                {
-                    return Ok(DurabilityNextOp::None);
-                }
-                let outcome = prepare(snapshot.durable_ticket_end, &snapshot.ready_prefix, now)?;
-                self.handle_prepare_outcome(
-                    outcome,
-                    now,
-                    prepare_extent_fallback,
-                    #[cfg(feature = "bench")]
-                    retry_events,
-                )
+            if snapshot.ready_prefix.is_empty() {
+                self.coalescing_deadline = None;
+                return Ok(DurabilityNextOp::None);
             }
-            DurabilityPhase::ExtentPending { .. } => {
-                self.poll_extent_pending(now, check_and_consume_extent, prepare_extent_fallback)
+            let target_reached = coalesce_policy
+                .target_for_snapshot(&snapshot)
+                .is_some_and(|target| snapshot.ready_prefix.len() >= target);
+            if now < deadline
+                && !target_reached
+                && snapshot.ready_prefix.len() < snapshot.admitted_ticket_count
+            {
+                return Ok(DurabilityNextOp::None);
             }
-            DurabilityPhase::FrontierWritePending { .. }
-            | DurabilityPhase::FsyncPending { .. }
-            | DurabilityPhase::Publishing { .. }
-            | DurabilityPhase::Poisoned { .. } => Ok(DurabilityNextOp::None),
+            let outcome = prepare(snapshot.durable_ticket_end, &snapshot.ready_prefix, now)?;
+            self.handle_prepare_outcome(
+                outcome,
+                now,
+                prepare_extent_fallback,
+                #[cfg(feature = "bench")]
+                retry_events,
+            )
+        } else {
+            let Some(snapshot) = self.coordinator.try_frontier_ready_snapshot() else {
+                #[cfg(feature = "bench")]
+                if let Some(events) = retry_events.as_mut() {
+                    events.ready_snapshot_busy = events.ready_snapshot_busy.saturating_add(1);
+                }
+                self.coordinator_retry_after = Some(now + self.coordinator_retry_budget);
+                return Ok(DurabilityNextOp::None);
+            };
+            self.coordinator_retry_after = None;
+            if snapshot.poisoned {
+                self.poison();
+                anyhow::bail!("v8 coordinator poisoned while idle");
+            }
+            if snapshot.ready_prefix.is_empty() {
+                return Ok(DurabilityNextOp::None);
+            }
+            let target_reached = coalesce_policy
+                .target_for_snapshot(&snapshot)
+                .is_some_and(|target| snapshot.ready_prefix.len() >= target);
+            let coalesce_budget = coalesce_budget_for_batch(snapshot.has_outstanding_batch_tickets);
+            if !coalesce_budget.is_zero()
+                && !target_reached
+                && snapshot.admitted_ticket_count > snapshot.ready_prefix.len()
+            {
+                self.enter_coalescing(now + coalesce_budget)?;
+                return Ok(DurabilityNextOp::None);
+            }
+            let outcome = prepare(snapshot.durable_ticket_end, &snapshot.ready_prefix, now)?;
+            self.handle_prepare_outcome(
+                outcome,
+                now,
+                prepare_extent_fallback,
+                #[cfg(feature = "bench")]
+                retry_events,
+            )
         }
     }
 
@@ -10001,10 +10233,8 @@ impl WalV8DurabilityStateMachine {
         if self.coordinator.take_worker_retry_notified() {
             self.coordinator_retry_after = None;
         }
-        if matches!(
-            self.phase,
-            DurabilityPhase::Idle | DurabilityPhase::Coalescing { .. }
-        ) && let Some(retry) = self.coordinator_retry_after
+        if (self.is_idle() || self.is_coalescing())
+            && let Some(retry) = self.coordinator_retry_after
         {
             if now < retry {
                 return Ok(DurabilityNextOp::None);
@@ -10013,84 +10243,80 @@ impl WalV8DurabilityStateMachine {
                 events.retry_deadline_hit = events.retry_deadline_hit.saturating_add(1);
             }
         }
-        match &self.phase {
-            DurabilityPhase::Idle => {
-                self.coordinator_retry_after = None;
-                let Some(prefix) = eligible_prefix else {
-                    return Ok(DurabilityNextOp::None);
-                };
-                let ready_len = usize::try_from(prefix.ticket_end - prefix.ticket_start)
-                    .context("worker-local ready prefix length exceeds usize")?;
-                let admitted_ticket_end = self.coordinator.admitted_ticket_end();
-                let has_more_admitted = admitted_ticket_end > prefix.ticket_end;
-                let needs_batch =
-                    matches!(coalesce_policy, WalV8CoalesceTargetPolicy::PointOnly(_))
-                        || matches!(worker_coalesce_mode, WalV8WorkerCoalesceMode::Short);
-                let has_batch =
-                    needs_batch && self.coordinator.has_outstanding_batch_tickets_atomic();
-                let inflight_aware =
-                    matches!(worker_coalesce_mode, WalV8WorkerCoalesceMode::InflightAware);
-                let target_reached = match coalesce_policy {
-                    WalV8CoalesceTargetPolicy::Disabled => {
-                        inflight_aware && ready_len >= INFLIGHT_AWARE_READY_TARGET
-                    }
-                    WalV8CoalesceTargetPolicy::Always(target) => ready_len >= target,
-                    WalV8CoalesceTargetPolicy::PointOnly(target) => {
-                        !has_batch && ready_len >= target
-                    }
-                };
-                let coalesce_budget = worker_coalesce_mode.budget(last_sync_latency, has_batch);
-                let should_coalesce = !coalesce_budget.is_zero()
-                    && !target_reached
-                    && has_more_admitted
-                    && (!inflight_aware || inflight_data_sqes > 0);
-                if should_coalesce {
-                    self.enter_coalescing(now + coalesce_budget)?;
-                    return Ok(DurabilityNextOp::None);
+        if self.ring.poisoned {
+            return Ok(DurabilityNextOp::None);
+        }
+        if self.is_extent_pending() {
+            return self.poll_extent_pending(
+                now,
+                check_and_consume_extent,
+                prepare_extent_fallback,
+            );
+        }
+        if !self.ring.can_accept_cycle() {
+            return Ok(DurabilityNextOp::None);
+        }
+        if let Some(deadline) = self.coalescing_deadline {
+            self.coordinator_retry_after = None;
+            let Some(prefix) = eligible_prefix else {
+                self.coalescing_deadline = None;
+                return Ok(DurabilityNextOp::None);
+            };
+            let ready_len = usize::try_from(prefix.ticket_end - prefix.ticket_start)
+                .context("worker-local ready prefix length exceeds usize")?;
+            let admitted_ticket_end = self.coordinator.admitted_ticket_end();
+            let has_more_admitted = admitted_ticket_end > prefix.ticket_end;
+            let has_batch = self.coordinator.has_outstanding_batch_tickets_atomic();
+            let inflight_aware =
+                matches!(worker_coalesce_mode, WalV8WorkerCoalesceMode::InflightAware);
+            let target_reached = match coalesce_policy {
+                WalV8CoalesceTargetPolicy::Disabled => {
+                    inflight_aware && ready_len >= INFLIGHT_AWARE_READY_TARGET
                 }
-                let outcome = prepare(prefix, now)?;
-                self.handle_prepare_outcome(outcome, now, prepare_extent_fallback, retry_events)
+                WalV8CoalesceTargetPolicy::Always(target) => ready_len >= target,
+                WalV8CoalesceTargetPolicy::PointOnly(target) => !has_batch && ready_len >= target,
+            };
+            if now < deadline
+                && !target_reached
+                && has_more_admitted
+                && (!inflight_aware || inflight_data_sqes > 0)
+            {
+                return Ok(DurabilityNextOp::None);
             }
-            DurabilityPhase::Coalescing { deadline } => {
-                let deadline = *deadline;
-                self.coordinator_retry_after = None;
-                let Some(prefix) = eligible_prefix else {
-                    self.phase = DurabilityPhase::Idle;
-                    return Ok(DurabilityNextOp::None);
-                };
-                let ready_len = usize::try_from(prefix.ticket_end - prefix.ticket_start)
-                    .context("worker-local ready prefix length exceeds usize")?;
-                let admitted_ticket_end = self.coordinator.admitted_ticket_end();
-                let has_more_admitted = admitted_ticket_end > prefix.ticket_end;
-                let has_batch = self.coordinator.has_outstanding_batch_tickets_atomic();
-                let inflight_aware =
-                    matches!(worker_coalesce_mode, WalV8WorkerCoalesceMode::InflightAware);
-                let target_reached = match coalesce_policy {
-                    WalV8CoalesceTargetPolicy::Disabled => {
-                        inflight_aware && ready_len >= INFLIGHT_AWARE_READY_TARGET
-                    }
-                    WalV8CoalesceTargetPolicy::Always(target) => ready_len >= target,
-                    WalV8CoalesceTargetPolicy::PointOnly(target) => {
-                        !has_batch && ready_len >= target
-                    }
-                };
-                if now < deadline
-                    && !target_reached
-                    && has_more_admitted
-                    && (!inflight_aware || inflight_data_sqes > 0)
-                {
-                    return Ok(DurabilityNextOp::None);
+            let outcome = prepare(prefix, now)?;
+            self.handle_prepare_outcome(outcome, now, prepare_extent_fallback, retry_events)
+        } else {
+            self.coordinator_retry_after = None;
+            let Some(prefix) = eligible_prefix else {
+                return Ok(DurabilityNextOp::None);
+            };
+            let ready_len = usize::try_from(prefix.ticket_end - prefix.ticket_start)
+                .context("worker-local ready prefix length exceeds usize")?;
+            let admitted_ticket_end = self.coordinator.admitted_ticket_end();
+            let has_more_admitted = admitted_ticket_end > prefix.ticket_end;
+            let needs_batch = matches!(coalesce_policy, WalV8CoalesceTargetPolicy::PointOnly(_))
+                || matches!(worker_coalesce_mode, WalV8WorkerCoalesceMode::Short);
+            let has_batch = needs_batch && self.coordinator.has_outstanding_batch_tickets_atomic();
+            let inflight_aware =
+                matches!(worker_coalesce_mode, WalV8WorkerCoalesceMode::InflightAware);
+            let target_reached = match coalesce_policy {
+                WalV8CoalesceTargetPolicy::Disabled => {
+                    inflight_aware && ready_len >= INFLIGHT_AWARE_READY_TARGET
                 }
-                let outcome = prepare(prefix, now)?;
-                self.handle_prepare_outcome(outcome, now, prepare_extent_fallback, retry_events)
+                WalV8CoalesceTargetPolicy::Always(target) => ready_len >= target,
+                WalV8CoalesceTargetPolicy::PointOnly(target) => !has_batch && ready_len >= target,
+            };
+            let coalesce_budget = worker_coalesce_mode.budget(last_sync_latency, has_batch);
+            let should_coalesce = !coalesce_budget.is_zero()
+                && !target_reached
+                && has_more_admitted
+                && (!inflight_aware || inflight_data_sqes > 0);
+            if should_coalesce {
+                self.enter_coalescing(now + coalesce_budget)?;
+                return Ok(DurabilityNextOp::None);
             }
-            DurabilityPhase::ExtentPending { .. } => {
-                self.poll_extent_pending(now, check_and_consume_extent, prepare_extent_fallback)
-            }
-            DurabilityPhase::FrontierWritePending { .. }
-            | DurabilityPhase::FsyncPending { .. }
-            | DurabilityPhase::Publishing { .. }
-            | DurabilityPhase::Poisoned { .. } => Ok(DurabilityNextOp::None),
+            let outcome = prepare(prefix, now)?;
+            self.handle_prepare_outcome(outcome, now, prepare_extent_fallback, retry_events)
         }
     }
 
@@ -10141,11 +10367,14 @@ impl WalV8DurabilityStateMachine {
         E: FnOnce(u64, u64) -> Result<ExtentReadiness>,
         F: FnOnce(u64, u64) -> Result<()>,
     {
-        let DurabilityPhase::ExtentPending {
+        let Some(slot) = self.ring.front() else {
+            unreachable!("poll_extent_pending called when ring has no ExtentPending slot");
+        };
+        let CycleSlotState::ExtentPending {
             cycle,
             required_end,
             retry_after,
-        } = &self.phase
+        } = &slot.state
         else {
             unreachable!("poll_extent_pending called when phase is not ExtentPending");
         };
@@ -10157,31 +10386,29 @@ impl WalV8DurabilityStateMachine {
         match check_and_consume_extent(frame_offset, required_end)? {
             ExtentReadiness::Ready => self.resume_from_extent_pending(),
             ExtentReadiness::BackgroundPending => {
-                if let DurabilityPhase::ExtentPending { retry_after, .. } = &mut self.phase {
+                if let Some(slot) = self.ring.front_mut()
+                    && let CycleSlotState::ExtentPending { retry_after, .. } = &mut slot.state
+                {
                     *retry_after = now + Duration::from_micros(200);
                 }
                 Ok(DurabilityNextOp::None)
             }
             ExtentReadiness::NeedsPreparation => {
-                let prev = std::mem::replace(
-                    &mut self.phase,
-                    DurabilityPhase::Poisoned {
-                        pending_token: None,
-                    },
-                );
-                let DurabilityPhase::ExtentPending { cycle, .. } = prev else {
-                    self.phase = prev;
+                let Some(slot) = self.ring.pop_front() else {
                     self.poison();
                     anyhow::bail!("cannot handle NeedsPreparation when phase is not ExtentPending");
                 };
-                self.phase = DurabilityPhase::Idle;
+                let CycleSlotState::ExtentPending { cycle, .. } = slot.state else {
+                    self.poison();
+                    anyhow::bail!("cannot handle NeedsPreparation when phase is not ExtentPending");
+                };
                 self.finish_needs_preparation(cycle, required_end, prepare_extent_fallback)
             }
         }
     }
 
     /// Hand `cycle.frontier_buffer` off to `WorkerCore` via `DurabilityNextOp`
-    /// and transition to `FrontierWritePending`.
+    /// and push a `FrontierInflight` slot into `DurabilityCycleRing`.
     fn begin_cycle(
         &mut self,
         mut cycle: PendingDurabilityCycle,
@@ -10190,10 +10417,7 @@ impl WalV8DurabilityStateMachine {
             drop(cycle);
             anyhow::bail!("cannot begin durability cycle while coordinator is poisoned");
         }
-        if !matches!(
-            self.phase,
-            DurabilityPhase::Idle | DurabilityPhase::Coalescing { .. }
-        ) {
+        if !self.ring.can_accept_cycle() {
             self.poison();
             anyhow::bail!("cannot begin durability cycle when phase is busy or poisoned");
         }
@@ -10208,7 +10432,9 @@ impl WalV8DurabilityStateMachine {
             .context("PendingDurabilityCycle missing frontier buffer")?;
         let token = self.alloc_token();
         let file_offset = cycle.reservation.frame_offset;
-        self.phase = DurabilityPhase::FrontierWritePending { cycle, token };
+        self.coalescing_deadline = None;
+        self.ring
+            .push_slot(CycleSlotState::FrontierInflight { cycle, token })?;
         Ok(DurabilityNextOp::EnqueueFrontierWrite {
             token,
             file_offset,
@@ -10236,33 +10462,20 @@ impl WalV8DurabilityStateMachine {
 
     fn on_enqueue_failed(&mut self, kind: DurabilitySqeKind, token: u64) {
         self.coordinator.poison();
-        let prev = std::mem::replace(
-            &mut self.phase,
-            DurabilityPhase::Poisoned {
-                pending_token: None,
-            },
-        );
-        match prev {
-            DurabilityPhase::FrontierWritePending {
-                cycle,
-                token: expected_token,
-            } if kind == DurabilitySqeKind::FrontierWrite && token == expected_token => {
-                drop(cycle);
-            }
-            DurabilityPhase::FsyncPending {
-                cycle,
-                token: expected_token,
-            } if kind == DurabilitySqeKind::Fsync && token == expected_token => {
-                drop(cycle);
-            }
-            DurabilityPhase::Poisoned {
-                pending_token: Some((pending_kind, pending_token)),
-            } if pending_kind == kind && pending_token == token => {}
-            other => {
-                self.phase = other;
-                self.poison();
+        if let Some(slot) = self.ring.find_by_token_mut(kind, token) {
+            let prev = std::mem::replace(&mut slot.state, CycleSlotState::Free);
+            match prev {
+                CycleSlotState::FrontierInflight { cycle, .. }
+                | CycleSlotState::FsyncInflight { cycle, .. } => {
+                    drop(cycle);
+                }
+                CycleSlotState::PoisonedDrain { .. } => {}
+                other => {
+                    slot.state = other;
+                }
             }
         }
+        self.poison();
     }
 
     fn on_terminal(
@@ -10272,42 +10485,26 @@ impl WalV8DurabilityStateMachine {
         match terminal {
             DurabilityTerminal::Completed(completed) => self.on_cqe(completed),
             DurabilityTerminal::Cancelled { kind, token } => {
-                let prev = std::mem::replace(
-                    &mut self.phase,
-                    DurabilityPhase::Poisoned {
-                        pending_token: None,
-                    },
-                );
-                match prev {
-                    DurabilityPhase::FrontierWritePending {
-                        cycle,
-                        token: expected_token,
-                    } if kind == DurabilitySqeKind::FrontierWrite && token == expected_token => {
-                        self.coordinator.poison();
-                        drop(cycle);
-                        Ok(DurabilityNextOp::None)
-                    }
-                    DurabilityPhase::FsyncPending {
-                        cycle,
-                        token: expected_token,
-                    } if kind == DurabilitySqeKind::Fsync && token == expected_token => {
-                        self.coordinator.poison();
-                        drop(cycle);
-                        Ok(DurabilityNextOp::None)
-                    }
-                    DurabilityPhase::Poisoned {
-                        pending_token: Some((pending_kind, pending_token)),
-                    } if pending_kind == kind && pending_token == token => {
-                        Ok(DurabilityNextOp::None)
-                    }
-                    other => {
-                        self.phase = other;
-                        self.poison();
-                        anyhow::bail!(
-                            "unexpected durability cancellation: kind={kind:?} token={token}"
-                        );
+                if let Some(slot) = self.ring.find_by_token_mut(kind, token) {
+                    let prev = std::mem::replace(&mut slot.state, CycleSlotState::Free);
+                    match prev {
+                        CycleSlotState::FrontierInflight { cycle, .. }
+                        | CycleSlotState::FsyncInflight { cycle, .. } => {
+                            drop(cycle);
+                            self.poison();
+                            return Ok(DurabilityNextOp::None);
+                        }
+                        CycleSlotState::PoisonedDrain { .. } => {
+                            self.ring.compact_free_front();
+                            return Ok(DurabilityNextOp::None);
+                        }
+                        other => {
+                            slot.state = other;
+                        }
                     }
                 }
+                self.poison();
+                anyhow::bail!("unexpected durability cancellation: kind={kind:?} token={token}");
             }
         }
     }
@@ -10315,55 +10512,34 @@ impl WalV8DurabilityStateMachine {
     fn poison(&mut self) {
         self.coordinator.poison();
         self.coordinator_retry_after = None;
-        let prev = std::mem::replace(
-            &mut self.phase,
-            DurabilityPhase::Poisoned {
-                pending_token: None,
-            },
-        );
-        self.phase = match prev {
-            DurabilityPhase::FrontierWritePending { cycle, token } => {
-                drop(cycle);
-                DurabilityPhase::Poisoned {
-                    pending_token: Some((DurabilitySqeKind::FrontierWrite, token)),
-                }
-            }
-            DurabilityPhase::FsyncPending { cycle, token } => {
-                drop(cycle);
-                DurabilityPhase::Poisoned {
-                    pending_token: Some((DurabilitySqeKind::Fsync, token)),
-                }
-            }
-            DurabilityPhase::Poisoned { pending_token } => {
-                DurabilityPhase::Poisoned { pending_token }
-            }
-            other => {
-                drop(other);
-                DurabilityPhase::Poisoned {
-                    pending_token: None,
-                }
-            }
-        };
+        self.coalescing_deadline = None;
+        self.ring.poison();
     }
 
     fn on_cqe(
         &mut self,
         mut completed: CompletedDurabilityOp<DirectBuf>,
     ) -> Result<DurabilityNextOp<DirectBuf>> {
-        let prev = std::mem::replace(
-            &mut self.phase,
-            DurabilityPhase::Poisoned {
-                pending_token: None,
-            },
-        );
+        let Some(slot_idx) = self
+            .ring
+            .find_slot_index_by_token(completed.kind, completed.token)
+        else {
+            drop(completed.buffer.take());
+            self.poison();
+            anyhow::bail!(
+                "unexpected or duplicate durability CQE: kind={:?} token={} result={}",
+                completed.kind,
+                completed.token,
+                completed.result
+            );
+        };
+        let prev = std::mem::replace(&mut self.ring.slots[slot_idx].state, CycleSlotState::Free);
         match prev {
-            DurabilityPhase::FrontierWritePending { cycle, token }
-                if completed.kind == DurabilitySqeKind::FrontierWrite
-                    && completed.token == token =>
-            {
+            CycleSlotState::FrontierInflight { cycle, token } => {
                 if self.coordinator.is_poisoned() {
                     drop(completed.buffer.take());
                     drop(cycle);
+                    self.poison();
                     anyhow::bail!(
                         "coordinator poisoned before advancing FRONTIER write CQE (token={token})"
                     );
@@ -10375,22 +10551,22 @@ impl WalV8DurabilityStateMachine {
                     );
                     drop(completed.buffer.take());
                     let next_token = self.alloc_token();
-                    self.phase = DurabilityPhase::FsyncPending {
+                    self.ring.slots[slot_idx].state = CycleSlotState::FsyncInflight {
                         cycle,
                         token: next_token,
                     };
                     Ok(DurabilityNextOp::EnqueueFsync { token: next_token })
                 } else if completed.result == -libc::EINTR {
                     let Some(buffer) = completed.buffer.take() else {
-                        self.coordinator.poison();
                         drop(cycle);
+                        self.poison();
                         anyhow::bail!(
                             "v8 Parallel FRONTIER write EINTR retry missing owned buffer (token={token})"
                         );
                     };
                     let next_token = self.alloc_token();
                     let file_offset = cycle.reservation.frame_offset;
-                    self.phase = DurabilityPhase::FrontierWritePending {
+                    self.ring.slots[slot_idx].state = CycleSlotState::FrontierInflight {
                         cycle,
                         token: next_token,
                     };
@@ -10400,21 +10576,20 @@ impl WalV8DurabilityStateMachine {
                         buffer,
                     })
                 } else {
-                    self.coordinator.poison();
                     drop(completed.buffer.take());
                     drop(cycle);
+                    self.poison();
                     anyhow::bail!(
                         "v8 Parallel FRONTIER write CQE failed or short-wrote: result={}",
                         completed.result
                     );
                 }
             }
-            DurabilityPhase::FsyncPending { cycle, token }
-                if completed.kind == DurabilitySqeKind::Fsync && completed.token == token =>
-            {
+            CycleSlotState::FsyncInflight { cycle, token } => {
                 drop(completed.buffer.take());
                 if self.coordinator.is_poisoned() {
                     drop(cycle);
+                    self.poison();
                     anyhow::bail!(
                         "coordinator poisoned before advancing Fsync CQE (token={token})"
                     );
@@ -10422,30 +10597,30 @@ impl WalV8DurabilityStateMachine {
                 if completed.result == 0 {
                     #[cfg(feature = "chaos-testing")]
                     crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_fdatasync");
-                    self.phase = DurabilityPhase::Publishing { cycle };
+                    self.ring.slots[slot_idx].state =
+                        CycleSlotState::CompletedWaitPredecessor { cycle };
                     Ok(DurabilityNextOp::None)
                 } else if completed.result == -libc::EINTR {
                     let next_token = self.alloc_token();
-                    self.phase = DurabilityPhase::FsyncPending {
+                    self.ring.slots[slot_idx].state = CycleSlotState::FsyncInflight {
                         cycle,
                         token: next_token,
                     };
                     Ok(DurabilityNextOp::EnqueueFsync { token: next_token })
                 } else {
-                    self.coordinator.poison();
                     drop(cycle);
+                    self.poison();
                     anyhow::bail!("v8 Parallel Fsync CQE failed: result={}", completed.result);
                 }
             }
-            DurabilityPhase::Poisoned {
-                pending_token: Some((pending_kind, pending_tok)),
-            } if completed.kind == pending_kind && completed.token == pending_tok => {
+            CycleSlotState::PoisonedDrain { .. } => {
                 drop(completed.buffer.take());
+                self.ring.compact_free_front();
                 Ok(DurabilityNextOp::None)
             }
             other => {
                 drop(completed.buffer.take());
-                self.phase = other;
+                drop(other);
                 self.poison();
                 anyhow::bail!(
                     "unexpected or duplicate durability CQE: kind={:?} token={} result={}",
@@ -10461,24 +10636,33 @@ impl WalV8DurabilityStateMachine {
     where
         F: FnOnce(PendingDurabilityCycle) -> Result<T>,
     {
-        let prev = std::mem::replace(
-            &mut self.phase,
-            DurabilityPhase::Poisoned {
-                pending_token: None,
-            },
-        );
-        let DurabilityPhase::Publishing { cycle } = prev else {
-            self.phase = prev;
+        if self.ring.poisoned {
+            anyhow::bail!("coordinator poisoned before durability publication");
+        }
+        let Some(slot) = self.ring.front() else {
             self.poison();
             anyhow::bail!("cannot finish durability publish when phase is not Publishing");
         };
+        if !matches!(slot.state, CycleSlotState::CompletedWaitPredecessor { .. }) {
+            self.poison();
+            anyhow::bail!("cannot finish durability publish when phase is not Publishing");
+        }
+        let slot = self.ring.pop_front().expect("validated front slot exists");
+        let CycleSlotState::CompletedWaitPredecessor { cycle } = slot.state else {
+            unreachable!("validated CompletedWaitPredecessor");
+        };
         if self.coordinator.is_poisoned() {
             drop(cycle);
+            self.poison();
             anyhow::bail!("coordinator poisoned before durability publication");
         }
-        let result = publish(cycle)?;
-        self.phase = DurabilityPhase::Idle;
-        Ok(result)
+        match publish(cycle) {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                self.poison();
+                Err(error)
+            }
+        }
     }
 }
 
@@ -12020,16 +12204,8 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         #[cfg(feature = "bench")]
         if let Some(collector) = self.critical_path.as_mut() {
             let now = Instant::now();
-            let in_fsync = matches!(
-                self.state_machine.phase,
-                DurabilityPhase::FsyncPending { .. }
-            );
-            let in_active = matches!(
-                self.state_machine.phase,
-                DurabilityPhase::FrontierWritePending { .. }
-                    | DurabilityPhase::FsyncPending { .. }
-                    | DurabilityPhase::Publishing { .. }
-            );
+            let in_fsync = self.state_machine.is_fsync_pending();
+            let in_active = self.state_machine.has_active_cycle();
             if let Some(started) = worker_local_apply_started {
                 collector.record_worker_local_data_apply(started, now, in_fsync, in_active);
             } else {
@@ -12075,7 +12251,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     inflight_data_sqes as u64,
                 );
             }
-            Some(local.eligible_ready_prefix())
+            Some(local.eligible_unreserved_prefix())
         } else {
             let _ = self.post_fsync_inflight_data_sqes.take();
             self.try_flush_pending_data_completions(now)?;
@@ -12099,14 +12275,13 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         #[cfg(not(feature = "bench"))]
         let coalesce_budget = coalesce_budget_from_last_sync(self.last_sync_latency);
         #[cfg(feature = "bench")]
-        let was_coalescing = matches!(self.state_machine.phase, DurabilityPhase::Coalescing { .. });
+        let was_coalescing = self.state_machine.is_coalescing();
         #[cfg(feature = "bench")]
-        let was_extent_pending = matches!(
-            self.state_machine.phase,
-            DurabilityPhase::ExtentPending { .. }
-        );
+        let was_extent_pending = self.state_machine.is_extent_pending();
         #[cfg(feature = "bench")]
         let mut selected_t2_at: Option<Instant> = None;
+        #[cfg(feature = "bench")]
+        let mut reserved_cycle_info: Option<(u64, u64, u64)> = None;
         #[cfg(feature = "bench")]
         let mut retry_events = self
             .critical_path
@@ -12114,7 +12289,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             .map(|_| PollScheduleRetryEvents::default());
         #[cfg(feature = "bench")]
         let result = if let Some(eligible_prefix) = worker_local_eligible {
-            self.state_machine.poll_schedule_worker_local(
+            let poll_res = self.state_machine.poll_schedule_worker_local(
                 now,
                 self.worker_coalesce_mode,
                 self.last_sync_latency,
@@ -12138,6 +12313,18 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                         false,
                         now,
                     )?;
+                    match &outcome {
+                        NonblockingPrepareOutcome::Prepared(cycle)
+                        | NonblockingPrepareOutcome::ExtentPending { cycle, .. }
+                        | NonblockingPrepareOutcome::NeedsPreparation { cycle, .. } => {
+                            reserved_cycle_info = Some((
+                                cycle.first_ticket,
+                                cycle.ticket_end,
+                                cycle.reservation.preceding_ticket_end,
+                            ));
+                        }
+                        NonblockingPrepareOutcome::CoordinatorBusy => {}
+                    }
                     if !matches!(outcome, NonblockingPrepareOutcome::CoordinatorBusy) {
                         selected_t2_at = candidate_t2;
                     }
@@ -12160,7 +12347,16 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     )
                 },
                 retry_events.as_mut(),
-            )
+            );
+            if let (Some((first_ticket, ticket_end, preceding_ticket_end)), Some(local)) =
+                (reserved_cycle_info, self.worker_local.as_mut())
+                && let Err(error) =
+                    local.on_frontier_reserved(first_ticket, ticket_end, preceding_ticket_end)
+            {
+                self.poison_and_wake();
+                return Err(error);
+            }
+            poll_res
         } else {
             let worker_coalesce_mode = self.worker_coalesce_mode;
             let last_sync_latency = self.last_sync_latency;
@@ -12272,17 +12468,13 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     } else {
                         collector.finish_retry(after_now);
                     }
-                    let is_coalescing =
-                        matches!(self.state_machine.phase, DurabilityPhase::Coalescing { .. });
+                    let is_coalescing = self.state_machine.is_coalescing();
                     if is_coalescing && !was_coalescing {
                         collector.mark_coalesce_started(now);
                     } else if !is_coalescing && was_coalescing {
                         collector.finish_coalesce(after_now);
                     }
-                    let is_extent_pending = matches!(
-                        self.state_machine.phase,
-                        DurabilityPhase::ExtentPending { .. }
-                    );
+                    let is_extent_pending = self.state_machine.is_extent_pending();
                     if is_extent_pending && !was_extent_pending {
                         collector.mark_extent_pending_started(now);
                     } else if !is_extent_pending && was_extent_pending {
@@ -12320,8 +12512,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                                     .min(u64::MAX as u128) as u64,
                             );
                     }
-                    let is_coalescing =
-                        matches!(self.state_machine.phase, DurabilityPhase::Coalescing { .. });
+                    let is_coalescing = self.state_machine.is_coalescing();
                     if is_coalescing && !was_coalescing && !retry_active {
                         self.cycle_trace.coalesce_started_at = Some(after_now);
                     } else if !is_coalescing
@@ -12339,10 +12530,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     if let Some(t2) = selected_t2_at {
                         self.cycle_trace.t2_group_selected_at.get_or_insert(t2);
                     }
-                    let is_extent_pending = matches!(
-                        self.state_machine.phase,
-                        DurabilityPhase::ExtentPending { .. }
-                    );
+                    let is_extent_pending = self.state_machine.is_extent_pending();
                     if is_extent_pending && !was_extent_pending {
                         self.cycle_trace
                             .t2_group_selected_at
@@ -12399,10 +12587,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
     #[cfg(feature = "bench")]
     fn poll_prepare_next_cycle(&mut self) -> Result<bool> {
         if self.prepare_overlap_budget == 0
-            || !matches!(
-                self.state_machine.phase,
-                DurabilityPhase::FsyncPending { .. }
-            )
+            || !self.state_machine.is_fsync_pending()
             || self.state_machine.is_poisoned()
             || self.state_machine.coordinator.is_poisoned()
         {
@@ -12507,8 +12692,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         reason: crate::wal::parallel_worker::WorkerWaitWakeReason,
     ) {
         let retry_active = self.state_machine.coordinator_retry_after.is_some();
-        let coalescing_active =
-            matches!(self.state_machine.phase, DurabilityPhase::Coalescing { .. });
+        let coalescing_active = self.state_machine.is_coalescing();
         if let Some(collector) = self.critical_path.as_mut() {
             collector.on_worker_wait_finished(duration, reason, retry_active, coalescing_active);
         }
@@ -38272,12 +38456,8 @@ mod tests {
         };
         assert!(err.to_string().contains("sync_fdatasync failed"));
         assert!(
-            matches!(
-                handler.state_machine.phase,
-                DurabilityPhase::Poisoned {
-                    pending_token: None
-                }
-            ),
+            handler.state_machine.is_poisoned()
+                && !handler.state_machine.has_pending_poison_token(),
             "sync_fdatasync failure must clear FsyncPending token"
         );
         assert!(handler.state_machine.coordinator.is_poisoned());
@@ -38821,10 +39001,7 @@ mod tests {
             DurabilityNextOp::EnqueueFsync { token } => token,
             _ => anyhow::bail!("expected EnqueueFsync"),
         };
-        assert!(matches!(
-            handler.state_machine.phase,
-            DurabilityPhase::FsyncPending { .. }
-        ));
+        assert!(handler.state_machine.is_fsync_pending());
 
         // While FsyncPending is active, admit & complete tickets 1..3 and run bounded prepare.
         admit_ready(2)?;
@@ -38838,10 +39015,7 @@ mod tests {
         })?;
         let more_after_first = handler.poll_prepare_next_cycle()?;
         assert!(more_after_first);
-        assert!(matches!(
-            handler.state_machine.phase,
-            DurabilityPhase::FsyncPending { .. }
-        ));
+        assert!(handler.state_machine.is_fsync_pending());
         let more_after_second = handler.poll_prepare_next_cycle()?;
         assert!(!more_after_second);
         assert_eq!(
@@ -38871,6 +39045,92 @@ mod tests {
             }
         }
         coordinator.poison();
+        Ok(())
+    }
+
+    #[test]
+    fn durability_cycle_ring_enforces_w1_and_drains_poisoned_tokens() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wal_path = dir.path().join("u3c_1a_cycle_ring.wal");
+        let installed = install_empty(&wal_path, header())?;
+        let writer =
+            open_parallel_with_progress_mode(&wal_path, &installed, WalV8ProgressMode::Cursor)?;
+        let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+        assert!(sm.is_idle());
+        assert_eq!(sm.active_cycle_count(), 0);
+        assert_eq!(sm.inflight_fsync_count(), 0);
+
+        let b = batch(1);
+        let prepared = writer.preflight_batch_with_write_class(
+            &b,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job = writer.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(prepared),
+            1,
+            b.recorded_at,
+        )?;
+        job.finish()?;
+        let snapshot = writer
+            .coordinator
+            .apply_worker_data_group_and_snapshot(&(0..1))?;
+        let previous = writer.frontier.lock();
+        let outcome = writer.prepare_durability_cycle_nonblocking(
+            &previous,
+            snapshot.durable_ticket_end,
+            &snapshot.ready_prefix,
+            false,
+            Instant::now(),
+        )?;
+        let cycle = match outcome {
+            NonblockingPrepareOutcome::Prepared(cycle) => cycle,
+            _ => anyhow::bail!("expected Prepared outcome"),
+        };
+
+        let op = sm.begin_cycle(cycle)?;
+        let frontier_token = match op {
+            DurabilityNextOp::EnqueueFrontierWrite { token, .. } => token,
+            _ => anyhow::bail!("expected EnqueueFrontierWrite"),
+        };
+        assert_eq!(sm.active_cycle_count(), 1);
+        assert_eq!(sm.inflight_fsync_count(), 0);
+        assert!(sm.is_frontier_write_pending());
+        assert!(!sm.ring.can_accept_cycle());
+
+        // Complete FRONTIER write -> FsyncInflight.
+        let op2 = sm.on_terminal(DurabilityTerminal::Completed(CompletedDurabilityOp {
+            kind: DurabilitySqeKind::FrontierWrite,
+            token: frontier_token,
+            result: WAL_V8_FRAME_LEN as i32,
+            write_len: WAL_V8_FRAME_LEN,
+            buffer: None,
+        }))?;
+        let fsync_token = match op2 {
+            DurabilityNextOp::EnqueueFsync { token } => token,
+            _ => anyhow::bail!("expected EnqueueFsync"),
+        };
+        assert_eq!(sm.active_cycle_count(), 1);
+        assert_eq!(sm.inflight_fsync_count(), 1);
+        assert!(sm.is_fsync_pending());
+
+        // Poison mid-Fsync -> pending_token preserved until CQE drains.
+        sm.poison();
+        assert!(sm.is_poisoned());
+        assert!(sm.has_pending_poison_token());
+        assert!(!sm.durability_cycle_is_drained());
+        assert_eq!(sm.active_cycle_count(), 0);
+
+        let _ = sm.on_terminal(DurabilityTerminal::Completed(CompletedDurabilityOp {
+            kind: DurabilitySqeKind::Fsync,
+            token: fsync_token,
+            result: 0,
+            write_len: 0,
+            buffer: None,
+        }))?;
+        assert!(!sm.has_pending_poison_token());
+        assert!(sm.durability_cycle_is_drained());
+        assert!(!sm.is_ready_to_publish());
         Ok(())
     }
 }

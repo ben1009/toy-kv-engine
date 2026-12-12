@@ -2778,4 +2778,361 @@ mod tests {
 
         Ok(())
     }
+
+    struct ThreeCycleImage {
+        bytes: Vec<u8>,
+        first_frontier: WalV8Frontier,
+        second_frontier: WalV8Frontier,
+        third_frontier: WalV8Frontier,
+        second_frontier_offset: u64,
+        third_frontier_offset: u64,
+    }
+
+    fn three_cycle_image() -> Result<ThreeCycleImage> {
+        let two = two_batch_image()?;
+        let mut bytes = two.bytes;
+        let second_frontier = two.last_frontier;
+        let second_frontier_offset = second_frontier.durable_end;
+        let second_frontier_digest = frame_record_digest(
+            &bytes[usize::try_from(second_frontier_offset)?
+                ..usize::try_from(second_frontier_offset + FRAME_LEN_U64)?],
+        )?;
+
+        let third_data_start = second_frontier_offset + FRAME_LEN_U64;
+        let (third_data_end, third_batch, third_batch_digest, third_batch_len) = append_batch(
+            &mut bytes,
+            two.physical_header_digest,
+            third_data_start,
+            2,
+            30,
+        )?;
+        let third_prefix =
+            digest::advance_prefix(&two.final_prefix, 2, third_batch_len, &third_batch_digest);
+        let third_frontier_offset = third_data_end;
+        let (third_frontier, _) = append_frontier(
+            &mut bytes,
+            two.physical_header_digest,
+            FrontierAppend {
+                previous: second_frontier,
+                previous_offset: second_frontier_offset,
+                previous_digest: second_frontier_digest,
+                frame_offset: third_frontier_offset,
+                ticket_end: 3,
+                durable_end: third_data_end,
+                last_commit_ts: third_batch.commit_ts,
+                prefix_digest: third_prefix,
+            },
+        )?;
+
+        Ok(ThreeCycleImage {
+            bytes,
+            first_frontier: two.first_frontier,
+            second_frontier,
+            third_frontier,
+            second_frontier_offset,
+            third_frontier_offset,
+        })
+    }
+
+    #[test]
+    fn multi_cycle_crash_image_torn_frontier_n_rejects_valid_frontier_n_plus_1() -> Result<()> {
+        let fixture = three_cycle_image()?;
+        let dir = tempfile::tempdir()?;
+        let wal_path = dir.path().join("torn_n_valid_n1.wal");
+
+        // Tear FRONTIER gen 2 (zero its body) while leaving DATA/FRONTIER gen 3 intact.
+        let mut damaged = fixture.bytes.clone();
+        let off = usize::try_from(fixture.second_frontier_offset)?;
+        damaged[off..off + usize::try_from(FRAME_LEN_U64)?].fill(0);
+        std::fs::write(&wal_path, damaged)?;
+
+        let recovered = crate::wal::v8::install::recover_and_install_active(
+            &wal_path,
+            &[active_boundary(fixture.first_frontier)],
+            test_header().predecessor,
+            LIVE_WAL_V5_LIMITS,
+            crate::wal::MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(recovered.frontier.generation, 1);
+        assert_eq!(recovered.frontier.ticket_end, 1);
+        let batches = installed_batches(&wal_path, &recovered)?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].commit_ts, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_cycle_crash_image_valid_n_with_torn_n_plus_1_stops_at_n() -> Result<()> {
+        let fixture = three_cycle_image()?;
+        let dir = tempfile::tempdir()?;
+        let wal_path = dir.path().join("valid_n_torn_n1.wal");
+
+        // Tear FRONTIER gen 3 while leaving gen 1 and gen 2 intact.
+        let mut damaged = fixture.bytes.clone();
+        let off = usize::try_from(fixture.third_frontier_offset)?;
+        damaged[off..off + usize::try_from(FRAME_LEN_U64)?].fill(0);
+        std::fs::write(&wal_path, damaged)?;
+
+        let recovered = crate::wal::v8::install::recover_and_install_active(
+            &wal_path,
+            &[active_boundary(fixture.first_frontier)],
+            test_header().predecessor,
+            LIVE_WAL_V5_LIMITS,
+            crate::wal::MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(recovered.frontier.generation, 2);
+        assert_eq!(recovered.frontier.ticket_end, 2);
+        let batches = installed_batches(&wal_path, &recovered)?;
+        assert_eq!(
+            batches.iter().map(|b| b.commit_ts).collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_cycle_crash_image_with_pitr_hard_anchor_honors_anchor_and_chain() -> Result<()> {
+        let fixture = three_cycle_image()?;
+        let anchor = active_boundary(fixture.first_frontier);
+        let dir = tempfile::tempdir()?;
+
+        // (a) gen 2 torn / gen 3 intact -> stops at PITR hard anchor gen 1.
+        let path_a = dir.path().join("pitr_anchor_torn_n.wal");
+        let mut img_a = fixture.bytes.clone();
+        let off2 = usize::try_from(fixture.second_frontier_offset)?;
+        img_a[off2..off2 + usize::try_from(FRAME_LEN_U64)?].fill(0);
+        std::fs::write(&path_a, img_a)?;
+        let rec_a = crate::wal::v8::install::recover_and_install_active(
+            &path_a,
+            &[anchor],
+            test_header().predecessor,
+            LIVE_WAL_V5_LIMITS,
+            crate::wal::MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(rec_a.active_boundary, anchor);
+        assert_eq!(rec_a.frontier.generation, 1);
+        assert_eq!(rec_a.frontier.ticket_end, 1);
+        assert_eq!(
+            installed_batches(&path_a, &rec_a)?
+                .iter()
+                .map(|b| b.commit_ts)
+                .collect::<Vec<_>>(),
+            vec![10]
+        );
+
+        // (b) gen 2 intact / gen 3 torn -> recovers through gen 2.
+        let path_b = dir.path().join("pitr_anchor_torn_n1.wal");
+        let mut img_b = fixture.bytes.clone();
+        let off3 = usize::try_from(fixture.third_frontier_offset)?;
+        img_b[off3..off3 + usize::try_from(FRAME_LEN_U64)?].fill(0);
+        std::fs::write(&path_b, img_b)?;
+        let rec_b = crate::wal::v8::install::recover_and_install_active(
+            &path_b,
+            &[anchor],
+            test_header().predecessor,
+            LIVE_WAL_V5_LIMITS,
+            crate::wal::MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(
+            rec_b.active_boundary,
+            active_boundary(fixture.second_frontier)
+        );
+        assert_eq!(rec_b.frontier, fixture.second_frontier);
+        assert_eq!(
+            installed_batches(&path_b, &rec_b)?
+                .iter()
+                .map(|b| b.commit_ts)
+                .collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+
+        // (c) all intact -> recovers through gen 3 with exact batch sequence.
+        let path_c = dir.path().join("pitr_anchor_all_intact.wal");
+        std::fs::write(&path_c, &fixture.bytes)?;
+        let rec_c = crate::wal::v8::install::recover_and_install_active(
+            &path_c,
+            &[anchor],
+            test_header().predecessor,
+            LIVE_WAL_V5_LIMITS,
+            crate::wal::MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(
+            rec_c.active_boundary,
+            active_boundary(fixture.third_frontier)
+        );
+        assert_eq!(rec_c.frontier, fixture.third_frontier);
+        assert_eq!(
+            installed_batches(&path_c, &rec_c)?
+                .iter()
+                .map(|b| b.commit_ts)
+                .collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
+        Ok(())
+    }
+
+    struct OverlappedFloorTwoCycleImage {
+        bytes: Vec<u8>,
+        generation_zero: WalV8Frontier,
+        first_frontier: WalV8Frontier,
+        second_frontier: WalV8Frontier,
+        first_frontier_offset: u64,
+        second_frontier_offset: u64,
+    }
+
+    fn overlapped_floor_two_cycle_image() -> Result<OverlappedFloorTwoCycleImage> {
+        let (mut bytes, physical_header_digest, generation_zero, generation_zero_digest) =
+            empty_image()?;
+        let initial_prefix = test_header().initial_prefix_digest()?;
+
+        // Physical layout:
+        // HEADER (0..4096) | F0 (4096..8192) | DATA 0 (8192..d0_end) | DATA 1 (d0_end..d1_end)
+        // | F1 (d1_end..d1_end+4096) | DATA 2 (d1_end+4096..d2_end) | F2 (d2_end..d2_end+4096)
+        let (d0_end, b0, b0_digest, b0_len) =
+            append_batch(&mut bytes, physical_header_digest, 8192, 0, 10)?;
+        let prefix_0 = digest::advance_prefix(&initial_prefix, 0, b0_len, &b0_digest);
+
+        let (d1_end, b1, b1_digest, b1_len) =
+            append_batch(&mut bytes, physical_header_digest, d0_end, 1, 20)?;
+        let prefix_1 = digest::advance_prefix(&prefix_0, 1, b1_len, &b1_digest);
+
+        let first_frontier_offset = d1_end;
+        let (first_frontier, first_frontier_digest) = append_frontier(
+            &mut bytes,
+            physical_header_digest,
+            FrontierAppend {
+                previous: generation_zero,
+                previous_offset: HEADER_LEN_U64,
+                previous_digest: generation_zero_digest,
+                frame_offset: first_frontier_offset,
+                ticket_end: 1,
+                durable_end: d0_end,
+                last_commit_ts: b0.commit_ts,
+                prefix_digest: prefix_0,
+            },
+        )?;
+
+        let d2_start = first_frontier_offset + FRAME_LEN_U64;
+        let (d2_end, b2, b2_digest, b2_len) =
+            append_batch(&mut bytes, physical_header_digest, d2_start, 2, 30)?;
+        let prefix_2 = digest::advance_prefix(&prefix_1, 2, b2_len, &b2_digest);
+        let _ = b1;
+
+        let second_frontier_offset = d2_end;
+        let (second_frontier, _) = append_frontier(
+            &mut bytes,
+            physical_header_digest,
+            FrontierAppend {
+                previous: first_frontier,
+                previous_offset: first_frontier_offset,
+                previous_digest: first_frontier_digest,
+                frame_offset: second_frontier_offset,
+                ticket_end: 3,
+                durable_end: d2_end,
+                last_commit_ts: b2.commit_ts,
+                prefix_digest: prefix_2,
+            },
+        )?;
+
+        Ok(OverlappedFloorTwoCycleImage {
+            bytes,
+            generation_zero,
+            first_frontier,
+            second_frontier,
+            first_frontier_offset,
+            second_frontier_offset,
+        })
+    }
+
+    #[test]
+    fn overlapped_floor_multi_cycle_recovery_validates_floor_and_frontier_chain() -> Result<()> {
+        let fixture = overlapped_floor_two_cycle_image()?;
+        let dir = tempfile::tempdir()?;
+
+        // (a) Intact image with anchor at F1 -> recovers through F2 (tickets 0..3).
+        let path_a = dir.path().join("overlapped_intact.wal");
+        std::fs::write(&path_a, &fixture.bytes)?;
+        let rec_a = crate::wal::v8::install::recover_and_install_active(
+            &path_a,
+            &[active_boundary(fixture.first_frontier)],
+            test_header().predecessor,
+            LIVE_WAL_V5_LIMITS,
+            crate::wal::MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(rec_a.frontier.generation, 2);
+        assert_eq!(rec_a.frontier.ticket_end, 3);
+        assert_eq!(
+            installed_batches(&path_a, &rec_a)?
+                .iter()
+                .map(|b| b.commit_ts)
+                .collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
+
+        // (b) F2 torn with anchor at F1 -> stops at F1 (generation 1, ticket_end 1, [10]).
+        let path_b = dir.path().join("overlapped_torn_f2.wal");
+        let mut img_b = fixture.bytes.clone();
+        let off_f2 = usize::try_from(fixture.second_frontier_offset)?;
+        img_b[off_f2..off_f2 + usize::try_from(FRAME_LEN_U64)?].fill(0);
+        std::fs::write(&path_b, img_b)?;
+        let rec_b = crate::wal::v8::install::recover_and_install_active(
+            &path_b,
+            &[active_boundary(fixture.first_frontier)],
+            test_header().predecessor,
+            LIVE_WAL_V5_LIMITS,
+            crate::wal::MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(rec_b.frontier.generation, 1);
+        assert_eq!(rec_b.frontier.ticket_end, 1);
+        assert_eq!(
+            installed_batches(&path_b, &rec_b)?
+                .iter()
+                .map(|b| b.commit_ts)
+                .collect::<Vec<_>>(),
+            vec![10]
+        );
+
+        // (c) F1 torn while F2 is intact, with anchor at F0 -> rejects F2 and stops at F0.
+        let path_c = dir.path().join("overlapped_torn_f1.wal");
+        let mut img_c = fixture.bytes.clone();
+        let off_f1 = usize::try_from(fixture.first_frontier_offset)?;
+        img_c[off_f1..off_f1 + usize::try_from(FRAME_LEN_U64)?].fill(0);
+        std::fs::write(&path_c, img_c)?;
+        let rec_c = crate::wal::v8::install::recover_and_install_active(
+            &path_c,
+            &[active_boundary(fixture.generation_zero)],
+            test_header().predecessor,
+            LIVE_WAL_V5_LIMITS,
+            crate::wal::MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(rec_c.frontier.generation, 0);
+        assert_eq!(rec_c.frontier.ticket_end, 0);
+        assert!(installed_batches(&path_c, &rec_c)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn overlapped_floor_multi_cycle_hard_anchor_covering_torn_f2_errors() -> Result<()> {
+        let fixture = overlapped_floor_two_cycle_image()?;
+        let dir = tempfile::tempdir()?;
+        let wal_path = dir.path().join("overlapped_hard_anchor_torn_f2.wal");
+
+        let mut damaged = fixture.bytes.clone();
+        let off_f2 = usize::try_from(fixture.second_frontier_offset)?;
+        damaged[off_f2..off_f2 + usize::try_from(FRAME_LEN_U64)?].fill(0);
+        std::fs::write(&wal_path, damaged)?;
+
+        let result = crate::wal::v8::install::recover_and_install_active(
+            &wal_path,
+            &[active_boundary(fixture.second_frontier)],
+            test_header().predecessor,
+            LIVE_WAL_V5_LIMITS,
+            crate::wal::MAX_WAL_FILE_SIZE,
+        );
+        assert!(
+            result.is_err(),
+            "recovery must fail when PITR hard anchor covers torn F2 rather than falling back to F1"
+        );
+        Ok(())
+    }
 }
