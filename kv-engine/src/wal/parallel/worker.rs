@@ -1290,6 +1290,10 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
         Ok(DurabilityNextOp::None)
     }
 
+    fn max_active_durability_ops(&self) -> usize {
+        1
+    }
+
     #[cfg(feature = "bench")]
     fn poll_prepare_next_cycle(&mut self) -> Result<bool> {
         Ok(false)
@@ -1994,6 +1998,14 @@ impl<B: WorkerBuffer> WorkerCore<B> {
 
     fn active_durability_op_count(&self) -> usize {
         self.durability_ops.iter().filter(|op| op.is_some()).count()
+    }
+
+    pub(crate) fn set_max_active_durability_ops(&mut self, max: usize) {
+        self.max_active_durability_ops = max.clamp(1, MAX_INFLIGHT_DURABILITY_OPS);
+    }
+
+    fn can_accept_durability_op(&self) -> bool {
+        self.active_durability_op_count() < self.max_active_durability_ops
     }
 
     fn insert_durability_op(&mut self, op: OwnedDurabilityOp<B>) -> Result<(), WorkerError> {
@@ -3879,6 +3891,9 @@ fn run_worker<B: WorkerBuffer>(
     mut durability_handler: Option<Box<dyn DurabilityCqeHandler<B> + Send>>,
 ) -> Result<()> {
     let mut core = WorkerCore::<B>::with_ordering(allow_out_of_order_groups);
+    if let Some(handler) = durability_handler.as_deref() {
+        core.set_max_active_durability_ops(handler.max_active_durability_ops());
+    }
     let mut group_permits = HashMap::<GroupId, GroupPermit>::new();
     let mut ring_staged = VecDeque::<WorkerSqeTag>::new();
     let mut shutdown_reply = None;
@@ -4157,7 +4172,7 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
         }
 
         let prepare_has_more_work = if let Some(handler) = durability_handler.as_deref_mut() {
-            if core.has_active_durability_op() {
+            if !core.can_accept_durability_op() {
                 #[cfg(feature = "bench")]
                 {
                     handler.poll_prepare_next_cycle()?
