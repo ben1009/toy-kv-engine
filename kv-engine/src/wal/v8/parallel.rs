@@ -4155,10 +4155,19 @@ impl WalV8ParallelCoordinator {
         )
     }
 
+    pub(crate) fn set_max_pending_frontiers(&self, max: usize) {
+        let clamped = max.clamp(1, 2);
+        let mut alloc = self.inner.allocator.lock();
+        alloc.max_pending_frontiers = clamped;
+        let current_len = alloc.pending_frontiers.len();
+        if current_len < clamped {
+            alloc.pending_frontiers.reserve(clamped - current_len);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_max_pending_frontiers_for_test(&self, max: usize) {
-        let mut alloc = self.inner.allocator.lock();
-        alloc.max_pending_frontiers = max.max(1);
+        self.set_max_pending_frontiers(max);
     }
 
     #[cfg(test)]

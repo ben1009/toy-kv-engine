@@ -10535,6 +10535,13 @@ impl KvEngine {
         self.inner.write_profile.wal_v8_fsync_cqe_backlog_stats()
     }
 
+    /// Returns `(window_active_ns, window_full_ns, max_unretired_cycles, max_inflight_fsyncs)`
+    /// recorded by the V8 worker durability cycle ring.
+    #[cfg(feature = "bench")]
+    pub fn write_profile_v8_durability_window_stats(&self) -> (u64, u64, u64, u64) {
+        self.inner.write_profile.wal_v8_durability_window_stats()
+    }
+
     /// Snapshot bytes for WAL files currently present in the database directory.
     ///
     /// The state lock serializes this scan with background flush and WAL
