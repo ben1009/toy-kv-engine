@@ -11,7 +11,9 @@ RFC 035 (`U3a` and `U3b-1a`) established two critical facts about `V8 Native Asy
 2. **Fsync completion is not starved of ready work — it is serialized by `Durability Window = 1`**:
    - U3b-0 post-`FSYNC` CQE backlog counters (`BUDGET=0`) showed that when an `FSYNC` CQE completes, the worker already has `3.88` (`Point16`), `6.68` (`Point32`), and `10.47` (`Async C64`) contiguous ready tickets and `2.32–3.27` in-flight `DATA` SQEs (`empty_queue_on_fsync_cqe_pct` is only `0.4%–3.8%`).
    - Despite abundant ready work, `V8 Native Async` currently enforces a strict single active durability cycle (`alloc.pending_frontier.is_none()`, `prefix.ticket_start == alloc.durable_ticket_end`, and `DurabilityPhase::{FrontierWritePending, FsyncPending, Publishing}`): `Cycle N+1` cannot reserve or issue its `FRONTIER` write until `Cycle N` finishes `FRONTIER -> Fsync -> Publish`.
-   - Meanwhile, U3b-2 (`InflightAware` coalescing) optimizes group size *within* `Durability Window = 1`, which cannot overlap `FRONTIER` or `Fsync` I/O across consecutive durability epochs.
+   - Meanwhile, U3b-2 (`InflightAware` coalescing, 108-run paired GCP benchmark in `docs/wal/benchmarks/rfc-035-u3b-2-inflight-aware-coalesce-gcp-20261212.md`) proved that enlarging single-cycle group commit does not yield throughput gains: `InflightAware` vs `Short` increased `Ops/Fsync` (`+5.28%` to `+31.56%`) and reduced `Fsync` count (`-5.02%` to `-23.99%`) with slightly better median P99 (`-0.12%` to `-9.59%`), **but** left throughput flat or slightly negative (`Point1` `+0.27%`, `Point8` `-4.74%`, `Point16` `-0.32%`, `Point32` `+0.26%`, `Async C64` `+0.52%`, `Mixed` `-0.01%`), increased `CPU/put` (`+0.34%` to `+4.09%`), and did not consistently lift diagnostic NVMe TW queue depth (`Point16` `1.178 -> 1.271`, `Point32` `1.465 -> 1.367`, `Async C64` `1.764 -> 1.515`).
+3. **`Native Pinned Short` is formally established as the `W = 1` baseline**:
+   - Single-cycle group commit tuning is concluded. All U3c stages compare against `Native Pinned Short` (`W = 1`), targeting `FRONTIER` and `Fsync` overlap across durability epochs rather than larger coalescing windows within `W = 1`.
 
 To widen the WAL I/O execution window without sacrificing V8's strict prefix durability and crash-recovery guarantees, **RFC 036 specifies U3c: Multiple In-Flight Durability Cycles (`Durability Window W > 1`)**.
 
@@ -33,16 +35,24 @@ U3c separates **independent I/O execution** from **ordered durable publication**
 
 U3c is decomposed into three incremental stages so the reservation cursor, cycle ring, `FRONTIER` overlap, and concurrent `Fsync` behavior can be verified and benchmarked independently:
 
+| Stage | Durability Window | Fsync Concurrency |
+| --- | --- | --- |
+| `U3c-1a` | `1` | `1` |
+| `U3c-1b` | `2` | `1` |
+| `U3c-2` | `>= 2` | `> 1` (conditional on `U3c-1b`) |
+
 ### 3.1 `U3c-1a`: Reservation Cursor & `DurabilityCycleRing` (`W = 1`)
 
 - **Goal**: Introduce the multi-cycle data structures while keeping `W = 1` (zero change to concurrency) to validate reservation watermarks, interval-scoped resource accounting, and physical floor propagation before overlapping I/O.
 - **Mechanism**:
   - Replace `parallel.rs:3336`'s single-cycle `alloc.pending_frontier.is_none()` and `prefix.ticket_start == alloc.durable_ticket_end` preconditions with sequential reservation from `reserved_ticket_end` (Section 4.1) and `reserved_frontier_floor` (Section 4.2).
   - Route cycle execution through `DurabilityCycleRing` (`CycleSlot` state machine) with `W = 1`.
+- **Acceptance Gate**: At `W = 1`, the refactored Reservation Cursor, interval-scoped accounting, `reserved_frontier_floor`, and `DurabilityCycleRing` must maintain both **semantic equivalence** and **performance equivalence** with the prior `W = 1` `Native Pinned Short` implementation before proceeding to `U3c-1b`.
 
-### 3.2 `U3c-1b`: `FRONTIER` I/O Overlap (`W_frontier = 2, W_fsync = 1`)
+### 3.2 `U3c-1b`: `FRONTIER` I/O Overlap (`Durability Window = 2, Fsync Concurrency = 1`)
 
 - **Goal**: Hide `FRONTIER N+1` Direct I/O write latency behind `Fsync N` while keeping `Fsync` single-in-flight (avoiding kernel/filesystem `fsync` lock contention).
+- **Window Definition**: `U3c-1b` explicitly bounds the pipeline to **at most 2 unretired durability cycles (`Durability Window = 2`) with at most 1 in-flight `Fsync` (`Fsync Concurrency = 1`)**, rather than merely bounding `FRONTIER` SQE count.
 - **Mechanism**:
   - Allow `Cycle N+1` to reserve `[reserved_ticket_end, new_reserved_end)`, `FRONTIER` physical offset, and `previous_frontier_offset` / `previous_frontier_digest` pointing to `Cycle N`'s reserved (not yet published) `FRONTIER` record.
   - Submit `FRONTIER N+1` `io_uring` `write` SQE immediately while `Fsync N` is in flight.
