@@ -1298,6 +1298,31 @@ const WAL_V8_WORKER_DURABILITY_STATE_MODE_ENV: &str = "TOYKV_BENCH_V8_WORKER_DUR
 const WAL_V8_WORKER_FSYNC_MODE_ENV: &str = "TOYKV_BENCH_V8_WORKER_FSYNC_MODE";
 #[cfg(feature = "bench")]
 const WAL_V8_WORKER_CRITICAL_PATH_ENV: &str = "TOYKV_BENCH_V8_WORKER_CRITICAL_PATH";
+#[cfg(feature = "bench")]
+const WAL_V8_WORKER_PREPARE_OVERLAP_BUDGET_ENV: &str =
+    "TOYKV_BENCH_V8_WORKER_PREPARE_OVERLAP_BUDGET";
+
+#[cfg(feature = "bench")]
+fn worker_prepare_overlap_budget_from_value(value: Option<&std::ffi::OsStr>) -> Result<usize> {
+    let Some(raw) = value else {
+        return Ok(0);
+    };
+    let text = raw.to_str().ok_or_else(|| {
+        anyhow::anyhow!("{WAL_V8_WORKER_PREPARE_OVERLAP_BUDGET_ENV} must be valid UTF-8")
+    })?;
+    text.parse::<usize>().map_err(|err| {
+        anyhow::anyhow!(
+            "invalid {WAL_V8_WORKER_PREPARE_OVERLAP_BUDGET_ENV}={text:?}; expected non-negative usize step budget: {err}"
+        )
+    })
+}
+
+#[cfg(feature = "bench")]
+fn worker_prepare_overlap_budget_from_environment() -> Result<usize> {
+    worker_prepare_overlap_budget_from_value(
+        std::env::var_os(WAL_V8_WORKER_PREPARE_OVERLAP_BUDGET_ENV).as_deref(),
+    )
+}
 
 #[cfg(feature = "bench")]
 fn worker_coordinator_retry_us_from_value(value: Option<&std::ffi::OsStr>) -> Result<u64> {
@@ -11130,6 +11155,12 @@ struct WalV8WorkerDurabilityHandler {
     worker_local: Option<super::worker_durability::WorkerLocalDurabilityState>,
     #[cfg(feature = "bench")]
     sync_fdatasync_file: Option<File>,
+    #[cfg(feature = "bench")]
+    prepare_overlap_budget: usize,
+    #[cfg(feature = "bench")]
+    fsync_completed_in_batch: bool,
+    #[cfg(feature = "bench")]
+    post_fsync_inflight_data_sqes: Option<usize>,
     #[cfg(all(feature = "bench", test))]
     sync_fdatasync_fail_once: Arc<AtomicBool>,
     #[cfg(all(feature = "bench", test))]
@@ -11196,6 +11227,12 @@ impl WalV8WorkerDurabilityHandler {
             worker_local: None,
             #[cfg(feature = "bench")]
             sync_fdatasync_file: None,
+            #[cfg(feature = "bench")]
+            prepare_overlap_budget: 0,
+            #[cfg(feature = "bench")]
+            fsync_completed_in_batch: false,
+            #[cfg(feature = "bench")]
+            post_fsync_inflight_data_sqes: None,
             #[cfg(all(feature = "bench", test))]
             sync_fdatasync_fail_once: Arc::new(AtomicBool::new(false)),
             #[cfg(all(feature = "bench", test))]
@@ -11242,6 +11279,12 @@ impl WalV8WorkerDurabilityHandler {
     #[cfg(feature = "bench")]
     fn with_sync_fdatasync_file(mut self, file: Option<File>) -> Self {
         self.sync_fdatasync_file = file;
+        self
+    }
+
+    #[cfg(feature = "bench")]
+    fn with_prepare_overlap_budget(mut self, budget: usize) -> Self {
+        self.prepare_overlap_budget = budget;
         self
     }
 
@@ -11711,6 +11754,10 @@ impl WalV8WorkerDurabilityHandler {
         terminal: DurabilityTerminal<WalV8DataBuffer>,
         cq_ring_len: Option<&dyn Fn() -> usize>,
     ) -> Result<DurabilityNextOp<WalV8DataBuffer>> {
+        let is_fsync_completed = matches!(
+            &terminal,
+            DurabilityTerminal::Completed(op) if op.kind == DurabilitySqeKind::Fsync
+        );
         let next_op = match self
             .state_machine
             .on_terminal(map_durability_terminal(terminal))
@@ -11724,6 +11771,9 @@ impl WalV8WorkerDurabilityHandler {
         if self.state_machine.is_ready_to_publish() {
             let cq_before_publish = cq_ring_len.map(|len_fn| len_fn());
             self.finish_publish()?;
+            if is_fsync_completed {
+                self.fsync_completed_in_batch = true;
+            }
             if let (Some(before), Some(len_fn), Some(collector)) =
                 (cq_before_publish, cq_ring_len, self.critical_path.as_mut())
             {
@@ -11818,6 +11868,7 @@ impl WalV8WorkerDurabilityHandler {
                 if self.state_machine.is_ready_to_publish() {
                     let cq_before_publish = cq_ring_len.map(|len_fn| len_fn());
                     self.finish_publish()?;
+                    self.fsync_completed_in_batch = true;
                     if let (Some(before), Some(len_fn), Some(collector)) =
                         (cq_before_publish, cq_ring_len, self.critical_path.as_mut())
                     {
@@ -11981,8 +12032,21 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 self.poison_and_wake();
                 return Err(error);
             }
+            if let Some(inflight_data_sqes) = self.post_fsync_inflight_data_sqes.take()
+                && cycle_trace_enabled
+                && let Some(profile) = self.progress.profile()
+            {
+                // Measures post-FSYNC CQE-batch absence of a contiguous ready prefix and
+                // in-flight DATA SQEs; does not rule out out-of-order completed DATA blocked by
+                // a predecessor ticket, admitted-but-unsubmitted DATA, or queued worker commands.
+                profile.record_wal_v8_fsync_cqe_backlog(
+                    local.ready_ticket_count(),
+                    inflight_data_sqes as u64,
+                );
+            }
             Some(local.eligible_ready_prefix())
         } else {
+            let _ = self.post_fsync_inflight_data_sqes.take();
             self.try_flush_pending_data_completions(now)?;
             None
         };
@@ -12285,6 +12349,47 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 Err(error)
             }
         }
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_post_cqe_batch_after_fsync(&mut self, inflight_data_sqes: usize) {
+        if self.fsync_completed_in_batch {
+            self.fsync_completed_in_batch = false;
+            self.post_fsync_inflight_data_sqes = Some(inflight_data_sqes);
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    fn poll_prepare_next_cycle(&mut self) -> Result<bool> {
+        if self.prepare_overlap_budget == 0
+            || !matches!(
+                self.state_machine.phase,
+                DurabilityPhase::FsyncPending { .. }
+            )
+            || self.state_machine.is_poisoned()
+            || self.state_machine.coordinator.is_poisoned()
+        {
+            return Ok(false);
+        }
+        let cycle_trace_enabled = self
+            .progress
+            .profile()
+            .as_ref()
+            .is_some_and(|p| p.wal_v8_durability_cycle_trace_enabled());
+        if let Some(local) = self.worker_local.as_mut() {
+            match local.advance_from_coordinator_ring_bounded(
+                &self.state_machine.coordinator,
+                cycle_trace_enabled,
+                self.prepare_overlap_budget,
+            ) {
+                Ok(outcome) => return Ok(outcome.budget_exhausted),
+                Err(error) => {
+                    self.poison_and_wake();
+                    return Err(error);
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn next_durability_deadline(&self) -> Option<Instant> {
@@ -13416,6 +13521,8 @@ impl WalV8LeaderWriter {
                 #[cfg(feature = "bench")]
                 let worker_durability_state_mode = requested.worker_durability_state_mode;
                 #[cfg(feature = "bench")]
+                let prepare_overlap_budget = worker_prepare_overlap_budget_from_environment()?;
+                #[cfg(feature = "bench")]
                 let sync_fdatasync_file =
                     if requested.worker_fsync_mode == WalV8WorkerFsyncMode::SyncFdatasync {
                         Some(
@@ -13478,7 +13585,8 @@ impl WalV8LeaderWriter {
                         #[cfg(feature = "bench")]
                         let handler = handler
                             .with_worker_durability_state_mode(worker_durability_state_mode)
-                            .with_sync_fdatasync_file(sync_fdatasync_file);
+                            .with_sync_fdatasync_file(sync_fdatasync_file)
+                            .with_prepare_overlap_budget(prepare_overlap_budget);
                         #[cfg(all(feature = "bench", test))]
                         let handler = handler
                             .with_sync_fdatasync_fail_once(sync_fdatasync_fail_once_for_handler)
@@ -38250,6 +38358,192 @@ mod tests {
             &resumes,
             crate::mem_table::WalV8DurabilityDriverKind::WorkerLocal,
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_prepare_overlap_budget_parses_default_valid_and_rejects_invalid() -> Result<()> {
+        assert_eq!(worker_prepare_overlap_budget_from_value(None)?, 0);
+        assert_eq!(
+            worker_prepare_overlap_budget_from_value(Some(std::ffi::OsStr::new("0")))?,
+            0
+        );
+        assert_eq!(
+            worker_prepare_overlap_budget_from_value(Some(std::ffi::OsStr::new("8")))?,
+            8
+        );
+        assert!(
+            worker_prepare_overlap_budget_from_value(Some(std::ffi::OsStr::new("-1"))).is_err()
+        );
+        assert!(
+            worker_prepare_overlap_budget_from_value(Some(std::ffi::OsStr::new("abc"))).is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_durability_handler_prepares_during_fsync_pending_and_records_backlog() -> Result<()> {
+        let wal_header = header();
+        let physical_header_digest = wal_header.physical_digest()?;
+        let initial_prefix_digest = wal_header.initial_prefix_digest()?;
+        let gen0_frame = crate::wal::v8::codec::encode_generation_zero_frontier(
+            physical_header_digest,
+            initial_prefix_digest,
+        )?;
+        let gen0_digest = crate::wal::v8::codec::frame_record_digest(&gen0_frame)?;
+        let coordinator = WalV8ParallelCoordinator::new(
+            wal_header,
+            WalV8ParallelConfig {
+                next_ticket: 0,
+                next_data_offset: HEADER_LEN_U64 + FRAME_LEN_U64,
+                last_commit_ts: 0,
+                last_recorded_at: None,
+                durable_prefix_digest: initial_prefix_digest,
+                max_inflight_tickets: 16,
+                max_inflight_bytes: 16 * 1024 * 1024,
+                max_file_size: MAX_WAL_FILE_SIZE,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )?;
+        let frontier = Arc::new(Mutex::new(WalV8ParallelFrontier {
+            frontier: WalV8Frontier {
+                generation: 0,
+                ticket_end: 0,
+                durable_end: HEADER_LEN_U64,
+                last_commit_ts: 0,
+                prefix_digest: initial_prefix_digest,
+                previous_frontier_offset: 0,
+                previous_frontier_digest: [0; 32],
+            },
+            offset: HEADER_LEN_U64,
+            digest: gen0_digest,
+            last_sync_latency: None,
+        }));
+        let profile = Arc::new(crate::mem_table::WriteProfile::default());
+        profile.set_wal_v8_durability_cycle_trace(true, 1);
+        let progress = Arc::new(crate::wal::parallel_worker::WalSyncProgress::default());
+        progress.set_profile(Arc::clone(&profile));
+
+        let ticket_resources = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: coordinator.clone(),
+            pending_frontier_offsets: Arc::new(crossbeam_queue::SegQueue::new()),
+            frames_ready: Arc::new(Condvar::new()),
+            extent_preallocator: None,
+            extent_preparation: None,
+            progress,
+            ticket_resources: Arc::clone(&ticket_resources),
+            frontier,
+            has_reservation_owner: false,
+            physical_header_digest,
+            initial_prefix_digest,
+            max_file_size: MAX_WAL_FILE_SIZE,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Off,
+            worker_coordinator_retry_us: 5,
+            worker_critical_path: None,
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        })
+        .with_worker_durability_state_mode(WalV8WorkerDurabilityStateMode::WorkerLocal)
+        .with_prepare_overlap_budget(2);
+
+        let admit_ready = |seq: u64| -> Result<()> {
+            let b = batch(seq);
+            let encoded = PreparedWalV8Batch::<()>::preflight(&b, LIVE_WAL_V5_LIMITS, |_| Ok(()))?
+                .admit(&coordinator)?
+                .encode()?;
+            let digest = encoded.digest_ready()?;
+            let ticket = digest.segment_ticket;
+            let _ = coordinator.publish_digest_and_frames_ready_before_data(digest, false)?;
+            ticket_resources.lock().insert(
+                ticket,
+                WalV8TicketResources {
+                    reservation: None,
+                    guard: Some(encoded.into_durability_guard()),
+                },
+            );
+            Ok(())
+        };
+
+        admit_ready(1)?;
+        handler.on_data_group_finished(&GroupWriteResult {
+            group_id: 0,
+            tickets: 0..1,
+            write_count: 1,
+            write_bytes: 4096,
+            error: None,
+        })?;
+        let op = handler.poll_durability(Instant::now())?;
+        let frontier_token = match op {
+            DurabilityNextOp::EnqueueFrontierWrite { token, .. } => token,
+            _ => anyhow::bail!("expected EnqueueFrontierWrite"),
+        };
+        let op2 = handler.on_durability_terminal(DurabilityTerminal::Completed(
+            CompletedDurabilityOp {
+                kind: DurabilitySqeKind::FrontierWrite,
+                token: frontier_token,
+                result: 4096,
+                write_len: 4096,
+                buffer: None,
+            },
+        ))?;
+        let fsync_token = match op2 {
+            DurabilityNextOp::EnqueueFsync { token } => token,
+            _ => anyhow::bail!("expected EnqueueFsync"),
+        };
+        assert!(matches!(
+            handler.state_machine.phase,
+            DurabilityPhase::FsyncPending { .. }
+        ));
+
+        // While FsyncPending is active, admit & complete tickets 1..3 and run bounded prepare.
+        admit_ready(2)?;
+        admit_ready(3)?;
+        handler.on_data_group_finished(&GroupWriteResult {
+            group_id: 1,
+            tickets: 1..3,
+            write_count: 2,
+            write_bytes: 8192,
+            error: None,
+        })?;
+        let more_after_first = handler.poll_prepare_next_cycle()?;
+        assert!(more_after_first);
+        assert!(matches!(
+            handler.state_machine.phase,
+            DurabilityPhase::FsyncPending { .. }
+        ));
+        let more_after_second = handler.poll_prepare_next_cycle()?;
+        assert!(!more_after_second);
+        assert_eq!(
+            handler.worker_local.as_ref().unwrap().folded_ticket_end(),
+            3
+        );
+        assert_eq!(handler.worker_local.as_ref().unwrap().ready_ticket_end(), 3);
+
+        // Complete FSYNC and verify post-CQE-batch backlog accounting.
+        let _ = handler.on_durability_terminal(DurabilityTerminal::Completed(
+            CompletedDurabilityOp {
+                kind: DurabilitySqeKind::Fsync,
+                token: fsync_token,
+                result: 0,
+                write_len: 0,
+                buffer: None,
+            },
+        ))?;
+        handler.on_post_cqe_batch_after_fsync(3);
+        let _ = handler.poll_durability(Instant::now())?;
+        assert_eq!(profile.wal_v8_fsync_cqe_backlog_stats(), (1, 2, 3, 0));
+
+        let check = coordinator.poison_ticket_prefix_if_pending(3);
+        for (_, mut entry) in std::mem::take(&mut *ticket_resources.lock()) {
+            if let Some(mut guard) = entry.guard.take() {
+                guard.disarm_after_durable_prefix_check(&check);
+            }
+        }
+        coordinator.poison();
         Ok(())
     }
 }
