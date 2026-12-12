@@ -7,6 +7,7 @@ struct Slot {
 }
 
 struct Pending {
+    lane: usize,
     id: usize,
     start: Instant,
     write_done: Option<Instant>,
@@ -34,6 +35,8 @@ impl Pending {
         if let Some(write_done) = self.write_done {
             ensure!(result == 0, "bad sync CQE {token}");
             return Ok(Some(Sample {
+                id: self.id,
+                lane: self.lane,
                 start: self.start,
                 write_done,
                 end: now,
@@ -45,6 +48,8 @@ impl Pending {
             Ok(None)
         } else {
             Ok(Some(Sample {
+                id: self.id,
+                lane: self.lane,
                 start: self.start,
                 write_done: now,
                 end: now,
@@ -54,7 +59,7 @@ impl Pending {
 }
 
 // Consume a slot exactly once. A B write retains its slot until the matching
-// sync completes. Only submit those syncs after validating the entire CQ batch.
+// sync completes. A terminal success immediately frees just that lane.
 fn reap(
     slots: &mut [Slot],
     arm: Arm,
@@ -107,7 +112,151 @@ impl Drop for Engine {
     }
 }
 
-pub(super) fn run(file: &File, range: Range, qd: usize, arm: Arm) -> Result<Measurement> {
+// Only the initial fill issues more than one write before observing a CQE.
+// Each subsequent transition returns the next operation for that exact slot.
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Write { lane: usize, id: usize },
+    Sync { token: u64 },
+    None,
+}
+
+struct Window {
+    arm: Arm,
+    range: Range,
+    next: usize,
+    samples: Vec<Sample>,
+    failure: Option<anyhow::Error>,
+}
+
+impl Window {
+    fn new(arm: Arm, range: Range) -> Self {
+        Self {
+            arm,
+            range,
+            next: 0,
+            samples: Vec::with_capacity(range.groups),
+            failure: None,
+        }
+    }
+
+    fn refill(&mut self, lane: usize) -> Action {
+        if self.failure.is_some() || self.next == self.range.groups {
+            return Action::None;
+        }
+        let id = self.next;
+        self.next += 1;
+        Action::Write { lane, id }
+    }
+
+    fn complete(
+        &mut self,
+        slots: &mut [Slot],
+        token: u64,
+        result: i32,
+        now: Instant,
+    ) -> Result<Action> {
+        if self.failure.is_some() {
+            // Drain ownership only. Do not issue syncs or replacements after failure.
+            let slot = slots
+                .iter_mut()
+                .find(|s| s.pending.as_ref().is_some_and(|p| p.token() == token))
+                .context("unexpected drain CQE")?;
+            slot.pending = None;
+            return Ok(Action::None);
+        }
+        match reap(slots, self.arm, token, result, now) {
+            Ok(Some(sample)) => {
+                let lane = sample.lane;
+                self.samples.push(sample);
+                Ok(self.refill(lane))
+            }
+            Ok(None) => Ok(Action::Sync { token: token + 1 }),
+            Err(e) => {
+                self.failure = Some(e);
+                Ok(Action::None)
+            }
+        }
+    }
+}
+
+fn prepare(slot: &mut Slot, lane: usize, id: usize, range: Range) -> Result<u64> {
+    ensure!(slot.pending.is_none(), "reuse of active slot");
+    slot.buffer.prepare(range.offset(id));
+    let pending = Pending {
+        lane,
+        id,
+        start: Instant::now(),
+        write_done: None,
+    };
+    let token = pending.token();
+    slot.pending = Some(pending);
+    Ok(token)
+}
+
+impl Engine {
+    fn issue(
+        &mut self,
+        action: Action,
+        window: &Window,
+        fd: types::Fd,
+        retries: &mut u64,
+    ) -> Result<usize> {
+        let entry = match action {
+            Action::None => return Ok(0),
+            Action::Sync { token } => opcode::Fsync::new(fd)
+                .flags(types::FsyncFlags::DATASYNC)
+                .build()
+                .user_data(token),
+            Action::Write { lane, id } => {
+                let slot = &mut self.slots[lane];
+                let token = prepare(slot, lane, id, window.range)?;
+                opcode::Write::new(fd, slot.buffer.bytes().as_ptr(), window.range.size as u32)
+                    .offset(window.range.offset(id))
+                    .rw_flags(if window.arm == Arm::C {
+                        libc::RWF_DSYNC
+                    } else {
+                        0
+                    })
+                    .build()
+                    .user_data(token)
+            }
+        };
+        enqueue(&mut self.ring, entry)?;
+        // One SQE per transition. No staged tail may survive into a CQ wait.
+        loop {
+            match self.ring.submit() {
+                Ok(1) => return Ok(1),
+                Ok(n) => anyhow::bail!("expected one submitted SQE, got {n}"),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => *retries += 1,
+                Err(e) => return Err(e).context("submit SQE"),
+            }
+        }
+    }
+
+    fn observe(&mut self, retries: &mut u64) -> Result<(u64, i32, Instant)> {
+        let timeout = types::Timespec::new().sec(30);
+        let args = types::SubmitArgs::new().timespec(&timeout);
+        loop {
+            if let Some(e) = self.ring.completion().next() {
+                return Ok((e.user_data(), e.result(), Instant::now()));
+            }
+            match self.ring.submitter().submit_with_args(1, &args) {
+                Ok(_) => (),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => *retries += 1,
+                Err(e) => return Err(e).context("wait for CQE"),
+            }
+        }
+    }
+}
+
+pub(super) fn run(
+    file: &File,
+    range: Range,
+    qd: usize,
+    arm: Arm,
+    devices: &[String],
+) -> Result<Measurement> {
     let mut engine = Engine {
         ring: IoUring::new(32).context("create io_uring")?,
         slots: (0..qd)
@@ -118,123 +267,36 @@ pub(super) fn run(file: &File, range: Range, qd: usize, arm: Arm) -> Result<Meas
             .collect(),
     };
     let fd = types::Fd(file.as_raw_fd());
-    let mut samples = Vec::with_capacity(range.groups);
-    let mut next = 0;
+    let mut window = Window::new(arm, range);
     let mut submitted = 0;
-    let mut peak = 0;
     let mut retries = 0;
-    let mut batch = Vec::with_capacity(qd);
-    let mut failure = None;
-    let before = Cpu::read()?;
-    while samples.len() < range.groups {
-        if failure.is_none() {
-            for slot in &mut engine.slots {
-                if slot.pending.is_some() || next == range.groups {
-                    continue;
-                }
-                let offset = range.offset(next);
-                slot.buffer.prepare(offset);
-                let write = opcode::Write::new(fd, slot.buffer.bytes().as_ptr(), range.size as u32)
-                    .offset(offset)
-                    .rw_flags(if arm == Arm::C {
-                        libc::RWF_DSYNC as types::RwFlags
-                    } else {
-                        0
-                    })
-                    .build();
-                let pending = Pending {
-                    id: next,
-                    start: Instant::now(),
-                    write_done: None,
-                };
-                let token = pending.token();
-                slot.pending = Some(pending);
-                enqueue(&mut engine.ring, write.user_data(token))?;
-                next += 1;
-            }
-        }
-        // Only the prefix accepted by the kernel contributes to submitted depth.
-        // Remaining SQEs stay in the SQ for the next submit.
-        while !engine.ring.submission().is_empty() {
-            match engine.ring.submit() {
-                Ok(0) => anyhow::bail!("no SQ progress"),
-                Ok(n) => {
-                    submitted += n;
-                    peak = peak.max(submitted);
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => retries += 1,
-                Err(e) => return Err(e).context("submit SQEs"),
-            }
-        }
-        if submitted == 0 {
-            break;
-        }
-        batch.clear();
-        let timeout = types::Timespec::new().sec(30);
-        let args = types::SubmitArgs::new().timespec(&timeout);
-        while batch.is_empty() {
-            batch.extend(
-                engine
-                    .ring
-                    .completion()
-                    .map(|e| (e.user_data(), e.result(), Instant::now())),
-            );
-            if batch.is_empty() {
-                match engine.ring.submitter().submit_with_args(1, &args) {
-                    Ok(_) => (),
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => retries += 1,
-                    Err(e) => return Err(e).context("wait for CQE"),
-                }
-            }
-        }
-        ensure!(batch.len() <= submitted, "extra CQE");
-        submitted -= batch.len();
-        for &(token, result, now) in &batch {
-            match reap(&mut engine.slots, arm, token, result, now) {
-                Ok(Some(sample)) => samples.push(sample),
-                Ok(None) => (),
-                Err(e) => {
-                    failure.get_or_insert(e);
-                }
-            }
-        }
-        if failure.is_some() {
-            // Successful B writes in this batch have no sync in the kernel.
-            // Drop just these reservations and keep draining older submissions.
-            for slot in &mut engine.slots {
-                if slot.pending.as_ref().is_some_and(|p| {
-                    batch
-                        .iter()
-                        .any(|&(t, _, _)| t % 2 == 0 && t + 1 == p.token())
-                }) {
-                    slot.pending = None;
-                }
-            }
-        } else if arm == Arm::B {
-            for &(token, _, _) in &batch {
-                if token % 2 == 0 {
-                    let sync = opcode::Fsync::new(fd)
-                        .flags(types::FsyncFlags::DATASYNC)
-                        .build()
-                        .user_data(token + 1);
-                    enqueue(&mut engine.ring, sync)?;
-                }
-            }
-        }
+    let before = Counters::read(devices)?;
+    for lane in 0..qd {
+        let action = window.refill(lane);
+        submitted += engine.issue(action, &window, fd, &mut retries)?;
     }
-    if let Some(e) = failure {
+    let peak = submitted;
+    while submitted > 0 {
+        let (token, result, now) = engine.observe(&mut retries)?;
+        submitted -= 1;
+        let action = window.complete(&mut engine.slots, token, result, now)?;
+        // Never reap another CQE before submitting the replacement or sync.
+        submitted += engine.issue(action, &window, fd, &mut retries)?;
+    }
+    let after = Counters::read(devices)?;
+    if let Some(e) = window.failure {
         return Err(e);
     }
     ensure!(
-        samples.len() == range.groups
-            && submitted == 0
-            && engine.slots.iter().all(|s| s.pending.is_none()),
-        "incomplete drain"
+        window.samples.len() == range.groups
+            && engine.slots.iter().all(|s| s.pending.is_none())
+            && engine.ring.completion().is_empty(),
+        "incomplete drain or extra CQE"
     );
     Ok(Measurement {
-        samples,
+        samples: window.samples,
         before,
-        after: Cpu::read()?,
+        after,
         peak_submitted: Some(peak),
         retries,
     })
@@ -244,11 +306,59 @@ pub(super) fn run(file: &File, range: Range, qd: usize, arm: Arm) -> Result<Meas
 mod tests {
     use super::*;
     #[test]
+    fn ticket_three_refills_before_one_and_two() -> Result<()> {
+        for arm in [Arm::B, Arm::C] {
+            let range = Range {
+                base: 0,
+                groups: 19,
+                size: 4096,
+            };
+            let mut window = Window::new(arm, range);
+            let mut slots: Vec<_> = (0..16)
+                .map(|_| Slot {
+                    buffer: Buffer::new(range.size),
+                    pending: None,
+                })
+                .collect();
+            for (lane, slot) in slots.iter_mut().enumerate() {
+                assert_eq!(window.refill(lane), Action::Write { lane, id: lane });
+                prepare(slot, lane, lane, range)?;
+            }
+            // IDs are zero-based. Reuse lane 2 twice with both predecessors stalled.
+            for (id, next) in [(2, 16), (16, 17)] {
+                let mut action = window.complete(&mut slots, id * 2, 4096, Instant::now())?;
+                if arm == Arm::B {
+                    assert_eq!(action, Action::Sync { token: id * 2 + 1 });
+                    assert_eq!(window.next, next);
+                    action = window.complete(&mut slots, id * 2 + 1, 0, Instant::now())?;
+                }
+                assert_eq!(action, Action::Write { lane: 2, id: next });
+                prepare(&mut slots[2], 2, next, range)?;
+                assert_eq!(slots[0].pending.as_ref().unwrap().token(), 0);
+                assert_eq!(slots[1].pending.as_ref().unwrap().token(), 2);
+                assert!(slots.iter().all(|s| s.pending.is_some()));
+            }
+            assert_eq!(
+                window.complete(&mut slots, 0, -libc::EIO, Instant::now())?,
+                Action::None
+            );
+            assert!(window.failure.is_some());
+            assert_eq!(
+                window.complete(&mut slots, 2, 4096, Instant::now())?,
+                Action::None
+            );
+            assert_eq!(window.next, 18);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn out_of_order_and_duplicate_cqes() -> Result<()> {
         let now = Instant::now();
         let mut slots = [0, 1].map(|id| Slot {
             buffer: Buffer::new(4096),
             pending: Some(Pending {
+                lane: id,
                 id,
                 start: now,
                 write_done: None,
@@ -267,6 +377,7 @@ mod tests {
     fn primitive_boundaries_and_stale_tokens() -> Result<()> {
         let now = Instant::now();
         let mut p = Pending {
+            lane: 0,
             id: 3,
             start: now,
             write_done: None,

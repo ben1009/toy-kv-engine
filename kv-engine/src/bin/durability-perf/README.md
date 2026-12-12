@@ -48,3 +48,35 @@ affinity, filesystem, kernel, device metadata and exit status with the output.
   cannot rule out internal filesystem fallback or establish power-loss safety.
   Obtain io-wq and JBD2 CPU attribution, block events and actual hardware depth
   in separate diagnostic passes before applying the RFC gates.
+
+## Sliding window diagnostics
+
+B and C submit one SQE at a time on the same loop. After the initial fill,
+each observed CQE triggers its sync or replacement submission before the next
+CQE is consumed. A B write keeps its slot until sync succeeds. Any terminal
+success can release its own buffer immediately. An error stops refill.
+
+The benchmark reconstructs metrics.window after timing from ticket IDs,
+worker or slot IDs and timestamps. Ratios range from zero to one.
+
+- completion_distance counts lower ticket IDs still incomplete at observed
+  durable completion. ooo_completion_ratio counts the fraction with positive
+  distance. A assigns IDs before payload preparation, so worker scheduling
+  can also reorder tickets. Ties follow CQ consumption order for B and C.
+- mean_group_depth in metrics is achieved group QD. qd_full_ns and
+  qd_full_ratio measure time at configured group QD including ramp and drain
+  in the denominator.
+- completion_to_refill_ns spans terminal completion observation to next issue
+  on that slot, including buffer preparation. It excludes slots without reuse.
+  An empty distribution reports count zero.
+- fifo_hol_wait_ns models how long each completed group would have waited
+  for all earlier tickets under FIFO retirement. The benchmark imposes no
+  such wait. In-order completions contribute zeros.
+
+Pass --device nvme0n1 for a whole device or repeat for distinct physical
+members of a stripe. Avoid counting both a logical device and its members.
+Without this option device_write_qd_estimate is null. Each member reports
+the delta of [Linux block statistics field 8](https://docs.kernel.org/admin-guide/iostats.html)
+divided by elapsed milliseconds around the measured loop. The sum estimates
+block-layer write depth. Counter resolution, boundary requests and unrelated
+traffic affect it. Confirm NVMe execution and flush behavior with traces.

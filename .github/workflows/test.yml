@@ -37,6 +37,8 @@ jobs:
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: nextest@0.9.145
+      - name: durability-perf deterministic unit tests
+        run: cargo nextest run --locked --package kv-engine --all-features --bin durability-perf
       - name: cargo nextest --locked (unit)
         run: cargo nextest run --locked --workspace --all-features --lib -E 'not test(/integration/)'
       - name: compaction setsum verifier smoke

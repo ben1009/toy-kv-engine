@@ -19,7 +19,7 @@ mod direct;
 mod metrics;
 mod ring;
 use direct::Buffer;
-use metrics::{Cpu, Sample};
+use metrics::{Counters, Sample};
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 enum Arm {
@@ -49,6 +49,9 @@ struct Args {
     /// Leave the measured range preallocated but unwritten before timing.
     #[arg(long)]
     unwritten: bool,
+    /// Whole block device basename for write depth estimation. Repeat for striped members.
+    #[arg(long = "device")]
+    devices: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -88,7 +91,7 @@ fn layout(args: &Args) -> Result<(Range, Range)> {
     Ok((warm, measured))
 }
 
-fn blocking(file: &File, range: Range, qd: usize) -> Result<Measurement> {
+fn blocking(file: &File, range: Range, qd: usize, devices: &[String]) -> Result<Measurement> {
     let next = AtomicUsize::new(0);
     // Closing a channel broadcasts even on early exit or thread creation
     // failure. No worker can strand peers at a fixed-size barrier.
@@ -97,7 +100,7 @@ fn blocking(file: &File, range: Range, qd: usize) -> Result<Measurement> {
         let (ready, all_ready) = crossbeam_channel::bounded::<()>(0);
         let (done, all_done) = crossbeam_channel::bounded::<()>(0);
         let mut handles = Vec::new();
-        for _ in 0..qd {
+        for lane in 0..qd {
             let ready = ready.clone();
             let go = go.clone();
             let done = done.clone();
@@ -121,6 +124,8 @@ fn blocking(file: &File, range: Range, qd: usize) -> Result<Measurement> {
                         let write_done = Instant::now();
                         file.sync_data()?;
                         samples.push(Sample {
+                            lane,
+                            id,
                             start,
                             write_done,
                             end: Instant::now(),
@@ -138,13 +143,13 @@ fn blocking(file: &File, range: Range, qd: usize) -> Result<Measurement> {
         drop(ready);
         drop(done);
         let _ = all_ready.recv();
-        let before = Cpu::read();
+        let before = Counters::read(devices);
         if before.is_err() {
             next.store(range.groups, Ordering::Relaxed);
         }
         drop(start);
         let _ = all_done.recv();
-        let after = Cpu::read()?;
+        let after = Counters::read(devices)?;
         let mut samples = Vec::with_capacity(range.groups);
         for h in handles {
             samples.extend(h.join().map_err(|_| anyhow::anyhow!("worker panic"))??);
@@ -161,8 +166,8 @@ fn blocking(file: &File, range: Range, qd: usize) -> Result<Measurement> {
 
 struct Measurement {
     samples: Vec<Sample>,
-    before: Cpu,
-    after: Cpu,
+    before: Counters,
+    after: Counters,
     peak_submitted: Option<usize>,
     retries: u64,
 }
@@ -192,15 +197,15 @@ fn execute(args: &Args) -> Result<Value> {
     }
     file.sync_all()?;
     let run = |range| match args.arm {
-        Arm::A => blocking(&file, range, args.qd),
-        arm => ring::run(&file, range, args.qd, arm),
+        Arm::A => blocking(&file, range, args.qd, &args.devices),
+        arm => ring::run(&file, range, args.qd, arm, &args.devices),
     };
     run(warm).context("primitive probe and warm-up")?;
     direct::verify(&file, warm)?;
     direct::check_extents(&file, measured, args.unwritten)?;
     let measurement = run(measured).context("measured I/O")?;
     direct::verify(&file, measured)?;
-    let stats = metrics::summarize(measurement, measured, args.arm)?;
+    let stats = metrics::summarize(measurement, measured, args.arm, args.qd)?;
     Ok(
         json!({"arm":format!("{:?}",args.arm),"qd":args.qd,"group_bytes":measured.size,
         "unwritten":args.unwritten,"warmup_bytes":measured.base,"alignment":alignment,
