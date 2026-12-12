@@ -53,6 +53,8 @@ pub(crate) struct WorkerLocalDurabilityState {
     segment_incarnation: [u8; 16],
     durable_ticket_end: u64,
     durable_prefix_digest: WalV8Digest,
+    reserved_ticket_end: u64,
+    reserved_frontier_floor: u64,
     folded_ticket_end: u64,
     folded_prefix_digest: WalV8Digest,
     folded_digests: VecDeque<WalV8Digest>,
@@ -84,6 +86,8 @@ impl WorkerLocalDurabilityState {
             segment_incarnation,
             durable_ticket_end,
             durable_prefix_digest,
+            reserved_ticket_end: durable_ticket_end,
+            reserved_frontier_floor: durable_ticket_end,
             folded_ticket_end: durable_ticket_end,
             folded_prefix_digest: durable_prefix_digest,
             folded_digests: VecDeque::with_capacity(capacity),
@@ -109,6 +113,16 @@ impl WorkerLocalDurabilityState {
 
     pub(crate) fn durable_prefix_digest(&self) -> WalV8Digest {
         self.durable_prefix_digest
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_ticket_end(&self) -> u64 {
+        self.reserved_ticket_end
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_frontier_floor(&self) -> u64 {
+        self.reserved_frontier_floor
     }
 
     pub(crate) fn folded_ticket_end(&self) -> u64 {
@@ -491,9 +505,42 @@ impl WorkerLocalDurabilityState {
 
     /// Return `validated_ready_prefix()` only when it covers `last_frontier_ticket_end`,
     /// preserving the physical boundary floor lock-free (RFC 034 U4.1b).
+    #[allow(dead_code)]
     pub(crate) fn eligible_ready_prefix(&self) -> Option<ValidatedReadyPrefix> {
         self.validated_ready_prefix()
             .filter(|prefix| prefix.ticket_end >= self.last_frontier_ticket_end)
+    }
+
+    /// Return an immutable `ValidatedReadyPrefix` covering the unreserved ready
+    /// interval `[reserved_ticket_end, ready_ticket_end)` only when
+    /// `ticket_end >= reserved_frontier_floor` (RFC 036 U3c).
+    #[allow(dead_code)]
+    pub(crate) fn eligible_unreserved_prefix(&self) -> Option<ValidatedReadyPrefix> {
+        self.validated_ready_interval(self.reserved_ticket_end, self.ready_ticket_end)
+            .filter(|prefix| prefix.ticket_end >= self.reserved_frontier_floor)
+    }
+
+    /// Record a sequential `FRONTIER` reservation for `[ticket_start, ticket_end)`
+    /// without retiring ticket resources or advancing `durable_ticket_end`.
+    #[allow(dead_code)]
+    pub(crate) fn on_frontier_reserved(
+        &mut self,
+        ticket_start: u64,
+        ticket_end: u64,
+        preceding_ticket_end: u64,
+    ) -> Result<()> {
+        ensure!(!self.poisoned, "worker-local durability state is poisoned");
+        ensure!(
+            ticket_start == self.reserved_ticket_end
+                && ticket_end > self.reserved_ticket_end
+                && ticket_end <= self.ready_ticket_end
+                && ticket_end >= self.reserved_frontier_floor
+                && preceding_ticket_end >= ticket_end,
+            "worker-local FRONTIER reservation range is out of bounds"
+        );
+        self.reserved_ticket_end = ticket_end;
+        self.reserved_frontier_floor = self.reserved_frontier_floor.max(preceding_ticket_end);
+        Ok(())
     }
 
     /// Return an immutable `ValidatedReadyPrefix` for an exact boundary
@@ -502,22 +549,37 @@ impl WorkerLocalDurabilityState {
         &self,
         ticket_end: u64,
     ) -> Option<ValidatedReadyPrefix> {
+        self.validated_ready_interval(self.durable_ticket_end, ticket_end)
+    }
+
+    /// Return an immutable `ValidatedReadyPrefix` covering `[ticket_start, ticket_end)`
+    /// within `[durable_ticket_end, ready_ticket_end]`.
+    pub(crate) fn validated_ready_interval(
+        &self,
+        ticket_start: u64,
+        ticket_end: u64,
+    ) -> Option<ValidatedReadyPrefix> {
         if self.poisoned
-            || ticket_end <= self.durable_ticket_end
+            || ticket_start < self.durable_ticket_end
+            || ticket_start >= ticket_end
             || ticket_end > self.ready_ticket_end
         {
             return None;
         }
-        let count = usize::try_from(ticket_end - self.durable_ticket_end).ok()?;
-        if count == 0 || count > self.folded_digests.len() || count > self.ready_tickets.len() {
+        let end_offset = usize::try_from(ticket_end - self.durable_ticket_end).ok()?;
+        let start_offset = usize::try_from(ticket_start - self.durable_ticket_end).ok()?;
+        if end_offset == 0
+            || end_offset > self.folded_digests.len()
+            || end_offset > self.ready_tickets.len()
+        {
             return None;
         }
-        let prefix_digest = *self.folded_digests.get(count - 1)?;
-        if ticket_end == self.ready_ticket_end {
+        let prefix_digest = *self.folded_digests.get(end_offset - 1)?;
+        if ticket_start == self.durable_ticket_end && ticket_end == self.ready_ticket_end {
             let (tail_assignment, tail_frame_buffer_bytes) = self.ready_tail?;
             return Some(ValidatedReadyPrefix {
                 segment_incarnation: self.segment_incarnation,
-                ticket_start: self.durable_ticket_end,
+                ticket_start,
                 ticket_end,
                 prefix_digest,
                 tail_assignment,
@@ -531,17 +593,22 @@ impl WorkerLocalDurabilityState {
         let mut reserved_bytes = 0_u64;
         let mut data_bytes = 0_u64;
         let mut batch_ticket_count = 0_usize;
-        for entry in self.ready_tickets.iter().take(count) {
+        for entry in self
+            .ready_tickets
+            .iter()
+            .skip(start_offset)
+            .take(end_offset - start_offset)
+        {
             reserved_bytes = reserved_bytes.saturating_add(entry.reserved_bytes);
             data_bytes = data_bytes.saturating_add(entry.frame_buffer_bytes as u64);
             if entry.is_batch {
                 batch_ticket_count += 1;
             }
         }
-        let tail = self.ready_tickets.get(count - 1)?;
+        let tail = self.ready_tickets.get(end_offset - 1)?;
         Some(ValidatedReadyPrefix {
             segment_incarnation: self.segment_incarnation,
-            ticket_start: self.durable_ticket_end,
+            ticket_start,
             ticket_end,
             prefix_digest,
             tail_assignment: tail.assignment,
@@ -623,6 +690,10 @@ impl WorkerLocalDurabilityState {
 
         self.durable_ticket_end = new_durable_ticket_end;
         self.durable_prefix_digest = expected_prefix_digest;
+        self.reserved_ticket_end = self.reserved_ticket_end.max(new_durable_ticket_end);
+        self.reserved_frontier_floor = self
+            .reserved_frontier_floor
+            .max(self.last_frontier_ticket_end);
         if self.ready_ticket_end == self.durable_ticket_end {
             self.ready_tail = None;
         }
@@ -1383,6 +1454,103 @@ mod tests {
         coord.poison();
         local.poison();
         drop(guards);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_local_interval_accounting_separates_reserved_intervals_and_retires_in_order()
+    -> Result<()> {
+        let header = test_header(1, 0x44);
+        let coord = coordinator_cursor(16, 0, header)?;
+        coord.set_max_pending_frontiers_for_test(2);
+        let mut local = WorkerLocalDurabilityState::new(
+            header.incarnation,
+            coord.durable_ticket_end(),
+            coord.durable_prefix_digest(),
+            16,
+        );
+        let mut guards = Vec::new();
+        for ts in 1..=4 {
+            let encoded =
+                admit_and_encode_with_class(&test_batch(ts), &coord, WalV8WriteClass::Batch)?;
+            let digest = encoded.digest_ready()?;
+            coord.publish_digest_and_frames_ready_before_data(digest, false)?;
+            guards.push(encoded);
+        }
+
+        // Complete tickets 0..2 first.
+        local.on_data_group_completed(&coord, 0..2)?;
+        local.advance_from_coordinator_ring(&coord)?;
+        let p0 = local
+            .eligible_unreserved_prefix()
+            .expect("0..2 ready and unreserved");
+        assert_eq!(p0.ticket_start, 0);
+        assert_eq!(p0.ticket_end, 2);
+        assert_eq!(p0.batch_ticket_count, 2);
+
+        let r0 = coord
+            .try_reserve_frontier_with_validated_prefix(p0, |_| Ok(()))?
+            .expect("reserve 0..2");
+        assert_eq!(r0.preceding_ticket_end, 4);
+        local.on_frontier_reserved(p0.ticket_start, p0.ticket_end, r0.preceding_ticket_end)?;
+        assert_eq!(local.durable_ticket_end(), 0);
+        assert_eq!(local.reserved_ticket_end(), 2);
+        assert_eq!(local.reserved_frontier_floor(), 4);
+
+        // Complete ticket 2 only: reserved_frontier_floor == 4 must block Cycle 1!
+        local.on_data_group_completed(&coord, 2..3)?;
+        local.advance_from_coordinator_ring(&coord)?;
+        assert!(local.eligible_unreserved_prefix().is_none());
+
+        // Complete ticket 3: now [2, 4) covers reserved_frontier_floor == 4.
+        local.on_data_group_completed(&coord, 3..4)?;
+        local.advance_from_coordinator_ring(&coord)?;
+        let p1 = local
+            .eligible_unreserved_prefix()
+            .expect("2..4 covers floor 4");
+        assert_eq!(p1.ticket_start, 2);
+        assert_eq!(p1.ticket_end, 4);
+        assert_eq!(p1.batch_ticket_count, 2);
+        assert_eq!(
+            p1.data_bytes,
+            u64::try_from(guards[2].frame_buffer_bytes() + guards[3].frame_buffer_bytes())?
+        );
+        assert!(p1.reserved_bytes >= p1.data_bytes);
+        assert_eq!(
+            p1.prefix_digest,
+            coord.prefix_digest_at(4).unwrap_or(p1.prefix_digest)
+        );
+
+        let r1 = coord
+            .try_reserve_frontier_with_validated_prefix(p1, |_| Ok(()))?
+            .expect("reserve 2..4");
+        local.on_frontier_reserved(p1.ticket_start, p1.ticket_end, r1.preceding_ticket_end)?;
+        assert_eq!(local.reserved_ticket_end(), 4);
+
+        // Retire Cycle 0 ([0, 2)): Cycle 1 ([2, 4)) must remain intact.
+        coord.publish_durable_frontier_with_validated_prefix(r0, p0)?;
+        local.on_durable_published_with_frontier_floor(
+            p0.ticket_end,
+            r0.preceding_ticket_end,
+            p0.prefix_digest,
+        )?;
+        assert_eq!(local.durable_ticket_end(), 2);
+        assert_eq!(local.reserved_ticket_end(), 4);
+        assert!(local.eligible_unreserved_prefix().is_none());
+
+        // Retire Cycle 1 ([2, 4)).
+        coord.publish_durable_frontier_with_validated_prefix(r1, p1)?;
+        local.on_durable_published_with_frontier_floor(
+            p1.ticket_end,
+            r1.preceding_ticket_end,
+            p1.prefix_digest,
+        )?;
+        assert_eq!(local.durable_ticket_end(), 4);
+        assert_eq!(local.reserved_ticket_end(), 4);
+
+        for guard in &mut guards {
+            guard.disarm_after_durable();
+        }
         Ok(())
     }
 }

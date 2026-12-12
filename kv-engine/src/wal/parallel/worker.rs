@@ -1672,6 +1672,8 @@ impl Drop for WorkerCompletionExitGuard {
     }
 }
 
+const MAX_INFLIGHT_DURABILITY_OPS: usize = 2;
+
 /// Single-owner submission and completion state used by the dedicated writer.
 ///
 /// The ring thread is the only code that mutates this state. Each request maps
@@ -1681,7 +1683,8 @@ pub(crate) struct WorkerCore<B: WorkerBuffer> {
     groups: HashMap<GroupId, GroupState>,
     group_order: VecDeque<GroupId>,
     writes: HashMap<RequestId, OwnedWrite<B>>,
-    durability_op: Option<OwnedDurabilityOp<B>>,
+    durability_ops: [Option<OwnedDurabilityOp<B>>; MAX_INFLIGHT_DURABILITY_OPS],
+    max_active_durability_ops: usize,
     allow_out_of_order_groups: bool,
     next_ticket: Option<u64>,
     next_file_offset: Option<u64>,
@@ -1705,7 +1708,8 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             groups: HashMap::new(),
             group_order: VecDeque::new(),
             writes: HashMap::new(),
-            durability_op: None,
+            durability_ops: std::array::from_fn(|_| None),
+            max_active_durability_ops: 1,
             allow_out_of_order_groups,
             next_ticket: None,
             next_file_offset: None,
@@ -1988,6 +1992,58 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             .collect())
     }
 
+    fn active_durability_op_count(&self) -> usize {
+        self.durability_ops.iter().filter(|op| op.is_some()).count()
+    }
+
+    fn insert_durability_op(&mut self, op: OwnedDurabilityOp<B>) -> Result<(), WorkerError> {
+        if self.active_durability_op_count() >= self.max_active_durability_ops {
+            return Err(WorkerError::DurabilityOpAlreadyActive);
+        }
+        if self
+            .durability_ops
+            .iter()
+            .flatten()
+            .any(|existing| existing.kind == op.kind && existing.token == op.token)
+        {
+            return Err(WorkerError::InvalidSqeTag);
+        }
+        let slot = self
+            .durability_ops
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(WorkerError::DurabilityOpAlreadyActive)?;
+        *slot = Some(op);
+        Ok(())
+    }
+
+    fn find_durability_op_mut(
+        &mut self,
+        kind: WorkerSqeKind,
+        token: u64,
+    ) -> Option<&mut OwnedDurabilityOp<B>> {
+        self.durability_ops
+            .iter_mut()
+            .flatten()
+            .find(|op| op.kind == kind && op.token == token)
+    }
+
+    fn take_durability_op(
+        &mut self,
+        kind: WorkerSqeKind,
+        token: u64,
+    ) -> Option<OwnedDurabilityOp<B>> {
+        for slot in &mut self.durability_ops {
+            if slot
+                .as_ref()
+                .is_some_and(|op| op.kind == kind && op.token == token)
+            {
+                return slot.take();
+            }
+        }
+        None
+    }
+
     /// Enqueue a FRONTIER write for the current durability cycle.
     ///
     /// Precondition: the caller must only enqueue a `FrontierWrite` after all
@@ -2002,9 +2058,6 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         file_offset: u64,
         buffer: B,
     ) -> Result<(), WorkerError> {
-        if self.durability_op.is_some() {
-            return Err(WorkerError::DurabilityOpAlreadyActive);
-        }
         if token > SQE_TOKEN_MASK {
             return Err(WorkerError::InvalidSqeTag);
         }
@@ -2015,14 +2068,14 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         {
             return Err(WorkerError::InvalidWriteRange);
         }
-        self.durability_op = Some(OwnedDurabilityOp {
+        self.insert_durability_op(OwnedDurabilityOp {
             kind: WorkerSqeKind::FrontierWrite,
             token,
             buffer: Some(buffer),
             file_offset,
             write_len,
             state: WriteState::Ready,
-        });
+        })?;
         self.assert_invariants();
         Ok(())
     }
@@ -2036,20 +2089,17 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     /// DATA or FRONTIER writes.
     #[allow(dead_code)]
     pub(crate) fn enqueue_durability_fsync(&mut self, token: u64) -> Result<(), WorkerError> {
-        if self.durability_op.is_some() {
-            return Err(WorkerError::DurabilityOpAlreadyActive);
-        }
         if token > SQE_TOKEN_MASK {
             return Err(WorkerError::InvalidSqeTag);
         }
-        self.durability_op = Some(OwnedDurabilityOp {
+        self.insert_durability_op(OwnedDurabilityOp {
             kind: WorkerSqeKind::Fsync,
             token,
             buffer: None,
             file_offset: 0,
             write_len: 0,
             state: WriteState::Ready,
-        });
+        })?;
         self.assert_invariants();
         Ok(())
     }
@@ -2089,22 +2139,25 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         if limit == 0 {
             return Ok(());
         }
-        if let Some(op) = self.durability_op.as_mut()
-            && op.state == WriteState::Ready
-        {
-            let buffer_ptr = op
-                .buffer
-                .as_ref()
-                .map_or(std::ptr::null(), |buffer| buffer.as_ptr());
-            op.state = WriteState::Staged;
-            self.staged_sqes += 1;
-            staged.push(StagedSqe::Durability(DurabilitySqeSubmission {
-                kind: op.kind,
-                token: op.token,
-                buffer_ptr,
-                file_offset: op.file_offset,
-                write_len: op.write_len,
-            }));
+        for op in self.durability_ops.iter_mut().flatten() {
+            if staged.len() >= limit {
+                break;
+            }
+            if op.state == WriteState::Ready {
+                let buffer_ptr = op
+                    .buffer
+                    .as_ref()
+                    .map_or(std::ptr::null(), |buffer| buffer.as_ptr());
+                op.state = WriteState::Staged;
+                self.staged_sqes += 1;
+                staged.push(StagedSqe::Durability(DurabilitySqeSubmission {
+                    kind: op.kind,
+                    token: op.token,
+                    buffer_ptr,
+                    file_offset: op.file_offset,
+                    write_len: op.write_len,
+                }));
+            }
         }
         let remaining = limit.saturating_sub(staged.len());
         if remaining > 0 {
@@ -2126,12 +2179,8 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             WorkerSqeKind::Data => self.mark_submitted(RequestId(tag.token)),
             WorkerSqeKind::FrontierWrite | WorkerSqeKind::Fsync => {
                 let op = self
-                    .durability_op
-                    .as_mut()
+                    .find_durability_op_mut(tag.kind, tag.token)
                     .ok_or(WorkerError::UnknownDurabilityOp)?;
-                if op.kind != tag.kind || op.token != tag.token {
-                    return Err(WorkerError::UnknownDurabilityOp);
-                }
                 if op.state != WriteState::Staged {
                     return Err(WorkerError::RequestNotStaged);
                 }
@@ -2149,18 +2198,21 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         tag: WorkerSqeTag,
         result: i32,
     ) -> Result<CompletedDurabilityOp<B>, WorkerError> {
-        let Some(op) = self.durability_op.as_ref() else {
-            return Err(WorkerError::UnknownDurabilityOp);
-        };
-        if op.kind != tag.kind || op.token != tag.token {
-            return Err(WorkerError::UnknownDurabilityOp);
-        }
-        if !matches!(op.state, WriteState::Submitted | WriteState::Ambiguous) {
-            return Err(WorkerError::RequestNotOutstanding);
+        {
+            let Some(op) = self
+                .durability_ops
+                .iter()
+                .flatten()
+                .find(|op| op.kind == tag.kind && op.token == tag.token)
+            else {
+                return Err(WorkerError::UnknownDurabilityOp);
+            };
+            if !matches!(op.state, WriteState::Submitted | WriteState::Ambiguous) {
+                return Err(WorkerError::RequestNotOutstanding);
+            }
         }
         let mut op = self
-            .durability_op
-            .take()
+            .take_durability_op(tag.kind, tag.token)
             .expect("validated durability op exists");
         self.outstanding_sqes -= 1;
         op.state = WriteState::Completed;
@@ -2218,12 +2270,8 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 WorkerSqeKind::Data => data_requests.push(RequestId(tag.token)),
                 WorkerSqeKind::FrontierWrite | WorkerSqeKind::Fsync => {
                     let op = self
-                        .durability_op
-                        .as_mut()
+                        .find_durability_op_mut(tag.kind, tag.token)
                         .ok_or(WorkerError::UnknownDurabilityOp)?;
-                    if op.kind != tag.kind || op.token != tag.token {
-                        return Err(WorkerError::UnknownDurabilityOp);
-                    }
                     if op.state != WriteState::Staged {
                         return Err(WorkerError::RequestNotStaged);
                     }
@@ -2501,9 +2549,10 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             .values()
             .any(|write| write.state.may_be_kernel_owned())
             || self
-                .durability_op
-                .as_ref()
-                .is_some_and(|op| op.state.may_be_kernel_owned())
+                .durability_ops
+                .iter()
+                .flatten()
+                .any(|op| op.state.may_be_kernel_owned())
         {
             return Err(WorkerError::RequestNotOutstanding);
         }
@@ -2527,20 +2576,22 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 .expect("cancelled writes contribute to group count");
         }
         let mut events = self.finish_completed_groups();
-        if let Some(op) = self.durability_op.take() {
-            debug_assert_eq!(op.state, WriteState::Ready);
-            let kind = match op.kind {
-                WorkerSqeKind::FrontierWrite => DurabilitySqeKind::FrontierWrite,
-                WorkerSqeKind::Fsync => DurabilitySqeKind::Fsync,
-                WorkerSqeKind::Data => unreachable!("durability_op cannot hold Data kind"),
-            };
-            if let Some(buffer) = op.buffer {
-                events.push(WorkerEvent::BufferRetired(buffer));
+        for slot in &mut self.durability_ops {
+            if let Some(op) = slot.take() {
+                debug_assert_eq!(op.state, WriteState::Ready);
+                let kind = match op.kind {
+                    WorkerSqeKind::FrontierWrite => DurabilitySqeKind::FrontierWrite,
+                    WorkerSqeKind::Fsync => DurabilitySqeKind::Fsync,
+                    WorkerSqeKind::Data => unreachable!("durability_ops cannot hold Data kind"),
+                };
+                if let Some(buffer) = op.buffer {
+                    events.push(WorkerEvent::BufferRetired(buffer));
+                }
+                events.push(WorkerEvent::DurabilityCancelled {
+                    kind,
+                    token: op.token,
+                });
             }
-            events.push(WorkerEvent::DurabilityCancelled {
-                kind,
-                token: op.token,
-            });
         }
         self.assert_invariants();
 
@@ -2554,13 +2605,14 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     }
 
     fn has_active_durability_op(&self) -> bool {
-        self.durability_op.is_some()
+        self.durability_ops.iter().any(|op| op.is_some())
     }
 
     fn has_ready_durability_op(&self) -> bool {
-        self.durability_op
-            .as_ref()
-            .is_some_and(|op| op.state == WriteState::Ready)
+        self.durability_ops
+            .iter()
+            .flatten()
+            .any(|op| op.state == WriteState::Ready)
     }
 
     fn group_count(&self) -> usize {
@@ -2591,11 +2643,13 @@ impl<B: WorkerBuffer> WorkerCore<B> {
 
     #[cfg(feature = "bench")]
     fn inflight_data_sqe_count(&self) -> usize {
-        let active_durability_sqe =
-            usize::from(self.durability_op.as_ref().is_some_and(|op| {
-                matches!(op.state, WriteState::Submitted | WriteState::Ambiguous)
-            }));
-        self.outstanding_sqes.saturating_sub(active_durability_sqe)
+        let active_durability_sqes = self
+            .durability_ops
+            .iter()
+            .flatten()
+            .filter(|op| matches!(op.state, WriteState::Submitted | WriteState::Ambiguous))
+            .count();
+        self.outstanding_sqes.saturating_sub(active_durability_sqes)
     }
 
     fn inflight_group_count(&self) -> usize {
@@ -2613,7 +2667,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
 
     pub(crate) fn is_idle(&self) -> bool {
         self.groups.is_empty()
-            && self.durability_op.is_none()
+            && !self.has_active_durability_op()
             && self.staged_sqes == 0
             && self.outstanding_sqes == 0
     }
@@ -2697,6 +2751,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     fn assert_invariants(&self) {
         debug_assert!(self.groups.len() <= MAX_INFLIGHT_GROUPS);
         debug_assert_eq!(self.group_order.len(), self.groups.len());
+        debug_assert!(self.active_durability_op_count() <= self.max_active_durability_ops);
         debug_assert!(self.staged_sqes + self.outstanding_sqes <= MAX_OUTSTANDING_SQES);
         debug_assert!(self.stage_cursor < self.group_order.len().max(1));
 
@@ -2740,12 +2795,13 @@ impl<B: WorkerBuffer> Drop for WorkerCore<B> {
                 std::mem::forget(buffer);
             }
         }
-        if let Some(op) = self.durability_op.as_mut()
-            && op.state.may_be_kernel_owned()
-            && let Some(buffer) = op.buffer.take()
-        {
-            // SAFETY: same kernel-ownership protection for FRONTIER buffers.
-            std::mem::forget(buffer);
+        for op in self.durability_ops.iter_mut().flatten() {
+            if op.state.may_be_kernel_owned()
+                && let Some(buffer) = op.buffer.take()
+            {
+                // SAFETY: same kernel-ownership protection for FRONTIER buffers.
+                std::mem::forget(buffer);
+            }
         }
     }
 }
@@ -9308,6 +9364,62 @@ mod tests {
             error.to_string().contains("test exit"),
             "unexpected worker loop error: {error:#}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn durability_op_table_rejects_token_mismatch_and_drains_cleanly() -> Result<()> {
+        let mut core = WorkerCore::<DirectBuf>::new();
+        let mut buf = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        buf.set_len(DIRECT_IO_ALIGNMENT);
+        core.enqueue_durability_frontier_write(10, 4096, buf)
+            .map_err(|e| anyhow!("enqueue frontier: {e:?}"))?;
+
+        // W=1 enforces at most 1 active durability op.
+        let second_err = core
+            .enqueue_durability_fsync(11)
+            .expect_err("W=1 must reject second active durability op");
+        assert_eq!(second_err, WorkerError::DurabilityOpAlreadyActive);
+
+        // Stage and submit token 10.
+        let staged = core
+            .stage_sqes(4)
+            .map_err(|e| anyhow!("stage_sqes: {e:?}"))?;
+        assert_eq!(staged.len(), 1);
+        core.mark_tag_submitted(WorkerSqeTag::frontier_write(10))
+            .map_err(|e| anyhow!("mark_tag_submitted: {e:?}"))?;
+
+        // Wrong token / wrong kind must be rejected without mutating state.
+        assert_eq!(
+            core.complete_durability_op(WorkerSqeTag::frontier_write(99), 4096)
+                .err(),
+            Some(WorkerError::UnknownDurabilityOp)
+        );
+        assert_eq!(
+            core.complete_durability_op(WorkerSqeTag::fsync(10), 0)
+                .err(),
+            Some(WorkerError::UnknownDurabilityOp)
+        );
+
+        let completed = core
+            .complete_durability_op(WorkerSqeTag::frontier_write(10), 4096)
+            .map_err(|e| anyhow!("complete_durability_op: {e:?}"))?;
+        assert_eq!(completed.kind, super::DurabilitySqeKind::FrontierWrite);
+        assert_eq!(completed.token, 10);
+        assert!(core.is_idle());
+
+        // Enqueue Ready Fsync and close cleanly -> retires with DurabilityCancelled.
+        core.enqueue_durability_fsync(11)
+            .map_err(|e| anyhow!("enqueue fsync: {e:?}"))?;
+        let events = core.close().map_err(|e| anyhow!("close: {e:?}"))?;
+        assert!(matches!(
+            events.as_slice(),
+            [WorkerEvent::DurabilityCancelled {
+                kind: super::DurabilitySqeKind::Fsync,
+                token: 11
+            }]
+        ));
+        assert!(core.is_idle());
         Ok(())
     }
 }
