@@ -135,13 +135,13 @@ To isolate whether the `+5.16%` (`n = 15`) / `+6.85%` (`n = 10`) `Point1` P99 de
 ### Kernel `tracefs` Attribution
 
 - **`io-wq` dispatch invariant**: Every run issued `io_uring_fsync_count = 20,000` with `io_uring_fsync_punted_count = 20,000`. `uring_submit_to_queue_async_work` (p99 `1.0 μs`), `uring_queue_to_ext4_enter` (p99 `3.0 μs`), and `uring_ext4_exit_to_complete` (p99 `1.0 μs`) were identical across all 6 runs.
-- **Tail localized to `ext4_sync_file` / NVMe flush**:
+- **Tail localized to `ext4_sync_file` / block-layer tail**:
   - `uring_ext4_in_req` p99: `r1` `136 → 246 μs`, `r2` `291 → 303 μs`, `r3` `121 → 129 μs` (p50 `1.0 μs`, p95 `2.0 μs` in all runs).
   - `ext4_sync_file` p99: `r1` `153 → 348 μs`, `r2` `337 → 357 μs`, `r3` `131 → 154 μs`.
-  - `nvme_block_rq` p99 (`~42.7k` requests/run): `r1` `148 → 183 μs`, `r2` `193 → 214 μs`, `r3` `181 → 207 μs`.
+  - `nvme_block_rq` p99 across all NVMe block requests (`~42.7k` requests/run, not exclusively flush requests): `r1` `148 → 183 μs`, `r2` `193 → 214 μs`, `r3` `181 → 207 μs`.
 
 ## 5. Conclusions & Gate Waiver
 
 1. **Throughput and CPU/put equivalence confirmed across all 7 workloads**: Paired median throughput deltas stayed between `-0.71%` and `+1.17%` (gate `≥ -2%`), and paired median CPU/put deltas stayed between `-1.05%` and `+0.53%` (gate `≤ +2%`). Across 15 paired reps on `Point1`, throughput is `+0.15%` and CPU/put is `-0.52%`.
-2. **`Point1` P99 gate waiver (`+5.16%` combined `n = 15` vs `≤ +5%` gate)**: `Point8`..`Mixed` all passed `≤ +5%` (`-5.69%` to `+2.39%`). On `Point1`, P50 (`+0.19%`), P95 (`-0.47%`), and combined P99.9 (`+3.95%`) stay within bounds, and the 6-run stage + `tracefs` diagnostic proves zero user-space U3c-1a stage regression (`≤ 0.2 μs` mean, `≤ 1.5 μs` P99). The P99 variance is dominated by the kernel `ext4_sync_file` / NVMe flush cliff between P95 (`5.1 μs`) and P99 (`128–310 μs` in `t5_to_t6`). The `+0.16 pp` overshoot on `Point1` P99 is waived, clearing PR #693 to merge and proceed to RFC 036 U3c-1b (`W = 2`, `Fsync = 1`).
+2. **`Point1` P99 gate waiver (`+5.16%` combined `n = 15` vs `≤ +5%` gate)**: `Point8`..`Mixed` all passed `≤ +5%` (`-5.69%` to `+2.39%`). On `Point1`, P50 (`+0.19%`), P95 (`-0.47%`), and combined P99.9 (`+3.95%`) stay within bounds. In the 6-run stage + `tracefs` diagnostic, no material user-space stage regression was observed (`≤ 0.2 μs` mean, `≤ 1.5 μs` P99); the dominant measured tail-latency difference occurs within `ext4_sync_file` between P95 (`5.1 μs`) and P99 (`128–310 μs` in `t5_to_t6`). The `+0.16 pp` overshoot on `Point1` P99 is waived for the U3c-1a refactoring only (clearing PR #693 to merge and proceed to RFC 036 U3c-1b `W = 2`, `Fsync = 1`) and does not relax Native Async default-promotion performance gates.
 3. **Invariants**: `max_pending_frontiers = 1`, `window_size = 1`, and `max_active_durability_ops = 1` remain enforced throughout `U3c-1a`.
