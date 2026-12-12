@@ -1,6 +1,23 @@
 # RFC 036 — Multi-In-Flight V8 WAL Durability Protocol (U3c)
 
-Status: Proposed
+Status: Closed — Evaluated, Not Promoted
+
+## Decision (2026-12-12)
+
+Keep W=1 and one Fsync as the default. Native Async remains the objective.
+The multi-in-flight durability study is complete. No W4/W8 work, group commit
+retuning or further GCP trials are planned under this RFC.
+
+| Stage | Evidence | Decision |
+| --- | --- | --- |
+| [U3c-1a, #693](../docs/wal/benchmarks/rfc-036-u3c-1a-w1-equiv-gcp-20261212.md) | Broadly comparable W1 performance with a documented Point1 exception | Retain the refactor |
+| [U3c-1b, #694](../docs/wal/benchmarks/rfc-036-u3c-1b-overlapping-frontier-gcp-20261212.md) | FRONTIER overlap lowered throughput | Keep W2/F1 bench-only |
+| [U3c-2, #695](../docs/wal/benchmarks/rfc-036-u3c2-gcp-20261212/README.md) | Concurrent Fsync improved several P99s but lost throughput against W1/F1 across all six workloads | Keep W2/F2 bench-only |
+
+Batch16 W1 B/A P99 rose 5.70%, exceeding the 5% threshold in three of five
+pairs. The mechanism passed its submission gate. Performance criteria for
+promotion remain unmet. The subsequent sections preserve the original
+design and evaluation criteria. RFC 037 will study durability primitives independently.
 
 ## 1. Motivation & Empirical Evidence
 

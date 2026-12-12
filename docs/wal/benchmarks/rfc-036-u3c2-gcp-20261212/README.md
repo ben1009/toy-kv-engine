@@ -23,7 +23,24 @@ Five rounds rotated arm order within each workload. Each run used 1 KiB values, 
 |AsyncC64|76532|76510|75433|75883|+0.72%|−0.99%|−1.65%|−0.25%|−12.71%|
 |Batch16|456800|459022|446080|450380|+0.96%|−2.13%|+4.99%|+2.36%|−15.34%|
 
-B/A median throughput changes ranged from −0.12% to +1.47%. On Point16, B to D reduced median operations per sync from 6.53 to 5.38. Smaller groups may explain part of the CPU increase. A follow-up should hold group size comparable and measure journal waits. Five pairs give limited evidence for small differences.
+B/A median throughput changes ranged from −0.12% to +1.47%. On Point16, B to D reduced median operations per sync from 6.53 to 5.38. Smaller groups may explain part of the CPU increase. RFC 036 closes here. RFC 037 will compare durability primitives with fixed group sizes. Five pairs give limited evidence for small differences.
+
+### W1 equivalence exception and extreme tails
+
+**W1 equivalence is incomplete.** Batch16 B/A P99 increased 5.70% at the paired median, exceeding the earlier 5% limit in three of five rounds. In execution order the changes were −1.14%, +5.70%, +7.13%, +7.39% and −0.64%. No waiver is assumed. The submission gate above establishes concurrency only.
+
+The original archive supplied all 149 sampled P99.9 values. Convert each run's `metrics.latency.p999_ms` to `p999_us` by multiplying by 1,000. As for P99, compute 100 × (candidate / baseline − 1) for each matched round and take the median of the five percentages. Only unprofiled runs enter these comparisons.
+
+| Workload | B/A P99.9 | D/B P99.9 | D/B lower P99.9 |
+|---|---:|---:|---:|
+| Point1 | −5.75% | +1.29% | 2/5 |
+| Point8 | −10.35% | −15.55% | 3/5 |
+| Point16 | +13.10% | −23.71% | 5/5 |
+| Point32 | +1.19% | −6.58% | 5/5 |
+| AsyncC64 | +2.24% | −7.07% | 4/5 |
+| Batch16 | +0.26% | +0.45% | 2/5 |
+
+D lowered P99 in all five pairs on Point8, Point16, Point32 and AsyncC64. Only Point16 and Point32 repeated that pattern at P99.9. Point16 also shows a B/A P99.9 increase despite flat median P99. Interpret extreme tails cautiously. Batch16 has 3,136 latency samples per run, leaving roughly three observations above P99.9.
 
 ## Diagnostics
 
@@ -35,7 +52,7 @@ Three rounds per workload and arm, each with 20,000 puts, used cycle tracing and
 |Point32|15.82%|34.71%|1.284/1.319/1.505|1.710/1.759/1.927|26.47/26.60/27.52%|
 |AsyncC64|24.37%|50.22%|1.541/1.651/1.678|2.191/2.299/2.151|26.71/25.65/23.73%|
 
-Write QD integrates outstanding guest NVMe writes between the first and last datasync entries on that inode. It excludes discard but may include journal and metadata writes. The inode call count matched queued io_uring FSYNC requests in every trace. Overlapping calls can share waits. No guest NVMe issue carried the F flag. These traces establish neither physical flush parallelism nor a specific JBD2 bottleneck. Point32 write QD exceeded C in two of three D runs. Full RFC qualification including Segment, Mixed and other async concurrency levels remains outstanding.
+Write QD integrates outstanding guest NVMe writes between the first and last datasync entries on that inode. It excludes discard but may include journal and metadata writes. The inode call count matched queued io_uring FSYNC requests in every trace. Overlapping calls can share waits. No guest NVMe issue carried the F flag. These traces establish neither physical flush parallelism nor a specific JBD2 bottleneck. Point32 write QD exceeded C in two of three D runs. This study did not run the wider promotion matrix with Segment, Mixed and additional async concurrency levels.
 
 ## Data and provenance
 
