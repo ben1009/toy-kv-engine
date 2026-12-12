@@ -452,6 +452,14 @@ pub struct WriteProfile {
     wal_v8_fsync_cqe_inflight_data_sqes_sum: AtomicU64,
     #[cfg(feature = "bench")]
     wal_v8_fsync_cqe_empty_queue_count: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_v8_window_active_ns: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_v8_window_full_ns: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_v8_max_unretired_cycles: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_v8_max_inflight_fsyncs: AtomicU64,
 }
 
 /// One logical `fdatasync` call and the WAL progress observed while it ran.
@@ -572,6 +580,8 @@ pub struct WalV8DurabilityCycleRecord {
     pub extent_prepare_ns: u64,
     pub wait_t1_to_t2_residual_ns: u64,
     pub t1_to_t2_attribution_overflow: bool,
+    pub frontier_overlap_ns: u64,
+    pub fsync_turn_wait_ns: u64,
 }
 
 /// Sampled (or slow-tail) client durability resume record (`T8`) for RFC 035 U1a/U1b.
@@ -2656,6 +2666,14 @@ impl WriteProfile {
             .store(0, std::sync::atomic::Ordering::Release);
         self.wal_v8_fsync_cqe_empty_queue_count
             .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_window_active_ns
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_window_full_ns
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_max_unretired_cycles
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_max_inflight_fsyncs
+            .store(0, std::sync::atomic::Ordering::Release);
         self.wal_v8_client_resume_sample_every
             .store(client_sample_every, std::sync::atomic::Ordering::Release);
         self.wal_v8_durability_cycle_trace_enabled
@@ -2791,6 +2809,42 @@ impl WriteProfile {
             self.wal_v8_fsync_cqe_inflight_data_sqes_sum
                 .load(std::sync::atomic::Ordering::Acquire),
             self.wal_v8_fsync_cqe_empty_queue_count
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_durability_window_stats(
+        &self,
+        active_ns: u64,
+        full_ns: u64,
+        max_unretired_cycles: u64,
+        max_inflight_fsyncs: u64,
+    ) {
+        if active_ns > 0 {
+            self.wal_v8_window_active_ns
+                .fetch_add(active_ns, std::sync::atomic::Ordering::Relaxed);
+        }
+        if full_ns > 0 {
+            self.wal_v8_window_full_ns
+                .fetch_add(full_ns, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.wal_v8_max_unretired_cycles
+            .fetch_max(max_unretired_cycles, std::sync::atomic::Ordering::AcqRel);
+        self.wal_v8_max_inflight_fsyncs
+            .fetch_max(max_inflight_fsyncs, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn wal_v8_durability_window_stats(&self) -> (u64, u64, u64, u64) {
+        (
+            self.wal_v8_window_active_ns
+                .load(std::sync::atomic::Ordering::Acquire),
+            self.wal_v8_window_full_ns
+                .load(std::sync::atomic::Ordering::Acquire),
+            self.wal_v8_max_unretired_cycles
+                .load(std::sync::atomic::Ordering::Acquire),
+            self.wal_v8_max_inflight_fsyncs
                 .load(std::sync::atomic::Ordering::Acquire),
         )
     }
