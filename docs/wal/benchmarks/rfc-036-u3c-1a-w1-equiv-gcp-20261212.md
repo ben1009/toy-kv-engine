@@ -67,8 +67,46 @@ Values below are the **median of per-repetition paired relative deltas** across 
 | 4 | `head -> base` | 8,181.8 | 8,043.8 | 411.2 | 546.1 | +32.80% |
 | 5 | `base -> head` | 8,208.3 | 8,231.9 | 440.9 | 403.1 | -8.58% |
 
-## 3. Conclusions
+## 3. `Point1` 20-Run Follow-Up & Combined 15-Rep Analysis (`u3c1a-point1-20`, Trace OFF)
 
-1. **Throughput and CPU/put equivalence confirmed across all 7 workloads**: Paired median throughput deltas stayed between `-0.71%` and `+1.17%` (gate `≥ -2%`), and paired median CPU/put deltas stayed between `-1.05%` and `+0.53%` (gate `≤ +2%`). `Point1` showed no CPU overhead (`-0.48%` CPU/put, `+0.45%` throughput).
-2. **P99 passed 6/7 workloads and missed by `0.16` pp on `Point1`**: `Point8`..`Mixed` all passed `≤ +5%` (`-5.69%` to `+2.39%`). `Point1` median paired P99 was `+5.16%` (`462.1 μs -> 486.0 μs`), with 2 of 5 reps faster (`-12.08%`, `-8.58%`) and 1 outlier rep (`+32.80%` in rep 4).
+To test whether the `+5.16%` `Point1` P99 delta in `u3c1a-equiv-70` was small-sample variance (`n = 5`), 10 additional counterbalanced paired reps (20 runs) of `Point1` were executed on a fresh `c4-standard-16-lssd` (`us-central1-c`) host using the exact same `base` and `head` commits (`write-perf-base` SHA-256 `b2f923c2ae6d2d0542f7a37823ec3754a26909fd28631af61ba08713f1b4b34f`, `write-perf-head` SHA-256 `3693317ff70f954e8474e975f34f7dac28d9b75dd1f33181e5cf13d097cbe8e0`).
+
+- **Result Archive**: `rfc036-u3c1a-point1-20.tar.gz` (SHA-256 `502102b0da7225a72e976dd7ce3672fe7392a8d32d45e4bf7152f6c01a3da274`), `qual`: `2/2` (`qual-w16` `57,871.0` ops/s, `qual-w32` `70,099.3` ops/s), `u3c1a-point1-20`: `20/20` (`complete: true`, `failed: false`).
+
+### Summary Across Original (`n = 5`), Follow-Up (`n = 10`), and Combined (`n = 15`)
+
+| Cohort | Arm | TP (ops/s) | P50 (μs) | P95 (μs) | P99 (μs) | P99.9 (μs) | CPU/put (μs) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Original (`n = 5`)** | `base` | 8,181.8 | 113.6 | 131.3 | 462.1 | 883.8 | 55.71 |
+| **Original (`n = 5`)** | `head` | 8,208.1 | 113.9 | 132.4 | 486.0 | 891.3 | 55.45 |
+| **Follow-Up (`n = 10`)** | `base` | 8,102.8 | 115.0 | 132.6 | 455.9 | 834.4 | 56.36 |
+| **Follow-Up (`n = 10`)** | `head` | 8,096.7 | 115.1 | 131.5 | 486.0 | 888.6 | 55.98 |
+| **Combined (`n = 15`)** | `base` | 8,121.3 | 114.7 | 132.3 | 462.1 | 865.8 | 56.03 |
+| **Combined (`n = 15`)** | `head` | 8,098.2 | 114.9 | 131.5 | 486.0 | 891.3 | 55.84 |
+
+| Cohort | Paired TP (≥ -2%) | Paired P50 | Paired P95 | Paired P99 (≤ +5%) | Paired P99.9 | Paired CPU/put (≤ +2%) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Original (`n = 5`)** | +0.45% [-1.69%..+3.82%] | +0.28% | -0.47% | **+5.16%** [-12.08%..+32.80%] | -0.18% [-27.00%..+36.66%] | -0.48% [-0.71%..+0.20%] |
+| **Follow-Up (`n = 10`)** | -0.01% [-0.89%..+0.62%] | +0.18% | -0.42% | **+6.85%** [-8.10%..+20.37%] | +6.29% [-4.34%..+21.32%] | -0.53% [-1.93%..+2.20%] |
+| **Combined (`n = 15`)** | +0.15% [-1.69%..+3.82%] | +0.19% | -0.47% | **+5.16%** [-12.08%..+32.80%] | +3.95% [-27.00%..+36.66%] | -0.52% [-1.93%..+2.20%] |
+
+### Follow-Up 10-Rep Per-Repetition Breakdown
+
+| Rep | Order | `base` TP | `head` TP | `base` P99 (μs) | `head` P99 (μs) | P99 Delta | `base` P99.9 (μs) | `head` P99.9 (μs) | P99.9 Delta |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | `base -> head` | 8,096.3 | 8,108.3 | 491.8 | 464.5 | -5.56% | 881.8 | 845.3 | -4.14% |
+| 2 | `head -> base` | 8,140.6 | 8,135.5 | 408.1 | 464.7 | +13.88% | 777.7 | 911.0 | +17.13% |
+| 3 | `base -> head` | 8,121.3 | 8,153.8 | 418.4 | 437.6 | +4.59% | 808.7 | 846.1 | +4.63% |
+| 4 | `head -> base` | 8,166.3 | 8,146.7 | 416.9 | 454.8 | +9.10% | 803.9 | 917.3 | +14.11% |
+| 5 | `base -> head` | 8,049.5 | 8,074.2 | 470.3 | 566.1 | +20.37% | 860.1 | 928.5 | +7.94% |
+| 6 | `head -> base` | 8,035.8 | 8,039.4 | 503.2 | 478.7 | -4.85% | 805.2 | 879.9 | +9.28% |
+| 7 | `base -> head` | 8,048.6 | 8,098.2 | 489.5 | 510.0 | +4.18% | 893.0 | 854.2 | -4.34% |
+| 8 | `head -> base` | 8,108.1 | 8,064.5 | 434.7 | 501.9 | +15.47% | 895.9 | 892.8 | -0.35% |
+| 9 | `base -> head` | 8,168.0 | 8,095.3 | 441.5 | 520.7 | +17.94% | 777.9 | 943.8 | +21.32% |
+| 10 | `head -> base` | 8,097.5 | 8,056.5 | 536.7 | 493.2 | -8.10% | 872.2 | 884.4 | +1.40% |
+
+## 4. Conclusions
+
+1. **Throughput and CPU/put equivalence confirmed across all 7 workloads**: Paired median throughput deltas stayed between `-0.71%` and `+1.17%` (gate `≥ -2%`), and paired median CPU/put deltas stayed between `-1.05%` and `+0.53%` (gate `≤ +2%`). Across 15 paired reps on `Point1`, throughput is `+0.15%` and CPU/put is `-0.52%`.
+2. **`Point1` P99 remains `+5.16%` (`n = 15`) / `+6.85%` (`n = 10` follow-up)**: `Point8`..`Mixed` all passed `≤ +5%` (`-5.69%` to `+2.39%`). On `Point1`, P50 (`+0.19%`), P95 (`-0.47%`), and combined P99.9 (`+3.95%`) stay within bounds, while P99 is consistently `+23.9` to `+30.1 μs` higher (`462.1 → 486.0 μs` combined; `455.9 → 486.0 μs` follow-up, with 7 of 10 follow-up reps positive).
 3. **Invariants**: `max_pending_frontiers = 1`, `window_size = 1`, and `max_active_durability_ops = 1` remain enforced throughout `U3c-1a`.
