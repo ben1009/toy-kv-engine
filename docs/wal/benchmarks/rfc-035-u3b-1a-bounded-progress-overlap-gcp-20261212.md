@@ -37,20 +37,22 @@ Same-host paired A/B/C evaluation of **RFC 035 U3b-0 + U3b-1a** (PR #690) on GCP
 
 ### Paired Deltas
 
+Values below are the **median of per-repetition paired relative deltas** across `r = 1..5` (`median_r((new_r - old_r) / old_r)`), with `[min..max]` ranges shown in brackets.
+
 | Workload | Comparison | Throughput | P99 | CPU/put | Tickets/Fsync |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **Point16** | `B_head_b0` vs `A_base` | +0.18% | +0.02% | -0.50% | +0.25% |
-| **Point16** | `C_head_b8` vs `B_head_b0` | -0.60% | +2.43% | +1.10% | +0.41% |
-| **Point32** | `B_head_b0` vs `A_base` | -0.03% | +0.68% | -1.12% | -0.17% |
-| **Point32** | `C_head_b8` vs `B_head_b0` | +0.00% | -3.77% | +0.49% | -1.33% |
-| **AsyncC64** | `B_head_b0` vs `A_base` | +0.08% | +1.45% | +0.19% | +0.28% |
-| **AsyncC64** | `C_head_b8` vs `B_head_b0` | +0.04% | -3.20% | +0.27% | +0.38% |
+| **Point16** | `B_head_b0` vs `A_base` | +0.62% [-0.77%..+1.53%] | -0.46% [-2.71%..+1.68%] | +0.24% [-1.94%..+2.22%] | +0.07% [-0.39%..+0.82%] |
+| **Point16** | `C_head_b8` vs `B_head_b0` | -0.82% [-1.17%..+0.19%] | -0.82% [-2.93%..+4.89%] | +1.03% [-2.75%..+2.21%] | +0.41% [-0.41%..+0.76%] |
+| **Point32** | `B_head_b0` vs `A_base` | +0.19% [-0.08%..+1.19%] | -1.18% [-1.92%..+2.85%] | -0.83% [-1.12%..-0.37%] | -0.20% [-1.61%..+1.54%] |
+| **Point32** | `C_head_b8` vs `B_head_b0` | +0.02% [-0.47%..+0.04%] | -1.57% [-6.87%..-0.70%] | +0.28% [-0.23%..+1.13%] | +0.11% [-1.63%..+1.47%] |
+| **AsyncC64** | `B_head_b0` vs `A_base` | +0.03% [-0.29%..+0.10%] | +1.65% [-3.86%..+3.97%] | +0.30% [-1.46%..+2.57%] | +0.28% [-0.05%..+0.76%] |
+| **AsyncC64** | `C_head_b8` vs `B_head_b0` | +0.14% [-0.08%..+0.37%] | -3.43% [-4.85%..+2.14%] | +0.22% [-3.08%..+0.99%] | +0.37% [-0.22%..+0.71%] |
 
 ## 3. Diagnostic 9-Run Suite (`u3b1a-diag-9`, Diagnostic Only)
 
-> **Note**: Diagnostic runs enable `tracefs` (`io_uring` + `block` events) and `--wal-durability-cycle-trace` at 20,000 ops/run (`overrun=0`, `dropped=0` on all 9 runs). These metrics are diagnostic-only and must not be treated as unprofiled throughput scores.
+> **Note**: Diagnostic runs enable `tracefs` (`io_uring` + `block` events) and `--wal-durability-cycle-trace` at 20,000 ops/run (`overrun=0`, `dropped=0` on all 9 runs, `n=1` rep per cell). These metrics are diagnostic-only and must not be treated as unprofiled throughput scores.
 
-`empty_queue_on_fsync_cqe_pct` measures post-`FSYNC` CQE-batch absence of a contiguous ready prefix and in-flight DATA SQEs (`ready_tickets == 0 && inflight_data_sqes == 0`); it does not rule out out-of-order completed DATA blocked behind a predecessor ticket, admitted-but-unsubmitted DATA, or queued worker commands.
+`empty_queue_on_fsync_cqe_pct` measures post-`FSYNC` CQE-batch absence of a contiguous ready prefix and in-flight DATA SQEs (`ready_tickets == 0 && inflight_data_sqes == 0`); it does not rule out out-of-order completed DATA blocked behind a predecessor ticket, admitted-but-unsubmitted DATA, or queued worker commands. Additionally, a contiguous ready prefix does not automatically imply satisfaction of the physical boundary floor.
 
 | Workload | Arm | NVMe QD (TW) | SSD Idle (`QD=0`) | DATA In-flight (TW / P50 / P95 / P99) | Prev T7 → T3 P50 / P95 / Mean (μs) | Post-FSYNC Ready / In-flight / Empty% |
 | --- | --- | ---: | ---: | --- | --- | --- |
@@ -64,8 +66,10 @@ Same-host paired A/B/C evaluation of **RFC 035 U3b-0 + U3b-1a** (PR #690) on GCP
 | **AsyncC64** | `B_head_b0` | 1.707 | 38.92% | 2.819 (0 / 13 / 21) | 28.84 / 250.21 / 49.65 | 10.47 / 3.27 / 0.4% |
 | **AsyncC64** | `C_head_b8` | 1.346 | 45.57% | 2.336 (0 / 11 / 20) | 28.10 / 242.17 / 47.37 | 10.31 / 3.10 / 0.5% |
 
-## 4. Conclusions
+## 4. Conclusions & Next Steps
 
-1. **Zero OFF-path overhead**: `B_head_b0` (`BUDGET=0`) matches `A_base` within noise (`-0.03%` to `+0.18%` throughput, `-1.12%` to `+0.19%` CPU/put).
-2. **Modest tail-latency gain at higher concurrency, flat throughput/QD**: `C_head_b8` (`BUDGET=8`) improves P99 on `Point32` (`-3.77%` vs `B_head_b0`) and `AsyncC64` (`-3.20%` vs `B_head_b0`) and trims diagnostic `Prev T7 -> T3` P50 (`-1.8%` to `-5.0%`), while throughput, `CPU/put`, `Tickets/Fsync`, `NVMe QD`, and `DATA In-flight` stay flat.
-3. **Why progress-ring overlap alone does not raise device QD**: U3b-0 backlog counters show `3.9–10.5` ready tickets and `2.25–3.27` in-flight DATA SQEs already present when `FSYNC` completes (`empty_queue_on_fsync_cqe_pct` is only `0.4%–4.4%`). Because `FRONTIER` reservation/encoding and next-cycle submission still wait for `FSYNC` publish, advancing the progress ring earlier during `FsyncPending` only shifts CPU work slightly earlier rather than increasing concurrent SSD I/O.
+1. **Zero OFF-path overhead**: `B_head_b0` (`BUDGET=0`) matches `A_base` within noise (paired throughput `+0.03%` to `+0.62%`, CPU/put `-0.83%` to `+0.30%`), confirming the OFF path is safe to retain.
+2. **Throughput flat, high-concurrency P99 slightly improved, QD not improved**: `C_head_b8` (`BUDGET=8`) vs `B_head_b0` shows flat throughput (`-0.82%` on `Point16`, `+0.02%` on `Point32`, `+0.14%` on `AsyncC64`) and slight paired P99 improvement on `Point32` (`-1.57%`, all 5 reps negative `[-6.87%..-0.70%]`) and `AsyncC64` (`-3.43%`). In the single-rep (`n=1`) diagnostic captures, NVMe TW QD moved from `1.185 -> 1.140` (`-3.8%`) on `Point16`, `1.402 -> 1.429` (`+1.9%`) on `Point32`, and dropped from `1.707 -> 1.346` (`-21.1%`, with DATA in-flight `2.819 -> 2.336`, `-17.1%`) on `AsyncC64`. Because diagnostic runs have `n=1` per arm, this does not prove overlap necessarily lowers QD, but it provides no evidence that U3b-1a raises QD or DATA in-flight.
+3. **Diagnostic instrumentation gap**: This capture did not record `poll_prepare_next_cycle()` invocation counts, pre-folded ticket counts, or ready-prefix advances during `FsyncPending`, so we cannot separate "little work entered the `FsyncPending` window" from "pre-folded work did not translate into higher I/O concurrency".
+4. **Fsync completion already has queued work**: U3b-0 backlog counters in `B_head_b0` show `3.88–10.47` contiguous ready tickets and `2.32–3.27` in-flight DATA SQEs already present when `FSYNC` completes (`empty_queue_on_fsync_cqe_pct` is only `0.4%–3.8%`). Thus, overlapping CPU progress-ring folding alone does not solve device parallelism.
+5. **Decision**: Retain U3b-0 backlog diagnostics and U3b-1a behind default-OFF `TOYKV_BENCH_V8_WORKER_PREPARE_OVERLAP_BUDGET=0`, skip U3b-1b (`StagedPrefix`), and proceed to **U3b-2** (in-flight-aware scheduling) and **U3c** (multi-in-flight durability protocol design).
