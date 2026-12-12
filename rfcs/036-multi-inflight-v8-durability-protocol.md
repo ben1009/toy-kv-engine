@@ -154,6 +154,22 @@ When multiple cycles are in-flight simultaneously, partial failures must never l
 
 ### 7.2 GCP Qualification Gates
 
+Before scoring U3c-2, run a high-concurrency qualification with cycle tracing enabled at
+`W = 2, Fsync = 2`. Require `max_submitted_inflight_fsyncs = 2` and positive
+`dual_fsync_inflight_ns`. A missing measurement or a peak of one leaves overlap unverified.
+Keep tracing separate from throughput runs. The scheduler's `max_inflight_fsyncs` includes
+operations waiting for submission, so it cannot satisfy this gate.
+
+Measure overlap from the later successful submission return until the first observed CQE.
+Only SQEs in the submitted prefix count. Report `dual_fsync_cycle_count` and
+`dual_fsync_cycle_ratio` (the fraction of retired cycles that participated in overlap).
+These observations establish userspace concurrency. Kernel and device overlap require separate traces.
+
+The coalescing input spans Fsync issue through successful CQE observation, including queueing
+and retries. Track subsequent FIFO waiting separately in `completed_wait_predecessor_ns`.
+Count successful completions, CQE batches containing a success, and retired cycles separately.
+Sample backlog once per such batch, even when publication is blocked.
+
 `U3c-1b` and `U3c-2` are evaluated using **paired same-machine comparisons against `W = 1` (`V8 Native Async`) and `V8 Segment`** on `c4-standard-16-lssd` across `Point1/8/16/32`, `Async C16/32/64/128`, `Batch16`, and `Mixed`:
 
 - **Acceptance Gate 1 (Throughput & Tail Latency)**: Measurable throughput and P99 improvement over the same-machine `W = 1` baseline on `Point16/32` and `Async C16–C128` (closing the remaining `V8 Segment` gap) without regressing `Batch16` or `Point1`.

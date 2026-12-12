@@ -1678,6 +1678,28 @@ impl Default for WalV8RequestedConfig {
 }
 
 impl WalV8RequestedConfig {
+    #[cfg(feature = "bench")]
+    fn validate_worker_window(&self, enabled: bool) -> Result<()> {
+        let window = self.worker_durability_window;
+        let limit = self.worker_max_inflight_fsyncs;
+        anyhow::ensure!(
+            limit <= window,
+            "{WAL_V8_WORKER_MAX_INFLIGHT_FSYNCS_ENV}={limit} cannot exceed {WAL_V8_WORKER_DURABILITY_WINDOW_ENV}={window}"
+        );
+        if window > 1 {
+            anyhow::ensure!(
+                enabled,
+                "{WAL_V8_WORKER_DURABILITY_WINDOW_ENV}={window} requires embedded worker durability (TOYKV_WAL_V8_WORKER_DURABILITY=1) with worker_local durability state and io_uring fsync mode"
+            );
+            anyhow::ensure!(
+                self.worker_durability_state_mode == WalV8WorkerDurabilityStateMode::WorkerLocal
+                    && self.worker_fsync_mode == WalV8WorkerFsyncMode::IoUring,
+                "{WAL_V8_WORKER_DURABILITY_WINDOW_ENV}={window} requires worker_local durability state and io_uring fsync mode"
+            );
+        }
+        Ok(())
+    }
+
     /// Construct the legacy V8 profile (`Eager`, Relay completion, Buffered
     /// FRONTIER, 1 MiB fallocate-only extent preparation, Stage A off,
     /// Dynamic coalescing), retained as the `TOYKV_WAL_V8_PROFILE=legacy` fallback.
@@ -9542,6 +9564,9 @@ struct CycleTraceTimestamps {
     fsync_turn_promoted_at: Option<Instant>,
     t5_fsync_submitted_at: Option<Instant>,
     t6_fsync_cqe_observed_at: Option<Instant>,
+    submitted_at: Option<Instant>,
+    dual_fsync: bool,
+    waiting_predecessor_since: Option<Instant>,
     wait_coalesce_ns: u64,
     wait_coordinator_retry_ns: u64,
     extent_prepare_ns: u64,
@@ -9559,6 +9584,7 @@ struct PendingDurabilityCycle {
     cycle_guard: WalV8FrontierCycleGuard,
     extent_credit_consumed: bool,
     fsync_started: Option<Instant>,
+    fsync_elapsed: Option<Duration>,
     #[cfg(feature = "bench")]
     validated_prefix: Option<super::worker_durability::ValidatedReadyPrefix>,
     #[cfg(feature = "bench")]
@@ -9881,6 +9907,15 @@ impl DurabilityCycleRing {
                 matches!(self.slots[idx].state, CycleSlotState::FsyncInflight { .. })
             })
             .count()
+    }
+
+    /// Only the submitted prefix counts. A ready or staged SQE still belongs to userspace.
+    #[cfg(feature = "bench")]
+    fn submitted_fsync_starts(&self) -> impl Iterator<Item = Instant> + '_ {
+        self.slots.iter().filter_map(|slot| match &slot.state {
+            CycleSlotState::FsyncInflight { cycle, .. } => cycle.trace.submitted_at,
+            _ => None,
+        })
     }
 
     fn slot_index(&self, offset: usize) -> usize {
@@ -10940,7 +10975,7 @@ impl WalV8DurabilityStateMachine {
                     );
                 }
             }
-            CycleSlotState::FsyncInflight { cycle, token } => {
+            CycleSlotState::FsyncInflight { mut cycle, token } => {
                 drop(completed.buffer.take());
                 if self.coordinator.is_poisoned() {
                     drop(cycle);
@@ -10952,6 +10987,21 @@ impl WalV8DurabilityStateMachine {
                 if completed.result == 0 {
                     #[cfg(feature = "chaos-testing")]
                     crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_fdatasync");
+                    #[cfg(feature = "bench")]
+                    let completed_at = cycle
+                        .trace
+                        .t6_fsync_cqe_observed_at
+                        .unwrap_or_else(Instant::now);
+                    #[cfg(not(feature = "bench"))]
+                    let completed_at = Instant::now();
+                    cycle.fsync_elapsed = cycle
+                        .fsync_started
+                        .take()
+                        .map(|start| completed_at.saturating_duration_since(start));
+                    #[cfg(feature = "bench")]
+                    if slot_idx != self.ring.head {
+                        cycle.trace.waiting_predecessor_since = Some(completed_at);
+                    }
                     self.ring.slots[slot_idx].state =
                         CycleSlotState::CompletedWaitPredecessor { cycle };
                     Ok(DurabilityNextOp::None)
@@ -11805,7 +11855,7 @@ struct WalV8WorkerDurabilityHandler {
     #[cfg(feature = "bench")]
     prepare_overlap_budget: usize,
     #[cfg(feature = "bench")]
-    fsync_completed_in_batch: bool,
+    fsync_completions_in_batch: u64,
     #[cfg(feature = "bench")]
     post_fsync_inflight_data_sqes: Option<usize>,
     #[cfg(feature = "bench")]
@@ -11874,7 +11924,7 @@ impl WalV8WorkerDurabilityHandler {
             #[cfg(feature = "bench")]
             prepare_overlap_budget: 0,
             #[cfg(feature = "bench")]
-            fsync_completed_in_batch: false,
+            fsync_completions_in_batch: 0,
             #[cfg(feature = "bench")]
             post_fsync_inflight_data_sqes: None,
             #[cfg(feature = "bench")]
@@ -12106,7 +12156,16 @@ impl WalV8WorkerDurabilityHandler {
         #[cfg(test)]
         let mut shadow_published: Option<(u64, super::digest::WalV8Digest)> = None;
         let result = self.state_machine.finish_publish(|mut cycle| {
-            let sync_latency = cycle.fsync_started.take().map(|started| started.elapsed());
+            let sync_latency = cycle.fsync_elapsed.take();
+            #[cfg(feature = "bench")]
+            if let Some(start) = cycle.trace.waiting_predecessor_since
+                && let Some(profile) = progress.profile()
+                && profile.wal_v8_durability_cycle_trace_enabled()
+            {
+                profile
+                    .wal_v8_completed_wait_predecessor_ns
+                    .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             published_sync_latency = sync_latency;
             // Hold `frontier.lock()` across the entire publication cycle so
             // `sync()` / `close_segment_driver()` barriers and readers never
@@ -12251,6 +12310,17 @@ impl WalV8WorkerDurabilityHandler {
             if let Some(profile) = progress.profile()
                 && profile.wal_v8_durability_cycle_trace_enabled()
             {
+                profile
+                    .wal_v8_retired_cycle_count
+                    .fetch_add(1, Ordering::Relaxed);
+                if cycle_trace_published
+                    .as_ref()
+                    .is_some_and(|(_, _, _, _, trace)| trace.dual_fsync)
+                {
+                    profile
+                        .wal_v8_dual_fsync_cycle_count
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 let (active_ns, full_ns, max_unretired_cycles, max_inflight_fsyncs) =
                     self.state_machine.ring.take_window_stats();
                 profile.record_wal_v8_durability_window_stats(
@@ -12505,7 +12575,7 @@ impl WalV8WorkerDurabilityHandler {
             .set_window_accounting_enabled(cycle_trace_enabled);
         let is_fsync_completed = matches!(
             &terminal,
-            DurabilityTerminal::Completed(op) if op.kind == DurabilitySqeKind::Fsync
+            DurabilityTerminal::Completed(op) if op.kind == DurabilitySqeKind::Fsync && op.result == 0
         );
         let mut next_op = match self
             .state_machine
@@ -12517,12 +12587,12 @@ impl WalV8WorkerDurabilityHandler {
                 return Err(error);
             }
         };
+        if is_fsync_completed {
+            self.fsync_completions_in_batch += 1;
+        }
         while self.state_machine.is_ready_to_publish() {
             let cq_before_publish = cq_ring_len.map(|len_fn| len_fn());
             self.finish_publish()?;
-            if is_fsync_completed {
-                self.fsync_completed_in_batch = true;
-            }
             if let (Some(before), Some(len_fn), Some(collector)) =
                 (cq_before_publish, cq_ring_len, self.critical_path.as_mut())
             {
@@ -12625,7 +12695,7 @@ impl WalV8WorkerDurabilityHandler {
                 while self.state_machine.is_ready_to_publish() {
                     let cq_before_publish = cq_ring_len.map(|len_fn| len_fn());
                     self.finish_publish()?;
-                    self.fsync_completed_in_batch = true;
+                    self.fsync_completions_in_batch += 1;
                     if let (Some(before), Some(len_fn), Some(collector)) =
                         (cq_before_publish, cq_ring_len, self.critical_path.as_mut())
                     {
@@ -13152,8 +13222,18 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
 
     #[cfg(feature = "bench")]
     fn on_post_cqe_batch_after_fsync(&mut self, inflight_data_sqes: usize) {
-        if self.fsync_completed_in_batch {
-            self.fsync_completed_in_batch = false;
+        let count = std::mem::take(&mut self.fsync_completions_in_batch);
+        if count > 0 {
+            if let Some(profile) = self.progress.profile()
+                && profile.wal_v8_durability_cycle_trace_enabled()
+            {
+                profile
+                    .wal_v8_fsync_completion_count
+                    .fetch_add(count, Ordering::Relaxed);
+                profile
+                    .wal_v8_fsync_completion_batch_count
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             self.post_fsync_inflight_data_sqes = Some(inflight_data_sqes);
         }
     }
@@ -13237,6 +13317,24 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 }
                 DurabilitySqeKind::Fsync => {
                     cycle.trace.t5_fsync_submitted_at = Some(submit_started_at);
+                    cycle.trace.t6_fsync_cqe_observed_at = None;
+                    cycle.trace.submitted_at = Some(submit_done_at);
+                    if let Some(profile) = self.progress.profile()
+                        && profile.wal_v8_durability_cycle_trace_enabled()
+                    {
+                        let submitted = self.state_machine.ring.submitted_fsync_starts().count();
+                        profile
+                            .wal_v8_max_submitted_inflight_fsyncs
+                            .fetch_max(submitted as u64, Ordering::Relaxed);
+                        if submitted == 2 {
+                            for slot in &mut self.state_machine.ring.slots {
+                                if let CycleSlotState::FsyncInflight { cycle, .. } = &mut slot.state
+                                {
+                                    cycle.trace.dual_fsync = true;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -13247,6 +13345,19 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         if let Some(collector) = self.critical_path.as_mut() {
             collector.on_durability_cqe_reaped(kind, token, at);
         }
+        if kind == DurabilitySqeKind::Fsync
+            && let Some(profile) = self.progress.profile()
+            && profile.wal_v8_durability_cycle_trace_enabled()
+        {
+            // At W=2 overlap begins at the later submit return and ends at the first observed CQE.
+            let mut starts = self.state_machine.ring.submitted_fsync_starts();
+            if let (Some(a), Some(b)) = (starts.next(), starts.next()) {
+                profile.wal_v8_dual_fsync_inflight_ns.fetch_add(
+                    at.saturating_duration_since(a.max(b)).as_nanos() as u64,
+                    Ordering::Relaxed,
+                );
+            }
+        }
         if let Some(cycle) = self.state_machine.ring.cycle_mut_by_token(kind, token) {
             match kind {
                 DurabilitySqeKind::FrontierWrite => {
@@ -13254,6 +13365,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 }
                 DurabilitySqeKind::Fsync => {
                     cycle.trace.t6_fsync_cqe_observed_at = Some(at);
+                    cycle.trace.submitted_at = None;
                 }
             }
         }
@@ -14317,27 +14429,7 @@ impl WalV8LeaderWriter {
             ))
         });
         #[cfg(feature = "bench")]
-        if requested.worker_max_inflight_fsyncs > requested.worker_durability_window {
-            anyhow::bail!(
-                "{WAL_V8_WORKER_MAX_INFLIGHT_FSYNCS_ENV}={} cannot exceed {WAL_V8_WORKER_DURABILITY_WINDOW_ENV}={}",
-                requested.worker_max_inflight_fsyncs,
-                requested.worker_durability_window
-            );
-        }
-        #[cfg(feature = "bench")]
-        if requested.worker_durability_window > 1 && !worker_durability_enabled {
-            anyhow::bail!(
-                "{WAL_V8_WORKER_DURABILITY_WINDOW_ENV}={} requires embedded worker durability (TOYKV_WAL_V8_WORKER_DURABILITY=1) with worker_local durability state and io_uring fsync mode",
-                requested.worker_durability_window
-            );
-        }
-        #[cfg(feature = "bench")]
-        if requested.worker_max_inflight_fsyncs > 1 && !worker_durability_enabled {
-            anyhow::bail!(
-                "{WAL_V8_WORKER_MAX_INFLIGHT_FSYNCS_ENV}={} requires embedded worker durability (TOYKV_WAL_V8_WORKER_DURABILITY=1) with worker_local durability state and io_uring fsync mode",
-                requested.worker_max_inflight_fsyncs
-            );
-        }
+        requested.validate_worker_window(worker_durability_enabled)?;
         let worker_durability_factory: Option<WalV8WorkerDurabilityFactory> =
             if worker_durability_enabled {
                 self.coordinator.enable_segment_driver();
@@ -14363,24 +14455,6 @@ impl WalV8LeaderWriter {
                 let worker_durability_window = requested.worker_durability_window;
                 #[cfg(feature = "bench")]
                 let worker_max_inflight_fsyncs = requested.worker_max_inflight_fsyncs;
-                #[cfg(feature = "bench")]
-                if worker_durability_window > 1
-                    && (worker_durability_state_mode != WalV8WorkerDurabilityStateMode::WorkerLocal
-                        || requested.worker_fsync_mode != WalV8WorkerFsyncMode::IoUring)
-                {
-                    anyhow::bail!(
-                        "{WAL_V8_WORKER_DURABILITY_WINDOW_ENV}={worker_durability_window} requires worker_local durability state and io_uring fsync mode"
-                    );
-                }
-                #[cfg(feature = "bench")]
-                if worker_max_inflight_fsyncs > 1
-                    && (worker_durability_state_mode != WalV8WorkerDurabilityStateMode::WorkerLocal
-                        || requested.worker_fsync_mode != WalV8WorkerFsyncMode::IoUring)
-                {
-                    anyhow::bail!(
-                        "{WAL_V8_WORKER_MAX_INFLIGHT_FSYNCS_ENV}={worker_max_inflight_fsyncs} requires worker_local durability state and io_uring fsync mode"
-                    );
-                }
                 #[cfg(feature = "bench")]
                 let sync_fdatasync_file =
                     if requested.worker_fsync_mode == WalV8WorkerFsyncMode::SyncFdatasync {
@@ -16857,6 +16931,7 @@ fn build_pending_durability_cycle_from_reservation(
         cycle_guard,
         extent_credit_consumed,
         fsync_started: None,
+        fsync_elapsed: None,
         #[cfg(feature = "bench")]
         validated_prefix,
         #[cfg(feature = "bench")]
@@ -17024,6 +17099,7 @@ impl WalV8ParallelWriter {
             cycle_guard,
             extent_credit_consumed: true,
             fsync_started: None,
+            fsync_elapsed: None,
             #[cfg(feature = "bench")]
             validated_prefix: None,
             #[cfg(feature = "bench")]
@@ -37482,6 +37558,7 @@ mod tests {
                         cycle_guard: WalV8FrontierCycleGuard::new(&writer.coordinator),
                         extent_credit_consumed: false,
                         fsync_started: None,
+                        fsync_elapsed: None,
                         validated_prefix: None,
                         data_bytes: 0,
                         preparation_wall_ns: 0,
@@ -40313,6 +40390,7 @@ mod tests {
             cycle_guard: WalV8FrontierCycleGuard::new(&coordinator),
             extent_credit_consumed: false,
             fsync_started: None,
+            fsync_elapsed: None,
             validated_prefix: Some(prefix2),
             data_bytes: 4096,
             preparation_wall_ns: 0,
@@ -40708,111 +40786,38 @@ mod tests {
         assert!(worker_max_inflight_fsyncs_from_value(Some(std::ffi::OsStr::new("3"))).is_err());
         assert!(worker_max_inflight_fsyncs_from_value(Some(std::ffi::OsStr::new("abc"))).is_err());
 
-        struct OverrideReset;
-        impl Drop for OverrideReset {
-            fn drop(&mut self) {
-                WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(None));
-            }
-        }
-        let _reset = OverrideReset;
-
-        let dir = tempfile::tempdir()?;
-        let opts = crate::lsm_storage::LsmStorageOptions {
-            enable_wal: true,
-            pitr_writer_format: crate::PitrWriterFormat::V8,
-            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
-        };
-
-        let pitr_opts_for = |repo: std::path::PathBuf| crate::pitr::api::PitrOptions {
-            repository: repo,
-            config: crate::pitr::api::PersistedPitrConfig {
-                archive_interval: Duration::from_millis(50),
-                max_segment_bytes: 16 * 1024 * 1024,
-                max_unarchived_bytes: 64 * 1024 * 1024,
-                max_source_spool_bytes: 256 * 1024 * 1024,
-            },
-            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
-        };
-
-        // Fsync concurrency > window must fail at WAL open.
-        let mut bad_exceeds = WalV8RequestedConfig::candidate();
-        bad_exceeds.worker_durability_enabled = true;
-        bad_exceeds.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
-        bad_exceeds.worker_durability_window = 1;
-        bad_exceeds.worker_max_inflight_fsyncs = 2;
-        WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(Some(bad_exceeds)));
-        if let Ok(engine) = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
-            dir.path().join("bad_exceeds"),
-            opts.clone(),
-            crate::wal::WalIoMode::Parallel,
-        ) {
-            assert!(
-                engine
-                    .enable_pitr(pitr_opts_for(dir.path().join("repo_bad_exceeds")))
-                    .is_err()
-            );
-            let _ = engine.close();
-        }
-
-        // Fsync concurrency > 1 without worker durability must fail.
-        let mut bad_no_worker_dur = WalV8RequestedConfig::candidate();
-        bad_no_worker_dur.worker_durability_enabled = false;
-        bad_no_worker_dur.worker_durability_window = 2;
-        bad_no_worker_dur.worker_max_inflight_fsyncs = 2;
-        WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(Some(bad_no_worker_dur)));
-        if let Ok(engine) = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
-            dir.path().join("bad_no_worker_dur"),
-            opts.clone(),
-            crate::wal::WalIoMode::Parallel,
-        ) {
-            assert!(
-                engine
-                    .enable_pitr(pitr_opts_for(dir.path().join("repo_bad_no_worker_dur")))
-                    .is_err()
-            );
-            let _ = engine.close();
-        }
-
-        // Fsync concurrency > 1 with Coordinator state mode must fail.
-        let mut bad_coord = WalV8RequestedConfig::candidate();
-        bad_coord.worker_durability_enabled = true;
-        bad_coord.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::Coordinator;
-        bad_coord.worker_durability_window = 2;
-        bad_coord.worker_max_inflight_fsyncs = 2;
-        WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(Some(bad_coord)));
-        if let Ok(engine) = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
-            dir.path().join("bad_coord"),
-            opts.clone(),
-            crate::wal::WalIoMode::Parallel,
-        ) {
-            assert!(
-                engine
-                    .enable_pitr(pitr_opts_for(dir.path().join("repo_bad_coord")))
-                    .is_err()
-            );
-            let _ = engine.close();
-        }
-
-        // Fsync concurrency > 1 with SyncFdatasync must fail.
-        let mut bad_sync = WalV8RequestedConfig::candidate();
-        bad_sync.worker_durability_enabled = true;
-        bad_sync.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
-        bad_sync.worker_fsync_mode = WalV8WorkerFsyncMode::SyncFdatasync;
-        bad_sync.worker_durability_window = 2;
-        bad_sync.worker_max_inflight_fsyncs = 2;
-        WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(Some(bad_sync)));
-        if let Ok(engine) = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
-            dir.path().join("bad_sync"),
-            opts,
-            crate::wal::WalIoMode::Parallel,
-        ) {
-            assert!(
-                engine
-                    .enable_pitr(pitr_opts_for(dir.path().join("repo_bad_sync")))
-                    .is_err()
-            );
-            let _ = engine.close();
-        }
+        let mut c = WalV8RequestedConfig::candidate();
+        c.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        c.worker_max_inflight_fsyncs = 2;
+        assert!(
+            c.validate_worker_window(true)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot exceed")
+        );
+        c.worker_durability_window = 2;
+        assert!(
+            c.validate_worker_window(false)
+                .unwrap_err()
+                .to_string()
+                .contains("requires embedded worker durability")
+        );
+        c.validate_worker_window(true)?;
+        c.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::Coordinator;
+        assert!(
+            c.validate_worker_window(true)
+                .unwrap_err()
+                .to_string()
+                .contains("requires worker_local")
+        );
+        c.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        c.worker_fsync_mode = WalV8WorkerFsyncMode::SyncFdatasync;
+        assert!(
+            c.validate_worker_window(true)
+                .unwrap_err()
+                .to_string()
+                .contains("io_uring fsync mode")
+        );
         Ok(())
     }
 
@@ -40909,13 +40914,25 @@ mod tests {
         else {
             anyhow::bail!("expected immediate EnqueueFsync for cycle 2 under Fsync=2");
         };
+        assert_eq!(
+            profile.wal_v8_fsync_stats().max_submitted_inflight_fsyncs,
+            1
+        );
+        let start = handler
+            .state_machine
+            .ring
+            .cycle_mut_by_token(DurabilitySqeKind::Fsync, fsync_token_2)
+            .unwrap()
+            .fsync_started
+            .unwrap();
         let t_fs2 = Instant::now();
         handler.on_durability_sqe_submitted(DurabilitySqeKind::Fsync, fsync_token_2, t_fs2, t_fs2);
         assert_eq!(handler.state_machine.active_cycle_count(), 2);
         assert_eq!(handler.state_machine.inflight_fsync_count(), 2);
 
         // Complete Fsync 2 BEFORE Fsync 1: Cycle 2 must wait in CompletedWaitPredecessor.
-        handler.on_durability_cqe_reaped(DurabilitySqeKind::Fsync, fsync_token_2, Instant::now());
+        let end = Instant::now();
+        handler.on_durability_cqe_reaped(DurabilitySqeKind::Fsync, fsync_token_2, end);
         let after_fs2 = handler.on_durability_terminal(DurabilityTerminal::Completed(
             CompletedDurabilityOp {
                 kind: DurabilitySqeKind::Fsync,
@@ -40931,6 +40948,9 @@ mod tests {
         assert_eq!(handler.state_machine.inflight_fsync_count(), 1);
         assert_eq!(frontier.lock().frontier.ticket_end, 0);
 
+        handler.on_post_cqe_batch_after_fsync(4);
+        assert_eq!(handler.post_fsync_inflight_data_sqes, Some(4));
+        assert_eq!(profile.wal_v8_fsync_stats().retired_cycle_count, 0);
         // Complete Fsync 1: both Cycle 1 and Cycle 2 retire consecutively in FIFO order.
         handler.on_durability_cqe_reaped(DurabilitySqeKind::Fsync, fsync_token_1, Instant::now());
         let after_fs1 = handler.on_durability_terminal(DurabilityTerminal::Completed(
@@ -40952,14 +40972,28 @@ mod tests {
         assert_eq!(max_unretired_cycles, 2);
         assert_eq!(max_inflight_fsyncs, 2);
 
+        handler.on_post_cqe_batch_after_fsync(0);
+        let stats = profile.wal_v8_fsync_stats();
+        assert_eq!(stats.max_submitted_inflight_fsyncs, 2);
+        assert_eq!(
+            stats.dual_fsync_inflight_ns,
+            end.duration_since(t_fs2).as_nanos() as u64
+        );
+        assert_eq!(stats.dual_fsync_cycle_count, 2);
+        assert_eq!(stats.fsync_completion_count, 2);
+        assert_eq!(stats.fsync_completion_batch_count, 2);
+        assert_eq!(stats.retired_cycle_count, 2);
+        assert_eq!(handler.last_sync_latency, Some(end.duration_since(start)));
+        assert!(!coordinator.has_outstanding_batch_tickets_atomic());
+        assert!(stats.completed_wait_predecessor_ns > 0);
+        assert!(ticket_resources.lock().is_empty());
         drop(handler);
         coordinator.poison();
         Ok(())
     }
 
     #[cfg(feature = "bench")]
-    #[test]
-    fn u3c_2_predecessor_fsync_failure_blocks_completed_successor_publication() -> Result<()> {
+    fn two_pending_fsyncs() -> Result<(U3c1bTestHarness, [u64; 2])> {
         let (coordinator, ticket_resources, frontier, mut handler) = build_u3c_1b_test_handler(16)?;
         handler.state_machine.set_max_inflight_fsyncs(2);
 
@@ -41025,6 +41059,76 @@ mod tests {
             anyhow::bail!("expected EnqueueFsync for cycle 2");
         };
 
+        Ok((
+            (coordinator, ticket_resources, frontier, handler),
+            [fsync_token_1, fsync_token_2],
+        ))
+    }
+
+    #[cfg(feature = "bench")]
+    fn fsync_terminal(token: u64, result: i32) -> DurabilityTerminal<WalV8DataBuffer> {
+        DurabilityTerminal::Completed(CompletedDurabilityOp {
+            kind: DurabilitySqeKind::Fsync,
+            token,
+            result,
+            write_len: 0,
+            buffer: None,
+        })
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn u3c_2_eio_drains_other_fsync_without_publishing() -> Result<()> {
+        for failed in 0..2 {
+            let ((coordinator, _resources, frontier, mut handler), tokens) = two_pending_fsyncs()?;
+            assert!(
+                handler
+                    .on_durability_terminal(fsync_terminal(tokens[failed], -libc::EIO))
+                    .is_err()
+            );
+            assert!(handler.state_machine.is_poisoned());
+            assert!(!handler.state_machine.durability_cycle_is_drained());
+            handler.on_durability_terminal(fsync_terminal(tokens[1 - failed], 0))?;
+            assert!(handler.state_machine.durability_cycle_is_drained());
+            assert_eq!(frontier.lock().frontier.ticket_end, 0);
+            coordinator.poison();
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn u3c_2_eintr_retries_only_one_token_and_counts_two_completions_in_one_batch() -> Result<()> {
+        let ((coordinator, resources, frontier, mut handler), tokens) = two_pending_fsyncs()?;
+        let profile = Arc::new(crate::mem_table::WriteProfile::default());
+        profile.set_wal_v8_durability_cycle_trace(true, 1);
+        handler.progress.set_profile(Arc::clone(&profile));
+        let DurabilityNextOp::EnqueueFsync { token: retry } =
+            handler.on_durability_terminal(fsync_terminal(tokens[0], -libc::EINTR))?
+        else {
+            anyhow::bail!("missing retry")
+        };
+        assert!(!tokens.contains(&retry));
+        assert_eq!(handler.state_machine.inflight_fsync_count(), 2);
+        handler.on_durability_terminal(fsync_terminal(tokens[1], 0))?;
+        assert_eq!(frontier.lock().frontier.ticket_end, 0);
+        handler.on_durability_terminal(fsync_terminal(retry, 0))?;
+        handler.on_post_cqe_batch_after_fsync(3);
+        let stats = profile.wal_v8_fsync_stats();
+        assert_eq!(stats.fsync_completion_count, 2);
+        assert_eq!(stats.fsync_completion_batch_count, 1);
+        assert_eq!(stats.retired_cycle_count, 2);
+        assert_eq!(frontier.lock().frontier.ticket_end, 2);
+        assert!(resources.lock().is_empty());
+        coordinator.poison();
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn u3c_2_predecessor_fsync_failure_blocks_completed_successor_publication() -> Result<()> {
+        let ((coordinator, _resources, frontier, mut handler), [fsync_token_1, fsync_token_2]) =
+            two_pending_fsyncs()?;
         // Fsync 2 succeeds first, waiting for predecessor Fsync 1.
         let after_fs2 = handler.on_durability_terminal(DurabilityTerminal::Completed(
             CompletedDurabilityOp {
@@ -41171,6 +41275,16 @@ mod tests {
             (1..=2).contains(&max_inflight_fsyncs),
             "unexpected max_inflight_fsyncs={max_inflight_fsyncs}"
         );
+
+        let stats = engine.write_profile_v8_fsync_stats();
+        eprintln!("W=2 Fsync=2 worker stats {stats:?}");
+        assert!((1..=max_inflight_fsyncs).contains(&stats.max_submitted_inflight_fsyncs));
+        if stats.max_submitted_inflight_fsyncs == 2 {
+            assert!(stats.dual_fsync_cycle_count >= 2);
+        } else {
+            assert_eq!(stats.dual_fsync_cycle_count, 0);
+            assert_eq!(stats.dual_fsync_inflight_ns, 0);
+        }
 
         engine.close()?;
         drop(engine);

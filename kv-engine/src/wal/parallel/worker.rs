@@ -9382,6 +9382,45 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "bench")]
+    #[test]
+    fn u3c_2_partial_submit_two_fsync_tokens_and_close() -> Result<()> {
+        let mut core = WorkerCore::<DirectBuf>::new();
+        core.set_max_active_durability_ops(2);
+        for token in [1, 2] {
+            core.enqueue_durability_fsync(token).unwrap();
+        }
+        let mut staged = std::collections::VecDeque::new();
+        for sqe in core.stage_sqes(2).unwrap() {
+            let StagedSqe::Durability(op) = sqe else {
+                panic!("expected durability SQE")
+            };
+            assert_eq!(op.kind, WorkerSqeKind::Fsync);
+            staged.push_back(WorkerSqeTag::fsync(op.token));
+        }
+        assert_eq!(staged.len(), 2);
+        for n in 1..=2 {
+            super::mark_submitted_prefix(1, &mut staged, &mut core, None, None)?;
+            assert_eq!(core.outstanding_sqes, n);
+            assert_eq!(core.staged_sqes, 2 - n);
+        }
+        assert!(matches!(
+            core.close(),
+            Err(WorkerError::RequestNotOutstanding)
+        ));
+        for token in [2, 1] {
+            let tag = WorkerSqeTag::fsync(token);
+            assert_eq!(core.complete_durability_op(tag, 0).unwrap().token, token);
+            assert!(matches!(
+                core.complete_durability_op(tag, 0),
+                Err(WorkerError::UnknownDurabilityOp)
+            ));
+        }
+        assert!(core.is_idle());
+        assert!(core.close().unwrap().is_empty());
+        Ok(())
+    }
+
     #[test]
     fn durability_op_table_rejects_token_mismatch_and_drains_cleanly() -> Result<()> {
         let mut core = WorkerCore::<DirectBuf>::new();

@@ -97,6 +97,18 @@ fn open_v8_worker_file(
     Ok(worker_file)
 }
 
+#[cfg(feature = "bench")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WalV8FsyncStats {
+    pub max_submitted_inflight_fsyncs: u64,
+    pub dual_fsync_inflight_ns: u64,
+    pub dual_fsync_cycle_count: u64,
+    pub completed_wait_predecessor_ns: u64,
+    pub fsync_completion_count: u64,
+    pub fsync_completion_batch_count: u64,
+    pub retired_cycle_count: u64,
+}
+
 /// Cumulative wall-clock timing for write-path phases.
 /// All durations are in nanoseconds, stored as atomics for lock-free updates.
 ///
@@ -460,6 +472,20 @@ pub struct WriteProfile {
     wal_v8_max_unretired_cycles: AtomicU64,
     #[cfg(feature = "bench")]
     wal_v8_max_inflight_fsyncs: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub(crate) wal_v8_max_submitted_inflight_fsyncs: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub(crate) wal_v8_dual_fsync_inflight_ns: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub(crate) wal_v8_dual_fsync_cycle_count: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub(crate) wal_v8_completed_wait_predecessor_ns: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub(crate) wal_v8_fsync_completion_count: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub(crate) wal_v8_fsync_completion_batch_count: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub(crate) wal_v8_retired_cycle_count: AtomicU64,
 }
 
 /// One logical `fdatasync` call and the WAL progress observed while it ran.
@@ -1684,6 +1710,13 @@ impl WriteProfile {
             self.wal_v8_window_full_ns.store(0, o);
             self.wal_v8_max_unretired_cycles.store(0, o);
             self.wal_v8_max_inflight_fsyncs.store(0, o);
+            self.wal_v8_max_submitted_inflight_fsyncs.store(0, o);
+            self.wal_v8_dual_fsync_inflight_ns.store(0, o);
+            self.wal_v8_dual_fsync_cycle_count.store(0, o);
+            self.wal_v8_completed_wait_predecessor_ns.store(0, o);
+            self.wal_v8_fsync_completion_count.store(0, o);
+            self.wal_v8_fsync_completion_batch_count.store(0, o);
+            self.wal_v8_retired_cycle_count.store(0, o);
             self.configure_commit_order_trace(commit_order_trace_limit);
         }
         self.wal_worker_completion_notification_cycles.store(0, o);
@@ -2679,6 +2712,20 @@ impl WriteProfile {
             .store(0, std::sync::atomic::Ordering::Release);
         self.wal_v8_max_inflight_fsyncs
             .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_max_submitted_inflight_fsyncs
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_dual_fsync_inflight_ns
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_dual_fsync_cycle_count
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_completed_wait_predecessor_ns
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_fsync_completion_count
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_fsync_completion_batch_count
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_retired_cycle_count
+            .store(0, std::sync::atomic::Ordering::Release);
         self.wal_v8_client_resume_sample_every
             .store(client_sample_every, std::sync::atomic::Ordering::Release);
         self.wal_v8_durability_cycle_trace_enabled
@@ -2816,6 +2863,33 @@ impl WriteProfile {
             self.wal_v8_fsync_cqe_empty_queue_count
                 .load(std::sync::atomic::Ordering::Acquire),
         )
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn wal_v8_fsync_stats(&self) -> WalV8FsyncStats {
+        WalV8FsyncStats {
+            max_submitted_inflight_fsyncs: self
+                .wal_v8_max_submitted_inflight_fsyncs
+                .load(std::sync::atomic::Ordering::Relaxed),
+            dual_fsync_inflight_ns: self
+                .wal_v8_dual_fsync_inflight_ns
+                .load(std::sync::atomic::Ordering::Relaxed),
+            dual_fsync_cycle_count: self
+                .wal_v8_dual_fsync_cycle_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            completed_wait_predecessor_ns: self
+                .wal_v8_completed_wait_predecessor_ns
+                .load(std::sync::atomic::Ordering::Relaxed),
+            fsync_completion_count: self
+                .wal_v8_fsync_completion_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            fsync_completion_batch_count: self
+                .wal_v8_fsync_completion_batch_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            retired_cycle_count: self
+                .wal_v8_retired_cycle_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
     }
 
     #[cfg(feature = "bench")]

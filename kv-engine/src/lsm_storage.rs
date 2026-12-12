@@ -10535,6 +10535,12 @@ impl KvEngine {
         self.inner.write_profile.wal_v8_fsync_cqe_backlog_stats()
     }
 
+    /// Submitted Fsync overlap and successful completion counts during cycle tracing.
+    #[cfg(feature = "bench")]
+    pub fn write_profile_v8_fsync_stats(&self) -> crate::mem_table::WalV8FsyncStats {
+        self.inner.write_profile.wal_v8_fsync_stats()
+    }
+
     /// Returns `(window_active_ns, window_full_ns, max_unretired_cycles, max_inflight_fsyncs)`
     /// recorded by the V8 worker durability cycle ring.
     #[cfg(feature = "bench")]
