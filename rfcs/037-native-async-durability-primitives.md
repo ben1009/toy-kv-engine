@@ -52,9 +52,9 @@ and retain errors. Do not silently substitute a different primitive.
   including sync waits. Record achieved group depth and outstanding kernel
   requests separately. Never equate this QD with a WAL durability window.
 - Start with G = 16 KiB and 1 GiB of measured writes per cell (65,536 groups).
-  Keep total bytes and offsets identical. If a size sensitivity study is
-  warranted, repeat at 4 and 64 KiB as separate strata. Never split one
-  group into several synchronous writes in only one arm.
+  The initialized overwrite matrix has three arms × five depths × five
+  rounds = 75 runs and 75 GiB measured. Exclude probes, file preparation,
+  warm-up and diagnostics. Never split a group in only one arm.
 - Determine [direct I/O alignment](https://man7.org/linux/man-pages/man2/open.2.html)
   for the file, using STATX_DIOALIGN when available. Validate buffers, lengths
   and offsets. Preallocate, initialize every measured block, sync and drain
@@ -87,11 +87,53 @@ and lost samples. Separate discard and unrelated I/O. Overlay time intervals
 to distinguish waiting from concurrent device work. Guest-visible overlap
 alone cannot establish physical persistence parallelism.
 
-Advance C to a separate protocol proposal only if it repeatedly improves
-durable throughput over B at adjacent depths, with comparable or lower CPU
-cost and tail latency, full correctness checks and no fallback. If C merely
-moves work into io-wq or increases flush costs, retain the baseline. If the
-device boundary is opaque, report that limitation and defer hardware claims.
+### 4.1 CPU accounting
+
+Normalize each CPU delta to CPU seconds per successfully durable GiB over
+the measured interval. Report process user plus system time across threads
+and host busy time separately. For the latter sum user, nice, system, IRQ and
+softirq tick deltas across CPUs from /proc/stat and divide by CLK_TCK.
+Exclude idle, iowait and steal. Do not add guest fields already included in
+user or nice. Use a quiet dedicated host and record background activity.
+Flag missing counters, insufficient resolution or interference as inconclusive.
+
+In separate diagnostic passes, attribute on-CPU intervals to io-wq workers
+servicing the benchmark ring and JBD2 threads for the target journal.
+Use scheduler events and thread identities, correlate requests and record
+unattributed or shared intervals. Report both views separately. Host busy
+already covers these tasks and process accounting may overlap them. Never
+sum the four views or claim savings solely from a lower process CPU number.
+
+### 4.2 Engineering gates
+
+These are proposed decision thresholds. Plot throughput against achieved
+depth for every arm, including scaling relative to QD1. Within each QD use
+the median of five matched percentages, 100 × (C/B − 1), for each metric.
+Require the same two adjacent tested depths to pass all performance gates.
+
+| Metric | Required at each depth |
+| --- | --- |
+| Durable MiB/s | At least +10% |
+| Host busy CPU seconds/GiB | At most +5% |
+| P99 | At most +5% |
+| P99.9 | Reject a rise above 5% in at least three of five pairs |
+| Readback, token and I/O errors | Zero across all runs |
+| Unexpected fallback | Zero across all runs |
+
+Preserve failures. Missing pairs or unresolved CPU attribution preclude a
+pass. Inspect QD4/8/16 for scaling and examine io-wq and flush costs before
+advancing. If gains disappear at higher depths, stop before WAL integration.
+
+### 4.3 Required follow-up before a protocol proposal
+
+Only after the first matrix passes, repeat the qualifying depth pair with
+4 KiB initialized overwrites and with first writes to preallocated unwritten
+extents at both 16 and 4 KiB. Apply the same gates separately. Use fresh
+ranges, verify extent state before timing and keep warm-up disjoint.
+This separates small-write cost from extent conversion and inode updates.
+Initialized overwrite results alone cannot qualify real WAL traffic.
+A later integration study must cover segment rotation and heterogeneous
+DATA and FRONTIER sizes. No result here changes the WAL protocol.
 
 ## 5. WAL integration boundary
 
