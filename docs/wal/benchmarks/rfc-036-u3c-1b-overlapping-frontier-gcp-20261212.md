@@ -29,6 +29,7 @@ Same-host 108-run (+ 2-run qualification gate) evaluation of **RFC 036 U3c-1b** 
 
 - `window_full_pct` uses **active window time** (`DurabilityCycleRing.len >= 1`) as its denominator, not total benchmark wall-clock time.
 - `pre_sched_unattributed_wait` (`sched - t1_obs` on overlapped cycles) is a diagnostic sub-interval already included inside `wait_t1_to_t2_residual` (`Residual`); do **not** add it to `Residual`.
+- The reported `fsync_turn_wait` values (`7.0–12.9` μs mean) were captured on `efcccd36` (when the endpoint was `t5_at`, including promotion-to-submit time); commit `495ac0e4` narrowed the endpoint to `fsync_turn_promoted_at` for future runs without re-running the 108-run study.
 
 | Workload | Arm | Cycles | Overlapped Cycles | Overlap Ratio | `window_full_pct` | `frontier_overlap` Mean / P99 (μs) | `fsync_turn_wait` Mean / P99 (μs) | `pre_sched` / `Residual` Mean (μs) | `max_unretired` / `max_fsync` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
