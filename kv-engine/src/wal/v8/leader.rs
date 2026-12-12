@@ -9989,6 +9989,10 @@ impl WalV8DurabilityStateMachine {
         E: FnOnce(u64, u64) -> Result<ExtentReadiness>,
         F: FnOnce(u64, u64) -> Result<()>,
     {
+        // Default experimental target when `coalesce_policy ==
+        // WalV8CoalesceTargetPolicy::Disabled`. An explicit `PointOnly(target)` policy with
+        // `has_batch == true` keeps `target_reached == false` so batch-active cycles do not bypass
+        // coalescing at 12.
         const INFLIGHT_AWARE_READY_TARGET: usize = 12;
 
         if self.sync_external_poison() {
@@ -34412,6 +34416,72 @@ mod tests {
             handler.set_inflight_data_sqes(3);
             let op = handler.poll_durability(Instant::now())?;
             assert!(matches!(op, DurabilityNextOp::EnqueueFrontierWrite { .. }));
+            assert_eq!(handler.next_durability_deadline(), None);
+            handler.poison_and_wake();
+        }
+
+        // Case 4: Deadline expiry with continuous in-flight DATA (`inflight_data_sqes = 2`
+        // held constant): enters Coalescing with 50us deadline, does not extend deadline at
+        // 49us, and submits immediately at 50us while clearing the deadline.
+        {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("u3b2-deadline-expiry.wal");
+            let installed = install_empty(&path, header())?;
+            let writer = Arc::new(open_parallel_with_progress_mode(
+                &path,
+                &installed,
+                WalV8ProgressMode::Cursor,
+            )?);
+            writer.coordinator.enable_segment_driver();
+
+            let b0 = batch(10);
+            let p0 = writer.preflight_batch_with_write_class(
+                &b0,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let j0 = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p0),
+                10,
+                b0.recorded_at,
+            )?;
+            j0.finish()?;
+
+            let b1 = batch(20);
+            let p1 = writer.preflight_batch_with_write_class(
+                &b1,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let _j1_inflight = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p1),
+                20,
+                b1.recorded_at,
+            )?;
+
+            let mut handler = make_handler(&writer);
+            handler.on_data_group_finished(&GroupWriteResult {
+                group_id: 0,
+                tickets: 0..1,
+                write_count: 1,
+                write_bytes: WAL_V8_FRAME_LEN as u64,
+                error: None,
+            })?;
+
+            let t0 = Instant::now();
+            let expected_deadline = t0 + Duration::from_micros(50);
+            handler.set_inflight_data_sqes(2);
+
+            let op0 = handler.poll_durability(t0)?;
+            assert!(matches!(op0, DurabilityNextOp::None));
+            assert_eq!(handler.next_durability_deadline(), Some(expected_deadline));
+
+            let op1 = handler.poll_durability(t0 + Duration::from_micros(49))?;
+            assert!(matches!(op1, DurabilityNextOp::None));
+            assert_eq!(handler.next_durability_deadline(), Some(expected_deadline));
+
+            let op2 = handler.poll_durability(expected_deadline)?;
+            assert!(matches!(op2, DurabilityNextOp::EnqueueFrontierWrite { .. }));
             assert_eq!(handler.next_durability_deadline(), None);
             handler.poison_and_wake();
         }
