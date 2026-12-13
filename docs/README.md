@@ -56,6 +56,7 @@ Native Async durability-pipeline optimization and default-promotion plan.
 
 ## Benchmark reports
 
+- [RFC 037 M1 durability primitives on GCP, 2026-12-13](wal/benchmarks/rfc-037-m1-gcp-20261213/README.md)
 - [Crud-bench: ToyKV vs Fjall (matched config)](benchmarks/bench-report-crud-bench-fjall.md)
 - [Crud-bench: ToyKV vs RocksDB](benchmarks/bench-report-crud-bench-rocksdb.md)
 - [DeleteRange Performance Report](benchmarks/bench-report-deleterange.md)
