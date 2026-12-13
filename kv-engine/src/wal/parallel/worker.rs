@@ -1338,6 +1338,11 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
     }
 
     #[cfg(feature = "bench")]
+    fn on_durability_sqe_submitted_count(&mut self, kind: DurabilitySqeKind) {
+        let _ = kind;
+    }
+
+    #[cfg(feature = "bench")]
     fn on_durability_sqe_submitted(
         &mut self,
         kind: DurabilitySqeKind,
@@ -3532,7 +3537,7 @@ impl<B: WorkerBuffer> IoWorker<B> {
                 }
                 if durability_handler.as_ref().is_some_and(|handler| {
                     handler.sqe_durability_mode() == WalSqeDurabilityMode::DirectDsync
-                }) && let Err(error) = probe_io_uring_rwf_dsync(&mut ring, &worker_file)
+                }) && let Err(error) = probe_io_uring_rwf_dsync(&worker_file)
                 {
                     let _ = startup_tx.send(Err(error));
                     return Err(anyhow!("WAL io_uring RWF_DSYNC probe failed"));
@@ -4368,23 +4373,20 @@ impl Drop for ProbeTempFileGuard {
     }
 }
 
-pub(crate) fn probe_io_uring_rwf_dsync_in_dir(
-    ring: &mut io_uring::IoUring,
-    dir: &std::path::Path,
-) -> Result<()> {
+pub(crate) fn probe_io_uring_rwf_dsync_in_dir(dir: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     const PROBE_USER_DATA: u64 = u64::MAX;
 
-    use std::os::unix::fs::OpenOptionsExt;
+    let mut probe_ring =
+        io_uring::IoUring::new(4).context("create temporary io_uring for RWF_DSYNC probe")?;
 
     let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
     let probe_path = dir.join(format!(
         ".toykv-rwf-dsync-probe-{}-{seq}.tmp",
         std::process::id()
     ));
-    let _cleanup = ProbeTempFileGuard {
-        path: probe_path.clone(),
-    };
     let probe_file = std::fs::OpenOptions::new()
         .create_new(true)
         .read(true)
@@ -4397,14 +4399,18 @@ pub(crate) fn probe_io_uring_rwf_dsync_in_dir(
                 probe_path.display()
             )
         })?;
+    // Construct the cleanup guard only after `create_new(true)` succeeds so an
+    // `AlreadyExists` collision can never unlink a pre-existing file.
+    let _cleanup = ProbeTempFileGuard { path: probe_path };
 
     let mut buf = DirectBuf::new(DIRECT_IO_ALIGNMENT);
     buf.as_mut_slice().fill(0xA5);
     buf.set_len(DIRECT_IO_ALIGNMENT);
+    let mut buf = Some(buf);
 
     let sqe = io_uring::opcode::Write::new(
         io_uring::types::Fd(probe_file.as_raw_fd()),
-        buf.as_ptr(),
+        buf.as_ref().expect("probe buffer").as_ptr(),
         DIRECT_IO_ALIGNMENT as u32,
     )
     .offset(0)
@@ -4412,22 +4418,59 @@ pub(crate) fn probe_io_uring_rwf_dsync_in_dir(
     .build()
     .user_data(PROBE_USER_DATA);
     // SAFETY: `buf` is 4096-byte aligned and remains valid and pinned until the
-    // probe CQE is reaped below; `probe_file` remains open until after reap.
+    // probe CQE is reaped below (or intentionally leaked if cancellation/drain fails).
     unsafe {
-        ring.submission()
+        probe_ring
+            .submission()
             .push(&sqe)
             .map_err(|_| anyhow!("WAL io_uring submission queue full during RWF_DSYNC probe"))?;
     }
-    loop {
-        match ring.submit_and_wait(1) {
-            Ok(_) => break,
+
+    let wait_res = loop {
+        match probe_ring.submit_and_wait(1) {
+            Ok(_) => break Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                return Err(anyhow!(err)).context("WAL io_uring RWF_DSYNC probe submit_and_wait");
+            Err(err) => break Err(err),
+        }
+    };
+    if let Err(err) = wait_res {
+        // An SQE was already pushed; cancel and drain before freeing `buf`, or
+        // leak `buf` if the kernel completion cannot be reaped.
+        let mut reaped_probe = false;
+        while let Some(cqe) = probe_ring.completion().next() {
+            if cqe.user_data() == PROBE_USER_DATA {
+                reaped_probe = true;
             }
         }
+        if !reaped_probe {
+            let cancel = io_uring::opcode::AsyncCancel::new(PROBE_USER_DATA)
+                .build()
+                .user_data(PROBE_USER_DATA - 1);
+            // SAFETY: `AsyncCancel` references no user memory.
+            let pushed = unsafe { probe_ring.submission().push(&cancel).is_ok() };
+            if pushed {
+                for _ in 0..2 {
+                    if probe_ring.submit_and_wait(1).is_err() {
+                        break;
+                    }
+                    while let Some(cqe) = probe_ring.completion().next() {
+                        if cqe.user_data() == PROBE_USER_DATA {
+                            reaped_probe = true;
+                        }
+                    }
+                    if reaped_probe {
+                        break;
+                    }
+                }
+            }
+        }
+        if !reaped_probe {
+            std::mem::forget(buf.take());
+        }
+        return Err(anyhow!(err)).context("WAL io_uring RWF_DSYNC probe submit_and_wait");
     }
-    let cqe = ring
+
+    let cqe = probe_ring
         .completion()
         .next()
         .context("WAL io_uring RWF_DSYNC probe missing completion")?;
@@ -4436,20 +4479,19 @@ pub(crate) fn probe_io_uring_rwf_dsync_in_dir(
         "WAL io_uring RWF_DSYNC probe observed unexpected user_data={}",
         cqe.user_data()
     );
+    drop(buf.take());
     let res = cqe.result();
     ensure!(
         res == DIRECT_IO_ALIGNMENT as i32,
         "WAL io_uring RWF_DSYNC probe failed (fail-closed): expected {DIRECT_IO_ALIGNMENT} bytes, got result={res} ({})",
         std::io::Error::from_raw_os_error(-res)
     );
+    drop(probe_ring);
     drop(probe_file);
     Ok(())
 }
 
-pub(crate) fn probe_io_uring_rwf_dsync(
-    ring: &mut io_uring::IoUring,
-    wal_file: &File,
-) -> Result<()> {
+pub(crate) fn probe_io_uring_rwf_dsync(wal_file: &File) -> Result<()> {
     let fd_link = format!("/proc/self/fd/{}", wal_file.as_raw_fd());
     let wal_path = std::fs::read_link(&fd_link)
         .with_context(|| format!("resolve WAL directory via {fd_link} for RWF_DSYNC probe"))?;
@@ -4461,7 +4503,7 @@ pub(crate) fn probe_io_uring_rwf_dsync(
     let dir = wal_path
         .parent()
         .context("WAL path has no parent directory for RWF_DSYNC probe")?;
-    probe_io_uring_rwf_dsync_in_dir(ring, dir)
+    probe_io_uring_rwf_dsync_in_dir(dir)
 }
 
 pub(crate) fn build_staged_sqe(
@@ -4994,25 +5036,31 @@ fn mark_submitted_prefix<'h, B: WorkerBuffer>(
         let tag = staged
             .pop_front()
             .expect("validated submitted prefix remains staged");
-        if let Some((submit_started_at, submit_done_at)) = submit_window
-            && let Some(handler) = durability_handler.as_deref_mut()
-        {
+        if let Some(handler) = durability_handler.as_deref_mut() {
             match tag.kind {
                 WorkerSqeKind::FrontierWrite => {
-                    handler.on_durability_sqe_submitted(
-                        DurabilitySqeKind::FrontierWrite,
-                        tag.token,
-                        submit_started_at,
-                        submit_done_at,
-                    );
+                    #[cfg(feature = "bench")]
+                    handler.on_durability_sqe_submitted_count(DurabilitySqeKind::FrontierWrite);
+                    if let Some((submit_started_at, submit_done_at)) = submit_window {
+                        handler.on_durability_sqe_submitted(
+                            DurabilitySqeKind::FrontierWrite,
+                            tag.token,
+                            submit_started_at,
+                            submit_done_at,
+                        );
+                    }
                 }
                 WorkerSqeKind::Fsync => {
-                    handler.on_durability_sqe_submitted(
-                        DurabilitySqeKind::Fsync,
-                        tag.token,
-                        submit_started_at,
-                        submit_done_at,
-                    );
+                    #[cfg(feature = "bench")]
+                    handler.on_durability_sqe_submitted_count(DurabilitySqeKind::Fsync);
+                    if let Some((submit_started_at, submit_done_at)) = submit_window {
+                        handler.on_durability_sqe_submitted(
+                            DurabilitySqeKind::Fsync,
+                            tag.token,
+                            submit_started_at,
+                            submit_done_at,
+                        );
+                    }
                 }
                 WorkerSqeKind::Data => {}
             }
@@ -9716,14 +9764,15 @@ mod tests {
         file.write_all(&expected)?;
         file.sync_all()?;
 
-        let mut ring = match io_uring::IoUring::new(8) {
-            Ok(ring) => ring,
-            Err(err) => {
-                eprintln!("skipping probe_io_uring_rwf_dsync test (io_uring unavailable): {err}");
+        if let Err(err) = super::probe_io_uring_rwf_dsync(&file) {
+            if err.to_string().contains("Function not implemented")
+                || err.to_string().contains("Operation not permitted")
+            {
+                eprintln!("skipping probe_io_uring_rwf_dsync test (io_uring unavailable): {err:#}");
                 return Ok(());
             }
-        };
-        super::probe_io_uring_rwf_dsync(&mut ring, &file)?;
+            return Err(err);
+        }
 
         file.seek(SeekFrom::Start(0))?;
         let mut actual = vec![0_u8; DIRECT_IO_ALIGNMENT];

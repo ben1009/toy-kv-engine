@@ -12774,13 +12774,10 @@ impl WalV8WorkerDurabilityHandler {
                 }
                 return Ok(map_durability_next_op(post_sync_op));
             }
-            if let DurabilityNextOp::EnqueueFsync { token } = next_op {
-                self.durability_counters
-                    .fsync_sqe_count
-                    .fetch_add(1, Ordering::Relaxed);
-                if let Some(collector) = self.critical_path.as_mut() {
-                    collector.mark_fsync_enqueued(token, Instant::now());
-                }
+            if let DurabilityNextOp::EnqueueFsync { token } = next_op
+                && let Some(collector) = self.critical_path.as_mut()
+            {
+                collector.mark_fsync_enqueued(token, Instant::now());
             }
         }
         Ok(map_durability_next_op(next_op))
@@ -13382,6 +13379,15 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 .profile()
                 .as_ref()
                 .is_some_and(|p| p.wal_v8_durability_cycle_trace_enabled())
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_durability_sqe_submitted_count(&mut self, kind: DurabilitySqeKind) {
+        if kind == DurabilitySqeKind::Fsync {
+            self.durability_counters
+                .fsync_sqe_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     #[cfg(feature = "bench")]
@@ -40790,7 +40796,7 @@ mod tests {
             repository: repo,
             config: crate::pitr::api::PersistedPitrConfig {
                 archive_interval: Duration::from_millis(50),
-                max_segment_bytes: 16 * 1024 * 1024,
+                max_segment_bytes: 1024 * 1024,
                 max_unarchived_bytes: 64 * 1024 * 1024,
                 max_source_spool_bytes: 256 * 1024 * 1024,
             },
@@ -41345,7 +41351,7 @@ mod tests {
             repository: repo,
             config: crate::pitr::api::PersistedPitrConfig {
                 archive_interval: Duration::from_millis(50),
-                max_segment_bytes: 16 * 1024 * 1024,
+                max_segment_bytes: 1024 * 1024,
                 max_unarchived_bytes: 64 * 1024 * 1024,
                 max_source_spool_bytes: 256 * 1024 * 1024,
             },
@@ -41852,7 +41858,7 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn dsync_wal_crash_recovery_without_clean_close_and_orphan_data() -> Result<()> {
+    fn dsync_wal_orphan_tail_recovery_after_drop() -> Result<()> {
         use std::io::{Seek, SeekFrom, Write};
 
         let dir = tempfile::tempdir()?;
@@ -41963,7 +41969,7 @@ mod tests {
             repository: repo,
             config: crate::pitr::api::PersistedPitrConfig {
                 archive_interval: Duration::from_millis(50),
-                max_segment_bytes: 16 * 1024 * 1024,
+                max_segment_bytes: 1024 * 1024,
                 max_unarchived_bytes: 64 * 1024 * 1024,
                 max_source_spool_bytes: 256 * 1024 * 1024,
             },
@@ -41978,9 +41984,10 @@ mod tests {
             return Err(error);
         }
 
-        const TOTAL_KEYS: usize = 64;
-        let value_payload = "v".repeat(2048);
+        const TOTAL_KEYS: usize = 200;
+        let value_payload = "v".repeat(8192);
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut initial_diag = None;
         for i in 0..TOTAL_KEYS {
             let k = format!("dsync_rot_k_{i:04}");
             let v = format!("{i:04}_{value_payload}");
@@ -42000,7 +42007,27 @@ mod tests {
                     Err(err) => return Err(err),
                 }
             }
+            if i == 0 {
+                let diag = engine
+                    .benchmark_wal_io_diagnostics()
+                    .context("initial V8 WAL diagnostics")?;
+                assert_eq!(diag.worker_fsync_mode, "rwf_dsync");
+                assert_eq!(diag.worker_fsync_sqe_count, 0);
+                initial_diag = Some(diag);
+            }
         }
+        let initial_diag = initial_diag.context("initial V8 WAL diagnostics missing")?;
+        let post_diag = engine
+            .benchmark_wal_io_diagnostics()
+            .context("post-rotation V8 WAL diagnostics")?;
+        assert_ne!(
+            post_diag.data.inode, initial_diag.data.inode,
+            "expected WAL segment rotation to install a new Active inode"
+        );
+        assert_eq!(post_diag.worker_fsync_mode, "rwf_dsync");
+        assert_eq!(post_diag.worker_fsync_sqe_count, 0);
+        assert!(post_diag.worker_data_dsync_cqe_count > 0);
+        assert!(post_diag.worker_frontier_dsync_cqe_count > 0);
         engine.close()?;
         drop(engine);
 
@@ -42016,6 +42043,184 @@ mod tests {
             assert_eq!(reopened.get(k.as_bytes())?, Some(bytes::Bytes::from(v)));
         }
         reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "bench", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_dsync_worker_durability_crashes_at_durability_boundaries() -> Result<()> {
+        const CHILD_WAL_ENV: &str = "TOY_KV_V8_DSYNC_CRASH_CHILD_WAL";
+        const CHILD_ACK_ENV: &str = "TOY_KV_V8_DSYNC_CRASH_CHILD_ACK";
+        const TEST_NAME: &str = "wal::v8::leader::tests::failpoint_dsync_worker_durability_crashes_at_durability_boundaries";
+        const CRASH_POINTS: [(&str, u64, u64); 4] = [
+            ("wal_v8.parallel.after_data_write", 0, 0),
+            ("wal_v8.parallel.after_frontier_write", 1, 1),
+            ("wal_v8.parallel.after_fdatasync", 1, 1),
+            ("wal_v8.parallel.after_durable_publish", 1, 1),
+        ];
+
+        if let (Some(wal_path), Some(ack_path)) = (
+            std::env::var_os(CHILD_WAL_ENV),
+            std::env::var_os(CHILD_ACK_ENV),
+        ) {
+            let wal_path = Path::new(&wal_path);
+            let scratch_path = wal_path.with_extension("empty-fixture.wal");
+            let boundary = create_empty_active(&scratch_path, header())?;
+            std::fs::remove_file(&scratch_path)?;
+            let installed = super::super::install::recover_and_install_active(
+                wal_path,
+                &[boundary],
+                header().predecessor,
+                LIVE_WAL_V5_LIMITS,
+                MAX_WAL_FILE_SIZE,
+            )?;
+            let worker_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(wal_path)?;
+            let sync_file = OpenOptions::new().read(true).write(true).open(wal_path)?;
+            let (leader, _quota_owner) = open_accounted_writer(
+                wal_path,
+                &installed,
+                MAX_WAL_FILE_SIZE,
+                2 * MAX_WAL_FILE_SIZE,
+                FRAME_LEN_U64,
+                sync_file,
+            )?;
+            let mut requested = WalV8RequestedConfig::candidate();
+            requested.worker_durability_enabled = true;
+            requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+            requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+            requested.worker_fsync_mode = WalV8WorkerFsyncMode::RwfDsync;
+            let writer =
+                leader.into_parallel_with_worker_file_and_config(worker_file, requested)?;
+            let owner = WalV8ParallelOwner::open(writer)?;
+            let diag = owner.io_diagnostics();
+            assert!(diag.worker_durability_enabled);
+            assert_eq!(diag.worker_fsync_mode, "rwf_dsync");
+
+            let value = batch(10);
+            let prepared = owner.preflight_batch_with_write_class(
+                &value,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = owner.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(prepared),
+                10,
+                value.recorded_at,
+            )?;
+            let ticket = job.assignment().segment_ticket;
+            job.finish()?;
+            owner.wait_durable(ticket)?;
+            std::fs::write(ack_path, b"acknowledged")?;
+            anyhow::bail!("configured DSYNC worker-durability crash point did not stop the child")
+        }
+
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        'crash_points: for (crash_point, expected_min_ticket_end, expected_max_ticket_end) in
+            CRASH_POINTS
+        {
+            let directory = tempfile::tempdir_in(&parent)?;
+            let wal_path = directory.path().join("active-v8-dsync.wal");
+            let ack_path = directory.path().join("acknowledged");
+            let marker_path = directory.path().join("crash.marker");
+            let anchor = create_empty_active(&wal_path, header())?;
+            if let Err(error) = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(&wal_path)
+            {
+                if error.raw_os_error() == Some(libc::EINVAL) {
+                    eprintln!(
+                        "skipping {crash_point} in DSYNC worker durability mode (O_DIRECT unsupported on test fs): {error}"
+                    );
+                    continue;
+                }
+                return Err(error.into());
+            }
+
+            let mut child = Command::new(std::env::current_exe()?);
+            child
+                .arg("--exact")
+                .arg(TEST_NAME)
+                .arg("--nocapture")
+                .env(CHILD_WAL_ENV, &wal_path)
+                .env(CHILD_ACK_ENV, &ack_path)
+                .env(
+                    crate::chaos::failpoint::PARALLEL_WAL_CRASH_POINT_ENV,
+                    crash_point,
+                )
+                .env(
+                    crate::chaos::failpoint::PARALLEL_WAL_CRASH_MARKER_ENV,
+                    &marker_path,
+                )
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+
+            let mut child = child.spawn()?;
+            let marker_deadline = Instant::now() + Duration::from_secs(10);
+            while !marker_path.exists() {
+                if let Some(status) = child.try_wait()? {
+                    let output = child.wait_with_output()?;
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if stderr.contains("io_uring")
+                        && (stderr.contains("Function not implemented")
+                            || stderr.contains("Operation not permitted"))
+                    {
+                        eprintln!(
+                            "skipping {crash_point} in DSYNC worker durability mode (io_uring unavailable)"
+                        );
+                        continue 'crash_points;
+                    }
+                    anyhow::bail!(
+                        "DSYNC worker durability crash child exited early at {crash_point}: {status}\nstderr: {stderr}"
+                    );
+                }
+                ensure!(
+                    Instant::now() < marker_deadline,
+                    "DSYNC worker durability crash child did not reach {crash_point} in time"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !marker_path.exists() {
+                continue;
+            }
+
+            child.kill()?;
+            let status = child.wait()?;
+            ensure!(
+                status.signal() == Some(libc::SIGKILL),
+                "DSYNC worker durability child was not killed at {crash_point}: {status}"
+            );
+            assert_eq!(std::fs::read_to_string(&marker_path)?.trim(), crash_point);
+            if crash_point != "wal_v8.parallel.after_durable_publish" {
+                assert!(!ack_path.exists(), "crashed write was acknowledged");
+            }
+
+            let recovered = super::super::install::recover_and_install_active(
+                &wal_path,
+                &[anchor],
+                header().predecessor,
+                LIVE_WAL_V5_LIMITS,
+                MAX_WAL_FILE_SIZE,
+            )?;
+            assert!(
+                (expected_min_ticket_end..=expected_max_ticket_end)
+                    .contains(&recovered.active_boundary.ticket_end),
+                "unexpected durable ticket_end {} after crash at {crash_point}",
+                recovered.active_boundary.ticket_end
+            );
+            let expected_batches = if recovered.active_boundary.ticket_end == 0 {
+                Vec::new()
+            } else {
+                vec![batch(10)]
+            };
+            assert_eq!(replayed_batches(&wal_path, &recovered)?, expected_batches);
+        }
         Ok(())
     }
 }
