@@ -9591,6 +9591,8 @@ struct PendingDurabilityCycle {
     extent_credit_consumed: bool,
     fsync_started: Option<Instant>,
     fsync_elapsed: Option<Duration>,
+    durability_latency: Option<Duration>,
+    frontier_write_started: Option<Instant>,
     #[cfg(feature = "bench")]
     validated_prefix: Option<super::worker_durability::ValidatedReadyPrefix>,
     #[cfg(feature = "bench")]
@@ -9601,8 +9603,6 @@ struct PendingDurabilityCycle {
     preparation_cpu_ns: u64,
     #[cfg(feature = "bench")]
     extent_wait_ns: u64,
-    #[cfg(feature = "bench")]
-    frontier_write_started: Option<Instant>,
     #[cfg(feature = "bench")]
     frontier_write_ns: u64,
     #[cfg(feature = "bench")]
@@ -10360,9 +10360,9 @@ impl WalV8DurabilityStateMachine {
             .context("ExtentPending cycle missing frontier buffer")?;
         let token = self.alloc_token();
         let file_offset = cycle.reservation.frame_offset;
+        cycle.frontier_write_started = Some(Instant::now());
         #[cfg(feature = "bench")]
         {
-            cycle.frontier_write_started = Some(Instant::now());
             cycle.frontier_write_ns = 0;
         }
         self.ring.slots[slot_idx].state = CycleSlotState::FrontierInflight { cycle, token };
@@ -10771,9 +10771,9 @@ impl WalV8DurabilityStateMachine {
                     .context("ExtentPending cycle missing frontier buffer")?;
                 let token = self.alloc_token();
                 let file_offset = cycle.reservation.frame_offset;
+                cycle.frontier_write_started = Some(Instant::now());
                 #[cfg(feature = "bench")]
                 {
-                    cycle.frontier_write_started = Some(Instant::now());
                     cycle.frontier_write_ns = 0;
                 }
                 self.ring.slots[slot_idx].state = CycleSlotState::FrontierInflight { cycle, token };
@@ -10811,9 +10811,9 @@ impl WalV8DurabilityStateMachine {
             .context("PendingDurabilityCycle missing frontier buffer")?;
         let token = self.alloc_token();
         let file_offset = cycle.reservation.frame_offset;
+        cycle.frontier_write_started = Some(Instant::now());
         #[cfg(feature = "bench")]
         {
-            cycle.frontier_write_started = Some(Instant::now());
             cycle.frontier_write_ns = 0;
         }
         self.coalescing_deadline = None;
@@ -10934,14 +10934,18 @@ impl WalV8DurabilityStateMachine {
                         "wal_v8.parallel.after_frontier_write",
                     );
                     drop(completed.buffer.take());
+                    let frontier_elapsed = cycle
+                        .frontier_write_started
+                        .take()
+                        .map(|started| started.elapsed());
                     #[cfg(feature = "bench")]
-                    if let Some(started) = cycle.frontier_write_started.take() {
-                        cycle.frontier_write_ns =
-                            started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    if let Some(elapsed) = frontier_elapsed {
+                        cycle.frontier_write_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
                     }
                     if self.dsync_mode {
                         #[cfg(feature = "chaos-testing")]
                         crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_fdatasync");
+                        cycle.durability_latency = frontier_elapsed;
                         self.ring.slots[slot_idx].state =
                             CycleSlotState::CompletedWaitPredecessor { cycle };
                         return Ok(DurabilityNextOp::None);
@@ -11018,6 +11022,7 @@ impl WalV8DurabilityStateMachine {
                         .fsync_started
                         .take()
                         .map(|start| completed_at.saturating_duration_since(start));
+                    cycle.durability_latency = cycle.fsync_elapsed;
                     #[cfg(feature = "bench")]
                     if slot_idx != self.ring.head {
                         cycle.trace.waiting_predecessor_since = Some(completed_at);
@@ -12204,7 +12209,8 @@ impl WalV8WorkerDurabilityHandler {
         #[cfg(test)]
         let mut shadow_published: Option<(u64, super::digest::WalV8Digest)> = None;
         let result = self.state_machine.finish_publish(|mut cycle| {
-            let sync_latency = cycle.fsync_elapsed.take();
+            let physical_fsync_latency = cycle.fsync_elapsed.take();
+            let durability_latency = cycle.durability_latency.take().or(physical_fsync_latency);
             #[cfg(feature = "bench")]
             if let Some(start) = cycle.trace.waiting_predecessor_since
                 && let Some(profile) = progress.profile()
@@ -12214,7 +12220,7 @@ impl WalV8WorkerDurabilityHandler {
                     .wal_v8_completed_wait_predecessor_ns
                     .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            published_sync_latency = sync_latency;
+            published_sync_latency = durability_latency;
             // Hold `frontier.lock()` across the entire publication cycle so
             // `sync()` / `close_segment_driver()` barriers and readers never
             // observe an advanced `durable_ticket_end` paired with a stale FRONTIER.
@@ -12329,7 +12335,7 @@ impl WalV8WorkerDurabilityHandler {
             previous.frontier = cycle.frontier;
             previous.offset = cycle.reservation.frame_offset;
             previous.digest = cycle.frontier_digest;
-            if let Some(latency) = sync_latency {
+            if let Some(latency) = durability_latency {
                 previous.last_sync_latency = Some(latency);
             }
             cycle.cycle_guard.complete();
@@ -12339,7 +12345,7 @@ impl WalV8WorkerDurabilityHandler {
                 profile.record_wal_commit_group(groups, cycle.data_bytes);
                 profile.record_wal_frontier_write(WAL_V8_FRAME_LEN as u64, cycle.frontier_write_ns);
                 profile.record_wal_sync(groups);
-                if let Some(latency) = sync_latency {
+                if let Some(latency) = physical_fsync_latency {
                     profile
                         .record_wal_fdatasync_ns(latency.as_nanos().min(u64::MAX as u128) as u64);
                 }
@@ -17056,6 +17062,8 @@ fn build_pending_durability_cycle_from_reservation(
         extent_credit_consumed,
         fsync_started: None,
         fsync_elapsed: None,
+        durability_latency: None,
+        frontier_write_started: None,
         #[cfg(feature = "bench")]
         validated_prefix,
         #[cfg(feature = "bench")]
@@ -17066,8 +17074,6 @@ fn build_pending_durability_cycle_from_reservation(
         preparation_cpu_ns: 0,
         #[cfg(feature = "bench")]
         extent_wait_ns: 0,
-        #[cfg(feature = "bench")]
-        frontier_write_started: None,
         #[cfg(feature = "bench")]
         frontier_write_ns: 0,
         #[cfg(feature = "bench")]
@@ -17224,6 +17230,8 @@ impl WalV8ParallelWriter {
             extent_credit_consumed: true,
             fsync_started: None,
             fsync_elapsed: None,
+            durability_latency: None,
+            frontier_write_started: None,
             #[cfg(feature = "bench")]
             validated_prefix: None,
             #[cfg(feature = "bench")]
@@ -17234,8 +17242,6 @@ impl WalV8ParallelWriter {
             preparation_cpu_ns,
             #[cfg(feature = "bench")]
             extent_wait_ns,
-            #[cfg(feature = "bench")]
-            frontier_write_started: None,
             #[cfg(feature = "bench")]
             frontier_write_ns: 0,
             #[cfg(feature = "bench")]
@@ -37683,6 +37689,7 @@ mod tests {
                         extent_credit_consumed: false,
                         fsync_started: None,
                         fsync_elapsed: None,
+                        durability_latency: None,
                         validated_prefix: None,
                         data_bytes: 0,
                         preparation_wall_ns: 0,
@@ -40533,6 +40540,7 @@ mod tests {
             extent_credit_consumed: false,
             fsync_started: None,
             fsync_elapsed: None,
+            durability_latency: None,
             validated_prefix: Some(prefix2),
             data_bytes: 4096,
             preparation_wall_ns: 0,
@@ -41537,6 +41545,8 @@ mod tests {
         assert!(sm.is_ready_to_publish());
         sm.finish_publish(|ready| {
             assert_eq!(ready.ticket_end, 1);
+            assert!(ready.fsync_elapsed.is_none());
+            assert!(ready.durability_latency.is_some());
             Ok(())
         })?;
 
@@ -41846,6 +41856,8 @@ mod tests {
         ))?;
         assert!(matches!(after, DurabilityNextOp::None));
         assert_eq!(writer.coordinator.durable_ticket_end(), 2);
+        assert!(handler.last_sync_latency.is_some());
+        assert!(writer.frontier.lock().last_sync_latency.is_some());
         assert_eq!(counters.fsync_sqe_count.load(Ordering::Relaxed), 0);
         assert_eq!(counters.data_dsync_cqe_count.load(Ordering::Relaxed), 2);
         assert_eq!(counters.frontier_dsync_cqe_count.load(Ordering::Relaxed), 1);
@@ -42180,10 +42192,13 @@ mod tests {
                         "DSYNC worker durability crash child exited early at {crash_point}: {status}\nstderr: {stderr}"
                     );
                 }
-                ensure!(
-                    Instant::now() < marker_deadline,
-                    "DSYNC worker durability crash child did not reach {crash_point} in time"
-                );
+                if Instant::now() >= marker_deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!(
+                        "DSYNC worker durability crash child did not reach {crash_point} in time"
+                    );
+                }
                 thread::sleep(Duration::from_millis(10));
             }
             if !marker_path.exists() {
