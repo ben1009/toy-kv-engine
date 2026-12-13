@@ -85,23 +85,89 @@ fn enqueue(ring: &mut IoUring, entry: squeue::Entry) -> Result<()> {
     unsafe { ring.submission().push(&entry) }.context("submission queue full")
 }
 
-struct Engine {
-    ring: IoUring,
+trait RingBackend {
+    fn enqueue_write(
+        &mut self,
+        fd: types::Fd,
+        ptr: *const u8,
+        len: u32,
+        offset: u64,
+        rw_flags: i32,
+        token: u64,
+    ) -> Result<()>;
+    fn enqueue_fsync(&mut self, fd: types::Fd, token: u64) -> Result<()>;
+    fn submit(&mut self) -> io::Result<usize>;
+    fn next_cqe(&mut self) -> Option<(u64, i32)>;
+    fn wait_cqe(&mut self) -> io::Result<()>;
+    fn cq_is_empty(&mut self) -> bool;
+    fn cancel_all(&mut self) -> io::Result<()>;
+}
+
+impl RingBackend for IoUring {
+    fn enqueue_write(
+        &mut self,
+        fd: types::Fd,
+        ptr: *const u8,
+        len: u32,
+        offset: u64,
+        rw_flags: i32,
+        token: u64,
+    ) -> Result<()> {
+        let entry = opcode::Write::new(fd, ptr, len)
+            .offset(offset)
+            .rw_flags(rw_flags)
+            .build()
+            .user_data(token);
+        enqueue(self, entry)
+    }
+
+    fn enqueue_fsync(&mut self, fd: types::Fd, token: u64) -> Result<()> {
+        let entry = opcode::Fsync::new(fd)
+            .flags(types::FsyncFlags::DATASYNC)
+            .build()
+            .user_data(token);
+        enqueue(self, entry)
+    }
+
+    fn submit(&mut self) -> io::Result<usize> {
+        IoUring::submit(self)
+    }
+
+    fn next_cqe(&mut self) -> Option<(u64, i32)> {
+        self.completion()
+            .next()
+            .map(|e| (e.user_data(), e.result()))
+    }
+
+    fn wait_cqe(&mut self) -> io::Result<()> {
+        let timeout = types::Timespec::new().sec(30);
+        let args = types::SubmitArgs::new().timespec(&timeout);
+        self.submitter().submit_with_args(1, &args).map(|_| ())
+    }
+
+    fn cq_is_empty(&mut self) -> bool {
+        self.completion().is_empty()
+    }
+
+    fn cancel_all(&mut self) -> io::Result<()> {
+        self.submitter()
+            .register_sync_cancel(None, types::CancelBuilder::any().all())
+            .map(|_| ())
+    }
+}
+
+struct Engine<B: RingBackend> {
+    ring: B,
     slots: Vec<Slot>,
 }
 
-impl Drop for Engine {
+impl<B: RingBackend> Drop for Engine<B> {
     fn drop(&mut self) {
         if self.slots.iter().any(|s| s.pending.is_some()) {
             // A fatal submission failure can leave ownership ambiguous. On
             // kernels without synchronous cancellation quarantine outstanding
             // allocations until this single-cell process exits.
-            if self
-                .ring
-                .submitter()
-                .register_sync_cancel(None, types::CancelBuilder::any().all())
-                .is_err()
-            {
+            if self.ring.cancel_all().is_err() {
                 for slot in &mut self.slots {
                     if slot.pending.is_some() {
                         std::mem::forget(std::mem::replace(&mut slot.buffer, Buffer::new(0)));
@@ -194,60 +260,148 @@ fn prepare(slot: &mut Slot, lane: usize, id: usize, range: Range) -> Result<u64>
     Ok(token)
 }
 
-impl Engine {
-    fn issue(
-        &mut self,
-        action: Action,
-        window: &Window,
-        fd: types::Fd,
-        retries: &mut u64,
-    ) -> Result<usize> {
-        let entry = match action {
-            Action::None => return Ok(0),
-            Action::Sync { token } => opcode::Fsync::new(fd)
-                .flags(types::FsyncFlags::DATASYNC)
-                .build()
-                .user_data(token),
+#[derive(Debug, Default)]
+struct SubmitStats {
+    peak_submitted: usize,
+    submit_syscalls: u64,
+    wait_syscalls: u64,
+    submitted_sqes: u64,
+    retries: u64,
+}
+
+impl<B: RingBackend> Engine<B> {
+    fn stage(&mut self, action: Action, window: &Window, fd: types::Fd) -> Result<usize> {
+        match action {
+            Action::None => Ok(0),
+            Action::Sync { token } => {
+                self.ring.enqueue_fsync(fd, token)?;
+                Ok(1)
+            }
             Action::Write { lane, id } => {
                 let slot = &mut self.slots[lane];
                 let token = prepare(slot, lane, id, window.range)?;
-                opcode::Write::new(fd, slot.buffer.bytes().as_ptr(), window.range.size as u32)
-                    .offset(window.range.offset(id))
-                    .rw_flags(if window.arm == Arm::C {
-                        libc::RWF_DSYNC
-                    } else {
-                        0
-                    })
-                    .build()
-                    .user_data(token)
-            }
-        };
-        enqueue(&mut self.ring, entry)?;
-        // One SQE per transition. No staged tail may survive into a CQ wait.
-        loop {
-            match self.ring.submit() {
-                Ok(1) => return Ok(1),
-                Ok(n) => anyhow::bail!("expected one submitted SQE, got {n}"),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => *retries += 1,
-                Err(e) => return Err(e).context("submit SQE"),
+                let rw_flags = if window.arm == Arm::C {
+                    libc::RWF_DSYNC
+                } else {
+                    0
+                };
+                self.ring.enqueue_write(
+                    fd,
+                    slot.buffer.bytes().as_ptr(),
+                    window.range.size as u32,
+                    window.range.offset(id),
+                    rw_flags,
+                    token,
+                )?;
+                Ok(1)
             }
         }
     }
 
-    fn observe(&mut self, retries: &mut u64) -> Result<(u64, i32, Instant)> {
-        let timeout = types::Timespec::new().sec(30);
-        let args = types::SubmitArgs::new().timespec(&timeout);
-        loop {
-            if let Some(e) = self.ring.completion().next() {
-                return Ok((e.user_data(), e.result(), Instant::now()));
+    fn flush_staged(
+        &mut self,
+        staged: &mut usize,
+        inflight: &mut usize,
+        stats: &mut SubmitStats,
+    ) -> Result<()> {
+        while *staged > 0 {
+            match self.ring.submit() {
+                Ok(0) => anyhow::bail!(
+                    "io_uring submit made no progress with {} staged SQEs",
+                    *staged
+                ),
+                Ok(n) => {
+                    ensure!(
+                        n <= *staged,
+                        "expected at most {} submitted SQEs, got {n}",
+                        *staged
+                    );
+                    stats.submit_syscalls += 1;
+                    stats.submitted_sqes += n as u64;
+                    *inflight += n;
+                    *staged -= n;
+                    stats.peak_submitted = stats.peak_submitted.max(*inflight);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => stats.retries += 1,
+                Err(e) => return Err(e).context("submit SQE"),
             }
-            match self.ring.submitter().submit_with_args(1, &args) {
-                Ok(_) => (),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => *retries += 1,
+        }
+        Ok(())
+    }
+
+    fn wait_for_cqe(&mut self, stats: &mut SubmitStats) -> Result<()> {
+        while self.ring.cq_is_empty() {
+            match self.ring.wait_cqe() {
+                Ok(()) => stats.wait_syscalls += 1,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => stats.retries += 1,
                 Err(e) => return Err(e).context("wait for CQE"),
             }
         }
+        Ok(())
     }
+}
+
+fn drive<B: RingBackend>(
+    engine: &mut Engine<B>,
+    fd: types::Fd,
+    range: Range,
+    qd: usize,
+    arm: Arm,
+    mode: SubmitMode,
+) -> Result<(Vec<Sample>, SubmitStats)> {
+    let mut window = Window::new(arm, range);
+    let mut staged = 0;
+    let mut inflight = 0;
+    let mut stats = SubmitStats::default();
+    for lane in 0..qd {
+        let action = window.refill(lane);
+        staged += engine.stage(action, &window, fd)?;
+        if mode == SubmitMode::Immediate {
+            engine.flush_staged(&mut staged, &mut inflight, &mut stats)?;
+        }
+    }
+    if mode == SubmitMode::CqBatch {
+        engine.flush_staged(&mut staged, &mut inflight, &mut stats)?;
+    }
+
+    let mut ready = Vec::with_capacity(qd);
+    while inflight > 0 {
+        engine.wait_for_cqe(&mut stats)?;
+        match mode {
+            SubmitMode::Immediate => {
+                let (token, result) = engine.ring.next_cqe().context("missing CQE after wait")?;
+                let now = Instant::now();
+                inflight -= 1;
+                let action = window.complete(&mut engine.slots, token, result, now)?;
+                // Never reap another CQE before submitting the replacement or sync.
+                staged += engine.stage(action, &window, fd)?;
+                engine.flush_staged(&mut staged, &mut inflight, &mut stats)?;
+            }
+            SubmitMode::CqBatch => {
+                ready.clear();
+                while let Some((token, result)) = engine.ring.next_cqe() {
+                    ready.push((token, result, Instant::now()));
+                }
+                ensure!(!ready.is_empty(), "missing CQE after wait");
+                inflight -= ready.len();
+                for (token, result, now) in ready.drain(..) {
+                    let action = window.complete(&mut engine.slots, token, result, now)?;
+                    staged += engine.stage(action, &window, fd)?;
+                }
+                engine.flush_staged(&mut staged, &mut inflight, &mut stats)?;
+            }
+        }
+    }
+    if let Some(e) = window.failure {
+        return Err(e);
+    }
+    ensure!(
+        window.samples.len() == range.groups
+            && engine.slots.iter().all(|s| s.pending.is_none())
+            && engine.ring.cq_is_empty(),
+        "incomplete drain or extra CQE"
+    );
+    Ok((window.samples, stats))
 }
 
 pub(super) fn run(
@@ -255,6 +409,7 @@ pub(super) fn run(
     range: Range,
     qd: usize,
     arm: Arm,
+    mode: SubmitMode,
     devices: &[String],
 ) -> Result<Measurement> {
     let mut engine = Engine {
@@ -267,44 +422,343 @@ pub(super) fn run(
             .collect(),
     };
     let fd = types::Fd(file.as_raw_fd());
-    let mut window = Window::new(arm, range);
-    let mut submitted = 0;
-    let mut retries = 0;
     let before = Counters::read(devices)?;
-    for lane in 0..qd {
-        let action = window.refill(lane);
-        submitted += engine.issue(action, &window, fd, &mut retries)?;
-    }
-    let peak = submitted;
-    while submitted > 0 {
-        let (token, result, now) = engine.observe(&mut retries)?;
-        submitted -= 1;
-        let action = window.complete(&mut engine.slots, token, result, now)?;
-        // Never reap another CQE before submitting the replacement or sync.
-        submitted += engine.issue(action, &window, fd, &mut retries)?;
-    }
+    let (samples, stats) = drive(&mut engine, fd, range, qd, arm, mode)?;
     let after = Counters::read(devices)?;
-    if let Some(e) = window.failure {
-        return Err(e);
-    }
-    ensure!(
-        window.samples.len() == range.groups
-            && engine.slots.iter().all(|s| s.pending.is_none())
-            && engine.ring.completion().is_empty(),
-        "incomplete drain or extra CQE"
-    );
     Ok(Measurement {
-        samples: window.samples,
+        samples,
         before,
         after,
-        peak_submitted: Some(peak),
-        retries,
+        peak_submitted: Some(stats.peak_submitted),
+        submit_syscalls: Some(stats.submit_syscalls),
+        wait_syscalls: Some(stats.wait_syscalls),
+        submitted_sqes: Some(stats.submitted_sqes),
+        retries: stats.retries,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MockOp {
+        Write { rw_flags: i32, len: u32 },
+        Fsync,
+    }
+
+    struct MockRing {
+        staged: VecDeque<(u64, MockOp)>,
+        inflight: VecDeque<(u64, MockOp)>,
+        ready_cqes: VecDeque<(u64, i32)>,
+        max_submit_per_call: Option<usize>,
+        submit_results: VecDeque<io::Result<usize>>,
+        wait_results: VecDeque<io::Result<()>>,
+        /// How many inflight ops to complete per `wait_cqe` call (front or back).
+        complete_per_wait: usize,
+        complete_reverse: bool,
+        fail_token: Option<(u64, i32)>,
+        cancelled: bool,
+        observed_ops: Vec<(u64, MockOp)>,
+    }
+
+    impl MockRing {
+        fn new() -> Self {
+            Self {
+                staged: VecDeque::new(),
+                inflight: VecDeque::new(),
+                ready_cqes: VecDeque::new(),
+                max_submit_per_call: None,
+                submit_results: VecDeque::new(),
+                wait_results: VecDeque::new(),
+                complete_per_wait: 1,
+                complete_reverse: false,
+                fail_token: None,
+                cancelled: false,
+                observed_ops: Vec::new(),
+            }
+        }
+
+        fn complete_one(&mut self) {
+            let item = if self.complete_reverse {
+                self.inflight.pop_back()
+            } else {
+                self.inflight.pop_front()
+            };
+            if let Some((token, op)) = item {
+                let res = match self.fail_token {
+                    Some((ft, err)) if ft == token => err,
+                    _ => match op {
+                        MockOp::Write { len, .. } => len as i32,
+                        MockOp::Fsync => 0,
+                    },
+                };
+                self.ready_cqes.push_back((token, res));
+            }
+        }
+    }
+
+    impl RingBackend for MockRing {
+        fn enqueue_write(
+            &mut self,
+            _fd: types::Fd,
+            _ptr: *const u8,
+            len: u32,
+            _offset: u64,
+            rw_flags: i32,
+            token: u64,
+        ) -> Result<()> {
+            let op = MockOp::Write { rw_flags, len };
+            self.observed_ops.push((token, op));
+            self.staged.push_back((token, op));
+            Ok(())
+        }
+
+        fn enqueue_fsync(&mut self, _fd: types::Fd, token: u64) -> Result<()> {
+            let op = MockOp::Fsync;
+            self.observed_ops.push((token, op));
+            self.staged.push_back((token, op));
+            Ok(())
+        }
+
+        fn submit(&mut self) -> io::Result<usize> {
+            if let Some(res) = self.submit_results.pop_front() {
+                let n = res?;
+                for _ in 0..n {
+                    let entry = self.staged.pop_front().expect("mock staged underflow");
+                    self.inflight.push_back(entry);
+                }
+                return Ok(n);
+            }
+            let n = match self.max_submit_per_call {
+                Some(cap) => self.staged.len().min(cap),
+                None => self.staged.len(),
+            };
+            for _ in 0..n {
+                let entry = self.staged.pop_front().expect("mock staged underflow");
+                self.inflight.push_back(entry);
+            }
+            Ok(n)
+        }
+
+        fn next_cqe(&mut self) -> Option<(u64, i32)> {
+            self.ready_cqes.pop_front()
+        }
+
+        fn wait_cqe(&mut self) -> io::Result<()> {
+            if let Some(res) = self.wait_results.pop_front() {
+                res?;
+            }
+            let count = self.complete_per_wait.min(self.inflight.len());
+            for _ in 0..count {
+                self.complete_one();
+            }
+            Ok(())
+        }
+
+        fn cq_is_empty(&mut self) -> bool {
+            self.ready_cqes.is_empty()
+        }
+
+        fn cancel_all(&mut self) -> io::Result<()> {
+            self.cancelled = true;
+            Ok(())
+        }
+    }
+
+    fn mock_engine(ring: MockRing, qd: usize, size: usize) -> Engine<MockRing> {
+        Engine {
+            ring,
+            slots: (0..qd)
+                .map(|_| Slot {
+                    buffer: Buffer::new(size),
+                    pending: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn immediate_vs_cq_batch_syscall_accounting() -> Result<()> {
+        let range = Range {
+            base: 0,
+            groups: 6,
+            size: 4096,
+        };
+        let qd = 4;
+
+        for arm in [Arm::B, Arm::C] {
+            let expected_sqes = if arm == Arm::B { 12 } else { 6 };
+
+            // Immediate: 1 submit syscall per SQE.
+            let mut imm = mock_engine(MockRing::new(), qd, range.size);
+            let (samples, stats) = drive(
+                &mut imm,
+                types::Fd(0),
+                range,
+                qd,
+                arm,
+                SubmitMode::Immediate,
+            )?;
+            assert_eq!(samples.len(), range.groups);
+            assert_eq!(stats.submitted_sqes, expected_sqes);
+            assert_eq!(stats.submit_syscalls, expected_sqes);
+            assert_eq!(stats.peak_submitted, qd);
+
+            // CqBatch with 1 CQE ready per wait: no batch barrier, submits initial fill in 1
+            // syscall.
+            let mut batch_single = mock_engine(MockRing::new(), qd, range.size);
+            let (samples, stats) = drive(
+                &mut batch_single,
+                types::Fd(0),
+                range,
+                qd,
+                arm,
+                SubmitMode::CqBatch,
+            )?;
+            assert_eq!(samples.len(), range.groups);
+            assert_eq!(stats.submitted_sqes, expected_sqes);
+            assert_eq!(stats.submit_syscalls, 1 + (expected_sqes - qd as u64));
+
+            // CqBatch with multiple CQEs ready at once: batches their generated SQEs in 1 syscall.
+            let mut ring = MockRing::new();
+            ring.complete_per_wait = 4;
+            let mut batch_multi = mock_engine(ring, qd, range.size);
+            let (samples, stats) = drive(
+                &mut batch_multi,
+                types::Fd(0),
+                range,
+                qd,
+                arm,
+                SubmitMode::CqBatch,
+            )?;
+            assert_eq!(samples.len(), range.groups);
+            assert_eq!(stats.submitted_sqes, expected_sqes);
+            assert!(stats.submit_syscalls < 1 + (expected_sqes - qd as u64));
+
+            // Verify Write flags and Fsync presence.
+            let expected_flags = if arm == Arm::C { libc::RWF_DSYNC } else { 0 };
+            let writes = batch_multi
+                .ring
+                .observed_ops
+                .iter()
+                .filter(|(_, op)| matches!(op, MockOp::Write { rw_flags, .. } if *rw_flags == expected_flags))
+                .count();
+            let fsyncs = batch_multi
+                .ring
+                .observed_ops
+                .iter()
+                .filter(|(_, op)| matches!(op, MockOp::Fsync))
+                .count();
+            assert_eq!(writes, range.groups);
+            assert_eq!(fsyncs, if arm == Arm::B { range.groups } else { 0 });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_submission_and_eintr_retries() -> Result<()> {
+        let range = Range {
+            base: 0,
+            groups: 4,
+            size: 4096,
+        };
+        let qd = 4;
+        let mut ring = MockRing::new();
+        ring.max_submit_per_call = Some(2);
+        ring.submit_results
+            .push_back(Err(io::Error::from_raw_os_error(libc::EINTR)));
+        ring.wait_results
+            .push_back(Err(io::Error::from_raw_os_error(libc::EINTR)));
+        let mut engine = mock_engine(ring, qd, range.size);
+
+        let (samples, stats) = drive(
+            &mut engine,
+            types::Fd(0),
+            range,
+            qd,
+            Arm::C,
+            SubmitMode::CqBatch,
+        )?;
+        assert_eq!(samples.len(), 4);
+        assert_eq!(stats.submitted_sqes, 4);
+        // Initial fill of 4 with cap 2 => 2 submit syscalls (plus 1 EINTR retry).
+        assert_eq!(stats.submit_syscalls, 2);
+        assert_eq!(stats.retries, 2);
+        assert_eq!(stats.peak_submitted, 4);
+
+        // Zero-progress submit must fail cleanly.
+        let mut zero_ring = MockRing::new();
+        zero_ring.submit_results.push_back(Ok(0));
+        let mut zero_engine = mock_engine(zero_ring, qd, range.size);
+        let err = drive(
+            &mut zero_engine,
+            types::Fd(0),
+            range,
+            qd,
+            Arm::C,
+            SubmitMode::Immediate,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no progress"));
+        Ok(())
+    }
+
+    #[test]
+    fn cq_batch_ooo_refill_and_error_drain() -> Result<()> {
+        let range = Range {
+            base: 0,
+            groups: 6,
+            size: 4096,
+        };
+        let qd = 4;
+
+        // Out-of-order completion in CqBatch mode with independent slot reuse.
+        let mut ooo_ring = MockRing::new();
+        ooo_ring.complete_per_wait = 2;
+        ooo_ring.complete_reverse = true;
+        let mut ooo_engine = mock_engine(ooo_ring, qd, range.size);
+        let (samples, stats) = drive(
+            &mut ooo_engine,
+            types::Fd(0),
+            range,
+            qd,
+            Arm::B,
+            SubmitMode::CqBatch,
+        )?;
+        assert_eq!(samples.len(), 6);
+        assert_eq!(stats.submitted_sqes, 12);
+        assert!(ooo_engine.slots.iter().all(|s| s.pending.is_none()));
+
+        // Mid-batch -EIO stops further refills and drains all in-flight SQEs cleanly.
+        let mut err_ring = MockRing::new();
+        err_ring.complete_per_wait = 4;
+        err_ring.fail_token = Some((2, -libc::EIO));
+        let mut err_engine = mock_engine(err_ring, qd, range.size);
+        let err = drive(
+            &mut err_engine,
+            types::Fd(0),
+            range,
+            qd,
+            Arm::B,
+            SubmitMode::CqBatch,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("CQE 2"));
+        assert!(err_engine.slots.iter().all(|s| s.pending.is_none()));
+        assert!(err_engine.ring.cq_is_empty());
+        // No replacement writes for id >= 4 should be issued after failure in the batch.
+        assert!(
+            !err_engine
+                .ring
+                .observed_ops
+                .iter()
+                .any(|(token, _)| *token >= 8)
+        );
+        Ok(())
+    }
+
     #[test]
     fn ticket_three_refills_before_one_and_two() -> Result<()> {
         for arm in [Arm::B, Arm::C] {

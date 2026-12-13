@@ -31,6 +31,23 @@ enum Arm {
     C,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+enum SubmitMode {
+    /// Submit each staged SQE immediately.
+    Immediate,
+    /// Drain ready CQEs and submit their generated SQEs together without waiting.
+    CqBatch,
+}
+
+impl SubmitMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Immediate => "immediate",
+            Self::CqBatch => "cq-batch",
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(about = "Run a single direct I/O durability cell on an unnamed temporary file")]
 struct Args {
@@ -39,6 +56,8 @@ struct Args {
     dir: PathBuf,
     #[arg(long, value_enum)]
     arm: Arm,
+    #[arg(long, value_enum, default_value_t = SubmitMode::Immediate)]
+    submit_mode: SubmitMode,
     #[arg(long, default_value_t = 1)]
     qd: usize,
     #[arg(long, default_value_t = 16)]
@@ -159,6 +178,9 @@ fn blocking(file: &File, range: Range, qd: usize, devices: &[String]) -> Result<
             before: before?,
             after,
             peak_submitted: None,
+            submit_syscalls: None,
+            wait_syscalls: None,
+            submitted_sqes: None,
             retries: 0,
         })
     })
@@ -169,6 +191,9 @@ struct Measurement {
     before: Counters,
     after: Counters,
     peak_submitted: Option<usize>,
+    submit_syscalls: Option<u64>,
+    wait_syscalls: Option<u64>,
+    submitted_sqes: Option<u64>,
     retries: u64,
 }
 
@@ -198,7 +223,7 @@ fn execute(args: &Args) -> Result<Value> {
     file.sync_all()?;
     let run = |range| match args.arm {
         Arm::A => blocking(&file, range, args.qd, &args.devices),
-        arm => ring::run(&file, range, args.qd, arm, &args.devices),
+        arm => ring::run(&file, range, args.qd, arm, args.submit_mode, &args.devices),
     };
     run(warm).context("primitive probe and warm-up")?;
     direct::verify(&file, warm)?;
@@ -207,7 +232,7 @@ fn execute(args: &Args) -> Result<Value> {
     direct::verify(&file, measured)?;
     let stats = metrics::summarize(measurement, measured, args.arm, args.qd)?;
     Ok(
-        json!({"arm":format!("{:?}",args.arm),"qd":args.qd,"group_bytes":measured.size,
+        json!({"arm":format!("{:?}",args.arm),"submit_mode":(args.arm!=Arm::A).then(||args.submit_mode.as_str()),"qd":args.qd,"group_bytes":measured.size,
         "unwritten":args.unwritten,"warmup_bytes":measured.base,"alignment":alignment,
         "readback_groups":measured.groups,"direct":true,"metrics":stats}),
     )
@@ -225,6 +250,7 @@ mod tests {
     #[test]
     fn ranges_are_disjoint_and_bounded() {
         let mut args = Args::try_parse_from(["bench", "--dir", ".", "--arm", "b"]).unwrap();
+        assert_eq!(args.submit_mode, SubmitMode::Immediate);
         let (w, m) = layout(&args).unwrap();
         assert_eq!(w.offset(w.groups), m.base);
         assert_eq!(m.groups, 65536);
@@ -233,5 +259,17 @@ mod tests {
         args.qd = 16;
         args.mib = 0;
         assert!(layout(&args).is_err());
+
+        let batch = Args::try_parse_from([
+            "bench",
+            "--dir",
+            ".",
+            "--arm",
+            "c",
+            "--submit-mode",
+            "cq-batch",
+        ])
+        .unwrap();
+        assert_eq!(batch.submit_mode, SubmitMode::CqBatch);
     }
 }

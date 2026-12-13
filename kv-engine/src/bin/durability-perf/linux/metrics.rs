@@ -80,6 +80,7 @@ fn device_depth(before: &Counters, after: &Counters) -> Result<Value> {
     Ok(json!({"mean":total,"members":members}))
 }
 
+#[derive(Debug)]
 pub(super) struct Sample {
     pub id: usize,
     pub lane: usize,
@@ -187,6 +188,7 @@ pub(super) fn summarize(m: Measurement, range: Range, arm: Arm, qd: usize) -> Re
         "groups":s.len(),"elapsed_seconds":seconds,"durable_mib_per_sec":mib/seconds,"groups_per_sec":s.len() as f64/seconds,
         "window":window(s,qd)?,"device_write_qd_estimate":device_depth(&m.before,&m.after)?,
         "mean_group_depth":depth,"peak_submitted_unreaped_sqes":m.peak_submitted,
+        "submit_syscalls":m.submit_syscalls,"wait_syscalls":m.wait_syscalls,"submitted_sqes":m.submitted_sqes,
         "durable_ns":latency(s,|x|x.end-x.start),
         "write_ns":latency(s,|x|x.write_done-x.start),
         "sync_ns":(arm!=Arm::C).then(||latency(s,|x|x.end-x.write_done)),

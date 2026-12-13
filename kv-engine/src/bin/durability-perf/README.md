@@ -41,6 +41,9 @@ affinity, filesystem, kernel, device metadata and exit status with the output.
 - Mean group depth is summed issue-to-completion time divided by elapsed time.
   The ring peak counts accepted SQEs awaiting CQE consumption. Neither metric
   measures device queue depth. Arm A has no SQE count.
+- `submit_syscalls`, `wait_syscalls`, and `submitted_sqes` record the exact
+  `io_uring` submission/wait syscall counts and accepted SQE count for Arms B
+  and C (null for Arm A).
 - CPU deltas bracket the issuing loop and include coordination. Process CPU and
   host busy seconds per durable GiB are separate views. Host ticks include
   unrelated work. Small smoke cells can fall below tick resolution.
@@ -51,10 +54,19 @@ affinity, filesystem, kernel, device metadata and exit status with the output.
 
 ## Sliding window diagnostics
 
-B and C submit one SQE at a time on the same loop. After the initial fill,
-each observed CQE triggers its sync or replacement submission before the next
-CQE is consumed. A B write keeps its slot until sync succeeds. Any terminal
-success can release its own buffer immediately. An error stops refill.
+B and C share the same event loop and support `--submit-mode immediate|cq-batch`
+(default `immediate`):
+
+- `immediate` (used for the initial RFC 037 M1 matrix): submits each SQE as
+  soon as it is staged.
+- `cq-batch` (for sensitivity checks if Arm C passes the initial gates): drains
+  all currently ready CQEs without waiting to accumulate completions, then
+  submits their generated SQEs together. It introduces no batch barrier.
+
+After the initial fill, each observed CQE triggers its sync or replacement
+submission without waiting for slow predecessors. A B write keeps its slot
+until sync succeeds. Any terminal success can release its own buffer
+immediately. An error stops refill and drains remaining in-flight CQEs.
 
 The benchmark reconstructs metrics.window after timing from ticket IDs,
 worker or slot IDs and timestamps. Ratios range from zero to one.
