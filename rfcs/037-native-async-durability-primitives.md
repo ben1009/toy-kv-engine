@@ -1,6 +1,6 @@
 # RFC 037 — Durability primitives for Native Async WAL I/O
 
-Status: M1 completed on GCP (2026-12-13) — [175-run report](../docs/wal/benchmarks/rfc-037-m1-gcp-20261213/README.md): no two adjacent depths passed all §4.2 gates (QD=1 numeric thresholds met with host CPU/attribution inconclusive; QD=2 failed P99 +87.82%; QD=4/8/16 saturated the ~670 MiB/s RAID0 ceiling); targeted follow-up diagnostics planned before any WAL proposal.
+Status: M1 did not pass §4.2 ([175-run report](../docs/wal/benchmarks/rfc-037-m1-gcp-20261213/README.md)); M1b ([72-run matched-throughput & kernel trace report](../docs/wal/benchmarks/rfc-037-m1b-gcp-20261213/README.md)) met the §4.4 alternative research entry for standalone M2 (4 KiB initialized and 4/16 KiB unwritten-extent B/C study) before any WAL proposal.
 
 ## 1. Question and scope
 
@@ -134,6 +134,17 @@ This separates small-write cost from extent conversion and inode updates.
 Initialized overwrite results alone cannot qualify real WAL traffic.
 A later integration study must cover segment rotation and heterogeneous
 DATA and FRONTIER sizes. No result here changes the WAL protocol.
+
+### 4.4 Alternative research entry for M2 (via M1b)
+
+Although M1 did not pass §4.2 at two adjacent depths due to device-bandwidth
+saturation above QD2 and a QD2 P99 regression, M1b established across 15/15
+matched-throughput pairs at 300/450/600 MiB/s that `RWF_DSYNC` reduces
+process/schedstat CPU/GiB while bypassing per-group `io-wq` enqueues (`0` vs
+`16,448`). Without retroactively marking M1 as passed, these M1b findings
+authorize the standalone M2 microbenchmark (4 KiB initialized overwrites and
+4/16 KiB unwritten-extent B/C comparisons at QD 1/2/4) as a prerequisite before
+any WAL protocol proposal.
 
 ## 5. WAL integration boundary
 
