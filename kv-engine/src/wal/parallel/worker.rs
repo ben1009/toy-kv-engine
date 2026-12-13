@@ -809,7 +809,7 @@ const MAX_OUTSTANDING_SQES: usize = RING_SIZE;
 const DIRECT_IO_ALIGNMENT: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct GroupId(u64);
+pub(crate) struct GroupId(pub(crate) u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct RequestId(u64);
@@ -3532,7 +3532,7 @@ impl<B: WorkerBuffer> IoWorker<B> {
                 }
                 if durability_handler.as_ref().is_some_and(|handler| {
                     handler.sqe_durability_mode() == WalSqeDurabilityMode::DirectDsync
-                }) && let Err(error) = probe_io_uring_rwf_dsync(&mut ring)
+                }) && let Err(error) = probe_io_uring_rwf_dsync(&mut ring, &worker_file)
                 {
                     let _ = startup_tx.send(Err(error));
                     return Err(anyhow!("WAL io_uring RWF_DSYNC probe failed"));
@@ -4358,16 +4358,61 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
     }
 }
 
-pub(crate) fn probe_io_uring_rwf_dsync(ring: &mut io_uring::IoUring) -> Result<()> {
+struct ProbeTempFileGuard {
+    path: std::path::PathBuf,
+}
+
+impl Drop for ProbeTempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub(crate) fn probe_io_uring_rwf_dsync_in_dir(
+    ring: &mut io_uring::IoUring,
+    dir: &std::path::Path,
+) -> Result<()> {
+    static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     const PROBE_USER_DATA: u64 = u64::MAX;
-    let sqe =
-        io_uring::opcode::Write::new(io_uring::types::Fixed(WAL_FD_INDEX), std::ptr::null(), 0)
-            .offset(0)
-            .rw_flags(libc::RWF_DSYNC)
-            .build()
-            .user_data(PROBE_USER_DATA);
-    // SAFETY: 0-byte Write SQE references no user buffer and targets the
-    // already-registered `WAL_FD_INDEX` on this worker-private ring.
+
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe_path = dir.join(format!(
+        ".toykv-rwf-dsync-probe-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    let _cleanup = ProbeTempFileGuard {
+        path: probe_path.clone(),
+    };
+    let probe_file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&probe_path)
+        .with_context(|| {
+            format!(
+                "open temporary O_DIRECT probe file at {}",
+                probe_path.display()
+            )
+        })?;
+
+    let mut buf = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+    buf.as_mut_slice().fill(0xA5);
+    buf.set_len(DIRECT_IO_ALIGNMENT);
+
+    let sqe = io_uring::opcode::Write::new(
+        io_uring::types::Fd(probe_file.as_raw_fd()),
+        buf.as_ptr(),
+        DIRECT_IO_ALIGNMENT as u32,
+    )
+    .offset(0)
+    .rw_flags(libc::RWF_DSYNC)
+    .build()
+    .user_data(PROBE_USER_DATA);
+    // SAFETY: `buf` is 4096-byte aligned and remains valid and pinned until the
+    // probe CQE is reaped below; `probe_file` remains open until after reap.
     unsafe {
         ring.submission()
             .push(&sqe)
@@ -4393,11 +4438,30 @@ pub(crate) fn probe_io_uring_rwf_dsync(ring: &mut io_uring::IoUring) -> Result<(
     );
     let res = cqe.result();
     ensure!(
-        res == 0,
-        "WAL io_uring RWF_DSYNC probe failed (fail-closed): result={res} ({})",
+        res == DIRECT_IO_ALIGNMENT as i32,
+        "WAL io_uring RWF_DSYNC probe failed (fail-closed): expected {DIRECT_IO_ALIGNMENT} bytes, got result={res} ({})",
         std::io::Error::from_raw_os_error(-res)
     );
+    drop(probe_file);
     Ok(())
+}
+
+pub(crate) fn probe_io_uring_rwf_dsync(
+    ring: &mut io_uring::IoUring,
+    wal_file: &File,
+) -> Result<()> {
+    let fd_link = format!("/proc/self/fd/{}", wal_file.as_raw_fd());
+    let wal_path = std::fs::read_link(&fd_link)
+        .with_context(|| format!("resolve WAL directory via {fd_link} for RWF_DSYNC probe"))?;
+    ensure!(
+        !wal_path.to_string_lossy().ends_with(" (deleted)"),
+        "cannot probe RWF_DSYNC on unlinked WAL file {}",
+        wal_path.display()
+    );
+    let dir = wal_path
+        .parent()
+        .context("WAL path has no parent directory for RWF_DSYNC probe")?;
+    probe_io_uring_rwf_dsync_in_dir(ring, dir)
 }
 
 pub(crate) fn build_staged_sqe(
@@ -9638,16 +9702,20 @@ mod tests {
 
     #[test]
     fn probe_io_uring_rwf_dsync_succeeds_on_direct_file() -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("probe_dsync.wal");
-        let file = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(true)
-            .custom_flags(libc::O_DIRECT)
             .open(&path)?;
-        file.set_len(DIRECT_IO_ALIGNMENT as u64)?;
+        let expected = vec![0x5A_u8; DIRECT_IO_ALIGNMENT];
+        file.write_all(&expected)?;
+        file.sync_all()?;
+
         let mut ring = match io_uring::IoUring::new(8) {
             Ok(ring) => ring,
             Err(err) => {
@@ -9655,8 +9723,146 @@ mod tests {
                 return Ok(());
             }
         };
-        ring.submitter().register_files(&[file.as_raw_fd()])?;
-        super::probe_io_uring_rwf_dsync(&mut ring)?;
+        super::probe_io_uring_rwf_dsync(&mut ring, &file)?;
+
+        file.seek(SeekFrom::Start(0))?;
+        let mut actual = vec![0_u8; DIRECT_IO_ALIGNMENT];
+        file.read_exact(&mut actual)?;
+        assert_eq!(actual, expected, "RWF_DSYNC probe must not alter WAL file");
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())?
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".toykv-rwf-dsync-probe-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "probe temp file was not cleaned up");
+        Ok(())
+    }
+
+    #[test]
+    fn dsync_multi_sqe_write_group_partial_completion_and_short_write() -> Result<()> {
+        let mut core = WorkerCore::<DirectBuf>::new();
+
+        // Group 1: two 4 KiB buffers -> partial completion must NOT retire the group
+        // until both SQEs complete with full byte counts.
+        let mut b0 = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        b0.set_len(DIRECT_IO_ALIGNMENT);
+        let mut b1 = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        b1.set_len(DIRECT_IO_ALIGNMENT);
+        let group1 = WriteGroup::new(
+            0..2,
+            vec![
+                WriteBuffer::new(b0, 4096, DIRECT_IO_ALIGNMENT),
+                WriteBuffer::new(b1, 8192, DIRECT_IO_ALIGNMENT),
+            ],
+        )
+        .expect("valid group1");
+        let g1_id = core
+            .enqueue(group1)
+            .map_err(|e| anyhow!("enqueue group1: {e:?}"))?;
+        let staged1 = core
+            .stage_sqes(4)
+            .map_err(|e| anyhow!("stage group1: {e:?}"))?;
+        assert_eq!(staged1.len(), 2);
+        let mut tags1 = Vec::new();
+        for item in staged1 {
+            let (tag, _) =
+                super::build_staged_sqe(item, None, super::WalSqeDurabilityMode::DirectDsync)?;
+            core.mark_tag_submitted(tag)
+                .map_err(|e| anyhow!("mark_tag_submitted group1: {e:?}"))?;
+            tags1.push(tag);
+        }
+
+        // Complete SQE 0 only -> buffer 0 retired, group 1 still incomplete.
+        let events0 = core
+            .complete_write(super::RequestId(tags1[0].token), DIRECT_IO_ALIGNMENT as i32)
+            .map_err(|e| anyhow!("complete group1 sqe0: {e:?}"))?;
+        assert!(
+            events0
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::BufferRetired(_))),
+            "SQE 0 buffer must be retired immediately on CQE"
+        );
+        assert!(
+            !events0
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::GroupFinished(_))),
+            "group 1 must NOT finish before SQE 1 completes"
+        );
+
+        // Complete SQE 1 -> group 1 becomes durable with full write_count and write_bytes.
+        let events1 = core
+            .complete_write(super::RequestId(tags1[1].token), DIRECT_IO_ALIGNMENT as i32)
+            .map_err(|e| anyhow!("complete group1 sqe1: {e:?}"))?;
+        let finished1 = events1
+            .iter()
+            .find_map(|e| match e {
+                WorkerEvent::GroupFinished(res) => Some(res),
+                _ => None,
+            })
+            .context("expected GroupFinished for group1")?;
+        assert_eq!(finished1.group_id, g1_id.0);
+        assert_eq!(finished1.tickets, 0..2);
+        assert!(finished1.error.is_none());
+        assert_eq!(finished1.write_count, 2);
+        assert_eq!(finished1.write_bytes, (DIRECT_IO_ALIGNMENT * 2) as u64);
+
+        // Group 2: two 4 KiB buffers where SQE 0 short-writes (2048 < 4096) and SQE 1
+        // succeeds -> GroupFinished must report an error so tickets are never marked durable.
+        let mut b2 = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        b2.set_len(DIRECT_IO_ALIGNMENT);
+        let mut b3 = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        b3.set_len(DIRECT_IO_ALIGNMENT);
+        let group2 = WriteGroup::new(
+            2..4,
+            vec![
+                WriteBuffer::new(b2, 12288, DIRECT_IO_ALIGNMENT),
+                WriteBuffer::new(b3, 16384, DIRECT_IO_ALIGNMENT),
+            ],
+        )
+        .expect("valid group2");
+        core.enqueue(group2)
+            .map_err(|e| anyhow!("enqueue group2: {e:?}"))?;
+        let staged2 = core
+            .stage_sqes(4)
+            .map_err(|e| anyhow!("stage group2: {e:?}"))?;
+        assert_eq!(staged2.len(), 2);
+        let mut tags2 = Vec::new();
+        for item in staged2 {
+            let (tag, _) =
+                super::build_staged_sqe(item, None, super::WalSqeDurabilityMode::DirectDsync)?;
+            core.mark_tag_submitted(tag)
+                .map_err(|e| anyhow!("mark_tag_submitted group2: {e:?}"))?;
+            tags2.push(tag);
+        }
+        let events2_part = core
+            .complete_write(
+                super::RequestId(tags2[0].token),
+                (DIRECT_IO_ALIGNMENT / 2) as i32,
+            )
+            .map_err(|e| anyhow!("complete group2 short write: {e:?}"))?;
+        assert!(
+            !events2_part
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::GroupFinished(_)))
+        );
+        let events2 = core
+            .complete_write(super::RequestId(tags2[1].token), DIRECT_IO_ALIGNMENT as i32)
+            .map_err(|e| anyhow!("complete group2 sqe1: {e:?}"))?;
+        let finished2 = events2
+            .iter()
+            .find_map(|e| match e {
+                WorkerEvent::GroupFinished(res) => Some(res),
+                _ => None,
+            })
+            .context("expected GroupFinished error for group2")?;
+        assert!(
+            finished2.error.is_some(),
+            "short write must fail the WriteGroup"
+        );
         Ok(())
     }
 }
