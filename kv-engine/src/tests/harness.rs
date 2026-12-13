@@ -308,20 +308,18 @@ pub fn compaction_bench(storage: Arc<KvEngine>) {
     }
 
     // Wait for compaction to converge — require 5 consecutive stable
-    // snapshots, L0 to be empty, AND no pending compaction task.
-    // This prevents exiting between compaction rounds when levels briefly
-    // appear stable under slow sanitizer builds. Bounded to 60s (300 × 200ms).
+    // snapshots AND no pending compaction task (allowing < trigger L0 SSTs
+    // under Leveled/SimpleLeveled). Bounded to 30s (150 × 200ms).
     let mut stable_count = 0;
     let mut prev_snapshot = storage.inner.state.load_full();
-    for _ in 0..300 {
+    for _ in 0..150 {
         std::thread::sleep(Duration::from_millis(200));
         let snapshot = storage.inner.state.load_full();
-        if snapshot.l0_sstables.is_empty()
-            && storage
-                .inner
-                .compaction_controller
-                .generate_compaction_task(&snapshot)
-                .is_none()
+        if storage
+            .inner
+            .compaction_controller
+            .generate_compaction_task(&snapshot)
+            .is_none()
             && prev_snapshot.levels == snapshot.levels
             && prev_snapshot.l0_sstables == snapshot.l0_sstables
         {
