@@ -17,6 +17,11 @@ path = "src/bin/chaos-child.rs"
 required-features = ["chaos-testing"]
 
 [[bin]]
+name = "durability-perf"
+path = "src/bin/durability-perf/main.rs"
+required-features = ["bench"]
+
+[[bin]]
 name = "phase-change-bench"
 path = "src/bin/phase-change-bench.rs"
 required-features = ["bench"]
