@@ -1,6 +1,6 @@
 # RFC 037 — Durability primitives for Native Async WAL I/O
 
-Status: M1 did not pass §4.2 ([175-run report](../docs/wal/benchmarks/rfc-037-m1-gcp-20261213/README.md)); M1b ([72-run matched-throughput & kernel trace report](../docs/wal/benchmarks/rfc-037-m1b-gcp-20261213/README.md)) met the §4.4 alternative research entry for M2; M2 ([96-run 4 KiB & unwritten-extent report](../docs/wal/benchmarks/rfc-037-m2-gcp-20261213/README.md)) passed all 9 cells on throughput (`+8.34%` to `+82.99%`), process CPU (`-74.70%` to `-83.57%`), and zero `io-wq` dispatch, clearing `RWF_DSYNC` for WAL protocol design in RFC 038.
+Status: Closed (standalone mechanism study complete across 343 runs: M1 did not pass §4.2 ([175-run report](../docs/wal/benchmarks/rfc-037-m1-gcp-20261213/README.md)); M1b ([72-run matched-throughput & kernel trace report](../docs/wal/benchmarks/rfc-037-m1b-gcp-20261213/README.md)) met the §4.4 alternative research entry for M2; M2 ([96-run 4 KiB & unwritten-extent report](../docs/wal/benchmarks/rfc-037-m2-gcp-20261213/README.md)) passed all 9 cells on throughput, process CPU, and zero `io-wq` dispatch). Next: RFC 038 evaluates `RWF_DSYNC` against the existing group-commit WAL baseline and accounts for any segment pre-initialization cost in end-to-end throughput.
 
 ## 1. Question and scope
 

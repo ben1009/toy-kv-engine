@@ -11,11 +11,14 @@ M2 tested the remaining WAL-realism questions left open after [M1b](../rfc-037-m
   - **Throughput (`>= 98%` of Arm B)**: Passed **9/9 cells** (medians `+8.34%` to `+82.99%`, **45/45** paired rounds faster).
   - **Process CPU/GiB (`>= 20%` reduction)**: Passed **9/9 cells** (medians `-74.70%` to `-83.57%`, **45/45** paired rounds lower).
   - **Scheduler CPU/GiB (`host_sched_cpu_seconds_per_gib`)**: Reduced across **9/9 cells** (`-77.37%` to `-82.11%` on `init_4k`; `-29.78%` to `-41.08%` on `unw_4k`/`unw_16k`, where `jbd2` journal commits run in a separate kernel thread).
-  - **Durable P99 / P99.9**: Medians improved in **9/9 cells** (`-4.95%` to `-66.60%` on P99; `-3.57%` to `-47.61%` on P99.9), though individual rounds showed occasional tail spikes (`+3.64%` to `+75.07%` max P99 spread).
+  - **Durable P99 / P99.9**: Medians improved in **9/9 cells** (`-4.95%` to `-66.60%` on P99; `-3.57%` to `-47.61%` on P99.9), though individual rounds showed occasional tail spikes (`+3.64%` to `+75.07%` max P99 spread; `+795.89%` max P99.9 on `init_4k` QD4 and `+317.71%` on `unw_4k` QD1).
   - **`io-wq` bypass**: Confirmed in **3/3** Arm C `trace-cmd` runs (`0` `io_uring_queue_async_work` and `0` `io-wq` worker events on `init_4k`, `unw_4k`, and `unw_16k`).
   - **Correctness**: `0` readback mismatches, `0` token errors, and `0` I/O errors across all 96 runs.
 
-**Architectural conclusion for RFC 038**: `RWF_DSYNC` is ready to serve as the Native Async WAL durability primitive. Moreover, comparing `init_4k` (`406.86 MiB/s` at QD4, `1` `jbd2_start_commit`) against `unw_4k` (`91.20 MiB/s` at QD4, `7,953` `jbd2_start_commit`s) shows that pre-initializing WAL segments (eliminating unwritten-extent conversion on the hot write path) unlocks an additional ~4.5x throughput gain at 4 KiB alongside the `RWF_DSYNC` win.
+**Architectural conclusion & scope caveats for RFC 038** (completing the **343-run** RFC 037 standalone mechanism study: `175` M1 + `72` M1b + `96` M2):
+
+- **Hot-path vs. full WAL throughput (`4.46x` caveat)**: `RWF_DSYNC` is ready to serve as the Native Async WAL durability primitive. Comparing `init_4k` (`406.86 MiB/s` at QD4, `1` `jbd2_start_commit`) against `unw_4k` (`91.20 MiB/s` at QD4, `7,953` `jbd2_start_commit`s) shows a **4.46x measured hot-path ratio only**; this benchmark does not measure background pre-zeroing, initialization, or segment-sync cost (CPU, SSD bandwidth, and write amplification), which RFC 038 must include in end-to-end WAL throughput.
+- **Standalone per-group `Fsync` vs. real WAL group commit**: Arm B issues one `Fsync` per group, whereas a real WAL amortizes one `Fsync` across multiple `DATA` frames via group commit. Therefore, the `74.70%–83.57%` process CPU reduction cannot be directly extrapolated to real WAL workloads, and RFC 038 must retain the existing group-commit WAL as its performance baseline.
 
 ## 2. Environment & Methodology
 
@@ -40,17 +43,20 @@ M2 tested the remaining WAL-realism questions left open after [M1b](../rfc-037-m
 
 All percentage deltas are **medians of the 5 per-round paired `(C - B) / B` changes**; `[min, max]` shows the 5-round spread and `wins` counts rounds where Arm C beat Arm B.
 
-| Workload | QD | B MiB/s | C MiB/s | C/B MiB/s (`[min, max]`, wins) | B Proc CPU | C Proc CPU | C/B Proc CPU (`[min, max]`, wins) | C/B Sched CPU | C/B P99 (`[min, max]`, wins) | C/B P99.9 (wins) |
+| Workload | QD | B MiB/s | C MiB/s | C/B MiB/s (`[min, max]`, wins) | B Proc CPU | C Proc CPU | C/B Proc CPU (`[min, max]`, wins) | C/B Sched CPU | C/B P99 (`[min, max]`, wins) | C/B P99.9 (`[min, max]`, wins) |
 | --- | ---: | ---: | ---: | --- | ---: | ---: | --- | ---: | --- | --- |
-| `init_4k` | 1 | 63.02 | 114.25 | **+82.65%** `[+43.59%, +83.20%]` (5/5) | 8.149 | 1.430 | **-82.56%** `[-82.60%, -71.19%]` (5/5) | -82.11% | **-41.70%** `[-53.39%, -20.09%]` (5/5) | **-9.82%** (4/5) |
-| `init_4k` | 2 | 120.87 | 221.95 | **+82.99%** `[+62.18%, +86.20%]` (5/5) | 4.971 | 0.992 | **-79.67%** `[-81.02%, -75.48%]` (5/5) | -79.15% | **-65.51%** `[-76.49%, -56.67%]` (5/5) | **-47.61%** (5/5) |
-| `init_4k` | 4 | 227.94 | 406.86 | **+78.42%** `[+40.01%, +79.73%]` (5/5) | 3.281 | 0.748 | **-77.41%** `[-77.86%, -74.03%]` (5/5) | -77.37% | **-66.60%** `[-71.65%, +75.07%]` (4/5) | **-31.98%** (4/5) |
-| `unw_4k` | 1 | 22.29 | 26.34 | **+19.28%** `[+11.51%, +27.16%]` (5/5) | 7.747 | 1.422 | **-82.15%** `[-82.84%, -81.06%]` (5/5) | -29.78% | **-15.69%** `[-24.51%, +26.24%]` (4/5) | **-3.57%** (3/5) |
-| `unw_4k` | 2 | 44.42 | 49.68 | **+11.84%** `[+9.23%, +19.20%]` (5/5) | 7.523 | 1.239 | **-83.57%** `[-83.90%, -83.18%]` (5/5) | -37.38% | **-8.28%** `[-52.81%, +11.40%]` (4/5) | **-17.03%** (4/5) |
-| `unw_4k` | 4 | 83.56 | 91.20 | **+8.84%** `[+8.31%, +11.99%]` (5/5) | 6.673 | 1.296 | **-80.41%** `[-80.92%, -80.28%]` (5/5) | -30.00% | **-4.95%** `[-14.76%, +9.69%]` (4/5) | **-11.58%** (5/5) |
-| `unw_16k` | 1 | 89.32 | 109.17 | **+21.03%** `[+16.56%, +25.35%]` (5/5) | 2.021 | 0.431 | **-78.94%** `[-79.53%, -78.07%]` (5/5) | -31.93% | **-24.95%** `[-40.29%, -23.97%]` (5/5) | **-29.25%** (5/5) |
-| `unw_16k` | 2 | 180.62 | 202.62 | **+12.23%** `[+10.32%, +13.86%]` (5/5) | 2.007 | 0.417 | **-79.22%** `[-79.48%, -77.88%]` (5/5) | -41.08% | **-8.87%** `[-19.14%, +3.64%]` (4/5) | **-14.80%** (5/5) |
-| `unw_16k` | 4 | 348.67 | 377.74 | **+8.34%** `[+4.37%, +13.89%]` (5/5) | 1.749 | 0.438 | **-74.70%** `[-75.63%, -74.21%]` (5/5) | -33.69% | **-6.11%** `[-37.10%, +7.32%]` (3/5) | **-22.96%** (5/5) |
+| `init_4k` | 1 | 63.02 | 114.25 | **+82.65%** `[+43.59%, +83.20%]` (5/5) | 8.149 | 1.430 | **-82.56%** `[-82.60%, -71.19%]` (5/5) | -82.11% | **-41.70%** `[-53.39%, -20.09%]` (5/5) | **-9.82%** `[-22.58%, +61.93%]` (4/5) |
+| `init_4k` | 2 | 120.87 | 221.95 | **+82.99%** `[+62.18%, +86.20%]` (5/5) | 4.971 | 0.992 | **-79.67%** `[-81.02%, -75.48%]` (5/5) | -79.15% | **-65.51%** `[-76.49%, -56.67%]` (5/5) | **-47.61%** `[-58.92%, -15.64%]` (5/5) |
+| `init_4k` | 4 | 227.94 | 406.86 | **+78.42%** `[+40.01%, +79.73%]` (5/5) | 3.281 | 0.748 | **-77.41%** `[-77.86%, -74.03%]` (5/5) | -77.37% | **-66.60%** `[-71.65%, +75.07%]` (4/5) | **-31.98%** `[-41.53%, +795.89%]` (4/5) |
+| `unw_4k` | 1 | 22.29 | 26.34 | **+19.28%** `[+11.51%, +27.16%]` (5/5) | 7.747 | 1.422 | **-82.15%** `[-82.84%, -81.06%]` (5/5) | -29.78% | **-15.69%** `[-24.51%, +26.24%]` (4/5) | **-3.57%** `[-30.51%, +317.71%]` (3/5) |
+| `unw_4k` | 2 | 44.42 | 49.68 | **+11.84%** `[+9.23%, +19.20%]` (5/5) | 7.523 | 1.239 | **-83.57%** `[-83.90%, -83.18%]` (5/5) | -37.38% | **-8.28%** `[-52.81%, +11.40%]` (4/5) | **-17.03%** `[-65.09%, +12.11%]` (4/5) |
+| `unw_4k` | 4 | 83.56 | 91.20 | **+8.84%** `[+8.31%, +11.99%]` (5/5) | 6.673 | 1.296 | **-80.41%** `[-80.92%, -80.28%]` (5/5) | -30.00% | **-4.95%** `[-14.76%, +9.69%]` (4/5) | **-11.58%** `[-12.77%, -4.73%]` (5/5) |
+| `unw_16k` | 1 | 89.32 | 109.17 | **+21.03%** `[+16.56%, +25.35%]` (5/5) | 2.021 | 0.431 | **-78.94%** `[-79.53%, -78.07%]` (5/5) | -31.93% | **-24.95%** `[-40.29%, -23.97%]` (5/5) | **-29.25%** `[-80.83%, -10.23%]` (5/5) |
+| `unw_16k` | 2 | 180.62 | 202.62 | **+12.23%** `[+10.32%, +13.86%]` (5/5) | 2.007 | 0.417 | **-79.22%** `[-79.48%, -77.88%]` (5/5) | -41.08% | **-8.87%** `[-19.14%, +3.64%]` (4/5) | **-14.80%** `[-20.20%, -6.86%]` (5/5) |
+| `unw_16k` | 4 | 348.67 | 377.74 | **+8.34%** `[+4.37%, +13.89%]` (5/5) | 1.749 | 0.438 | **-74.70%** `[-75.63%, -74.21%]` (5/5) | -33.69% | **-6.11%** `[-37.10%, +7.32%]` (3/5) | **-22.96%** `[-27.95%, -16.03%]` (5/5) |
+
+> [!NOTE]
+> **P99.9 extreme single-round outliers**: While 5-round P99.9 medians improved in all 9 cells, two cells exhibited isolated single-round P99.9 spikes on Arm C: `init_4k` QD4 (`-31.98%` median, `+795.89%` in round 3) and `unw_4k` QD1 (`-3.57%` median, `+317.71%` in round 0).
 
 ### Latency Breakdown & Out-of-Order Execution (5-Round Medians, µs)
 
@@ -79,6 +85,7 @@ All percentage deltas are **medians of the 5 per-round paired `(C - B) / B` chan
 
 ### Trace & Power-Loss Evidence Caveats
 
+- On unwritten extents, Arm C increased `jbd2_start_commit` counts (`+58.3%` on `unw_16k`: `8,314` vs `5,252`; `+15.0%` on `unw_4k`: `7,953` vs `6,918`), indicating that independent per-write `RWF_DSYNC` durability can reduce filesystem-level sync coalescing when extent conversion is active.
 - `trace-cmd` ring-buffer drop counts were not separately verified; in 4 of 6 runs `block_rq_complete` is slightly below `block_rq_issue` (e.g., `49,178` vs `49,505`).
 - In `kdiag-01-init_4k-qd4-b`, `trace-summary.json` recorded 3 malformed-key timestamp lines in `event_counts` (retained in raw JSON, excluded from structured columns in [`traces.csv`](traces.csv)).
 - `RS` (`REQ_OP_READ` or `R` / `S` sync) entries in `block_rq_issue` reflect `readback_groups` verification reads after the timed measurement loop; `WS`/`WSM` counts reflect writes and metadata/journal writes during the run.
