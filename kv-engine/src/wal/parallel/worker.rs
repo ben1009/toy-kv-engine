@@ -809,7 +809,7 @@ const MAX_OUTSTANDING_SQES: usize = RING_SIZE;
 const DIRECT_IO_ALIGNMENT: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct GroupId(u64);
+pub(crate) struct GroupId(pub(crate) u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct RequestId(u64);
@@ -1234,6 +1234,13 @@ pub(crate) enum DurabilityTerminal<B> {
     Cancelled { kind: DurabilitySqeKind, token: u64 },
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum WalSqeDurabilityMode {
+    #[default]
+    BufferedFsync,
+    DirectDsync,
+}
+
 #[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) enum DurabilityNextOp<B> {
@@ -1321,9 +1328,18 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
         false
     }
 
+    fn sqe_durability_mode(&self) -> WalSqeDurabilityMode {
+        WalSqeDurabilityMode::BufferedFsync
+    }
+
     #[cfg(feature = "bench")]
     fn worker_critical_path_enabled(&self) -> bool {
         false
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_durability_sqe_submitted_count(&mut self, kind: DurabilitySqeKind) {
+        let _ = kind;
     }
 
     #[cfg(feature = "bench")]
@@ -3519,6 +3535,13 @@ impl<B: WorkerBuffer> IoWorker<B> {
                     ));
                     return Err(anyhow!("WAL io_uring file registration failed"));
                 }
+                if durability_handler.as_ref().is_some_and(|handler| {
+                    handler.sqe_durability_mode() == WalSqeDurabilityMode::DirectDsync
+                }) && let Err(error) = probe_io_uring_rwf_dsync(&worker_file)
+                {
+                    let _ = startup_tx.send(Err(error));
+                    return Err(anyhow!("WAL io_uring RWF_DSYNC probe failed"));
+                }
                 startup_tx
                     .send(Ok(()))
                     .map_err(|_| anyhow!("WAL worker startup receiver was dropped"))?;
@@ -4058,10 +4081,15 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
             let submission_queue = ring.submission();
             let available = submission_queue.capacity() - submission_queue.len();
             drop(submission_queue);
+            let durability_mode = durability_handler
+                .as_deref()
+                .map_or(WalSqeDurabilityMode::BufferedFsync, |handler| {
+                    handler.sqe_durability_mode()
+                });
             core.stage_sqes_into(available, &mut staged_sqes)
                 .map_err(|error| anyhow!("invalid WAL worker scheduling state: {error:?}"))?;
             for staged in staged_sqes.drain(..) {
-                let (tag, sqe) = build_staged_sqe(staged, async_write_min_bytes)?;
+                let (tag, sqe) = build_staged_sqe(staged, async_write_min_bytes, durability_mode)?;
                 // SAFETY: `core` owns the DirectBuf and retains it until its CQE is
                 // consumed. The ring is private to this worker thread and has no
                 // SQPOLL mode, so a pushed SQE cannot outlive this ownership path.
@@ -4335,10 +4363,158 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
     }
 }
 
+struct ProbeTempFileGuard {
+    path: std::path::PathBuf,
+}
+
+impl Drop for ProbeTempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub(crate) fn probe_io_uring_rwf_dsync_in_dir(dir: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const PROBE_USER_DATA: u64 = u64::MAX;
+
+    let mut probe_ring =
+        io_uring::IoUring::new(4).context("create temporary io_uring for RWF_DSYNC probe")?;
+
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe_path = dir.join(format!(
+        ".toykv-rwf-dsync-probe-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    let probe_file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&probe_path)
+        .with_context(|| {
+            format!(
+                "open temporary O_DIRECT probe file at {}",
+                probe_path.display()
+            )
+        })?;
+    // Construct the cleanup guard only after `create_new(true)` succeeds so an
+    // `AlreadyExists` collision can never unlink a pre-existing file.
+    let _cleanup = ProbeTempFileGuard { path: probe_path };
+
+    let mut buf = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+    buf.as_mut_slice().fill(0xA5);
+    buf.set_len(DIRECT_IO_ALIGNMENT);
+    let mut buf = Some(buf);
+
+    let sqe = io_uring::opcode::Write::new(
+        io_uring::types::Fd(probe_file.as_raw_fd()),
+        buf.as_ref().expect("probe buffer").as_ptr(),
+        DIRECT_IO_ALIGNMENT as u32,
+    )
+    .offset(0)
+    .rw_flags(libc::RWF_DSYNC)
+    .build()
+    .user_data(PROBE_USER_DATA);
+    // SAFETY: `buf` is 4096-byte aligned and remains valid and pinned until the
+    // probe CQE is reaped below (or intentionally leaked if cancellation/drain fails).
+    unsafe {
+        probe_ring
+            .submission()
+            .push(&sqe)
+            .map_err(|_| anyhow!("WAL io_uring submission queue full during RWF_DSYNC probe"))?;
+    }
+
+    let wait_res = loop {
+        match probe_ring.submit_and_wait(1) {
+            Ok(_) => break Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => break Err(err),
+        }
+    };
+    if let Err(err) = wait_res {
+        // An SQE was already pushed; cancel and drain before freeing `buf`, or
+        // leak `buf` if the kernel completion cannot be reaped.
+        let mut reaped_probe = false;
+        while let Some(cqe) = probe_ring.completion().next() {
+            if cqe.user_data() == PROBE_USER_DATA {
+                reaped_probe = true;
+            }
+        }
+        if !reaped_probe {
+            let cancel = io_uring::opcode::AsyncCancel::new(PROBE_USER_DATA)
+                .build()
+                .user_data(PROBE_USER_DATA - 1);
+            // SAFETY: `AsyncCancel` references no user memory.
+            let pushed = unsafe { probe_ring.submission().push(&cancel).is_ok() };
+            if pushed {
+                for _ in 0..2 {
+                    if probe_ring.submit_and_wait(1).is_err() {
+                        break;
+                    }
+                    while let Some(cqe) = probe_ring.completion().next() {
+                        if cqe.user_data() == PROBE_USER_DATA {
+                            reaped_probe = true;
+                        }
+                    }
+                    if reaped_probe {
+                        break;
+                    }
+                }
+            }
+        }
+        if !reaped_probe {
+            std::mem::forget(buf.take());
+        }
+        return Err(anyhow!(err)).context("WAL io_uring RWF_DSYNC probe submit_and_wait");
+    }
+
+    let cqe = probe_ring
+        .completion()
+        .next()
+        .context("WAL io_uring RWF_DSYNC probe missing completion")?;
+    ensure!(
+        cqe.user_data() == PROBE_USER_DATA,
+        "WAL io_uring RWF_DSYNC probe observed unexpected user_data={}",
+        cqe.user_data()
+    );
+    drop(buf.take());
+    let res = cqe.result();
+    ensure!(
+        res == DIRECT_IO_ALIGNMENT as i32,
+        "WAL io_uring RWF_DSYNC probe failed (fail-closed): expected {DIRECT_IO_ALIGNMENT} bytes, got result={res} ({})",
+        std::io::Error::from_raw_os_error(-res)
+    );
+    drop(probe_ring);
+    drop(probe_file);
+    Ok(())
+}
+
+pub(crate) fn probe_io_uring_rwf_dsync(wal_file: &File) -> Result<()> {
+    let fd_link = format!("/proc/self/fd/{}", wal_file.as_raw_fd());
+    let wal_path = std::fs::read_link(&fd_link)
+        .with_context(|| format!("resolve WAL directory via {fd_link} for RWF_DSYNC probe"))?;
+    ensure!(
+        !wal_path.to_string_lossy().ends_with(" (deleted)"),
+        "cannot probe RWF_DSYNC on unlinked WAL file {}",
+        wal_path.display()
+    );
+    let dir = wal_path
+        .parent()
+        .context("WAL path has no parent directory for RWF_DSYNC probe")?;
+    probe_io_uring_rwf_dsync_in_dir(dir)
+}
+
 pub(crate) fn build_staged_sqe(
     staged: StagedSqe,
     async_write_min_bytes: Option<usize>,
+    durability_mode: WalSqeDurabilityMode,
 ) -> Result<(WorkerSqeTag, io_uring::squeue::Entry)> {
+    let rw_flags = match durability_mode {
+        WalSqeDurabilityMode::BufferedFsync => 0,
+        WalSqeDurabilityMode::DirectDsync => libc::RWF_DSYNC,
+    };
     match staged {
         StagedSqe::Data(submission) => {
             let tag = WorkerSqeTag::data(submission.request_id);
@@ -4351,6 +4527,7 @@ pub(crate) fn build_staged_sqe(
                 submission.write_len as u32,
             )
             .offset(submission.file_offset)
+            .rw_flags(rw_flags)
             .build()
             // Keep large v7 extent conversion off this issuing thread.
             // Small writes and other runtimes retain ordinary dispatch.
@@ -4379,6 +4556,7 @@ pub(crate) fn build_staged_sqe(
                     submission.write_len as u32,
                 )
                 .offset(submission.file_offset)
+                .rw_flags(rw_flags)
                 .build()
                 .user_data(user_data),
                 WorkerSqeKind::Fsync => {
@@ -4858,25 +5036,31 @@ fn mark_submitted_prefix<'h, B: WorkerBuffer>(
         let tag = staged
             .pop_front()
             .expect("validated submitted prefix remains staged");
-        if let Some((submit_started_at, submit_done_at)) = submit_window
-            && let Some(handler) = durability_handler.as_deref_mut()
-        {
+        if let Some(handler) = durability_handler.as_deref_mut() {
             match tag.kind {
                 WorkerSqeKind::FrontierWrite => {
-                    handler.on_durability_sqe_submitted(
-                        DurabilitySqeKind::FrontierWrite,
-                        tag.token,
-                        submit_started_at,
-                        submit_done_at,
-                    );
+                    #[cfg(feature = "bench")]
+                    handler.on_durability_sqe_submitted_count(DurabilitySqeKind::FrontierWrite);
+                    if let Some((submit_started_at, submit_done_at)) = submit_window {
+                        handler.on_durability_sqe_submitted(
+                            DurabilitySqeKind::FrontierWrite,
+                            tag.token,
+                            submit_started_at,
+                            submit_done_at,
+                        );
+                    }
                 }
                 WorkerSqeKind::Fsync => {
-                    handler.on_durability_sqe_submitted(
-                        DurabilitySqeKind::Fsync,
-                        tag.token,
-                        submit_started_at,
-                        submit_done_at,
-                    );
+                    #[cfg(feature = "bench")]
+                    handler.on_durability_sqe_submitted_count(DurabilitySqeKind::Fsync);
+                    if let Some((submit_started_at, submit_done_at)) = submit_window {
+                        handler.on_durability_sqe_submitted(
+                            DurabilitySqeKind::Fsync,
+                            tag.token,
+                            submit_started_at,
+                            submit_done_at,
+                        );
+                    }
                 }
                 WorkerSqeKind::Data => {}
             }
@@ -8263,7 +8447,11 @@ mod tests {
             .stage_sqes(4)
             .map_err(|e| anyhow!("stage frontier: {e:?}"))?;
         assert_eq!(staged.len(), 1);
-        let (tag, sqe) = super::build_staged_sqe(staged.pop().expect("staged frontier"), None)?;
+        let (tag, sqe) = super::build_staged_sqe(
+            staged.pop().expect("staged frontier"),
+            None,
+            super::WalSqeDurabilityMode::BufferedFsync,
+        )?;
         // SAFETY: `core` owns the aligned buffer until `complete_durability_op` or `core` drop.
         unsafe {
             ring.submission()
@@ -8292,8 +8480,11 @@ mod tests {
             .stage_sqes(4)
             .map_err(|e| anyhow!("stage fsync: {e:?}"))?;
         assert_eq!(staged.len(), 1);
-        let (fsync_tag, fsync_sqe) =
-            super::build_staged_sqe(staged.pop().expect("staged fsync"), None)?;
+        let (fsync_tag, fsync_sqe) = super::build_staged_sqe(
+            staged.pop().expect("staged fsync"),
+            None,
+            super::WalSqeDurabilityMode::BufferedFsync,
+        )?;
         // SAFETY: `WAL_FD_INDEX` is registered on `ring` and remains valid for the test's lifetime.
         unsafe {
             ring.submission()
@@ -8516,7 +8707,8 @@ mod tests {
         let mut frontier_user_data = None;
         let mut data_user_data = None;
         for item in staged {
-            let (tag, sqe) = super::build_staged_sqe(item, None)?;
+            let (tag, sqe) =
+                super::build_staged_sqe(item, None, super::WalSqeDurabilityMode::BufferedFsync)?;
             let user_data = tag.encode().expect("encode tag");
             match tag.kind {
                 WorkerSqeKind::FrontierWrite => frontier_user_data = Some(user_data),
@@ -8582,8 +8774,11 @@ mod tests {
             .stage_sqes(4)
             .map_err(|e| anyhow!("stage fsync: {e:?}"))?;
         assert_eq!(staged_fsync.len(), 1);
-        let (fsync_tag, fsync_sqe) =
-            super::build_staged_sqe(staged_fsync.pop().expect("staged fsync"), None)?;
+        let (fsync_tag, fsync_sqe) = super::build_staged_sqe(
+            staged_fsync.pop().expect("staged fsync"),
+            None,
+            super::WalSqeDurabilityMode::BufferedFsync,
+        )?;
         assert_eq!(fsync_tag.kind, WorkerSqeKind::Fsync);
         // SAFETY: `WAL_FD_INDEX` is registered on `ring` and remains valid for the test's lifetime.
         unsafe {
@@ -9474,6 +9669,249 @@ mod tests {
             }]
         ));
         assert!(core.is_idle());
+        Ok(())
+    }
+
+    #[test]
+    fn build_staged_sqe_applies_rwf_dsync_only_in_direct_dsync_mode() -> Result<()> {
+        fn sqe_rw_flags(entry: &io_uring::squeue::Entry) -> u32 {
+            assert_eq!(std::mem::size_of::<io_uring::squeue::Entry>(), 64);
+            // SAFETY: `io_uring::squeue::Entry` is a 64-byte POD kernel SQE struct
+            // with no padding invariants when copied into `[u8; 64]`.
+            let bytes: [u8; 64] = unsafe { std::mem::transmute_copy(entry) };
+            u32::from_ne_bytes(bytes[28..32].try_into().expect("rw_flags slice"))
+        }
+
+        let mut buf = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        buf.set_len(DIRECT_IO_ALIGNMENT);
+        let ptr = buf.as_ptr();
+
+        let data = StagedSqe::Data(super::WriteSubmission {
+            request_id: super::RequestId(1),
+            group_id: super::GroupId(1),
+            buffer_id: super::BufferId(0),
+            file_offset: 4096,
+            buffer_ptr: ptr,
+            write_len: DIRECT_IO_ALIGNMENT,
+        });
+        let (_, buffered_data_sqe) =
+            super::build_staged_sqe(data, None, super::WalSqeDurabilityMode::BufferedFsync)?;
+        assert_eq!(sqe_rw_flags(&buffered_data_sqe), 0);
+
+        let data_dsync = StagedSqe::Data(super::WriteSubmission {
+            request_id: super::RequestId(2),
+            group_id: super::GroupId(2),
+            buffer_id: super::BufferId(0),
+            file_offset: 8192,
+            buffer_ptr: ptr,
+            write_len: DIRECT_IO_ALIGNMENT,
+        });
+        let (_, direct_data_sqe) =
+            super::build_staged_sqe(data_dsync, None, super::WalSqeDurabilityMode::DirectDsync)?;
+        assert_eq!(sqe_rw_flags(&direct_data_sqe), libc::RWF_DSYNC as u32);
+
+        let frontier = StagedSqe::Durability(super::DurabilitySqeSubmission {
+            kind: WorkerSqeKind::FrontierWrite,
+            token: 3,
+            file_offset: 12288,
+            buffer_ptr: ptr,
+            write_len: DIRECT_IO_ALIGNMENT,
+        });
+        let (_, buffered_frontier_sqe) =
+            super::build_staged_sqe(frontier, None, super::WalSqeDurabilityMode::BufferedFsync)?;
+        assert_eq!(sqe_rw_flags(&buffered_frontier_sqe), 0);
+
+        let frontier_dsync = StagedSqe::Durability(super::DurabilitySqeSubmission {
+            kind: WorkerSqeKind::FrontierWrite,
+            token: 4,
+            file_offset: 16384,
+            buffer_ptr: ptr,
+            write_len: DIRECT_IO_ALIGNMENT,
+        });
+        let (_, direct_frontier_sqe) = super::build_staged_sqe(
+            frontier_dsync,
+            None,
+            super::WalSqeDurabilityMode::DirectDsync,
+        )?;
+        assert_eq!(sqe_rw_flags(&direct_frontier_sqe), libc::RWF_DSYNC as u32);
+
+        let fsync = StagedSqe::Durability(super::DurabilitySqeSubmission {
+            kind: WorkerSqeKind::Fsync,
+            token: 5,
+            file_offset: 0,
+            buffer_ptr: std::ptr::null(),
+            write_len: 0,
+        });
+        let (_, fsync_sqe) =
+            super::build_staged_sqe(fsync, None, super::WalSqeDurabilityMode::DirectDsync)?;
+        assert_eq!(sqe_rw_flags(&fsync_sqe), 1); // FsyncFlags::DATASYNC
+        Ok(())
+    }
+
+    #[test]
+    fn probe_io_uring_rwf_dsync_succeeds_on_direct_file() -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("probe_dsync.wal");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)?;
+        let expected = vec![0x5A_u8; DIRECT_IO_ALIGNMENT];
+        file.write_all(&expected)?;
+        file.sync_all()?;
+
+        if let Err(err) = super::probe_io_uring_rwf_dsync(&file) {
+            if err.to_string().contains("Function not implemented")
+                || err.to_string().contains("Operation not permitted")
+            {
+                eprintln!("skipping probe_io_uring_rwf_dsync test (io_uring unavailable): {err:#}");
+                return Ok(());
+            }
+            return Err(err);
+        }
+
+        file.seek(SeekFrom::Start(0))?;
+        let mut actual = vec![0_u8; DIRECT_IO_ALIGNMENT];
+        file.read_exact(&mut actual)?;
+        assert_eq!(actual, expected, "RWF_DSYNC probe must not alter WAL file");
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())?
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".toykv-rwf-dsync-probe-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "probe temp file was not cleaned up");
+        Ok(())
+    }
+
+    #[test]
+    fn dsync_multi_sqe_write_group_partial_completion_and_short_write() -> Result<()> {
+        let mut core = WorkerCore::<DirectBuf>::new();
+
+        // Group 1: two 4 KiB buffers -> partial completion must NOT retire the group
+        // until both SQEs complete with full byte counts.
+        let mut b0 = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        b0.set_len(DIRECT_IO_ALIGNMENT);
+        let mut b1 = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        b1.set_len(DIRECT_IO_ALIGNMENT);
+        let group1 = WriteGroup::new(
+            0..2,
+            vec![
+                WriteBuffer::new(b0, 4096, DIRECT_IO_ALIGNMENT),
+                WriteBuffer::new(b1, 8192, DIRECT_IO_ALIGNMENT),
+            ],
+        )
+        .expect("valid group1");
+        let g1_id = core
+            .enqueue(group1)
+            .map_err(|e| anyhow!("enqueue group1: {e:?}"))?;
+        let staged1 = core
+            .stage_sqes(4)
+            .map_err(|e| anyhow!("stage group1: {e:?}"))?;
+        assert_eq!(staged1.len(), 2);
+        let mut tags1 = Vec::new();
+        for item in staged1 {
+            let (tag, _) =
+                super::build_staged_sqe(item, None, super::WalSqeDurabilityMode::DirectDsync)?;
+            core.mark_tag_submitted(tag)
+                .map_err(|e| anyhow!("mark_tag_submitted group1: {e:?}"))?;
+            tags1.push(tag);
+        }
+
+        // Complete SQE 0 only -> buffer 0 retired, group 1 still incomplete.
+        let events0 = core
+            .complete_write(super::RequestId(tags1[0].token), DIRECT_IO_ALIGNMENT as i32)
+            .map_err(|e| anyhow!("complete group1 sqe0: {e:?}"))?;
+        assert!(
+            events0
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::BufferRetired(_))),
+            "SQE 0 buffer must be retired immediately on CQE"
+        );
+        assert!(
+            !events0
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::GroupFinished(_))),
+            "group 1 must NOT finish before SQE 1 completes"
+        );
+
+        // Complete SQE 1 -> group 1 becomes durable with full write_count and write_bytes.
+        let events1 = core
+            .complete_write(super::RequestId(tags1[1].token), DIRECT_IO_ALIGNMENT as i32)
+            .map_err(|e| anyhow!("complete group1 sqe1: {e:?}"))?;
+        let finished1 = events1
+            .iter()
+            .find_map(|e| match e {
+                WorkerEvent::GroupFinished(res) => Some(res),
+                _ => None,
+            })
+            .context("expected GroupFinished for group1")?;
+        assert_eq!(finished1.group_id, g1_id.0);
+        assert_eq!(finished1.tickets, 0..2);
+        assert!(finished1.error.is_none());
+        assert_eq!(finished1.write_count, 2);
+        assert_eq!(finished1.write_bytes, (DIRECT_IO_ALIGNMENT * 2) as u64);
+
+        // Group 2: two 4 KiB buffers where SQE 0 short-writes (2048 < 4096) and SQE 1
+        // succeeds -> GroupFinished must report an error so tickets are never marked durable.
+        let mut b2 = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        b2.set_len(DIRECT_IO_ALIGNMENT);
+        let mut b3 = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        b3.set_len(DIRECT_IO_ALIGNMENT);
+        let group2 = WriteGroup::new(
+            2..4,
+            vec![
+                WriteBuffer::new(b2, 12288, DIRECT_IO_ALIGNMENT),
+                WriteBuffer::new(b3, 16384, DIRECT_IO_ALIGNMENT),
+            ],
+        )
+        .expect("valid group2");
+        core.enqueue(group2)
+            .map_err(|e| anyhow!("enqueue group2: {e:?}"))?;
+        let staged2 = core
+            .stage_sqes(4)
+            .map_err(|e| anyhow!("stage group2: {e:?}"))?;
+        assert_eq!(staged2.len(), 2);
+        let mut tags2 = Vec::new();
+        for item in staged2 {
+            let (tag, _) =
+                super::build_staged_sqe(item, None, super::WalSqeDurabilityMode::DirectDsync)?;
+            core.mark_tag_submitted(tag)
+                .map_err(|e| anyhow!("mark_tag_submitted group2: {e:?}"))?;
+            tags2.push(tag);
+        }
+        let events2_part = core
+            .complete_write(
+                super::RequestId(tags2[0].token),
+                (DIRECT_IO_ALIGNMENT / 2) as i32,
+            )
+            .map_err(|e| anyhow!("complete group2 short write: {e:?}"))?;
+        assert!(
+            !events2_part
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::GroupFinished(_)))
+        );
+        let events2 = core
+            .complete_write(super::RequestId(tags2[1].token), DIRECT_IO_ALIGNMENT as i32)
+            .map_err(|e| anyhow!("complete group2 sqe1: {e:?}"))?;
+        let finished2 = events2
+            .iter()
+            .find_map(|e| match e {
+                WorkerEvent::GroupFinished(res) => Some(res),
+                _ => None,
+            })
+            .context("expected GroupFinished error for group2")?;
+        assert!(
+            finished2.error.is_some(),
+            "short write must fail the WriteGroup"
+        );
         Ok(())
     }
 }

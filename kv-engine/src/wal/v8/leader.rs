@@ -313,6 +313,8 @@ pub(crate) struct WalV8ParallelWriter {
     io_diagnostics: WalIoDiagnostics,
     #[cfg(feature = "bench")]
     worker_critical_path: Option<Arc<Mutex<crate::wal::WalWorkerCriticalPathSnapshot>>>,
+    #[cfg(feature = "bench")]
+    worker_durability_counters: Arc<WorkerDurabilityCounters>,
     point_buffer_preallocation_enabled: bool,
     effective_config: WalV8EffectiveConfig,
     #[cfg(test)]
@@ -1495,6 +1497,7 @@ pub(crate) enum WalV8WorkerFsyncMode {
     #[default]
     IoUring,
     SyncFdatasync,
+    RwfDsync,
 }
 
 #[cfg(feature = "bench")]
@@ -1509,8 +1512,9 @@ impl WalV8WorkerFsyncMode {
         match text {
             "io_uring" => Ok(Self::IoUring),
             "sync_fdatasync" => Ok(Self::SyncFdatasync),
+            "rwf_dsync" => Ok(Self::RwfDsync),
             other => anyhow::bail!(
-                "unsupported {WAL_V8_WORKER_FSYNC_MODE_ENV}={other:?}; expected io_uring or sync_fdatasync"
+                "unsupported {WAL_V8_WORKER_FSYNC_MODE_ENV}={other:?}; expected io_uring, sync_fdatasync, or rwf_dsync"
             ),
         }
     }
@@ -1523,6 +1527,7 @@ impl WalV8WorkerFsyncMode {
         match self {
             Self::IoUring => "io_uring",
             Self::SyncFdatasync => "sync_fdatasync",
+            Self::RwfDsync => "rwf_dsync",
         }
     }
 }
@@ -2222,7 +2227,8 @@ impl WalV8EffectiveConfig {
             extent_policy_scan_diagnostics_enabled: requested
                 .extent_policy_scan_diagnostics_enabled,
             #[cfg(feature = "bench")]
-            data_submit_ready_order: requested.data_submit_ready_order,
+            data_submit_ready_order: requested.data_submit_ready_order
+                || requested.worker_fsync_mode == WalV8WorkerFsyncMode::RwfDsync,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: requested.point_direct_frame_enabled,
             #[cfg(feature = "bench")]
@@ -9585,6 +9591,8 @@ struct PendingDurabilityCycle {
     extent_credit_consumed: bool,
     fsync_started: Option<Instant>,
     fsync_elapsed: Option<Duration>,
+    durability_latency: Option<Duration>,
+    frontier_write_started: Option<Instant>,
     #[cfg(feature = "bench")]
     validated_prefix: Option<super::worker_durability::ValidatedReadyPrefix>,
     #[cfg(feature = "bench")]
@@ -9595,8 +9603,6 @@ struct PendingDurabilityCycle {
     preparation_cpu_ns: u64,
     #[cfg(feature = "bench")]
     extent_wait_ns: u64,
-    #[cfg(feature = "bench")]
-    frontier_write_started: Option<Instant>,
     #[cfg(feature = "bench")]
     frontier_write_ns: u64,
     #[cfg(feature = "bench")]
@@ -10114,6 +10120,7 @@ struct WalV8DurabilityStateMachine {
     coordinator: WalV8ParallelCoordinator,
     coordinator_retry_after: Option<Instant>,
     coordinator_retry_budget: Duration,
+    dsync_mode: bool,
 }
 
 #[cfg(feature = "bench")]
@@ -10134,7 +10141,13 @@ impl WalV8DurabilityStateMachine {
             coordinator,
             coordinator_retry_after: None,
             coordinator_retry_budget: Duration::from_micros(DEFAULT_WORKER_COORDINATOR_RETRY_US),
+            dsync_mode: false,
         }
+    }
+
+    #[allow(dead_code)]
+    fn set_dsync_mode(&mut self, enabled: bool) {
+        self.dsync_mode = enabled;
     }
 
     #[allow(dead_code)]
@@ -10347,9 +10360,9 @@ impl WalV8DurabilityStateMachine {
             .context("ExtentPending cycle missing frontier buffer")?;
         let token = self.alloc_token();
         let file_offset = cycle.reservation.frame_offset;
+        cycle.frontier_write_started = Some(Instant::now());
         #[cfg(feature = "bench")]
         {
-            cycle.frontier_write_started = Some(Instant::now());
             cycle.frontier_write_ns = 0;
         }
         self.ring.slots[slot_idx].state = CycleSlotState::FrontierInflight { cycle, token };
@@ -10758,9 +10771,9 @@ impl WalV8DurabilityStateMachine {
                     .context("ExtentPending cycle missing frontier buffer")?;
                 let token = self.alloc_token();
                 let file_offset = cycle.reservation.frame_offset;
+                cycle.frontier_write_started = Some(Instant::now());
                 #[cfg(feature = "bench")]
                 {
-                    cycle.frontier_write_started = Some(Instant::now());
                     cycle.frontier_write_ns = 0;
                 }
                 self.ring.slots[slot_idx].state = CycleSlotState::FrontierInflight { cycle, token };
@@ -10798,9 +10811,9 @@ impl WalV8DurabilityStateMachine {
             .context("PendingDurabilityCycle missing frontier buffer")?;
         let token = self.alloc_token();
         let file_offset = cycle.reservation.frame_offset;
+        cycle.frontier_write_started = Some(Instant::now());
         #[cfg(feature = "bench")]
         {
-            cycle.frontier_write_started = Some(Instant::now());
             cycle.frontier_write_ns = 0;
         }
         self.coalescing_deadline = None;
@@ -10921,10 +10934,21 @@ impl WalV8DurabilityStateMachine {
                         "wal_v8.parallel.after_frontier_write",
                     );
                     drop(completed.buffer.take());
+                    let frontier_elapsed = cycle
+                        .frontier_write_started
+                        .take()
+                        .map(|started| started.elapsed());
                     #[cfg(feature = "bench")]
-                    if let Some(started) = cycle.frontier_write_started.take() {
-                        cycle.frontier_write_ns =
-                            started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    if let Some(elapsed) = frontier_elapsed {
+                        cycle.frontier_write_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+                    }
+                    if self.dsync_mode {
+                        #[cfg(feature = "chaos-testing")]
+                        crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_fdatasync");
+                        cycle.durability_latency = frontier_elapsed;
+                        self.ring.slots[slot_idx].state =
+                            CycleSlotState::CompletedWaitPredecessor { cycle };
+                        return Ok(DurabilityNextOp::None);
                     }
                     if self.ring.can_issue_fsync()
                         && (slot_idx == self.ring.head || self.ring.max_inflight_fsyncs_limit > 1)
@@ -10998,6 +11022,7 @@ impl WalV8DurabilityStateMachine {
                         .fsync_started
                         .take()
                         .map(|start| completed_at.saturating_duration_since(start));
+                    cycle.durability_latency = cycle.fsync_elapsed;
                     #[cfg(feature = "bench")]
                     if slot_idx != self.ring.head {
                         cycle.trace.waiting_predecessor_since = Some(completed_at);
@@ -11825,6 +11850,15 @@ impl Drop for WorkerCriticalPathCollector {
     }
 }
 
+#[cfg(feature = "bench")]
+#[derive(Default)]
+struct WorkerDurabilityCounters {
+    fsync_sqe_count: AtomicU64,
+    data_dsync_cqe_count: AtomicU64,
+    frontier_dsync_cqe_count: AtomicU64,
+    durability_completion_count: AtomicU64,
+}
+
 struct WalV8WorkerDurabilityHandler {
     state_machine: WalV8DurabilityStateMachine,
     pending_data_completions: Vec<std::ops::Range<u64>>,
@@ -11874,6 +11908,9 @@ struct WalV8WorkerDurabilityHandler {
     data_completion_deferred_count: usize,
     #[cfg(test)]
     shadow_local: Option<super::worker_durability::WorkerLocalDurabilityState>,
+    dsync_mode: bool,
+    #[cfg(feature = "bench")]
+    durability_counters: Arc<WorkerDurabilityCounters>,
 }
 
 impl WalV8WorkerDurabilityHandler {
@@ -11944,7 +11981,23 @@ impl WalV8WorkerDurabilityHandler {
             data_completion_deferred_count: 0,
             #[cfg(test)]
             shadow_local,
+            dsync_mode: false,
+            #[cfg(feature = "bench")]
+            durability_counters: Arc::new(WorkerDurabilityCounters::default()),
         }
+    }
+
+    #[cfg(feature = "bench")]
+    fn with_durability_counters(mut self, counters: Arc<WorkerDurabilityCounters>) -> Self {
+        self.durability_counters = counters;
+        self
+    }
+
+    #[allow(dead_code)]
+    fn with_dsync_mode(mut self, enabled: bool) -> Self {
+        self.dsync_mode = enabled;
+        self.state_machine.set_dsync_mode(enabled);
+        self
     }
 
     #[allow(dead_code)]
@@ -12156,7 +12209,8 @@ impl WalV8WorkerDurabilityHandler {
         #[cfg(test)]
         let mut shadow_published: Option<(u64, super::digest::WalV8Digest)> = None;
         let result = self.state_machine.finish_publish(|mut cycle| {
-            let sync_latency = cycle.fsync_elapsed.take();
+            let physical_fsync_latency = cycle.fsync_elapsed.take();
+            let durability_latency = cycle.durability_latency.take().or(physical_fsync_latency);
             #[cfg(feature = "bench")]
             if let Some(start) = cycle.trace.waiting_predecessor_since
                 && let Some(profile) = progress.profile()
@@ -12166,7 +12220,7 @@ impl WalV8WorkerDurabilityHandler {
                     .wal_v8_completed_wait_predecessor_ns
                     .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            published_sync_latency = sync_latency;
+            published_sync_latency = durability_latency;
             // Hold `frontier.lock()` across the entire publication cycle so
             // `sync()` / `close_segment_driver()` barriers and readers never
             // observe an advanced `durable_ticket_end` paired with a stale FRONTIER.
@@ -12281,7 +12335,7 @@ impl WalV8WorkerDurabilityHandler {
             previous.frontier = cycle.frontier;
             previous.offset = cycle.reservation.frame_offset;
             previous.digest = cycle.frontier_digest;
-            if let Some(latency) = sync_latency {
+            if let Some(latency) = durability_latency {
                 previous.last_sync_latency = Some(latency);
             }
             cycle.cycle_guard.complete();
@@ -12291,7 +12345,7 @@ impl WalV8WorkerDurabilityHandler {
                 profile.record_wal_commit_group(groups, cycle.data_bytes);
                 profile.record_wal_frontier_write(WAL_V8_FRAME_LEN as u64, cycle.frontier_write_ns);
                 profile.record_wal_sync(groups);
-                if let Some(latency) = sync_latency {
+                if let Some(latency) = physical_fsync_latency {
                     profile
                         .record_wal_fdatasync_ns(latency.as_nanos().min(u64::MAX as u128) as u64);
                 }
@@ -12577,6 +12631,13 @@ impl WalV8WorkerDurabilityHandler {
             &terminal,
             DurabilityTerminal::Completed(op) if op.kind == DurabilitySqeKind::Fsync && op.result == 0
         );
+        let is_frontier_dsync_completed = self.dsync_mode
+            && matches!(
+                &terminal,
+                DurabilityTerminal::Completed(op)
+                    if op.kind == DurabilitySqeKind::FrontierWrite
+                        && op.result == WAL_V8_FRAME_LEN as i32
+            );
         let mut next_op = match self
             .state_machine
             .on_terminal(map_durability_terminal(terminal))
@@ -12589,6 +12650,16 @@ impl WalV8WorkerDurabilityHandler {
         };
         if is_fsync_completed {
             self.fsync_completions_in_batch += 1;
+            self.durability_counters
+                .durability_completion_count
+                .fetch_add(1, Ordering::Relaxed);
+        } else if is_frontier_dsync_completed {
+            self.durability_counters
+                .frontier_dsync_cqe_count
+                .fetch_add(1, Ordering::Relaxed);
+            self.durability_counters
+                .durability_completion_count
+                .fetch_add(1, Ordering::Relaxed);
         }
         while self.state_machine.is_ready_to_publish() {
             let cq_before_publish = cq_ring_len.map(|len_fn| len_fn());
@@ -12696,6 +12767,9 @@ impl WalV8WorkerDurabilityHandler {
                     let cq_before_publish = cq_ring_len.map(|len_fn| len_fn());
                     self.finish_publish()?;
                     self.fsync_completions_in_batch += 1;
+                    self.durability_counters
+                        .durability_completion_count
+                        .fetch_add(1, Ordering::Relaxed);
                     if let (Some(before), Some(len_fn), Some(collector)) =
                         (cq_before_publish, cq_ring_len, self.critical_path.as_mut())
                     {
@@ -12768,10 +12842,24 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         self.state_machine.coordinator.wake_segment_driver_waiters();
     }
 
+    fn sqe_durability_mode(&self) -> crate::wal::parallel_worker::WalSqeDurabilityMode {
+        if self.dsync_mode {
+            crate::wal::parallel_worker::WalSqeDurabilityMode::DirectDsync
+        } else {
+            crate::wal::parallel_worker::WalSqeDurabilityMode::BufferedFsync
+        }
+    }
+
     fn on_data_group_finished(&mut self, result: &GroupWriteResult) -> Result<()> {
         if let Some(error) = &result.error {
             self.poison_and_wake();
             anyhow::bail!("WAL DATA worker reported terminal failure: {error}");
+        }
+        #[cfg(feature = "bench")]
+        if self.dsync_mode && result.write_count > 0 {
+            self.durability_counters
+                .data_dsync_cqe_count
+                .fetch_add(result.write_count, Ordering::Relaxed);
         }
         if self.state_machine.is_poisoned() || self.state_machine.coordinator.is_poisoned() {
             self.poison_and_wake();
@@ -13297,6 +13385,15 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 .profile()
                 .as_ref()
                 .is_some_and(|p| p.wal_v8_durability_cycle_trace_enabled())
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_durability_sqe_submitted_count(&mut self, kind: DurabilitySqeKind) {
+        if kind == DurabilitySqeKind::Fsync {
+            self.durability_counters
+                .fsync_sqe_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     #[cfg(feature = "bench")]
@@ -13935,6 +14032,10 @@ impl WalV8LeaderWriter {
             worker_coordinator_retry_mode: "timer",
             worker_durability_state_mode: "coordinator",
             worker_fsync_mode: "io_uring",
+            worker_fsync_sqe_count: 0,
+            worker_data_dsync_cqe_count: 0,
+            worker_frontier_dsync_cqe_count: 0,
+            worker_durability_completion_count: 0,
             worker_critical_path_enabled: false,
             worker_critical_path_snapshot: None,
             dedicated_durability_diagnostics_enabled: false,
@@ -14238,7 +14339,8 @@ impl WalV8LeaderWriter {
                 );
                 ensure!(
                     requested.worker_fsync_mode == WalV8WorkerFsyncMode::IoUring,
-                    "TOYKV_BENCH_V8_WORKER_FSYNC_MODE=sync_fdatasync requires worker durability"
+                    "TOYKV_BENCH_V8_WORKER_FSYNC_MODE={} requires worker durability",
+                    requested.worker_fsync_mode.as_str()
                 );
             }
         }
@@ -14421,6 +14523,8 @@ impl WalV8LeaderWriter {
         #[cfg(all(feature = "bench", test))]
         let worker_sync_fdatasync_calls = Arc::new(AtomicU64::new(0));
         #[cfg(feature = "bench")]
+        let worker_durability_counters = Arc::new(WorkerDurabilityCounters::default());
+        #[cfg(feature = "bench")]
         let worker_critical_path: Option<
             Arc<Mutex<crate::wal::WalWorkerCriticalPathSnapshot>>,
         > = (worker_durability_enabled && requested.worker_critical_path_enabled).then(|| {
@@ -14456,6 +14560,9 @@ impl WalV8LeaderWriter {
                 #[cfg(feature = "bench")]
                 let worker_max_inflight_fsyncs = requested.worker_max_inflight_fsyncs;
                 #[cfg(feature = "bench")]
+                let worker_dsync_mode =
+                    requested.worker_fsync_mode == WalV8WorkerFsyncMode::RwfDsync;
+                #[cfg(feature = "bench")]
                 let sync_fdatasync_file =
                     if requested.worker_fsync_mode == WalV8WorkerFsyncMode::SyncFdatasync {
                         Some(
@@ -14468,6 +14575,9 @@ impl WalV8LeaderWriter {
                     };
                 #[cfg(feature = "bench")]
                 let worker_critical_path_for_handler = worker_critical_path.clone();
+                #[cfg(feature = "bench")]
+                let worker_durability_counters_for_handler =
+                    Arc::clone(&worker_durability_counters);
                 #[cfg(test)]
                 let after_publish_hook_for_handler =
                     Arc::clone(&after_publish_before_frontier_update_hook);
@@ -14521,6 +14631,8 @@ impl WalV8LeaderWriter {
                             .with_max_inflight_fsyncs(worker_max_inflight_fsyncs)
                             .with_worker_durability_state_mode(worker_durability_state_mode)
                             .with_sync_fdatasync_file(sync_fdatasync_file)
+                            .with_dsync_mode(worker_dsync_mode)
+                            .with_durability_counters(worker_durability_counters_for_handler)
                             .with_prepare_overlap_budget(prepare_overlap_budget);
                         #[cfg(all(feature = "bench", test))]
                         let handler = handler
@@ -14600,6 +14712,8 @@ impl WalV8LeaderWriter {
             io_diagnostics,
             #[cfg(feature = "bench")]
             worker_critical_path,
+            #[cfg(feature = "bench")]
+            worker_durability_counters,
             point_buffer_preallocation_enabled,
             effective_config,
             #[cfg(test)]
@@ -15307,6 +15421,22 @@ impl WalV8ParallelWriter {
         diagnostics.worker_durability_state_mode =
             self.effective_config.worker_durability_state_mode.as_str();
         diagnostics.worker_fsync_mode = self.effective_config.worker_fsync_mode.as_str();
+        diagnostics.worker_fsync_sqe_count = self
+            .worker_durability_counters
+            .fsync_sqe_count
+            .load(Ordering::Relaxed);
+        diagnostics.worker_data_dsync_cqe_count = self
+            .worker_durability_counters
+            .data_dsync_cqe_count
+            .load(Ordering::Relaxed);
+        diagnostics.worker_frontier_dsync_cqe_count = self
+            .worker_durability_counters
+            .frontier_dsync_cqe_count
+            .load(Ordering::Relaxed);
+        diagnostics.worker_durability_completion_count = self
+            .worker_durability_counters
+            .durability_completion_count
+            .load(Ordering::Relaxed);
         diagnostics.worker_critical_path_enabled =
             self.effective_config.worker_critical_path_enabled;
         diagnostics.worker_critical_path_snapshot = self
@@ -16932,6 +17062,8 @@ fn build_pending_durability_cycle_from_reservation(
         extent_credit_consumed,
         fsync_started: None,
         fsync_elapsed: None,
+        durability_latency: None,
+        frontier_write_started: None,
         #[cfg(feature = "bench")]
         validated_prefix,
         #[cfg(feature = "bench")]
@@ -16942,8 +17074,6 @@ fn build_pending_durability_cycle_from_reservation(
         preparation_cpu_ns: 0,
         #[cfg(feature = "bench")]
         extent_wait_ns: 0,
-        #[cfg(feature = "bench")]
-        frontier_write_started: None,
         #[cfg(feature = "bench")]
         frontier_write_ns: 0,
         #[cfg(feature = "bench")]
@@ -17100,6 +17230,8 @@ impl WalV8ParallelWriter {
             extent_credit_consumed: true,
             fsync_started: None,
             fsync_elapsed: None,
+            durability_latency: None,
+            frontier_write_started: None,
             #[cfg(feature = "bench")]
             validated_prefix: None,
             #[cfg(feature = "bench")]
@@ -17110,8 +17242,6 @@ impl WalV8ParallelWriter {
             preparation_cpu_ns,
             #[cfg(feature = "bench")]
             extent_wait_ns,
-            #[cfg(feature = "bench")]
-            frontier_write_started: None,
             #[cfg(feature = "bench")]
             frontier_write_ns: 0,
             #[cfg(feature = "bench")]
@@ -37559,6 +37689,7 @@ mod tests {
                         extent_credit_consumed: false,
                         fsync_started: None,
                         fsync_elapsed: None,
+                        durability_latency: None,
                         validated_prefix: None,
                         data_bytes: 0,
                         preparation_wall_ns: 0,
@@ -38224,6 +38355,10 @@ mod tests {
         assert_eq!(
             WalV8WorkerFsyncMode::from_value(Some(OsStr::new("sync_fdatasync")))?,
             WalV8WorkerFsyncMode::SyncFdatasync
+        );
+        assert_eq!(
+            WalV8WorkerFsyncMode::from_value(Some(OsStr::new("rwf_dsync")))?,
+            WalV8WorkerFsyncMode::RwfDsync
         );
         assert!(WalV8WorkerFsyncMode::from_value(Some(OsStr::new("invalid"))).is_err());
         let non_utf8 = OsStr::from_bytes(&[0xff, 0xfe]);
@@ -39791,8 +39926,20 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let wal_path = dir.path().join("u3c_1a_cycle_ring.wal");
         let installed = install_empty(&wal_path, header())?;
-        let writer =
-            open_parallel_with_progress_mode(&wal_path, &installed, WalV8ProgressMode::Cursor)?;
+        let writer = match open_parallel_with_progress_mode(
+            &wal_path,
+            &installed,
+            WalV8ProgressMode::Cursor,
+        ) {
+            Ok(writer) => writer,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping rfc038 m1 dsync state machine test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
         assert!(sm.is_idle());
         assert_eq!(sm.active_cycle_count(), 0);
@@ -40391,6 +40538,7 @@ mod tests {
             extent_credit_consumed: false,
             fsync_started: None,
             fsync_elapsed: None,
+            durability_latency: None,
             validated_prefix: Some(prefix2),
             data_bytes: 4096,
             preparation_wall_ns: 0,
@@ -41303,6 +41451,787 @@ mod tests {
             }
         }
         reopened.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn dsync_state_machine_skips_fsync_and_publishes_on_frontier_cqe() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wal_path = dir.path().join("rfc038_m1_dsync_sm.wal");
+        let installed = install_empty(&wal_path, header())?;
+        let writer = match open_parallel_with_progress_mode(
+            &wal_path,
+            &installed,
+            WalV8ProgressMode::Cursor,
+        ) {
+            Ok(writer) => writer,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping rfc038 m1 dsync state machine test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut sm = WalV8DurabilityStateMachine::new(writer.coordinator.clone());
+        sm.set_dsync_mode(true);
+
+        let b = batch(1);
+        let prepared = writer.preflight_batch_with_write_class(
+            &b,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let job = writer.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(prepared),
+            1,
+            b.recorded_at,
+        )?;
+        job.finish()?;
+        let snapshot = writer
+            .coordinator
+            .apply_worker_data_group_and_snapshot(&(0..1))?;
+        let previous = writer.frontier.lock();
+        let outcome = writer.prepare_durability_cycle_nonblocking(
+            &previous,
+            snapshot.durable_ticket_end,
+            &snapshot.ready_prefix,
+            false,
+            Instant::now(),
+        )?;
+        drop(previous);
+        let cycle = match outcome {
+            NonblockingPrepareOutcome::Prepared(cycle) => cycle,
+            _ => anyhow::bail!("expected Prepared outcome"),
+        };
+
+        let frontier_token = match sm.begin_cycle(cycle)? {
+            DurabilityNextOp::EnqueueFrontierWrite { token, .. } => token,
+            other => anyhow::bail!("expected EnqueueFrontierWrite, got {:?}", other.identity()),
+        };
+
+        // EINTR must retry EnqueueFrontierWrite without enqueueing Fsync.
+        let mut retry_buf = DirectBuf::new(WAL_V8_FRAME_LEN);
+        retry_buf.set_len(WAL_V8_FRAME_LEN);
+        let retry_token =
+            match sm.on_terminal(DurabilityTerminal::Completed(CompletedDurabilityOp {
+                kind: DurabilitySqeKind::FrontierWrite,
+                token: frontier_token,
+                result: -libc::EINTR,
+                write_len: WAL_V8_FRAME_LEN,
+                buffer: Some(retry_buf),
+            }))? {
+                DurabilityNextOp::EnqueueFrontierWrite { token, .. } => token,
+                other => anyhow::bail!(
+                    "expected EINTR retry EnqueueFrontierWrite, got {:?}",
+                    other.identity()
+                ),
+            };
+
+        // Full FRONTIER write CQE in DSYNC mode must skip Fsync and become publish-ready.
+        let next = sm.on_terminal(DurabilityTerminal::Completed(CompletedDurabilityOp {
+            kind: DurabilitySqeKind::FrontierWrite,
+            token: retry_token,
+            result: WAL_V8_FRAME_LEN as i32,
+            write_len: WAL_V8_FRAME_LEN,
+            buffer: None,
+        }))?;
+        assert!(matches!(next, DurabilityNextOp::None));
+        assert_eq!(sm.inflight_fsync_count(), 0);
+        assert!(sm.is_ready_to_publish());
+        sm.finish_publish(|ready| {
+            assert_eq!(ready.ticket_end, 1);
+            assert!(ready.fsync_elapsed.is_none());
+            assert!(ready.durability_latency.is_some());
+            Ok(())
+        })?;
+
+        // Short write / negative CQE must poison and fail closed (use a fresh
+        // writer so background IoWorker completion of cycle 1 cannot race).
+        drop(writer);
+        let wal_path2 = dir.path().join("rfc038_m1_dsync_sm_err.wal");
+        let installed2 = install_empty(&wal_path2, header())?;
+        let writer2 =
+            open_parallel_with_progress_mode(&wal_path2, &installed2, WalV8ProgressMode::Cursor)?;
+        let mut sm2 = WalV8DurabilityStateMachine::new(writer2.coordinator.clone());
+        sm2.set_dsync_mode(true);
+        let b2 = batch(1);
+        let p2 = writer2.preflight_batch_with_write_class(
+            &b2,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j2 = writer2.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p2),
+            1,
+            b2.recorded_at,
+        )?;
+        j2.finish()?;
+        let s2 = writer2
+            .coordinator
+            .apply_worker_data_group_and_snapshot(&(0..1))?;
+        let previous2 = writer2.frontier.lock();
+        let c2 = match writer2.prepare_durability_cycle_nonblocking(
+            &previous2,
+            s2.durable_ticket_end,
+            &s2.ready_prefix,
+            false,
+            Instant::now(),
+        )? {
+            NonblockingPrepareOutcome::Prepared(cycle) => cycle,
+            _ => anyhow::bail!("expected Prepared outcome for cycle 2"),
+        };
+        drop(previous2);
+        let t2 = match sm2.begin_cycle(c2)? {
+            DurabilityNextOp::EnqueueFrontierWrite { token, .. } => token,
+            other => anyhow::bail!(
+                "expected EnqueueFrontierWrite for cycle 2, got {:?}",
+                other.identity()
+            ),
+        };
+        // 1. Short write on FRONTIER must poison and fail closed.
+        assert!(
+            sm2.on_terminal(DurabilityTerminal::Completed(CompletedDurabilityOp {
+                kind: DurabilitySqeKind::FrontierWrite,
+                token: t2,
+                result: (WAL_V8_FRAME_LEN / 2) as i32,
+                write_len: WAL_V8_FRAME_LEN,
+                buffer: None,
+            }))
+            .is_err()
+        );
+        assert!(sm2.is_poisoned());
+
+        // 2. Negative CQE (-EIO) on FRONTIER must also poison and fail closed.
+        drop(writer2);
+        let wal_path3 = dir.path().join("rfc038_m1_dsync_sm_eio.wal");
+        let installed3 = install_empty(&wal_path3, header())?;
+        let writer3 =
+            open_parallel_with_progress_mode(&wal_path3, &installed3, WalV8ProgressMode::Cursor)?;
+        let mut sm3 = WalV8DurabilityStateMachine::new(writer3.coordinator.clone());
+        sm3.set_dsync_mode(true);
+        let b3 = batch(1);
+        let p3 = writer3.preflight_batch_with_write_class(
+            &b3,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j3 = writer3.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p3),
+            1,
+            b3.recorded_at,
+        )?;
+        j3.finish()?;
+        let s3 = writer3
+            .coordinator
+            .apply_worker_data_group_and_snapshot(&(0..1))?;
+        let previous3 = writer3.frontier.lock();
+        let c3 = match writer3.prepare_durability_cycle_nonblocking(
+            &previous3,
+            s3.durable_ticket_end,
+            &s3.ready_prefix,
+            false,
+            Instant::now(),
+        )? {
+            NonblockingPrepareOutcome::Prepared(cycle) => cycle,
+            _ => anyhow::bail!("expected Prepared outcome for cycle 3"),
+        };
+        drop(previous3);
+        let t3 = match sm3.begin_cycle(c3)? {
+            DurabilityNextOp::EnqueueFrontierWrite { token, .. } => token,
+            other => anyhow::bail!(
+                "expected EnqueueFrontierWrite for cycle 3, got {:?}",
+                other.identity()
+            ),
+        };
+        assert!(
+            sm3.on_terminal(DurabilityTerminal::Completed(CompletedDurabilityOp {
+                kind: DurabilitySqeKind::FrontierWrite,
+                token: t3,
+                result: -libc::EIO,
+                write_len: WAL_V8_FRAME_LEN,
+                buffer: None,
+            }))
+            .is_err()
+        );
+        assert!(sm3.is_poisoned());
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn dsync_wal_end_to_end_concurrent_writes_and_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rfc038_m1_dsync_e2e.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+        requested.worker_fsync_mode = WalV8WorkerFsyncMode::RwfDsync;
+
+        let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
+            Ok(owner) => Arc::new(owner),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping rfc038 m1 dsync e2e test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let diag = owner.io_diagnostics();
+        assert!(diag.worker_durability_enabled);
+        assert_eq!(diag.worker_durability_state_mode, "worker_local");
+        assert_eq!(diag.worker_fsync_mode, "rwf_dsync");
+
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 8;
+        let expected_total = (THREADS * PER_THREAD) as u64;
+        let admit_seq = Arc::new(Mutex::new(0_u64));
+        let mut handles = Vec::with_capacity(THREADS);
+        for _tid in 0..THREADS {
+            let writer = Arc::clone(&owner);
+            let admit_seq = Arc::clone(&admit_seq);
+            handles.push(thread::spawn(move || -> Result<()> {
+                for _ in 0..PER_THREAD {
+                    let b;
+                    let j = {
+                        let mut guard = admit_seq.lock();
+                        *guard += 1;
+                        let seq = *guard;
+                        b = batch(seq);
+                        let p = writer.preflight_batch_with_write_class(
+                            &b,
+                            LIVE_WAL_V5_LIMITS,
+                            WalV8WriteClass::Point,
+                        )?;
+                        writer.admit_prepared_point_batch(
+                            WalV8PointAdmissionScratch::new(p),
+                            seq,
+                            b.recorded_at,
+                        )?
+                    };
+                    let ticket = j.assignment().segment_ticket;
+                    j.finish()?;
+                    drop(b);
+                    writer.wait_durable(ticket)?;
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("dsync writer thread panicked"))??;
+        }
+
+        owner.close_segment_driver()?;
+        let end_diag = owner.io_diagnostics();
+        assert_eq!(end_diag.worker_fsync_sqe_count, 0);
+        assert!(end_diag.worker_data_dsync_cqe_count >= expected_total);
+        assert!(end_diag.worker_frontier_dsync_cqe_count > 0);
+        assert_eq!(
+            end_diag.worker_durability_completion_count,
+            end_diag.worker_frontier_dsync_cqe_count
+        );
+        assert_eq!(owner.coordinator.durable_ticket_end(), expected_total);
+        let durable_frontier = owner.frontier.lock().frontier;
+        drop(owner);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        let replayed = replayed_batches(&path, &recovered)?;
+        assert_eq!(replayed.len(), expected_total as usize);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn dsync_data_ooo_completion_respects_contiguous_frontier_prefix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wal_path = dir.path().join("rfc038_m1_dsync_ooo_prefix.wal");
+        let wal_header = header();
+        let installed = install_empty(&wal_path, wal_header)?;
+        let writer = match open_parallel_with_progress_mode(
+            &wal_path,
+            &installed,
+            WalV8ProgressMode::Cursor,
+        ) {
+            Ok(writer) => writer,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping dsync ooo prefix test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        for seq in 1..=2_u64 {
+            let b = batch(seq);
+            let p = writer.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let j = writer.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p),
+                seq,
+                b.recorded_at,
+            )?;
+            j.finish()?;
+        }
+
+        let counters = Arc::new(WorkerDurabilityCounters::default());
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: writer.coordinator.clone(),
+            pending_frontier_offsets: Arc::new(crossbeam_queue::SegQueue::new()),
+            frames_ready: Arc::new(Condvar::new()),
+            extent_preallocator: None,
+            extent_preparation: None,
+            progress: Arc::new(crate::wal::parallel_worker::WalSyncProgress::default()),
+            ticket_resources: Arc::clone(&writer.ticket_resources),
+            frontier: Arc::clone(&writer.frontier),
+            has_reservation_owner: false,
+            physical_header_digest: writer.physical_header_digest,
+            initial_prefix_digest: writer.initial_prefix_digest,
+            max_file_size: MAX_WAL_FILE_SIZE,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Off,
+            worker_coordinator_retry_us: DEFAULT_WORKER_COORDINATOR_RETRY_US,
+            worker_critical_path: None,
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        })
+        .with_worker_durability_state_mode(WalV8WorkerDurabilityStateMode::WorkerLocal)
+        .with_dsync_mode(true)
+        .with_durability_counters(Arc::clone(&counters));
+
+        // Out-of-order completion: ticket 1..2 arrives before ticket 0..1.
+        handler.on_data_group_finished(&crate::wal::parallel_worker::GroupWriteResult {
+            group_id: 2,
+            tickets: 1..2,
+            write_count: 1,
+            write_bytes: WAL_V8_FRAME_LEN as u64,
+            error: None,
+        })?;
+        assert!(matches!(
+            handler.poll_durability(Instant::now())?,
+            DurabilityNextOp::None
+        ));
+        assert_eq!(writer.coordinator.durable_ticket_end(), 0);
+
+        // Now ticket 0..1 completes -> contiguous prefix 0..2 becomes eligible for FRONTIER.
+        handler.on_data_group_finished(&crate::wal::parallel_worker::GroupWriteResult {
+            group_id: 1,
+            tickets: 0..1,
+            write_count: 1,
+            write_bytes: WAL_V8_FRAME_LEN as u64,
+            error: None,
+        })?;
+        let frontier_token = match handler.poll_durability(Instant::now())? {
+            DurabilityNextOp::EnqueueFrontierWrite { token, .. } => token,
+            other => anyhow::bail!(
+                "expected EnqueueFrontierWrite for [0, 2), got {:?}",
+                other.identity()
+            ),
+        };
+        let after = handler.on_durability_terminal(DurabilityTerminal::Completed(
+            CompletedDurabilityOp {
+                kind: DurabilitySqeKind::FrontierWrite,
+                token: frontier_token,
+                result: WAL_V8_FRAME_LEN as i32,
+                write_len: WAL_V8_FRAME_LEN,
+                buffer: None,
+            },
+        ))?;
+        assert!(matches!(after, DurabilityNextOp::None));
+        assert_eq!(writer.coordinator.durable_ticket_end(), 2);
+        assert!(handler.last_sync_latency.is_some());
+        assert!(writer.frontier.lock().last_sync_latency.is_some());
+        assert_eq!(counters.fsync_sqe_count.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.data_dsync_cqe_count.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.frontier_dsync_cqe_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            counters.durability_completion_count.load(Ordering::Relaxed),
+            1
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn dsync_wal_orphan_tail_recovery_after_drop() -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rfc038_m1_dsync_crash.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+        requested.worker_fsync_mode = WalV8WorkerFsyncMode::RwfDsync;
+
+        let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
+            Ok(owner) => Arc::new(owner),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping dsync crash recovery test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        const COMMITS: u64 = 16;
+        for seq in 1..=COMMITS {
+            let b = batch(seq);
+            let p = owner.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let j = owner.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p),
+                seq,
+                b.recorded_at,
+            )?;
+            let ticket = j.assignment().segment_ticket;
+            j.finish()?;
+            owner.wait_durable(ticket)?;
+        }
+
+        let durable_frontier = owner.frontier.lock().frontier;
+        let last_frontier_end = owner.coordinator.last_frontier_end();
+        // Drop WITHOUT calling close_segment_driver() to simulate abnormal exit.
+        drop(owner);
+
+        // Append an orphan DATA-like frame beyond the last durable FRONTIER to simulate
+        // an out-of-order RWF_DSYNC DATA write that landed before a FRONTIER was written.
+        let mut raw = std::fs::OpenOptions::new().write(true).open(&path)?;
+        raw.seek(SeekFrom::Start(last_frontier_end))?;
+        raw.write_all(&vec![0xAB_u8; WAL_V8_FRAME_LEN])?;
+        raw.sync_all()?;
+        drop(raw);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        let replayed = replayed_batches(&path, &recovered)?;
+        assert_eq!(replayed.len(), COMMITS as usize);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "bench", target_os = "linux"))]
+    #[test]
+    fn dsync_wal_kv_engine_segment_rotation_and_recovery() -> Result<()> {
+        struct OverrideReset;
+        impl Drop for OverrideReset {
+            fn drop(&mut self) {
+                WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(None));
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            target_sst_size: 32 * 1024,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+        requested.worker_fsync_mode = WalV8WorkerFsyncMode::RwfDsync;
+        WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(Some(requested)));
+        let _reset = OverrideReset;
+
+        let engine = match crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping dsync_wal_kv_engine_segment_rotation_and_recovery (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: Duration::from_millis(50),
+                max_segment_bytes: 1024 * 1024,
+                max_unarchived_bytes: 64 * 1024 * 1024,
+                max_source_spool_bytes: 256 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        }) {
+            if is_io_uring_unavailable_error(&error) {
+                eprintln!(
+                    "skipping dsync_wal_kv_engine_segment_rotation_and_recovery (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            return Err(error);
+        }
+
+        const TOTAL_KEYS: usize = 200;
+        let value_payload = "v".repeat(8192);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut initial_diag = None;
+        for i in 0..TOTAL_KEYS {
+            let k = format!("dsync_rot_k_{i:04}");
+            let v = format!("{i:04}_{value_payload}");
+            loop {
+                match engine.put(k.as_bytes(), v.as_bytes()) {
+                    Ok(()) => break,
+                    Err(err)
+                        if (format!("{err:#}")
+                            .contains("commit admission is stopped at a PITR barrier")
+                            || format!("{err:#}").contains(
+                                "v8 WAL segment rotation required before retrying batch",
+                            ))
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if i == 0 {
+                let diag = engine
+                    .benchmark_wal_io_diagnostics()
+                    .context("initial V8 WAL diagnostics")?;
+                assert_eq!(diag.worker_fsync_mode, "rwf_dsync");
+                assert_eq!(diag.worker_fsync_sqe_count, 0);
+                initial_diag = Some(diag);
+            }
+        }
+        let initial_diag = initial_diag.context("initial V8 WAL diagnostics missing")?;
+        let post_diag = engine
+            .benchmark_wal_io_diagnostics()
+            .context("post-rotation V8 WAL diagnostics")?;
+        assert_ne!(
+            post_diag.data.inode, initial_diag.data.inode,
+            "expected WAL segment rotation to install a new Active inode"
+        );
+        assert_eq!(post_diag.worker_fsync_mode, "rwf_dsync");
+        assert_eq!(post_diag.worker_fsync_sqe_count, 0);
+        assert!(post_diag.worker_data_dsync_cqe_count > 0);
+        assert!(post_diag.worker_frontier_dsync_cqe_count > 0);
+        engine.close()?;
+        drop(engine);
+
+        WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(None));
+        let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+            &db,
+            opts,
+            crate::wal::WalIoMode::Parallel,
+        )?;
+        for i in 0..TOTAL_KEYS {
+            let k = format!("dsync_rot_k_{i:04}");
+            let v = format!("{i:04}_{value_payload}");
+            assert_eq!(reopened.get(k.as_bytes())?, Some(bytes::Bytes::from(v)));
+        }
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "bench", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_dsync_worker_durability_crashes_at_durability_boundaries() -> Result<()> {
+        const CHILD_WAL_ENV: &str = "TOY_KV_V8_DSYNC_CRASH_CHILD_WAL";
+        const CHILD_ACK_ENV: &str = "TOY_KV_V8_DSYNC_CRASH_CHILD_ACK";
+        const TEST_NAME: &str = "wal::v8::leader::tests::failpoint_dsync_worker_durability_crashes_at_durability_boundaries";
+        const CRASH_POINTS: [(&str, u64, u64); 4] = [
+            ("wal_v8.parallel.after_data_write", 0, 0),
+            ("wal_v8.parallel.after_frontier_write", 1, 1),
+            ("wal_v8.parallel.after_fdatasync", 1, 1),
+            ("wal_v8.parallel.after_durable_publish", 1, 1),
+        ];
+
+        if let (Some(wal_path), Some(ack_path)) = (
+            std::env::var_os(CHILD_WAL_ENV),
+            std::env::var_os(CHILD_ACK_ENV),
+        ) {
+            let wal_path = Path::new(&wal_path);
+            let scratch_path = wal_path.with_extension("empty-fixture.wal");
+            let boundary = create_empty_active(&scratch_path, header())?;
+            std::fs::remove_file(&scratch_path)?;
+            let installed = super::super::install::recover_and_install_active(
+                wal_path,
+                &[boundary],
+                header().predecessor,
+                LIVE_WAL_V5_LIMITS,
+                MAX_WAL_FILE_SIZE,
+            )?;
+            let worker_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(wal_path)?;
+            let sync_file = OpenOptions::new().read(true).write(true).open(wal_path)?;
+            let (leader, _quota_owner) = open_accounted_writer(
+                wal_path,
+                &installed,
+                MAX_WAL_FILE_SIZE,
+                2 * MAX_WAL_FILE_SIZE,
+                FRAME_LEN_U64,
+                sync_file,
+            )?;
+            let mut requested = WalV8RequestedConfig::candidate();
+            requested.worker_durability_enabled = true;
+            requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+            requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+            requested.worker_fsync_mode = WalV8WorkerFsyncMode::RwfDsync;
+            let writer =
+                leader.into_parallel_with_worker_file_and_config(worker_file, requested)?;
+            let owner = WalV8ParallelOwner::open(writer)?;
+            let diag = owner.io_diagnostics();
+            assert!(diag.worker_durability_enabled);
+            assert_eq!(diag.worker_fsync_mode, "rwf_dsync");
+
+            let value = batch(10);
+            let prepared = owner.preflight_batch_with_write_class(
+                &value,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = owner.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(prepared),
+                10,
+                value.recorded_at,
+            )?;
+            let ticket = job.assignment().segment_ticket;
+            job.finish()?;
+            owner.wait_durable(ticket)?;
+            std::fs::write(ack_path, b"acknowledged")?;
+            anyhow::bail!("configured DSYNC worker-durability crash point did not stop the child")
+        }
+
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
+        std::fs::create_dir_all(&parent)?;
+        'crash_points: for (crash_point, expected_min_ticket_end, expected_max_ticket_end) in
+            CRASH_POINTS
+        {
+            let directory = tempfile::tempdir_in(&parent)?;
+            let wal_path = directory.path().join("active-v8-dsync.wal");
+            let ack_path = directory.path().join("acknowledged");
+            let marker_path = directory.path().join("crash.marker");
+            let anchor = create_empty_active(&wal_path, header())?;
+            if let Err(error) = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(&wal_path)
+            {
+                if error.raw_os_error() == Some(libc::EINVAL) {
+                    eprintln!(
+                        "skipping {crash_point} in DSYNC worker durability mode (O_DIRECT unsupported on test fs): {error}"
+                    );
+                    continue;
+                }
+                return Err(error.into());
+            }
+
+            let mut child = Command::new(std::env::current_exe()?);
+            child
+                .arg("--exact")
+                .arg(TEST_NAME)
+                .arg("--nocapture")
+                .env(CHILD_WAL_ENV, &wal_path)
+                .env(CHILD_ACK_ENV, &ack_path)
+                .env(
+                    crate::chaos::failpoint::PARALLEL_WAL_CRASH_POINT_ENV,
+                    crash_point,
+                )
+                .env(
+                    crate::chaos::failpoint::PARALLEL_WAL_CRASH_MARKER_ENV,
+                    &marker_path,
+                )
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+
+            let mut child = child.spawn()?;
+            let marker_deadline = Instant::now() + Duration::from_secs(10);
+            while !marker_path.exists() {
+                if let Some(status) = child.try_wait()? {
+                    let output = child.wait_with_output()?;
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if stderr.contains("io_uring")
+                        && (stderr.contains("Function not implemented")
+                            || stderr.contains("Operation not permitted"))
+                    {
+                        eprintln!(
+                            "skipping {crash_point} in DSYNC worker durability mode (io_uring unavailable)"
+                        );
+                        continue 'crash_points;
+                    }
+                    anyhow::bail!(
+                        "DSYNC worker durability crash child exited early at {crash_point}: {status}\nstderr: {stderr}"
+                    );
+                }
+                if Instant::now() >= marker_deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!(
+                        "DSYNC worker durability crash child did not reach {crash_point} in time"
+                    );
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !marker_path.exists() {
+                continue;
+            }
+
+            child.kill()?;
+            let status = child.wait()?;
+            ensure!(
+                status.signal() == Some(libc::SIGKILL),
+                "DSYNC worker durability child was not killed at {crash_point}: {status}"
+            );
+            assert_eq!(std::fs::read_to_string(&marker_path)?.trim(), crash_point);
+            if crash_point != "wal_v8.parallel.after_durable_publish" {
+                assert!(!ack_path.exists(), "crashed write was acknowledged");
+            }
+
+            let recovered = super::super::install::recover_and_install_active(
+                &wal_path,
+                &[anchor],
+                header().predecessor,
+                LIVE_WAL_V5_LIMITS,
+                MAX_WAL_FILE_SIZE,
+            )?;
+            assert!(
+                (expected_min_ticket_end..=expected_max_ticket_end)
+                    .contains(&recovered.active_boundary.ticket_end),
+                "unexpected durable ticket_end {} after crash at {crash_point}",
+                recovered.active_boundary.ticket_end
+            );
+            let expected_batches = if recovered.active_boundary.ticket_end == 0 {
+                Vec::new()
+            } else {
+                vec![batch(10)]
+            };
+            assert_eq!(replayed_batches(&wal_path, &recovered)?, expected_batches);
+        }
         Ok(())
     }
 }
