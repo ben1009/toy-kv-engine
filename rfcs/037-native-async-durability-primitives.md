@@ -1,6 +1,6 @@
 # RFC 037 — Durability primitives for Native Async WAL I/O
 
-Status: M1 completed on GCP (2026-12-13) — [175-run report](../docs/wal/benchmarks/rfc-037-m1-gcp-20261213/README.md): no two adjacent depths passed all §4.2 gates (QD=1 numeric thresholds met with host CPU/attribution inconclusive; QD=2 failed P99 +87.82%; QD=4/8/16 saturated the ~670 MiB/s RAID0 ceiling); targeted follow-up diagnostics planned before any WAL proposal.
+Status: M1 ([175-run report](../docs/wal/benchmarks/rfc-037-m1-gcp-20261213/README.md)) and M1b ([72-run matched-throughput & kernel trace report](../docs/wal/benchmarks/rfc-037-m1b-gcp-20261213/README.md)) completed on GCP (2026-12-13). M1b confirmed `RWF_DSYNC` reduces CPU/GiB by 37.5%–46.7% and end-to-end P99 by 41.2%–98.6% at matched throughput while bypassing `io-wq` (`0` vs `16,448` enqueues); M2 (4 KiB initialized and 4/16 KiB unwritten-extent B/C study) is next before any WAL proposal.
 
 ## 1. Question and scope
 
