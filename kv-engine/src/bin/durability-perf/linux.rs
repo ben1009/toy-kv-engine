@@ -92,6 +92,13 @@ impl Range {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PacerStats {
+    pub spin_ns: u64,
+    pub sleep_ns: u64,
+    pub timeout_count: u64,
+}
+
 #[derive(Clone, Copy)]
 struct Pacer {
     origin: Instant,
@@ -115,18 +122,26 @@ impl Pacer {
         self.origin + Duration::from_nanos((id as f64 * self.interval_ns).round() as u64)
     }
 
-    fn wait_until(target: Instant) {
-        loop {
-            let now = Instant::now();
-            if now >= target {
-                return;
-            }
-            let rem = target - now;
-            if rem > Duration::from_micros(100) {
-                thread::sleep(rem - Duration::from_micros(50));
-            } else {
+    fn wait_until(target: Instant, stats: &mut PacerStats) {
+        let mut now = Instant::now();
+        if now >= target {
+            return;
+        }
+        let rem = target - now;
+        if rem > Duration::from_micros(100) {
+            let t0 = now;
+            thread::sleep(rem - Duration::from_micros(50));
+            now = Instant::now();
+            stats.sleep_ns += now.saturating_duration_since(t0).as_nanos() as u64;
+        }
+        if now < target {
+            let spin_start = now;
+            while Instant::now() < target {
                 std::hint::spin_loop();
             }
+            stats.spin_ns += Instant::now()
+                .saturating_duration_since(spin_start)
+                .as_nanos() as u64;
         }
     }
 }
@@ -188,11 +203,12 @@ fn blocking(
             handles.push(thread::Builder::new().spawn_scoped(scope, move || {
                 let mut buffer = Buffer::new(range.size);
                 let mut samples = Vec::with_capacity(range.groups / qd);
+                let mut pacer_stats = PacerStats::default();
                 drop(ready);
                 let _ = go.recv();
                 if !started.load(Ordering::Acquire) {
                     drop(done);
-                    return Ok(samples);
+                    return Ok((samples, pacer_stats));
                 }
                 let pacer = target_mib_per_sec
                     .map(|rate| Pacer::with_origin(*origin.get().unwrap(), range.size, rate));
@@ -206,7 +222,7 @@ fn blocking(
                         buffer.prepare(offset);
                         let (scheduled, start) = if let Some(p) = pacer {
                             let s = p.scheduled(id);
-                            Pacer::wait_until(s);
+                            Pacer::wait_until(s, &mut pacer_stats);
                             (s, Instant::now())
                         } else {
                             let now = Instant::now();
@@ -231,7 +247,7 @@ fn blocking(
                     next.store(range.groups, Ordering::Relaxed);
                 }
                 drop(done);
-                result.map(|()| samples)
+                result.map(|()| (samples, pacer_stats))
             })?);
         }
         drop(ready);
@@ -246,8 +262,12 @@ fn blocking(
         let _ = all_done.recv();
         let after = Counters::read(devices)?;
         let mut samples = Vec::with_capacity(range.groups);
+        let mut pacer = PacerStats::default();
         for h in handles {
-            samples.extend(h.join().map_err(|_| anyhow::anyhow!("worker panic"))??);
+            let (s, ps) = h.join().map_err(|_| anyhow::anyhow!("worker panic"))??;
+            samples.extend(s);
+            pacer.spin_ns += ps.spin_ns;
+            pacer.sleep_ns += ps.sleep_ns;
         }
         Ok(Measurement {
             samples,
@@ -257,6 +277,7 @@ fn blocking(
             submit_syscalls: None,
             wait_syscalls: None,
             submitted_sqes: None,
+            pacer,
             retries: 0,
         })
     })
@@ -270,6 +291,7 @@ struct Measurement {
     submit_syscalls: Option<u64>,
     wait_syscalls: Option<u64>,
     submitted_sqes: Option<u64>,
+    pacer: PacerStats,
     retries: u64,
 }
 

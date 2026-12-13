@@ -38,10 +38,12 @@ affinity, filesystem, kernel, device metadata and exit status with the output.
   refill work. Per-group latency (`durable_ns`) starts after preparing that
   group's buffer (and after any open-loop pacer wait), before the syscall or SQ
   enqueue. When `--target-mib-per-sec` is set, open-loop arrival scheduling
-  records `queue_ns` (issue minus scheduled time) and `end_to_end_ns` (durable
-  completion minus scheduled time) while preserving the sliding window and
-  out-of-order completion. Percentiles use nearest rank across all groups. B
-  sync time includes dispatch after observing the write CQE.
+  records `queue_ns` (issue minus scheduled time), `end_to_end_ns` (durable
+  completion minus scheduled time), `scheduled_elapsed_seconds`,
+  `scheduled_durable_mib_per_sec`, and pacer wait accounting (`pacer_spin_ns`,
+  `pacer_sleep_ns`, `pacer_timeout_count`) while preserving the sliding window
+  and out-of-order completion. Percentiles use nearest rank across all groups.
+  B sync time includes dispatch after observing the write CQE.
 - Mean group depth is summed issue-to-completion time divided by elapsed time.
   The ring peak counts accepted SQEs awaiting CQE consumption. Neither metric
   measures device queue depth. Arm A has no SQE count.
@@ -52,9 +54,10 @@ affinity, filesystem, kernel, device metadata and exit status with the output.
   (`CLOCK_PROCESS_CPUTIME_ID`, plus `getrusage` user/system breakdown
   `process_user_seconds_per_gib` and `process_sys_seconds_per_gib`),
   `/proc/schedstat` nanosecond runqueue CPU (`host_sched_cpu_seconds_per_gib`,
-  when available), and `/proc/stat` tick-sampled `host_busy_seconds_per_gib`
-  are separate views. Short-burst I/O workloads can cause `/proc/stat` ticks to
-  undercount (`host_stat_below_process: true`).
+  with `host_sched_cpu_status`: `"ok"`, `"below_process"`, or `"unavailable"`),
+  and `/proc/stat` tick-sampled `host_busy_seconds_per_gib` are separate views.
+  `host_stat_below_process` flags runs where `/proc/stat` reports less CPU than
+  process CPU.
 - No fallback path is implemented. Unsupported operations fail. Success alone
   cannot rule out internal filesystem fallback or establish power-loss safety.
   Obtain io-wq and JBD2 CPU attribution, block events and actual hardware depth

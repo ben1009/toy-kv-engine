@@ -288,12 +288,15 @@ fn prepare(
     Ok(token)
 }
 
+const IO_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Default)]
 struct SubmitStats {
     peak_submitted: usize,
     submit_syscalls: u64,
     wait_syscalls: u64,
     submitted_sqes: u64,
+    pacer: PacerStats,
     retries: u64,
 }
 
@@ -358,10 +361,13 @@ impl<B: RingBackend> Engine<B> {
         Ok(())
     }
 
-    fn wait_for_cqe(&mut self, timeout: Duration, stats: &mut SubmitStats) -> Result<bool> {
+    fn wait_for_cqe(&mut self, deadline: Instant, stats: &mut SubmitStats) -> Result<bool> {
         while self.ring.cq_is_empty() {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(false);
+            };
             stats.wait_syscalls += 1;
-            match self.ring.wait_cqe(timeout) {
+            match self.ring.wait_cqe(rem) {
                 Ok(true) => (),
                 Ok(false) => return Ok(!self.ring.cq_is_empty()),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => stats.retries += 1,
@@ -419,6 +425,29 @@ fn drive<B: RingBackend>(
     mode: SubmitMode,
     target_mib_per_sec: Option<f64>,
 ) -> Result<(Vec<Sample>, SubmitStats)> {
+    drive_with_watchdog(
+        engine,
+        fd,
+        range,
+        qd,
+        arm,
+        mode,
+        target_mib_per_sec,
+        IO_WATCHDOG_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_with_watchdog<B: RingBackend>(
+    engine: &mut Engine<B>,
+    fd: types::Fd,
+    range: Range,
+    qd: usize,
+    arm: Arm,
+    mode: SubmitMode,
+    target_mib_per_sec: Option<f64>,
+    io_watchdog: Duration,
+) -> Result<(Vec<Sample>, SubmitStats)> {
     let mut state = DriveState {
         window: Window::new(arm, range),
         free_lanes: (0..qd).collect(),
@@ -430,6 +459,7 @@ fn drive<B: RingBackend>(
     };
     let mut ready = Vec::with_capacity(qd);
     let mut completions = Vec::with_capacity(qd);
+    let mut last_progress = Instant::now();
 
     loop {
         let next_due = engine.admit_due(fd, &mut state)?;
@@ -438,21 +468,39 @@ fn drive<B: RingBackend>(
         }
         if state.inflight == 0 {
             if let Some(due) = next_due {
-                Pacer::wait_until(due);
+                Pacer::wait_until(due, &mut state.stats.pacer);
+                last_progress = Instant::now();
                 continue;
             }
             break;
         }
 
-        let wait_timeout = next_due
-            .map(|due| due.saturating_duration_since(Instant::now()))
-            .unwrap_or_else(|| Duration::from_secs(30));
-        if next_due.is_some() && wait_timeout.is_zero() && engine.ring.cq_is_empty() {
+        let io_deadline = last_progress + io_watchdog;
+        let (wake_deadline, is_pacer_wake) = match next_due {
+            Some(due) if due < io_deadline => (due, true),
+            _ => (io_deadline, false),
+        };
+        if is_pacer_wake && Instant::now() >= wake_deadline && engine.ring.cq_is_empty() {
+            state.stats.pacer.timeout_count += 1;
             continue;
         }
-        match engine.wait_for_cqe(wait_timeout, &mut state.stats) {
+        match engine.wait_for_cqe(wake_deadline, &mut state.stats) {
             Ok(true) => (),
-            Ok(false) => continue,
+            Ok(false) => {
+                if is_pacer_wake && Instant::now() < io_deadline {
+                    state.stats.pacer.timeout_count += 1;
+                    continue;
+                }
+                let timeout_err = anyhow::anyhow!(
+                    "I/O watchdog timeout after {:?} with {} inflight SQEs",
+                    io_watchdog,
+                    state.inflight
+                );
+                if let Some(first) = state.window.failure.take() {
+                    return Err(first.context(format!("drain failed: {timeout_err:#}")));
+                }
+                return Err(timeout_err);
+            }
             Err(wait_err) => {
                 if let Some(first) = state.window.failure.take() {
                     return Err(
@@ -462,6 +510,7 @@ fn drive<B: RingBackend>(
                 return Err(wait_err);
             }
         }
+        last_progress = Instant::now();
 
         match mode {
             SubmitMode::Immediate => {
@@ -577,6 +626,7 @@ pub(super) fn run(
         submit_syscalls: Some(stats.submit_syscalls),
         wait_syscalls: Some(stats.wait_syscalls),
         submitted_sqes: Some(stats.submitted_sqes),
+        pacer: stats.pacer,
         retries: stats.retries,
     })
 }
@@ -994,7 +1044,7 @@ mod tests {
         // subsequent groups to queue while freeing slots out of order.
         ring.wait_delay = Some(Duration::from_millis(3));
         let mut engine = mock_engine(ring, 2, range.size);
-        let (samples, _) = drive(
+        let (samples, stats) = drive(
             &mut engine,
             types::Fd(0),
             range,
@@ -1005,12 +1055,62 @@ mod tests {
         )?;
         assert_eq!(samples.len(), 6);
         assert!(samples.iter().any(|s| s.start > s.scheduled));
+        assert!(samples.windows(2).any(|w| w[0].id > w[1].id));
         assert!(
             samples
                 .iter()
                 .all(|s| s.end.saturating_duration_since(s.scheduled) >= (s.end - s.start))
         );
+        assert!(stats.pacer.timeout_count > 0 || stats.pacer.spin_ns + stats.pacer.sleep_ns > 0);
         Ok(())
+    }
+
+    #[test]
+    fn io_watchdog_times_out_stalled_io_and_preserves_first_cqe_error() {
+        let range = Range {
+            base: 0,
+            groups: 2,
+            size: 4096,
+        };
+        let mut ring = MockRing::new();
+        ring.wait_results
+            .push_back(Err(io::Error::from_raw_os_error(libc::EINTR)));
+        ring.wait_results.push_back(Ok(false));
+        let mut engine = mock_engine(ring, 2, range.size);
+        let err = drive_with_watchdog(
+            &mut engine,
+            types::Fd(0),
+            range,
+            2,
+            Arm::C,
+            SubmitMode::Immediate,
+            None,
+            Duration::from_millis(20),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("I/O watchdog timeout"), "{err:#}");
+
+        // When CQE 0 fails with -EIO and CQE 1 stalls, watchdog fires and preserves CQE 0.
+        let mut err_ring = MockRing::new();
+        err_ring.complete_per_wait = 1;
+        err_ring.fail_token = Some((0, -libc::EIO));
+        err_ring.wait_results.push_back(Ok(true));
+        err_ring.wait_results.push_back(Ok(false));
+        let mut err_engine = mock_engine(err_ring, 2, range.size);
+        let err = drive_with_watchdog(
+            &mut err_engine,
+            types::Fd(0),
+            range,
+            2,
+            Arm::C,
+            SubmitMode::Immediate,
+            None,
+            Duration::from_millis(20),
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("CQE 0"), "{msg}");
+        assert!(msg.contains("I/O watchdog timeout"), "{msg}");
     }
 
     #[test]

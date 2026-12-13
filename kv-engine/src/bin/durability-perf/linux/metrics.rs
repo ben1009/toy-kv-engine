@@ -87,10 +87,19 @@ impl Counters {
         // SAFETY: getrusage succeeded above.
         let ru = unsafe { ru.assume_init() };
         let timeval_secs = |tv: libc::timeval| tv.tv_sec as f64 + tv.tv_usec as f64 * 1e-6;
-        let sched_cpu_ns = match std::fs::read_to_string("/proc/schedstat") {
-            Ok(s) => sched_cpu_ns(&s)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        let sched_enabled = match std::fs::read_to_string("/proc/sys/kernel/sched_schedstats") {
+            Ok(v) => v.trim() != "0",
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
             Err(e) => return Err(e.into()),
+        };
+        let sched_cpu_ns = if sched_enabled {
+            match std::fs::read_to_string("/proc/schedstat") {
+                Ok(s) => sched_cpu_ns(&s)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            None
         };
         Ok(Self {
             busy,
@@ -222,9 +231,11 @@ pub(super) fn summarize(m: Measurement, range: Range, arm: Arm, qd: usize) -> Re
         "sample count mismatch"
     );
     let first = s.iter().map(|x| x.start).min().unwrap();
+    let first_scheduled = s.iter().map(|x| x.scheduled).min().unwrap();
     let last = s.iter().map(|x| x.end).max().unwrap();
     let seconds = last.duration_since(first).as_secs_f64();
     ensure!(seconds > 0.0, "no elapsed time");
+    let scheduled_seconds = last.duration_since(first_scheduled).as_secs_f64();
     let mib = (range.groups * range.size) as f64 / 1048576.0;
     let depth = s
         .iter()
@@ -241,20 +252,34 @@ pub(super) fn summarize(m: Measurement, range: Range, arm: Arm, qd: usize) -> Re
         .context("host CPU counter regressed")?;
     let process_cpu_seconds_per_gib = (m.after.process - m.before.process) * 1024.0 / mib;
     let host_busy_seconds_per_gib = busy as f64 / hz as f64 * 1024.0 / mib;
-    let host_sched_cpu_seconds_per_gib = match (m.before.sched_cpu_ns, m.after.sched_cpu_ns) {
-        (Some(before), Some(after)) => {
-            let delta = after
-                .checked_sub(before)
-                .context("schedstat CPU counter regressed")?;
-            Some((delta as f64 * 1e-9) * 1024.0 / mib)
-        }
-        _ => None,
-    };
+    let (host_sched_cpu_seconds_per_gib, host_sched_cpu_status) =
+        match (m.before.sched_cpu_ns, m.after.sched_cpu_ns) {
+            (Some(before), Some(after)) => {
+                let delta = after
+                    .checked_sub(before)
+                    .context("schedstat CPU counter regressed")?;
+                if delta == 0 && process_cpu_seconds_per_gib > 0.0 {
+                    (None, "unavailable")
+                } else {
+                    let sched_s = (delta as f64 * 1e-9) * 1024.0 / mib;
+                    let status = if sched_s < process_cpu_seconds_per_gib {
+                        "below_process"
+                    } else {
+                        "ok"
+                    };
+                    (Some(sched_s), status)
+                }
+            }
+            _ => (None, "unavailable"),
+        };
     Ok(json!({
         "groups":s.len(),"elapsed_seconds":seconds,"durable_mib_per_sec":mib/seconds,"groups_per_sec":s.len() as f64/seconds,
+        "scheduled_elapsed_seconds":scheduled_seconds,
+        "scheduled_durable_mib_per_sec":(scheduled_seconds>0.0).then_some(mib/scheduled_seconds),
         "window":window(s,qd)?,"device_write_qd_estimate":device_depth(&m.before,&m.after)?,
         "mean_group_depth":depth,"peak_submitted_unreaped_sqes":m.peak_submitted,
         "submit_syscalls":m.submit_syscalls,"wait_syscalls":m.wait_syscalls,"submitted_sqes":m.submitted_sqes,
+        "pacer_spin_ns":m.pacer.spin_ns,"pacer_sleep_ns":m.pacer.sleep_ns,"pacer_timeout_count":m.pacer.timeout_count,
         "queue_ns":latency(s,|x|x.start.saturating_duration_since(x.scheduled)),
         "durable_ns":latency(s,|x|x.end-x.start),
         "end_to_end_ns":latency(s,|x|x.end.saturating_duration_since(x.scheduled)),
@@ -266,6 +291,7 @@ pub(super) fn summarize(m: Measurement, range: Range, arm: Arm, qd: usize) -> Re
         "host_busy_ticks":busy,"ticks_per_second":hz,
         "host_busy_seconds_per_gib":host_busy_seconds_per_gib,
         "host_sched_cpu_seconds_per_gib":host_sched_cpu_seconds_per_gib,
+        "host_sched_cpu_status":host_sched_cpu_status,
         "host_stat_below_process":host_busy_seconds_per_gib<process_cpu_seconds_per_gib,
         "interrupted_syscalls":m.retries
     }))
