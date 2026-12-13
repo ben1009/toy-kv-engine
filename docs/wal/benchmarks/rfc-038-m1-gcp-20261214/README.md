@@ -1,21 +1,21 @@
 # RFC 038 M1 — Native Async `RWF_DSYNC` WAL 78-Run A/B/C Study on GCP (2026-12-14)
 
-This report records the 78-run GCP evaluation of the [RFC 038](../../../rfcs/038-native-async-dsync-wal.md) M1 Native Async `RWF_DSYNC` WAL durability protocol (merged opt-in in PR #703 at commit `3cb45bbd57f355d08dd59d4e4c26d1098e379a4a`).
+This report records the 78-run GCP evaluation of the [RFC 038](../../../../rfcs/038-native-async-dsync-wal.md) M1 Native Async `RWF_DSYNC` WAL durability protocol (merged opt-in in PR #703 at commit `3cb45bbd57f355d08dd59d4e4c26d1098e379a4a`).
 
 ## Executive Summary
 
 - **Low-concurrency point writes gain substantially from `RWF_DSYNC` (`C` vs `B`)**:
   - `point1` (`writers=1`): **+23.90%** median throughput (`[+20.57%, +29.45%]`, 5/5 wins), **-26.67%** process CPU/op (`[-31.46%, -22.30%]`, 5/5 wins), though tail latency regresses (`P99 +29.73%`, `P99.9 +71.67%`).
   - `point8` (`writers=8`): **+8.71%** median throughput (`[+4.17%, +9.95%]`, 5/5 wins), **-5.18%** process CPU/op (`[-7.49%, -4.53%]`, 5/5 wins), and lower `P99.9` (`-13.77%`).
-- **High-concurrency point writes converge at device/filesystem saturation**:
+- **High-concurrency point writes converge at pipeline/filesystem saturation**:
   - `point16` (`writers=16`): `C` vs `B` is **+2.05%** throughput (`[+0.59%, +11.01%]`, 5/5 wins) with **+3.57%** CPU/op.
   - `point32` (`writers=32`): `C` vs `B` is flat (**+0.18%** throughput, **+0.05%** CPU/op), while `any_ready_ticket` (`B`) trails `ticket_prefix` (`A`) by **-3.89%** throughput (`[-5.06%, -3.08%]`, 0/5 wins).
 - **Batched writes (`batch16`, `writers=16`, `wal_batch_size=16`) regress under `RWF_DSYNC`**:
   - `C` vs `B`: **-17.77%** median throughput (`[-19.50%, -16.78%]`, 0/5 wins) and **+70.11%** `P99` (`0/5` wins).
   - `C` vs `A`: **-15.54%** median throughput (`[-18.02%, -14.20%]`, 0/5 wins) and **+53.50%** `P99` (`0/5` wins).
-- **Kernel diagnostics (`trace-cmd` on `point16`) explain the trade-off**:
+- **Kernel diagnostics (`trace-cmd` on `point16`) show `io-wq` elimination vs JBD2 increase**:
   - `RWF_DSYNC` eliminates **98.4%** of `io_uring_queue_async_work` (`10,429 -> 164`) and **99.2%** of `io-wq` worker events (`20,770 -> 166`) compared to `B`, and cuts `ext4_sync_file_enter` by **99.0%** (`10,416 -> 104`).
-  - However, `RWF_DSYNC` increases `jbd2_start_commit` by **+62.1%** (`1,624 -> 2,632`) and metadata-sync block writes (`rwbs=WSM`) by **+61.9%** (`3,286 -> 5,321`). In `batch16`, where `io_uring` `fsync` already amortizes durability across ~241 writes per frontier (`2,653` frontiers for `640,000` ops), per-DATA `RWF_DSYNC` + `frontier_write` overhead (`382.9 ms` vs `110.4 ms` in `B`) outweighs eliminating `fdatasync`.
+  - However, on `point16`, `RWF_DSYNC` increases `jbd2_start_commit` by **+62.1%** (`1,624 -> 2,632`) and metadata-sync block writes (`rwbs=WSM`) by **+61.9%** (`3,286 -> 5,321`).
 
 ## Environment & Methodology
 
@@ -33,9 +33,10 @@ This report records the 78-run GCP evaluation of the [RFC 038](../../../rfcs/038
   - `worker_coalesce_mode = "dynamic"` (env `short` mapped to `dynamic`)
   - `O_DIRECT` enabled for both `data` and `frontier` writes; sliding extent preparation (`sliding-point-lookahead`, `1 MiB` window, `128 KiB` initialization chunk) active.
 - **Arms**:
-  - **Arm A (`ticket_prefix` + `io_uring`)**: `KV_ENGINE_WAL_V8_DATA_SUBMIT_ORDER=ticket_prefix`, `KV_ENGINE_WAL_V8_DURABILITY_MODE=io_uring`
-  - **Arm B (`any_ready_ticket` + `io_uring`)**: `KV_ENGINE_WAL_V8_DATA_SUBMIT_ORDER=any_ready_ticket`, `KV_ENGINE_WAL_V8_DURABILITY_MODE=io_uring`
-  - **Arm C (`any_ready_ticket` + `rwf_dsync`)**: `KV_ENGINE_WAL_V8_DATA_SUBMIT_ORDER=any_ready_ticket`, `KV_ENGINE_WAL_V8_DURABILITY_MODE=rwf_dsync`
+  - **Arm A (`ticket_prefix` + `io_uring`)**: `TOYKV_BENCH_V8_DATA_SUBMIT_ORDER=ordered` (reported in `result.json` as `ticket_prefix`), `TOYKV_BENCH_V8_WORKER_FSYNC_MODE=io_uring`
+  - **Arm B (`any_ready_ticket` + `io_uring`)**: `TOYKV_BENCH_V8_DATA_SUBMIT_ORDER=ready` (reported as `any_ready_ticket`), `TOYKV_BENCH_V8_WORKER_FSYNC_MODE=io_uring`
+  - **Arm C (`any_ready_ticket` + `rwf_dsync`)**: `TOYKV_BENCH_V8_DATA_SUBMIT_ORDER=ready` (reported as `any_ready_ticket`), `TOYKV_BENCH_V8_WORKER_FSYNC_MODE=rwf_dsync`
+  - Effective `worker_fsync_mode` is verified from `wal_io_start` and `wal_io_end` in `result.json` (`io_uring` for all 52 A/B runs, `rwf_dsync` for all 26 C runs). Note that `write-perf` JSON does not currently export separate `fsync_sqe_count`, `data_dsync_cqe_count`, or `frontier_dsync_cqe_count` counters; DSYNC execution is corroborated by `worker_fsync_mode=rwf_dsync`, `fdatasync_ns=0`, and `cqe_count` dropping by `frontier_writes`.
 - **Matrix (78 runs total, 78/78 `returncode=0`)**:
   - `m1_abc`: 5 workloads (`point1` `40k` ops, `point8` `80k` ops, `point16` `100k` ops, `point32` `100k` ops, `batch16` `640k` ops at `wal_batch_size=16`) × 3 arms × 5 reps = 75 runs.
   - `kernel_diag`: `point16` (`80k` ops) × 3 arms × 1 rep under `trace-cmd` = 3 runs (`kdiag-76`..`kdiag-78`).
@@ -66,21 +67,21 @@ Values are paired per-rep percentage deltas: `median [min, max] (wins/5)`. Highe
 
 | Workload | Pair | Throughput | CPU/op | P99 | P99.9 |
 | --- | --- | --- | --- | --- | --- |
-| `point1` | `B vs A` | +1.45% [-0.01%, +3.87%] (4/5) | -1.33% [-4.71%, -0.76%] (5/5) | +5.13% [-0.88%, +12.33%] (1/5) | -8.82% [-20.07%, +3.24%] (4/5) |
-| `point1` | `C vs B` | +23.90% [+20.57%, +29.45%] (5/5) | -26.67% [-31.46%, -22.30%] (5/5) | +29.73% [+20.47%, +56.06%] (0/5) | +71.67% [+39.50%, +107.73%] (0/5) |
-| `point1` | `C vs A` | +25.23% [+23.99%, +29.44%] (5/5) | -27.54% [-34.69%, -25.49%] (5/5) | +23.66% [+18.30%, +67.20%] (0/5) | +61.97% [+25.55%, +66.11%] (0/5) |
-| `point8` | `B vs A` | +0.26% [-0.06%, +2.15%] (4/5) | +2.47% [+1.95%, +3.01%] (0/5) | -1.43% [-4.74%, +0.26%] (4/5) | -0.06% [-3.65%, +23.86%] (3/5) |
-| `point8` | `C vs B` | +8.71% [+4.17%, +9.95%] (5/5) | -5.18% [-7.49%, -4.53%] (5/5) | -0.08% [-5.89%, +5.79%] (3/5) | -13.77% [-25.00%, +2.13%] (3/5) |
-| `point8` | `C vs A` | +9.37% [+4.46%, +11.04%] (5/5) | -3.25% [-5.17%, -2.18%] (5/5) | -1.26% [-7.95%, +2.53%] (4/5) | -5.89% [-17.50%, +21.74%] (4/5) |
-| `point16` | `B vs A` | -2.04% [-6.52%, +0.28%] (2/5) | +0.67% [-0.76%, +2.49%] (2/5) | +1.23% [-5.09%, +9.17%] (2/5) | -0.24% [-30.08%, +15.80%] (3/5) |
-| `point16` | `C vs B` | +2.05% [+0.59%, +11.01%] (5/5) | +3.57% [+2.73%, +5.40%] (0/5) | -0.29% [-7.76%, +2.64%] (3/5) | +20.11% [-9.91%, +43.82%] (1/5) |
-| `point16` | `C vs A` | +1.95% [-0.54%, +3.77%] (4/5) | +5.00% [+3.32%, +6.15%] (0/5) | -1.53% [-5.56%, +6.17%] (3/5) | -17.80% [-26.15%, +37.16%] (3/5) |
-| `point32` | `B vs A` | -3.89% [-5.06%, -3.08%] (0/5) | +2.44% [+1.45%, +3.21%] (0/5) | -0.73% [-3.83%, +2.38%] (3/5) | +0.37% [-17.61%, +25.49%] (2/5) |
-| `point32` | `C vs B` | +0.18% [-0.81%, +1.55%] (3/5) | +0.05% [-0.81%, +0.41%] (2/5) | +6.01% [+3.61%, +10.22%] (0/5) | +7.59% [+2.01%, +36.44%] (0/5) |
-| `point32` | `C vs A` | -3.59% [-5.06%, -2.90%] (0/5) | +2.33% [+1.78%, +2.95%] (0/5) | +6.45% [+1.15%, +7.90%] (0/5) | +7.25% [-15.96%, +19.50%] (1/5) |
-| `batch16` | `B vs A` | +2.30% [+1.30%, +4.28%] (5/5) | -1.20% [-1.82%, +1.39%] (4/5) | -3.63% [-5.39%, +2.40%] (3/5) | +7.79% [-7.95%, +23.47%] (2/5) |
-| `batch16` | `C vs B` | -17.77% [-19.50%, -16.78%] (0/5) | +1.80% [+0.72%, +4.00%] (0/5) | +70.11% [+65.24%, +75.29%] (0/5) | +9.78% [-17.50%, +35.67%] (2/5) |
-| `batch16` | `C vs A` | -15.54% [-18.02%, -14.20%] (0/5) | +0.91% [-0.49%, +3.22%] (1/5) | +53.50% [+46.60%, +72.09%] (0/5) | +21.45% [-3.54%, +44.57%] (2/5) |
+| `point1` | `B vs A` | +1.45% [-0.01%, +3.87%] (4/5) | -1.33% [-4.71%, -0.76%] (5/5) | +5.13% [-19.43%, +16.64%] (1/5) | -8.82% [-17.59%, +14.68%] (4/5) |
+| `point1` | `C vs B` | +23.90% [+20.57%, +29.45%] (5/5) | -26.67% [-31.46%, -22.30%] (5/5) | +29.73% [+5.65%, +49.20%] (0/5) | +71.67% [+31.15%, +87.62%] (0/5) |
+| `point1` | `C vs A` | +25.23% [+23.99%, +29.44%] (5/5) | -27.54% [-34.69%, -25.49%] (5/5) | +23.66% [+9.12%, +64.03%] (0/5) | +61.97% [+8.08%, +69.30%] (0/5) |
+| `point8` | `B vs A` | +0.26% [-0.06%, +2.15%] (4/5) | +2.47% [+1.95%, +3.01%] (0/5) | -1.43% [-15.07%, +2.94%] (4/5) | -0.06% [-24.02%, +66.18%] (3/5) |
+| `point8` | `C vs B` | +8.71% [+4.17%, +9.95%] (5/5) | -5.18% [-7.49%, -4.53%] (5/5) | -0.08% [-0.77%, +1.04%] (3/5) | -13.77% [-43.55%, +69.12%] (3/5) |
+| `point8` | `C vs A` | +9.37% [+4.46%, +11.04%] (5/5) | -3.25% [-5.17%, -2.18%] (5/5) | -1.26% [-14.19%, +2.86%] (4/5) | -5.89% [-23.59%, +28.50%] (4/5) |
+| `point16` | `B vs A` | -2.04% [-6.52%, +0.28%] (2/5) | +0.67% [-0.76%, +2.49%] (2/5) | +1.23% [-1.24%, +25.79%] (2/5) | -0.24% [-68.78%, +127.75%] (3/5) |
+| `point16` | `C vs B` | +2.05% [+0.59%, +11.01%] (5/5) | +3.57% [+2.73%, +5.40%] (0/5) | -0.29% [-22.00%, +3.03%] (3/5) | +20.11% [-68.12%, +30.28%] (1/5) |
+| `point16` | `C vs A` | +1.95% [-0.54%, +3.77%] (4/5) | +5.00% [+3.32%, +6.15%] (0/5) | -1.53% [-1.88%, +4.30%] (3/5) | -17.80% [-61.54%, +39.32%] (3/5) |
+| `point32` | `B vs A` | -3.89% [-5.06%, -3.08%] (0/5) | +2.44% [+1.45%, +3.21%] (0/5) | -0.73% [-2.18%, +3.29%] (3/5) | +0.37% [-13.41%, +3.19%] (2/5) |
+| `point32` | `C vs B` | +0.18% [-0.81%, +1.55%] (3/5) | +0.05% [-0.81%, +0.41%] (2/5) | +6.01% [+1.93%, +7.91%] (0/5) | +7.59% [+3.93%, +8.52%] (0/5) |
+| `point32` | `C vs A` | -3.59% [-5.06%, -2.90%] (0/5) | +2.33% [+1.78%, +2.95%] (0/5) | +6.45% [+1.18%, +9.58%] (0/5) | +7.25% [-6.84%, +8.68%] (1/5) |
+| `batch16` | `B vs A` | +2.30% [+1.30%, +4.28%] (5/5) | -1.20% [-1.82%, +1.39%] (4/5) | -3.63% [-13.29%, +2.98%] (3/5) | +7.79% [-46.36%, +66.23%] (2/5) |
+| `batch16` | `C vs B` | -17.77% [-19.50%, -16.78%] (0/5) | +1.80% [+0.72%, +4.00%] (0/5) | +70.11% [+15.92%, +88.64%] (0/5) | +9.78% [-29.08%, +126.42%] (2/5) |
+| `batch16` | `C vs A` | -15.54% [-18.02%, -14.20%] (0/5) | +0.91% [-0.49%, +3.22%] (1/5) | +53.50% [+0.51%, +92.38%] (0/5) | +21.45% [-23.56%, +61.01%] (2/5) |
 
 ## Kernel Diagnostics (`trace-cmd`, `point16`, 80,000 Ops)
 
@@ -92,12 +93,17 @@ Values are paired per-rep percentage deltas: `median [min, max] (wins/5)`. Highe
 
 ### Caveats & Root-Cause Attribution
 
-- **Diagnostics are overhead-bearing**: `kdiag` runs execute under `trace-cmd` recording and are not unprofiled throughput baselines.
+- **Diagnostics are overhead-bearing and `point16`-only**: `kdiag` runs execute under `trace-cmd` recording and are not unprofiled throughput baselines. Kernel traces were captured only for `point16` (`kdiag-76`..`kdiag-78`), not for `point32` or `batch16`.
 - **Why `RWF_DSYNC` helps at low QD (`point1`/`point8`)**: Eliminating `io_uring_queue_async_work` (-98.4%), `io-wq` worker hops (-99.2%), and `ext4_sync_file_enter` (-99.0%) removes per-frontier `fdatasync` scheduling overhead (`1,336.9 ms -> 0 ms` at `point1`, `552.4 ms -> 0 ms` at `point8`).
-- **Why `RWF_DSYNC` loses on `batch16` and flattens at `point32`**:
-  1. **JBD2 metadata sync amplification**: `jbd2_start_commit` rises **+62.1%** (`1,624 -> 2,632`) and `WSM` block writes rise **+61.9%** (`3,286 -> 5,321`) on `ext4` even with sliding lookahead initialization, because per-DATA `RWF_DSYNC` triggers more frequent journal/metadata syncs than coalesced `fdatasync`.
-  2. **Group-commit amortization in `batch16`**: `A` and `B` amortize `fdatasync` across ~241 ops per frontier (`2,653` frontiers for `640,000` ops, `345.5 ms` total `fdatasync`), whereas `C` pays `RWF_DSYNC` on every DATA SQE plus `382.9 ms` on `frontier_write` (`3.47x` `B`'s `110.4 ms`), reducing `batch16` throughput by **-17.77%** and increasing `P99` by **+70.11%**.
-  3. **In-flight group saturation**: At `point32` (`inflight_groups_max=32`) and `batch16` (`inflight_groups_max=16`), `A` achieves `inflight_groups_max=30` and `10` respectively, whereas `B` and `C` hit `32` and `16`. Under `point32` saturation, `any_ready_ticket` (`B`) loses **-3.89%** throughput vs `ticket_prefix` (`A`).
+- **Hypotheses for `batch16` regression and `point32` convergence (unverified by direct kernel traces on those workloads)**:
+  1. **JBD2/metadata-sync amplification & lost group-commit amortization (`batch16`)**: In `batch16`, `A` and `B` amortize `fdatasync` across ~241 ops per frontier (`2,653` frontiers for `640,000` ops, `345.5 ms` total `fdatasync`), whereas `C` pays `RWF_DSYNC` on every DATA SQE plus `382.9 ms` on `frontier_write` (`3.47x` `B`'s `110.4 ms`), reducing `batch16` throughput by **-17.77%** and increasing `P99` by **+70.11%**. Consistent with the `point16` trace (`jbd2_start_commit` **+62.1%**, `WSM` block writes **+61.9%**), we hypothesize that per-DATA `RWF_DSYNC` triggers more frequent journal/metadata syncs than coalesced `fdatasync`, though a `batch16` kernel trace is still needed to confirm the dominant bottleneck.
+  2. **WAL pipeline concurrency saturation (`point32` and `batch16`)**: At `point32` (`inflight_groups_max=32`) and `batch16` (`inflight_groups_max=16`), `A` reaches `inflight_groups_max=30` and `10` respectively, whereas `B` and `C` hit the pipeline concurrency limits (`32` and `16`). This indicates WAL pipeline concurrency saturation; it does not by itself prove underlying block-device saturation. Under `point32`, `any_ready_ticket` (`B`) trails `ticket_prefix` (`A`) by **-3.89%** throughput.
+
+## Follow-Up Experiments
+
+1. **`batch16` kernel trace (P0)**: Capture `trace-cmd` on `batch16` (`B` vs `C`) to directly measure `jbd2_start_commit`, `WSM` writes, and per-DATA `RWF_DSYNC` overhead.
+2. **`rwf_dsync` + `ticket_prefix` isolation (P1)**: Compare `rwf_dsync` with `ordered` (`ticket_prefix`) vs `ready` (`any_ready_ticket`) at `point32` and `batch16` to isolate out-of-order scheduling loss at high concurrency.
+3. **DATA SQE coalescing (P1)**: Evaluate coalescing contiguous DATA frames (e.g., `writev` + `RWF_DSYNC`) across multiple concurrent `WriteGroup`s to reduce per-DATA durability amplification without reverting to synchronous `fdatasync`.
 
 ## Provenance
 

@@ -1,4 +1,4 @@
 run_id,arm,durability_mode,data_submit_order,ops_per_sec,process_cpu_us_per_op,p50_ms,p99_ms,p999_ms,io_uring_submit_req,io_uring_queue_async_work,io_wq_worker_events,ext4_sync_file_enter,ext4_sync_file_exit,jbd2_start_commit,jbd2_commit_flushing,jbd2_task_events,block_rq_issue,block_rq_complete,rwbs_ws,rwbs_wsm,rwbs_rs,report_returncode
 kdiag-76-point16-a,a,io_uring,ticket_prefix,49335.32,44.301,0.2655,0.9487,1.2071,100442,10378,20626,10324,10324,1665,1665,6744,67583,64272,64214,3368,1,0
 kdiag-77-point16-b,b,io_uring,any_ready_ticket,50219.47,46.049,0.2659,0.9660,1.7538,100626,10429,20770,10416,10416,1624,1624,6574,68666,65419,65379,3286,1,0
-kdiag-78-point16-c,c,io_uring,any_ready_ticket,53203.37,47.044,0.2392,0.9497,1.6427,90253,164,166,104,104,2632,2632,10631,68764,64678,63442,5321,1,0
+kdiag-78-point16-c,c,rwf_dsync,any_ready_ticket,53203.37,47.044,0.2392,0.9497,1.6427,90253,164,166,104,104,2632,2632,10631,68764,64678,63442,5321,1,0
