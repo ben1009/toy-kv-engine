@@ -2,8 +2,46 @@ use super::*;
 
 pub(super) struct Counters {
     process: f64,
+    process_user: f64,
+    process_sys: f64,
     busy: u64,
+    sched_cpu_ns: Option<u64>,
     devices: std::collections::BTreeMap<String, (u64, Instant)>,
+}
+
+fn sched_cpu_ns(contents: &str) -> Result<Option<u64>> {
+    let Some(first) = contents.lines().next() else {
+        return Ok(None);
+    };
+    let mut parts = first.split_whitespace();
+    if parts.next() != Some("version") {
+        return Ok(None);
+    }
+    let version: u32 = parts.next().context("missing schedstat version")?.parse()?;
+    if version < 15 {
+        return Ok(None);
+    }
+    let mut total = 0u64;
+    for line in contents.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(tag) = fields.next() else {
+            continue;
+        };
+        if tag
+            .strip_prefix("cpu")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        {
+            // Field 7 (0-indexed after cpuN) is rq_cpu_time in nanoseconds.
+            let ns: u64 = fields
+                .nth(6)
+                .with_context(|| format!("missing rq_cpu_time on {tag}"))?
+                .parse()?;
+            total = total
+                .checked_add(ns)
+                .context("schedstat CPU time overflow")?;
+        }
+    }
+    Ok(Some(total))
 }
 
 fn busy_ticks(line: &str) -> Result<u64> {
@@ -41,10 +79,26 @@ impl Counters {
         if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } != 0 {
             return Err(io::Error::last_os_error().into());
         }
+        let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: ru is a valid writable rusage struct for RUSAGE_SELF.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: getrusage succeeded above.
+        let ru = unsafe { ru.assume_init() };
+        let timeval_secs = |tv: libc::timeval| tv.tv_sec as f64 + tv.tv_usec as f64 * 1e-6;
+        let sched_cpu_ns = match std::fs::read_to_string("/proc/schedstat") {
+            Ok(s) => sched_cpu_ns(&s)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
         Ok(Self {
             busy,
             devices,
             process: ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9,
+            process_user: timeval_secs(ru.ru_utime),
+            process_sys: timeval_secs(ru.ru_stime),
+            sched_cpu_ns,
         })
     }
 }
@@ -84,6 +138,7 @@ fn device_depth(before: &Counters, after: &Counters) -> Result<Value> {
 pub(super) struct Sample {
     pub id: usize,
     pub lane: usize,
+    pub scheduled: Instant,
     pub start: Instant,
     pub write_done: Instant,
     pub end: Instant,
@@ -184,17 +239,34 @@ pub(super) fn summarize(m: Measurement, range: Range, arm: Arm, qd: usize) -> Re
         .busy
         .checked_sub(m.before.busy)
         .context("host CPU counter regressed")?;
+    let process_cpu_seconds_per_gib = (m.after.process - m.before.process) * 1024.0 / mib;
+    let host_busy_seconds_per_gib = busy as f64 / hz as f64 * 1024.0 / mib;
+    let host_sched_cpu_seconds_per_gib = match (m.before.sched_cpu_ns, m.after.sched_cpu_ns) {
+        (Some(before), Some(after)) => {
+            let delta = after
+                .checked_sub(before)
+                .context("schedstat CPU counter regressed")?;
+            Some((delta as f64 * 1e-9) * 1024.0 / mib)
+        }
+        _ => None,
+    };
     Ok(json!({
         "groups":s.len(),"elapsed_seconds":seconds,"durable_mib_per_sec":mib/seconds,"groups_per_sec":s.len() as f64/seconds,
         "window":window(s,qd)?,"device_write_qd_estimate":device_depth(&m.before,&m.after)?,
         "mean_group_depth":depth,"peak_submitted_unreaped_sqes":m.peak_submitted,
         "submit_syscalls":m.submit_syscalls,"wait_syscalls":m.wait_syscalls,"submitted_sqes":m.submitted_sqes,
+        "queue_ns":latency(s,|x|x.start.saturating_duration_since(x.scheduled)),
         "durable_ns":latency(s,|x|x.end-x.start),
+        "end_to_end_ns":latency(s,|x|x.end.saturating_duration_since(x.scheduled)),
         "write_ns":latency(s,|x|x.write_done-x.start),
         "sync_ns":(arm!=Arm::C).then(||latency(s,|x|x.end-x.write_done)),
-        "process_cpu_seconds_per_gib":(m.after.process-m.before.process)*1024.0/mib,
+        "process_cpu_seconds_per_gib":process_cpu_seconds_per_gib,
+        "process_user_seconds_per_gib":(m.after.process_user-m.before.process_user)*1024.0/mib,
+        "process_sys_seconds_per_gib":(m.after.process_sys-m.before.process_sys)*1024.0/mib,
         "host_busy_ticks":busy,"ticks_per_second":hz,
-        "host_busy_seconds_per_gib":busy as f64/hz as f64*1024.0/mib,
+        "host_busy_seconds_per_gib":host_busy_seconds_per_gib,
+        "host_sched_cpu_seconds_per_gib":host_sched_cpu_seconds_per_gib,
+        "host_stat_below_process":host_busy_seconds_per_gib<process_cpu_seconds_per_gib,
         "interrupted_syscalls":m.retries
     }))
 }
@@ -213,10 +285,12 @@ mod tests {
         let base = Instant::now();
         let sample = |id, lane, start, end| {
             let end = base + Duration::from_nanos(end);
+            let start = base + Duration::from_nanos(start);
             Sample {
                 id,
                 lane,
-                start: base + Duration::from_nanos(start),
+                scheduled: start,
+                start,
                 write_done: end,
                 end,
             }
@@ -242,5 +316,19 @@ mod tests {
     fn block_write_time_uses_field_eight() {
         assert_eq!(write_ms("1 2 3 4 5 6 7 80 9 10 11").unwrap(), 80);
         assert!(write_ms("1 2 3").is_err());
+    }
+
+    #[test]
+    fn schedstat_sums_per_cpu_ns() {
+        let sample = "\
+version 17
+timestamp 5948238792
+cpu0 0 0 0 0 0 0 1000 200 3
+domain0 SMT 00000003 0 0 0 0 0 0 0
+cpu1 0 0 0 0 0 0 2500 400 5
+";
+        assert_eq!(sched_cpu_ns(sample).unwrap(), Some(3500));
+        assert_eq!(sched_cpu_ns("version 14\ncpu0 1\n").unwrap(), None);
+        assert_eq!(sched_cpu_ns("").unwrap(), None);
     }
 }

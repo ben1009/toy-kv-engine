@@ -10,7 +10,10 @@ use std::{
         unix::fs::{FileExt, OpenOptionsExt},
     },
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -68,6 +71,9 @@ struct Args {
     /// Leave the measured range preallocated but unwritten before timing.
     #[arg(long)]
     unwritten: bool,
+    /// Optional open-loop target throughput in MiB/s for paced admission.
+    #[arg(long)]
+    target_mib_per_sec: Option<f64>,
     /// Whole block device basename for write depth estimation. Repeat for striped members.
     #[arg(long = "device")]
     devices: Vec<String>,
@@ -86,6 +92,45 @@ impl Range {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Pacer {
+    origin: Instant,
+    interval_ns: f64,
+}
+
+impl Pacer {
+    fn new(range: Range, target_mib_per_sec: f64) -> Self {
+        Self::with_origin(Instant::now(), range.size, target_mib_per_sec)
+    }
+
+    fn with_origin(origin: Instant, size: usize, target_mib_per_sec: f64) -> Self {
+        let interval_ns = (size as f64 / (target_mib_per_sec * 1_048_576.0)) * 1e9;
+        Self {
+            origin,
+            interval_ns,
+        }
+    }
+
+    fn scheduled(self, id: usize) -> Instant {
+        self.origin + Duration::from_nanos((id as f64 * self.interval_ns).round() as u64)
+    }
+
+    fn wait_until(target: Instant) {
+        loop {
+            let now = Instant::now();
+            if now >= target {
+                return;
+            }
+            let rem = target - now;
+            if rem > Duration::from_micros(100) {
+                thread::sleep(rem - Duration::from_micros(50));
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
 fn layout(args: &Args) -> Result<(Range, Range)> {
     ensure!(matches!(args.qd, 1 | 2 | 4 | 8 | 16), "unsupported QD");
     ensure!(
@@ -96,6 +141,12 @@ fn layout(args: &Args) -> Result<(Range, Range)> {
         (1..=1024).contains(&args.mib),
         "measured MiB must be 1..=1024"
     );
+    if let Some(rate) = args.target_mib_per_sec {
+        ensure!(
+            rate.is_finite() && rate > 0.0,
+            "target_mib_per_sec must be finite and positive"
+        );
+    }
     let size = args.group_kib * 1024;
     let warm = Range {
         base: 0,
@@ -110,9 +161,16 @@ fn layout(args: &Args) -> Result<(Range, Range)> {
     Ok((warm, measured))
 }
 
-fn blocking(file: &File, range: Range, qd: usize, devices: &[String]) -> Result<Measurement> {
+fn blocking(
+    file: &File,
+    range: Range,
+    qd: usize,
+    target_mib_per_sec: Option<f64>,
+    devices: &[String],
+) -> Result<Measurement> {
     let next = AtomicUsize::new(0);
     let started = AtomicBool::new(false);
+    let origin = OnceLock::new();
     // Closing a channel broadcasts even on early exit or thread creation
     // failure. No worker can strand peers at a fixed-size barrier.
     thread::scope(|scope| {
@@ -126,6 +184,7 @@ fn blocking(file: &File, range: Range, qd: usize, devices: &[String]) -> Result<
             let done = done.clone();
             let next = &next;
             let started = &started;
+            let origin = &origin;
             handles.push(thread::Builder::new().spawn_scoped(scope, move || {
                 let mut buffer = Buffer::new(range.size);
                 let mut samples = Vec::with_capacity(range.groups / qd);
@@ -135,6 +194,8 @@ fn blocking(file: &File, range: Range, qd: usize, devices: &[String]) -> Result<
                     drop(done);
                     return Ok(samples);
                 }
+                let pacer = target_mib_per_sec
+                    .map(|rate| Pacer::with_origin(*origin.get().unwrap(), range.size, rate));
                 let result = (|| -> Result<()> {
                     loop {
                         let id = next.fetch_add(1, Ordering::Relaxed);
@@ -143,7 +204,14 @@ fn blocking(file: &File, range: Range, qd: usize, devices: &[String]) -> Result<
                         }
                         let offset = range.offset(id);
                         buffer.prepare(offset);
-                        let start = Instant::now();
+                        let (scheduled, start) = if let Some(p) = pacer {
+                            let s = p.scheduled(id);
+                            Pacer::wait_until(s);
+                            (s, Instant::now())
+                        } else {
+                            let now = Instant::now();
+                            (now, now)
+                        };
                         let written = file.write_at(buffer.bytes(), offset)?;
                         ensure!(written == range.size, "short pwrite at {offset}: {written}");
                         let write_done = Instant::now();
@@ -151,6 +219,7 @@ fn blocking(file: &File, range: Range, qd: usize, devices: &[String]) -> Result<
                         samples.push(Sample {
                             lane,
                             id,
+                            scheduled,
                             start,
                             write_done,
                             end: Instant::now(),
@@ -170,6 +239,7 @@ fn blocking(file: &File, range: Range, qd: usize, devices: &[String]) -> Result<
         let _ = all_ready.recv();
         let before = Counters::read(devices);
         if before.is_ok() {
+            let _ = origin.set(Instant::now());
             started.store(true, Ordering::Release);
         }
         drop(start);
@@ -227,19 +297,27 @@ fn execute(args: &Args) -> Result<Value> {
         );
     }
     file.sync_all()?;
-    let run = |range| match args.arm {
-        Arm::A => blocking(&file, range, args.qd, &args.devices),
-        arm => ring::run(&file, range, args.qd, arm, args.submit_mode, &args.devices),
+    let run = |range, target_rate| match args.arm {
+        Arm::A => blocking(&file, range, args.qd, target_rate, &args.devices),
+        arm => ring::run(
+            &file,
+            range,
+            args.qd,
+            arm,
+            args.submit_mode,
+            target_rate,
+            &args.devices,
+        ),
     };
-    run(warm).context("primitive probe and warm-up")?;
+    run(warm, None).context("primitive probe and warm-up")?;
     direct::verify(&file, warm)?;
     direct::check_extents(&file, measured, args.unwritten)?;
-    let measurement = run(measured).context("measured I/O")?;
+    let measurement = run(measured, args.target_mib_per_sec).context("measured I/O")?;
     direct::verify(&file, measured)?;
     let stats = metrics::summarize(measurement, measured, args.arm, args.qd)?;
     Ok(
         json!({"arm":format!("{:?}",args.arm),"submit_mode":(args.arm!=Arm::A).then(||args.submit_mode.as_str()),"qd":args.qd,"group_bytes":measured.size,
-        "unwritten":args.unwritten,"warmup_bytes":measured.base,"alignment":alignment,
+        "target_mib_per_sec":args.target_mib_per_sec,"unwritten":args.unwritten,"warmup_bytes":measured.base,"alignment":alignment,
         "readback_groups":measured.groups,"direct":true,"metrics":stats}),
     )
 }
@@ -274,8 +352,18 @@ mod tests {
             "c",
             "--submit-mode",
             "cq-batch",
+            "--target-mib-per-sec",
+            "450",
         ])
         .unwrap();
         assert_eq!(batch.submit_mode, SubmitMode::CqBatch);
+        assert_eq!(batch.target_mib_per_sec, Some(450.0));
+        assert!(layout(&batch).is_ok());
+
+        for bad in [0.0, -10.0, f64::NAN, f64::INFINITY] {
+            let mut bad_args = Args::try_parse_from(["bench", "--dir", ".", "--arm", "c"]).unwrap();
+            bad_args.target_mib_per_sec = Some(bad);
+            assert!(layout(&bad_args).is_err());
+        }
     }
 }

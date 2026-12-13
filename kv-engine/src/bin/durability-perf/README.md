@@ -35,18 +35,26 @@ nonzero exit code and diagnostics on stderr. Keep the command, build hash,
 affinity, filesystem, kernel, device metadata and exit status with the output.
 
 - Throughput spans first issue to last observed durable completion. This includes
-  refill work. Per-group latency starts after preparing that group's buffer,
-  before the syscall or SQ enqueue. Percentiles use nearest rank across all
-  groups. B sync time includes dispatch after observing the write CQE.
+  refill work. Per-group latency (`durable_ns`) starts after preparing that
+  group's buffer (and after any open-loop pacer wait), before the syscall or SQ
+  enqueue. When `--target-mib-per-sec` is set, open-loop arrival scheduling
+  records `queue_ns` (issue minus scheduled time) and `end_to_end_ns` (durable
+  completion minus scheduled time) while preserving the sliding window and
+  out-of-order completion. Percentiles use nearest rank across all groups. B
+  sync time includes dispatch after observing the write CQE.
 - Mean group depth is summed issue-to-completion time divided by elapsed time.
   The ring peak counts accepted SQEs awaiting CQE consumption. Neither metric
   measures device queue depth. Arm A has no SQE count.
 - `submit_syscalls`, `wait_syscalls`, and `submitted_sqes` record the exact
   `io_uring` submission/wait syscall counts and accepted SQE count for Arms B
   and C (null for Arm A).
-- CPU deltas bracket the issuing loop and include coordination. Process CPU and
-  host busy seconds per durable GiB are separate views. Host ticks include
-  unrelated work. Small smoke cells can fall below tick resolution.
+- CPU deltas bracket the issuing loop and include coordination. Process CPU
+  (`CLOCK_PROCESS_CPUTIME_ID`, plus `getrusage` user/system breakdown
+  `process_user_seconds_per_gib` and `process_sys_seconds_per_gib`),
+  `/proc/schedstat` nanosecond runqueue CPU (`host_sched_cpu_seconds_per_gib`,
+  when available), and `/proc/stat` tick-sampled `host_busy_seconds_per_gib`
+  are separate views. Short-burst I/O workloads can cause `/proc/stat` ticks to
+  undercount (`host_stat_below_process: true`).
 - No fallback path is implemented. Unsupported operations fail. Success alone
   cannot rule out internal filesystem fallback or establish power-loss safety.
   Obtain io-wq and JBD2 CPU attribution, block events and actual hardware depth

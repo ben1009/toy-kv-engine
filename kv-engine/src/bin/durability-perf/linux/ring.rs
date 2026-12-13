@@ -1,5 +1,6 @@
 use super::*;
 use io_uring::{IoUring, opcode, squeue, types};
+use std::collections::VecDeque;
 
 struct Slot {
     buffer: Buffer,
@@ -9,6 +10,7 @@ struct Slot {
 struct Pending {
     lane: usize,
     id: usize,
+    scheduled: Instant,
     start: Instant,
     write_done: Option<Instant>,
 }
@@ -37,6 +39,7 @@ impl Pending {
             return Ok(Some(Sample {
                 id: self.id,
                 lane: self.lane,
+                scheduled: self.scheduled,
                 start: self.start,
                 write_done,
                 end: now,
@@ -50,6 +53,7 @@ impl Pending {
             Ok(Some(Sample {
                 id: self.id,
                 lane: self.lane,
+                scheduled: self.scheduled,
                 start: self.start,
                 write_done: now,
                 end: now,
@@ -98,7 +102,7 @@ trait RingBackend {
     fn enqueue_fsync(&mut self, fd: types::Fd, token: u64) -> Result<()>;
     fn submit(&mut self) -> io::Result<usize>;
     fn next_cqe(&mut self) -> Option<(u64, i32)>;
-    fn wait_cqe(&mut self) -> io::Result<()>;
+    fn wait_cqe(&mut self, timeout: Duration) -> io::Result<bool>;
     fn cq_is_empty(&mut self) -> bool;
     fn cancel_all(&mut self) -> io::Result<()>;
 }
@@ -139,10 +143,16 @@ impl RingBackend for IoUring {
             .map(|e| (e.user_data(), e.result()))
     }
 
-    fn wait_cqe(&mut self) -> io::Result<()> {
-        let timeout = types::Timespec::new().sec(30);
-        let args = types::SubmitArgs::new().timespec(&timeout);
-        self.submitter().submit_with_args(1, &args).map(|_| ())
+    fn wait_cqe(&mut self, timeout: Duration) -> io::Result<bool> {
+        let ts = types::Timespec::new()
+            .sec(timeout.as_secs())
+            .nsec(timeout.subsec_nanos());
+        let args = types::SubmitArgs::new().timespec(&ts);
+        match self.submitter().submit_with_args(1, &args) {
+            Ok(_) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(libc::ETIME) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     fn cq_is_empty(&mut self) -> bool {
@@ -187,6 +197,13 @@ enum Action {
     None,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Completion {
+    Freed { lane: usize },
+    Sync { token: u64 },
+    None,
+}
+
 struct Window {
     arm: Arm,
     range: Range,
@@ -206,6 +223,10 @@ impl Window {
         }
     }
 
+    fn has_next(&self) -> bool {
+        self.next < self.range.groups
+    }
+
     fn refill(&mut self, lane: usize) -> Action {
         if self.failure.is_some() || self.next == self.range.groups {
             return Action::None;
@@ -221,7 +242,7 @@ impl Window {
         token: u64,
         result: i32,
         now: Instant,
-    ) -> Result<Action> {
+    ) -> Result<Completion> {
         if self.failure.is_some() {
             // Drain ownership only. Do not issue syncs or replacements after failure.
             let slot = slots
@@ -229,29 +250,36 @@ impl Window {
                 .find(|s| s.pending.as_ref().is_some_and(|p| p.token() == token))
                 .context("unexpected drain CQE")?;
             slot.pending = None;
-            return Ok(Action::None);
+            return Ok(Completion::None);
         }
         match reap(slots, self.arm, token, result, now) {
             Ok(Some(sample)) => {
                 let lane = sample.lane;
                 self.samples.push(sample);
-                Ok(self.refill(lane))
+                Ok(Completion::Freed { lane })
             }
-            Ok(None) => Ok(Action::Sync { token: token + 1 }),
+            Ok(None) => Ok(Completion::Sync { token: token + 1 }),
             Err(e) => {
                 self.failure = Some(e);
-                Ok(Action::None)
+                Ok(Completion::None)
             }
         }
     }
 }
 
-fn prepare(slot: &mut Slot, lane: usize, id: usize, range: Range) -> Result<u64> {
+fn prepare(
+    slot: &mut Slot,
+    lane: usize,
+    id: usize,
+    range: Range,
+    scheduled: Instant,
+) -> Result<u64> {
     ensure!(slot.pending.is_none(), "reuse of active slot");
     slot.buffer.prepare(range.offset(id));
     let pending = Pending {
         lane,
         id,
+        scheduled,
         start: Instant::now(),
         write_done: None,
     };
@@ -270,7 +298,13 @@ struct SubmitStats {
 }
 
 impl<B: RingBackend> Engine<B> {
-    fn stage(&mut self, action: Action, window: &Window, fd: types::Fd) -> Result<usize> {
+    fn stage(
+        &mut self,
+        action: Action,
+        window: &Window,
+        fd: types::Fd,
+        scheduled: Instant,
+    ) -> Result<usize> {
         match action {
             Action::None => Ok(0),
             Action::Sync { token } => {
@@ -279,7 +313,7 @@ impl<B: RingBackend> Engine<B> {
             }
             Action::Write { lane, id } => {
                 let slot = &mut self.slots[lane];
-                let token = prepare(slot, lane, id, window.range)?;
+                let token = prepare(slot, lane, id, window.range, scheduled)?;
                 let rw_flags = if window.arm == Arm::C {
                     libc::RWF_DSYNC
                 } else {
@@ -298,48 +332,82 @@ impl<B: RingBackend> Engine<B> {
         }
     }
 
-    fn flush_staged(
-        &mut self,
-        staged: &mut usize,
-        inflight: &mut usize,
-        stats: &mut SubmitStats,
-    ) -> Result<()> {
-        while *staged > 0 {
-            stats.submit_syscalls += 1;
+    fn flush_staged(&mut self, state: &mut DriveState) -> Result<()> {
+        while state.staged > 0 {
+            state.stats.submit_syscalls += 1;
             match self.ring.submit() {
                 Ok(0) => anyhow::bail!(
                     "io_uring submit made no progress with {} staged SQEs",
-                    *staged
+                    state.staged
                 ),
                 Ok(n) => {
                     ensure!(
-                        n <= *staged,
+                        n <= state.staged,
                         "expected at most {} submitted SQEs, got {n}",
-                        *staged
+                        state.staged
                     );
-                    stats.submitted_sqes += n as u64;
-                    *inflight += n;
-                    *staged -= n;
-                    stats.peak_submitted = stats.peak_submitted.max(*inflight);
+                    state.stats.submitted_sqes += n as u64;
+                    state.inflight += n;
+                    state.staged -= n;
+                    state.stats.peak_submitted = state.stats.peak_submitted.max(state.inflight);
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => stats.retries += 1,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => state.stats.retries += 1,
                 Err(e) => return Err(e).context("submit SQE"),
             }
         }
         Ok(())
     }
 
-    fn wait_for_cqe(&mut self, stats: &mut SubmitStats) -> Result<()> {
+    fn wait_for_cqe(&mut self, timeout: Duration, stats: &mut SubmitStats) -> Result<bool> {
         while self.ring.cq_is_empty() {
             stats.wait_syscalls += 1;
-            match self.ring.wait_cqe() {
-                Ok(()) => (),
+            match self.ring.wait_cqe(timeout) {
+                Ok(true) => (),
+                Ok(false) => return Ok(!self.ring.cq_is_empty()),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => stats.retries += 1,
                 Err(e) => return Err(e).context("wait for CQE"),
             }
         }
-        Ok(())
+        Ok(true)
     }
+
+    fn admit_due(&mut self, fd: types::Fd, state: &mut DriveState) -> Result<Option<Instant>> {
+        let mut next_due = None;
+        while state.window.failure.is_none() && state.window.has_next() {
+            let Some(&lane) = state.free_lanes.front() else {
+                break;
+            };
+            let scheduled = state.pacer.map(|p| p.scheduled(state.window.next));
+            if let Some(due) = scheduled
+                && Instant::now() < due
+            {
+                next_due = Some(due);
+                break;
+            }
+            state.free_lanes.pop_front();
+            let action = state.window.refill(lane);
+            state.staged += self.stage(
+                action,
+                &state.window,
+                fd,
+                scheduled.unwrap_or_else(Instant::now),
+            )?;
+            if state.mode == SubmitMode::Immediate {
+                self.flush_staged(state)?;
+            }
+        }
+        Ok(next_due)
+    }
+}
+
+struct DriveState {
+    window: Window,
+    free_lanes: VecDeque<usize>,
+    pacer: Option<Pacer>,
+    mode: SubmitMode,
+    staged: usize,
+    inflight: usize,
+    stats: SubmitStats,
 }
 
 fn drive<B: RingBackend>(
@@ -349,42 +417,72 @@ fn drive<B: RingBackend>(
     qd: usize,
     arm: Arm,
     mode: SubmitMode,
+    target_mib_per_sec: Option<f64>,
 ) -> Result<(Vec<Sample>, SubmitStats)> {
-    let mut window = Window::new(arm, range);
-    let mut staged = 0;
-    let mut inflight = 0usize;
-    let mut stats = SubmitStats::default();
-    for lane in 0..qd {
-        let action = window.refill(lane);
-        staged += engine.stage(action, &window, fd)?;
-        if mode == SubmitMode::Immediate {
-            engine.flush_staged(&mut staged, &mut inflight, &mut stats)?;
-        }
-    }
-    if mode == SubmitMode::CqBatch {
-        engine.flush_staged(&mut staged, &mut inflight, &mut stats)?;
-    }
-
+    let mut state = DriveState {
+        window: Window::new(arm, range),
+        free_lanes: (0..qd).collect(),
+        pacer: target_mib_per_sec.map(|rate| Pacer::new(range, rate)),
+        mode,
+        staged: 0,
+        inflight: 0,
+        stats: SubmitStats::default(),
+    };
     let mut ready = Vec::with_capacity(qd);
-    let mut actions = Vec::with_capacity(qd);
-    while inflight > 0 {
-        if let Err(wait_err) = engine.wait_for_cqe(&mut stats) {
-            if let Some(first) = window.failure.take() {
-                return Err(first.context(format!("drain failed after CQE error: {wait_err:#}")));
-            }
-            return Err(wait_err);
+    let mut completions = Vec::with_capacity(qd);
+
+    loop {
+        let next_due = engine.admit_due(fd, &mut state)?;
+        if mode == SubmitMode::CqBatch && state.staged > 0 {
+            engine.flush_staged(&mut state)?;
         }
+        if state.inflight == 0 {
+            if let Some(due) = next_due {
+                Pacer::wait_until(due);
+                continue;
+            }
+            break;
+        }
+
+        let wait_timeout = next_due
+            .map(|due| due.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|| Duration::from_secs(30));
+        if next_due.is_some() && wait_timeout.is_zero() && engine.ring.cq_is_empty() {
+            continue;
+        }
+        match engine.wait_for_cqe(wait_timeout, &mut state.stats) {
+            Ok(true) => (),
+            Ok(false) => continue,
+            Err(wait_err) => {
+                if let Some(first) = state.window.failure.take() {
+                    return Err(
+                        first.context(format!("drain failed after CQE error: {wait_err:#}"))
+                    );
+                }
+                return Err(wait_err);
+            }
+        }
+
         match mode {
             SubmitMode::Immediate => {
                 let (token, result) = engine.ring.next_cqe().context("missing CQE after wait")?;
                 let now = Instant::now();
-                inflight = inflight
+                state.inflight = state
+                    .inflight
                     .checked_sub(1)
                     .context("CQE count exceeds inflight")?;
-                let action = window.complete(&mut engine.slots, token, result, now)?;
-                // Never reap another CQE before submitting the replacement or sync.
-                staged += engine.stage(action, &window, fd)?;
-                engine.flush_staged(&mut staged, &mut inflight, &mut stats)?;
+                match state
+                    .window
+                    .complete(&mut engine.slots, token, result, now)?
+                {
+                    Completion::Sync { token } => {
+                        state.staged +=
+                            engine.stage(Action::Sync { token }, &state.window, fd, now)?;
+                        engine.flush_staged(&mut state)?;
+                    }
+                    Completion::Freed { lane } => state.free_lanes.push_back(lane),
+                    Completion::None => (),
+                }
             }
             SubmitMode::CqBatch => {
                 ready.clear();
@@ -392,21 +490,24 @@ fn drive<B: RingBackend>(
                     ready.push((token, result, Instant::now()));
                 }
                 ensure!(!ready.is_empty(), "missing CQE after wait");
-                inflight = inflight
+                state.inflight = state
+                    .inflight
                     .checked_sub(ready.len())
                     .context("CQE count exceeds inflight")?;
-                actions.clear();
+                completions.clear();
                 for (token, result, now) in ready.drain(..) {
-                    let action = window.complete(&mut engine.slots, token, result, now)?;
-                    if action != Action::None {
-                        actions.push(action);
+                    let comp = state
+                        .window
+                        .complete(&mut engine.slots, token, result, now)?;
+                    if comp != Completion::None {
+                        completions.push(comp);
                     }
                 }
-                if window.failure.is_some() {
+                if state.window.failure.is_some() {
                     // Stop issuing: drop unsubmitted actions and clear any
                     // pending Fsync slot ownership before draining inflight CQEs.
-                    for action in actions.drain(..) {
-                        if let Action::Sync { token } = action
+                    for comp in completions.drain(..) {
+                        if let Completion::Sync { token } = comp
                             && let Some(slot) = engine
                                 .slots
                                 .iter_mut()
@@ -416,24 +517,34 @@ fn drive<B: RingBackend>(
                         }
                     }
                 } else {
-                    for action in actions.drain(..) {
-                        staged += engine.stage(action, &window, fd)?;
+                    let now = Instant::now();
+                    for comp in completions.drain(..) {
+                        match comp {
+                            Completion::Sync { token } => {
+                                state.staged +=
+                                    engine.stage(Action::Sync { token }, &state.window, fd, now)?;
+                            }
+                            Completion::Freed { lane } => state.free_lanes.push_back(lane),
+                            Completion::None => (),
+                        }
                     }
-                    engine.flush_staged(&mut staged, &mut inflight, &mut stats)?;
+                    // Admit any due replacement writes in the same batch before flushing.
+                    let _ = engine.admit_due(fd, &mut state)?;
+                    engine.flush_staged(&mut state)?;
                 }
             }
         }
     }
-    if let Some(e) = window.failure {
+    if let Some(e) = state.window.failure {
         return Err(e);
     }
     ensure!(
-        window.samples.len() == range.groups
+        state.window.samples.len() == range.groups
             && engine.slots.iter().all(|s| s.pending.is_none())
             && engine.ring.cq_is_empty(),
         "incomplete drain or extra CQE"
     );
-    Ok((window.samples, stats))
+    Ok((state.window.samples, state.stats))
 }
 
 pub(super) fn run(
@@ -442,6 +553,7 @@ pub(super) fn run(
     qd: usize,
     arm: Arm,
     mode: SubmitMode,
+    target_mib_per_sec: Option<f64>,
     devices: &[String],
 ) -> Result<Measurement> {
     let mut engine = Engine {
@@ -455,7 +567,7 @@ pub(super) fn run(
     };
     let fd = types::Fd(file.as_raw_fd());
     let before = Counters::read(devices)?;
-    let (samples, stats) = drive(&mut engine, fd, range, qd, arm, mode)?;
+    let (samples, stats) = drive(&mut engine, fd, range, qd, arm, mode, target_mib_per_sec)?;
     let after = Counters::read(devices)?;
     Ok(Measurement {
         samples,
@@ -486,7 +598,8 @@ mod tests {
         ready_cqes: VecDeque<(u64, i32)>,
         max_submit_per_call: Option<usize>,
         submit_results: VecDeque<io::Result<usize>>,
-        wait_results: VecDeque<io::Result<()>>,
+        wait_results: VecDeque<io::Result<bool>>,
+        wait_delay: Option<Duration>,
         /// How many inflight ops to complete per `wait_cqe` call (front or back).
         complete_per_wait: usize,
         complete_reverse: bool,
@@ -504,6 +617,7 @@ mod tests {
                 max_submit_per_call: None,
                 submit_results: VecDeque::new(),
                 wait_results: VecDeque::new(),
+                wait_delay: None,
                 complete_per_wait: 1,
                 complete_reverse: false,
                 fail_token: None,
@@ -578,15 +692,25 @@ mod tests {
             self.ready_cqes.pop_front()
         }
 
-        fn wait_cqe(&mut self) -> io::Result<()> {
+        fn wait_cqe(&mut self, timeout: Duration) -> io::Result<bool> {
             if let Some(res) = self.wait_results.pop_front() {
-                res?;
+                let ok = res?;
+                if !ok {
+                    return Ok(false);
+                }
+            }
+            if let Some(delay) = self.wait_delay {
+                if timeout < delay {
+                    thread::sleep(timeout);
+                    return Ok(false);
+                }
+                thread::sleep(delay);
             }
             let count = self.complete_per_wait.min(self.inflight.len());
             for _ in 0..count {
                 self.complete_one();
             }
-            Ok(())
+            Ok(!self.ready_cqes.is_empty())
         }
 
         fn cq_is_empty(&mut self) -> bool {
@@ -632,6 +756,7 @@ mod tests {
                 qd,
                 arm,
                 SubmitMode::Immediate,
+                None,
             )?;
             assert_eq!(samples.len(), range.groups);
             assert_eq!(stats.submitted_sqes, expected_sqes);
@@ -648,6 +773,7 @@ mod tests {
                 qd,
                 arm,
                 SubmitMode::CqBatch,
+                None,
             )?;
             assert_eq!(samples.len(), range.groups);
             assert_eq!(stats.submitted_sqes, expected_sqes);
@@ -664,6 +790,7 @@ mod tests {
                 qd,
                 arm,
                 SubmitMode::CqBatch,
+                None,
             )?;
             assert_eq!(samples.len(), range.groups);
             assert_eq!(stats.submitted_sqes, expected_sqes);
@@ -712,6 +839,7 @@ mod tests {
             qd,
             Arm::C,
             SubmitMode::CqBatch,
+            None,
         )?;
         assert_eq!(samples.len(), 4);
         assert_eq!(stats.submitted_sqes, 4);
@@ -733,6 +861,7 @@ mod tests {
             qd,
             Arm::C,
             SubmitMode::Immediate,
+            None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("no progress"));
@@ -760,6 +889,7 @@ mod tests {
             qd,
             Arm::B,
             SubmitMode::CqBatch,
+            None,
         )?;
         assert_eq!(samples.len(), 6);
         assert_eq!(stats.submitted_sqes, 12);
@@ -779,6 +909,7 @@ mod tests {
                 qd,
                 arm,
                 SubmitMode::CqBatch,
+                None,
             )
             .unwrap_err();
             assert!(err.to_string().contains("CQE 2"));
@@ -808,7 +939,7 @@ mod tests {
         let mut ring = MockRing::new();
         ring.complete_per_wait = 1;
         ring.fail_token = Some((0, -libc::EIO));
-        ring.wait_results.push_back(Ok(()));
+        ring.wait_results.push_back(Ok(true));
         ring.wait_results
             .push_back(Err(io::Error::from_raw_os_error(libc::ETIMEDOUT)));
         let mut engine = mock_engine(ring, 2, range.size);
@@ -819,6 +950,7 @@ mod tests {
             2,
             Arm::C,
             SubmitMode::Immediate,
+            None,
         )
         .unwrap_err();
         let msg = format!("{err:#}");
@@ -843,9 +975,42 @@ mod tests {
             2,
             Arm::C,
             SubmitMode::CqBatch,
+            None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("CQE count exceeds inflight"));
+    }
+
+    #[test]
+    fn paced_admission_tracks_queueing_and_preserves_ooo() -> Result<()> {
+        let range = Range {
+            base: 0,
+            groups: 6,
+            size: 16384,
+        };
+        let mut ring = MockRing::new();
+        ring.complete_reverse = true;
+        // Target ~10 MiB/s -> ~1.56 ms per 16 KiB group; 3 ms I/O delay forces
+        // subsequent groups to queue while freeing slots out of order.
+        ring.wait_delay = Some(Duration::from_millis(3));
+        let mut engine = mock_engine(ring, 2, range.size);
+        let (samples, _) = drive(
+            &mut engine,
+            types::Fd(0),
+            range,
+            2,
+            Arm::C,
+            SubmitMode::Immediate,
+            Some(10.0),
+        )?;
+        assert_eq!(samples.len(), 6);
+        assert!(samples.iter().any(|s| s.start > s.scheduled));
+        assert!(
+            samples
+                .iter()
+                .all(|s| s.end.saturating_duration_since(s.scheduled) >= (s.end - s.start))
+        );
+        Ok(())
     }
 
     #[test]
@@ -865,30 +1030,31 @@ mod tests {
                 .collect();
             for (lane, slot) in slots.iter_mut().enumerate() {
                 assert_eq!(window.refill(lane), Action::Write { lane, id: lane });
-                prepare(slot, lane, lane, range)?;
+                prepare(slot, lane, lane, range, Instant::now())?;
             }
             // IDs are zero-based. Reuse lane 2 twice with both predecessors stalled.
             for (id, next) in [(2, 16), (16, 17)] {
-                let mut action = window.complete(&mut slots, id * 2, 4096, Instant::now())?;
+                let mut comp = window.complete(&mut slots, id * 2, 4096, Instant::now())?;
                 if arm == Arm::B {
-                    assert_eq!(action, Action::Sync { token: id * 2 + 1 });
+                    assert_eq!(comp, Completion::Sync { token: id * 2 + 1 });
                     assert_eq!(window.next, next);
-                    action = window.complete(&mut slots, id * 2 + 1, 0, Instant::now())?;
+                    comp = window.complete(&mut slots, id * 2 + 1, 0, Instant::now())?;
                 }
-                assert_eq!(action, Action::Write { lane: 2, id: next });
-                prepare(&mut slots[2], 2, next, range)?;
+                assert_eq!(comp, Completion::Freed { lane: 2 });
+                assert_eq!(window.refill(2), Action::Write { lane: 2, id: next });
+                prepare(&mut slots[2], 2, next, range, Instant::now())?;
                 assert_eq!(slots[0].pending.as_ref().unwrap().token(), 0);
                 assert_eq!(slots[1].pending.as_ref().unwrap().token(), 2);
                 assert!(slots.iter().all(|s| s.pending.is_some()));
             }
             assert_eq!(
                 window.complete(&mut slots, 0, -libc::EIO, Instant::now())?,
-                Action::None
+                Completion::None
             );
             assert!(window.failure.is_some());
             assert_eq!(
                 window.complete(&mut slots, 2, 4096, Instant::now())?,
-                Action::None
+                Completion::None
             );
             assert_eq!(window.next, 18);
         }
@@ -903,6 +1069,7 @@ mod tests {
             pending: Some(Pending {
                 lane: id,
                 id,
+                scheduled: now,
                 start: now,
                 write_done: None,
             }),
@@ -922,6 +1089,7 @@ mod tests {
         let mut p = Pending {
             lane: 0,
             id: 3,
+            scheduled: now,
             start: now,
             write_done: None,
         };
