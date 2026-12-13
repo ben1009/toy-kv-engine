@@ -1,6 +1,6 @@
 # RFC 037 — Durability primitives for Native Async WAL I/O
 
-Status: Proposed
+Status: M1 completed on GCP (2026-12-13) — [175-run report](../docs/wal/benchmarks/rfc-037-m1-gcp-20261213/README.md): no two adjacent depths passed all §4.2 gates (QD=1 numeric thresholds met with host CPU/attribution inconclusive; QD=2 failed P99 +87.82%; QD=4/8/16 saturated the ~670 MiB/s RAID0 ceiling); targeted follow-up diagnostics planned before any WAL proposal.
 
 ## 1. Question and scope
 
