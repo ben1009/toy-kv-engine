@@ -58,6 +58,7 @@ Native Async durability-pipeline optimization and default-promotion plan.
 
 ## Benchmark reports
 
+- [RFC 038 M1 Native Async `RWF_DSYNC` WAL 78-run A/B/C study on GCP, 2026-12-14](wal/benchmarks/rfc-038-m1-gcp-20261214/README.md)
 - [RFC 037 M2 4 KiB and unwritten-extent durability study on GCP, 2026-12-13](wal/benchmarks/rfc-037-m2-gcp-20261213/README.md)
 - [RFC 037 M1b matched-throughput and kernel diagnostics on GCP, 2026-12-13](wal/benchmarks/rfc-037-m1b-gcp-20261213/README.md)
 - [RFC 037 M1 durability primitives on GCP, 2026-12-13](wal/benchmarks/rfc-037-m1-gcp-20261213/README.md)

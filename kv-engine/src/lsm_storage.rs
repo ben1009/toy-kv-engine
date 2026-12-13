@@ -46613,7 +46613,7 @@ mod tests {
         let engine = KvEngine::open(
             dir.path().join("db"),
             LsmStorageOptions {
-                pitr_writer_format: crate::pitr::api::PitrWriterFormat::V7,
+                pitr_writer_format: crate::pitr::api::PitrWriterFormat::V6,
                 enable_wal: true,
                 ..LsmStorageOptions::default_for_test()
             },
