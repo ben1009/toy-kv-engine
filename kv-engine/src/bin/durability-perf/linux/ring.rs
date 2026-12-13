@@ -368,7 +368,12 @@ fn drive<B: RingBackend>(
     let mut ready = Vec::with_capacity(qd);
     let mut actions = Vec::with_capacity(qd);
     while inflight > 0 {
-        engine.wait_for_cqe(&mut stats)?;
+        if let Err(wait_err) = engine.wait_for_cqe(&mut stats) {
+            if let Some(first) = window.failure.take() {
+                return Err(first.context(format!("drain failed after CQE error: {wait_err:#}")));
+            }
+            return Err(wait_err);
+        }
         match mode {
             SubmitMode::Immediate => {
                 let (token, result) = engine.ring.next_cqe().context("missing CQE after wait")?;
@@ -791,6 +796,34 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn drain_wait_failure_preserves_first_cqe_error() {
+        let range = Range {
+            base: 0,
+            groups: 2,
+            size: 4096,
+        };
+        let mut ring = MockRing::new();
+        ring.complete_per_wait = 1;
+        ring.fail_token = Some((0, -libc::EIO));
+        ring.wait_results.push_back(Ok(()));
+        ring.wait_results
+            .push_back(Err(io::Error::from_raw_os_error(libc::ETIMEDOUT)));
+        let mut engine = mock_engine(ring, 2, range.size);
+        let err = drive(
+            &mut engine,
+            types::Fd(0),
+            range,
+            2,
+            Arm::C,
+            SubmitMode::Immediate,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("CQE 0"), "{msg}");
+        assert!(msg.contains("drain failed"), "{msg}");
     }
 
     #[test]

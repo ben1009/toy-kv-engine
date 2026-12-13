@@ -10,7 +10,7 @@ use std::{
         unix::fs::{FileExt, OpenOptionsExt},
     },
     path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -112,6 +112,7 @@ fn layout(args: &Args) -> Result<(Range, Range)> {
 
 fn blocking(file: &File, range: Range, qd: usize, devices: &[String]) -> Result<Measurement> {
     let next = AtomicUsize::new(0);
+    let started = AtomicBool::new(false);
     // Closing a channel broadcasts even on early exit or thread creation
     // failure. No worker can strand peers at a fixed-size barrier.
     thread::scope(|scope| {
@@ -124,11 +125,16 @@ fn blocking(file: &File, range: Range, qd: usize, devices: &[String]) -> Result<
             let go = go.clone();
             let done = done.clone();
             let next = &next;
+            let started = &started;
             handles.push(thread::Builder::new().spawn_scoped(scope, move || {
                 let mut buffer = Buffer::new(range.size);
                 let mut samples = Vec::with_capacity(range.groups / qd);
                 drop(ready);
                 let _ = go.recv();
+                if !started.load(Ordering::Acquire) {
+                    drop(done);
+                    return Ok(samples);
+                }
                 let result = (|| -> Result<()> {
                     loop {
                         let id = next.fetch_add(1, Ordering::Relaxed);
@@ -163,8 +169,8 @@ fn blocking(file: &File, range: Range, qd: usize, devices: &[String]) -> Result<
         drop(done);
         let _ = all_ready.recv();
         let before = Counters::read(devices);
-        if before.is_err() {
-            next.store(range.groups, Ordering::Relaxed);
+        if before.is_ok() {
+            started.store(true, Ordering::Release);
         }
         drop(start);
         let _ = all_done.recv();

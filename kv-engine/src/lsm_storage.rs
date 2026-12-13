@@ -47708,6 +47708,7 @@ mod tests {
                     runtime: crate::pitr::api::PitrRuntimeOptions::default(),
                 })
                 .unwrap();
+            suspend_pitr_maintenance_for_test(&engine);
             engine.put(b"ambiguous", b"publication").unwrap();
             crate::pitr::archiver::set_catalog_publication_test_mode(
                 &dir.path().join("repository"),
