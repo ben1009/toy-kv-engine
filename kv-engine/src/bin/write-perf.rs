@@ -3010,6 +3010,10 @@ struct WalIoDiagnosticsRecord {
     worker_coordinator_retry_mode: String,
     worker_durability_state_mode: String,
     worker_fsync_mode: String,
+    worker_fsync_sqe_count: u64,
+    worker_data_dsync_cqe_count: u64,
+    worker_frontier_dsync_cqe_count: u64,
+    worker_durability_completion_count: u64,
     worker_critical_path_enabled: bool,
     #[cfg(feature = "bench")]
     #[serde(skip)]
@@ -3204,6 +3208,10 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
             worker_coordinator_retry_mode: diagnostics.worker_coordinator_retry_mode.to_string(),
             worker_durability_state_mode: diagnostics.worker_durability_state_mode.to_string(),
             worker_fsync_mode: diagnostics.worker_fsync_mode.to_string(),
+            worker_fsync_sqe_count: diagnostics.worker_fsync_sqe_count,
+            worker_data_dsync_cqe_count: diagnostics.worker_data_dsync_cqe_count,
+            worker_frontier_dsync_cqe_count: diagnostics.worker_frontier_dsync_cqe_count,
+            worker_durability_completion_count: diagnostics.worker_durability_completion_count,
             worker_critical_path_enabled: diagnostics.worker_critical_path_enabled,
             worker_critical_path_snapshot: diagnostics.worker_critical_path_snapshot,
             dedicated_durability_diagnostics_enabled: diagnostics
@@ -15150,6 +15158,10 @@ mod tests {
                         worker_coordinator_retry_mode: "timer".to_string(),
                         worker_durability_state_mode: "coordinator".to_string(),
                         worker_fsync_mode: "io_uring".to_string(),
+                        worker_fsync_sqe_count: 0,
+                        worker_data_dsync_cqe_count: 0,
+                        worker_frontier_dsync_cqe_count: 0,
+                        worker_durability_completion_count: 0,
                         worker_critical_path_enabled: false,
                         #[cfg(feature = "bench")]
                         worker_critical_path_snapshot: None,
@@ -15236,6 +15248,10 @@ mod tests {
                         worker_coordinator_retry_mode: "timer".to_string(),
                         worker_durability_state_mode: "coordinator".to_string(),
                         worker_fsync_mode: "io_uring".to_string(),
+                        worker_fsync_sqe_count: 7,
+                        worker_data_dsync_cqe_count: 13,
+                        worker_frontier_dsync_cqe_count: 5,
+                        worker_durability_completion_count: 11,
                         worker_critical_path_enabled: false,
                         #[cfg(feature = "bench")]
                         worker_critical_path_snapshot: None,
@@ -15374,6 +15390,38 @@ mod tests {
             assert_eq!(
                 json["result"]["wal_pipeline"]["wal_io_end"]["worker_fsync_mode"],
                 "io_uring"
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_start"]["worker_fsync_sqe_count"],
+                0
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_end"]["worker_fsync_sqe_count"],
+                7
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_start"]["worker_data_dsync_cqe_count"],
+                0
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_end"]["worker_data_dsync_cqe_count"],
+                13
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_start"]["worker_frontier_dsync_cqe_count"],
+                0
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_end"]["worker_frontier_dsync_cqe_count"],
+                5
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_start"]["worker_durability_completion_count"],
+                0
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_end"]["worker_durability_completion_count"],
+                11
             );
             assert_eq!(
                 json["result"]["wal_pipeline"]["wal_io_start"]["worker_critical_path_enabled"],

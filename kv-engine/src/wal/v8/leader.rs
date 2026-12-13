@@ -2227,8 +2227,7 @@ impl WalV8EffectiveConfig {
             extent_policy_scan_diagnostics_enabled: requested
                 .extent_policy_scan_diagnostics_enabled,
             #[cfg(feature = "bench")]
-            data_submit_ready_order: requested.data_submit_ready_order
-                || requested.worker_fsync_mode == WalV8WorkerFsyncMode::RwfDsync,
+            data_submit_ready_order: requested.data_submit_ready_order,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: requested.point_direct_frame_enabled,
             #[cfg(feature = "bench")]
@@ -42232,6 +42231,135 @@ mod tests {
             };
             assert_eq!(replayed_batches(&wal_path, &recovered)?, expected_batches);
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn rfc038_m2c_dsync_respects_ordered_and_ready_submit_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rfc038_m2c_resolve.wal");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+
+        let mut ordered_dsync = WalV8RequestedConfig::candidate();
+        ordered_dsync.worker_fsync_mode = WalV8WorkerFsyncMode::RwfDsync;
+        ordered_dsync.data_submit_ready_order = false;
+        let ordered_effective = WalV8EffectiveConfig::resolve(&ordered_dsync, &file, false)?;
+        assert_eq!(
+            ordered_effective.worker_fsync_mode,
+            WalV8WorkerFsyncMode::RwfDsync
+        );
+        assert!(!ordered_effective.data_submit_ready_order);
+
+        let mut ready_dsync = WalV8RequestedConfig::candidate();
+        ready_dsync.worker_fsync_mode = WalV8WorkerFsyncMode::RwfDsync;
+        ready_dsync.data_submit_ready_order = true;
+        let ready_effective = WalV8EffectiveConfig::resolve(&ready_dsync, &file, false)?;
+        assert_eq!(
+            ready_effective.worker_fsync_mode,
+            WalV8WorkerFsyncMode::RwfDsync
+        );
+        assert!(ready_effective.data_submit_ready_order);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn rfc038_m2c_dsync_ordered_e2e_write_and_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rfc038_m2c_dsync_ordered_e2e.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+        requested.worker_fsync_mode = WalV8WorkerFsyncMode::RwfDsync;
+        requested.data_submit_ready_order = false;
+
+        let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
+            Ok(owner) => Arc::new(owner),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping rfc038 m2c dsync ordered e2e test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let diag = owner.io_diagnostics();
+        assert_eq!(diag.worker_fsync_mode, "rwf_dsync");
+
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 8;
+        let expected_total = (THREADS * PER_THREAD) as u64;
+        let admit_seq = Arc::new(Mutex::new(0_u64));
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let writer = Arc::clone(&owner);
+            let admit_seq = Arc::clone(&admit_seq);
+            handles.push(thread::spawn(move || -> Result<()> {
+                for _ in 0..PER_THREAD {
+                    let b;
+                    let j = {
+                        let mut guard = admit_seq.lock();
+                        *guard += 1;
+                        let seq = *guard;
+                        b = batch(seq);
+                        let p = writer.preflight_batch_with_write_class(
+                            &b,
+                            LIVE_WAL_V5_LIMITS,
+                            WalV8WriteClass::Point,
+                        )?;
+                        writer.admit_prepared_point_batch(
+                            WalV8PointAdmissionScratch::new(p),
+                            seq,
+                            b.recorded_at,
+                        )?
+                    };
+                    let ticket = j.assignment().segment_ticket;
+                    j.finish()?;
+                    drop(b);
+                    writer.wait_durable(ticket)?;
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("dsync ordered writer thread panicked"))??;
+        }
+
+        owner.close_segment_driver()?;
+        let end_diag = owner.io_diagnostics();
+        assert_eq!(end_diag.worker_fsync_mode, "rwf_dsync");
+        assert_eq!(end_diag.worker_fsync_sqe_count, 0);
+        assert!(end_diag.worker_data_dsync_cqe_count >= expected_total);
+        assert!(end_diag.worker_frontier_dsync_cqe_count > 0);
+        assert_eq!(owner.coordinator.durable_ticket_end(), expected_total);
+        let durable_frontier = owner.frontier.lock().frontier;
+        drop(owner);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(recovered.active_boundary.ticket_end, expected_total);
+        assert_eq!(
+            replayed_batches(&path, &recovered)?.len(),
+            expected_total as usize
+        );
         Ok(())
     }
 }
