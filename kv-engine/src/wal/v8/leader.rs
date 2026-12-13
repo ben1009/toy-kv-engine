@@ -39598,7 +39598,6 @@ mod tests {
         let opts = crate::lsm_storage::LsmStorageOptions {
             enable_wal: true,
             pitr_writer_format: crate::PitrWriterFormat::V8,
-            target_sst_size: 32 * 1024,
             ..crate::lsm_storage::LsmStorageOptions::default_for_test()
         };
         let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
@@ -39658,7 +39657,6 @@ mod tests {
         let opts = crate::lsm_storage::LsmStorageOptions {
             enable_wal: true,
             pitr_writer_format: crate::PitrWriterFormat::V8,
-            target_sst_size: 32 * 1024,
             ..crate::lsm_storage::LsmStorageOptions::default_for_test()
         };
         let mut requested = WalV8RequestedConfig::candidate();
@@ -40775,7 +40773,6 @@ mod tests {
         let opts = crate::lsm_storage::LsmStorageOptions {
             enable_wal: true,
             pitr_writer_format: crate::PitrWriterFormat::V8,
-            target_sst_size: 32 * 1024,
             ..crate::lsm_storage::LsmStorageOptions::default_for_test()
         };
         let mut requested = WalV8RequestedConfig::candidate();
@@ -40804,7 +40801,7 @@ mod tests {
             repository: repo,
             config: crate::pitr::api::PersistedPitrConfig {
                 archive_interval: Duration::from_millis(50),
-                max_segment_bytes: 1024 * 1024,
+                max_segment_bytes: 16 * 1024 * 1024,
                 max_unarchived_bytes: 64 * 1024 * 1024,
                 max_source_spool_bytes: 256 * 1024 * 1024,
             },
@@ -41329,7 +41326,6 @@ mod tests {
         let opts = crate::lsm_storage::LsmStorageOptions {
             enable_wal: true,
             pitr_writer_format: crate::PitrWriterFormat::V8,
-            target_sst_size: 32 * 1024,
             ..crate::lsm_storage::LsmStorageOptions::default_for_test()
         };
         let mut requested = WalV8RequestedConfig::candidate();
@@ -41359,7 +41355,7 @@ mod tests {
             repository: repo,
             config: crate::pitr::api::PersistedPitrConfig {
                 archive_interval: Duration::from_millis(50),
-                max_segment_bytes: 1024 * 1024,
+                max_segment_bytes: 16 * 1024 * 1024,
                 max_unarchived_bytes: 64 * 1024 * 1024,
                 max_source_spool_bytes: 256 * 1024 * 1024,
             },
