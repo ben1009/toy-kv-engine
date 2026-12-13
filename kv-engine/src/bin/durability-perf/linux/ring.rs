@@ -305,6 +305,7 @@ impl<B: RingBackend> Engine<B> {
         stats: &mut SubmitStats,
     ) -> Result<()> {
         while *staged > 0 {
+            stats.submit_syscalls += 1;
             match self.ring.submit() {
                 Ok(0) => anyhow::bail!(
                     "io_uring submit made no progress with {} staged SQEs",
@@ -316,7 +317,6 @@ impl<B: RingBackend> Engine<B> {
                         "expected at most {} submitted SQEs, got {n}",
                         *staged
                     );
-                    stats.submit_syscalls += 1;
                     stats.submitted_sqes += n as u64;
                     *inflight += n;
                     *staged -= n;
@@ -331,8 +331,9 @@ impl<B: RingBackend> Engine<B> {
 
     fn wait_for_cqe(&mut self, stats: &mut SubmitStats) -> Result<()> {
         while self.ring.cq_is_empty() {
+            stats.wait_syscalls += 1;
             match self.ring.wait_cqe() {
-                Ok(()) => stats.wait_syscalls += 1,
+                Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => stats.retries += 1,
                 Err(e) => return Err(e).context("wait for CQE"),
             }
@@ -351,7 +352,7 @@ fn drive<B: RingBackend>(
 ) -> Result<(Vec<Sample>, SubmitStats)> {
     let mut window = Window::new(arm, range);
     let mut staged = 0;
-    let mut inflight = 0;
+    let mut inflight = 0usize;
     let mut stats = SubmitStats::default();
     for lane in 0..qd {
         let action = window.refill(lane);
@@ -365,13 +366,16 @@ fn drive<B: RingBackend>(
     }
 
     let mut ready = Vec::with_capacity(qd);
+    let mut actions = Vec::with_capacity(qd);
     while inflight > 0 {
         engine.wait_for_cqe(&mut stats)?;
         match mode {
             SubmitMode::Immediate => {
                 let (token, result) = engine.ring.next_cqe().context("missing CQE after wait")?;
                 let now = Instant::now();
-                inflight -= 1;
+                inflight = inflight
+                    .checked_sub(1)
+                    .context("CQE count exceeds inflight")?;
                 let action = window.complete(&mut engine.slots, token, result, now)?;
                 // Never reap another CQE before submitting the replacement or sync.
                 staged += engine.stage(action, &window, fd)?;
@@ -383,12 +387,35 @@ fn drive<B: RingBackend>(
                     ready.push((token, result, Instant::now()));
                 }
                 ensure!(!ready.is_empty(), "missing CQE after wait");
-                inflight -= ready.len();
+                inflight = inflight
+                    .checked_sub(ready.len())
+                    .context("CQE count exceeds inflight")?;
+                actions.clear();
                 for (token, result, now) in ready.drain(..) {
                     let action = window.complete(&mut engine.slots, token, result, now)?;
-                    staged += engine.stage(action, &window, fd)?;
+                    if action != Action::None {
+                        actions.push(action);
+                    }
                 }
-                engine.flush_staged(&mut staged, &mut inflight, &mut stats)?;
+                if window.failure.is_some() {
+                    // Stop issuing: drop unsubmitted actions and clear any
+                    // pending Fsync slot ownership before draining inflight CQEs.
+                    for action in actions.drain(..) {
+                        if let Action::Sync { token } = action
+                            && let Some(slot) = engine
+                                .slots
+                                .iter_mut()
+                                .find(|s| s.pending.as_ref().is_some_and(|p| p.token() == token))
+                        {
+                            slot.pending = None;
+                        }
+                    }
+                } else {
+                    for action in actions.drain(..) {
+                        staged += engine.stage(action, &window, fd)?;
+                    }
+                    engine.flush_staged(&mut staged, &mut inflight, &mut stats)?;
+                }
             }
         }
     }
@@ -683,8 +710,10 @@ mod tests {
         )?;
         assert_eq!(samples.len(), 4);
         assert_eq!(stats.submitted_sqes, 4);
-        // Initial fill of 4 with cap 2 => 2 submit syscalls (plus 1 EINTR retry).
-        assert_eq!(stats.submit_syscalls, 2);
+        // Initial fill of 4 with cap 2 => 2 submit syscalls + 1 EINTR retry = 3.
+        assert_eq!(stats.submit_syscalls, 3);
+        // 4 waits + 1 EINTR retry = 5.
+        assert_eq!(stats.wait_syscalls, 5);
         assert_eq!(stats.retries, 2);
         assert_eq!(stats.peak_submitted, 4);
 
@@ -731,32 +760,59 @@ mod tests {
         assert_eq!(stats.submitted_sqes, 12);
         assert!(ooo_engine.slots.iter().all(|s| s.pending.is_none()));
 
-        // Mid-batch -EIO stops further refills and drains all in-flight SQEs cleanly.
-        let mut err_ring = MockRing::new();
-        err_ring.complete_per_wait = 4;
-        err_ring.fail_token = Some((2, -libc::EIO));
-        let mut err_engine = mock_engine(err_ring, qd, range.size);
+        // Mid-batch -EIO stops further refills and aborts unsubmitted actions
+        // from earlier in the same batch for both Arm B (Fsync) and Arm C (Write).
+        for arm in [Arm::B, Arm::C] {
+            let mut err_ring = MockRing::new();
+            err_ring.complete_per_wait = 4;
+            err_ring.fail_token = Some((2, -libc::EIO));
+            let mut err_engine = mock_engine(err_ring, qd, range.size);
+            let err = drive(
+                &mut err_engine,
+                types::Fd(0),
+                range,
+                qd,
+                arm,
+                SubmitMode::CqBatch,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("CQE 2"));
+            assert!(err_engine.slots.iter().all(|s| s.pending.is_none()));
+            assert!(err_engine.ring.cq_is_empty());
+            // Only the initial 4 writes should have been submitted: no Fsync for
+            // pre-error CQE 0 (Arm B) and no replacement writes for id >= 4 (Arm C).
+            assert_eq!(err_engine.ring.observed_ops.len(), 4);
+            assert!(
+                err_engine
+                    .ring
+                    .observed_ops
+                    .iter()
+                    .all(|(token, op)| *token < 8 && matches!(op, MockOp::Write { .. }))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extra_cqe_rejects_inflight_underflow() {
+        let range = Range {
+            base: 0,
+            groups: 2,
+            size: 4096,
+        };
+        let mut ring = MockRing::new();
+        ring.ready_cqes.extend([(0, 4096), (2, 4096), (999, 4096)]);
+        let mut engine = mock_engine(ring, 2, range.size);
         let err = drive(
-            &mut err_engine,
+            &mut engine,
             types::Fd(0),
             range,
-            qd,
-            Arm::B,
+            2,
+            Arm::C,
             SubmitMode::CqBatch,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("CQE 2"));
-        assert!(err_engine.slots.iter().all(|s| s.pending.is_none()));
-        assert!(err_engine.ring.cq_is_empty());
-        // No replacement writes for id >= 4 should be issued after failure in the batch.
-        assert!(
-            !err_engine
-                .ring
-                .observed_ops
-                .iter()
-                .any(|(token, _)| *token >= 8)
-        );
-        Ok(())
+        assert!(err.to_string().contains("CQE count exceeds inflight"));
     }
 
     #[test]
