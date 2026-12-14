@@ -1,6 +1,6 @@
 # RFC 038 — Native Async `RWF_DSYNC` WAL Durability Protocol
 
-Status: M1 Implemented Opt-In (PR #703 merged at `3cb45bbd`); [78-run A/B/C GCP Study (2026-12-14)](../docs/wal/benchmarks/rfc-038-m1-gcp-20261214/README.md); [M2b/M2c 64-run 2×2 GCP Study (2026-12-14)](../docs/wal/benchmarks/rfc-038-m2bc-gcp-20261214/README.md); [M4a 24-run SlidingInitialize GCP Study (2026-12-14)](../docs/wal/benchmarks/rfc-038-m4a-gcp-20261214/README.md)
+Status: M1 Implemented Opt-In (PR #703 merged at `3cb45bbd`); [78-run A/B/C GCP Study (2026-12-14)](../docs/wal/benchmarks/rfc-038-m1-gcp-20261214/README.md); [M2b/M2c 64-run 2×2 GCP Study (2026-12-14)](../docs/wal/benchmarks/rfc-038-m2bc-gcp-20261214/README.md); [M4a 24-run SlidingInitialize GCP Study (2026-12-14)](../docs/wal/benchmarks/rfc-038-m4a-gcp-20261214/README.md); [M2d 34-run DATA Writev Coalescing GCP Study (2026-12-14)](../docs/wal/benchmarks/rfc-038-m2d-gcp-20261214/README.md)
 
 ## 1. Motivation & RFC 037 Foundation
 
