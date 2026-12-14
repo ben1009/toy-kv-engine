@@ -110,11 +110,13 @@ All 20 traced runs satisfy `hold_wall_total_ns + gap_with_waiters_total_ns + gap
 
 ## 4. Diagnostic Conclusions & Measurement Caveats
 
-1. **`Point32` is Handoff + Hold limited (`~37.8%–38.0%` Handoff Share)**: With 32 OS threads, `pending_waiters_on_release` averages `9.3–9.8` (`93.7%` nonzero), `owner_cpu_change_rate` is `99.7%–99.8%`, and `gap_with_waiters` averages `5.49–5.63 µs` — nearly equal to business hold (`~5.57–5.76 µs`). This crosses the 30%–40% threshold supporting **Batch Admission** evaluation.
-2. **`Async C32` is `69.2%` Idle (`Handoff Share = 9.5%–10.0%`)**: On 4 Tokio worker threads, `pending_waiters_on_release` averages `0.59–0.60` (`p50 = 0.0`, `44%` nonzero). At `~76K ops/s`, `Async C32` is supply/Tokio-thread/async-dispatch limited rather than `MvccSequencer` lock-handoff limited.
+1. **`Point32` is Handoff + Hold limited (`~37.8%–38.0%` Handoff Share)**: With 32 OS threads, `pending_waiters_on_release` averages `9.3–9.8` (`93.7%` nonzero), `owner_cpu_change_rate` is `99.7%–99.8%`, and `gap_with_waiters` averages `5.49–5.63 µs` — nearly equal to business hold (`~5.57–5.76 µs`). This crosses the 30%–40% threshold supporting **M3a Caller-led Batch Admission** prototyping.
+2. **`Async C32` is `69.2%` Idle (`Handoff Share = 9.5%–10.0%`)**: With 32 async tasks on 4 Tokio worker threads, `pending_waiters_on_release` averages `0.59–0.60` (`p50 = 0.0`, `44%` nonzero). This proves insufficient registered lock-waiter supply at `MvccSequencer` (not a sequencer-handoff bottleneck), though it does **not** by itself prove Tokio thread scheduling is the sole cause — candidate causes also include durable wait, MVCC publication, and `v8_native_preparation` permit limits. A dedicated Async supply diagnostic (sweeping Tokio worker threads `2/4/8/12` with per-thread CPU and WAL ready/inflight attribution) is tracked separately from `Point32` Batch Admission.
 3. **`v8_extent_state` contention is negligible**: Only `1.9%` contention, `0.10–0.11 µs` mean wait, and `0.22–0.24 µs` mean hold across both workloads.
-4. **Measurement caveats**:
+4. **Measurement caveats & outliers**:
    - `SequencerLockGuard::drop()` updates `last_unlock_instant` and `window_last_unlock` immediately before `drop(self.guard.take())`, so a few instructions still execute between `unlock_instant` and the actual mutex release.
    - `inter_acquire_mean_ns` includes the pre-window interval before `events[0]`, unlike the window-closed gap sums (`events[1..]`).
    - `trace_record_wall_ns` measures drop-side recording overhead and excludes acquire-side `pending_waiters` atomics and `sched_getcpu()`.
-   - `pending_waiters` counts threads entering `lock()`, not whether those threads are OS-runnable; `owner_cpu_change_rate` measures cross-CPU handoff between adjacent lock owners, not per-thread CPU migration.
+   - `pending_waiters` counts threads entering `lock()`, not whether those threads are OS-runnable; `owner_cpu_change_rate` measures cross-CPU handoff between adjacent lock owners rather than per-thread CPU migration, and does not directly quantify cache-line bounce cost.
+   - In `Async C32` `cap=1024`, one rep had `trace_window_ops_per_sec` `+23.14%` above full-run throughput; `cap=4096` (where `Point32` window TPS differed from full-run TPS by `-0.02%` median) is recommended as the primary trace window size going forward.
+   - `mutex_summary.csv` records 5-rep medians for Arm E rather than per-rep raw mutex rows.
