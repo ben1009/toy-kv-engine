@@ -109,6 +109,85 @@ pub struct WalV8FsyncStats {
     pub retired_cycle_count: u64,
 }
 
+#[cfg(feature = "bench")]
+const WAL_V8_EXTENT_PENDING_MAX_SAMPLES: usize = 8192;
+
+#[cfg(feature = "bench")]
+#[derive(Debug)]
+struct BoundedAtomicSampleBuffer {
+    next_idx: AtomicU64,
+    dropped: AtomicU64,
+    // Stores `nanos.saturating_add(1)` so `0` unambiguously means "slot not yet written".
+    samples: Box<[AtomicU64]>,
+}
+
+#[cfg(feature = "bench")]
+impl Default for BoundedAtomicSampleBuffer {
+    fn default() -> Self {
+        Self::new(WAL_V8_EXTENT_PENDING_MAX_SAMPLES)
+    }
+}
+
+#[cfg(feature = "bench")]
+impl BoundedAtomicSampleBuffer {
+    fn new(capacity: usize) -> Self {
+        let mut samples = Vec::with_capacity(capacity);
+        samples.resize_with(capacity, || AtomicU64::new(0));
+        Self {
+            next_idx: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            samples: samples.into_boxed_slice(),
+        }
+    }
+
+    fn record(&self, nanos: u64) {
+        let cap = self.samples.len() as u64;
+        if self.next_idx.load(std::sync::atomic::Ordering::Relaxed) >= cap {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let idx = self
+            .next_idx
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if idx < cap {
+            self.samples[idx as usize].store(
+                nanos.saturating_add(1),
+                std::sync::atomic::Ordering::Release,
+            );
+        } else {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn reset(&self) {
+        let count = (self.next_idx.swap(0, std::sync::atomic::Ordering::AcqRel) as usize)
+            .min(self.samples.len());
+        self.dropped.store(0, std::sync::atomic::Ordering::Relaxed);
+        for slot in &self.samples[..count] {
+            slot.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn samples(&self) -> Vec<u64> {
+        let count = (self.next_idx.load(std::sync::atomic::Ordering::Acquire) as usize)
+            .min(self.samples.len());
+        let mut out = Vec::with_capacity(count);
+        for slot in &self.samples[..count] {
+            let encoded = slot.load(std::sync::atomic::Ordering::Acquire);
+            if encoded > 0 {
+                out.push(encoded - 1);
+            }
+        }
+        out
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Cumulative wall-clock timing for write-path phases.
 /// All durations are in nanoseconds, stored as atomics for lock-free updates.
 ///
@@ -127,6 +206,7 @@ pub struct WriteProfile {
     pub wal_v8_extent_pending_lock_contended_count: AtomicU64,
     pub wal_v8_extent_pending_background_wait_count: AtomicU64,
     pub wal_v8_extent_pending_wake_count: AtomicU64,
+    pub wal_v8_extent_pending_bg_failure_wake_count: AtomicU64,
     pub wal_v8_extent_pending_timer_fallback_count: AtomicU64,
     pub wal_v8_extent_pending_to_ready_ns_total: AtomicU64,
     pub wal_v8_extent_pending_to_ready_samples: AtomicU64,
@@ -136,13 +216,15 @@ pub struct WriteProfile {
     pub wal_v8_extent_lock_wait_to_retry_samples: AtomicU64,
     pub wal_v8_sync_extent_prepare_count: AtomicU64,
     pub wal_v8_sync_extent_prepare_ns: AtomicU64,
+    /// Cumulative maximum synchronous extent preparation duration since the last
+    /// `WriteProfile::reset()`.
     pub wal_v8_sync_extent_prepare_max_ns: AtomicU64,
     #[cfg(feature = "bench")]
-    wal_v8_extent_bg_pending_to_ready_ns_vec: parking_lot::Mutex<Vec<u64>>,
+    wal_v8_extent_bg_pending_to_ready_ns_vec: BoundedAtomicSampleBuffer,
     #[cfg(feature = "bench")]
-    wal_v8_extent_bg_ready_to_retry_ns_vec: parking_lot::Mutex<Vec<u64>>,
+    wal_v8_extent_bg_ready_to_retry_ns_vec: BoundedAtomicSampleBuffer,
     #[cfg(feature = "bench")]
-    wal_v8_extent_lock_wait_to_retry_ns_vec: parking_lot::Mutex<Vec<u64>>,
+    wal_v8_extent_lock_wait_to_retry_ns_vec: BoundedAtomicSampleBuffer,
     /// Count of `put_async` calls routed to blocking batch fallback.
     pub async_point_blocking_batch_count: AtomicU64,
     /// Count of `put_async` calls routed to blocking Point Put (`blocking_point`).
@@ -1672,6 +1754,7 @@ impl WriteProfile {
         self.wal_v8_extent_pending_lock_contended_count.store(0, o);
         self.wal_v8_extent_pending_background_wait_count.store(0, o);
         self.wal_v8_extent_pending_wake_count.store(0, o);
+        self.wal_v8_extent_pending_bg_failure_wake_count.store(0, o);
         self.wal_v8_extent_pending_timer_fallback_count.store(0, o);
         self.wal_v8_extent_pending_to_ready_ns_total.store(0, o);
         self.wal_v8_extent_pending_to_ready_samples.store(0, o);
@@ -1684,9 +1767,9 @@ impl WriteProfile {
         self.wal_v8_sync_extent_prepare_max_ns.store(0, o);
         #[cfg(feature = "bench")]
         {
-            self.wal_v8_extent_bg_pending_to_ready_ns_vec.lock().clear();
-            self.wal_v8_extent_bg_ready_to_retry_ns_vec.lock().clear();
-            self.wal_v8_extent_lock_wait_to_retry_ns_vec.lock().clear();
+            self.wal_v8_extent_bg_pending_to_ready_ns_vec.reset();
+            self.wal_v8_extent_bg_ready_to_retry_ns_vec.reset();
+            self.wal_v8_extent_lock_wait_to_retry_ns_vec.reset();
         }
         self.async_point_blocking_batch_count.store(0, o);
         self.async_point_blocking_point_count.store(0, o);
@@ -1854,6 +1937,9 @@ impl WriteProfile {
                 .wal_v8_extent_pending_background_wait_count
                 .load(o),
             wal_v8_extent_pending_wake_count: self.wal_v8_extent_pending_wake_count.load(o),
+            wal_v8_extent_pending_bg_failure_wake_count: self
+                .wal_v8_extent_pending_bg_failure_wake_count
+                .load(o),
             wal_v8_extent_pending_timer_fallback_count: self
                 .wal_v8_extent_pending_timer_fallback_count
                 .load(o),
@@ -2651,6 +2737,12 @@ impl WriteProfile {
     }
 
     #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_extent_pending_bg_failure_wake(&self) {
+        self.wal_v8_extent_pending_bg_failure_wake_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
     pub(crate) fn record_wal_v8_extent_pending_timer_fallback(&self) {
         self.wal_v8_extent_pending_timer_fallback_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2662,10 +2754,7 @@ impl WriteProfile {
         self.wal_v8_extent_pending_to_ready_ns_total
             .fetch_add(nanos, o);
         self.wal_v8_extent_pending_to_ready_samples.fetch_add(1, o);
-        let mut samples = self.wal_v8_extent_bg_pending_to_ready_ns_vec.lock();
-        if samples.len() < 8192 {
-            samples.push(nanos);
-        }
+        self.wal_v8_extent_bg_pending_to_ready_ns_vec.record(nanos);
     }
 
     #[cfg(feature = "bench")]
@@ -2674,10 +2763,7 @@ impl WriteProfile {
         self.wal_v8_extent_ready_to_retry_ns_total
             .fetch_add(nanos, o);
         self.wal_v8_extent_ready_to_retry_samples.fetch_add(1, o);
-        let mut samples = self.wal_v8_extent_bg_ready_to_retry_ns_vec.lock();
-        if samples.len() < 8192 {
-            samples.push(nanos);
-        }
+        self.wal_v8_extent_bg_ready_to_retry_ns_vec.record(nanos);
     }
 
     #[cfg(feature = "bench")]
@@ -2687,10 +2773,7 @@ impl WriteProfile {
             .fetch_add(nanos, o);
         self.wal_v8_extent_lock_wait_to_retry_samples
             .fetch_add(1, o);
-        let mut samples = self.wal_v8_extent_lock_wait_to_retry_ns_vec.lock();
-        if samples.len() < 8192 {
-            samples.push(nanos);
-        }
+        self.wal_v8_extent_lock_wait_to_retry_ns_vec.record(nanos);
     }
 
     #[cfg(feature = "bench")]
@@ -2703,17 +2786,32 @@ impl WriteProfile {
 
     #[cfg(feature = "bench")]
     pub fn wal_v8_extent_bg_pending_to_ready_samples(&self) -> Vec<u64> {
-        self.wal_v8_extent_bg_pending_to_ready_ns_vec.lock().clone()
+        self.wal_v8_extent_bg_pending_to_ready_ns_vec.samples()
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn wal_v8_extent_bg_pending_to_ready_dropped_samples(&self) -> u64 {
+        self.wal_v8_extent_bg_pending_to_ready_ns_vec.dropped()
     }
 
     #[cfg(feature = "bench")]
     pub fn wal_v8_extent_bg_ready_to_retry_samples(&self) -> Vec<u64> {
-        self.wal_v8_extent_bg_ready_to_retry_ns_vec.lock().clone()
+        self.wal_v8_extent_bg_ready_to_retry_ns_vec.samples()
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn wal_v8_extent_bg_ready_to_retry_dropped_samples(&self) -> u64 {
+        self.wal_v8_extent_bg_ready_to_retry_ns_vec.dropped()
     }
 
     #[cfg(feature = "bench")]
     pub fn wal_v8_extent_lock_wait_to_retry_samples(&self) -> Vec<u64> {
-        self.wal_v8_extent_lock_wait_to_retry_ns_vec.lock().clone()
+        self.wal_v8_extent_lock_wait_to_retry_ns_vec.samples()
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn wal_v8_extent_lock_wait_to_retry_dropped_samples(&self) -> u64 {
+        self.wal_v8_extent_lock_wait_to_retry_ns_vec.dropped()
     }
 
     #[cfg(feature = "bench")]
@@ -3433,6 +3531,7 @@ pub struct WriteProfileSnapshot {
     pub wal_v8_extent_pending_lock_contended_count: u64,
     pub wal_v8_extent_pending_background_wait_count: u64,
     pub wal_v8_extent_pending_wake_count: u64,
+    pub wal_v8_extent_pending_bg_failure_wake_count: u64,
     pub wal_v8_extent_pending_timer_fallback_count: u64,
     pub wal_v8_extent_pending_to_ready_ns_total: u64,
     pub wal_v8_extent_pending_to_ready_samples: u64,
@@ -3442,6 +3541,8 @@ pub struct WriteProfileSnapshot {
     pub wal_v8_extent_lock_wait_to_retry_samples: u64,
     pub wal_v8_sync_extent_prepare_count: u64,
     pub wal_v8_sync_extent_prepare_ns: u64,
+    /// Cumulative maximum synchronous extent preparation duration since the last
+    /// `WriteProfile::reset()`.
     pub wal_v8_sync_extent_prepare_max_ns: u64,
     pub async_point_blocking_batch_count: u64,
     pub async_point_blocking_point_count: u64,
@@ -3562,6 +3663,9 @@ impl WriteProfileSnapshot {
             wal_v8_extent_pending_wake_count: self
                 .wal_v8_extent_pending_wake_count
                 .saturating_sub(before.wal_v8_extent_pending_wake_count),
+            wal_v8_extent_pending_bg_failure_wake_count: self
+                .wal_v8_extent_pending_bg_failure_wake_count
+                .saturating_sub(before.wal_v8_extent_pending_bg_failure_wake_count),
             wal_v8_extent_pending_timer_fallback_count: self
                 .wal_v8_extent_pending_timer_fallback_count
                 .saturating_sub(before.wal_v8_extent_pending_timer_fallback_count),
@@ -3589,9 +3693,13 @@ impl WriteProfileSnapshot {
             wal_v8_sync_extent_prepare_ns: self
                 .wal_v8_sync_extent_prepare_ns
                 .saturating_sub(before.wal_v8_sync_extent_prepare_ns),
-            wal_v8_sync_extent_prepare_max_ns: self
-                .wal_v8_sync_extent_prepare_max_ns
-                .max(before.wal_v8_sync_extent_prepare_max_ns),
+            wal_v8_sync_extent_prepare_max_ns: if self.wal_v8_sync_extent_prepare_count
+                <= before.wal_v8_sync_extent_prepare_count
+            {
+                0
+            } else {
+                self.wal_v8_sync_extent_prepare_max_ns
+            },
             async_point_blocking_batch_count: self
                 .async_point_blocking_batch_count
                 .saturating_sub(before.async_point_blocking_batch_count),

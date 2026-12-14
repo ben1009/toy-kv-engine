@@ -1790,10 +1790,14 @@ struct WalV8ExtentPendingDiagnosticsRecord {
     lock_contended_count: u64,
     background_wait_count: u64,
     wake_count: u64,
+    bg_failure_wake_count: u64,
     timer_fallback_count: u64,
     bg_pending_to_ready: WalV8DurabilityCycleStageSummary,
+    bg_pending_to_ready_dropped_samples: u64,
     bg_ready_to_retry: WalV8DurabilityCycleStageSummary,
+    bg_ready_to_retry_dropped_samples: u64,
     lock_wait_to_retry: WalV8DurabilityCycleStageSummary,
+    lock_wait_to_retry_dropped_samples: u64,
     synchronous_extent_prepare_count: u64,
     synchronous_extent_prepare_ns: u64,
     synchronous_extent_prepare_max_ns: u64,
@@ -3772,6 +3776,7 @@ fn wal_pipeline_record(
         durability_cycle_trace,
         extent_pending_diagnostics: (profile.wal_v8_extent_pending_entered_count > 0
             || profile.wal_v8_extent_pending_wake_count > 0
+            || profile.wal_v8_extent_pending_bg_failure_wake_count > 0
             || profile.wal_v8_extent_pending_timer_fallback_count > 0
             || profile.wal_v8_sync_extent_prepare_count > 0)
             .then(|| WalV8ExtentPendingDiagnosticsRecord {
@@ -3779,16 +3784,23 @@ fn wal_pipeline_record(
                 lock_contended_count: profile.wal_v8_extent_pending_lock_contended_count,
                 background_wait_count: profile.wal_v8_extent_pending_background_wait_count,
                 wake_count: profile.wal_v8_extent_pending_wake_count,
+                bg_failure_wake_count: profile.wal_v8_extent_pending_bg_failure_wake_count,
                 timer_fallback_count: profile.wal_v8_extent_pending_timer_fallback_count,
                 bg_pending_to_ready: summarize_ns_samples(
                     engine.wal_v8_extent_bg_pending_to_ready_samples(),
                 ),
+                bg_pending_to_ready_dropped_samples: engine
+                    .wal_v8_extent_bg_pending_to_ready_dropped_samples(),
                 bg_ready_to_retry: summarize_ns_samples(
                     engine.wal_v8_extent_bg_ready_to_retry_samples(),
                 ),
+                bg_ready_to_retry_dropped_samples: engine
+                    .wal_v8_extent_bg_ready_to_retry_dropped_samples(),
                 lock_wait_to_retry: summarize_ns_samples(
                     engine.wal_v8_extent_lock_wait_to_retry_samples(),
                 ),
+                lock_wait_to_retry_dropped_samples: engine
+                    .wal_v8_extent_lock_wait_to_retry_dropped_samples(),
                 synchronous_extent_prepare_count: profile.wal_v8_sync_extent_prepare_count,
                 synchronous_extent_prepare_ns: profile.wal_v8_sync_extent_prepare_ns,
                 synchronous_extent_prepare_max_ns: profile.wal_v8_sync_extent_prepare_max_ns,
