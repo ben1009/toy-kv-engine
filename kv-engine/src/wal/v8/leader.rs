@@ -11895,6 +11895,9 @@ impl Drop for WorkerCriticalPathCollector {
 #[derive(Default)]
 struct WorkerDurabilityCounters {
     fsync_sqe_count: AtomicU64,
+    data_buffers_completed: AtomicU64,
+    data_sqes_submitted: AtomicU64,
+    data_cqes_completed: AtomicU64,
     data_dsync_cqe_count: AtomicU64,
     frontier_dsync_cqe_count: AtomicU64,
     durability_completion_count: AtomicU64,
@@ -12903,13 +12906,30 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
     }
 
     #[cfg(feature = "bench")]
-    fn on_data_writev_staged(&mut self, buffers: usize) {
+    fn on_data_sqe_submitted(&mut self, buffers: usize) {
         self.durability_counters
-            .data_writev_sqe_count
+            .data_sqes_submitted
             .fetch_add(1, Ordering::Relaxed);
+        if buffers > 1 {
+            self.durability_counters
+                .data_writev_sqe_count
+                .fetch_add(1, Ordering::Relaxed);
+            self.durability_counters
+                .data_writev_buffers_coalesced
+                .fetch_add(buffers as u64, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_data_cqe_completed(&mut self) {
         self.durability_counters
-            .data_writev_buffers_coalesced
-            .fetch_add(buffers as u64, Ordering::Relaxed);
+            .data_cqes_completed
+            .fetch_add(1, Ordering::Relaxed);
+        if self.dsync_mode {
+            self.durability_counters
+                .data_dsync_cqe_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn on_data_group_finished(&mut self, result: &GroupWriteResult) -> Result<()> {
@@ -12918,9 +12938,9 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             anyhow::bail!("WAL DATA worker reported terminal failure: {error}");
         }
         #[cfg(feature = "bench")]
-        if self.dsync_mode && result.write_count > 0 {
+        if result.write_count > 0 {
             self.durability_counters
-                .data_dsync_cqe_count
+                .data_buffers_completed
                 .fetch_add(result.write_count, Ordering::Relaxed);
         }
         if self.state_machine.is_poisoned() || self.state_machine.coordinator.is_poisoned() {
@@ -14095,6 +14115,9 @@ impl WalV8LeaderWriter {
             worker_durability_state_mode: "coordinator",
             worker_fsync_mode: "io_uring",
             worker_fsync_sqe_count: 0,
+            worker_data_buffers_completed: 0,
+            worker_data_sqes_submitted: 0,
+            worker_data_cqes_completed: 0,
             worker_data_dsync_cqe_count: 0,
             worker_frontier_dsync_cqe_count: 0,
             worker_durability_completion_count: 0,
@@ -14406,6 +14429,11 @@ impl WalV8LeaderWriter {
                     requested.worker_fsync_mode == WalV8WorkerFsyncMode::IoUring,
                     "TOYKV_BENCH_V8_WORKER_FSYNC_MODE={} requires worker durability",
                     requested.worker_fsync_mode.as_str()
+                );
+                ensure!(
+                    requested.data_writev_max_iovecs == 1,
+                    "TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS={} requires worker durability",
+                    requested.data_writev_max_iovecs
                 );
             }
         }
@@ -15497,6 +15525,18 @@ impl WalV8ParallelWriter {
         diagnostics.worker_fsync_sqe_count = self
             .worker_durability_counters
             .fsync_sqe_count
+            .load(Ordering::Relaxed);
+        diagnostics.worker_data_buffers_completed = self
+            .worker_durability_counters
+            .data_buffers_completed
+            .load(Ordering::Relaxed);
+        diagnostics.worker_data_sqes_submitted = self
+            .worker_durability_counters
+            .data_sqes_submitted
+            .load(Ordering::Relaxed);
+        diagnostics.worker_data_cqes_completed = self
+            .worker_durability_counters
+            .data_cqes_completed
             .load(Ordering::Relaxed);
         diagnostics.worker_data_dsync_cqe_count = self
             .worker_durability_counters
@@ -41895,6 +41935,7 @@ mod tests {
         .with_durability_counters(Arc::clone(&counters));
 
         // Out-of-order completion: ticket 1..2 arrives before ticket 0..1.
+        handler.on_data_cqe_completed();
         handler.on_data_group_finished(&crate::wal::parallel_worker::GroupWriteResult {
             group_id: 2,
             tickets: 1..2,
@@ -41909,6 +41950,7 @@ mod tests {
         assert_eq!(writer.coordinator.durable_ticket_end(), 0);
 
         // Now ticket 0..1 completes -> contiguous prefix 0..2 becomes eligible for FRONTIER.
+        handler.on_data_cqe_completed();
         handler.on_data_group_finished(&crate::wal::parallel_worker::GroupWriteResult {
             group_id: 1,
             tickets: 0..1,
@@ -41937,6 +41979,7 @@ mod tests {
         assert!(handler.last_sync_latency.is_some());
         assert!(writer.frontier.lock().last_sync_latency.is_some());
         assert_eq!(counters.fsync_sqe_count.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.data_buffers_completed.load(Ordering::Relaxed), 2);
         assert_eq!(counters.data_dsync_cqe_count.load(Ordering::Relaxed), 2);
         assert_eq!(counters.frontier_dsync_cqe_count.load(Ordering::Relaxed), 1);
         assert_eq!(
@@ -42513,6 +42556,7 @@ mod tests {
             let writer = Arc::clone(&owner);
             let admit_seq = Arc::clone(&admit_seq);
             handles.push(thread::spawn(move || -> Result<()> {
+                let mut tickets = Vec::with_capacity(PER_THREAD);
                 for _ in 0..PER_THREAD {
                     let b;
                     let j = {
@@ -42534,6 +42578,9 @@ mod tests {
                     let ticket = j.assignment().segment_ticket;
                     j.finish()?;
                     drop(b);
+                    tickets.push(ticket);
+                }
+                for ticket in tickets {
                     writer.wait_durable(ticket)?;
                 }
                 Ok(())
@@ -42550,7 +42597,30 @@ mod tests {
         assert_eq!(end_diag.worker_fsync_mode, "rwf_dsync");
         assert_eq!(end_diag.worker_fsync_sqe_count, 0);
         assert_eq!(end_diag.worker_data_writev_max_iovecs, 8);
-        assert!(end_diag.worker_data_dsync_cqe_count >= expected_total);
+        assert!(
+            end_diag.worker_data_writev_sqe_count > 0,
+            "expected at least one coalesced writev SQE, got 0"
+        );
+        assert!(
+            end_diag.worker_data_writev_buffers_coalesced >= 2,
+            "expected at least 2 coalesced writev buffers, got {}",
+            end_diag.worker_data_writev_buffers_coalesced
+        );
+        assert_eq!(end_diag.worker_data_buffers_completed, expected_total);
+        assert!(
+            end_diag.worker_data_cqes_completed < end_diag.worker_data_buffers_completed,
+            "expected fewer DATA CQEs ({}) than completed buffers ({}) under writev coalescing",
+            end_diag.worker_data_cqes_completed,
+            end_diag.worker_data_buffers_completed
+        );
+        assert_eq!(
+            end_diag.worker_data_dsync_cqe_count,
+            end_diag.worker_data_cqes_completed
+        );
+        assert_eq!(
+            end_diag.worker_data_cqes_completed,
+            end_diag.worker_data_sqes_submitted
+        );
         assert!(end_diag.worker_frontier_dsync_cqe_count > 0);
         assert_eq!(owner.coordinator.durable_ticket_end(), expected_total);
         let durable_frontier = owner.frontier.lock().frontier;
@@ -42567,6 +42637,39 @@ mod tests {
         assert_eq!(
             replayed_batches(&path, &recovered)?.len(),
             expected_total as usize
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn rfc038_m2d_data_writev_requires_worker_durability() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rfc038_m2d_writev_requires_worker_dur.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = false;
+        requested.data_writev_max_iovecs = 4;
+
+        let worker_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)?;
+        let err = match open_writer(&path, &installed)?
+            .into_parallel_with_worker_file_config_and_overrides(worker_file, requested, None, None)
+        {
+            Ok(_) => anyhow::bail!(
+                "expected data_writev_max_iovecs > 1 without worker durability to fail"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS=4 requires worker durability"),
+            "unexpected error: {err:#}"
         );
         Ok(())
     }

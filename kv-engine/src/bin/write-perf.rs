@@ -3011,6 +3011,9 @@ struct WalIoDiagnosticsRecord {
     worker_durability_state_mode: String,
     worker_fsync_mode: String,
     worker_fsync_sqe_count: u64,
+    worker_data_buffers_completed: u64,
+    worker_data_sqes_submitted: u64,
+    worker_data_cqes_completed: u64,
     worker_data_dsync_cqe_count: u64,
     worker_frontier_dsync_cqe_count: u64,
     worker_durability_completion_count: u64,
@@ -3212,6 +3215,9 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
             worker_durability_state_mode: diagnostics.worker_durability_state_mode.to_string(),
             worker_fsync_mode: diagnostics.worker_fsync_mode.to_string(),
             worker_fsync_sqe_count: diagnostics.worker_fsync_sqe_count,
+            worker_data_buffers_completed: diagnostics.worker_data_buffers_completed,
+            worker_data_sqes_submitted: diagnostics.worker_data_sqes_submitted,
+            worker_data_cqes_completed: diagnostics.worker_data_cqes_completed,
             worker_data_dsync_cqe_count: diagnostics.worker_data_dsync_cqe_count,
             worker_frontier_dsync_cqe_count: diagnostics.worker_frontier_dsync_cqe_count,
             worker_durability_completion_count: diagnostics.worker_durability_completion_count,
@@ -15166,6 +15172,9 @@ mod tests {
                         worker_durability_state_mode: "coordinator".to_string(),
                         worker_fsync_mode: "io_uring".to_string(),
                         worker_fsync_sqe_count: 0,
+                        worker_data_buffers_completed: 0,
+                        worker_data_sqes_submitted: 0,
+                        worker_data_cqes_completed: 0,
                         worker_data_dsync_cqe_count: 0,
                         worker_frontier_dsync_cqe_count: 0,
                         worker_durability_completion_count: 0,
@@ -15259,6 +15268,9 @@ mod tests {
                         worker_durability_state_mode: "coordinator".to_string(),
                         worker_fsync_mode: "io_uring".to_string(),
                         worker_fsync_sqe_count: 7,
+                        worker_data_buffers_completed: 19,
+                        worker_data_sqes_submitted: 13,
+                        worker_data_cqes_completed: 13,
                         worker_data_dsync_cqe_count: 13,
                         worker_frontier_dsync_cqe_count: 5,
                         worker_durability_completion_count: 11,
@@ -15439,6 +15451,18 @@ mod tests {
             assert_eq!(
                 json["result"]["wal_pipeline"]["wal_io_start"]["worker_data_writev_max_iovecs"],
                 1
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_end"]["worker_data_buffers_completed"],
+                19
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_end"]["worker_data_sqes_submitted"],
+                13
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_end"]["worker_data_cqes_completed"],
+                13
             );
             assert_eq!(
                 json["result"]["wal_pipeline"]["wal_io_end"]["worker_data_writev_sqe_count"],

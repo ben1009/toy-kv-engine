@@ -1338,9 +1338,12 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
     }
 
     #[cfg(feature = "bench")]
-    fn on_data_writev_staged(&mut self, buffers: usize) {
+    fn on_data_sqe_submitted(&mut self, buffers: usize) {
         let _ = buffers;
     }
+
+    #[cfg(feature = "bench")]
+    fn on_data_cqe_completed(&mut self) {}
 
     #[cfg(feature = "bench")]
     fn worker_critical_path_enabled(&self) -> bool {
@@ -1775,6 +1778,13 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         self.data_writev_max_iovecs = max_iovecs.max(1);
     }
 
+    #[cfg(feature = "bench")]
+    fn data_sqe_buffer_count(&self, request_id: RequestId) -> usize {
+        self.coalesced_sqes
+            .get(&request_id)
+            .map_or(1, |coalesced| coalesced.members.len())
+    }
+
     fn enqueue(&mut self, group: WriteGroup<B>) -> Result<GroupId, WorkerError> {
         if self
             .poison_ticket
@@ -2022,24 +2032,23 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             let mut total_write_len = lead_write_len;
             let mut last_group_index = index;
             let (iovecs_ptr, iovecs_len) = if self.data_writev_max_iovecs > 1 {
-                let mut members = Vec::with_capacity(self.data_writev_max_iovecs);
-                let mut iovecs = Vec::with_capacity(self.data_writev_max_iovecs);
-                members.push(request_id);
-                iovecs.push(libc::iovec {
-                    iov_base: lead_buffer_ptr.cast::<libc::c_void>().cast_mut(),
-                    iov_len: lead_write_len,
-                });
+                let mut members: Option<Vec<RequestId>> = None;
+                let mut iovecs: Option<Vec<libc::iovec>> = None;
                 let mut cur_end = lead_file_offset.saturating_add(lead_write_len as u64);
 
+                #[allow(clippy::too_many_arguments)]
                 fn take_contiguous_from_group<B: WorkerBuffer>(
                     core: &mut WorkerCore<B>,
                     gid: GroupId,
-                    members: &mut Vec<RequestId>,
-                    iovecs: &mut Vec<libc::iovec>,
+                    lead_request_id: RequestId,
+                    lead_buffer_ptr: *const u8,
+                    lead_write_len: usize,
+                    members: &mut Option<Vec<RequestId>>,
+                    iovecs: &mut Option<Vec<libc::iovec>>,
                     total_write_len: &mut usize,
                     cur_end: &mut u64,
                 ) {
-                    while members.len() < core.data_writev_max_iovecs {
+                    while members.as_ref().map_or(1, Vec::len) < core.data_writev_max_iovecs {
                         let candidate = {
                             let group = core.groups.get(&gid).expect("group exists");
                             let group_len =
@@ -2074,11 +2083,30 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                             .expect("ready write owns buffer")
                             .as_ptr();
                         write.state = WriteState::Staged;
-                        members.push(rid);
-                        iovecs.push(libc::iovec {
-                            iov_base: buf_ptr.cast::<libc::c_void>().cast_mut(),
-                            iov_len: wlen,
-                        });
+                        if members.is_none() {
+                            let mut coalesced_members =
+                                Vec::with_capacity(core.data_writev_max_iovecs);
+                            coalesced_members.push(lead_request_id);
+                            *members = Some(coalesced_members);
+                            let mut coalesced_iovecs =
+                                Vec::with_capacity(core.data_writev_max_iovecs);
+                            coalesced_iovecs.push(libc::iovec {
+                                iov_base: lead_buffer_ptr.cast::<libc::c_void>().cast_mut(),
+                                iov_len: lead_write_len,
+                            });
+                            *iovecs = Some(coalesced_iovecs);
+                        }
+                        members
+                            .as_mut()
+                            .expect("coalesced members initialized")
+                            .push(rid);
+                        iovecs
+                            .as_mut()
+                            .expect("coalesced iovecs initialized")
+                            .push(libc::iovec {
+                                iov_base: buf_ptr.cast::<libc::c_void>().cast_mut(),
+                                iov_len: wlen,
+                            });
                         *total_write_len += wlen;
                         *cur_end = cur_end.saturating_add(wlen as u64);
                     }
@@ -2087,12 +2115,15 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 take_contiguous_from_group(
                     self,
                     group_id,
+                    request_id,
+                    lead_buffer_ptr,
+                    lead_write_len,
                     &mut members,
                     &mut iovecs,
                     &mut total_write_len,
                     &mut cur_end,
                 );
-                while members.len() < self.data_writev_max_iovecs {
+                while members.as_ref().map_or(1, Vec::len) < self.data_writev_max_iovecs {
                     let mut found_group = None;
                     for step in 0..group_count {
                         let scan_idx = (last_group_index + step) % group_count;
@@ -2127,6 +2158,9 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     take_contiguous_from_group(
                         self,
                         gid,
+                        request_id,
+                        lead_buffer_ptr,
+                        lead_write_len,
                         &mut members,
                         &mut iovecs,
                         &mut total_write_len,
@@ -2134,7 +2168,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     );
                 }
 
-                if members.len() > 1 {
+                if let (Some(members), Some(iovecs)) = (members, iovecs) {
                     let iovecs_box = iovecs.into_boxed_slice();
                     let ptr = iovecs_box.as_ptr();
                     let len = iovecs_box.len() as u32;
@@ -2437,12 +2471,8 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     }
 
     fn mark_submitted(&mut self, request_id: RequestId) -> Result<(), WorkerError> {
-        if let Some(members) = self
-            .coalesced_sqes
-            .get(&request_id)
-            .map(|coalesced| coalesced.members.clone())
-        {
-            for &member_id in &members {
+        if let Some(coalesced) = self.coalesced_sqes.get(&request_id) {
+            for &member_id in &coalesced.members {
                 let write = self
                     .writes
                     .get(&member_id)
@@ -2451,7 +2481,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     return Err(WorkerError::RequestNotStaged);
                 }
             }
-            for &member_id in &members {
+            for &member_id in &coalesced.members {
                 let write = self
                     .writes
                     .get_mut(&member_id)
@@ -2539,12 +2569,8 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     ) -> Result<Vec<WorkerEvent<B>>, WorkerError> {
         let mut failed_starts = Vec::with_capacity(request_ids.len());
         for request_id in request_ids {
-            if let Some(members) = self
-                .coalesced_sqes
-                .get(request_id)
-                .map(|coalesced| coalesced.members.clone())
-            {
-                for &member_id in &members {
+            if let Some(coalesced) = self.coalesced_sqes.get(request_id) {
+                for &member_id in &coalesced.members {
                     let write = self
                         .writes
                         .get(&member_id)
@@ -2553,7 +2579,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                         return Err(WorkerError::RequestNotStaged);
                     }
                 }
-                for &member_id in &members {
+                for &member_id in &coalesced.members {
                     let write = self
                         .writes
                         .get_mut(&member_id)
@@ -4428,13 +4454,6 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
             core.stage_sqes_into(available, &mut staged_sqes)
                 .map_err(|error| anyhow!("invalid WAL worker scheduling state: {error:?}"))?;
             for staged in staged_sqes.drain(..) {
-                #[cfg(feature = "bench")]
-                let writev_buffers = match &staged {
-                    StagedSqe::Data(sub) if sub.iovecs_ptr.is_some() => {
-                        Some(sub.iovecs_len as usize)
-                    }
-                    _ => None,
-                };
                 let (tag, sqe) = build_staged_sqe(staged, async_write_min_bytes, durability_mode)?;
                 // SAFETY: `core` owns the DirectBuf and retains it until its CQE is
                 // consumed. The ring is private to this worker thread and has no
@@ -4443,12 +4462,6 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                     ring.submission()
                         .push(&sqe)
                         .map_err(|_| anyhow!("WAL io_uring submission queue unexpectedly full"))?;
-                }
-                #[cfg(feature = "bench")]
-                if let Some(buffers) = writev_buffers
-                    && let Some(handler) = durability_handler.as_deref_mut()
-                {
-                    handler.on_data_writev_staged(buffers);
                 }
                 ring_staged.push_back(tag);
             }
@@ -5425,7 +5438,10 @@ fn mark_submitted_prefix<'h, B: WorkerBuffer>(
                         );
                     }
                 }
-                WorkerSqeKind::Data => {}
+                WorkerSqeKind::Data => {
+                    let buffers = core.data_sqe_buffer_count(RequestId(tag.token));
+                    handler.on_data_sqe_submitted(buffers);
+                }
             }
         }
         core.mark_tag_submitted(tag)
@@ -5564,6 +5580,12 @@ fn process_completions_impl<'h, B: WorkerBuffer>(
                             ));
                         }
                     };
+                    #[cfg(feature = "bench")]
+                    if cqe_result > 0
+                        && let Some(handler) = durability_handler.as_deref_mut()
+                    {
+                        handler.on_data_cqe_completed();
+                    }
                     if core.poison_ticket.is_some() {
                         close_group_admission(slots);
                     }
@@ -10417,6 +10439,93 @@ mod tests {
             .mark_staged_tags_ambiguous(&[tag_ambig])
             .map_err(|e| anyhow!("mark ambiguous: {e:?}"))?;
         drop(core_ambig);
+        Ok(())
+    }
+
+    #[test]
+    fn writev_coalescing_handles_eio_partial_submit_and_ambiguous_drain() -> Result<()> {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::with_ordering(true);
+        core.set_data_writev_max_iovecs(4);
+        core.enqueue(make_group(0..1, 4096, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g0: {e:?}"))?;
+        core.enqueue(make_group(1..2, 8192, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g1: {e:?}"))?;
+        // Non-contiguous third group becomes a separate SQE.
+        core.enqueue(make_group(2..3, 32768, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g2: {e:?}"))?;
+
+        let staged = core.stage_sqes(4).map_err(|e| anyhow!("stage: {e:?}"))?;
+        assert_eq!(staged.len(), 2);
+        let tags: Vec<super::WorkerSqeTag> = staged
+            .into_iter()
+            .map(|sqe| {
+                super::build_staged_sqe(sqe, None, super::WalSqeDurabilityMode::DirectDsync)
+                    .map(|(tag, _)| tag)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // Negative errno (-EIO) on the coalesced SQE poisons and fails both member groups.
+        core.mark_tag_submitted(tags[0])
+            .map_err(|e| anyhow!("submit coalesced: {e:?}"))?;
+        let eio_events = core
+            .complete_write(super::RequestId(tags[0].token), -libc::EIO)
+            .map_err(|e| anyhow!("eio writev: {e:?}"))?;
+        let failed: Vec<(std::ops::Range<u64>, bool)> = eio_events
+            .iter()
+            .filter_map(|e| match e {
+                WorkerEvent::GroupFinished(r) => Some((r.tickets.clone(), r.error.is_some())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed, vec![(0..1, true), (1..2, true)]);
+        drop(eio_events);
+        assert_eq!(drops.load(Ordering::Acquire), 2);
+        assert_eq!(core.poison_ticket, Some(0));
+
+        // Second SQE was still staged when submit failed: mark ambiguous and drain its CQE.
+        let ambig_events = core
+            .mark_staged_tags_ambiguous(&tags[1..])
+            .map_err(|e| anyhow!("mark ambiguous: {e:?}"))?;
+        drop(ambig_events);
+        assert_eq!(core.outstanding_sqe_count(), 1);
+        let drain_events = core
+            .complete_write(super::RequestId(tags[1].token), -libc::ECANCELED)
+            .map_err(|e| anyhow!("drain ambiguous: {e:?}"))?;
+        drop(drain_events);
+        assert_eq!(core.outstanding_sqe_count(), 0);
+        assert_eq!(drops.load(Ordering::Acquire), 3);
+
+        // Partial submit / ambiguous drain directly on a coalesced writev SQE.
+        let drops2 = Arc::new(AtomicUsize::new(0));
+        let mut core2 = WorkerCore::with_ordering(true);
+        core2.set_data_writev_max_iovecs(4);
+        core2
+            .enqueue(make_group(0..1, 4096, 1, 4096, &drops2))
+            .map_err(|e| anyhow!("enqueue2 g0: {e:?}"))?;
+        core2
+            .enqueue(make_group(1..2, 8192, 1, 4096, &drops2))
+            .map_err(|e| anyhow!("enqueue2 g1: {e:?}"))?;
+        let staged2 = core2.stage_sqes(4).map_err(|e| anyhow!("stage2: {e:?}"))?;
+        assert_eq!(staged2.len(), 1);
+        let (tag2, _) = super::build_staged_sqe(
+            staged2.into_iter().next().unwrap(),
+            None,
+            super::WalSqeDurabilityMode::DirectDsync,
+        )?;
+        let ambig2 = core2
+            .mark_staged_tags_ambiguous(&[tag2])
+            .map_err(|e| anyhow!("mark2 ambiguous: {e:?}"))?;
+        drop(ambig2);
+        assert_eq!(core2.outstanding_sqe_count(), 1);
+        // Buffers stay pinned until the drained CQE arrives.
+        assert_eq!(drops2.load(Ordering::Acquire), 0);
+        let drain2 = core2
+            .complete_write(super::RequestId(tag2.token), 8192)
+            .map_err(|e| anyhow!("drain2 coalesced: {e:?}"))?;
+        drop(drain2);
+        assert_eq!(core2.outstanding_sqe_count(), 0);
+        assert_eq!(drops2.load(Ordering::Acquire), 2);
         Ok(())
     }
 }
