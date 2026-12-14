@@ -748,6 +748,23 @@ pub(crate) fn with_v8_worker_durability_for_test<T>(run: impl FnOnce() -> T) -> 
     run()
 }
 
+#[cfg(test)]
+pub(crate) fn with_v8_native_async_for_test<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<WalV8RequestedConfig>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|current| current.set(self.0));
+        }
+    }
+
+    let previous = WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE
+        .with(|current| current.replace(Some(WalV8RequestedConfig::native_async())));
+    let _restore = Restore(previous);
+
+    run()
+}
+
 fn worker_durability_enabled_from_environment() -> bool {
     #[cfg(test)]
     if let Some(enabled) = WAL_V8_TEST_WORKER_DURABILITY_OVERRIDE.with(std::cell::Cell::get) {
@@ -1984,92 +2001,20 @@ impl WalV8RequestedConfig {
         let data_writev_max_iovecs = data_writev_max_iovecs_from_environment()?;
         #[cfg(feature = "bench")]
         let point_direct_frame_enabled = point_direct_frame_from_environment()?;
-        let explicit_durability_mode = WalV8DurabilityMode::from_environment()?;
-        if explicit_durability_mode.is_some() {
-            ensure!(
-                std::env::var_os("TOYKV_WAL_V8_WORKER_DURABILITY").is_none(),
-                "{WAL_V8_DURABILITY_MODE_ENV} and TOYKV_WAL_V8_WORKER_DURABILITY cannot both be set"
-            );
+        let (
+            segment_durability_driver_enabled,
+            worker_durability_enabled,
+            worker_coalesce_mode,
+            worker_coordinator_retry_us,
+            worker_coordinator_retry_mode,
+            worker_durability_state_mode,
+        ) = resolve_durability_settings_from_values(
+            &base,
+            std::env::var_os(WAL_V8_DURABILITY_MODE_ENV).as_deref(),
+            std::env::var_os("TOYKV_WAL_V8_WORKER_DURABILITY").as_deref(),
             #[cfg(feature = "bench")]
-            ensure!(
-                std::env::var_os("TOYKV_BENCH_V8_SEGMENT_DURABILITY_DRIVER").is_none(),
-                "{WAL_V8_DURABILITY_MODE_ENV} and TOYKV_BENCH_V8_SEGMENT_DURABILITY_DRIVER cannot both be set"
-            );
-        }
-        let (segment_durability_driver_enabled, worker_durability_enabled) =
-            match explicit_durability_mode {
-                Some(WalV8DurabilityMode::Caller) => (false, false),
-                Some(WalV8DurabilityMode::Segment) => (true, false),
-                Some(WalV8DurabilityMode::NativeAsync) => (false, true),
-                None => (
-                    segment_durability_driver_enabled_from_environment(),
-                    worker_durability_enabled_from_environment(),
-                ),
-            };
-        let native_async_production_defaults = explicit_durability_mode
-            == Some(WalV8DurabilityMode::NativeAsync)
-            || (cfg!(not(feature = "bench"))
-                && explicit_durability_mode.is_none()
-                && worker_durability_enabled);
-        #[cfg(feature = "bench")]
-        let worker_coalesce_mode = if std::env::var_os(WAL_V8_WORKER_COALESCE_ENV).is_some() {
-            WalV8WorkerCoalesceMode::from_environment()?
-        } else if native_async_production_defaults {
-            WalV8WorkerCoalesceMode::Short
-        } else {
-            base.worker_coalesce_mode
-        };
-        #[cfg(not(feature = "bench"))]
-        let worker_coalesce_mode = if native_async_production_defaults {
-            WalV8WorkerCoalesceMode::Short
-        } else {
-            base.worker_coalesce_mode
-        };
-        #[cfg(feature = "bench")]
-        let worker_coordinator_retry_us =
-            if std::env::var_os(WAL_V8_WORKER_COORDINATOR_RETRY_US_ENV).is_some() {
-                worker_coordinator_retry_us_from_environment()?
-            } else if native_async_production_defaults {
-                NATIVE_ASYNC_COORDINATOR_RETRY_US
-            } else {
-                base.worker_coordinator_retry_us
-            };
-        #[cfg(not(feature = "bench"))]
-        let worker_coordinator_retry_us = if native_async_production_defaults {
-            NATIVE_ASYNC_COORDINATOR_RETRY_US
-        } else {
-            base.worker_coordinator_retry_us
-        };
-        #[cfg(feature = "bench")]
-        let worker_coordinator_retry_mode =
-            if std::env::var_os(WAL_V8_WORKER_COORDINATOR_RETRY_MODE_ENV).is_some() {
-                WalV8WorkerCoordinatorRetryMode::from_environment()?
-            } else if native_async_production_defaults {
-                WalV8WorkerCoordinatorRetryMode::EventDriven
-            } else {
-                base.worker_coordinator_retry_mode
-            };
-        #[cfg(not(feature = "bench"))]
-        let worker_coordinator_retry_mode = if native_async_production_defaults {
-            WalV8WorkerCoordinatorRetryMode::EventDriven
-        } else {
-            base.worker_coordinator_retry_mode
-        };
-        #[cfg(feature = "bench")]
-        let worker_durability_state_mode =
-            if std::env::var_os(WAL_V8_WORKER_DURABILITY_STATE_MODE_ENV).is_some() {
-                WalV8WorkerDurabilityStateMode::from_environment()?
-            } else if native_async_production_defaults {
-                WalV8WorkerDurabilityStateMode::WorkerLocal
-            } else {
-                base.worker_durability_state_mode
-            };
-        #[cfg(not(feature = "bench"))]
-        let worker_durability_state_mode = if native_async_production_defaults {
-            WalV8WorkerDurabilityStateMode::WorkerLocal
-        } else {
-            base.worker_durability_state_mode
-        };
+            std::env::var_os("TOYKV_BENCH_V8_SEGMENT_DURABILITY_DRIVER").as_deref(),
+        )?;
         #[cfg(feature = "bench")]
         let worker_fsync_mode = WalV8WorkerFsyncMode::from_environment()?;
         #[cfg(feature = "bench")]
@@ -2151,6 +2096,116 @@ pub(crate) enum WalV8AdaptiveLifecycleKind {
     ClosingSolo,
     Poisoned,
     PoisonedSolo,
+}
+
+fn resolve_durability_settings_from_values(
+    base: &WalV8RequestedConfig,
+    durability_mode_value: Option<&std::ffi::OsStr>,
+    worker_durability_value: Option<&std::ffi::OsStr>,
+    #[cfg(feature = "bench")] segment_driver_value: Option<&std::ffi::OsStr>,
+) -> Result<(
+    bool,
+    bool,
+    WalV8WorkerCoalesceMode,
+    u64,
+    WalV8WorkerCoordinatorRetryMode,
+    WalV8WorkerDurabilityStateMode,
+)> {
+    let explicit_durability_mode = WalV8DurabilityMode::from_value(durability_mode_value)?;
+    if explicit_durability_mode.is_some() {
+        ensure!(
+            worker_durability_value.is_none(),
+            "{WAL_V8_DURABILITY_MODE_ENV} and TOYKV_WAL_V8_WORKER_DURABILITY cannot both be set"
+        );
+        #[cfg(feature = "bench")]
+        ensure!(
+            segment_driver_value.is_none(),
+            "{WAL_V8_DURABILITY_MODE_ENV} and TOYKV_BENCH_V8_SEGMENT_DURABILITY_DRIVER cannot both be set"
+        );
+    }
+    let (segment_durability_driver_enabled, worker_durability_enabled) =
+        match explicit_durability_mode {
+            Some(WalV8DurabilityMode::Caller) => (false, false),
+            Some(WalV8DurabilityMode::Segment) => (true, false),
+            Some(WalV8DurabilityMode::NativeAsync) => (false, true),
+            None => (
+                segment_durability_driver_enabled_from_environment(),
+                worker_durability_enabled_from_environment(),
+            ),
+        };
+    let native_async_production_defaults = explicit_durability_mode
+        == Some(WalV8DurabilityMode::NativeAsync)
+        || (cfg!(not(feature = "bench"))
+            && explicit_durability_mode.is_none()
+            && worker_durability_enabled);
+    #[cfg(feature = "bench")]
+    let worker_coalesce_mode = if std::env::var_os(WAL_V8_WORKER_COALESCE_ENV).is_some() {
+        WalV8WorkerCoalesceMode::from_environment()?
+    } else if native_async_production_defaults {
+        WalV8WorkerCoalesceMode::Short
+    } else {
+        base.worker_coalesce_mode
+    };
+    #[cfg(not(feature = "bench"))]
+    let worker_coalesce_mode = if native_async_production_defaults {
+        WalV8WorkerCoalesceMode::Short
+    } else {
+        base.worker_coalesce_mode
+    };
+    #[cfg(feature = "bench")]
+    let worker_coordinator_retry_us =
+        if std::env::var_os(WAL_V8_WORKER_COORDINATOR_RETRY_US_ENV).is_some() {
+            worker_coordinator_retry_us_from_environment()?
+        } else if native_async_production_defaults {
+            NATIVE_ASYNC_COORDINATOR_RETRY_US
+        } else {
+            base.worker_coordinator_retry_us
+        };
+    #[cfg(not(feature = "bench"))]
+    let worker_coordinator_retry_us = if native_async_production_defaults {
+        NATIVE_ASYNC_COORDINATOR_RETRY_US
+    } else {
+        base.worker_coordinator_retry_us
+    };
+    #[cfg(feature = "bench")]
+    let worker_coordinator_retry_mode =
+        if std::env::var_os(WAL_V8_WORKER_COORDINATOR_RETRY_MODE_ENV).is_some() {
+            WalV8WorkerCoordinatorRetryMode::from_environment()?
+        } else if native_async_production_defaults {
+            WalV8WorkerCoordinatorRetryMode::EventDriven
+        } else {
+            base.worker_coordinator_retry_mode
+        };
+    #[cfg(not(feature = "bench"))]
+    let worker_coordinator_retry_mode = if native_async_production_defaults {
+        WalV8WorkerCoordinatorRetryMode::EventDriven
+    } else {
+        base.worker_coordinator_retry_mode
+    };
+    #[cfg(feature = "bench")]
+    let worker_durability_state_mode =
+        if std::env::var_os(WAL_V8_WORKER_DURABILITY_STATE_MODE_ENV).is_some() {
+            WalV8WorkerDurabilityStateMode::from_environment()?
+        } else if native_async_production_defaults {
+            WalV8WorkerDurabilityStateMode::WorkerLocal
+        } else {
+            base.worker_durability_state_mode
+        };
+    #[cfg(not(feature = "bench"))]
+    let worker_durability_state_mode = if native_async_production_defaults {
+        WalV8WorkerDurabilityStateMode::WorkerLocal
+    } else {
+        base.worker_durability_state_mode
+    };
+
+    Ok((
+        segment_durability_driver_enabled,
+        worker_durability_enabled,
+        worker_coalesce_mode,
+        worker_coordinator_retry_us,
+        worker_coordinator_retry_mode,
+        worker_durability_state_mode,
+    ))
 }
 
 /// Per-WAL effective V8 configuration resolved from [`WalV8RequestedConfig`]
@@ -15713,6 +15768,27 @@ impl WalV8ParallelWriter {
     #[cfg(test)]
     pub(crate) fn adaptive_lifecycle_kind_for_test(&self) -> Option<WalV8AdaptiveLifecycleKind> {
         self.io.data_backend.adaptive_lifecycle_kind_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn durability_config_for_test(
+        &self,
+    ) -> (
+        bool,
+        bool,
+        WalV8WorkerDurabilityStateMode,
+        WalV8WorkerCoalesceMode,
+        WalV8WorkerCoordinatorRetryMode,
+        u64,
+    ) {
+        (
+            self.worker_durability_enabled,
+            self.segment_driver_enabled,
+            self.effective_config.worker_durability_state_mode,
+            self.effective_config.worker_coalesce_mode,
+            self.effective_config.worker_coordinator_retry_mode,
+            self.effective_config.worker_coordinator_retry_us,
+        )
     }
 
     #[cfg(test)]
@@ -42889,20 +42965,103 @@ mod tests {
     fn rfc035_u5a_durability_mode_parser_validates_values_and_conflicts() -> Result<()> {
         use std::ffi::OsStr;
 
-        assert_eq!(super::WalV8DurabilityMode::from_value(None)?, None);
+        let base = WalV8RequestedConfig::candidate();
+
+        // 1. No env vars -> Caller default.
+        let default_resolved = super::resolve_durability_settings_from_values(
+            &base,
+            None,
+            None,
+            #[cfg(feature = "bench")]
+            None,
+        )?;
         assert_eq!(
-            super::WalV8DurabilityMode::from_value(Some(OsStr::new("caller")))?,
-            Some(super::WalV8DurabilityMode::Caller)
+            default_resolved,
+            (
+                false,
+                false,
+                super::WalV8WorkerCoalesceMode::Dynamic,
+                super::DEFAULT_WORKER_COORDINATOR_RETRY_US,
+                super::WalV8WorkerCoordinatorRetryMode::Timer,
+                super::WalV8WorkerDurabilityStateMode::Coordinator,
+            )
         );
+
+        // 2. Explicit `native_async` -> WorkerLocal + Short + EventDriven + 5 us.
+        let native_resolved = super::resolve_durability_settings_from_values(
+            &base,
+            Some(OsStr::new("native_async")),
+            None,
+            #[cfg(feature = "bench")]
+            None,
+        )?;
         assert_eq!(
-            super::WalV8DurabilityMode::from_value(Some(OsStr::new("segment")))?,
-            Some(super::WalV8DurabilityMode::Segment)
+            native_resolved,
+            (
+                false,
+                true,
+                super::WalV8WorkerCoalesceMode::Short,
+                super::NATIVE_ASYNC_COORDINATOR_RETRY_US,
+                super::WalV8WorkerCoordinatorRetryMode::EventDriven,
+                super::WalV8WorkerDurabilityStateMode::WorkerLocal,
+            )
         );
-        assert_eq!(
-            super::WalV8DurabilityMode::from_value(Some(OsStr::new("native_async")))?,
-            Some(super::WalV8DurabilityMode::NativeAsync)
+
+        // 3. Explicit `segment` -> dedicated Segment driver.
+        let segment_resolved = super::resolve_durability_settings_from_values(
+            &base,
+            Some(OsStr::new("segment")),
+            None,
+            #[cfg(feature = "bench")]
+            None,
+        )?;
+        assert!(segment_resolved.0);
+        assert!(!segment_resolved.1);
+
+        // 4. Explicit `caller` -> Caller durability.
+        let caller_resolved = super::resolve_durability_settings_from_values(
+            &base,
+            Some(OsStr::new("caller")),
+            None,
+            #[cfg(feature = "bench")]
+            None,
+        )?;
+        assert!(!caller_resolved.0);
+        assert!(!caller_resolved.1);
+
+        // 5. Conflicting new + legacy env vars -> explicit error.
+        assert!(
+            super::resolve_durability_settings_from_values(
+                &base,
+                Some(OsStr::new("native_async")),
+                Some(OsStr::new("1")),
+                #[cfg(feature = "bench")]
+                None,
+            )
+            .is_err()
         );
-        assert!(super::WalV8DurabilityMode::from_value(Some(OsStr::new("invalid"))).is_err());
+        #[cfg(feature = "bench")]
+        assert!(
+            super::resolve_durability_settings_from_values(
+                &base,
+                Some(OsStr::new("segment")),
+                None,
+                Some(OsStr::new("1")),
+            )
+            .is_err()
+        );
+
+        // 6. Invalid mode value -> explicit error.
+        assert!(
+            super::resolve_durability_settings_from_values(
+                &base,
+                Some(OsStr::new("invalid")),
+                None,
+                #[cfg(feature = "bench")]
+                None,
+            )
+            .is_err()
+        );
 
         let native = WalV8RequestedConfig::native_async();
         assert!(native.worker_durability_enabled);
@@ -42939,11 +43098,25 @@ mod tests {
             WalV8RequestedConfig::native_async(),
         ) {
             Ok(owner) => Arc::new(owner),
-            Err(error) if is_io_uring_unavailable_error(&error) => return Ok(()),
+            Err(error)
+                if std::env::var_os("TOYKV_REQUIRE_IO_URING").is_none()
+                    && is_io_uring_unavailable_error(&error) =>
+            {
+                return Ok(());
+            }
             Err(error) => return Err(error),
         };
-        assert!(owner.worker_durability_enabled());
-        assert!(!owner.segment_driver_enabled());
+        assert_eq!(
+            owner.durability_config_for_test(),
+            (
+                true,
+                false,
+                super::WalV8WorkerDurabilityStateMode::WorkerLocal,
+                super::WalV8WorkerCoalesceMode::Short,
+                super::WalV8WorkerCoordinatorRetryMode::EventDriven,
+                super::NATIVE_ASYNC_COORDINATOR_RETRY_US,
+            )
+        );
 
         const THREADS: usize = 4;
         const PER_THREAD: usize = 8;
@@ -43023,7 +43196,12 @@ mod tests {
             WalV8RequestedConfig::native_async(),
         ) {
             Ok(owner) => owner,
-            Err(error) if is_io_uring_unavailable_error(&error) => return Ok(()),
+            Err(error)
+                if std::env::var_os("TOYKV_REQUIRE_IO_URING").is_none()
+                    && is_io_uring_unavailable_error(&error) =>
+            {
+                return Ok(());
+            }
             Err(error) => return Err(error),
         };
 
