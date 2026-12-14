@@ -4099,7 +4099,15 @@ impl WalV8ExtentPreallocator {
                 .checked_add(self.window_bytes)
                 .is_some_and(|window_end| end <= window_end)
         {
+            #[cfg(feature = "bench")]
+            if let Some(profile) = self.extent_pending_wake.profile.load().as_ref() {
+                profile.record_wal_v8_extent_policy_fast_path_hit();
+            }
             return Ok(());
+        }
+        #[cfg(feature = "bench")]
+        if let Some(profile) = self.extent_pending_wake.profile.load().as_ref() {
+            profile.record_wal_v8_extent_policy_slow_path(policy == WalV8ExtentPolicy::Lookahead);
         }
         let mut state = self.state.lock();
         if let Some(failure) = &state.failure {

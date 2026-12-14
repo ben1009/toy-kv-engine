@@ -1781,6 +1781,20 @@ struct WalPipelineRecord {
     #[cfg(feature = "bench")]
     #[serde(skip_serializing_if = "Option::is_none")]
     extent_pending_diagnostics: Option<WalV8ExtentPendingDiagnosticsRecord>,
+    #[cfg(feature = "bench")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequencer_attribution_counters: Option<WalV8SequencerAttributionCountersRecord>,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+struct WalV8SequencerAttributionCountersRecord {
+    seq_diag_outer_only: bool,
+    point_buf_prealloc_hit_count: u64,
+    point_buf_prealloc_miss_count: u64,
+    extent_policy_fast_path_hit_count: u64,
+    extent_policy_slow_path_lookahead_count: u64,
+    extent_policy_slow_path_fallocate_only_count: u64,
 }
 
 #[cfg(feature = "bench")]
@@ -3818,6 +3832,24 @@ fn wal_pipeline_record(
                 detached_slack_wait_calls: profile.wal_v8_detached_slack_wait_calls,
                 detached_slack_wait_yields: profile.wal_v8_detached_slack_wait_yields,
                 detached_slack_wait_ns: profile.wal_v8_detached_slack_wait_ns,
+            }),
+        sequencer_attribution_counters: (profile.wal_v8_point_buf_prealloc_hit_count > 0
+            || profile.wal_v8_point_buf_prealloc_miss_count > 0
+            || profile.wal_v8_extent_policy_fast_path_hit_count > 0
+            || profile.wal_v8_extent_policy_slow_path_lookahead_count > 0
+            || profile.wal_v8_extent_policy_slow_path_fallocate_only_count > 0)
+            .then(|| WalV8SequencerAttributionCountersRecord {
+                seq_diag_outer_only: matches!(
+                    std::env::var("TOYKV_BENCH_V8_SEQ_DIAG_OUTER_ONLY").as_deref(),
+                    Ok("1" | "true")
+                ),
+                point_buf_prealloc_hit_count: profile.wal_v8_point_buf_prealloc_hit_count,
+                point_buf_prealloc_miss_count: profile.wal_v8_point_buf_prealloc_miss_count,
+                extent_policy_fast_path_hit_count: profile.wal_v8_extent_policy_fast_path_hit_count,
+                extent_policy_slow_path_lookahead_count: profile
+                    .wal_v8_extent_policy_slow_path_lookahead_count,
+                extent_policy_slow_path_fallocate_only_count: profile
+                    .wal_v8_extent_policy_slow_path_fallocate_only_count,
             }),
     }))
 }
