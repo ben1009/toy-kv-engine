@@ -21,70 +21,92 @@ Scaling async client concurrency 4× (`async_c32` → `async_c128`) produces zer
 
 In RFC 035 U5b's instrumented `Point32` sequencer-diagnostic runs (`group3_point32_seq_diag`, `--features bench`, `n = 1,562` samples per run, distinct binary from U6d unprofiled production), `LsmMvccInner::admit_v8_point_put` held `self.write_lock` (`MutexLockKind::MvccSequencer`) for **`12.45 µs` mean CPU** (`14.72 µs` mean wall) on `v8_native` (`13.13 µs` CPU / `15.74 µs` wall on `v8_segment`), implying a conditional serial ceiling of `1,000,000 / 12.45 ≈ 80,341` ops/s (`~96.1%` saturated by U6d's `77.2K` ops/s).
 
-**Goal**: Minimize the serialized `MvccSequencer` critical section to **`<= 8.0 µs` mean CPU** (target `> 125K` ops/s serial ceiling) by moving all non-ordering work out of `self.write_lock`, without weakening MVCC/WAL ordering invariants or altering on-disk formats.
+**Goal**: Reduce the serialized `MvccSequencer` critical section from `~12.45 µs` to **`<= 8.0 µs` mean CPU** (a theoretical serial-section ceiling of `~125K` ops/s; actual end-to-end throughput will still depend on downstream WAL, `MemTable`, and `io_uring` costs) by moving non-ordering work out of `self.write_lock` and consolidating/combining the remaining ordered admission path.
 
 ## 2. Current Critical-Section Audit
 
-Inspection of `LsmMvccInner::admit_v8_point_put` (`kv-engine/src/mvcc.rs:1695-1823`) and `WalV8ParallelWriter::admit_prepared_point_batch_inner` (`kv-engine/src/wal/v8/leader.rs:16885-17103`) shows the following work currently executed **inside** `self.write_lock`:
+Inspection of `LsmMvccInner::prepare_v8_point_put` (`kv-engine/src/mvcc.rs:1637`), `LsmMvccInner::admit_v8_point_put` (`kv-engine/src/mvcc.rs:1695-1823`), `WalV8ExtentPreallocator::register_extent_policy` (`kv-engine/src/wal/v8/leader.rs:4075`), and `WalV8ParallelWriter::admit_prepared_point_batch_inner` (`kv-engine/src/wal/v8/leader.rs:16885-17103`) separates what is **already outside** `self.write_lock` from what remains **inside**:
 
-1. **Timestamp & unwind setup** (`mvcc.rs:1719-1729`):
-   - `self.reserve_commit_ts()` (`SeqCst` atomics on `commit_gate`, `next_commit_ts`, `in_flight`)
-   - `self.guard_versioned_commit_unwind(memtable, commit_ts)`
-   - `self.pitr_recorded_at_for_commit(commit_ts)` → `std::time::SystemTime::now()` + `next_pitr_recorded_at()` monotonic atomic clamp
-2. **Quota reservation & buffer acquisition** (`leader.rs:16901-16906`, `16989-17020`):
-   - `reserve_and_allocate_batch_resources()` → `reserve_batch_resources()` acquiring `WalV7ReservationOwner`'s mutex (and on `SourceSpoolLimit`, calling `flush_pending_slack_releases()` / `discard_speculative_tail()`!)
-   - `DirectBufAllocation::new(buffer_bytes)` when `preallocated_buffer` is `None` (aligned buffer allocation)
-3. **Coordinator admission & extent policy registration** (`leader.rs:17023-17084`, `14847-14877`):
-   - `WalV8LeaderAdmissionPublisher::admit_and_publish()` → `self.coordinator.admit_and_publish_with(...)` (acquires `coordinator.alloc` lock, assigns `segment_ticket` and `first_data_offset`, publishes digest/frame slot)
-   - Inside the `admit_and_publish_with` callback: `preallocator.register_data_range(...)` acquires `ExtentStateLock` (`Mutex<WalV8ExtentPreallocationState>`) even when the 1 MiB extent window is already classified
-4. **Post-admission job construction** (`leader.rs:17087-17102`):
-   - `WalV8FrameJob` construction and `ticket_resources` bookkeeping (for non-deferred reservations)
+| Operation | Location | Current Status |
+| --- | --- | --- |
+| WAL Preflight (`preflight_v8_point_put`) | `mvcc.rs:1637` | **Already outside** `write_lock` |
+| Point Buffer Preallocation (`try_preallocate_prepared_v8_point_buffer_only`) | `mvcc.rs:1637` | **Already outside** `write_lock` |
+| Same-Window `Lookahead` Extent Fast Path (`last_lookahead_extent_start`) | `leader.rs:4075` | **Already lock-free** inside `register_extent_policy()` |
+| Frame Encoding & `finish()` | `mvcc.rs:1825` | **Already outside** `write_lock` |
+| Timestamp Reservation (`reserve_commit_ts`) | `mvcc.rs:1719` | **Inside** `write_lock` (must be ordered) |
+| Timestamp Sampling (`SystemTime::now` + `recorded_at_high_water.lock()`) | `mvcc.rs:1729` | **Inside** `write_lock` (`Mutex`, not atomic clamp) |
+| Batch Quota Reservation (`WalV7ReservationOwner::reserve_batch` + `SourceSpoolLimit` reclamation) | `leader.rs:16920` | **Inside** `write_lock` |
+| Buffer Allocation Fallback (`DirectBufAllocation::new`) & Permit Transfer | `leader.rs:17008` | **Inside** `write_lock` |
+| Coordinator Admission (`coordinator.admit_and_publish_with`, `alloc` lock) | `leader.rs:14847` | **Inside** `write_lock` (must be ordered) |
+| Extent Policy Boundary / `FallocateOnly` Registration (`ExtentStateLock`) | `leader.rs:4075` | **Inside** `write_lock` on misses/transitions |
+| `WalV8FrameJob` Construction & `ticket_resources` Bookkeeping | `leader.rs:17048-17102` | **Inside** `write_lock` |
 
-### U5b `Point32` Measured Substage CPU Breakdown (`v8_native`, `r0`/`r1` Means)
+> **Important audit notes**:
+> 1. `register_extent_policy()` (`leader.rs:4075`) **already** skips `ExtentStateLock` when `policy == WalV8ExtentPolicy::Lookahead && !failed_atomic && last_lookahead_extent_start == first_extent_start && end <= window_end`. RFC 039 must **not** re-implement this fast path; instead, M1/M2 must measure its actual hit rate, boundary-switch cost, `FallocateOnly` lock frequency, and whether `register_extent_policy()`'s `0.41 µs` comes from computation or lock contention.
+> 2. `next_pitr_recorded_at()` currently acquires `recorded_at_high_water.lock()` (a `Mutex`), not an atomic clamp.
+> 3. `prepare_v8_point_put()` already attempts `try_preallocate_prepared_v8_point_buffer_only` before `write_lock`; M1b must measure its actual preallocation hit rate vs `DirectBufAllocation::new` fallback frequency.
 
-| Substage (`mvcc.rs` / `leader.rs`) | `r0` Mean (µs) | `r1` Mean (µs) | Must Hold `write_lock`? |
+### U5b `Point32` Substage CPU Budget & Attribution Closure (`v8_native`, `r0`/`r1` Means)
+
+| Substage (`mvcc.rs` / `leader.rs`) | `r0` Mean (µs) | `r1` Mean (µs) | Idealized Movable? |
 | --- | ---: | ---: | --- |
-| `commit_setup_cpu_ns` (`reserve_commit_ts` + `SystemTime::now`) | 0.745 | 0.766 | `reserve_commit_ts` yes; `SystemTime::now` pre-sampleable |
-| `admit_reserve_resources_cpu_ns` (`WalV7ReservationOwner::reserve_batch`) | 1.195 | 1.220 | **No** (quota bytes known pre-lock) |
-| `admit_data_buffer_acquire_cpu_ns` (`DirectBufAllocation::new` / unwrap) | 0.545 | 0.585 | **No** (size known pre-lock) |
-| `admit_coordinator_enter_and_alloc_lock_cpu_ns` | 1.357 | 1.339 | Only ticket/offset assignment needs order |
-| `admit_register_callback_cpu_ns` (`register_data_range` / `ExtentStateLock`) | 0.412 | 0.414 | **Fast-path lockless** for already-classified windows |
-| `admit_ticket_publish_and_signal_cpu_ns` | 0.739 | 0.736 | Ordering / coordinator state |
-| `admit_frame_job_construct_cpu_ns` | 0.321 | 0.345 | **No** (pure struct assembly) |
-| `admit_wal_finish_cpu_ns` + uninstrumented call/guard overhead | ~4.413 | ~4.419 | Includes sub-timer & `MemTable` dispatch overhead |
+| `commit_setup_cpu_ns` (`reserve_commit_ts` + `SystemTime::now` + `recorded_at_high_water.lock()`) | 0.745 | 0.766 | Partial (`SystemTime::now`) |
+| `admit_reserve_resources_cpu_ns` (`WalV7ReservationOwner::reserve_batch`) | 1.195 | 1.220 | Yes (~1.21 µs) |
+| `admit_data_buffer_acquire_cpu_ns` (`DirectBufAllocation::new` / unwrap) | 0.545 | 0.585 | Yes (~0.57 µs) |
+| `admit_coordinator_enter_and_alloc_lock_cpu_ns` | 1.357 | 1.339 | Core ordering (M3 target) |
+| `admit_register_callback_cpu_ns` (`register_data_range`) | 0.412 | 0.414 | Measure fast-path hit rate first |
+| `admit_ticket_publish_and_signal_cpu_ns` | 0.739 | 0.736 | Core ordering (M3 target) |
+| `admit_frame_job_construct_cpu_ns` | 0.321 | 0.345 | Yes (~0.33 µs) |
+| Unexplained `admission_cpu_ns` residual (`admission_cpu_ns - sum(sub-timers)`) | ~4.413 | ~4.419 | **Needs attribution closure** |
+| Outer `sequencer_hold` residual (`sequencer_hold_cpu_ns - commit_setup - admission`) | ~1.890 | ~1.942 | **Needs attribution closure** |
 | **Total `sequencer_hold_cpu_ns`** | **12.362** | **12.532** | **Target: `<= 8.0 µs`** |
 
-## 3. Non-Negotiable Correctness Invariants
+**Budget reality check**: Even if Quota Reservation (`~1.21 µs`), Buffer Fallback/Unwrap (`~0.57 µs`), Extent Registration (`~0.41 µs`), and `FrameJob` Construction (`~0.33 µs`) were *completely* eliminated (`-2.52 µs` idealized), `12.45 µs` would only drop to **`~9.93 µs`** (and less after accounting for pre-sequencer validation, ownership transfer, and the existing lock-free fast path). Reaching **`<= 8.0 µs`** therefore requires:
+1. A **CPU attribution closure check** explaining the `~4.4 µs` inner `admission_cpu_ns` residual and `~1.9 µs` outer `sequencer_hold` residual (`WalCpuPhaseTimer` / `AdmissionSubstageTimer` overhead vs `MemTable` / unwind guard / `Arc` / `BTreeMap` work), and
+2. **M3 (Sequencer / Coordinator consolidation or Ordered Batch Admission Combining)** to amortize per-op lock and coordinator overhead.
 
-Any splitting of `LsmMvccInner::admit_v8_point_put` and `WalV8ParallelWriter` admission must preserve:
+## 3. Non-Negotiable Correctness Invariants & Pre-Sequencer Resource Lifecycle
 
-1. **Strict `commit_ts` ↔ `segment_ticket` total order**: If commit $A$ receives `commit_ts(A) < commit_ts(B)`, then $A$ MUST receive `segment_ticket(A) < segment_ticket(B)` and appear strictly earlier in the V8 WAL ordered digest/prefix chain.
-2. **Monotonic PITR `recorded_at` along `commit_ts`**: `recorded_at(A) <= recorded_at(B)` whenever `commit_ts(A) < commit_ts(B)`. Pre-sampling `SystemTime::now()` outside `write_lock` is valid only if monotonic clamping (`last_recorded_at.fetch_max(...)` or clamping under `write_lock`) still executes in `commit_ts` order.
-3. **`commit_gate` / barrier drain linearizability**: No write admitted before or during `stop_commit_admission_and_capture()` may escape the barrier's `in_flight` drain or mutate coordinator state after admission closes.
-4. **Pre-sequencer resource & unwind safety**:
-   - A `WalV7OwnedBatchReservation` or `DirectBufAllocation` acquired before `write_lock` MUST be RAII-owned so any early error (including `commit_gate` closure, poison, or rotation) drops/returns the quota without leaking or marking it `admitted`.
-   - `discard_speculative_tail()` must continue to exclude concurrent coordinate assignment (`coordinator.with_allocation_tail`).
-5. **Serializable OCC & format isolation**: Zero changes to V4/V7/V8 on-disk formats, `Transaction` OCC conflict checks, or `Caller`/`Segment` fallback semantics.
+Moving resource reservation and buffer acquisition before `self.write_lock` introduces a new intermediate lifecycle state:
+
+```text
+Prepared ──► Reserved but Unadmitted (PreparedAdmissionResources: Quota + Buffer, NO commit_ts/ticket)
+                  │
+                  ├─► Error / commit_gate closed / Segment rotated ──► RAII Drop (release quota + buffer)
+                  │
+                  └─► Sequencer Admission ──► Admitted ──► Submitted ──► Durable
+```
+
+A simple RAII guard alone is insufficient. `PreparedAdmissionResources` **must** bind the reservation to a specific WAL segment incarnation and transfer ownership into admission under these 6 constraints:
+
+1. **Bounded unadmitted reservations**: Cap total quota/buffer bytes held in `Reserved but Unadmitted` state (or bound concurrent preparers) so stalled/excessive concurrent writers cannot exhaust WAL quota before reaching the sequencer.
+2. **Segment rotation binding**: `PreparedAdmissionResources` must record the target WAL segment identity/generation; after a rotation, a reservation acquired against an older segment must **never** be consumed by a new segment (it must be dropped/re-acquired against the active segment).
+3. **Prompt release on `commit_gate` closure**: When `commit_gate` closes (flush, rotation, checkpoint, shutdown), any `PreparedAdmissionResources` held by waiting writers must be dropped promptly rather than held across barrier drains.
+4. **Deadlock-free reclamation (`SourceSpoolLimit`)**: Resource reclamation (`flush_pending_slack_releases()` / `discard_speculative_tail()`) must never wait on a `PreparedAdmissionResources` held by the reclaiming caller itself, and `discard_speculative_tail()` must continue to exclude concurrent coordinate assignment (`coordinator.with_allocation_tail`).
+5. **Buffer permit lifetime**: Any buffer permit/allocation inside `PreparedAdmissionResources` must cover the full `DirectBufAllocation` lifetime until `io_uring` completion/drop, never releasing early when moved out of `write_lock`.
+6. **Strict post-admission semantics**: Once admission succeeds (`commit_ts` and `segment_ticket` assigned), any subsequent error must preserve existing `Poison` and `retire_commit_ts` unwind semantics, as well as strict `commit_ts ↔ segment_ticket` total order, monotonic PITR `recorded_at` along `commit_ts`, `commit_gate` barrier linearizability, V4/V7/V8 isolation, and OCC conflict checks.
 
 ## 4. Staged Execution Plan (M0 → M4)
 
-- **M0 — Design & Audit (this RFC)**: Document critical-section breakdown, invariants, and acceptance gates. No runtime changes.
-- **M1 — Pre-Sequencer Resource Acquisition & Timestamp Sampling**:
-  - Move `DirectBufAllocation::new` / `WalV8PointBufferPreallocation` unwrapping, fast-path `WalV7ReservationOwner::reserve_batch()` (falling back to `SourceSpoolLimit` reclamation outside `write_lock` when needed), and `SystemTime::now()` wall-clock sampling *before* acquiring `self.write_lock`.
-  - Keep monotonic `recorded_at` clamping in `commit_ts` order.
-  - Validate with unit/sanitizer tests + 40-run GCP `Point32` / `Async C32–C128` measurement (unprofiled + `seq_diag`).
-- **M2 — Lock-Free `ExtentStateLock` Fast Path & Post-Sequencer `FrameJob` Assembly**:
-  - Cache the active classified extent window boundary atomically in `WalV8ExtentPreallocator` so `register_data_range()` skips `ExtentStateLock` on the common already-classified `PointOnly` window fast path (preserving strict `ExtentStateLock` serialization on window transitions and `discard_speculative_tail()`).
-  - Defer `WalV8FrameJob` construction and non-ordering `ticket_resources` bookkeeping until after `write_guard` is dropped.
-  - Validate with deterministic concurrency tests + GCP measurement.
-- **M3 — Sequencer / Coordinator Lock Consolidation (Conditional)**:
-  - If M1 + M2 still leave `sequencer_hold_cpu_ns > 8.0 µs`, evaluate consolidating `MvccSequencer` and `coordinator.alloc` handoff or ordered batch-admission combining, keeping `commit_ts ↔ segment_ticket` order intact.
+- **M0 — Design & Audit (this RFC)**: Document accurate code audit, `PreparedAdmissionResources` lifecycle, CPU budget closure requirement, and staged plan. No runtime changes.
+- **M1a — Quota Reservation + `PreparedAdmissionResources` & CPU Attribution Closure**:
+  - Introduce `PreparedAdmissionResources` bound to the active WAL segment, move `WalV7ReservationOwner::reserve_batch()` (and `SourceSpoolLimit` reclamation) before `self.write_lock` with all 6 lifecycle constraints enforced.
+  - Measure: CPU attribution closure (explaining the `~6.3 µs` residual), `try_preallocate_prepared_v8_point_buffer_only` hit rate, and `register_extent_policy()` fast-path hit rate / `FallocateOnly` lock frequency.
+  - Validate with unit/sanitizer/rotation tests + GCP `Point32` / `Async C32–C128` measurement.
+- **M1b — Buffer Fallback Allocation & Timestamp Sampling**:
+  - Move `DirectBufAllocation::new` fallback and `SystemTime::now()` wall-clock sampling out of `self.write_lock` (keeping monotonic `recorded_at` ordering along `commit_ts` and addressing `recorded_at_high_water.lock()` if attribution shows it is significant).
+  - Validate independently on GCP so M1a and M1b gains remain cleanly attributable.
+- **M2 — `FrameJob` Splitting & Admission Bookkeeping Streamlining**:
+  - Move `WalV8FrameJob` construction and non-ordering `ticket_resources` bookkeeping out of `self.write_lock`, plus any `ExtentStateLock` / `FallocateOnly` cleanup justified by M1a measurements.
+- **M3 — Ordered Batch Admission Combining / Sequencer–Coordinator Consolidation**:
+  - Amortize `MvccSequencer` and `coordinator.alloc` lock acquisitions across concurrent ready writers (e.g., ordered batch admission combining) while preserving strict `commit_ts ↔ segment_ticket` order, targeting `sequencer_hold_cpu_ns <= 8.0 µs`.
 - **M4 — Full Non-Bench Release Qualification (`--no-default-features --release`)**:
-  - Re-run the 11-workload (`v8_segment` vs `v8_native`) GCP matrix on unprofiled production binaries to verify `Point32` / `Async C32–C128` scaling and re-evaluate RFC 035 default promotion.
+  - Re-run the 11-workload (`v8_segment` vs `v8_native`) GCP matrix on unprofiled production binaries and re-evaluate RFC 035 default promotion.
 
-## 5. Quantitative Gates & Non-Goals
+## 5. Quantitative Gates, Non-Goals & Follow-Up Registry
 
 - **Primary Sequencer Gate**: `sequencer_hold_cpu_ns` mean reduced from `~12.45 µs` to **`<= 8.0 µs`** on `Point32` (`group3_point32_seq_diag`).
 - **Scaling Gate**: Measurable throughput increase on `Point32` and `Async C32–C128` on non-`bench` Release builds without regressing `Point1`, `Point8`, `CPU/put`, or API `P99`.
-- **Safety Gate**: Zero regressions in `Check`, `Test` (unit + integration), `Safety` (ASan/LSan), and `Rolling` CI, including crash recovery, rotation, PITR, and serializable OCC tests.
-- **Non-Goals**: Do not introduce WAL sharding, Hybrid `fdatasync` drivers, or V8 on-disk format changes; keep `Native Async` unified `io_uring` as the target architecture.
+- **Safety Gate**: Zero regressions in `Check`, `Test`, `Safety` (ASan/LSan), and `Rolling` CI (recovery, rotation, PITR, serializable OCC).
+- **Non-Goals**: No WAL sharding, no Hybrid `fdatasync` drivers, no V8 on-disk format changes; keep `Native Async` unified `io_uring`.
+- **Out-of-Scope Follow-Up Registry**: `mvcc.rs` `stop_commit_admission()` currently uses `DRAIN_RECHECK = Duration::from_millis(1)` with `publication_condvar.wait_for(...)` as a missed-wakeup fallback for lock-free publication; this affects barriers/sync/close rather than the Point Put hot path and is tracked separately so RFC 039 remains focused on `admit_v8_point_put`.
