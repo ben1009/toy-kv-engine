@@ -39,8 +39,9 @@
 | Rep 3 | 4.213 | 11.888 | +7.675 |
 | Rep 4 | 4.465 | 11.857 | +7.391 |
 
-- **Median `D − C` `seq_hold_cpu` delta**: **+7.418 µs** (~63.6% of Arm D's `11.659 µs` `seq_hold_cpu` is `CLOCK_THREAD_CPUTIME_ID` instrumentation overhead from nested `WalCpuPhaseTimer` / `AdmissionSubstageTimer` calls).
-- **Revised single-sequencer CPU ceiling**: Under outer-only `1/64` sampling, `seq_hold_cpu` is **4.238 µs**, implying a theoretical single-sequencer CPU ceiling of **~236K ops/s** (rather than ~80K ops/s). Meanwhile `sequencer_wait_wall` remains **81.52 µs**, indicating that the ~75K–77K ops/s `Point32` plateau is not purely a `12.45 µs` CPU-bound sequencer critical section and requires re-evaluating lock handoff / downstream bottlenecks before M1a.1.
+- **Median `D − C` `seq_hold_cpu` delta**: **+7.418 µs** (~63.6% of Arm D's `11.659 µs` `seq_hold_cpu`) reflects nested substage instrumentation overhead from `WalCpuPhaseTimer` / `AdmissionSubstageTimer` (including `CLOCK_THREAD_CPUTIME_ID` syscalls, TLS lookups, per-substage stat updates, and diagnostic bookkeeping), rather than production work.
+- **Conditional capacity estimates (`hold_wall = 6.237 µs`)**: Under outer-only `1/64` sampling, interior `seq_hold_cpu` is **4.238 µs** and interior `seq_hold_wall` is **6.237 µs** (vs **13.691 µs** in Arm D). Conditional capacity estimates are `1 / 4.238 µs ≈ 236K ops/s` (CPU) and `1 / 6.237 µs ≈ 160K ops/s` (wall); neither is a true sequencer throughput ceiling. Arm C's actual `73,142.7 ops/s` corresponds to a `13.67 µs` mean inter-op interval (`~7.43 µs` beyond the `6.24 µs` interior hold wall) while `sequencer_wait_wall` remains **81.52 µs**.
+- **Superseded target & next step**: `B − A` shows `+9.06%` Process CPU/put from `--features bench`, confirming formal performance qualification must remain on `--no-default-features --release`. Because interior critical-section CPU is already `4.238 µs`, RFC 039's original `<= 8.0 µs` target is superseded; the next step is **M1a.0b (Sequencer Lock Handoff Attribution)** using `--mutex-lock-sample-every 64` before deciding on Quota Reservation pre-allocation (`M1a.1`).
 
 ### Arm D Full Substage Breakdown (Medians Across 5 Reps)
 
@@ -76,8 +77,11 @@
 - Point buffer preallocation succeeded on **94.55%** of writes (`94,551` hits vs `5,449` permit-exhausted in-lock fallbacks, `0` ineligible).
 - Extent policy registration hit the lock-free `last_lookahead_extent_start` fast path on **98.38%** of writes (`98,382` hits vs `1,618` `Lookahead` slow-path calls, `0` `FallocateOnly`).
 
-## 5. Measurement Caveats
+## 5. Measurement Caveats & Outliers
 
 1. **`hold_timer` scope**: `hold_timer` starts after `sequencer_wait`'s `phase_timer.finish()` in `admit_v8_point_put`, measuring critical-section interior work rather than total mutex lock-to-unlock duration; Arm C is compared directly against same-batch Arm D rather than historical `12.447 µs` U5b numbers.
 2. **In-lock allocation counter scope**: `in_lock_data_buf_alloc_count` is recorded in `reserve_and_allocate_batch_resources()`, which is valid for `Point32` where callers hold `MvccSequencer`, but is not a general assertion that all callers hold the lock.
 3. **Remaining `--features bench` baseline counters in Arm C**: Legacy `point_buffer_preallocation_{attempts,hits,fallbacks}` atomics still run under `--features bench` in Arm C (`outer_only`), so Arm C is low-intrusion rather than zero-overhead.
+4. **Per-run outliers**:
+   - **Arm D (`full` `1/64`) Rep 0**: `P99.9` spiked to **5.435 ms** (`device_qd = 4.122`, vs 1.386–2.030 ms on Reps 1–4).
+   - **Arm A (`prod`) Rep 0 & Rep 3**: Rep 0 throughput dropped to **69,429.3 ops/s** (`device_qd = 5.565`, vs 73,641.8–75,264.6 ops/s on Reps 1–4), and Rep 3 `P99.9` reached **4.007 ms** (`device_qd = 4.947`).
