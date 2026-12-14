@@ -5711,6 +5711,22 @@ impl MemTable {
             .and_then(Wal::v8_effective_config_for_test)
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn v8_durability_config_for_test(
+        &self,
+    ) -> Option<(
+        bool,
+        bool,
+        crate::wal::v8::leader::WalV8WorkerDurabilityStateMode,
+        crate::wal::v8::leader::WalV8WorkerCoalesceMode,
+        crate::wal::v8::leader::WalV8WorkerCoordinatorRetryMode,
+        u64,
+    )> {
+        self.wal
+            .as_ref()
+            .and_then(Wal::v8_durability_config_for_test)
+    }
+
     #[cfg(test)]
     pub(crate) fn v8_adaptive_lifecycle_for_test(
         &self,

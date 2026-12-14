@@ -3468,6 +3468,22 @@ impl Wal {
     }
 
     #[cfg(test)]
+    pub(crate) fn v8_durability_config_for_test(
+        &self,
+    ) -> Option<(
+        bool,
+        bool,
+        v8::leader::WalV8WorkerDurabilityStateMode,
+        v8::leader::WalV8WorkerCoalesceMode,
+        v8::leader::WalV8WorkerCoordinatorRetryMode,
+        u64,
+    )> {
+        self.v8_parallel
+            .as_ref()
+            .map(|writer| writer.durability_config_for_test())
+    }
+
+    #[cfg(test)]
     pub(crate) fn v8_adaptive_lifecycle_for_test(
         &self,
     ) -> Option<v8::leader::WalV8AdaptiveLifecycleKind> {

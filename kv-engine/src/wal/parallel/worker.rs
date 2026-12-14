@@ -1789,7 +1789,9 @@ impl<B: WorkerBuffer> WorkerCore<B> {
 
     #[cfg(feature = "bench")]
     fn data_sqe_expected_write_len(&self, request_id: RequestId) -> Option<usize> {
-        if let Some(coalesced) = self.coalesced_sqes.get(&request_id) {
+        if !self.coalesced_sqes.is_empty()
+            && let Some(coalesced) = self.coalesced_sqes.get(&request_id)
+        {
             Some(coalesced.total_write_len)
         } else {
             self.writes.get(&request_id).map(|write| write.write_len)
@@ -2482,7 +2484,9 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     }
 
     fn mark_submitted(&mut self, request_id: RequestId) -> Result<(), WorkerError> {
-        if let Some(coalesced) = self.coalesced_sqes.get(&request_id) {
+        if !self.coalesced_sqes.is_empty()
+            && let Some(coalesced) = self.coalesced_sqes.get(&request_id)
+        {
             for &member_id in &coalesced.members {
                 let write = self
                     .writes
@@ -2580,7 +2584,9 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     ) -> Result<Vec<WorkerEvent<B>>, WorkerError> {
         let mut failed_starts = Vec::with_capacity(request_ids.len());
         for request_id in request_ids {
-            if let Some(coalesced) = self.coalesced_sqes.get(request_id) {
+            if !self.coalesced_sqes.is_empty()
+                && let Some(coalesced) = self.coalesced_sqes.get(request_id)
+            {
                 for &member_id in &coalesced.members {
                     let write = self
                         .writes
@@ -2637,7 +2643,9 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         request_id: RequestId,
         cqe_result: i32,
     ) -> Result<Vec<WorkerEvent<B>>, WorkerError> {
-        if let Some(coalesced) = self.coalesced_sqes.remove(&request_id) {
+        if !self.coalesced_sqes.is_empty()
+            && let Some(coalesced) = self.coalesced_sqes.remove(&request_id)
+        {
             for &member_id in &coalesced.members {
                 let state = self
                     .writes
