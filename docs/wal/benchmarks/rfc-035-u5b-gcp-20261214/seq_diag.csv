@@ -1,0 +1,5 @@
+run_id,rep,arm,sample_count,ops_per_sec,cpu_us_per_op,sequencer_wait_wall_us,sequencer_hold_cpu_us,commit_setup_cpu_us,admission_cpu_us,admit_reserve_resources_cpu_us,admit_frame_job_construct_cpu_us,admit_wal_finish_cpu_us,frame_finish_cpu_us,producer_total_cpu_us
+u5b-201-point32-seqdiag-r0-v8_segment,0,v8_segment,1562,69173.45,70.073,103.819,13.157,0.787,10.327,1.336,0.346,0.42,10.036,37.066
+u5b-202-point32-seqdiag-r0-v8_native,0,v8_native,1562,69978.68,61.609,85.358,12.362,0.745,9.727,1.195,0.321,0.376,9.765,35.099
+u5b-203-point32-seqdiag-r1-v8_native,1,v8_native,1562,70366.4,61.838,95.337,12.532,0.766,9.824,1.22,0.345,0.402,9.744,35.896
+u5b-204-point32-seqdiag-r1-v8_segment,1,v8_segment,1562,70047.77,69.817,106.781,13.111,0.854,10.181,1.309,0.33,0.41,10.148,37.085

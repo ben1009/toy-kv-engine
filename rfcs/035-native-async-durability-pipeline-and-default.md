@@ -95,3 +95,9 @@ Native Async replaces `V8 Segment` as the production default only when all of th
 | `CPU/put` | Preserves existing CPU/put advantage without material regression |
 | `P99.9` Latency | Per-repetition inspection for extreme tail outliers |
 | Non-Bench Production Correctness | Full unit, integration, `ASan`/`LSan`, rolling, coverage, and crash-recovery CI green |
+
+## U5b Qualification Result (2026-12-14)
+
+- **U5a** productionization completed in PR #710 (`TOYKV_WAL_V8_DURABILITY_MODE=caller|segment|native_async`).
+- **U5b** 204-run same-host unpinned GCP qualification ([`docs/wal/benchmarks/rfc-035-u5b-gcp-20261214/README.md`](../docs/wal/benchmarks/rfc-035-u5b-gcp-20261214/README.md)) confirmed `V8 Native Async` (`native_async`) wins `CPU/put` `5/5` on all 11 workloads (`-4.07%` to `-18.16%` vs `v8_segment`; `-36.48%` to `-40.16%` vs `v8_caller` on `AsyncC16–C128`) and improves `Batch16` throughput (`+6.20%`), but **failed the exit gates** on `Point1/8/16` TP (`-9.36%`, `-11.81%`, `-7.27%`), `AsyncC16–C128` TP (`-11.73%`, `-2.72%`, `-3.43%`, `-2.72%`), and `P99` on `Point1/8/16/32`, `Batch16`, `Mixed`, and `AsyncC16`. `Point32` `mvcc_sequencer` hold CPU remained `12.447 µs` (`v8_native`) vs `13.134 µs` (`v8_segment`).
+- **U5c** (default switch) remains **blocked**; `V8 Caller` (default) and `V8 Segment` (fallback) remain unchanged pending resolution of the remaining Native Async latency/throughput gap and/or `mvcc_sequencer` / admission pipeline work.
