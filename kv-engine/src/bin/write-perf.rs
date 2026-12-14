@@ -1784,6 +1784,10 @@ struct WalPipelineRecord {
     #[cfg(feature = "bench")]
     #[serde(skip_serializing_if = "Option::is_none")]
     sequencer_attribution_counters: Option<WalV8SequencerAttributionCountersRecord>,
+    #[cfg(feature = "bench")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequencer_handoff_trace:
+        Option<kv_engine_wrapper::wal::mutex_diagnostics::SequencerHandoffSnapshot>,
 }
 
 #[cfg(feature = "bench")]
@@ -3875,6 +3879,7 @@ fn wal_pipeline_record(
                         .wal_v8_extent_policy_slow_path_fallocate_only_count,
                 })
         },
+        sequencer_handoff_trace: engine.sequencer_handoff_trace_snapshot(),
     }))
 }
 
@@ -6878,6 +6883,15 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         kv_engine_wrapper::wal::mutex_diagnostics::configure(
             cfg.mutex_lock_sample_every.unwrap_or_default(),
         );
+        let handoff_trace_cap = std::env::var("TOYKV_BENCH_V8_SEQ_HANDOFF_TRACE_CAP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let handoff_trace_skip = std::env::var("TOYKV_BENCH_V8_SEQ_HANDOFF_TRACE_SKIP")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(20_000);
+        engine.configure_sequencer_handoff_trace(handoff_trace_cap, handoff_trace_skip);
         engine.set_mvcc_publication_sample_every(cfg.mvcc_publication_sample_every)?;
         engine.set_commit_order_trace_limit(cfg.commit_order_trace_limit)?;
         engine.set_wal_sync_diagnostics_enabled(
@@ -7235,6 +7249,15 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         kv_engine_wrapper::wal::mutex_diagnostics::configure(
             cfg.mutex_lock_sample_every.unwrap_or_default(),
         );
+        let handoff_trace_cap = std::env::var("TOYKV_BENCH_V8_SEQ_HANDOFF_TRACE_CAP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let handoff_trace_skip = std::env::var("TOYKV_BENCH_V8_SEQ_HANDOFF_TRACE_SKIP")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(20_000);
+        engine.configure_sequencer_handoff_trace(handoff_trace_cap, handoff_trace_skip);
         #[cfg(feature = "bench-alloc")]
         {
             alloc_guard = alloc_diagnostics::start(cfg.alloc_sample_every.unwrap_or_default());
@@ -7451,6 +7474,15 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
         kv_engine_wrapper::wal::mutex_diagnostics::configure(
             cfg.mutex_lock_sample_every.unwrap_or_default(),
         );
+        let handoff_trace_cap = std::env::var("TOYKV_BENCH_V8_SEQ_HANDOFF_TRACE_CAP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let handoff_trace_skip = std::env::var("TOYKV_BENCH_V8_SEQ_HANDOFF_TRACE_SKIP")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(20_000);
+        engine.configure_sequencer_handoff_trace(handoff_trace_cap, handoff_trace_skip);
         #[cfg(feature = "bench-alloc")]
         {
             alloc_guard = alloc_diagnostics::start(cfg.alloc_sample_every.unwrap_or_default());
@@ -7745,6 +7777,15 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
         kv_engine_wrapper::wal::mutex_diagnostics::configure(
             cfg.mutex_lock_sample_every.unwrap_or_default(),
         );
+        let handoff_trace_cap = std::env::var("TOYKV_BENCH_V8_SEQ_HANDOFF_TRACE_CAP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let handoff_trace_skip = std::env::var("TOYKV_BENCH_V8_SEQ_HANDOFF_TRACE_SKIP")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(20_000);
+        engine.configure_sequencer_handoff_trace(handoff_trace_cap, handoff_trace_skip);
         #[cfg(feature = "bench-alloc")]
         {
             alloc_guard = alloc_diagnostics::start(cfg.alloc_sample_every.unwrap_or_default());

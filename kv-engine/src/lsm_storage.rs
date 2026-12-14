@@ -10179,6 +10179,25 @@ impl KvEngine {
     }
 
     #[cfg(feature = "bench")]
+    /// Configure the per-sequencer handoff timeline trace (`cap = 0` disables).
+    pub fn configure_sequencer_handoff_trace(&self, cap: usize, skip: u64) {
+        if let Some(mvcc) = self.inner.mvcc.as_deref() {
+            mvcc.write_lock.configure_handoff_trace(cap, skip);
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    /// Snapshot the per-sequencer handoff timeline trace if configured.
+    pub fn sequencer_handoff_trace_snapshot(
+        &self,
+    ) -> Option<crate::wal::mutex_diagnostics::SequencerHandoffSnapshot> {
+        self.inner
+            .mvcc
+            .as_deref()
+            .and_then(|mvcc| mvcc.write_lock.snapshot_handoff_trace())
+    }
+
+    #[cfg(feature = "bench")]
     /// Sample synchronous MVCC publication internals for benchmark runs.
     /// Passing `None` disables sampling and clears previously retained samples.
     pub fn set_mvcc_publication_sample_every(&self, sample_every: Option<u64>) -> Result<()> {
