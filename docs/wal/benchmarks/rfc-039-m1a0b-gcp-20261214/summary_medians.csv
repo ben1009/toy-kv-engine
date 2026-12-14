@@ -1,0 +1,11 @@
+workload_name,arm,binary_kind,ops_per_sec_median,cpu_us_per_put_median,p50_ms_median,p99_ms_median,p999_ms_median,device_qd_median,write_mib_median
+point32,arm_a_prod,prod,75205.02,56.175,0.365,1.139,1.441,2.421,886.34
+point32,arm_b_bench,bench,73120.04,60.999,0.38,1.076,2.171,2.903,912.25
+point32,arm_c_cap1024,bench,73667.07,61.002,0.382,1.09,1.581,2.269,897.45
+point32,arm_d_cap4096,bench,74262.0,60.704,0.381,1.062,1.372,2.262,894.49
+point32,arm_e_mutex64,bench,73592.45,61.099,0.382,1.066,1.494,2.303,894.88
+async_c32,arm_a_prod,prod,76954.86,51.225,0.333,1.282,1.548,4.319,869.33
+async_c32,arm_b_bench,bench,76253.55,55.222,0.335,1.267,2.078,3.283,874.36
+async_c32,arm_c_cap1024,bench,76377.63,55.29,0.338,1.232,1.761,3.199,873.3
+async_c32,arm_d_cap4096,bench,76643.63,55.166,0.337,1.231,1.805,3.869,872.8
+async_c32,arm_e_mutex64,bench,76494.02,55.488,0.339,1.23,2.01,4.414,871.44
