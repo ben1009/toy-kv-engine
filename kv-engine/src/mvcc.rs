@@ -1563,10 +1563,7 @@ impl LsmMvccInner {
         if memtable.uses_v7_wal() && memtable.uses_parallel_wal() {
             return self.write_v7_parallel_wal_only(user_key, value, memtable);
         }
-        let (_write_lock_timer, _write_guard) = crate::wal::mutex_diagnostics::lock(
-            &self.write_lock,
-            crate::wal::mutex_diagnostics::MutexLockKind::MvccSequencer,
-        );
+        let _write_lock_guard = crate::wal::mutex_diagnostics::lock_sequencer(&self.write_lock);
         let commit_ts = self.reserve_commit_ts()?;
         #[cfg(feature = "bench")]
         memtable
@@ -1714,10 +1711,7 @@ impl LsmMvccInner {
         let outer_only = Self::seq_diag_outer_only_enabled();
         #[cfg(feature = "bench")]
         let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
-        let (write_lock_timer, write_guard) = crate::wal::mutex_diagnostics::lock(
-            &self.write_lock,
-            crate::wal::mutex_diagnostics::MutexLockKind::MvccSequencer,
-        );
+        let write_lock_guard = crate::wal::mutex_diagnostics::lock_sequencer(&self.write_lock);
         #[cfg(feature = "bench")]
         if let Some(sample) = cpu_attribution.as_mut() {
             let (wall_ns, cpu_ns) = phase_timer.finish();
@@ -1825,8 +1819,7 @@ impl LsmMvccInner {
             sample.observation.sequencer_hold_wall_ns = wall_ns;
             sample.observation.sequencer_hold_cpu_ns = cpu_ns;
         }
-        drop(write_guard);
-        drop(write_lock_timer);
+        drop(write_lock_guard);
 
         Ok(AdmittedV8PointPut {
             commit_ts,
@@ -2023,10 +2016,7 @@ impl LsmMvccInner {
 
         #[cfg(feature = "bench")]
         let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
-        let (_write_lock_timer, _write_guard) = crate::wal::mutex_diagnostics::lock(
-            &self.write_lock,
-            crate::wal::mutex_diagnostics::MutexLockKind::MvccSequencer,
-        );
+        let _write_lock_guard = crate::wal::mutex_diagnostics::lock_sequencer(&self.write_lock);
         #[cfg(feature = "bench")]
         if let Some(sample) = cpu_attribution.as_mut() {
             let (wall_ns, cpu_ns) = phase_timer.finish();
@@ -2076,8 +2066,7 @@ impl LsmMvccInner {
             sample.observation.ticket = ticket;
         }
         if let Some(frame_job) = frame_job {
-            drop(_write_guard);
-            drop(_write_lock_timer);
+            drop(_write_lock_guard);
             #[cfg(feature = "bench")]
             let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
             let finish_result = self.finish_v7_frame_job(memtable, commit_ts, frame_job);
@@ -2134,10 +2123,7 @@ impl LsmMvccInner {
                 )
             })
             .transpose()?;
-        let (_write_lock_timer, _write_guard) = crate::wal::mutex_diagnostics::lock(
-            &self.write_lock,
-            crate::wal::mutex_diagnostics::MutexLockKind::MvccSequencer,
-        );
+        let _write_lock_guard = crate::wal::mutex_diagnostics::lock_sequencer(&self.write_lock);
         let commit_ts = self.reserve_commit_ts()?;
         let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
         let encoded_key = encode_internal_key(user_key, commit_ts);
@@ -2191,8 +2177,7 @@ impl LsmMvccInner {
             }
         };
         if let Some(frame_job) = frame_job {
-            drop(_write_guard);
-            drop(_write_lock_timer);
+            drop(_write_lock_guard);
             self.finish_versioned_frame_job(memtable, commit_ts, frame_job)?;
         }
         // Do NOT advance current_ts here — see write_wal_only comment.
@@ -2249,10 +2234,7 @@ impl LsmMvccInner {
                 )
             })
             .transpose()?;
-        let (_write_lock_timer, _write_guard) = crate::wal::mutex_diagnostics::lock(
-            &self.write_lock,
-            crate::wal::mutex_diagnostics::MutexLockKind::MvccSequencer,
-        );
+        let _write_lock_guard = crate::wal::mutex_diagnostics::lock_sequencer(&self.write_lock);
         let commit_ts = self.reserve_commit_ts()?;
         let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
         let encoded_key = encode_internal_key(user_key, commit_ts);
@@ -2306,8 +2288,7 @@ impl LsmMvccInner {
             }
         };
         if let Some(frame_job) = frame_job {
-            drop(_write_guard);
-            drop(_write_lock_timer);
+            drop(_write_lock_guard);
             self.finish_versioned_frame_job(memtable, commit_ts, frame_job)?;
         }
 
@@ -2363,10 +2344,7 @@ impl LsmMvccInner {
             .filter(|_| memtable.uses_parallel_wal())
             .map(|batch| memtable.prepare_v8_pitr_wal_batch(batch, crate::pitr::LIVE_WAL_V5_LIMITS))
             .transpose()?;
-        let (_write_lock_timer, _write_guard) = crate::wal::mutex_diagnostics::lock(
-            &self.write_lock,
-            crate::wal::mutex_diagnostics::MutexLockKind::MvccSequencer,
-        );
+        let _write_lock_guard = crate::wal::mutex_diagnostics::lock_sequencer(&self.write_lock);
         let commit_ts = self.reserve_commit_ts()?;
         let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
         let (ticket, frame_job) = match if let Some(prepared) = prepared_v8 {
@@ -2420,8 +2398,7 @@ impl LsmMvccInner {
             }
         };
         if let Some(frame_job) = frame_job {
-            drop(_write_guard);
-            drop(_write_lock_timer);
+            drop(_write_lock_guard);
             self.finish_versioned_frame_job(memtable, commit_ts, frame_job)?;
         }
         // Do NOT advance current_ts here — see write_wal_only comment.
@@ -2945,10 +2922,7 @@ impl LsmMvccInner {
             .filter(|_| memtable.uses_parallel_wal())
             .map(|batch| memtable.prepare_v8_pitr_wal_batch(batch, crate::pitr::LIVE_WAL_V5_LIMITS))
             .transpose()?;
-        let (_write_lock_timer, _write_guard) = crate::wal::mutex_diagnostics::lock(
-            &self.write_lock,
-            crate::wal::mutex_diagnostics::MutexLockKind::MvccSequencer,
-        );
+        let _write_lock_guard = crate::wal::mutex_diagnostics::lock_sequencer(&self.write_lock);
         let commit_ts = self.reserve_commit_ts()?;
         let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
         let publish_data: Vec<(Bytes, Bytes)> = keys
@@ -3004,8 +2978,7 @@ impl LsmMvccInner {
                 }
             };
             if let Some(frame_job) = frame_job {
-                drop(_write_guard);
-                drop(_write_lock_timer);
+                drop(_write_lock_guard);
                 self.finish_versioned_frame_job(memtable, commit_ts, frame_job)?;
             }
             let publish_data = if shared_publish_bytes {

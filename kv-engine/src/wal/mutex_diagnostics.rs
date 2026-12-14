@@ -4,7 +4,7 @@
 //! avoid making the instrumentation itself a shared cache-line bottleneck.
 
 #[cfg(feature = "bench")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use parking_lot::{Mutex, MutexGuard};
@@ -322,6 +322,421 @@ pub fn configure(sample_every: u64) {
 #[cfg(not(feature = "bench"))]
 pub fn configure(_sample_every: u64) {}
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[doc(hidden)]
+pub struct SequencerHandoffSnapshot {
+    pub configured_cap: usize,
+    pub configured_skip: u64,
+    pub captured_events: usize,
+    pub total_acquisitions_seen: u64,
+    pub full_hold_wall_mean_ns: f64,
+    pub full_hold_wall_p50_ns: Option<u64>,
+    pub full_hold_wall_p95_ns: Option<u64>,
+    pub full_hold_wall_p99_ns: Option<u64>,
+    pub full_hold_wall_max_ns: Option<u64>,
+    pub handoff_gap_count: usize,
+    pub handoff_gap_mean_ns: f64,
+    pub handoff_gap_p50_ns: Option<u64>,
+    pub handoff_gap_p95_ns: Option<u64>,
+    pub handoff_gap_p99_ns: Option<u64>,
+    pub handoff_gap_max_ns: Option<u64>,
+    pub handoff_gap_with_waiters_count: usize,
+    pub handoff_gap_with_waiters_mean_ns: f64,
+    pub handoff_gap_with_waiters_p50_ns: Option<u64>,
+    pub handoff_gap_with_waiters_p95_ns: Option<u64>,
+    pub handoff_gap_with_waiters_p99_ns: Option<u64>,
+    pub handoff_gap_idle_count: usize,
+    pub handoff_gap_idle_mean_ns: f64,
+    pub handoff_gap_idle_p50_ns: Option<u64>,
+    pub handoff_gap_idle_p99_ns: Option<u64>,
+    pub pending_waiters_on_acquire_mean: f64,
+    pub pending_waiters_on_acquire_p50: Option<u64>,
+    pub pending_waiters_on_acquire_p99: Option<u64>,
+    pub pending_waiters_on_acquire_max: Option<u64>,
+    pub pending_waiters_on_release_mean: f64,
+    pub pending_waiters_on_release_p50: Option<u64>,
+    pub pending_waiters_on_release_p99: Option<u64>,
+    pub pending_waiters_on_release_max: Option<u64>,
+    pub pending_waiters_on_release_nonzero_count: usize,
+    pub owner_cpu_change_count: usize,
+    pub owner_cpu_comparable_count: usize,
+    pub owner_cpu_change_rate: f64,
+    pub inter_acquire_mean_ns: f64,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug)]
+struct SequencerHandoffEvent {
+    full_hold_wall_ns: u64,
+    handoff_gap_ns: Option<u64>,
+    prev_had_waiters_on_release: bool,
+    pending_waiters_on_acquire: u64,
+    pending_waiters_on_release: u64,
+    owner_cpu_changed: Option<bool>,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Default)]
+struct SequencerHandoffInner {
+    configured_cap: usize,
+    configured_skip: u64,
+    total_acquisitions_seen: u64,
+    last_acquire_instant: Option<Instant>,
+    last_unlock_instant: Option<Instant>,
+    last_unlock_waiters: usize,
+    last_owner_cpu: i32,
+    events: Vec<SequencerHandoffEvent>,
+    inter_acquire_ns_total: u64,
+    inter_acquire_count: u64,
+}
+
+#[cfg(feature = "bench")]
+struct SequencerHandoffState {
+    active: AtomicBool,
+    pending_waiters: AtomicUsize,
+    inner: Mutex<SequencerHandoffInner>,
+}
+
+#[cfg(feature = "bench")]
+impl SequencerHandoffState {
+    fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            pending_waiters: AtomicUsize::new(0),
+            inner: Mutex::new(SequencerHandoffInner {
+                last_owner_cpu: -1,
+                ..SequencerHandoffInner::default()
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "bench")]
+static SEQUENCER_HANDOFF: std::sync::OnceLock<SequencerHandoffState> = std::sync::OnceLock::new();
+
+#[cfg(feature = "bench")]
+fn sequencer_handoff_state() -> &'static SequencerHandoffState {
+    SEQUENCER_HANDOFF.get_or_init(SequencerHandoffState::new)
+}
+
+#[cfg(feature = "bench")]
+fn current_cpu() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `sched_getcpu` takes no pointers and returns the current CPU or -1.
+        unsafe { libc::sched_getcpu() }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        -1
+    }
+}
+
+#[cfg(feature = "bench")]
+pub fn configure_sequencer_handoff_trace(cap: usize, skip: u64) {
+    let state = sequencer_handoff_state();
+    state.active.store(false, Ordering::Release);
+    let mut inner = state.inner.lock();
+    *inner = SequencerHandoffInner {
+        configured_cap: cap,
+        configured_skip: skip,
+        last_owner_cpu: -1,
+        events: if cap > 0 {
+            Vec::with_capacity(cap)
+        } else {
+            Vec::new()
+        },
+        ..SequencerHandoffInner::default()
+    };
+    drop(inner);
+    if cap > 0 {
+        state.active.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(not(feature = "bench"))]
+pub fn configure_sequencer_handoff_trace(_cap: usize, _skip: u64) {}
+
+#[cfg(feature = "bench")]
+fn sorted_quantile_u64(sorted: &[u64], num: usize, den: usize) -> Option<u64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let rank = (sorted.len() * num).div_ceil(den).max(1);
+    Some(sorted[(rank - 1).min(sorted.len() - 1)])
+}
+
+#[cfg(feature = "bench")]
+fn summarize_u64(values: &mut [u64]) -> (f64, Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+    if values.is_empty() {
+        return (0.0, None, None, None, None);
+    }
+    values.sort_unstable();
+    let sum: u128 = values.iter().map(|&v| v as u128).sum();
+    let mean = (sum as f64) / (values.len() as f64);
+    (
+        mean,
+        sorted_quantile_u64(values, 50, 100),
+        sorted_quantile_u64(values, 95, 100),
+        sorted_quantile_u64(values, 99, 100),
+        values.last().copied(),
+    )
+}
+
+pub fn snapshot_sequencer_handoff_trace() -> Option<SequencerHandoffSnapshot> {
+    #[cfg(feature = "bench")]
+    {
+        let state = sequencer_handoff_state();
+        let inner = state.inner.lock();
+        if inner.configured_cap == 0 {
+            return None;
+        }
+        let mut hold_vals: Vec<u64> = inner.events.iter().map(|e| e.full_hold_wall_ns).collect();
+        let (hold_mean, hold_p50, hold_p95, hold_p99, hold_max) = summarize_u64(&mut hold_vals);
+
+        let mut gap_all = Vec::with_capacity(inner.events.len());
+        let mut gap_waiters = Vec::new();
+        let mut gap_idle = Vec::new();
+        let mut waiters_acq = Vec::with_capacity(inner.events.len());
+        let mut waiters_rel = Vec::with_capacity(inner.events.len());
+        let mut waiters_rel_nonzero = 0usize;
+        let mut cpu_changes = 0usize;
+        let mut cpu_comparable = 0usize;
+
+        for e in &inner.events {
+            if let Some(gap) = e.handoff_gap_ns {
+                gap_all.push(gap);
+                if e.prev_had_waiters_on_release {
+                    gap_waiters.push(gap);
+                } else {
+                    gap_idle.push(gap);
+                }
+            }
+            waiters_acq.push(e.pending_waiters_on_acquire);
+            waiters_rel.push(e.pending_waiters_on_release);
+            if e.pending_waiters_on_release > 0 {
+                waiters_rel_nonzero += 1;
+            }
+            if let Some(changed) = e.owner_cpu_changed {
+                cpu_comparable += 1;
+                if changed {
+                    cpu_changes += 1;
+                }
+            }
+        }
+
+        let gap_count = gap_all.len();
+        let (gap_mean, gap_p50, gap_p95, gap_p99, gap_max) = summarize_u64(&mut gap_all);
+        let gap_w_count = gap_waiters.len();
+        let (gap_w_mean, gap_w_p50, gap_w_p95, gap_w_p99, _) = summarize_u64(&mut gap_waiters);
+        let gap_i_count = gap_idle.len();
+        let (gap_i_mean, gap_i_p50, _, gap_i_p99, _) = summarize_u64(&mut gap_idle);
+        let (wa_mean, wa_p50, _, wa_p99, wa_max) = summarize_u64(&mut waiters_acq);
+        let (wr_mean, wr_p50, _, wr_p99, wr_max) = summarize_u64(&mut waiters_rel);
+
+        Some(SequencerHandoffSnapshot {
+            configured_cap: inner.configured_cap,
+            configured_skip: inner.configured_skip,
+            captured_events: inner.events.len(),
+            total_acquisitions_seen: inner.total_acquisitions_seen,
+            full_hold_wall_mean_ns: hold_mean,
+            full_hold_wall_p50_ns: hold_p50,
+            full_hold_wall_p95_ns: hold_p95,
+            full_hold_wall_p99_ns: hold_p99,
+            full_hold_wall_max_ns: hold_max,
+            handoff_gap_count: gap_count,
+            handoff_gap_mean_ns: gap_mean,
+            handoff_gap_p50_ns: gap_p50,
+            handoff_gap_p95_ns: gap_p95,
+            handoff_gap_p99_ns: gap_p99,
+            handoff_gap_max_ns: gap_max,
+            handoff_gap_with_waiters_count: gap_w_count,
+            handoff_gap_with_waiters_mean_ns: gap_w_mean,
+            handoff_gap_with_waiters_p50_ns: gap_w_p50,
+            handoff_gap_with_waiters_p95_ns: gap_w_p95,
+            handoff_gap_with_waiters_p99_ns: gap_w_p99,
+            handoff_gap_idle_count: gap_i_count,
+            handoff_gap_idle_mean_ns: gap_i_mean,
+            handoff_gap_idle_p50_ns: gap_i_p50,
+            handoff_gap_idle_p99_ns: gap_i_p99,
+            pending_waiters_on_acquire_mean: wa_mean,
+            pending_waiters_on_acquire_p50: wa_p50,
+            pending_waiters_on_acquire_p99: wa_p99,
+            pending_waiters_on_acquire_max: wa_max,
+            pending_waiters_on_release_mean: wr_mean,
+            pending_waiters_on_release_p50: wr_p50,
+            pending_waiters_on_release_p99: wr_p99,
+            pending_waiters_on_release_max: wr_max,
+            pending_waiters_on_release_nonzero_count: waiters_rel_nonzero,
+            owner_cpu_change_count: cpu_changes,
+            owner_cpu_comparable_count: cpu_comparable,
+            owner_cpu_change_rate: if cpu_comparable > 0 {
+                (cpu_changes as f64) / (cpu_comparable as f64)
+            } else {
+                0.0
+            },
+            inter_acquire_mean_ns: if inner.inter_acquire_count > 0 {
+                (inner.inter_acquire_ns_total as f64) / (inner.inter_acquire_count as f64)
+            } else {
+                0.0
+            },
+        })
+    }
+    #[cfg(not(feature = "bench"))]
+    {
+        None
+    }
+}
+
+#[cfg(feature = "bench")]
+struct SequencerHandoffGuard {
+    active: bool,
+    acquire_instant: Instant,
+    waiters_on_acquire: usize,
+    owner_cpu: i32,
+}
+
+#[cfg(feature = "bench")]
+impl SequencerHandoffGuard {
+    fn inactive() -> Self {
+        Self {
+            active: false,
+            acquire_instant: Instant::now(),
+            waiters_on_acquire: 0,
+            owner_cpu: -1,
+        }
+    }
+}
+
+#[cfg(feature = "bench")]
+impl Drop for SequencerHandoffGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let unlock_instant = Instant::now();
+        let state = sequencer_handoff_state();
+        let waiters_on_release = state.pending_waiters.load(Ordering::Relaxed);
+        let full_hold_wall_ns = unlock_instant
+            .saturating_duration_since(self.acquire_instant)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+
+        let mut inner = state.inner.lock();
+        if inner.configured_cap == 0 {
+            return;
+        }
+        inner.total_acquisitions_seen = inner.total_acquisitions_seen.saturating_add(1);
+        let seq = inner.total_acquisitions_seen;
+        let handoff_gap_ns = inner.last_unlock_instant.map(|last_unlock| {
+            self.acquire_instant
+                .saturating_duration_since(last_unlock)
+                .as_nanos()
+                .min(u64::MAX as u128) as u64
+        });
+        let prev_had_waiters_on_release =
+            inner.last_unlock_instant.is_some() && inner.last_unlock_waiters > 0;
+        let owner_cpu_changed = if inner.last_owner_cpu >= 0 && self.owner_cpu >= 0 {
+            Some(inner.last_owner_cpu != self.owner_cpu)
+        } else {
+            None
+        };
+        let inter_acquire_ns = inner.last_acquire_instant.map(|last_acquire| {
+            self.acquire_instant
+                .saturating_duration_since(last_acquire)
+                .as_nanos()
+                .min(u64::MAX as u128) as u64
+        });
+
+        inner.last_acquire_instant = Some(self.acquire_instant);
+        inner.last_unlock_instant = Some(unlock_instant);
+        inner.last_unlock_waiters = waiters_on_release;
+        inner.last_owner_cpu = self.owner_cpu;
+
+        if seq > inner.configured_skip && inner.events.len() < inner.configured_cap {
+            if let Some(inter) = inter_acquire_ns {
+                inner.inter_acquire_ns_total = inner.inter_acquire_ns_total.saturating_add(inter);
+                inner.inter_acquire_count = inner.inter_acquire_count.saturating_add(1);
+            }
+            inner.events.push(SequencerHandoffEvent {
+                full_hold_wall_ns,
+                handoff_gap_ns,
+                prev_had_waiters_on_release,
+                pending_waiters_on_acquire: self.waiters_on_acquire as u64,
+                pending_waiters_on_release: waiters_on_release as u64,
+                owner_cpu_changed,
+            });
+            if inner.events.len() >= inner.configured_cap {
+                state.active.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+pub(crate) struct SequencerLockGuard<'a, T> {
+    // Field drop order is load-bearing: `_handoff` drops while `guard` is still held.
+    #[cfg(feature = "bench")]
+    _handoff: SequencerHandoffGuard,
+    guard: MutexGuard<'a, T>,
+    _timer: MutexLockTimer,
+}
+
+impl<T> std::ops::Deref for SequencerLockGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> std::ops::DerefMut for SequencerLockGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+#[inline]
+pub(crate) fn lock_sequencer<'a, T>(mutex: &'a Mutex<T>) -> SequencerLockGuard<'a, T> {
+    #[cfg(feature = "bench")]
+    {
+        let state = sequencer_handoff_state();
+        if !state.active.load(Ordering::Relaxed) {
+            let (timer, guard) = lock(mutex, MutexLockKind::MvccSequencer);
+            return SequencerLockGuard {
+                _handoff: SequencerHandoffGuard::inactive(),
+                guard,
+                _timer: timer,
+            };
+        }
+        state.pending_waiters.fetch_add(1, Ordering::Relaxed);
+        let (timer, guard) = lock(mutex, MutexLockKind::MvccSequencer);
+        state.pending_waiters.fetch_sub(1, Ordering::Relaxed);
+        let acquire_instant = Instant::now();
+        let waiters_on_acquire = state.pending_waiters.load(Ordering::Relaxed);
+        let owner_cpu = current_cpu();
+        SequencerLockGuard {
+            _handoff: SequencerHandoffGuard {
+                active: true,
+                acquire_instant,
+                waiters_on_acquire,
+                owner_cpu,
+            },
+            guard,
+            _timer: timer,
+        }
+    }
+    #[cfg(not(feature = "bench"))]
+    {
+        let (timer, guard) = lock(mutex, MutexLockKind::MvccSequencer);
+        SequencerLockGuard {
+            guard,
+            _timer: timer,
+        }
+    }
+}
+
 pub fn snapshot() -> Option<MutexLockDiagnosticsSnapshot> {
     #[cfg(feature = "bench")]
     {
@@ -555,5 +970,51 @@ mod tests {
         assert_eq!(histogram_quantile(&histogram, 50, 100), Some(4));
         assert_eq!(histogram_quantile(&histogram, 95, 100), Some(128));
         assert_eq!(histogram_quantile(&histogram, 99, 100), Some(128));
+    }
+
+    #[test]
+    fn rfc039_m1a0b_sequencer_handoff_trace_captures_hold_gap_waiters_and_stops_at_cap() {
+        let mutex = parking_lot::Mutex::new(0u64);
+        super::configure_sequencer_handoff_trace(0, 0);
+        assert!(super::snapshot_sequencer_handoff_trace().is_none());
+
+        super::configure_sequencer_handoff_trace(4, 1);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mutex_ref = &mutex;
+        let barrier_ref = &barrier;
+        std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                barrier_ref.wait();
+                for _ in 0..4 {
+                    let mut g = super::lock_sequencer(mutex_ref);
+                    *g += 1;
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+            });
+            barrier.wait();
+            for _ in 0..4 {
+                let mut g = super::lock_sequencer(mutex_ref);
+                *g += 1;
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+            h.join().expect("worker joins");
+        });
+
+        let snap = super::snapshot_sequencer_handoff_trace().expect("trace snapshot present");
+        assert_eq!(snap.configured_cap, 4);
+        assert_eq!(snap.configured_skip, 1);
+        assert_eq!(snap.captured_events, 4);
+        assert!(snap.total_acquisitions_seen >= 5);
+        assert!(snap.full_hold_wall_mean_ns > 0.0);
+        assert_eq!(snap.handoff_gap_count, 4);
+        assert!(snap.handoff_gap_mean_ns > 0.0);
+        assert!(
+            !super::sequencer_handoff_state()
+                .active
+                .load(super::Ordering::Relaxed)
+        );
+
+        super::configure_sequencer_handoff_trace(0, 0);
+        assert!(super::snapshot_sequencer_handoff_trace().is_none());
     }
 }
