@@ -48,22 +48,25 @@ Inspection of `LsmMvccInner::prepare_v8_point_put` (`kv-engine/src/mvcc.rs:1637`
 
 ### U5b `Point32` Substage CPU Budget & Attribution Closure (`v8_native`, `r0`/`r1` Means)
 
+*(Computed from U5b raw `result.json` `producer_samples`; `seq_diag.csv` summarizes a subset of these columns.)*
+
 | Substage (`mvcc.rs` / `leader.rs`) | `r0` Mean (µs) | `r1` Mean (µs) | Idealized Movable? |
 | --- | ---: | ---: | --- |
 | `commit_setup_cpu_ns` (`reserve_commit_ts` + `SystemTime::now` + `recorded_at_high_water.lock()`) | 0.745 | 0.766 | Partial (`SystemTime::now`) |
-| `admit_reserve_resources_cpu_ns` (`WalV7ReservationOwner::reserve_batch`) | 1.195 | 1.220 | Yes (~1.21 µs) |
-| `admit_data_buffer_acquire_cpu_ns` (`DirectBufAllocation::new` / unwrap) | 0.545 | 0.585 | Yes (~0.57 µs) |
+| `admit_reserve_resources_cpu_ns` (`WalV7ReservationOwner::reserve_batch`) | 1.195 | 1.220 | Yes (~1.208 µs) |
+| `admit_data_buffer_acquire_cpu_ns` (`DirectBufAllocation::new` / unwrap) | 0.545 | 0.585 | Yes (~0.565 µs) |
 | `admit_coordinator_enter_and_alloc_lock_cpu_ns` | 1.357 | 1.339 | Core ordering (M3 target) |
 | `admit_register_callback_cpu_ns` (`register_data_range`) | 0.412 | 0.414 | Measure fast-path hit rate first |
 | `admit_ticket_publish_and_signal_cpu_ns` | 0.739 | 0.736 | Core ordering (M3 target) |
-| `admit_frame_job_construct_cpu_ns` | 0.321 | 0.345 | Yes (~0.33 µs) |
-| Unexplained `admission_cpu_ns` residual (`admission_cpu_ns - sum(sub-timers)`) | ~4.413 | ~4.419 | **Needs attribution closure** |
-| Outer `sequencer_hold` residual (`sequencer_hold_cpu_ns - commit_setup - admission`) | ~1.890 | ~1.942 | **Needs attribution closure** |
+| `admit_frame_job_construct_cpu_ns` | 0.321 | 0.345 | Yes (~0.333 µs) |
+| `admit_wal_finish_cpu_ns` | 0.376 | 0.402 | Bookkeeping / finish |
+| Unexplained `admission_cpu_ns` residual (`admission_cpu_ns - sum(sub-timers)`) | **4.782** | **4.783** | **Needs attribution closure** |
+| Outer `sequencer_hold` residual (`sequencer_hold_cpu_ns - commit_setup - admission`) | **1.890** | **1.942** | **Needs attribution closure** |
 | **Total `sequencer_hold_cpu_ns`** | **12.362** | **12.532** | **Target: `<= 8.0 µs`** |
 
-**Budget reality check**: Even if Quota Reservation (`~1.21 µs`), Buffer Fallback/Unwrap (`~0.57 µs`), Extent Registration (`~0.41 µs`), and `FrameJob` Construction (`~0.33 µs`) were *completely* eliminated (`-2.52 µs` idealized), `12.45 µs` would only drop to **`~9.93 µs`** (and less after accounting for pre-sequencer validation, ownership transfer, and the existing lock-free fast path). Reaching **`<= 8.0 µs`** therefore requires:
-1. A **CPU attribution closure check** explaining the `~4.4 µs` inner `admission_cpu_ns` residual and `~1.9 µs` outer `sequencer_hold` residual (`WalCpuPhaseTimer` / `AdmissionSubstageTimer` overhead vs `MemTable` / unwind guard / `Arc` / `BTreeMap` work), and
-2. **M3 (Sequencer / Coordinator consolidation or Ordered Batch Admission Combining)** to amortize per-op lock and coordinator overhead.
+**Budget reality check**: Of the `12.447 µs` average `sequencer_hold_cpu_ns`, Quota + Buffer + `FrameJob` total `~2.106 µs` (or `~2.519 µs` if Extent Registration is also counted), `commit_setup` is `~0.756 µs`, other attributed Admission stages are `~2.888 µs`, and **`~6.698 µs` (`> 50%`) remains unattributed** (`~4.783 µs` inside `admission_cpu_ns` + `~1.916 µs` outer residual). Even if all `~2.52 µs` of movable work were *completely* eliminated, `12.45 µs` would only drop to `~9.93 µs` (and less after pre-sequencer validation and ownership handoff). Reaching **`<= 8.0 µs`** therefore requires:
+1. **`M1a.0` CPU attribution closure with low-intrusion control**: Distinguish real production overhead (repeated locks, atomics, `MemTable` dispatch, `Arc`/`BTreeMap` work) from nested `AdmissionSubstageTimer` / `WalCpuPhaseTimer` measurement overhead via an outer-only vs nested-subtimer control, and
+2. **Conditional `M3` (Ordered Batch Admission Combining / Sequencer–Coordinator consolidation)**: Evaluated if `M1` + `M2` data confirms `sequencer_hold_cpu_ns` remains above `8.0 µs` or downstream lock handoffs still cap throughput.
 
 ## 3. Non-Negotiable Correctness Invariants & Pre-Sequencer Resource Lifecycle
 
@@ -83,23 +86,27 @@ A simple RAII guard alone is insufficient. `PreparedAdmissionResources` **must**
 2. **Segment rotation binding**: `PreparedAdmissionResources` must record the target WAL segment identity/generation; after a rotation, a reservation acquired against an older segment must **never** be consumed by a new segment (it must be dropped/re-acquired against the active segment).
 3. **Prompt release on `commit_gate` closure**: When `commit_gate` closes (flush, rotation, checkpoint, shutdown), any `PreparedAdmissionResources` held by waiting writers must be dropped promptly rather than held across barrier drains.
 4. **Deadlock-free reclamation (`SourceSpoolLimit`)**: Resource reclamation (`flush_pending_slack_releases()` / `discard_speculative_tail()`) must never wait on a `PreparedAdmissionResources` held by the reclaiming caller itself, and `discard_speculative_tail()` must continue to exclude concurrent coordinate assignment (`coordinator.with_allocation_tail`).
-5. **Buffer permit lifetime**: Any buffer permit/allocation inside `PreparedAdmissionResources` must cover the full `DirectBufAllocation` lifetime until `io_uring` completion/drop, never releasing early when moved out of `write_lock`.
+5. **Buffer permit vs WAL buffer memory quota**: Distinguish the two resource classes cleanly:
+   - **`Preallocation Permit`** (`leader.rs:187`, `into_data_buffer()`): Bounds pre-admission buffer preallocation concurrency (`preparation → formal resource handoff`), and is intentionally released once `DirectBufAllocation` is handed over so pipeline depth is not artificially throttled until CQE.
+   - **`WAL Buffer Memory Quota`**: Covers `formal resource handoff → buffer release` (`io_uring` completion / drop).
+   - **Invariant**: Moving buffer fallback or ownership handoff out of `write_lock` must leave **zero accounting gap, leak, or double-charge** across these two phases, without extending `Preallocation Permit` to CQE.
 6. **Strict post-admission semantics**: Once admission succeeds (`commit_ts` and `segment_ticket` assigned), any subsequent error must preserve existing `Poison` and `retire_commit_ts` unwind semantics, as well as strict `commit_ts ↔ segment_ticket` total order, monotonic PITR `recorded_at` along `commit_ts`, `commit_gate` barrier linearizability, V4/V7/V8 isolation, and OCC conflict checks.
 
 ## 4. Staged Execution Plan (M0 → M4)
 
 - **M0 — Design & Audit (this RFC)**: Document accurate code audit, `PreparedAdmissionResources` lifecycle, CPU budget closure requirement, and staged plan. No runtime changes.
-- **M1a — Quota Reservation + `PreparedAdmissionResources` & CPU Attribution Closure**:
+- **M1a.0 — CPU Attribution Closure (Diagnostics Only)**:
+  - No production logic changes. Measure a low-intrusion outer-only vs nested-subtimer control to separate diagnostic timer overhead from real `~6.698 µs` unattributed CPU, and record `try_preallocate_prepared_v8_point_buffer_only` hit rate, `register_extent_policy()` fast-path hit rate, and `FallocateOnly` lock frequency.
+- **M1a.1 — Quota Reservation + `PreparedAdmissionResources`**:
   - Introduce `PreparedAdmissionResources` bound to the active WAL segment, move `WalV7ReservationOwner::reserve_batch()` (and `SourceSpoolLimit` reclamation) before `self.write_lock` with all 6 lifecycle constraints enforced.
-  - Measure: CPU attribution closure (explaining the `~6.3 µs` residual), `try_preallocate_prepared_v8_point_buffer_only` hit rate, and `register_extent_policy()` fast-path hit rate / `FallocateOnly` lock frequency.
-  - Validate with unit/sanitizer/rotation tests + GCP `Point32` / `Async C32–C128` measurement.
+  - Validate with deterministic tests covering `commit_gate` Close → Reopen, Segment Rotation, Quota Exhaustion (`SourceSpoolLimit`), and Admission Failure + sanitizer CI + GCP `Point32` / `Async C32–C128` measurement.
 - **M1b — Buffer Fallback Allocation & Timestamp Sampling**:
-  - Move `DirectBufAllocation::new` fallback and `SystemTime::now()` wall-clock sampling out of `self.write_lock` (keeping monotonic `recorded_at` ordering along `commit_ts` and addressing `recorded_at_high_water.lock()` if attribution shows it is significant).
-  - Validate independently on GCP so M1a and M1b gains remain cleanly attributable.
+  - Move `DirectBufAllocation::new` fallback and `SystemTime::now()` wall-clock sampling out of `self.write_lock` (keeping monotonic `recorded_at` ordering along `commit_ts` and addressing `recorded_at_high_water.lock()` if M1a.0 attribution shows it is significant).
+  - Validate independently on GCP so M1a.1 and M1b gains remain cleanly attributable.
 - **M2 — `FrameJob` Splitting & Admission Bookkeeping Streamlining**:
-  - Move `WalV8FrameJob` construction and non-ordering `ticket_resources` bookkeeping out of `self.write_lock`, plus any `ExtentStateLock` / `FallocateOnly` cleanup justified by M1a measurements.
-- **M3 — Ordered Batch Admission Combining / Sequencer–Coordinator Consolidation**:
-  - Amortize `MvccSequencer` and `coordinator.alloc` lock acquisitions across concurrent ready writers (e.g., ordered batch admission combining) while preserving strict `commit_ts ↔ segment_ticket` order, targeting `sequencer_hold_cpu_ns <= 8.0 µs`.
+  - Move `WalV8FrameJob` construction and non-ordering `ticket_resources` bookkeeping out of `self.write_lock`, plus any `ExtentStateLock` / `FallocateOnly` cleanup justified by M1a.0 measurements.
+- **M3 — Ordered Batch Admission Combining / Sequencer–Coordinator Consolidation (Conditional)**:
+  - Driven by post-`M1`/`M2` measurements: if `sequencer_hold_cpu_ns` remains above `8.0 µs` or serialized lock handoffs still limit scaling, amortize `MvccSequencer` and `coordinator.alloc` lock acquisitions across concurrent ready writers (e.g., ordered batch admission combining) while preserving strict `commit_ts ↔ segment_ticket` order.
 - **M4 — Full Non-Bench Release Qualification (`--no-default-features --release`)**:
   - Re-run the 11-workload (`v8_segment` vs `v8_native`) GCP matrix on unprofiled production binaries and re-evaluate RFC 035 default promotion.
 
