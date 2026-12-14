@@ -3301,6 +3301,12 @@ struct WalV8ExtentPendingWakeState {
     lock_pending_entered_at_ns: std::sync::atomic::AtomicU64,
     #[cfg(feature = "bench")]
     profile: arc_swap::ArcSwapOption<crate::mem_table::WriteProfile>,
+    #[cfg(test)]
+    test_entered_count: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    test_wake_count: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    test_on_entered_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl WalV8ExtentPendingWakeState {
@@ -3321,6 +3327,12 @@ impl WalV8ExtentPendingWakeState {
             lock_pending_entered_at_ns: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "bench")]
             profile: arc_swap::ArcSwapOption::empty(),
+            #[cfg(test)]
+            test_entered_count: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            test_wake_count: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            test_on_entered_hook: Mutex::new(None),
         }
     }
 
@@ -3345,6 +3357,30 @@ impl WalV8ExtentPendingWakeState {
     #[cfg(feature = "bench")]
     fn set_profile(&self, profile: Option<Arc<crate::mem_table::WriteProfile>>) {
         self.profile.store(profile);
+    }
+
+    #[cfg(test)]
+    fn set_test_on_entered_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.test_on_entered_hook.lock() = hook;
+    }
+
+    #[cfg(test)]
+    fn notify_test_entered(&self) {
+        self.test_entered_count.fetch_add(1, Ordering::Relaxed);
+        let hook = self.test_on_entered_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    fn test_entered_count(&self) -> u64 {
+        self.test_entered_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn test_wake_count(&self) -> u64 {
+        self.test_wake_count.load(Ordering::Relaxed)
     }
 
     fn arm_lock_wait(&self) {
@@ -3380,10 +3416,15 @@ impl WalV8ExtentPendingWakeState {
         if let Some(profile) = self.profile.load().as_ref() {
             profile.record_wal_v8_extent_pending_entered(true);
         }
+        #[cfg(test)]
+        self.notify_test_entered();
     }
 
     #[cfg(not(feature = "bench"))]
-    fn record_lock_entered(&self) {}
+    fn record_lock_entered(&self) {
+        #[cfg(test)]
+        self.notify_test_entered();
+    }
 
     #[cfg(feature = "bench")]
     fn record_lock_resumed_if_pending(&self) {
@@ -3411,10 +3452,15 @@ impl WalV8ExtentPendingWakeState {
         if let Some(profile) = self.profile.load().as_ref() {
             profile.record_wal_v8_extent_pending_entered(false);
         }
+        #[cfg(test)]
+        self.notify_test_entered();
     }
 
     #[cfg(not(feature = "bench"))]
-    fn record_bg_entered(&self) {}
+    fn record_bg_entered(&self) {
+        #[cfg(test)]
+        self.notify_test_entered();
+    }
 
     #[cfg(feature = "bench")]
     fn record_bg_ready_timestamp(&self) {
@@ -3456,6 +3502,8 @@ impl WalV8ExtentPendingWakeState {
             return;
         }
         self.notified.store(true, Ordering::Release);
+        #[cfg(test)]
+        self.test_wake_count.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "bench")]
         if let Some(profile) = self.profile.load().as_ref() {
             profile.record_wal_v8_extent_pending_wake();
@@ -3658,6 +3706,8 @@ struct WalV8ExtentPreallocator {
     before_detached_slack_release_hook: WalV8LookaheadWorkerHook,
     #[cfg(test)]
     before_wait_detached_release_hook: WalV8LookaheadWorkerHook,
+    #[cfg(test)]
+    before_try_check_hook: WalV8LookaheadWorkerHook,
 }
 
 impl WalV8ExtentPreallocator {
@@ -3950,7 +4000,14 @@ impl WalV8ExtentPreallocator {
             before_detached_slack_release_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             before_wait_detached_release_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_try_check_hook: Arc::new(Mutex::new(None)),
         })
+    }
+
+    #[cfg(test)]
+    fn set_before_try_check_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.before_try_check_hook.lock() = hook;
     }
 
     #[cfg(test)]
@@ -4186,6 +4243,10 @@ impl WalV8ExtentPreallocator {
             required_end <= self.max_file_size,
             "V8 sliding extent preparation exceeds the WAL segment limit"
         );
+        #[cfg(test)]
+        if let Some(hook) = self.before_try_check_hook.lock().take() {
+            hook();
+        }
         let mut state = match self.state.try_lock() {
             Some(guard) => guard,
             None => {
@@ -44325,14 +44386,43 @@ mod tests {
         assert!(owner.io.extent_preallocator.is_some());
         assert!(owner.io.supports_nonblocking_extent_preparation());
 
-        // Hold ExtentStateLock briefly while the first batch is submitted so the real
-        // embedded worker hits ExtentPending and wakes via EventDriven on unlock.
+        // Coordinate deterministically with a separate thread so the test thread
+        // never holds `ExtentStateLock` across `admit` / `finish()` (avoiding self-deadlock).
         let preallocator = owner
             .io
             .extent_preallocator
             .as_ref()
             .expect("extent_preallocator must be active");
-        let contention_guard = preallocator.state.lock();
+        let (at_check_tx, at_check_rx) = mpsc::channel::<()>();
+        let (lock_held_tx, lock_held_rx) = mpsc::channel::<()>();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let entered_tx_hook = Arc::clone(&entered_tx);
+        preallocator
+            .extent_pending_wake
+            .set_test_on_entered_hook(Some(Arc::new(move || {
+                if let Some(tx) = entered_tx_hook.lock().take() {
+                    let _ = tx.send(());
+                }
+            })));
+        let lock_held_rx = Mutex::new(lock_held_rx);
+        preallocator.set_before_try_check_hook_for_test(Some(Arc::new(move || {
+            let _ = at_check_tx.send(());
+            let _ = lock_held_rx.lock().recv();
+        })));
+        let locker_preallocator = Arc::clone(preallocator);
+        let locker = thread::spawn(move || {
+            at_check_rx.recv().expect("worker did not reach try_check");
+            let guard = locker_preallocator.state.lock();
+            lock_held_tx
+                .send(())
+                .expect("failed to notify worker of held lock");
+            entered_rx
+                .recv()
+                .expect("worker did not enter ExtentPending on lock contention");
+            drop(guard);
+        });
+
         let b0 = batch(1);
         let p0 = owner.preflight_batch_with_write_class(
             &b0,
@@ -44347,9 +44437,21 @@ mod tests {
         let t0 = j0.assignment().segment_ticket;
         j0.finish()?;
         drop(b0);
-        thread::sleep(Duration::from_millis(5));
-        drop(contention_guard);
         owner.wait_durable(t0)?;
+        locker
+            .join()
+            .map_err(|_| anyhow::anyhow!("u6c lock-contention helper thread panicked"))?;
+        preallocator
+            .extent_pending_wake
+            .set_test_on_entered_hook(None);
+        assert!(
+            preallocator.extent_pending_wake.test_entered_count() >= 1,
+            "expected embedded worker to enter ExtentPending"
+        );
+        assert!(
+            preallocator.extent_pending_wake.test_wake_count() >= 1,
+            "expected embedded worker to be woken via EventDriven ExtentPending"
+        );
 
         const THREADS: usize = 3;
         const PER_THREAD: usize = 8;
