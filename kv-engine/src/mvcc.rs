@@ -58,6 +58,18 @@ trait FlatCombinerSpec {
     where
         'w: 'g;
     type Resp<'mvcc, 'mem>: Send;
+
+    fn panic_resp<'mvcc, 'mem>() -> Self::Resp<'mvcc, 'mem>;
+}
+
+trait WaiterHandler<'mvcc, S: FlatCombinerSpec> {
+    fn should_stop<'mem, 'g, 'w>(&self, req: &S::Req<'mvcc, 'mem, 'g, 'w>) -> bool
+    where
+        'w: 'g;
+    fn process<'mem, 'g, 'w>(self, req: S::Req<'mvcc, 'mem, 'g, 'w>) -> S::Resp<'mvcc, 'mem>
+    where
+        'mem: 'mem,
+        'w: 'g;
 }
 
 #[derive(Clone, Copy)]
@@ -140,23 +152,16 @@ enum PoppedSlotState {
     Finished,
 }
 
-struct CombinerBatch<'a, 'mvcc, 'mem, 'g, 'w, S: FlatCombinerSpec>
-where
-    'w: 'g,
-{
+struct CombinerBatch<'a, 'mvcc, S: FlatCombinerSpec> {
     queue: &'a FlatCombinerQueue<S>,
     slots: [PoppedSlotState; MAX_V8_BATCH_ADMISSION_MAX],
     popped_len: usize,
     processed_len: usize,
     handoff_done: bool,
-    on_panic_resp: fn() -> S::Resp<'mvcc, 'mem>,
-    _marker: std::marker::PhantomData<(&'mvcc (), &'mem (), &'g (), &'w ())>,
+    _marker: std::marker::PhantomData<&'mvcc ()>,
 }
 
-impl<'a, 'mvcc, 'mem, 'g, 'w, S: FlatCombinerSpec> CombinerBatch<'a, 'mvcc, 'mem, 'g, 'w, S>
-where
-    'w: 'g,
-{
+impl<'a, 'mvcc, S: FlatCombinerSpec> CombinerBatch<'a, 'mvcc, S> {
     fn pop_waiters(&mut self, extra_limit: usize) -> usize {
         let limit = extra_limit.min(MAX_V8_BATCH_ADMISSION_MAX - 1);
         if limit == 0 {
@@ -173,41 +178,40 @@ where
         self.popped_len
     }
 
-    fn pending_node(&self, idx: usize) -> &FlatCombinerNode<'mvcc, 'mem, 'g, 'w, S> {
+    /// Process waiter `idx` via a universally-quantified [`WaiterHandler`] so
+    /// the waiter's borrowed request and response cannot escape to the combiner or
+    /// any other writer. Returns `false` (leaving the slot `Pending` for front-requeue)
+    /// if `handler.should_stop` returns `true`.
+    fn try_process_waiter<H: WaiterHandler<'mvcc, S>>(&mut self, idx: usize, handler: H) -> bool {
         let ptr = match self.slots[idx] {
             PoppedSlotState::Pending(ptr) => ptr,
             _ => unreachable!("slot {idx} must be Pending"),
         };
         // SAFETY: `ptr` points to a pinned stack `FlatCombinerNode<S>` queued into
         // `FlatCombinerQueue<S>`, whose waiter is parked until `BATCH_NODE_DONE` is
-        // stored. Only a shared reference is created.
-        unsafe { &*(ptr.0.as_ptr() as *const FlatCombinerNode<'mvcc, 'mem, 'g, 'w, S>) }
-    }
-
-    fn peek_waiter_req(&self, idx: usize) -> &S::Req<'mvcc, 'mem, 'g, 'w> {
-        let node = self.pending_node(idx);
-        // SAFETY: Combiner exclusively owns `payload` while slot is `Pending`.
-        unsafe {
-            (*node.payload.get())
-                .req
-                .as_ref()
-                .expect("waiter req present")
+        // stored. Only a shared reference is created, and `payload` is exclusively
+        // owned by this combiner until the `Release` store below.
+        let node = unsafe { &*(ptr.0.as_ptr() as *const FlatCombinerNode<'mvcc, '_, '_, '_, S>) };
+        {
+            // SAFETY: Combiner exclusively owns `payload` while slot is `Pending`.
+            let req_ref = unsafe {
+                (*node.payload.get())
+                    .req
+                    .as_ref()
+                    .expect("waiter req present")
+            };
+            if handler.should_stop(req_ref) {
+                return false;
+            }
         }
-    }
-
-    fn take_waiter_req(&mut self, idx: usize) -> S::Req<'mvcc, 'mem, 'g, 'w> {
-        let node = self.pending_node(idx);
         // SAFETY: Combiner exclusively owns `payload` while slot is `Pending`.
-        unsafe {
+        let req = unsafe {
             (*node.payload.get())
                 .req
                 .take()
                 .expect("waiter req present")
-        }
-    }
-
-    fn complete_waiter(&mut self, idx: usize, resp: S::Resp<'mvcc, 'mem>) {
-        let node = self.pending_node(idx);
+        };
+        let resp = handler.process(req);
         let thread = node.header.waiter_thread.clone();
         // SAFETY: Combiner exclusively owns `payload` until `BATCH_NODE_DONE` store.
         unsafe {
@@ -216,6 +220,7 @@ where
         node.header.state.store(BATCH_NODE_DONE, Ordering::Release);
         self.slots[idx] = PoppedSlotState::DoneNeedsUnpark(thread);
         self.processed_len += 1;
+        true
     }
 
     fn finish(mut self) -> usize {
@@ -248,10 +253,7 @@ where
     }
 }
 
-impl<'mvcc, 'mem, 'g, 'w, S: FlatCombinerSpec> Drop for CombinerBatch<'_, 'mvcc, 'mem, 'g, 'w, S>
-where
-    'w: 'g,
-{
+impl<'mvcc, S: FlatCombinerSpec> Drop for CombinerBatch<'_, 'mvcc, S> {
     fn drop(&mut self) {
         if self.handoff_done {
             return;
@@ -262,12 +264,12 @@ where
                 PoppedSlotState::Pending(ptr) => {
                     // SAFETY: Waiter stack node is pinned until `BATCH_NODE_DONE` store.
                     let node = unsafe {
-                        &*(ptr.0.as_ptr() as *const FlatCombinerNode<'mvcc, 'mem, 'g, 'w, S>)
+                        &*(ptr.0.as_ptr() as *const FlatCombinerNode<'mvcc, '_, '_, '_, S>)
                     };
                     let thread = node.header.waiter_thread.clone();
                     // SAFETY: Exclusive access to `payload` until `Release` store.
                     unsafe {
-                        (*node.payload.get()).result = Some((self.on_panic_resp)());
+                        (*node.payload.get()).result = Some(S::panic_resp());
                     }
                     node.header.state.store(BATCH_NODE_DONE, Ordering::Release);
                     thread.unpark();
@@ -312,20 +314,13 @@ impl<S: FlatCombinerSpec> FlatCombinerQueue<S> {
         }
     }
 
-    fn begin_batch<'a, 'mvcc, 'mem, 'g, 'w>(
-        &'a self,
-        on_panic_resp: fn() -> S::Resp<'mvcc, 'mem>,
-    ) -> CombinerBatch<'a, 'mvcc, 'mem, 'g, 'w, S>
-    where
-        'w: 'g,
-    {
+    fn begin_batch<'a, 'mvcc>(&'a self) -> CombinerBatch<'a, 'mvcc, S> {
         CombinerBatch {
             queue: self,
             slots: std::array::from_fn(|_| PoppedSlotState::Empty),
             popped_len: 0,
             processed_len: 0,
             handoff_done: false,
-            on_panic_resp,
             _marker: std::marker::PhantomData,
         }
     }
@@ -333,17 +328,13 @@ impl<S: FlatCombinerSpec> FlatCombinerQueue<S> {
     fn submit<'mvcc, 'mem, 'g, 'w, F>(
         &self,
         req: S::Req<'mvcc, 'mem, 'g, 'w>,
-        on_panic_resp: fn() -> S::Resp<'mvcc, 'mem>,
         #[cfg(feature = "bench")] on_wait: impl FnOnce(u64),
         #[cfg(feature = "bench")] on_handoff: impl FnOnce(u64),
         run_combiner: F,
     ) -> S::Resp<'mvcc, 'mem>
     where
         'w: 'g,
-        F: FnOnce(
-            S::Req<'mvcc, 'mem, 'g, 'w>,
-            CombinerBatch<'_, 'mvcc, 'mem, 'g, 'w, S>,
-        ) -> S::Resp<'mvcc, 'mem>,
+        F: FnOnce(S::Req<'mvcc, 'mem, 'g, 'w>, CombinerBatch<'_, 'mvcc, S>) -> S::Resp<'mvcc, 'mem>,
     {
         let is_combiner = {
             let mut queue = self.inner.lock();
@@ -356,7 +347,7 @@ impl<S: FlatCombinerSpec> FlatCombinerQueue<S> {
         };
 
         if is_combiner {
-            let batch = self.begin_batch(on_panic_resp);
+            let batch = self.begin_batch();
             return run_combiner(req, batch);
         }
 
@@ -384,7 +375,7 @@ impl<S: FlatCombinerSpec> FlatCombinerQueue<S> {
             if !queue.combiner_running {
                 queue.combiner_running = true;
                 drop(queue);
-                let batch = self.begin_batch(on_panic_resp);
+                let batch = self.begin_batch();
                 // SAFETY: Never enqueued; exclusively owned by this thread.
                 let immediate_req =
                     unsafe { (*node.payload.get()).req.take().expect("node req present") };
@@ -424,7 +415,7 @@ impl<S: FlatCombinerSpec> FlatCombinerQueue<S> {
         // Bind the `combiner_running` token immediately to `CombinerBatch` before any
         // callbacks so a panic in `on_wait` or `on_handoff` still releases/hands off
         // the combiner role cleanly.
-        let batch = self.begin_batch(on_panic_resp);
+        let batch = self.begin_batch();
         #[cfg(feature = "bench")]
         on_wait(
             node.header
@@ -467,6 +458,62 @@ impl FlatCombinerSpec for BatchAdmissionSpec {
     where
         'w: 'g;
     type Resp<'mvcc, 'mem> = Result<AdmittedV8PointPut<'mvcc, 'mem>, anyhow::Error>;
+
+    fn panic_resp<'mvcc, 'mem>() -> Self::Resp<'mvcc, 'mem> {
+        Err(anyhow::anyhow!(
+            "batch admission combiner exited unexpectedly"
+        ))
+    }
+}
+
+struct BatchAdmissionWaiterHandler<'mvcc> {
+    mvcc: &'mvcc LsmMvccInner,
+    #[cfg(test)]
+    idx: usize,
+}
+
+impl<'mvcc> WaiterHandler<'mvcc, BatchAdmissionSpec> for BatchAdmissionWaiterHandler<'mvcc> {
+    fn should_stop<'mem, 'g, 'w>(&self, req: &BatchAdmissionRequest<'mem, 'g, 'w>) -> bool
+    where
+        'w: 'g,
+    {
+        let stop = req.memtable.v8_parallel_remaining_inflight_tickets() == Some(0);
+        #[cfg(feature = "bench")]
+        if stop {
+            req.memtable
+                .write_profile()
+                .record_wal_v8_batch_admission_backpressure_stop();
+        }
+        stop
+    }
+
+    fn process<'mem, 'g, 'w>(
+        self,
+        req: BatchAdmissionRequest<'mem, 'g, 'w>,
+    ) -> Result<AdmittedV8PointPut<'mvcc, 'mem>, anyhow::Error>
+    where
+        'mem: 'mem,
+        'w: 'g,
+    {
+        #[cfg(test)]
+        if let Some(hook) = self
+            .mvcc
+            .batch_admission_waiter_hook_for_test
+            .lock()
+            .clone()
+        {
+            hook(self.idx);
+        }
+        #[cfg(feature = "bench")]
+        let mut no_cpu_attr = None;
+        self.mvcc.admit_v8_point_put_locked(
+            req.prepared,
+            req.memtable,
+            req.guard,
+            #[cfg(feature = "bench")]
+            &mut no_cpu_attr,
+        )
+    }
 }
 
 struct BatchAdmissionRequest<'mem, 'g, 'w> {
@@ -2224,11 +2271,6 @@ impl LsmMvccInner {
         };
         self.batch_admission_queue.submit(
             req,
-            || {
-                Err(anyhow::anyhow!(
-                    "batch admission combiner exited unexpectedly"
-                ))
-            },
             #[cfg(feature = "bench")]
             |wait_ns| {
                 memtable
@@ -2257,7 +2299,7 @@ impl LsmMvccInner {
         &'mvcc self,
         max_batch: usize,
         req: BatchAdmissionRequest<'mem, 'g, 'w>,
-        mut batch: CombinerBatch<'_, 'mvcc, 'mem, 'g, 'w, BatchAdmissionSpec>,
+        mut batch: CombinerBatch<'_, 'mvcc, BatchAdmissionSpec>,
         #[cfg(feature = "bench")] cpu_attribution: &mut Option<
             crate::mem_table::WalCpuAttributionSample<'_>,
         >,
@@ -2300,31 +2342,16 @@ impl LsmMvccInner {
         let popped_len = batch.pop_waiters(extra_limit);
 
         for idx in 0..popped_len {
-            let waiter_memtable = batch.peek_waiter_req(idx).memtable;
-            if waiter_memtable.v8_parallel_remaining_inflight_tickets() == Some(0) {
-                #[cfg(feature = "bench")]
-                waiter_memtable
-                    .write_profile()
-                    .record_wal_v8_batch_admission_backpressure_stop();
+            if !batch.try_process_waiter(
+                idx,
+                BatchAdmissionWaiterHandler {
+                    mvcc: self,
+                    #[cfg(test)]
+                    idx,
+                },
+            ) {
                 break;
             }
-
-            #[cfg(test)]
-            if let Some(hook) = self.batch_admission_waiter_hook_for_test.lock().clone() {
-                hook(idx);
-            }
-
-            let waiter_req = batch.take_waiter_req(idx);
-            #[cfg(feature = "bench")]
-            let mut no_cpu_attr = None;
-            let res = self.admit_v8_point_put_locked(
-                waiter_req.prepared,
-                waiter_req.memtable,
-                waiter_req.guard,
-                #[cfg(feature = "bench")]
-                &mut no_cpu_attr,
-            );
-            batch.complete_waiter(idx, res);
         }
 
         // Release the sequencer lock before unparking waiters or handing off combiner role.
@@ -4792,7 +4819,7 @@ mod async_cancellation_tests {
 
 #[cfg(test)]
 mod flat_combiner_protocol_tests {
-    use super::{CombinerBatch, FlatCombinerQueue, FlatCombinerSpec};
+    use super::{CombinerBatch, FlatCombinerQueue, FlatCombinerSpec, WaiterHandler};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
@@ -4805,6 +4832,37 @@ mod flat_combiner_protocol_tests {
         where
             'w: 'g;
         type Resp<'mvcc, 'mem> = Result<usize, &'static str>;
+
+        fn panic_resp<'mvcc, 'mem>() -> Self::Resp<'mvcc, 'mem> {
+            Err("combiner panicked")
+        }
+    }
+
+    struct TestWaiterHandler<'a> {
+        seq: &'a AtomicUsize,
+        idx: usize,
+        capacity_limit: Option<usize>,
+        panic_on_waiter_idx: Option<usize>,
+    }
+
+    impl<'mvcc> WaiterHandler<'mvcc, TestCombinerSpec> for TestWaiterHandler<'_> {
+        fn should_stop<'mem, 'g, 'w>(&self, _req: &usize) -> bool
+        where
+            'w: 'g,
+        {
+            self.capacity_limit.is_some_and(|limit| self.idx >= limit)
+        }
+
+        fn process<'mem, 'g, 'w>(self, val: usize) -> Result<usize, &'static str>
+        where
+            'mem: 'mem,
+            'w: 'g,
+        {
+            if self.panic_on_waiter_idx == Some(self.idx) {
+                panic!("injected protocol panic on waiter {}", self.idx);
+            }
+            Ok(val * 10 + self.seq.fetch_add(1, Ordering::Relaxed))
+        }
     }
 
     struct TestCombiner {
@@ -4829,7 +4887,6 @@ mod flat_combiner_protocol_tests {
         ) -> Result<usize, &'static str> {
             self.queue.submit(
                 input,
-                || Err("combiner panicked"),
                 #[cfg(feature = "bench")]
                 |_| {},
                 #[cfg(feature = "bench")]
@@ -4846,31 +4903,28 @@ mod flat_combiner_protocol_tests {
             )
         }
 
-        fn run_combiner<'a, 'mvcc, 'mem, 'g, 'w>(
+        fn run_combiner<'a, 'mvcc>(
             &self,
             own_input: usize,
-            mut batch: CombinerBatch<'a, 'mvcc, 'mem, 'g, 'w, TestCombinerSpec>,
+            mut batch: CombinerBatch<'a, 'mvcc, TestCombinerSpec>,
             max_batch: usize,
             capacity_limit: Option<usize>,
             panic_on_waiter_idx: Option<usize>,
-        ) -> Result<usize, &'static str>
-        where
-            'w: 'g,
-        {
+        ) -> Result<usize, &'static str> {
             let own_res = Ok(own_input * 10 + self.seq.fetch_add(1, Ordering::Relaxed));
             let popped = batch.pop_waiters(max_batch.saturating_sub(1));
             for idx in 0..popped {
-                if let Some(limit) = capacity_limit
-                    && idx >= limit
-                {
+                if !batch.try_process_waiter(
+                    idx,
+                    TestWaiterHandler {
+                        seq: &self.seq,
+                        idx,
+                        capacity_limit,
+                        panic_on_waiter_idx,
+                    },
+                ) {
                     break;
                 }
-                if panic_on_waiter_idx == Some(idx) {
-                    panic!("injected protocol panic on waiter {idx}");
-                }
-                let val = batch.take_waiter_req(idx);
-                let res = Ok(val * 10 + self.seq.fetch_add(1, Ordering::Relaxed));
-                batch.complete_waiter(idx, res);
             }
             batch.finish();
             own_res
@@ -4921,7 +4975,7 @@ mod flat_combiner_protocol_tests {
             }
             let c = s.spawn(|| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let batch = combiner.queue.begin_batch(|| Err("combiner panicked"));
+                    let batch = combiner.queue.begin_batch();
                     combiner.run_combiner(0, batch, 8, None, Some(1))
                 }))
             });
@@ -4952,7 +5006,7 @@ mod flat_combiner_protocol_tests {
             }
             // Capacity limit = 1 extra waiter: w0 completes in first batch; w1 & w2 are
             // requeued at the front in FIFO order and w1 becomes the next combiner.
-            let batch = combiner.queue.begin_batch(|| Err("combiner panicked"));
+            let batch = combiner.queue.begin_batch();
             let c_res = combiner.run_combiner(0, batch, 8, Some(1), None).unwrap();
             let r0 = w0.join().unwrap().unwrap();
             let r1 = w1.join().unwrap().unwrap();
@@ -4974,7 +5028,6 @@ mod flat_combiner_protocol_tests {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     combiner.queue.submit(
                         1,
-                        || Err("combiner panicked"),
                         #[cfg(feature = "bench")]
                         |_| {},
                         #[cfg(feature = "bench")]
@@ -4989,11 +5042,94 @@ mod flat_combiner_protocol_tests {
                 thread::yield_now();
             }
             // Initial combiner finishes empty batch, handing `BECOME_COMBINER` to w0.
-            let batch = combiner.queue.begin_batch(|| Err("combiner panicked"));
+            let batch = combiner.queue.begin_batch();
             batch.finish();
             assert!(w0.join().unwrap().is_err());
         });
         assert!(!combiner.queue.is_combiner_running());
+    }
+
+    struct BorrowedTestSpec;
+
+    impl FlatCombinerSpec for BorrowedTestSpec {
+        type Req<'mvcc, 'mem, 'g, 'w>
+            = (&'mem str, &'g mut usize)
+        where
+            'w: 'g;
+        type Resp<'mvcc, 'mem> = Result<&'mem str, &'static str>;
+
+        fn panic_resp<'mvcc, 'mem>() -> Self::Resp<'mvcc, 'mem> {
+            Err("combiner panicked")
+        }
+    }
+
+    struct BorrowedWaiterHandler<'a>(&'a AtomicUsize);
+
+    impl<'mvcc> WaiterHandler<'mvcc, BorrowedTestSpec> for BorrowedWaiterHandler<'_> {
+        fn should_stop<'mem, 'g, 'w>(&self, _req: &(&'mem str, &'g mut usize)) -> bool
+        where
+            'w: 'g,
+        {
+            false
+        }
+
+        fn process<'mem, 'g, 'w>(
+            self,
+            (w_msg, w_counter): (&'mem str, &'g mut usize),
+        ) -> Result<&'mem str, &'static str>
+        where
+            'mem: 'mem,
+            'w: 'g,
+        {
+            *w_counter = self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(w_msg)
+        }
+    }
+
+    #[test]
+    fn flat_combiner_protocol_borrowed_non_static_requests_and_responses() {
+        let queue = Arc::new(FlatCombinerQueue::<BorrowedTestSpec>::default());
+        let seq = Arc::new(AtomicUsize::new(1));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        thread::scope(|s| {
+            for t in 0..4usize {
+                let queue = Arc::clone(&queue);
+                let seq = Arc::clone(&seq);
+                let barrier = Arc::clone(&barrier);
+                s.spawn(move || {
+                    barrier.wait();
+                    for i in 0..10usize {
+                        let local_msg = format!("thread-{t}-iter-{i}");
+                        let mut local_counter = 0usize;
+                        let ret =
+                            queue
+                                .submit(
+                                    (local_msg.as_str(), &mut local_counter),
+                                    #[cfg(feature = "bench")]
+                                    |_| {},
+                                    #[cfg(feature = "bench")]
+                                    |_| {},
+                                    |(msg, counter), mut batch| {
+                                        *counter = seq.fetch_add(1, Ordering::Relaxed);
+                                        let popped = batch.pop_waiters(7);
+                                        for idx in 0..popped {
+                                            assert!(batch.try_process_waiter(
+                                                idx,
+                                                BorrowedWaiterHandler(&seq),
+                                            ));
+                                        }
+                                        batch.finish();
+                                        Ok(msg)
+                                    },
+                                )
+                                .unwrap();
+                        assert_eq!(ret, local_msg.as_str());
+                        assert!(local_counter > 0);
+                    }
+                });
+            }
+        });
+        assert!(!queue.is_combiner_running());
     }
 }
 
