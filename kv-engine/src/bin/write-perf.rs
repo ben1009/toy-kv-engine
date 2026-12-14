@@ -1778,6 +1778,23 @@ struct WalPipelineRecord {
     #[cfg(feature = "bench")]
     #[serde(skip_serializing_if = "Option::is_none")]
     durability_cycle_trace: Option<WalV8DurabilityCycleTraceSummary>,
+    #[cfg(feature = "bench")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extent_pending_diagnostics: Option<WalV8ExtentPendingDiagnosticsRecord>,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+struct WalV8ExtentPendingDiagnosticsRecord {
+    entered_count: u64,
+    lock_contended_count: u64,
+    background_wait_count: u64,
+    wake_count: u64,
+    timer_fallback_count: u64,
+    pending_to_ready_samples: u64,
+    pending_to_ready_mean_ns: Option<f64>,
+    ready_to_retry_samples: u64,
+    ready_to_retry_mean_ns: Option<f64>,
 }
 
 #[cfg(feature = "bench")]
@@ -3751,6 +3768,28 @@ fn wal_pipeline_record(
         blocking_executor: None,
         worker_critical_path,
         durability_cycle_trace,
+        extent_pending_diagnostics: (profile.wal_v8_extent_pending_entered_count > 0
+            || profile.wal_v8_extent_pending_wake_count > 0
+            || profile.wal_v8_extent_pending_timer_fallback_count > 0)
+            .then(|| WalV8ExtentPendingDiagnosticsRecord {
+                entered_count: profile.wal_v8_extent_pending_entered_count,
+                lock_contended_count: profile.wal_v8_extent_pending_lock_contended_count,
+                background_wait_count: profile.wal_v8_extent_pending_background_wait_count,
+                wake_count: profile.wal_v8_extent_pending_wake_count,
+                timer_fallback_count: profile.wal_v8_extent_pending_timer_fallback_count,
+                pending_to_ready_samples: profile.wal_v8_extent_pending_to_ready_samples,
+                pending_to_ready_mean_ns: (profile.wal_v8_extent_pending_to_ready_samples > 0)
+                    .then_some(
+                        profile.wal_v8_extent_pending_to_ready_ns_total as f64
+                            / profile.wal_v8_extent_pending_to_ready_samples as f64,
+                    ),
+                ready_to_retry_samples: profile.wal_v8_extent_ready_to_retry_samples,
+                ready_to_retry_mean_ns: (profile.wal_v8_extent_ready_to_retry_samples > 0)
+                    .then_some(
+                        profile.wal_v8_extent_ready_to_retry_ns_total as f64
+                            / profile.wal_v8_extent_ready_to_retry_samples as f64,
+                    ),
+            }),
     }))
 }
 

@@ -123,6 +123,15 @@ pub struct WriteProfile {
     pub native_preparation_wait_ns: AtomicU64,
     /// Count of native preparation permit waits recorded.
     pub native_preparation_wait_count: AtomicU64,
+    pub wal_v8_extent_pending_entered_count: AtomicU64,
+    pub wal_v8_extent_pending_lock_contended_count: AtomicU64,
+    pub wal_v8_extent_pending_background_wait_count: AtomicU64,
+    pub wal_v8_extent_pending_wake_count: AtomicU64,
+    pub wal_v8_extent_pending_timer_fallback_count: AtomicU64,
+    pub wal_v8_extent_pending_to_ready_ns_total: AtomicU64,
+    pub wal_v8_extent_pending_to_ready_samples: AtomicU64,
+    pub wal_v8_extent_ready_to_retry_ns_total: AtomicU64,
+    pub wal_v8_extent_ready_to_retry_samples: AtomicU64,
     /// Count of `put_async` calls routed to blocking batch fallback.
     pub async_point_blocking_batch_count: AtomicU64,
     /// Count of `put_async` calls routed to blocking Point Put (`blocking_point`).
@@ -1648,6 +1657,15 @@ impl WriteProfile {
         self.batch_build_ns.store(0, o);
         self.native_preparation_wait_ns.store(0, o);
         self.native_preparation_wait_count.store(0, o);
+        self.wal_v8_extent_pending_entered_count.store(0, o);
+        self.wal_v8_extent_pending_lock_contended_count.store(0, o);
+        self.wal_v8_extent_pending_background_wait_count.store(0, o);
+        self.wal_v8_extent_pending_wake_count.store(0, o);
+        self.wal_v8_extent_pending_timer_fallback_count.store(0, o);
+        self.wal_v8_extent_pending_to_ready_ns_total.store(0, o);
+        self.wal_v8_extent_pending_to_ready_samples.store(0, o);
+        self.wal_v8_extent_ready_to_retry_ns_total.store(0, o);
+        self.wal_v8_extent_ready_to_retry_samples.store(0, o);
         self.async_point_blocking_batch_count.store(0, o);
         self.async_point_blocking_point_count.store(0, o);
         self.async_point_native_count.store(0, o);
@@ -1806,6 +1824,27 @@ impl WriteProfile {
             batch_build_ns: self.batch_build_ns.load(o),
             native_preparation_wait_ns: self.native_preparation_wait_ns.load(o),
             native_preparation_wait_count: self.native_preparation_wait_count.load(o),
+            wal_v8_extent_pending_entered_count: self.wal_v8_extent_pending_entered_count.load(o),
+            wal_v8_extent_pending_lock_contended_count: self
+                .wal_v8_extent_pending_lock_contended_count
+                .load(o),
+            wal_v8_extent_pending_background_wait_count: self
+                .wal_v8_extent_pending_background_wait_count
+                .load(o),
+            wal_v8_extent_pending_wake_count: self.wal_v8_extent_pending_wake_count.load(o),
+            wal_v8_extent_pending_timer_fallback_count: self
+                .wal_v8_extent_pending_timer_fallback_count
+                .load(o),
+            wal_v8_extent_pending_to_ready_ns_total: self
+                .wal_v8_extent_pending_to_ready_ns_total
+                .load(o),
+            wal_v8_extent_pending_to_ready_samples: self
+                .wal_v8_extent_pending_to_ready_samples
+                .load(o),
+            wal_v8_extent_ready_to_retry_ns_total: self
+                .wal_v8_extent_ready_to_retry_ns_total
+                .load(o),
+            wal_v8_extent_ready_to_retry_samples: self.wal_v8_extent_ready_to_retry_samples.load(o),
             async_point_blocking_batch_count: self.async_point_blocking_batch_count.load(o),
             async_point_blocking_point_count: self.async_point_blocking_point_count.load(o),
             async_point_native_count: self.async_point_native_count.load(o),
@@ -2562,6 +2601,47 @@ impl WriteProfile {
     }
 
     #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_extent_pending_entered(&self, lock_contended: bool) {
+        let o = std::sync::atomic::Ordering::Relaxed;
+        self.wal_v8_extent_pending_entered_count.fetch_add(1, o);
+        if lock_contended {
+            self.wal_v8_extent_pending_lock_contended_count
+                .fetch_add(1, o);
+        } else {
+            self.wal_v8_extent_pending_background_wait_count
+                .fetch_add(1, o);
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_extent_pending_wake(&self) {
+        self.wal_v8_extent_pending_wake_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_extent_pending_timer_fallback(&self) {
+        self.wal_v8_extent_pending_timer_fallback_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_extent_pending_to_ready_ns(&self, nanos: u64) {
+        let o = std::sync::atomic::Ordering::Relaxed;
+        self.wal_v8_extent_pending_to_ready_ns_total
+            .fetch_add(nanos, o);
+        self.wal_v8_extent_pending_to_ready_samples.fetch_add(1, o);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_extent_ready_to_retry_ns(&self, nanos: u64) {
+        let o = std::sync::atomic::Ordering::Relaxed;
+        self.wal_v8_extent_ready_to_retry_ns_total
+            .fetch_add(nanos, o);
+        self.wal_v8_extent_ready_to_retry_samples.fetch_add(1, o);
+    }
+
+    #[cfg(feature = "bench")]
     pub(crate) fn record_async_point_blocking_batch(&self) {
         self.async_point_blocking_batch_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3274,6 +3354,15 @@ pub struct WriteProfileSnapshot {
     pub batch_build_ns: u64,
     pub native_preparation_wait_ns: u64,
     pub native_preparation_wait_count: u64,
+    pub wal_v8_extent_pending_entered_count: u64,
+    pub wal_v8_extent_pending_lock_contended_count: u64,
+    pub wal_v8_extent_pending_background_wait_count: u64,
+    pub wal_v8_extent_pending_wake_count: u64,
+    pub wal_v8_extent_pending_timer_fallback_count: u64,
+    pub wal_v8_extent_pending_to_ready_ns_total: u64,
+    pub wal_v8_extent_pending_to_ready_samples: u64,
+    pub wal_v8_extent_ready_to_retry_ns_total: u64,
+    pub wal_v8_extent_ready_to_retry_samples: u64,
     pub async_point_blocking_batch_count: u64,
     pub async_point_blocking_point_count: u64,
     pub async_point_native_count: u64,
@@ -3381,6 +3470,33 @@ impl WriteProfileSnapshot {
             native_preparation_wait_count: self
                 .native_preparation_wait_count
                 .saturating_sub(before.native_preparation_wait_count),
+            wal_v8_extent_pending_entered_count: self
+                .wal_v8_extent_pending_entered_count
+                .saturating_sub(before.wal_v8_extent_pending_entered_count),
+            wal_v8_extent_pending_lock_contended_count: self
+                .wal_v8_extent_pending_lock_contended_count
+                .saturating_sub(before.wal_v8_extent_pending_lock_contended_count),
+            wal_v8_extent_pending_background_wait_count: self
+                .wal_v8_extent_pending_background_wait_count
+                .saturating_sub(before.wal_v8_extent_pending_background_wait_count),
+            wal_v8_extent_pending_wake_count: self
+                .wal_v8_extent_pending_wake_count
+                .saturating_sub(before.wal_v8_extent_pending_wake_count),
+            wal_v8_extent_pending_timer_fallback_count: self
+                .wal_v8_extent_pending_timer_fallback_count
+                .saturating_sub(before.wal_v8_extent_pending_timer_fallback_count),
+            wal_v8_extent_pending_to_ready_ns_total: self
+                .wal_v8_extent_pending_to_ready_ns_total
+                .saturating_sub(before.wal_v8_extent_pending_to_ready_ns_total),
+            wal_v8_extent_pending_to_ready_samples: self
+                .wal_v8_extent_pending_to_ready_samples
+                .saturating_sub(before.wal_v8_extent_pending_to_ready_samples),
+            wal_v8_extent_ready_to_retry_ns_total: self
+                .wal_v8_extent_ready_to_retry_ns_total
+                .saturating_sub(before.wal_v8_extent_ready_to_retry_ns_total),
+            wal_v8_extent_ready_to_retry_samples: self
+                .wal_v8_extent_ready_to_retry_samples
+                .saturating_sub(before.wal_v8_extent_ready_to_retry_samples),
             async_point_blocking_batch_count: self
                 .async_point_blocking_batch_count
                 .saturating_sub(before.async_point_blocking_batch_count),
