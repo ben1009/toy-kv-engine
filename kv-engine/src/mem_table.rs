@@ -1009,6 +1009,10 @@ pub struct WalCpuAttributionObservation {
     pub wal_version: u8,
     pub commit_ts: Option<u64>,
     pub ticket: Option<u64>,
+    /// True when a batch-admission combiner executed sequencer-locked admission on
+    /// behalf of this waiter thread; sequencer hold and admission substage timings
+    /// are then unmeasured on this producer thread rather than zero-cost.
+    pub admitted_by_combiner_delegate: bool,
     pub entry_count: u64,
     pub input_build_wall_ns: u64,
     pub input_build_cpu_ns: u64,

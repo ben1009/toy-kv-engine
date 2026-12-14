@@ -90,15 +90,37 @@ struct FlatCombinerQueueState {
     waiters: VecDeque<FlatCombinerNodePtr>,
 }
 
+#[derive(Default)]
+struct FlatCombinerMutex<T> {
+    #[cfg(not(miri))]
+    inner: Mutex<T>,
+    #[cfg(miri)]
+    inner: std::sync::Mutex<T>,
+}
+
+impl<T> FlatCombinerMutex<T> {
+    #[cfg(not(miri))]
+    fn lock(&self) -> parking_lot::MutexGuard<'_, T> {
+        self.inner.lock()
+    }
+
+    #[cfg(miri)]
+    fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 struct FlatCombinerQueue<S: FlatCombinerSpec> {
-    inner: Mutex<FlatCombinerQueueState>,
+    inner: FlatCombinerMutex<FlatCombinerQueueState>,
     _spec: std::marker::PhantomData<S>,
 }
 
 impl<S: FlatCombinerSpec> Default for FlatCombinerQueue<S> {
     fn default() -> Self {
         Self {
-            inner: Mutex::new(FlatCombinerQueueState::default()),
+            inner: FlatCombinerMutex::default(),
             _spec: std::marker::PhantomData,
         }
     }
@@ -183,6 +205,15 @@ impl<'a, 'mvcc, S: FlatCombinerSpec> CombinerBatch<'a, 'mvcc, S> {
     /// any other writer. Returns `false` (leaving the slot `Pending` for front-requeue)
     /// if `handler.should_stop` returns `true`.
     fn try_process_waiter<H: WaiterHandler<'mvcc, S>>(&mut self, idx: usize, handler: H) -> bool {
+        assert_eq!(
+            idx, self.processed_len,
+            "try_process_waiter must be called sequentially"
+        );
+        assert!(
+            idx < self.popped_len,
+            "waiter index {idx} out of bounds for popped_len {}",
+            self.popped_len
+        );
         let ptr = match self.slots[idx] {
             PoppedSlotState::Pending(ptr) => ptr,
             _ => unreachable!("slot {idx} must be Pending"),
@@ -316,6 +347,8 @@ impl<S: FlatCombinerSpec> FlatCombinerQueue<S> {
 
     /// # Safety
     ///
+    /// - The caller must exclusively hold the `combiner_running` token; at most one `CombinerBatch`
+    ///   may exist at a time for this queue.
     /// - All concurrent callers sharing this `FlatCombinerQueue<S>` must use the same `'mvcc` owner
     ///   (the owner of `self`), and every parked waiter's `'mvcc` borrow must remain valid at least
     ///   until its `BATCH_NODE_DONE` or `BATCH_NODE_BECOME_COMBINER` transition completes.
@@ -2538,6 +2571,14 @@ impl LsmMvccInner {
             frame_job,
             _unwind_guard,
         } = admitted;
+        #[cfg(feature = "bench")]
+        if let Some(sample) = cpu_attribution.as_mut() {
+            if sample.observation.commit_ts.is_none() {
+                sample.observation.admitted_by_combiner_delegate = true;
+            }
+            sample.observation.commit_ts = Some(commit_ts);
+            sample.observation.ticket = ticket;
+        }
         #[cfg(test)]
         {
             let hook = self.v8_point_stage3_hook.lock().clone();
@@ -5680,5 +5721,82 @@ mod rfc039_m3a_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rfc039_m3a_batch_admission_isolates_single_request_error_within_same_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(engine) = open_v8_native_async_engine(dir.path(), true) else {
+            return;
+        };
+        let mvcc = engine.inner.mvcc.as_ref().expect("mvcc enabled");
+        mvcc.set_v8_batch_admission_max_for_test(8);
+
+        let write_guard = mvcc.write_lock.lock();
+        std::thread::scope(|s| {
+            let combiner_handle = {
+                let engine = Arc::clone(&engine);
+                s.spawn(move || engine.put(b"iso-c", b"v-c"))
+            };
+            while !mvcc.batch_admission_queue.is_combiner_running() {
+                std::thread::yield_now();
+            }
+
+            let mut waiter_handles = Vec::new();
+            for i in 0..3 {
+                let engine = Arc::clone(&engine);
+                waiter_handles.push(s.spawn(move || {
+                    let key = format!("iso-w-{i}");
+                    engine.put(key.as_bytes(), b"v-w")
+                }));
+                while mvcc.batch_admission_queue.waiter_len() <= i {
+                    std::thread::yield_now();
+                }
+            }
+
+            // Fail only waiter idx == 1 inside the same 4-request batch via `commit_gate`
+            // (without calling `stop_commit_admission`, which drains `in_flight == 0`).
+            {
+                let mvcc_hook = Arc::clone(mvcc);
+                *mvcc.batch_admission_waiter_hook_for_test.lock() = Some(Arc::new(move |idx| {
+                    if idx == 1 {
+                        mvcc_hook
+                            .commit_gate
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    } else if idx == 2 {
+                        mvcc_hook
+                            .commit_gate
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }));
+            }
+            drop(write_guard);
+
+            combiner_handle.join().unwrap().unwrap();
+            let results: Vec<_> = waiter_handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect();
+            assert!(results[0].is_ok());
+            assert!(results[1].is_err());
+            assert!(results[2].is_ok());
+        });
+
+        *mvcc.batch_admission_waiter_hook_for_test.lock() = None;
+        mvcc.resume_commit_admission();
+        assert!(!mvcc.batch_admission_queue.is_combiner_running());
+        assert_eq!(engine.get(b"iso-c").unwrap().unwrap().as_ref(), b"v-c");
+        assert_eq!(engine.get(b"iso-w-0").unwrap().unwrap().as_ref(), b"v-w");
+        assert!(engine.get(b"iso-w-1").unwrap().is_none());
+        assert_eq!(engine.get(b"iso-w-2").unwrap().unwrap().as_ref(), b"v-w");
+
+        engine.close().unwrap();
+        let Some(reopened) = open_v8_native_async_engine(dir.path(), false) else {
+            return;
+        };
+        assert_eq!(reopened.get(b"iso-c").unwrap().unwrap().as_ref(), b"v-c");
+        assert_eq!(reopened.get(b"iso-w-0").unwrap().unwrap().as_ref(), b"v-w");
+        assert!(reopened.get(b"iso-w-1").unwrap().is_none());
+        assert_eq!(reopened.get(b"iso-w-2").unwrap().unwrap().as_ref(), b"v-w");
     }
 }
