@@ -48597,4 +48597,65 @@ mod tests {
         assert_eq!(reopened.get(b"k").unwrap(), Some(Bytes::from_static(b"v")));
         reopened.close().unwrap();
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rfc035_u5a_native_async_pitr_rotation_and_reopen() -> anyhow::Result<()> {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::with_v8_worker_durability_for_test;
+
+        let dir = tempdir()?;
+        let db_dir = dir.path().join("db");
+        let repo_dir = dir.path().join("repository");
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        let engine = match with_v8_worker_durability_for_test(|| {
+            match KvEngine::open_with_wal_io_mode(&db_dir, options.clone(), WalIoMode::Parallel) {
+                Ok(engine) => Ok(Some(engine)),
+                Err(error) if is_io_uring_unavailable_error(&error) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })? {
+            Some(engine) => engine,
+            None => return Ok(()),
+        };
+
+        engine.enable_pitr(PitrOptions {
+            repository: repo_dir.clone(),
+            config: PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 1 << 20,
+                max_unarchived_bytes: 2 << 20,
+                max_source_spool_bytes: 8 << 20,
+            },
+            runtime: PitrRuntimeOptions::default(),
+        })?;
+
+        engine.put(b"u5a-k1", b"v1")?;
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        engine.put(b"u5a-k2", b"v2")?;
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        engine.put(b"u5a-k3", b"v3")?;
+        engine.close()?;
+        drop(engine);
+
+        let reopened = KvEngine::open(&db_dir, options)?;
+        reopened.resume_pitr(repo_dir)?;
+        assert_eq!(reopened.get(b"u5a-k1")?.as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(reopened.get(b"u5a-k2")?.as_deref(), Some(b"v2".as_slice()));
+        assert_eq!(reopened.get(b"u5a-k3")?.as_deref(), Some(b"v3".as_slice()));
+        reopened.close()?;
+        Ok(())
+    }
 }
