@@ -44367,7 +44367,10 @@ mod tests {
             worker_file,
             WalV8RequestedConfig::native_async(),
             None,
-            None,
+            Some((
+                super::WalV8ExtentPreparationStrategy::PointOnlyLookahead,
+                16 * 1024,
+            )),
         ) {
             Ok(writer) => writer,
             Err(error)
