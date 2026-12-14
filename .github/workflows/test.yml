@@ -45,10 +45,10 @@ jobs:
         env:
           TOYKV_COMPACTION_SETSUM: "1"
         run: cargo test --locked --package kv-engine --all-features --lib tests::compaction::test_task1_full_compaction -- --exact
-      - name: non-bench Release RFC 035 U5a tests
+      - name: non-bench Release RFC 035 U5a / U6c tests
         env:
           TOYKV_REQUIRE_IO_URING: "1"
-        run: cargo nextest run --locked --package kv-engine --no-default-features --release --lib -E 'test(rfc035_u5a)'
+        run: cargo nextest run --locked --package kv-engine --no-default-features --release --lib -E 'test(rfc035_u5a) | test(rfc035_u6c)'
 
   integration:
     runs-on: ubuntu-latest

@@ -219,6 +219,12 @@ pub struct WriteProfile {
     /// Cumulative maximum synchronous extent preparation duration since the last
     /// `WriteProfile::reset()`.
     pub wal_v8_sync_extent_prepare_max_ns: AtomicU64,
+    pub wal_v8_credit_transfer_wait_calls: AtomicU64,
+    pub wal_v8_credit_transfer_wait_yields: AtomicU64,
+    pub wal_v8_credit_transfer_wait_ns: AtomicU64,
+    pub wal_v8_detached_slack_wait_calls: AtomicU64,
+    pub wal_v8_detached_slack_wait_yields: AtomicU64,
+    pub wal_v8_detached_slack_wait_ns: AtomicU64,
     #[cfg(feature = "bench")]
     wal_v8_extent_bg_pending_to_ready_ns_vec: BoundedAtomicSampleBuffer,
     #[cfg(feature = "bench")]
@@ -1765,6 +1771,12 @@ impl WriteProfile {
         self.wal_v8_sync_extent_prepare_count.store(0, o);
         self.wal_v8_sync_extent_prepare_ns.store(0, o);
         self.wal_v8_sync_extent_prepare_max_ns.store(0, o);
+        self.wal_v8_credit_transfer_wait_calls.store(0, o);
+        self.wal_v8_credit_transfer_wait_yields.store(0, o);
+        self.wal_v8_credit_transfer_wait_ns.store(0, o);
+        self.wal_v8_detached_slack_wait_calls.store(0, o);
+        self.wal_v8_detached_slack_wait_yields.store(0, o);
+        self.wal_v8_detached_slack_wait_ns.store(0, o);
         #[cfg(feature = "bench")]
         {
             self.wal_v8_extent_bg_pending_to_ready_ns_vec.reset();
@@ -1962,6 +1974,12 @@ impl WriteProfile {
             wal_v8_sync_extent_prepare_count: self.wal_v8_sync_extent_prepare_count.load(o),
             wal_v8_sync_extent_prepare_ns: self.wal_v8_sync_extent_prepare_ns.load(o),
             wal_v8_sync_extent_prepare_max_ns: self.wal_v8_sync_extent_prepare_max_ns.load(o),
+            wal_v8_credit_transfer_wait_calls: self.wal_v8_credit_transfer_wait_calls.load(o),
+            wal_v8_credit_transfer_wait_yields: self.wal_v8_credit_transfer_wait_yields.load(o),
+            wal_v8_credit_transfer_wait_ns: self.wal_v8_credit_transfer_wait_ns.load(o),
+            wal_v8_detached_slack_wait_calls: self.wal_v8_detached_slack_wait_calls.load(o),
+            wal_v8_detached_slack_wait_yields: self.wal_v8_detached_slack_wait_yields.load(o),
+            wal_v8_detached_slack_wait_ns: self.wal_v8_detached_slack_wait_ns.load(o),
             async_point_blocking_batch_count: self.async_point_blocking_batch_count.load(o),
             async_point_blocking_point_count: self.async_point_blocking_point_count.load(o),
             async_point_native_count: self.async_point_native_count.load(o),
@@ -2785,6 +2803,22 @@ impl WriteProfile {
     }
 
     #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_credit_transfer_wait(&self, yields: u64, nanos: u64) {
+        let o = std::sync::atomic::Ordering::Relaxed;
+        self.wal_v8_credit_transfer_wait_calls.fetch_add(1, o);
+        self.wal_v8_credit_transfer_wait_yields.fetch_add(yields, o);
+        self.wal_v8_credit_transfer_wait_ns.fetch_add(nanos, o);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_detached_slack_wait(&self, yields: u64, nanos: u64) {
+        let o = std::sync::atomic::Ordering::Relaxed;
+        self.wal_v8_detached_slack_wait_calls.fetch_add(1, o);
+        self.wal_v8_detached_slack_wait_yields.fetch_add(yields, o);
+        self.wal_v8_detached_slack_wait_ns.fetch_add(nanos, o);
+    }
+
+    #[cfg(feature = "bench")]
     pub fn wal_v8_extent_bg_pending_to_ready_samples(&self) -> Vec<u64> {
         self.wal_v8_extent_bg_pending_to_ready_ns_vec.samples()
     }
@@ -3544,6 +3578,12 @@ pub struct WriteProfileSnapshot {
     /// Cumulative maximum synchronous extent preparation duration since the last
     /// `WriteProfile::reset()`.
     pub wal_v8_sync_extent_prepare_max_ns: u64,
+    pub wal_v8_credit_transfer_wait_calls: u64,
+    pub wal_v8_credit_transfer_wait_yields: u64,
+    pub wal_v8_credit_transfer_wait_ns: u64,
+    pub wal_v8_detached_slack_wait_calls: u64,
+    pub wal_v8_detached_slack_wait_yields: u64,
+    pub wal_v8_detached_slack_wait_ns: u64,
     pub async_point_blocking_batch_count: u64,
     pub async_point_blocking_point_count: u64,
     pub async_point_native_count: u64,
@@ -3700,6 +3740,24 @@ impl WriteProfileSnapshot {
             } else {
                 self.wal_v8_sync_extent_prepare_max_ns
             },
+            wal_v8_credit_transfer_wait_calls: self
+                .wal_v8_credit_transfer_wait_calls
+                .saturating_sub(before.wal_v8_credit_transfer_wait_calls),
+            wal_v8_credit_transfer_wait_yields: self
+                .wal_v8_credit_transfer_wait_yields
+                .saturating_sub(before.wal_v8_credit_transfer_wait_yields),
+            wal_v8_credit_transfer_wait_ns: self
+                .wal_v8_credit_transfer_wait_ns
+                .saturating_sub(before.wal_v8_credit_transfer_wait_ns),
+            wal_v8_detached_slack_wait_calls: self
+                .wal_v8_detached_slack_wait_calls
+                .saturating_sub(before.wal_v8_detached_slack_wait_calls),
+            wal_v8_detached_slack_wait_yields: self
+                .wal_v8_detached_slack_wait_yields
+                .saturating_sub(before.wal_v8_detached_slack_wait_yields),
+            wal_v8_detached_slack_wait_ns: self
+                .wal_v8_detached_slack_wait_ns
+                .saturating_sub(before.wal_v8_detached_slack_wait_ns),
             async_point_blocking_batch_count: self
                 .async_point_blocking_batch_count
                 .saturating_sub(before.async_point_blocking_batch_count),
