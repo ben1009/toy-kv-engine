@@ -4,12 +4,12 @@ This report records the 64-run GCP evaluation of **M2b** (`batch16` `trace-cmd` 
 
 ## Executive Summary
 
-- **M2b directly proves the `batch16` `RWF_DSYNC` bottleneck (`5.07×` `jbd2_start_commit` and `5.04×` `WSM`)**:
+- **M2b shows strong correlation between the `batch16` `RWF_DSYNC` regression and JBD2/WSM amplification (`5.07×` `jbd2_start_commit`, `5.04×` `WSM`)**:
   - Under `batch16` (`320,000` ops / `20,000` batches), `RWF_DSYNC` (`C`) eliminates **93.1%** of `io-wq` worker events (`2,769 -> 190`) and **92.6%** of `ext4_sync_file_enter` (`1,413 -> 104`) compared to `io_uring` `fsync` (`B`), and `worker_fsync_sqe_count` drops from `1,310` to `0`.
   - However, `C` increases `jbd2_start_commit` from `1,385` to **7,023** (**+407.1%**, `5.07×` `B`) and metadata-sync block writes (`rwbs=WSM`) from `2,809` to **14,161** (**+404.1%**, `5.04×` `B`). Arm `D` (`rwf_dsync` + `ticket_prefix`) shows the same pattern (`jbd2_start_commit = 6,770`, `WSM = 13,648`).
-- **M2c isolates `point32` regression to `Ready Order`, not `RWF_DSYNC`**:
+- **M2c attributes the `point32` throughput regression to `Ready Order`, while tail-latency regressions remain**:
   - On `point32` (`writers=32`), **`D` (`rwf_dsync` + `ticket_prefix`) beats `C` (`rwf_dsync` + `any_ready_ticket`) across all 4 metrics in 5/5 reps**: **+5.04%** throughput (`[+3.63%, +7.25%]`), **-2.40%** CPU/op, **-3.62%** `P99`, and **-12.14%** `P99.9`.
-  - `D vs A` (`rwf_dsync` + `ticket_prefix` vs `io_uring` + `ticket_prefix`) is **+0.26%** throughput (`[-0.80%, +0.87%]`, 3/5) and **-0.49%** CPU/op (5/5), proving that the `-4.55%` `point32` `C vs A` regression is caused by `any_ready_ticket`, not `RWF_DSYNC`.
+  - `D vs A` (`rwf_dsync` + `ticket_prefix` vs `io_uring` + `ticket_prefix`) is **+0.26%** throughput (`[-0.80%, +0.87%]`, 3/5) and **-0.49%** CPU/op (5/5), attributing the `-4.55%` `point32` throughput regression in `C vs A` to `any_ready_ticket` rather than `RWF_DSYNC`; however, `RWF_DSYNC` still exhibits tail-latency regression on `point32` (`D vs A`: `P99 +8.04%`, `P99.9 +16.66%`) and `point8` (`D vs A`: `P99 +15.41%`, `P99.9 +86.85%`), so `RWF_DSYNC` is not ready for default promotion.
 - **On `point8` (`writers=8`), `RWF_DSYNC` improves both throughput and CPU**:
   - `C vs B`: **+8.85%** throughput (`5/5` wins), **-4.77%** CPU/op (`5/5` wins).
   - `D vs A`: **+6.13%** throughput (`5/5` wins), **-4.91%** CPU/op (`5/5` wins).
@@ -86,8 +86,13 @@ Values are paired per-rep percentage deltas: `median [min, max] (wins/5)`. Highe
 
 ### Caveats & Next Steps
 
-- **Diagnostics are overhead-bearing**: `m2b` runs execute under `trace-cmd` recording and are not unprofiled throughput baselines.
-- **Next (M2d + M4)**: Now that M2b confirms `batch16` `RWF_DSYNC` triggers **5.07×** `jbd2_start_commit` and **5.04×** `WSM` writes, the next optimization step is **contiguous DATA SQE coalescing** (e.g., `writev` + `RWF_DSYNC` across concurrent `WriteGroup`s) to reduce per-DATA durability amplification, followed by segment pre-initialization evaluation.
+- **Kernel trace capture boundaries & completeness limits**:
+  - Each arm has only a single `trace-cmd` run (`n = 1`), and `trace-cmd` runs are overhead-bearing diagnostics rather than unprofiled throughput baselines.
+  - In [`traces.csv`](traces.csv), `block_rq_issue` and `block_rq_complete` counts differ by 10.3%–15.2% (`A`: `18,567` vs `16,506`; `B`: `22,755` vs `19,298`; `C`: `33,743` vs `28,670`; `D`: `29,391` vs `26,350`), indicating capture-window boundaries, request coalescing/splitting, or incomplete event pairing; trace counts should be interpreted as strong directional evidence rather than a complete accounting of all physical device flushes.
+- **Next Steps**:
+  1. **M4a (`SlidingInitialize` vs `Fallocate` on `batch16`)**: Evaluate existing `SlidingInitialize` against `Fallocate` across `Fsync` and `RWF_DSYNC` (4-arm `E/F/G/H` study, 20 runs + kernel trace) to test whether eliminating extent conversion recovers `batch16` `RWF_DSYNC` performance, accounting for full initialization CPU, write amplification, and SSD bandwidth.
+  2. **M4b (Sustained & rotation cost)**: Measure steady-state sustained writes and segment rotation overhead with initialization active.
+  3. **M2d (Conditional cross-`WriteGroup` coalescing)**: Only if `batch16` still regresses after M4a/M4b, evaluate contiguous DATA SQE coalescing (`writev` + `RWF_DSYNC`).
 
 ## Provenance
 
