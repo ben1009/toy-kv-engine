@@ -1910,6 +1910,7 @@ impl WalV8RequestedConfig {
             worker_coalesce_mode: WalV8WorkerCoalesceMode::Short,
             worker_coordinator_retry_us: NATIVE_ASYNC_COORDINATOR_RETRY_US,
             worker_coordinator_retry_mode: WalV8WorkerCoordinatorRetryMode::EventDriven,
+            worker_extent_pending_retry_mode: WalV8WorkerExtentPendingRetryMode::EventDriven,
             worker_durability_state_mode: WalV8WorkerDurabilityStateMode::WorkerLocal,
             ..Self::candidate()
         }
@@ -2051,6 +2052,7 @@ impl WalV8RequestedConfig {
             worker_coalesce_mode,
             worker_coordinator_retry_us,
             worker_coordinator_retry_mode,
+            worker_extent_pending_retry_mode,
             worker_durability_state_mode,
         ) = resolve_durability_settings_from_values(
             &base,
@@ -2059,11 +2061,6 @@ impl WalV8RequestedConfig {
             #[cfg(feature = "bench")]
             std::env::var_os("TOYKV_BENCH_V8_SEGMENT_DURABILITY_DRIVER").as_deref(),
         )?;
-        #[cfg(feature = "bench")]
-        let worker_extent_pending_retry_mode =
-            WalV8WorkerExtentPendingRetryMode::from_environment()?;
-        #[cfg(not(feature = "bench"))]
-        let worker_extent_pending_retry_mode = WalV8WorkerExtentPendingRetryMode::Timer;
         #[cfg(feature = "bench")]
         let worker_fsync_mode = WalV8WorkerFsyncMode::from_environment()?;
         #[cfg(feature = "bench")]
@@ -2159,6 +2156,7 @@ fn resolve_durability_settings_from_values(
     WalV8WorkerCoalesceMode,
     u64,
     WalV8WorkerCoordinatorRetryMode,
+    WalV8WorkerExtentPendingRetryMode,
     WalV8WorkerDurabilityStateMode,
 )> {
     let explicit_durability_mode = WalV8DurabilityMode::from_value(durability_mode_value)?;
@@ -2233,6 +2231,21 @@ fn resolve_durability_settings_from_values(
         base.worker_coordinator_retry_mode
     };
     #[cfg(feature = "bench")]
+    let worker_extent_pending_retry_mode =
+        if std::env::var_os(WAL_V8_WORKER_EXTENT_PENDING_RETRY_MODE_ENV).is_some() {
+            WalV8WorkerExtentPendingRetryMode::from_environment()?
+        } else if native_async_production_defaults {
+            WalV8WorkerExtentPendingRetryMode::EventDriven
+        } else {
+            base.worker_extent_pending_retry_mode
+        };
+    #[cfg(not(feature = "bench"))]
+    let worker_extent_pending_retry_mode = if native_async_production_defaults {
+        WalV8WorkerExtentPendingRetryMode::EventDriven
+    } else {
+        base.worker_extent_pending_retry_mode
+    };
+    #[cfg(feature = "bench")]
     let worker_durability_state_mode =
         if std::env::var_os(WAL_V8_WORKER_DURABILITY_STATE_MODE_ENV).is_some() {
             WalV8WorkerDurabilityStateMode::from_environment()?
@@ -2254,6 +2267,7 @@ fn resolve_durability_settings_from_values(
         worker_coalesce_mode,
         worker_coordinator_retry_us,
         worker_coordinator_retry_mode,
+        worker_extent_pending_retry_mode,
         worker_durability_state_mode,
     ))
 }
@@ -4568,6 +4582,10 @@ impl WalV8ExtentPreallocator {
         drop(local_guard);
 
         let mut waited_for_detached = false;
+        #[cfg(feature = "bench")]
+        let mut wait_started: Option<Instant> = None;
+        #[cfg(feature = "bench")]
+        let mut wait_yields = 0u64;
         while self
             .in_flight_detached_slack_releases
             .load(std::sync::atomic::Ordering::Acquire)
@@ -4575,12 +4593,27 @@ impl WalV8ExtentPreallocator {
         {
             if !waited_for_detached {
                 waited_for_detached = true;
+                #[cfg(feature = "bench")]
+                {
+                    wait_started = Some(Instant::now());
+                }
                 #[cfg(test)]
                 if let Some(hook) = self.before_wait_detached_release_hook.lock().take() {
                     hook();
                 }
             }
+            #[cfg(feature = "bench")]
+            {
+                wait_yields = wait_yields.saturating_add(1);
+            }
             thread::yield_now();
+        }
+        #[cfg(feature = "bench")]
+        if let Some(started) = wait_started
+            && let Some(profile) = self.extent_pending_wake.profile.load().as_ref()
+        {
+            let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            profile.record_wal_v8_detached_slack_wait(wait_yields, elapsed_ns);
         }
 
         Ok(flushed_any || waited_for_detached)
@@ -4884,17 +4917,26 @@ impl WalV8ExtentLookaheadWorker {
                     }
 
                     let initialization_started = Instant::now();
-                    initialize_v8_extent_chunk(&state, initialized_start, initialized_end, || {
-                        zeros.zero_range(0, chunk_len);
-                        data_file
-                            .write_all_at(zeros.initialized_slice(0, chunk_len), initialized_start)
-                            .with_context(|| {
-                                format!("initialize V8 WAL extent at offset {initialized_start}")
-                            })
-                    })?;
-
                     #[allow(unused_mut)]
-                    let mut state_guard = state.lock();
+                    let mut state_guard = initialize_v8_extent_chunk(
+                        &state,
+                        initialized_start,
+                        initialized_end,
+                        || {
+                            zeros.zero_range(0, chunk_len);
+                            data_file
+                                .write_all_at(
+                                    zeros.initialized_slice(0, chunk_len),
+                                    initialized_start,
+                                )
+                                .with_context(|| {
+                                    format!(
+                                        "initialize V8 WAL extent at offset {initialized_start}"
+                                    )
+                                })
+                        },
+                    )?;
+
                     let new_prepared_end = state_guard.prepared_end;
                     prepared_end_atomic
                         .store(new_prepared_end, std::sync::atomic::Ordering::Release);
@@ -4944,12 +4986,12 @@ impl WalV8ExtentLookaheadWorker {
     }
 }
 
-fn initialize_v8_extent_chunk(
-    state: &ExtentStateLock,
+fn initialize_v8_extent_chunk<'a>(
+    state: &'a ExtentStateLock,
     initialized_start: u64,
     initialized_end: u64,
     write_chunk: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> Result<ExtentStateGuard<'a>> {
     ensure!(
         initialized_end > initialized_start,
         "V8 extent initialization chunk is empty"
@@ -4967,7 +5009,7 @@ fn initialize_v8_extent_chunk(
     );
     state.prepared_end = initialized_end;
 
-    Ok(())
+    Ok(state)
 }
 
 fn round_up_extent_charge(bytes: u64, unit: u64) -> Result<u64> {
@@ -9037,12 +9079,30 @@ impl WalV8ParallelIo {
     }
 
     fn drain_pending_credit_transfers_and_flush_slack(&self) -> Result<()> {
+        #[cfg(feature = "bench")]
+        let mut wait_started: Option<Instant> = None;
+        #[cfg(feature = "bench")]
+        let mut wait_yields = 0u64;
         while self
             .in_flight_credit_transfers
             .load(std::sync::atomic::Ordering::Acquire)
             > 0
         {
+            #[cfg(feature = "bench")]
+            {
+                if wait_started.is_none() {
+                    wait_started = Some(Instant::now());
+                }
+                wait_yields = wait_yields.saturating_add(1);
+            }
             thread::yield_now();
+        }
+        #[cfg(feature = "bench")]
+        if let Some(started) = wait_started
+            && let Some(profile) = self.profile.load().as_ref()
+        {
+            let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            profile.record_wal_v8_credit_transfer_wait(wait_yields, elapsed_ns);
         }
         if let Some(preallocator) = &self.extent_preallocator {
             preallocator.flush_pending_slack_releases()?;
@@ -16320,6 +16380,11 @@ impl WalV8ParallelWriter {
     }
 
     #[cfg(test)]
+    pub(crate) fn extent_pending_retry_mode_for_test(&self) -> WalV8WorkerExtentPendingRetryMode {
+        self.effective_config.worker_extent_pending_retry_mode
+    }
+
+    #[cfg(test)]
     pub(crate) fn adaptive_parallel_generation_for_test(&self) -> Option<u64> {
         self.io.data_backend.adaptive_parallel_generation_for_test()
     }
@@ -19084,13 +19149,31 @@ impl WalV8ParallelWriter {
     }
 
     pub(crate) fn quiesce_extent_preparation(&self) {
+        #[cfg(feature = "bench")]
+        let mut wait_started: Option<Instant> = None;
+        #[cfg(feature = "bench")]
+        let mut wait_yields = 0u64;
         while self
             .io
             .in_flight_credit_transfers
             .load(std::sync::atomic::Ordering::Acquire)
             > 0
         {
+            #[cfg(feature = "bench")]
+            {
+                if wait_started.is_none() {
+                    wait_started = Some(Instant::now());
+                }
+                wait_yields = wait_yields.saturating_add(1);
+            }
             thread::yield_now();
+        }
+        #[cfg(feature = "bench")]
+        if let Some(started) = wait_started
+            && let Some(profile) = self.io.profile.load().as_ref()
+        {
+            let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            profile.record_wal_v8_credit_transfer_wait(wait_yields, elapsed_ns);
         }
         if let Some(preallocator) = &self.io.extent_preallocator {
             preallocator.quiesce();
@@ -20860,7 +20943,8 @@ mod tests {
                 anyhow::bail!("injected partial extent initialization failure")
             },
         )
-        .expect_err("partial initialization must not publish its chunk");
+        .err()
+        .expect("partial initialization must not publish its chunk");
 
         assert!(error.to_string().contains("injected partial"));
         assert_eq!(
@@ -43514,6 +43598,7 @@ mod tests {
                 super::WalV8WorkerCoalesceMode::Dynamic,
                 super::DEFAULT_WORKER_COORDINATOR_RETRY_US,
                 super::WalV8WorkerCoordinatorRetryMode::Timer,
+                super::WalV8WorkerExtentPendingRetryMode::Timer,
                 super::WalV8WorkerDurabilityStateMode::Coordinator,
             )
         );
@@ -43534,6 +43619,7 @@ mod tests {
                 super::WalV8WorkerCoalesceMode::Short,
                 super::NATIVE_ASYNC_COORDINATOR_RETRY_US,
                 super::WalV8WorkerCoordinatorRetryMode::EventDriven,
+                super::WalV8WorkerExtentPendingRetryMode::EventDriven,
                 super::WalV8WorkerDurabilityStateMode::WorkerLocal,
             )
         );
@@ -43610,6 +43696,10 @@ mod tests {
             super::WalV8WorkerCoordinatorRetryMode::EventDriven
         );
         assert_eq!(
+            native.worker_extent_pending_retry_mode,
+            super::WalV8WorkerExtentPendingRetryMode::EventDriven
+        );
+        assert_eq!(
             native.worker_durability_state_mode,
             super::WalV8WorkerDurabilityStateMode::WorkerLocal
         );
@@ -43647,6 +43737,10 @@ mod tests {
                 super::WalV8WorkerCoordinatorRetryMode::EventDriven,
                 super::NATIVE_ASYNC_COORDINATOR_RETRY_US,
             )
+        );
+        assert_eq!(
+            owner.extent_pending_retry_mode_for_test(),
+            super::WalV8WorkerExtentPendingRetryMode::EventDriven
         );
 
         const THREADS: usize = 4;
@@ -44107,6 +44201,226 @@ mod tests {
         assert!(
             super::WalV8WorkerExtentPendingRetryMode::from_value(Some(OsStr::new("busy_spin")))
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rfc035_u6c_initialize_chunk_publishes_prepared_end_and_wakes_in_single_lock() -> Result<()> {
+        let wake_state = Arc::new(WalV8ExtentPendingWakeState::new());
+        wake_state.set_enabled(true);
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        wake_state.set_embedded_worker_wake(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let state_lock = ExtentStateLock::new(
+            WalV8ExtentPreallocationState {
+                prepared_end: 4096,
+                allocated_end: 8192,
+                requested_end: 8192,
+                background_request_pending: true,
+                extent_policies: WalV8ExtentPolicies::new(
+                    4096,
+                    4096,
+                    WalV8ExtentPolicyStorageKind::BTreeMap,
+                ),
+                slack: Vec::new(),
+                window_preallocation_disabled: false,
+                failure: None,
+                #[cfg(feature = "bench")]
+                fallocate_calls: 0,
+                #[cfg(feature = "bench")]
+                allocated_bytes: 0,
+                #[cfg(feature = "bench")]
+                initialization_chunks: 0,
+                #[cfg(any(test, feature = "bench"))]
+                initialized_bytes: 0,
+                #[cfg(feature = "bench")]
+                initialization_elapsed_ns: 0,
+                #[cfg(feature = "bench")]
+                fallocate_elapsed_ns: 0,
+                #[cfg(feature = "bench")]
+                elapsed_ns: 0,
+                #[cfg(feature = "bench")]
+                wait_calls: 0,
+                #[cfg(feature = "bench")]
+                wait_ns: 0,
+                #[cfg(feature = "bench")]
+                lookahead_check_calls: 0,
+                #[cfg(feature = "bench")]
+                extent_policy_scan_diagnostics_enabled: false,
+                #[cfg(feature = "bench")]
+                extent_policy_entries_scanned: 0,
+                #[cfg(feature = "bench")]
+                extent_policy_map_max_entries: 0,
+                #[cfg(feature = "bench")]
+                lookahead_worker_cpu_ns: 0,
+            },
+            Arc::clone(&wake_state),
+        );
+
+        wake_state.arm_prepared_end_wait(8192);
+        wake_state.arm_lock_wait();
+        let guard = initialize_v8_extent_chunk(&state_lock, 4096, 8192, || Ok(()))?;
+        assert_eq!(guard.prepared_end, 8192);
+        let should_wake = wake_state.mark_prepared_end_advanced(guard.prepared_end);
+        assert!(should_wake);
+        // No wake may fire while the ExtentStateLock guard is still held.
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        drop(guard);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        if should_wake {
+            wake_state.trigger_wake();
+        }
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert!(wake_state.take_notified());
+        Ok(())
+    }
+
+    #[test]
+    fn rfc035_u6c_native_async_embedded_worker_extent_pending_event_driven_e2e() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rfc035_u6c_embedded_worker_e2e.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        const SEGMENT_LIMIT: u64 = 16 * 1024 * 1024;
+        const SPOOL_LIMIT: u64 = 32 * 1024 * 1024;
+        let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let (base_writer, _quota_owner) = open_accounted_writer(
+            &path,
+            &installed,
+            SEGMENT_LIMIT,
+            SPOOL_LIMIT,
+            FRAME_LEN_U64,
+            sync_file,
+        )?;
+        let worker_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)?;
+        let parallel_writer = match base_writer.into_parallel_with_worker_file_config_and_overrides(
+            worker_file,
+            WalV8RequestedConfig::native_async(),
+            None,
+            None,
+        ) {
+            Ok(writer) => writer,
+            Err(error)
+                if std::env::var_os("TOYKV_REQUIRE_IO_URING").is_none()
+                    && is_io_uring_unavailable_error(&error) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let owner = Arc::new(WalV8ParallelOwner::open(parallel_writer)?);
+        assert_eq!(
+            owner.extent_pending_retry_mode_for_test(),
+            super::WalV8WorkerExtentPendingRetryMode::EventDriven
+        );
+        assert!(owner.io.extent_preallocator.is_some());
+        assert!(owner.io.supports_nonblocking_extent_preparation());
+
+        // Hold ExtentStateLock briefly while the first batch is submitted so the real
+        // embedded worker hits ExtentPending and wakes via EventDriven on unlock.
+        let preallocator = owner
+            .io
+            .extent_preallocator
+            .as_ref()
+            .expect("extent_preallocator must be active");
+        let contention_guard = preallocator.state.lock();
+        let b0 = batch(1);
+        let p0 = owner.preflight_batch_with_write_class(
+            &b0,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let j0 = owner.admit_prepared_point_batch(
+            WalV8PointAdmissionScratch::new(p0),
+            1,
+            b0.recorded_at,
+        )?;
+        let t0 = j0.assignment().segment_ticket;
+        j0.finish()?;
+        drop(b0);
+        thread::sleep(Duration::from_millis(5));
+        drop(contention_guard);
+        owner.wait_durable(t0)?;
+
+        const THREADS: usize = 3;
+        const PER_THREAD: usize = 8;
+        let expected_total = 1 + (THREADS * PER_THREAD) as u64;
+        let admit_seq = Arc::new(Mutex::new(1_u64));
+        let mut handles = Vec::with_capacity(THREADS);
+        for thread_idx in 0..THREADS {
+            let writer = Arc::clone(&owner);
+            let admit_seq = Arc::clone(&admit_seq);
+            handles.push(thread::spawn(move || -> Result<()> {
+                let mut tickets = Vec::with_capacity(PER_THREAD);
+                for iter_idx in 0..PER_THREAD {
+                    let b;
+                    let j = {
+                        let mut guard = admit_seq.lock();
+                        *guard += 1;
+                        let seq = *guard;
+                        b = batch(seq);
+                        let class = if (thread_idx + iter_idx) % 3 == 0 {
+                            WalV8WriteClass::Batch
+                        } else {
+                            WalV8WriteClass::Point
+                        };
+                        let p = writer.preflight_batch_with_write_class(
+                            &b,
+                            LIVE_WAL_V5_LIMITS,
+                            class,
+                        )?;
+                        if class == WalV8WriteClass::Point {
+                            writer.admit_prepared_point_batch(
+                                WalV8PointAdmissionScratch::new(p),
+                                seq,
+                                b.recorded_at,
+                            )?
+                        } else {
+                            writer.admit_prepared_batch(p, seq, b.recorded_at)?
+                        }
+                    };
+                    let ticket = j.assignment().segment_ticket;
+                    j.finish()?;
+                    drop(b);
+                    tickets.push(ticket);
+                }
+                for ticket in tickets {
+                    writer.wait_durable(ticket)?;
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("u6c e2e writer thread panicked"))??;
+        }
+
+        owner.close_segment_driver()?;
+        assert_eq!(owner.coordinator.durable_ticket_end(), expected_total);
+        let durable_frontier = owner.frontier.lock().frontier;
+        drop(owner);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(recovered.active_boundary.ticket_end, expected_total);
+        assert_eq!(
+            replayed_batches(&path, &recovered)?.len(),
+            expected_total as usize
         );
         Ok(())
     }

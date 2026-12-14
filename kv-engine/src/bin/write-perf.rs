@@ -1801,6 +1801,12 @@ struct WalV8ExtentPendingDiagnosticsRecord {
     synchronous_extent_prepare_count: u64,
     synchronous_extent_prepare_ns: u64,
     synchronous_extent_prepare_max_ns: u64,
+    credit_transfer_wait_calls: u64,
+    credit_transfer_wait_yields: u64,
+    credit_transfer_wait_ns: u64,
+    detached_slack_wait_calls: u64,
+    detached_slack_wait_yields: u64,
+    detached_slack_wait_ns: u64,
 }
 
 #[cfg(feature = "bench")]
@@ -3778,7 +3784,9 @@ fn wal_pipeline_record(
             || profile.wal_v8_extent_pending_wake_count > 0
             || profile.wal_v8_extent_pending_bg_failure_wake_count > 0
             || profile.wal_v8_extent_pending_timer_fallback_count > 0
-            || profile.wal_v8_sync_extent_prepare_count > 0)
+            || profile.wal_v8_sync_extent_prepare_count > 0
+            || profile.wal_v8_credit_transfer_wait_calls > 0
+            || profile.wal_v8_detached_slack_wait_calls > 0)
             .then(|| WalV8ExtentPendingDiagnosticsRecord {
                 entered_count: profile.wal_v8_extent_pending_entered_count,
                 lock_contended_count: profile.wal_v8_extent_pending_lock_contended_count,
@@ -3804,6 +3812,12 @@ fn wal_pipeline_record(
                 synchronous_extent_prepare_count: profile.wal_v8_sync_extent_prepare_count,
                 synchronous_extent_prepare_ns: profile.wal_v8_sync_extent_prepare_ns,
                 synchronous_extent_prepare_max_ns: profile.wal_v8_sync_extent_prepare_max_ns,
+                credit_transfer_wait_calls: profile.wal_v8_credit_transfer_wait_calls,
+                credit_transfer_wait_yields: profile.wal_v8_credit_transfer_wait_yields,
+                credit_transfer_wait_ns: profile.wal_v8_credit_transfer_wait_ns,
+                detached_slack_wait_calls: profile.wal_v8_detached_slack_wait_calls,
+                detached_slack_wait_yields: profile.wal_v8_detached_slack_wait_yields,
+                detached_slack_wait_ns: profile.wal_v8_detached_slack_wait_ns,
             }),
     }))
 }
