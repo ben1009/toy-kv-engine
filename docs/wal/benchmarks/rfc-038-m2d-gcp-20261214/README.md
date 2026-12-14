@@ -54,7 +54,7 @@ Paired `iov8_vs_iov1` on `point1` (5 reps): throughput **-0.21%** (`-3.03%` to `
 | `iov8` | 14,588 | 1.37 | 15,902 | 133 | 105 | 6,848 | 16,605 | 13,837 | 30,443 | 26,723 |
 | `iov16` | 14,683 | 1.36 | 15,996 | 136 | 104 | 6,956 | 16,699 | 14,054 | 30,754 | 26,974 |
 
-Trace completeness note: `block_rq_issue` and `block_rq_complete` differ by `12.2%–17.2%` across the 4 traces due to capture-window / ring-buffer boundary effects.
+Trace completeness note: `block_rq_issue` and `block_rq_complete` differ by `12.2%–17.2%` across the 4 traces, which may reflect capture-window / ring-buffer boundary effects.
 
 ## 5. Findings & Caveats
 

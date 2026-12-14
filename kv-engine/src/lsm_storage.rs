@@ -427,9 +427,14 @@ impl BackgroundTaskSubmitter {
         &self,
         engine: std::sync::Weak<KvEngine>,
         segment_id: u64,
+        rotate_if_nonempty: bool,
     ) -> Result<()> {
         self.tx
-            .send(BackgroundCommand::PitrMaintenance { engine, segment_id })
+            .send(BackgroundCommand::PitrMaintenance {
+                engine,
+                segment_id,
+                rotate_if_nonempty,
+            })
             .map_err(|_| anyhow!("background runtime is shutting down"))
     }
 }
@@ -445,6 +450,7 @@ enum BackgroundCommand {
     PitrMaintenance {
         engine: std::sync::Weak<KvEngine>,
         segment_id: u64,
+        rotate_if_nonempty: bool,
     },
 }
 
@@ -2264,9 +2270,18 @@ impl BackgroundWorkers {
                                     Some(BackgroundCommand::ParallelScan(coordinator)) => {
                                         tasks.spawn(run_parallel_scan_coordinator(coordinator));
                                     }
-                                    Some(BackgroundCommand::PitrMaintenance { engine, segment_id }) => {
+                                    Some(BackgroundCommand::PitrMaintenance {
+                                        engine,
+                                        segment_id,
+                                        rotate_if_nonempty,
+                                    }) => {
                                         let blocking = thread_inner.blocking.clone();
-                                        tasks.spawn(run_pitr_maintenance_task(engine, segment_id, blocking));
+                                        tasks.spawn(run_pitr_maintenance_task(
+                                            engine,
+                                            segment_id,
+                                            rotate_if_nonempty,
+                                            blocking,
+                                        ));
                                     }
                                     None => {
                                         command_channel_closed = true;
@@ -2389,6 +2404,7 @@ async fn run_post_compaction_gc_task(
 async fn run_pitr_maintenance_task(
     weak: std::sync::Weak<KvEngine>,
     segment_id: u64,
+    rotate_if_nonempty: bool,
     blocking: BlockingExecutor,
 ) {
     let Some(engine) = weak.upgrade() else {
@@ -2397,7 +2413,9 @@ async fn run_pitr_maintenance_task(
     let inner = Arc::clone(&engine.inner);
     let worker = Arc::clone(&engine);
     match blocking
-        .run_result_with_reserved_capacity(move || worker.run_pitr_maintenance(segment_id))
+        .run_result_with_reserved_capacity(move || {
+            worker.run_pitr_maintenance_inner(segment_id, rotate_if_nonempty)
+        })
         .await
     {
         Ok(()) => *engine.pitr_last_archive_error.lock() = None,
@@ -8266,6 +8284,15 @@ impl KvEngine {
 
     #[cfg(target_os = "linux")]
     fn run_pitr_maintenance(&self, requested_segment_id: u64) -> Result<()> {
+        self.run_pitr_maintenance_inner(requested_segment_id, true)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_pitr_maintenance_inner(
+        &self,
+        requested_segment_id: u64,
+        rotate_if_nonempty: bool,
+    ) -> Result<()> {
         let _barrier = self.pitr_barrier_lock.lock();
         // Close changes lifecycle under this barrier too. Queued maintenance
         // must not replace the Active WAL or reopen admission after close has
@@ -8386,10 +8413,30 @@ impl KvEngine {
                 .ok_or_else(|| anyhow!("PITR maintenance requires MVCC"))?
                 .resume_commit_admission();
         }
-        if self.inner.state.load().memtable.is_empty() {
+        let active_memtable = self.inner.state.load().memtable.clone();
+        if active_memtable.is_empty() {
             return Ok(());
         }
-        let active_memtable = self.inner.state.load().memtable.clone();
+        if !rotate_if_nonempty {
+            let timer_due = state.config.as_ref().is_some_and(|config| {
+                self.inner
+                    .pitr_active_started_at
+                    .lock()
+                    .is_some_and(|started| {
+                        std::time::Instant::now().saturating_duration_since(started)
+                            >= Duration::from_millis(config.archive_interval_ms)
+                    })
+            });
+            let size_due = state.config.as_ref().is_some_and(|config| {
+                active_memtable
+                    .wal_logical_length()
+                    .is_some_and(|len| len >= config.max_segment_bytes)
+                    || active_memtable.pitr_rotation_needed()
+            });
+            if !timer_due && !size_due {
+                return Ok(());
+            }
+        }
         if active_memtable.uses_wal_v5()
             && let Some((migration_state, reservation)) =
                 self.start_eligible_legacy_v7_migration(&state)?
@@ -8481,6 +8528,8 @@ impl KvEngine {
             // taking checkpoint_lock. Rotate through the same durable v7
             // boundary as recovery-point creation, so the frozen source is
             // already archived before the flush can reclaim its WAL and seal.
+            #[cfg(feature = "chaos-testing")]
+            crate::chaos::failpoint::fail_point!("pitr.v7_forced_freeze_before_barrier");
             let _barrier = self.pitr_barrier_lock.lock();
             if !allow_lifecycle_closing {
                 self.inner.lifecycle.ensure_open()?;
@@ -19702,6 +19751,7 @@ impl LsmStorageInner {
                         state
                             .active_segment_id
                             .ok_or_else(|| anyhow!("enabled PITR state has no active segment"))?,
+                        timer_due || size_due,
                     )
             });
         if result.is_err() {
@@ -32086,6 +32136,70 @@ mod tests {
         assert_eq!(
             reopened.get(b"successor-write")?,
             Some(Bytes::from_static(b"durable"))
+        );
+        reopened.close_storage()?;
+
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[test]
+    fn failpoint_v7_forced_freeze_reloads_active_segment_after_barrier_rotation()
+    -> anyhow::Result<()> {
+        let directory = tempdir()?;
+        let options = v7_recovery_test_database(directory.path())?;
+        let database = directory.path().join("db");
+        let engine = KvEngine::open(&database, options.clone())?;
+        engine.put(b"before-rotation", b"v1")?;
+        let initial_segment_id = engine
+            .pitr_manifest_state
+            .lock()
+            .active_segment_id
+            .expect("v7 active segment id");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = parking_lot::Mutex::new(release_rx);
+        fail::cfg_callback("pitr.v7_forced_freeze_before_barrier", move || {
+            let _ = entered_tx.send(());
+            release_rx
+                .lock()
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("forced-freeze barrier test release timed out");
+        })
+        .map_err(anyhow::Error::msg)?;
+
+        let freeze_engine = Arc::clone(&engine);
+        let freeze_handle = std::thread::spawn(move || {
+            freeze_engine
+                .inner
+                .prepare_forced_memtable_freeze(None, false)
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|err| {
+                anyhow::anyhow!("forced-freeze did not reach pre-barrier failpoint: {err}")
+            })?;
+        engine.run_pitr_maintenance(initial_segment_id)?;
+        assert_ne!(
+            engine.pitr_manifest_state.lock().active_segment_id,
+            Some(initial_segment_id)
+        );
+        let _ = release_tx.send(());
+        fail::remove("pitr.v7_forced_freeze_before_barrier");
+
+        freeze_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("forced-freeze thread panicked"))??;
+
+        engine.close_storage()?;
+        drop(engine);
+
+        let reopened = KvEngine::open(&database, options)?;
+        assert_eq!(
+            reopened.get(b"before-rotation")?,
+            Some(Bytes::from_static(b"v1"))
         );
         reopened.close_storage()?;
 
