@@ -1359,6 +1359,36 @@ fn worker_max_inflight_fsyncs_from_value(value: Option<&std::ffi::OsStr>) -> Res
 }
 
 #[cfg(feature = "bench")]
+const WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV: &str = "TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS";
+
+#[cfg(feature = "bench")]
+fn data_writev_max_iovecs_from_value(value: Option<&std::ffi::OsStr>) -> Result<usize> {
+    let Some(raw) = value else {
+        return Ok(1);
+    };
+    let text = raw.to_str().ok_or_else(|| {
+        anyhow::anyhow!("{WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV} must be valid UTF-8")
+    })?;
+    let parsed = text.parse::<usize>().map_err(|err| {
+        anyhow::anyhow!(
+            "invalid {WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV}={text:?}; expected integer in 1..=16: {err}"
+        )
+    })?;
+    anyhow::ensure!(
+        (1..=16).contains(&parsed),
+        "invalid {WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV}={parsed}; expected integer in 1..=16"
+    );
+    Ok(parsed)
+}
+
+#[cfg(feature = "bench")]
+fn data_writev_max_iovecs_from_environment() -> Result<usize> {
+    data_writev_max_iovecs_from_value(
+        std::env::var_os(WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV).as_deref(),
+    )
+}
+
+#[cfg(feature = "bench")]
 fn worker_max_inflight_fsyncs_from_environment() -> Result<usize> {
     worker_max_inflight_fsyncs_from_value(
         std::env::var_os(WAL_V8_WORKER_MAX_INFLIGHT_FSYNCS_ENV).as_deref(),
@@ -1657,6 +1687,8 @@ pub(crate) struct WalV8RequestedConfig {
     #[cfg(feature = "bench")]
     data_submit_ready_order: bool,
     #[cfg(feature = "bench")]
+    data_writev_max_iovecs: usize,
+    #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
     #[cfg(feature = "bench")]
     worker_coalesce_mode: WalV8WorkerCoalesceMode,
@@ -1731,6 +1763,8 @@ impl WalV8RequestedConfig {
             extent_policy_scan_diagnostics_enabled: true,
             #[cfg(feature = "bench")]
             data_submit_ready_order: false,
+            #[cfg(feature = "bench")]
+            data_writev_max_iovecs: 1,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: false,
             #[cfg(feature = "bench")]
@@ -1896,6 +1930,8 @@ impl WalV8RequestedConfig {
         #[cfg(feature = "bench")]
         let data_submit_ready_order = benchmark_submits_any_ready_ticket()?;
         #[cfg(feature = "bench")]
+        let data_writev_max_iovecs = data_writev_max_iovecs_from_environment()?;
+        #[cfg(feature = "bench")]
         let point_direct_frame_enabled = point_direct_frame_from_environment()?;
         #[cfg(feature = "bench")]
         let worker_coalesce_mode = WalV8WorkerCoalesceMode::from_environment()?;
@@ -1939,6 +1975,8 @@ impl WalV8RequestedConfig {
             extent_policy_scan_diagnostics_enabled,
             #[cfg(feature = "bench")]
             data_submit_ready_order,
+            #[cfg(feature = "bench")]
+            data_writev_max_iovecs,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled,
             #[cfg(feature = "bench")]
@@ -2018,6 +2056,8 @@ pub(crate) struct WalV8EffectiveConfig {
     extent_policy_scan_diagnostics_enabled: bool,
     #[cfg(feature = "bench")]
     data_submit_ready_order: bool,
+    #[cfg(feature = "bench")]
+    data_writev_max_iovecs: usize,
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
     #[cfg(feature = "bench")]
@@ -2228,6 +2268,8 @@ impl WalV8EffectiveConfig {
                 .extent_policy_scan_diagnostics_enabled,
             #[cfg(feature = "bench")]
             data_submit_ready_order: requested.data_submit_ready_order,
+            #[cfg(feature = "bench")]
+            data_writev_max_iovecs: requested.data_writev_max_iovecs,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: requested.point_direct_frame_enabled,
             #[cfg(feature = "bench")]
@@ -11856,6 +11898,8 @@ struct WorkerDurabilityCounters {
     data_dsync_cqe_count: AtomicU64,
     frontier_dsync_cqe_count: AtomicU64,
     durability_completion_count: AtomicU64,
+    data_writev_sqe_count: AtomicU64,
+    data_writev_buffers_coalesced: AtomicU64,
 }
 
 struct WalV8WorkerDurabilityHandler {
@@ -11908,6 +11952,8 @@ struct WalV8WorkerDurabilityHandler {
     #[cfg(test)]
     shadow_local: Option<super::worker_durability::WorkerLocalDurabilityState>,
     dsync_mode: bool,
+    #[cfg(feature = "bench")]
+    data_writev_max_iovecs: usize,
     #[cfg(feature = "bench")]
     durability_counters: Arc<WorkerDurabilityCounters>,
 }
@@ -11981,6 +12027,8 @@ impl WalV8WorkerDurabilityHandler {
             #[cfg(test)]
             shadow_local,
             dsync_mode: false,
+            #[cfg(feature = "bench")]
+            data_writev_max_iovecs: 1,
             #[cfg(feature = "bench")]
             durability_counters: Arc::new(WorkerDurabilityCounters::default()),
         }
@@ -12847,6 +12895,21 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         } else {
             crate::wal::parallel_worker::WalSqeDurabilityMode::BufferedFsync
         }
+    }
+
+    #[cfg(feature = "bench")]
+    fn data_writev_max_iovecs(&self) -> usize {
+        self.data_writev_max_iovecs
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_data_writev_staged(&mut self, buffers: usize) {
+        self.durability_counters
+            .data_writev_sqe_count
+            .fetch_add(1, Ordering::Relaxed);
+        self.durability_counters
+            .data_writev_buffers_coalesced
+            .fetch_add(buffers as u64, Ordering::Relaxed);
     }
 
     fn on_data_group_finished(&mut self, result: &GroupWriteResult) -> Result<()> {
@@ -14035,6 +14098,9 @@ impl WalV8LeaderWriter {
             worker_data_dsync_cqe_count: 0,
             worker_frontier_dsync_cqe_count: 0,
             worker_durability_completion_count: 0,
+            worker_data_writev_max_iovecs: 1,
+            worker_data_writev_sqe_count: 0,
+            worker_data_writev_buffers_coalesced: 0,
             worker_critical_path_enabled: false,
             worker_critical_path_snapshot: None,
             dedicated_durability_diagnostics_enabled: false,
@@ -14562,6 +14628,8 @@ impl WalV8LeaderWriter {
                 let worker_dsync_mode =
                     requested.worker_fsync_mode == WalV8WorkerFsyncMode::RwfDsync;
                 #[cfg(feature = "bench")]
+                let worker_data_writev_max_iovecs = effective_config.data_writev_max_iovecs;
+                #[cfg(feature = "bench")]
                 let sync_fdatasync_file =
                     if requested.worker_fsync_mode == WalV8WorkerFsyncMode::SyncFdatasync {
                         Some(
@@ -14637,7 +14705,13 @@ impl WalV8LeaderWriter {
                         let handler = handler
                             .with_sync_fdatasync_fail_once(sync_fdatasync_fail_once_for_handler)
                             .with_sync_fdatasync_calls(sync_fdatasync_calls_for_handler);
-                        Box::new(handler)
+                        #[allow(unused_mut)]
+                        let mut handler = Box::new(handler);
+                        #[cfg(feature = "bench")]
+                        {
+                            handler.data_writev_max_iovecs = worker_data_writev_max_iovecs.max(1);
+                        }
+                        handler
                     },
                 ))
             } else {
@@ -15435,6 +15509,15 @@ impl WalV8ParallelWriter {
         diagnostics.worker_durability_completion_count = self
             .worker_durability_counters
             .durability_completion_count
+            .load(Ordering::Relaxed);
+        diagnostics.worker_data_writev_max_iovecs = self.effective_config.data_writev_max_iovecs;
+        diagnostics.worker_data_writev_sqe_count = self
+            .worker_durability_counters
+            .data_writev_sqe_count
+            .load(Ordering::Relaxed);
+        diagnostics.worker_data_writev_buffers_coalesced = self
+            .worker_durability_counters
+            .data_writev_buffers_coalesced
             .load(Ordering::Relaxed);
         diagnostics.worker_critical_path_enabled =
             self.effective_config.worker_critical_path_enabled;
@@ -42342,6 +42425,131 @@ mod tests {
         let end_diag = owner.io_diagnostics();
         assert_eq!(end_diag.worker_fsync_mode, "rwf_dsync");
         assert_eq!(end_diag.worker_fsync_sqe_count, 0);
+        assert!(end_diag.worker_data_dsync_cqe_count >= expected_total);
+        assert!(end_diag.worker_frontier_dsync_cqe_count > 0);
+        assert_eq!(owner.coordinator.durable_ticket_end(), expected_total);
+        let durable_frontier = owner.frontier.lock().frontier;
+        drop(owner);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(recovered.active_boundary.ticket_end, expected_total);
+        assert_eq!(
+            replayed_batches(&path, &recovered)?.len(),
+            expected_total as usize
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn rfc038_m2d_data_writev_max_iovecs_parser_validates_bounds() -> Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(super::data_writev_max_iovecs_from_value(None)?, 1);
+        assert_eq!(
+            super::data_writev_max_iovecs_from_value(Some(OsStr::new("1")))?,
+            1
+        );
+        assert_eq!(
+            super::data_writev_max_iovecs_from_value(Some(OsStr::new("8")))?,
+            8
+        );
+        assert_eq!(
+            super::data_writev_max_iovecs_from_value(Some(OsStr::new("16")))?,
+            16
+        );
+        assert!(super::data_writev_max_iovecs_from_value(Some(OsStr::new("0"))).is_err());
+        assert!(super::data_writev_max_iovecs_from_value(Some(OsStr::new("17"))).is_err());
+        assert!(super::data_writev_max_iovecs_from_value(Some(OsStr::new("bad"))).is_err());
+        let non_utf8 = OsStr::from_bytes(&[0xff, 0xfe]);
+        assert!(super::data_writev_max_iovecs_from_value(Some(non_utf8)).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn rfc038_m2d_dsync_writev_e2e_write_and_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rfc038_m2d_dsync_writev_e2e.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+        requested.worker_fsync_mode = WalV8WorkerFsyncMode::RwfDsync;
+        requested.data_submit_ready_order = true;
+        requested.data_writev_max_iovecs = 8;
+
+        let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
+            Ok(owner) => Arc::new(owner),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping rfc038 m2d dsync writev e2e test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let diag = owner.io_diagnostics();
+        assert_eq!(diag.worker_fsync_mode, "rwf_dsync");
+        assert_eq!(diag.worker_data_writev_max_iovecs, 8);
+
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 8;
+        let expected_total = (THREADS * PER_THREAD) as u64;
+        let admit_seq = Arc::new(Mutex::new(0_u64));
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let writer = Arc::clone(&owner);
+            let admit_seq = Arc::clone(&admit_seq);
+            handles.push(thread::spawn(move || -> Result<()> {
+                for _ in 0..PER_THREAD {
+                    let b;
+                    let j = {
+                        let mut guard = admit_seq.lock();
+                        *guard += 1;
+                        let seq = *guard;
+                        b = batch(seq);
+                        let p = writer.preflight_batch_with_write_class(
+                            &b,
+                            LIVE_WAL_V5_LIMITS,
+                            WalV8WriteClass::Point,
+                        )?;
+                        writer.admit_prepared_point_batch(
+                            WalV8PointAdmissionScratch::new(p),
+                            seq,
+                            b.recorded_at,
+                        )?
+                    };
+                    let ticket = j.assignment().segment_ticket;
+                    j.finish()?;
+                    drop(b);
+                    writer.wait_durable(ticket)?;
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("dsync writev writer thread panicked"))??;
+        }
+
+        owner.close_segment_driver()?;
+        let end_diag = owner.io_diagnostics();
+        assert_eq!(end_diag.worker_fsync_mode, "rwf_dsync");
+        assert_eq!(end_diag.worker_fsync_sqe_count, 0);
+        assert_eq!(end_diag.worker_data_writev_max_iovecs, 8);
         assert!(end_diag.worker_data_dsync_cqe_count >= expected_total);
         assert!(end_diag.worker_frontier_dsync_cqe_count > 0);
         assert_eq!(owner.coordinator.durable_ticket_end(), expected_total);

@@ -3014,6 +3014,9 @@ struct WalIoDiagnosticsRecord {
     worker_data_dsync_cqe_count: u64,
     worker_frontier_dsync_cqe_count: u64,
     worker_durability_completion_count: u64,
+    worker_data_writev_max_iovecs: usize,
+    worker_data_writev_sqe_count: u64,
+    worker_data_writev_buffers_coalesced: u64,
     worker_critical_path_enabled: bool,
     #[cfg(feature = "bench")]
     #[serde(skip)]
@@ -3212,6 +3215,9 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
             worker_data_dsync_cqe_count: diagnostics.worker_data_dsync_cqe_count,
             worker_frontier_dsync_cqe_count: diagnostics.worker_frontier_dsync_cqe_count,
             worker_durability_completion_count: diagnostics.worker_durability_completion_count,
+            worker_data_writev_max_iovecs: diagnostics.worker_data_writev_max_iovecs,
+            worker_data_writev_sqe_count: diagnostics.worker_data_writev_sqe_count,
+            worker_data_writev_buffers_coalesced: diagnostics.worker_data_writev_buffers_coalesced,
             worker_critical_path_enabled: diagnostics.worker_critical_path_enabled,
             worker_critical_path_snapshot: diagnostics.worker_critical_path_snapshot,
             dedicated_durability_diagnostics_enabled: diagnostics
@@ -3315,6 +3321,7 @@ impl WalIoDiagnosticsRecord {
             && self.worker_coordinator_retry_mode == other.worker_coordinator_retry_mode
             && self.worker_durability_state_mode == other.worker_durability_state_mode
             && self.worker_fsync_mode == other.worker_fsync_mode
+            && self.worker_data_writev_max_iovecs == other.worker_data_writev_max_iovecs
             && self.worker_critical_path_enabled == other.worker_critical_path_enabled
             && self.dedicated_durability_diagnostics_enabled
                 == other.dedicated_durability_diagnostics_enabled
@@ -15162,6 +15169,9 @@ mod tests {
                         worker_data_dsync_cqe_count: 0,
                         worker_frontier_dsync_cqe_count: 0,
                         worker_durability_completion_count: 0,
+                        worker_data_writev_max_iovecs: 1,
+                        worker_data_writev_sqe_count: 0,
+                        worker_data_writev_buffers_coalesced: 0,
                         worker_critical_path_enabled: false,
                         #[cfg(feature = "bench")]
                         worker_critical_path_snapshot: None,
@@ -15252,6 +15262,9 @@ mod tests {
                         worker_data_dsync_cqe_count: 13,
                         worker_frontier_dsync_cqe_count: 5,
                         worker_durability_completion_count: 11,
+                        worker_data_writev_max_iovecs: 1,
+                        worker_data_writev_sqe_count: 3,
+                        worker_data_writev_buffers_coalesced: 9,
                         worker_critical_path_enabled: false,
                         #[cfg(feature = "bench")]
                         worker_critical_path_snapshot: None,
@@ -15422,6 +15435,18 @@ mod tests {
             assert_eq!(
                 json["result"]["wal_pipeline"]["wal_io_end"]["worker_durability_completion_count"],
                 11
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_start"]["worker_data_writev_max_iovecs"],
+                1
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_end"]["worker_data_writev_sqe_count"],
+                3
+            );
+            assert_eq!(
+                json["result"]["wal_pipeline"]["wal_io_end"]["worker_data_writev_buffers_coalesced"],
+                9
             );
             assert_eq!(
                 json["result"]["wal_pipeline"]["wal_io_start"]["worker_critical_path_enabled"],
