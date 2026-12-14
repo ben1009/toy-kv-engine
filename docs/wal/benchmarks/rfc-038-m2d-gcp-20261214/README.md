@@ -1,6 +1,6 @@
 # RFC 038 M2d — Contiguous Ready DATA `writev + RWF_DSYNC` Coalescing (GCP, 2026-12-14)
 
-Parent RFC: [RFC 038 — Native Async `RWF_DSYNC` WAL Durability Protocol](../../../rfcs/038-native-async-dsync-wal.md)
+Parent RFC: [RFC 038 — Native Async `RWF_DSYNC` WAL Durability Protocol](../../../../rfcs/038-native-async-dsync-wal.md)
 
 ## 1. Experiment Scope & Provenance
 
@@ -26,6 +26,8 @@ All 34 runs confirmed `worker_fsync_mode=rwf_dsync`, `data_submit_order=any_read
 | `iov8` | 8 | 344,328.28 | 7.130 | 731.1 | 980.5 | 1505.3 | 29,206 | 1.37 | 8,091 / 18,863 | 2,572 (248.8) | 1.324 |
 | `iov16` | 16 | 344,154.80 | 7.142 | 731.3 | 966.4 | 1368.4 | 29,188 | 1.37 | 8,117 / 18,974 | 2,558 (250.2) | 1.372 |
 
+Note: `m2d-03-batch16-r0-iov8` recorded a single-run `device_qd_estimate` outlier of `23.009` (vs `1.283–1.345` across reps 1–4); this outlier must not be interpreted as improved hardware parallelism.
+
 ### Batch16 Paired Comparisons vs `iov1` (5 reps)
 
 | Pair | Throughput Median (Range, Wins) | CPU/op Median (Range, Wins) | P99 Median (Range, Wins) | P99.9 Median (Range, Wins) | DATA SQEs Median (Range) |
@@ -41,16 +43,18 @@ All 34 runs confirmed `worker_fsync_mode=rwf_dsync`, `data_submit_order=any_read
 | `iov1` | 1 | 8,108.51 | 53.578 | 113.9 | 568.0 | 1089.2 | 40,000 | 1.00 | 0 / 0 | 0.511 |
 | `iov8` | 8 | 8,065.93 | 53.902 | 113.8 | 574.0 | 1275.9 | 40,000 | 1.00 | 0 / 0 | 0.501 |
 
-Paired `iov8_vs_iov1` on `point1` (5 reps): throughput **-0.21%** (`-3.03%` to `+1.29%`, 2/5), CPU/op **+0.20%** (`-0.06%` to `+1.29%`, 2/5), P99 **+1.06%**, P99.9 **+7.69%**, DATA SQEs **+0.00%**. The zero-allocation singleton fast path introduces no measurable Point1 regression.
+Paired `iov8_vs_iov1` on `point1` (5 reps): throughput **-0.21%** (`-3.03%` to `+1.29%`, 2/5), CPU/op **+0.20%** (`-0.06%` to `+1.29%`, 2/5), P99 **+1.06%**, P99.9 **+7.69%** (`1,089.2 µs` → `1,275.9 µs`, range `-4.54%` to `+30.34%`), DATA SQEs **+0.00%**. The zero-allocation singleton fast path keeps Point1 throughput (`-0.21%`) and CPU (`+0.20%`) flat with `0` writev SQEs, while P99.9 showed a `+7.69%` median increase.
 
 ## 4. Batch16 Kernel Trace Diagnostics (320,000 Writes, 1 Trace/Arm)
 
-| Arm | DATA SQEs | Buf/SQE | `io_uring_submit_req` | `io-wq` Worker Events | `ext4_sync_file_enter` | `jbd2_start_commit` | `WS` | `WSM` | `block_rq_issue` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `iov1` | 20,000 | 1.00 | 21,351 | 185 | 105 | 6,949 | 19,399 | 14,042 | 33,442 |
-| `iov4` | 14,608 | 1.37 | 15,918 | 150 | 104 | 6,887 | 16,611 | 13,927 | 30,539 |
-| `iov8` | 14,588 | 1.37 | 15,902 | 133 | 105 | 6,848 | 16,605 | 13,837 | 30,443 |
-| `iov16` | 14,683 | 1.36 | 15,996 | 136 | 104 | 6,956 | 16,699 | 14,054 | 30,754 |
+| Arm | DATA SQEs | Buf/SQE | `io_uring_submit_req` | `io-wq` Worker Events | `ext4_sync_file_enter` | `jbd2_start_commit` | `WS` | `WSM` | `block_rq_issue` | `block_rq_complete` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `iov1` | 20,000 | 1.00 | 21,351 | 185 | 105 | 6,949 | 19,399 | 14,042 | 33,442 | 27,704 |
+| `iov4` | 14,608 | 1.37 | 15,918 | 150 | 104 | 6,887 | 16,611 | 13,927 | 30,539 | 26,732 |
+| `iov8` | 14,588 | 1.37 | 15,902 | 133 | 105 | 6,848 | 16,605 | 13,837 | 30,443 | 26,723 |
+| `iov16` | 14,683 | 1.36 | 15,996 | 136 | 104 | 6,956 | 16,699 | 14,054 | 30,754 | 26,974 |
+
+Trace completeness note: `block_rq_issue` and `block_rq_complete` differ by `12.2%–17.2%` across the 4 traces due to capture-window / ring-buffer boundary effects.
 
 ## 5. Findings & Caveats
 
@@ -58,7 +62,9 @@ Paired `iov8_vs_iov1` on `point1` (5 reps): throughput **-0.21%** (`-3.03%` to `
    Raising `TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS` from `4` to `8` or `16` yields virtually identical coalescing (`29,292` vs `29,206` vs `29,188` DATA SQEs out of `40,000` buffers). The limiting factor is how many contiguous buffers are simultaneously `Ready` in the worker queue without waiting, not the iovec cap.
 2. **`jbd2` commits remain unchanged (`~6,900`)**:
    Although coalescing reduces `io_uring_submit_req` by ~25% (`21,351` → `15,902–15,996`) and `WS` block requests by ~14% (`19,399` → `16,605–16,699`), `jbd2_start_commit` (`6,949` → `6,848–6,956`) and `WSM` metadata sync writes (`14,042` → `13,837–14,054`) do not drop meaningfully. Consequently, `batch16` throughput improves by only `+1.45%` to `+1.71%` (`338.5k` → `344.3k` ops/s), remaining ~17% below `io_uring + Fsync` (`~412k–419k` ops/s in M2b/M4a).
-3. **Artifacts**:
+3. **RFC 038 route conclusion (200 total GCP runs: M1 78 + M2b/M2c 64 + M4a 24 + M2d 34)**:
+   Across 200 GCP runs on `ext4` with uninitialized WAL space and current batch formation, `RWF_DSYNC` + `writev` remains opt-in/experimental and does not satisfy default-promotion criteria. The current RFC 038 `RWF_DSYNC` tuning track is closed in favor of `Async DATA Batch + Group Fsync + OOO Completion + Ordered Publication`.
+4. **Artifacts**:
    - [`runs.csv`](runs.csv) — all 34 runs
    - [`comparisons.csv`](comparisons.csv) — 5-rep paired comparisons
    - [`traces.csv`](traces.csv) — 4 Batch16 `trace-cmd` summaries

@@ -8475,9 +8475,6 @@ impl KvEngine {
         let _operation_guard = self.pitr_operation_lock.lock();
         let active = self.inner.state.load();
         if active.memtable.uses_v7_wal() {
-            let source_is_empty = active.memtable.is_empty();
-            let source_segment_id = LsmStorageInner::pitr_segment_of(&active.memtable)
-                .ok_or_else(|| anyhow!("Active v7 PITR WAL has no segment identity"))?;
             drop(active);
 
             // Explicit flush and checkpoint capture use this barrier before
@@ -8502,6 +8499,12 @@ impl KvEngine {
             if expected_memtable.is_some_and(|expected| !Arc::ptr_eq(&active.memtable, expected)) {
                 return Ok(());
             }
+            if !active.memtable.uses_v7_wal() {
+                return Ok(());
+            }
+            let source_is_empty = active.memtable.is_empty();
+            let source_segment_id = LsmStorageInner::pitr_segment_of(&active.memtable)
+                .ok_or_else(|| anyhow!("Active v7 PITR WAL has no segment identity"))?;
             drop(active);
             if source_is_empty {
                 ensure!(
