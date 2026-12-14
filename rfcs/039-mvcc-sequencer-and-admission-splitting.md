@@ -95,8 +95,9 @@ A simple RAII guard alone is insufficient. `PreparedAdmissionResources` **must**
 ## 4. Staged Execution Plan (M0 → M4)
 
 - **M0 — Design & Audit (this RFC)**: Document accurate code audit, `PreparedAdmissionResources` lifecycle, CPU budget closure requirement, and staged plan. No runtime changes.
-- **M1a.0 — CPU Attribution Closure (Diagnostics Only)**:
-  - No production logic changes. Measure a low-intrusion outer-only vs nested-subtimer control to separate diagnostic timer overhead from real `~6.698 µs` unattributed CPU, and record `try_preallocate_prepared_v8_point_buffer_only` hit rate, `register_extent_policy()` fast-path hit rate, and `FallocateOnly` lock frequency.
+- **M1a.0 — CPU Attribution Closure (Diagnostics Only, Completed 2026-12-14)**:
+  - No production logic changes. 25-run `Point32` GCP experiment ([M1a.0 report](../docs/wal/benchmarks/rfc-039-m1a0-gcp-20261214/README.md)) closed the `~6.7 µs` unattributed CPU: Arm C (`outer_only` `1/64`) measured **`4.238 µs`** `seq_hold_cpu` vs Arm D (`full` `1/64`) **`11.659 µs`** (`+7.418 µs` nested `CLOCK_THREAD_CPUTIME_ID` timer overhead, ~63.6% of Full Attribution). True single-sequencer CPU ceiling is `~236K ops/s`, while `sequencer_wait_wall` remains `81.52 µs`.
+  - Arm E hit-rate diagnostics (`TOYKV_BENCH_V8_SEQ_HIT_RATE_DIAG=1`): Point buffer preallocation hit **94.55%** (`94,551` hits / `5,449` permit-exhausted in-lock fallbacks / `0` ineligible); `register_extent_policy()` fast path hit **98.38%** (`98,382` hits / `1,618` `Lookahead` slow-path / `0` `FallocateOnly`). Lock-handoff and downstream bottlenecks must be re-evaluated alongside M1a.1.
 - **M1a.1 — Quota Reservation + `PreparedAdmissionResources`**:
   - Introduce `PreparedAdmissionResources` bound to the active WAL segment, move `WalV7ReservationOwner::reserve_batch()` (and `SourceSpoolLimit` reclamation) before `self.write_lock` with all 6 lifecycle constraints enforced.
   - Validate with deterministic tests covering `commit_gate` Close → Reopen, Segment Rotation, Quota Exhaustion (`SourceSpoolLimit`), and Admission Failure + sanitizer CI + GCP `Point32` / `Async C32–C128` measurement.
