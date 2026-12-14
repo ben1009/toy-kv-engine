@@ -1781,6 +1781,24 @@ struct WalPipelineRecord {
     #[cfg(feature = "bench")]
     #[serde(skip_serializing_if = "Option::is_none")]
     extent_pending_diagnostics: Option<WalV8ExtentPendingDiagnosticsRecord>,
+    #[cfg(feature = "bench")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequencer_attribution_counters: Option<WalV8SequencerAttributionCountersRecord>,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+struct WalV8SequencerAttributionCountersRecord {
+    seq_diag_outer_only: bool,
+    seq_hit_rate_diag_enabled: bool,
+    point_buf_prealloc_hit_count: u64,
+    point_buf_prealloc_permit_exhausted_count: u64,
+    point_buf_prealloc_ineligible_count: u64,
+    in_lock_data_buf_alloc_count: u64,
+    in_lock_data_buf_prealloc_used_count: u64,
+    extent_policy_fast_path_hit_count: u64,
+    extent_policy_slow_path_lookahead_count: u64,
+    extent_policy_slow_path_fallocate_only_count: u64,
 }
 
 #[cfg(feature = "bench")]
@@ -3819,6 +3837,44 @@ fn wal_pipeline_record(
                 detached_slack_wait_yields: profile.wal_v8_detached_slack_wait_yields,
                 detached_slack_wait_ns: profile.wal_v8_detached_slack_wait_ns,
             }),
+        sequencer_attribution_counters: {
+            let seq_diag_outer_only = matches!(
+                std::env::var("TOYKV_BENCH_V8_SEQ_DIAG_OUTER_ONLY").as_deref(),
+                Ok("1" | "true")
+            );
+            let seq_hit_rate_diag_enabled = matches!(
+                std::env::var("TOYKV_BENCH_V8_SEQ_HIT_RATE_DIAG").as_deref(),
+                Ok("1" | "true")
+            );
+            (seq_diag_outer_only
+                || seq_hit_rate_diag_enabled
+                || profile.wal_v8_point_buf_prealloc_hit_count > 0
+                || profile.wal_v8_point_buf_prealloc_permit_exhausted_count > 0
+                || profile.wal_v8_point_buf_prealloc_ineligible_count > 0
+                || profile.wal_v8_in_lock_data_buf_alloc_count > 0
+                || profile.wal_v8_in_lock_data_buf_prealloc_used_count > 0
+                || profile.wal_v8_extent_policy_fast_path_hit_count > 0
+                || profile.wal_v8_extent_policy_slow_path_lookahead_count > 0
+                || profile.wal_v8_extent_policy_slow_path_fallocate_only_count > 0)
+                .then_some(WalV8SequencerAttributionCountersRecord {
+                    seq_diag_outer_only,
+                    seq_hit_rate_diag_enabled,
+                    point_buf_prealloc_hit_count: profile.wal_v8_point_buf_prealloc_hit_count,
+                    point_buf_prealloc_permit_exhausted_count: profile
+                        .wal_v8_point_buf_prealloc_permit_exhausted_count,
+                    point_buf_prealloc_ineligible_count: profile
+                        .wal_v8_point_buf_prealloc_ineligible_count,
+                    in_lock_data_buf_alloc_count: profile.wal_v8_in_lock_data_buf_alloc_count,
+                    in_lock_data_buf_prealloc_used_count: profile
+                        .wal_v8_in_lock_data_buf_prealloc_used_count,
+                    extent_policy_fast_path_hit_count: profile
+                        .wal_v8_extent_policy_fast_path_hit_count,
+                    extent_policy_slow_path_lookahead_count: profile
+                        .wal_v8_extent_policy_slow_path_lookahead_count,
+                    extent_policy_slow_path_fallocate_only_count: profile
+                        .wal_v8_extent_policy_slow_path_fallocate_only_count,
+                })
+        },
     }))
 }
 

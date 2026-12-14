@@ -1684,6 +1684,17 @@ impl LsmMvccInner {
         })
     }
 
+    #[cfg(feature = "bench")]
+    fn seq_diag_outer_only_enabled() -> bool {
+        static OUTER_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *OUTER_ONLY.get_or_init(|| {
+            matches!(
+                std::env::var("TOYKV_BENCH_V8_SEQ_DIAG_OUTER_ONLY").as_deref(),
+                Ok("1" | "true")
+            )
+        })
+    }
+
     fn admit_v8_point_put<'mvcc, 'mem>(
         &'mvcc self,
         prepared: PreparedV8PointPut<'mem>,
@@ -1700,22 +1711,24 @@ impl LsmMvccInner {
         } = prepared;
 
         #[cfg(feature = "bench")]
+        let outer_only = Self::seq_diag_outer_only_enabled();
+        #[cfg(feature = "bench")]
         let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
         let (write_lock_timer, write_guard) = crate::wal::mutex_diagnostics::lock(
             &self.write_lock,
             crate::wal::mutex_diagnostics::MutexLockKind::MvccSequencer,
         );
         #[cfg(feature = "bench")]
-        let hold_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
-        #[cfg(feature = "bench")]
         if let Some(sample) = cpu_attribution.as_mut() {
             let (wall_ns, cpu_ns) = phase_timer.finish();
             sample.observation.sequencer_wait_wall_ns = wall_ns;
             sample.observation.sequencer_wait_cpu_ns = cpu_ns;
         }
+        #[cfg(feature = "bench")]
+        let hold_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
 
         #[cfg(feature = "bench")]
-        let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
+        let phase_timer = WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
         let commit_ts = self.reserve_commit_ts()?;
         #[cfg(feature = "bench")]
         if let Some(sample) = cpu_attribution.as_mut() {
@@ -1728,18 +1741,20 @@ impl LsmMvccInner {
         let unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
         let recorded_at = self.pitr_recorded_at_for_commit(commit_ts)?;
         #[cfg(feature = "bench")]
-        if let Some(sample) = cpu_attribution.as_mut() {
+        if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
             let (wall_ns, cpu_ns) = phase_timer.finish();
             sample.observation.commit_setup_wall_ns = wall_ns;
             sample.observation.commit_setup_cpu_ns = cpu_ns;
         }
 
         #[cfg(feature = "bench")]
-        let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
+        let phase_timer = WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());
         #[cfg(feature = "bench")]
-        let substage_scope = cpu_attribution
-            .as_ref()
-            .map(|_| crate::mem_table::AdmissionSubstageScope::enter());
+        let substage_scope = if !outer_only && cpu_attribution.is_some() {
+            Some(crate::mem_table::AdmissionSubstageScope::enter())
+        } else {
+            None
+        };
         let admission_result = if point_buffer_preallocated {
             memtable.admit_prepared_v8_point_pitr_wal_batch_only_with_guard(
                 point_scratch,
@@ -1757,7 +1772,7 @@ impl LsmMvccInner {
             )
         };
         #[cfg(feature = "bench")]
-        if let Some(sample) = cpu_attribution.as_mut() {
+        if !outer_only && let Some(sample) = cpu_attribution.as_mut() {
             let (wall_ns, cpu_ns) = phase_timer.finish();
             sample.observation.admission_wall_ns = wall_ns;
             sample.observation.admission_cpu_ns = cpu_ns;
