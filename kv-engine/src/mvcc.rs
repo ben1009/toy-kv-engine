@@ -1664,10 +1664,6 @@ impl LsmMvccInner {
         let point_buffer_preallocated =
             memtable.try_preallocate_prepared_v8_point_buffer_only(&mut point_scratch);
         #[cfg(feature = "bench")]
-        memtable
-            .write_profile()
-            .record_wal_v8_point_buf_prealloc(point_buffer_preallocated);
-        #[cfg(feature = "bench")]
         if let Some(sample) = cpu_attribution.as_mut() {
             let (wall_ns, cpu_ns) = phase_timer.finish();
             sample.observation.point_buffer_preallocation_wall_ns = wall_ns;
@@ -1723,13 +1719,13 @@ impl LsmMvccInner {
             crate::wal::mutex_diagnostics::MutexLockKind::MvccSequencer,
         );
         #[cfg(feature = "bench")]
-        let hold_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
-        #[cfg(feature = "bench")]
         if let Some(sample) = cpu_attribution.as_mut() {
             let (wall_ns, cpu_ns) = phase_timer.finish();
             sample.observation.sequencer_wait_wall_ns = wall_ns;
             sample.observation.sequencer_wait_cpu_ns = cpu_ns;
         }
+        #[cfg(feature = "bench")]
+        let hold_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
 
         #[cfg(feature = "bench")]
         let phase_timer = WalCpuPhaseTimer::start(!outer_only && cpu_attribution.is_some());

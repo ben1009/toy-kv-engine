@@ -194,6 +194,17 @@ impl BoundedAtomicSampleBuffer {
 /// Profiling counters are only updated when the `bench` feature is enabled.
 /// Without the feature, the struct is still present (for API compatibility)
 /// but the hot path has zero profiling overhead.
+#[cfg(feature = "bench")]
+pub(crate) fn wal_v8_seq_hit_rate_diag_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("TOYKV_BENCH_V8_SEQ_HIT_RATE_DIAG").as_deref(),
+            std::result::Result::Ok("1" | "true")
+        )
+    })
+}
+
 #[derive(Debug, Default)]
 pub struct WriteProfile {
     /// Time building point-batch entries before the MVCC/WAL phase.
@@ -203,7 +214,10 @@ pub struct WriteProfile {
     /// Count of native preparation permit waits recorded.
     pub native_preparation_wait_count: AtomicU64,
     pub wal_v8_point_buf_prealloc_hit_count: AtomicU64,
-    pub wal_v8_point_buf_prealloc_miss_count: AtomicU64,
+    pub wal_v8_point_buf_prealloc_permit_exhausted_count: AtomicU64,
+    pub wal_v8_point_buf_prealloc_ineligible_count: AtomicU64,
+    pub wal_v8_in_lock_data_buf_alloc_count: AtomicU64,
+    pub wal_v8_in_lock_data_buf_prealloc_used_count: AtomicU64,
     pub wal_v8_extent_policy_fast_path_hit_count: AtomicU64,
     pub wal_v8_extent_policy_slow_path_lookahead_count: AtomicU64,
     pub wal_v8_extent_policy_slow_path_fallocate_only_count: AtomicU64,
@@ -1762,7 +1776,11 @@ impl WriteProfile {
         self.native_preparation_wait_ns.store(0, o);
         self.native_preparation_wait_count.store(0, o);
         self.wal_v8_point_buf_prealloc_hit_count.store(0, o);
-        self.wal_v8_point_buf_prealloc_miss_count.store(0, o);
+        self.wal_v8_point_buf_prealloc_permit_exhausted_count
+            .store(0, o);
+        self.wal_v8_point_buf_prealloc_ineligible_count.store(0, o);
+        self.wal_v8_in_lock_data_buf_alloc_count.store(0, o);
+        self.wal_v8_in_lock_data_buf_prealloc_used_count.store(0, o);
         self.wal_v8_extent_policy_fast_path_hit_count.store(0, o);
         self.wal_v8_extent_policy_slow_path_lookahead_count
             .store(0, o);
@@ -1954,7 +1972,16 @@ impl WriteProfile {
             native_preparation_wait_ns: self.native_preparation_wait_ns.load(o),
             native_preparation_wait_count: self.native_preparation_wait_count.load(o),
             wal_v8_point_buf_prealloc_hit_count: self.wal_v8_point_buf_prealloc_hit_count.load(o),
-            wal_v8_point_buf_prealloc_miss_count: self.wal_v8_point_buf_prealloc_miss_count.load(o),
+            wal_v8_point_buf_prealloc_permit_exhausted_count: self
+                .wal_v8_point_buf_prealloc_permit_exhausted_count
+                .load(o),
+            wal_v8_point_buf_prealloc_ineligible_count: self
+                .wal_v8_point_buf_prealloc_ineligible_count
+                .load(o),
+            wal_v8_in_lock_data_buf_alloc_count: self.wal_v8_in_lock_data_buf_alloc_count.load(o),
+            wal_v8_in_lock_data_buf_prealloc_used_count: self
+                .wal_v8_in_lock_data_buf_prealloc_used_count
+                .load(o),
             wal_v8_extent_policy_fast_path_hit_count: self
                 .wal_v8_extent_policy_fast_path_hit_count
                 .load(o),
@@ -2842,12 +2869,31 @@ impl WriteProfile {
     }
 
     #[cfg(feature = "bench")]
-    pub(crate) fn record_wal_v8_point_buf_prealloc(&self, hit: bool) {
+    pub(crate) fn record_wal_v8_point_buf_prealloc_hit(&self) {
+        self.wal_v8_point_buf_prealloc_hit_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_point_buf_prealloc_permit_exhausted(&self) {
+        self.wal_v8_point_buf_prealloc_permit_exhausted_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_point_buf_prealloc_ineligible(&self) {
+        self.wal_v8_point_buf_prealloc_ineligible_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_in_lock_data_buf_alloc(&self, used_preallocated: bool) {
         let o = std::sync::atomic::Ordering::Relaxed;
-        if hit {
-            self.wal_v8_point_buf_prealloc_hit_count.fetch_add(1, o);
+        if used_preallocated {
+            self.wal_v8_in_lock_data_buf_prealloc_used_count
+                .fetch_add(1, o);
         } else {
-            self.wal_v8_point_buf_prealloc_miss_count.fetch_add(1, o);
+            self.wal_v8_in_lock_data_buf_alloc_count.fetch_add(1, o);
         }
     }
 
@@ -3613,7 +3659,10 @@ pub struct WriteProfileSnapshot {
     pub native_preparation_wait_ns: u64,
     pub native_preparation_wait_count: u64,
     pub wal_v8_point_buf_prealloc_hit_count: u64,
-    pub wal_v8_point_buf_prealloc_miss_count: u64,
+    pub wal_v8_point_buf_prealloc_permit_exhausted_count: u64,
+    pub wal_v8_point_buf_prealloc_ineligible_count: u64,
+    pub wal_v8_in_lock_data_buf_alloc_count: u64,
+    pub wal_v8_in_lock_data_buf_prealloc_used_count: u64,
     pub wal_v8_extent_policy_fast_path_hit_count: u64,
     pub wal_v8_extent_policy_slow_path_lookahead_count: u64,
     pub wal_v8_extent_policy_slow_path_fallocate_only_count: u64,
@@ -3750,9 +3799,18 @@ impl WriteProfileSnapshot {
             wal_v8_point_buf_prealloc_hit_count: self
                 .wal_v8_point_buf_prealloc_hit_count
                 .saturating_sub(before.wal_v8_point_buf_prealloc_hit_count),
-            wal_v8_point_buf_prealloc_miss_count: self
-                .wal_v8_point_buf_prealloc_miss_count
-                .saturating_sub(before.wal_v8_point_buf_prealloc_miss_count),
+            wal_v8_point_buf_prealloc_permit_exhausted_count: self
+                .wal_v8_point_buf_prealloc_permit_exhausted_count
+                .saturating_sub(before.wal_v8_point_buf_prealloc_permit_exhausted_count),
+            wal_v8_point_buf_prealloc_ineligible_count: self
+                .wal_v8_point_buf_prealloc_ineligible_count
+                .saturating_sub(before.wal_v8_point_buf_prealloc_ineligible_count),
+            wal_v8_in_lock_data_buf_alloc_count: self
+                .wal_v8_in_lock_data_buf_alloc_count
+                .saturating_sub(before.wal_v8_in_lock_data_buf_alloc_count),
+            wal_v8_in_lock_data_buf_prealloc_used_count: self
+                .wal_v8_in_lock_data_buf_prealloc_used_count
+                .saturating_sub(before.wal_v8_in_lock_data_buf_prealloc_used_count),
             wal_v8_extent_policy_fast_path_hit_count: self
                 .wal_v8_extent_policy_fast_path_hit_count
                 .saturating_sub(before.wal_v8_extent_policy_fast_path_hit_count),
@@ -7903,22 +7961,32 @@ mod tests {
     #[test]
     fn rfc039_m1a0_sequencer_attribution_counters_snapshot_and_delta() {
         let profile = super::WriteProfile::default();
-        profile.record_wal_v8_point_buf_prealloc(true);
-        profile.record_wal_v8_point_buf_prealloc(true);
-        profile.record_wal_v8_point_buf_prealloc(false);
+        profile.record_wal_v8_point_buf_prealloc_hit();
+        profile.record_wal_v8_point_buf_prealloc_permit_exhausted();
+        profile.record_wal_v8_point_buf_prealloc_ineligible();
+        profile.record_wal_v8_in_lock_data_buf_alloc(false);
+        profile.record_wal_v8_in_lock_data_buf_alloc(true);
         profile.record_wal_v8_extent_policy_fast_path_hit();
         profile.record_wal_v8_extent_policy_slow_path(true);
         profile.record_wal_v8_extent_policy_slow_path(false);
         let before = profile.snapshot();
 
-        profile.record_wal_v8_point_buf_prealloc(true);
+        profile.record_wal_v8_point_buf_prealloc_hit();
+        profile.record_wal_v8_point_buf_prealloc_permit_exhausted();
+        profile.record_wal_v8_point_buf_prealloc_permit_exhausted();
+        profile.record_wal_v8_in_lock_data_buf_alloc(false);
+        profile.record_wal_v8_in_lock_data_buf_alloc(true);
+        profile.record_wal_v8_in_lock_data_buf_alloc(true);
         profile.record_wal_v8_extent_policy_fast_path_hit();
         profile.record_wal_v8_extent_policy_fast_path_hit();
         profile.record_wal_v8_extent_policy_slow_path(false);
         let delta = profile.snapshot().saturating_sub(before);
 
         assert_eq!(delta.wal_v8_point_buf_prealloc_hit_count, 1);
-        assert_eq!(delta.wal_v8_point_buf_prealloc_miss_count, 0);
+        assert_eq!(delta.wal_v8_point_buf_prealloc_permit_exhausted_count, 2);
+        assert_eq!(delta.wal_v8_point_buf_prealloc_ineligible_count, 0);
+        assert_eq!(delta.wal_v8_in_lock_data_buf_alloc_count, 1);
+        assert_eq!(delta.wal_v8_in_lock_data_buf_prealloc_used_count, 2);
         assert_eq!(delta.wal_v8_extent_policy_fast_path_hit_count, 2);
         assert_eq!(delta.wal_v8_extent_policy_slow_path_lookahead_count, 0);
         assert_eq!(delta.wal_v8_extent_policy_slow_path_fallocate_only_count, 1);
@@ -7926,7 +7994,13 @@ mod tests {
         profile.reset();
         let after_reset = profile.snapshot();
         assert_eq!(after_reset.wal_v8_point_buf_prealloc_hit_count, 0);
-        assert_eq!(after_reset.wal_v8_point_buf_prealloc_miss_count, 0);
+        assert_eq!(
+            after_reset.wal_v8_point_buf_prealloc_permit_exhausted_count,
+            0
+        );
+        assert_eq!(after_reset.wal_v8_point_buf_prealloc_ineligible_count, 0);
+        assert_eq!(after_reset.wal_v8_in_lock_data_buf_alloc_count, 0);
+        assert_eq!(after_reset.wal_v8_in_lock_data_buf_prealloc_used_count, 0);
         assert_eq!(after_reset.wal_v8_extent_policy_fast_path_hit_count, 0);
         assert_eq!(
             after_reset.wal_v8_extent_policy_slow_path_lookahead_count,

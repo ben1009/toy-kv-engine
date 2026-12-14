@@ -4100,13 +4100,17 @@ impl WalV8ExtentPreallocator {
                 .is_some_and(|window_end| end <= window_end)
         {
             #[cfg(feature = "bench")]
-            if let Some(profile) = self.extent_pending_wake.profile.load().as_ref() {
+            if crate::mem_table::wal_v8_seq_hit_rate_diag_enabled()
+                && let Some(profile) = self.extent_pending_wake.profile.load().as_ref()
+            {
                 profile.record_wal_v8_extent_policy_fast_path_hit();
             }
             return Ok(());
         }
         #[cfg(feature = "bench")]
-        if let Some(profile) = self.extent_pending_wake.profile.load().as_ref() {
+        if crate::mem_table::wal_v8_seq_hit_rate_diag_enabled()
+            && let Some(profile) = self.extent_pending_wake.profile.load().as_ref()
+        {
             profile.record_wal_v8_extent_policy_slow_path(policy == WalV8ExtentPolicy::Lookahead);
         }
         let mut state = self.state.lock();
@@ -16809,6 +16813,12 @@ impl WalV8ParallelWriter {
         scratch: &mut WalV8PointAdmissionScratch<'_>,
     ) -> bool {
         if !self.should_preallocate_point_buffer() {
+            #[cfg(feature = "bench")]
+            if crate::mem_table::wal_v8_seq_hit_rate_diag_enabled()
+                && let Some(profile) = self.profile.load().as_ref()
+            {
+                profile.record_wal_v8_point_buf_prealloc_ineligible();
+            }
             return false;
         }
         #[cfg(feature = "bench")]
@@ -16821,6 +16831,12 @@ impl WalV8ParallelWriter {
             #[cfg(feature = "bench")]
             self.point_buffer_preallocation_fallbacks
                 .fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "bench")]
+            if crate::mem_table::wal_v8_seq_hit_rate_diag_enabled()
+                && let Some(profile) = self.profile.load().as_ref()
+            {
+                profile.record_wal_v8_point_buf_prealloc_ineligible();
+            }
             return false;
         }
         let Some(permit) = WalV8PointBufferPreallocationPermit::try_acquire(
@@ -16829,6 +16845,12 @@ impl WalV8ParallelWriter {
             #[cfg(feature = "bench")]
             self.point_buffer_preallocation_fallbacks
                 .fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "bench")]
+            if crate::mem_table::wal_v8_seq_hit_rate_diag_enabled()
+                && let Some(profile) = self.profile.load().as_ref()
+            {
+                profile.record_wal_v8_point_buf_prealloc_permit_exhausted();
+            }
             return false;
         };
 
@@ -16842,6 +16864,12 @@ impl WalV8ParallelWriter {
         #[cfg(any(test, feature = "bench"))]
         self.point_buffer_preallocation_hits
             .fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "bench")]
+        if crate::mem_table::wal_v8_seq_hit_rate_diag_enabled()
+            && let Some(profile) = self.profile.load().as_ref()
+        {
+            profile.record_wal_v8_point_buf_prealloc_hit();
+        }
         true
     }
 
@@ -17010,6 +17038,8 @@ impl WalV8ParallelWriter {
         reserve_timer.finish();
         let reservation = reservation?;
         #[cfg(feature = "bench")]
+        let used_preallocated = preallocated_buffer.is_some();
+        #[cfg(feature = "bench")]
         let alloc_timer = crate::mem_table::AdmissionSubstageTimer::start(
             crate::mem_table::AdmissionSubstage::DataBufferAcquire,
         );
@@ -17018,6 +17048,12 @@ impl WalV8ParallelWriter {
             .unwrap_or_else(|| DirectBufAllocation::new(buffer_bytes));
         #[cfg(feature = "bench")]
         alloc_timer.finish();
+        #[cfg(feature = "bench")]
+        if crate::mem_table::wal_v8_seq_hit_rate_diag_enabled()
+            && let Some(profile) = self.profile.load().as_ref()
+        {
+            profile.record_wal_v8_in_lock_data_buf_alloc(used_preallocated);
+        }
         // Own the allocation before publishing the ticket. Initialization is
         // payload-sized work, so defer it to finish after the MVCC sequencer
         // has been released.
