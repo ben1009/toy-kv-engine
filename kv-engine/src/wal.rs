@@ -3460,6 +3460,12 @@ impl Wal {
             .map(|writer| writer.active_data_backend().as_str())
     }
 
+    pub(crate) fn v8_parallel_remaining_inflight_tickets(&self) -> Option<usize> {
+        self.v8_parallel
+            .as_ref()
+            .map(|writer| writer.remaining_inflight_tickets())
+    }
+
     #[cfg(test)]
     pub(crate) fn v8_effective_config_for_test(&self) -> Option<v8::leader::WalV8EffectiveConfig> {
         self.v8_parallel

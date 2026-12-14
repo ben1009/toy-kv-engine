@@ -225,6 +225,11 @@ pub struct WriteProfile {
     pub wal_v8_batch_admission_size_3_4: AtomicU64,
     pub wal_v8_batch_admission_size_5_8: AtomicU64,
     pub wal_v8_batch_admission_size_9_plus: AtomicU64,
+    pub wal_v8_batch_admission_queue_wait_count: AtomicU64,
+    pub wal_v8_batch_admission_queue_wait_ns: AtomicU64,
+    pub wal_v8_batch_admission_combiner_handoff_count: AtomicU64,
+    pub wal_v8_batch_admission_combiner_handoff_ns: AtomicU64,
+    pub wal_v8_batch_admission_backpressure_stops: AtomicU64,
     pub wal_v8_extent_policy_fast_path_hit_count: AtomicU64,
     pub wal_v8_extent_policy_slow_path_lookahead_count: AtomicU64,
     pub wal_v8_extent_policy_slow_path_fallocate_only_count: AtomicU64,
@@ -1795,6 +1800,12 @@ impl WriteProfile {
         self.wal_v8_batch_admission_size_3_4.store(0, o);
         self.wal_v8_batch_admission_size_5_8.store(0, o);
         self.wal_v8_batch_admission_size_9_plus.store(0, o);
+        self.wal_v8_batch_admission_queue_wait_count.store(0, o);
+        self.wal_v8_batch_admission_queue_wait_ns.store(0, o);
+        self.wal_v8_batch_admission_combiner_handoff_count
+            .store(0, o);
+        self.wal_v8_batch_admission_combiner_handoff_ns.store(0, o);
+        self.wal_v8_batch_admission_backpressure_stops.store(0, o);
         self.wal_v8_extent_policy_fast_path_hit_count.store(0, o);
         self.wal_v8_extent_policy_slow_path_lookahead_count
             .store(0, o);
@@ -2003,6 +2014,19 @@ impl WriteProfile {
             wal_v8_batch_admission_size_3_4: self.wal_v8_batch_admission_size_3_4.load(o),
             wal_v8_batch_admission_size_5_8: self.wal_v8_batch_admission_size_5_8.load(o),
             wal_v8_batch_admission_size_9_plus: self.wal_v8_batch_admission_size_9_plus.load(o),
+            wal_v8_batch_admission_queue_wait_count: self
+                .wal_v8_batch_admission_queue_wait_count
+                .load(o),
+            wal_v8_batch_admission_queue_wait_ns: self.wal_v8_batch_admission_queue_wait_ns.load(o),
+            wal_v8_batch_admission_combiner_handoff_count: self
+                .wal_v8_batch_admission_combiner_handoff_count
+                .load(o),
+            wal_v8_batch_admission_combiner_handoff_ns: self
+                .wal_v8_batch_admission_combiner_handoff_ns
+                .load(o),
+            wal_v8_batch_admission_backpressure_stops: self
+                .wal_v8_batch_admission_backpressure_stops
+                .load(o),
             wal_v8_extent_policy_fast_path_hit_count: self
                 .wal_v8_extent_policy_fast_path_hit_count
                 .load(o),
@@ -2921,6 +2945,29 @@ impl WriteProfile {
     }
 
     #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_batch_admission_queue_wait(&self, wait_ns: u64) {
+        let o = std::sync::atomic::Ordering::Relaxed;
+        self.wal_v8_batch_admission_queue_wait_count.fetch_add(1, o);
+        self.wal_v8_batch_admission_queue_wait_ns
+            .fetch_add(wait_ns, o);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_batch_admission_combiner_handoff(&self, handoff_ns: u64) {
+        let o = std::sync::atomic::Ordering::Relaxed;
+        self.wal_v8_batch_admission_combiner_handoff_count
+            .fetch_add(1, o);
+        self.wal_v8_batch_admission_combiner_handoff_ns
+            .fetch_add(handoff_ns, o);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_batch_admission_backpressure_stop(&self) {
+        self.wal_v8_batch_admission_backpressure_stops
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
     pub(crate) fn record_wal_v8_point_buf_prealloc_permit_exhausted(&self) {
         self.wal_v8_point_buf_prealloc_permit_exhausted_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3716,6 +3763,11 @@ pub struct WriteProfileSnapshot {
     pub wal_v8_batch_admission_size_3_4: u64,
     pub wal_v8_batch_admission_size_5_8: u64,
     pub wal_v8_batch_admission_size_9_plus: u64,
+    pub wal_v8_batch_admission_queue_wait_count: u64,
+    pub wal_v8_batch_admission_queue_wait_ns: u64,
+    pub wal_v8_batch_admission_combiner_handoff_count: u64,
+    pub wal_v8_batch_admission_combiner_handoff_ns: u64,
+    pub wal_v8_batch_admission_backpressure_stops: u64,
     pub wal_v8_extent_policy_fast_path_hit_count: u64,
     pub wal_v8_extent_policy_slow_path_lookahead_count: u64,
     pub wal_v8_extent_policy_slow_path_fallocate_only_count: u64,
@@ -3882,6 +3934,21 @@ impl WriteProfileSnapshot {
             wal_v8_batch_admission_size_9_plus: self
                 .wal_v8_batch_admission_size_9_plus
                 .saturating_sub(before.wal_v8_batch_admission_size_9_plus),
+            wal_v8_batch_admission_queue_wait_count: self
+                .wal_v8_batch_admission_queue_wait_count
+                .saturating_sub(before.wal_v8_batch_admission_queue_wait_count),
+            wal_v8_batch_admission_queue_wait_ns: self
+                .wal_v8_batch_admission_queue_wait_ns
+                .saturating_sub(before.wal_v8_batch_admission_queue_wait_ns),
+            wal_v8_batch_admission_combiner_handoff_count: self
+                .wal_v8_batch_admission_combiner_handoff_count
+                .saturating_sub(before.wal_v8_batch_admission_combiner_handoff_count),
+            wal_v8_batch_admission_combiner_handoff_ns: self
+                .wal_v8_batch_admission_combiner_handoff_ns
+                .saturating_sub(before.wal_v8_batch_admission_combiner_handoff_ns),
+            wal_v8_batch_admission_backpressure_stops: self
+                .wal_v8_batch_admission_backpressure_stops
+                .saturating_sub(before.wal_v8_batch_admission_backpressure_stops),
             wal_v8_in_lock_data_buf_prealloc_used_count: self
                 .wal_v8_in_lock_data_buf_prealloc_used_count
                 .saturating_sub(before.wal_v8_in_lock_data_buf_prealloc_used_count),
@@ -5951,6 +6018,12 @@ impl MemTable {
         }
 
         false
+    }
+
+    pub(crate) fn v8_parallel_remaining_inflight_tickets(&self) -> Option<usize> {
+        self.wal
+            .as_ref()
+            .and_then(|wal| wal.v8_parallel_remaining_inflight_tickets())
     }
 
     pub(crate) fn admit_prepared_v8_point_pitr_wal_batch_only_with_guard<'a>(

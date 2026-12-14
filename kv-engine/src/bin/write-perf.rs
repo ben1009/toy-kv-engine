@@ -1805,6 +1805,11 @@ struct WalV8SequencerBatchAdmissionRecord {
     size_3_4: u64,
     size_5_8: u64,
     size_9_plus: u64,
+    queue_wait_count: u64,
+    queue_wait_mean_ns: f64,
+    combiner_handoff_count: u64,
+    combiner_handoff_mean_ns: f64,
+    backpressure_stops: u64,
 }
 
 #[cfg(feature = "bench")]
@@ -3919,6 +3924,24 @@ fn wal_pipeline_record(
                     size_3_4: profile.wal_v8_batch_admission_size_3_4,
                     size_5_8: profile.wal_v8_batch_admission_size_5_8,
                     size_9_plus: profile.wal_v8_batch_admission_size_9_plus,
+                    queue_wait_count: profile.wal_v8_batch_admission_queue_wait_count,
+                    queue_wait_mean_ns: if profile.wal_v8_batch_admission_queue_wait_count > 0 {
+                        (profile.wal_v8_batch_admission_queue_wait_ns as f64)
+                            / (profile.wal_v8_batch_admission_queue_wait_count as f64)
+                    } else {
+                        0.0
+                    },
+                    combiner_handoff_count: profile.wal_v8_batch_admission_combiner_handoff_count,
+                    combiner_handoff_mean_ns: if profile
+                        .wal_v8_batch_admission_combiner_handoff_count
+                        > 0
+                    {
+                        (profile.wal_v8_batch_admission_combiner_handoff_ns as f64)
+                            / (profile.wal_v8_batch_admission_combiner_handoff_count as f64)
+                    } else {
+                        0.0
+                    },
+                    backpressure_stops: profile.wal_v8_batch_admission_backpressure_stops,
                 }
             })
         },
