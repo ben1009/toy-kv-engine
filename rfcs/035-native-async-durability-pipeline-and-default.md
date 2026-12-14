@@ -116,3 +116,11 @@ Native Async replaces `V8 Segment` as the production default only when all of th
   2. `timer_fallback_count` dropped from `8–426` to `0` (`point1`, `point8`) and `2` (`point16`, `async_c16`), `bg_ready_to_retry` P99 dropped from `~271 µs` to `46.4–48.9 µs`, and `lock_wait_to_retry` P99 dropped from `~273 µs` to `4.7–34.6 µs`.
   3. API P99 improved by `9.76%–17.54%` across all 4 workloads (`19/20` pairs), `point16` TPS rose `+4.28%` (`5/5`), `async_c16` TPS rose `+1.36%` (`5/5`), `CPU/put` stayed flat (`-0.56%` to `+0.44%`), and `synchronous_extent_prepare_count` / `dropped_samples` were `0` across all 40 runs.
 
+## U6d Non-Bench Production Verification (2026-12-14)
+
+- **U6d** 110-run unprofiled `--no-default-features --release` A/B verification ([`docs/wal/benchmarks/rfc-035-u6d-gcp-20261214/README.md`](../docs/wal/benchmarks/rfc-035-u6d-gcp-20261214/README.md)) on `aa0ea08a` (after PR #717 promoted `EventDriven` `ExtentPending` into production `native_async`) across all 11 U5b workloads (`v8_segment` vs `v8_native`, 5 counterbalanced reps):
+  1. `CPU/put` improved on all `11/11` workload medians (`-4.20%` to `-18.07%`, `53/55` individual pairs; one outlier in `async_c32` `r1` at `86.02 µs`, `+53.10%`).
+  2. Compared with U5b (cross-run, separate GCP VMs), `point8` API P99 delta improved from `+33.33%` to `+2.34%` (TPS `-11.81%` → `-4.40%`), `point16` P99 from `+23.74%` to `+5.48%` (TPS `-7.27%` → `-2.62%`), `async_c16` P99 from `+29.84%` to `+9.35%` (TPS `-11.73%` → `-6.40%`), and `mixed` moved from FAIL to **PASS** (`+6.02%` TPS, `-4.96%` P99, `-18.07%` CPU/put).
+  3. Full promotion gate (`Δ TPS >= -2%` for Point/Mixed/Async or `>= -3%` for Batch, `Δ CPU <= 0%`, `Δ P99 <= +5%`) passed on `2/11` workloads (`batch64` on 5-rep medians with `2/5` pairs passing all three criteria, and `mixed`, up from `1/11` in U5b), while high-concurrency Point (`point32`, `async_c32`–`c128`) stayed capped near `~77.2K` vs `~79.5K` ops/s (`-2.72%` to `-3.00%`); `v8_native` remains opt-in as work proceeds to **RFC 039** (MVCC sequencer / admission splitting).
+
+
