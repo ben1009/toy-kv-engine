@@ -62,6 +62,7 @@ Native Async durability-pipeline optimization and default-promotion plan.
 - [RFC 035 U6b Event-Driven `ExtentPending` 40-run A/B on GCP (2026-12-14)](wal/benchmarks/rfc-035-u6b-gcp-20261214/README.md)
 - [RFC 035 U6d Non-Bench Production Verification 110-run A/B on GCP (2026-12-14)](wal/benchmarks/rfc-035-u6d-gcp-20261214/README.md)
 - [RFC 039 M1a.0 Sequencer CPU Attribution Closure 25-run diagnostic on GCP (2026-12-14)](wal/benchmarks/rfc-039-m1a0-gcp-20261214/README.md)
+- [RFC 039 M1a.0b Sequencer Lock Handoff Attribution 50-run diagnostic on GCP (2026-12-14)](wal/benchmarks/rfc-039-m1a0b-gcp-20261214/README.md)
 - [RFC 035 U5b productionized V8 Native Async 204-run qualification on GCP (2026-12-14)](wal/benchmarks/rfc-035-u5b-gcp-20261214/README.md)
 - [RFC 038 M2d contiguous ready DATA `writev + RWF_DSYNC` coalescing on `batch16` and `point1` (GCP, 2026-12-14)](wal/benchmarks/rfc-038-m2d-gcp-20261214/README.md)
 - [RFC 038 M4a `SlidingInitialize` vs `SlidingPointLookahead` on `batch16` (GCP, 2026-12-14)](wal/benchmarks/rfc-038-m4a-gcp-20261214/README.md)
