@@ -21,7 +21,7 @@ Scaling async client concurrency 4× (`async_c32` → `async_c128`) produces zer
 
 In RFC 035 U5b's instrumented `Point32` sequencer-diagnostic runs (`group3_point32_seq_diag`, `--features bench`, `n = 1,562` samples per run, distinct binary from U6d unprofiled production), `LsmMvccInner::admit_v8_point_put` held `self.write_lock` (`MutexLockKind::MvccSequencer`) for **`12.45 µs` mean CPU** (`14.72 µs` mean wall) on `v8_native` (`13.13 µs` CPU / `15.74 µs` wall on `v8_segment`), implying a conditional serial ceiling of `1,000,000 / 12.45 ≈ 80,341` ops/s (`~96.1%` saturated by U6d's `77.2K` ops/s).
 
-**Goal**: Reduce the serialized `MvccSequencer` critical section from `~12.45 µs` to **`<= 8.0 µs` mean CPU** (a theoretical serial-section ceiling of `~125K` ops/s; actual end-to-end throughput will still depend on downstream WAL, `MemTable`, and `io_uring` costs) by moving non-ordering work out of `self.write_lock` and consolidating/combining the remaining ordered admission path.
+**Goal (updated post-M1a.0)**: M1a.0 demonstrated that `~7.42 µs` of the `~11.66 µs` Full-Attribution `sequencer_hold_cpu` was nested substage instrumentation overhead; under outer-only `1/64` sampling, interior `sequencer_hold_cpu` is **`4.238 µs`** (`6.237 µs` interior `hold_wall`), corresponding to conditional capacity estimates of `~236K ops/s` (CPU) and `~160K ops/s` (wall) rather than an `80K` CPU-bound ceiling. This supersedes the original `<= 8.0 µs` critical-section CPU target and shifts RFC 039's primary question to why a `4.24 µs` CPU / `6.24 µs` wall interior critical section still plateaus at `~73–75K ops/s` with `81.52 µs` `sequencer_wait_wall`.
 
 ## 2. Current Critical-Section Audit
 
@@ -95,24 +95,25 @@ A simple RAII guard alone is insufficient. `PreparedAdmissionResources` **must**
 ## 4. Staged Execution Plan (M0 → M4)
 
 - **M0 — Design & Audit (this RFC)**: Document accurate code audit, `PreparedAdmissionResources` lifecycle, CPU budget closure requirement, and staged plan. No runtime changes.
-- **M1a.0 — CPU Attribution Closure (Diagnostics Only)**:
-  - No production logic changes. Measure a low-intrusion outer-only vs nested-subtimer control to separate diagnostic timer overhead from real `~6.698 µs` unattributed CPU, and record `try_preallocate_prepared_v8_point_buffer_only` hit rate, `register_extent_policy()` fast-path hit rate, and `FallocateOnly` lock frequency.
-- **M1a.1 — Quota Reservation + `PreparedAdmissionResources`**:
-  - Introduce `PreparedAdmissionResources` bound to the active WAL segment, move `WalV7ReservationOwner::reserve_batch()` (and `SourceSpoolLimit` reclamation) before `self.write_lock` with all 6 lifecycle constraints enforced.
-  - Validate with deterministic tests covering `commit_gate` Close → Reopen, Segment Rotation, Quota Exhaustion (`SourceSpoolLimit`), and Admission Failure + sanitizer CI + GCP `Point32` / `Async C32–C128` measurement.
-- **M1b — Buffer Fallback Allocation & Timestamp Sampling**:
-  - Move `DirectBufAllocation::new` fallback and `SystemTime::now()` wall-clock sampling out of `self.write_lock` (keeping monotonic `recorded_at` ordering along `commit_ts` and addressing `recorded_at_high_water.lock()` if M1a.0 attribution shows it is significant).
-  - Validate independently on GCP so M1a.1 and M1b gains remain cleanly attributable.
-- **M2 — `FrameJob` Splitting & Admission Bookkeeping Streamlining**:
-  - Move `WalV8FrameJob` construction and non-ordering `ticket_resources` bookkeeping out of `self.write_lock`, plus any `ExtentStateLock` / `FallocateOnly` cleanup justified by M1a.0 measurements.
-- **M3 — Ordered Batch Admission Combining / Sequencer–Coordinator Consolidation (Conditional)**:
-  - Driven by post-`M1`/`M2` measurements: if `sequencer_hold_cpu_ns` remains above `8.0 µs` or serialized lock handoffs still limit scaling, amortize `MvccSequencer` and `coordinator.alloc` lock acquisitions across concurrent ready writers (e.g., ordered batch admission combining) while preserving strict `commit_ts ↔ segment_ticket` order.
-- **M4 — Full Non-Bench Release Qualification (`--no-default-features --release`)**:
-  - Re-run the 11-workload (`v8_segment` vs `v8_native`) GCP matrix on unprofiled production binaries and re-evaluate RFC 035 default promotion.
+- **M1a.0 — CPU Attribution Closure (Diagnostics Only, Completed 2026-12-14)**:
+  - No production logic changes. 25-run `Point32` GCP experiment ([M1a.0 report](../docs/wal/benchmarks/rfc-039-m1a0-gcp-20261214/README.md)) compared outer-only vs full substage attribution: Arm C (`outer_only` `1/64`) measured **`4.238 µs`** interior `seq_hold_cpu` (`6.237 µs` `hold_wall`) vs Arm D (`full` `1/64`) **`11.659 µs`** (`13.691 µs` `hold_wall`). The **`+7.418 µs`** difference (~63.6% of Full Attribution) reflects the cost of enabling nested substage instrumentation (`CLOCK_THREAD_CPUTIME_ID` syscalls, TLS lookups, per-substage stat updates, and diagnostic bookkeeping), without claiming it isolates how much belonged to the original `6.698 µs` residual vs already-attributed substages. Conditional capacity estimates are `~236K ops/s` (CPU) and `~160K ops/s` (wall), while actual throughput is `~73.1K ops/s` (`13.67 µs` inter-op interval) with `81.52 µs` `sequencer_wait_wall`.
+  - Arm E hit-rate diagnostics (`TOYKV_BENCH_V8_SEQ_HIT_RATE_DIAG=1`): Point buffer preallocation hit **94.55%** (`94,551` hits / `5,449` permit-exhausted in-lock fallbacks / `0` ineligible); `register_extent_policy()` fast path hit **98.38%** (`98,382` hits / `1,618` `Lookahead` slow-path / `0` `FallocateOnly`).
+- **M1a.0b — Sequencer Lock Handoff & Downstream Supply Attribution (Next)**:
+  - Add a dedicated low-overhead continuous sequencer handoff timeline trace (`sequencer_full_hold_wall_ns`, `sequencer_handoff_gap_ns`, `sequencer_pending_waiters`, `sequencer_owner_cpu_change`) alongside existing `--mutex-lock-sample-every 64` (`mutex_diagnostics.rs`) aggregate lock diagnostics to measure full mutex hold wall, lock contention rate, unlock → next-acquire handoff gap, scheduler runqueue delay, `coordinator.alloc` and `ExtentState` lock contention, WAL ready/inflight supply, and MVCC publication wait.
+- **M1a.1 — Quota Reservation + `PreparedAdmissionResources` (Deferred pending M1a.0b)**:
+  - Deferred until M1a.0b determines whether per-op critical-section work vs lock handoff / downstream supply is the primary limiter. If needed, introduce `PreparedAdmissionResources` bound to the active WAL segment with all 6 lifecycle constraints enforced.
+- **M1b — Buffer Fallback Allocation & Timestamp Sampling (Deprioritized)**:
+  - Deprioritized (`94.55%` preallocation hit rate in M1a.0). Revisit only if remaining `5.45%` permit-exhausted fallbacks or `recorded_at_high_water.lock()` prove significant after M1a.0b.
+- **M2 — Extent Fast Path & Admission Bookkeeping (Deferred pending M1a.0b)**:
+  - `register_extent_policy()` already hits the lock-free fast path on `98.38%` of writes (`0` `FallocateOnly`), so extent fast-path changes are deferred; M1a.0b retains `ExtentState` lock-contention measurements to quantify the boundary-switch computation vs contention cost of the remaining `1,618` `Lookahead` slow-path calls.
+- **M3 — Ordered Batch Admission Combining / Sequencer–Coordinator Consolidation (Elevated Priority)**:
+  - Elevated priority if M1a.0b confirms frequent per-op `MvccSequencer` handoff / contention limits scaling: amortize `MvccSequencer` and `coordinator.alloc` lock acquisitions across concurrent ready writers while preserving strict `commit_ts ↔ segment_ticket` order.
+- **M4 — Full Non-Bench Release Qualification (`--no-default-features --release`, Retained)**:
+  - Re-run the 11-workload (`v8_segment` vs `v8_native`) GCP matrix on unprofiled production binaries (since `B − A` showed `+9.06%` CPU/put from `--features bench`) and re-evaluate RFC 035 default promotion.
 
 ## 5. Quantitative Gates, Non-Goals & Follow-Up Registry
 
-- **Primary Sequencer Gate**: `sequencer_hold_cpu_ns` mean reduced from `~12.45 µs` to **`<= 8.0 µs`** on `Point32` (`group3_point32_seq_diag`).
+- **Primary Sequencer Gate (Replaced post-M1a.0)**: The original `<= 8.0 µs` target was defined against full-attribution `group3_point32_seq_diag` (where comparable Arm D still measures `11.659 µs`, so Arm C's `4.238 µs` outer-only measurement does not claim the original gate passed). Because outer-only `1/64` sampling shows interior critical-section CPU is already `4.238 µs`, the original `<= 8.0 µs` gate is replaced; M1a.0b will establish the lock-handoff / supply gate.
 - **Scaling Gate**: Measurable throughput increase on `Point32` and `Async C32–C128` on non-`bench` Release builds without regressing `Point1`, `Point8`, `CPU/put`, or API `P99`.
 - **Safety Gate**: Zero regressions in `Check`, `Test`, `Safety` (ASan/LSan), and `Rolling` CI (recovery, rotation, PITR, serializable OCC).
 - **Non-Goals**: No WAL sharding, no Hybrid `fdatasync` drivers, no V8 on-disk format changes; keep `Native Async` unified `io_uring`.
