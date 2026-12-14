@@ -58,6 +58,7 @@ Native Async durability-pipeline optimization and default-promotion plan.
 
 ## Benchmark reports
 
+- [RFC 038 M2d contiguous ready DATA `writev + RWF_DSYNC` coalescing on `batch16` and `point1` (GCP, 2026-12-14)](wal/benchmarks/rfc-038-m2d-gcp-20261214/README.md)
 - [RFC 038 M4a `SlidingInitialize` vs `SlidingPointLookahead` on `batch16` (GCP, 2026-12-14)](wal/benchmarks/rfc-038-m4a-gcp-20261214/README.md)
 - [RFC 038 M2b & M2c `batch16` kernel trace and 2×2 factorial study on GCP, 2026-12-14](wal/benchmarks/rfc-038-m2bc-gcp-20261214/README.md)
 - [RFC 038 M1 Native Async `RWF_DSYNC` WAL 78-run A/B/C study on GCP, 2026-12-14](wal/benchmarks/rfc-038-m1-gcp-20261214/README.md)
