@@ -3,9 +3,10 @@ pub mod txn;
 mod watermark;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    ptr::NonNull,
     sync::Arc,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
 use bytes::Bytes;
@@ -36,6 +37,47 @@ const DRAIN_RECHECK: std::time::Duration = std::time::Duration::from_millis(1);
 pub(crate) const DEFAULT_V8_NATIVE_PREP_PERMITS: usize = 4;
 #[cfg(any(test, feature = "bench"))]
 const MAX_V8_NATIVE_PREP_PERMITS: usize = 64;
+const MAX_V8_BATCH_ADMISSION_MAX: usize = 16;
+
+fn v8_batch_admission_max_from_env() -> usize {
+    static MAX_BATCH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_BATCH.get_or_init(|| {
+        std::env::var("TOYKV_WAL_V8_BATCH_ADMISSION_MAX")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .map_or(1, |value| value.clamp(1, MAX_V8_BATCH_ADMISSION_MAX))
+    })
+}
+
+const BATCH_NODE_WAITING: u8 = 0;
+const BATCH_NODE_DONE: u8 = 1;
+const BATCH_NODE_BECOME_COMBINER: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct BatchAdmissionNodePtr(NonNull<()>);
+
+// SAFETY: `BatchAdmissionNode` only contains `Send` types and is accessed exclusively
+// by the owning waiter before enqueue / after `DONE`/`BECOME_COMBINER` release, and
+// by the single active combiner while popped from the queue.
+unsafe impl Send for BatchAdmissionNodePtr {}
+// SAFETY: `BatchAdmissionNodePtr` is only dereferenced by the single active combiner
+// while popped from the queue; no concurrent shared reads occur across threads.
+unsafe impl Sync for BatchAdmissionNodePtr {}
+
+#[derive(Default)]
+struct BatchAdmissionQueue {
+    combiner_running: bool,
+    waiters: VecDeque<BatchAdmissionNodePtr>,
+}
+
+struct BatchAdmissionNode<'mvcc, 'mem, 'g, 'w> {
+    state: AtomicU8,
+    waiter_thread: std::thread::Thread,
+    prepared: Option<PreparedV8PointPut<'mem>>,
+    memtable: &'mem MemTable,
+    guard: Option<&'g mut crate::wal::v8::leader::WriteExecutionGuard<'w>>,
+    result: Option<Result<AdmittedV8PointPut<'mvcc, 'mem>, anyhow::Error>>,
+}
 type WalPublish = (u64, Vec<u8>, Vec<u8>, Option<u64>);
 
 #[cfg(test)]
@@ -272,6 +314,9 @@ pub(crate) struct LsmMvccInner {
     pub(crate) v8_point_stage3_hook: Mutex<Option<V8PointStage3Hook>>,
     #[cfg(test)]
     pub(crate) v8_point_stage3_error_hook: Mutex<Option<V8PointStage3ErrorHook>>,
+    batch_admission_queue: Mutex<BatchAdmissionQueue>,
+    #[cfg(test)]
+    batch_admission_max_override: std::sync::atomic::AtomicUsize,
 }
 
 struct PublicationState {
@@ -755,7 +800,28 @@ impl LsmMvccInner {
             v8_point_stage3_hook: Mutex::new(None),
             #[cfg(test)]
             v8_point_stage3_error_hook: Mutex::new(None),
+            batch_admission_queue: Mutex::new(BatchAdmissionQueue::default()),
+            #[cfg(test)]
+            batch_admission_max_override: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_v8_batch_admission_max_for_test(&self, max: usize) {
+        self.batch_admission_max_override
+            .store(max.clamp(1, MAX_V8_BATCH_ADMISSION_MAX), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn effective_v8_batch_admission_max(&self) -> usize {
+        #[cfg(test)]
+        {
+            let override_val = self.batch_admission_max_override.load(Ordering::Relaxed);
+            if override_val > 0 {
+                return override_val;
+            }
+        }
+        v8_batch_admission_max_from_env()
     }
 
     #[cfg(feature = "bench")]
@@ -1701,14 +1767,187 @@ impl LsmMvccInner {
             crate::mem_table::WalCpuAttributionSample<'_>,
         >,
     ) -> Result<AdmittedV8PointPut<'mvcc, 'mem>, anyhow::Error> {
-        let PreparedV8PointPut {
-            prefixed,
-            point_scratch,
-            point_buffer_preallocated,
-        } = prepared;
+        let max_batch = self.effective_v8_batch_admission_max();
+        if max_batch <= 1 {
+            #[cfg(feature = "bench")]
+            let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
+            let write_lock_guard = self.write_lock.lock();
+            #[cfg(feature = "bench")]
+            if let Some(sample) = cpu_attribution.as_mut() {
+                let (wall_ns, cpu_ns) = phase_timer.finish();
+                sample.observation.sequencer_wait_wall_ns = wall_ns;
+                sample.observation.sequencer_wait_cpu_ns = cpu_ns;
+            }
+            let result = self.admit_v8_point_put_locked(
+                prepared,
+                memtable,
+                guard,
+                #[cfg(feature = "bench")]
+                cpu_attribution,
+            );
+            drop(write_lock_guard);
+            return result;
+        }
 
-        #[cfg(feature = "bench")]
-        let outer_only = Self::seq_diag_outer_only_enabled();
+        self.admit_v8_point_put_combining(
+            max_batch,
+            prepared,
+            memtable,
+            guard,
+            #[cfg(feature = "bench")]
+            cpu_attribution,
+        )
+    }
+
+    fn admit_v8_point_put_combining<'mvcc, 'mem, 'g, 'w>(
+        &'mvcc self,
+        max_batch: usize,
+        mut prepared: PreparedV8PointPut<'mem>,
+        memtable: &'mem MemTable,
+        mut guard: Option<&'g mut crate::wal::v8::leader::WriteExecutionGuard<'w>>,
+        #[cfg(feature = "bench")] cpu_attribution: &mut Option<
+            crate::mem_table::WalCpuAttributionSample<'_>,
+        >,
+    ) -> Result<AdmittedV8PointPut<'mvcc, 'mem>, anyhow::Error> {
+        let is_combiner = {
+            let mut queue = self.batch_admission_queue.lock();
+            if !queue.combiner_running {
+                queue.combiner_running = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if !is_combiner {
+            let mut node = BatchAdmissionNode {
+                state: AtomicU8::new(BATCH_NODE_WAITING),
+                waiter_thread: std::thread::current(),
+                prepared: Some(prepared),
+                memtable,
+                guard,
+                result: None,
+            };
+            let node_ptr = BatchAdmissionNodePtr(NonNull::from(&mut node).cast());
+            {
+                let mut queue = self.batch_admission_queue.lock();
+                if !queue.combiner_running {
+                    queue.combiner_running = true;
+                    // Fall through as combiner immediately with our own node values.
+                    prepared = node.prepared.take().expect("node prepared present");
+                    guard = node.guard.take();
+                    drop(queue);
+                    return self.run_v8_batch_combiner(
+                        max_batch,
+                        prepared,
+                        memtable,
+                        guard,
+                        #[cfg(feature = "bench")]
+                        cpu_attribution,
+                    );
+                }
+                queue.waiters.push_back(node_ptr);
+            }
+
+            loop {
+                let state = node.state.load(Ordering::Acquire);
+                if state != BATCH_NODE_WAITING {
+                    break;
+                }
+                std::thread::park();
+            }
+
+            if node.state.load(Ordering::Relaxed) == BATCH_NODE_DONE {
+                return node
+                    .result
+                    .take()
+                    .expect("combiner populated waiter result");
+            }
+            // Handed `BECOME_COMBINER`: this node was already popped from `queue.waiters`
+            // and owns the `combiner_running` token.
+            prepared = node.prepared.take().expect("node prepared present");
+            guard = node.guard.take();
+        }
+
+        self.run_v8_batch_combiner(
+            max_batch,
+            prepared,
+            memtable,
+            guard,
+            #[cfg(feature = "bench")]
+            cpu_attribution,
+        )
+    }
+
+    fn run_v8_batch_combiner<'mvcc, 'mem, 'g, 'w>(
+        &'mvcc self,
+        max_batch: usize,
+        prepared: PreparedV8PointPut<'mem>,
+        memtable: &'mem MemTable,
+        guard: Option<&'g mut crate::wal::v8::leader::WriteExecutionGuard<'w>>,
+        #[cfg(feature = "bench")] cpu_attribution: &mut Option<
+            crate::mem_table::WalCpuAttributionSample<'_>,
+        >,
+    ) -> Result<AdmittedV8PointPut<'mvcc, 'mem>, anyhow::Error> {
+        struct CombinerGuard<'mvcc> {
+            mvcc: &'mvcc LsmMvccInner,
+            popped: [Option<BatchAdmissionNodePtr>; MAX_V8_BATCH_ADMISSION_MAX],
+            popped_len: usize,
+            completed_len: usize,
+            handoff_done: bool,
+        }
+
+        impl Drop for CombinerGuard<'_> {
+            fn drop(&mut self) {
+                for slot in &mut self.popped[self.completed_len..self.popped_len] {
+                    if let Some(ptr) = slot.take() {
+                        // SAFETY: `ptr` points to a parked waiter's `BatchAdmissionNode` whose
+                        // stack frame remains alive until `BATCH_NODE_DONE` is stored.
+                        let node = unsafe {
+                            &mut *(ptr.0.as_ptr() as *mut BatchAdmissionNode<'_, '_, '_, '_>)
+                        };
+                        let thread = node.waiter_thread.clone();
+                        node.result = Some(Err(anyhow::anyhow!(
+                            "batch admission combiner exited unexpectedly"
+                        )));
+                        node.state.store(BATCH_NODE_DONE, Ordering::Release);
+                        thread.unpark();
+                    }
+                }
+                if !self.handoff_done {
+                    let next_thread = {
+                        let mut queue = self.mvcc.batch_admission_queue.lock();
+                        if let Some(next_ptr) = queue.waiters.pop_front() {
+                            // SAFETY: `next_ptr` points to a parked waiter's `BatchAdmissionNode`
+                            // whose stack frame remains alive until `BECOME_COMBINER` is stored.
+                            let next = unsafe {
+                                &mut *(next_ptr.0.as_ptr()
+                                    as *mut BatchAdmissionNode<'_, '_, '_, '_>)
+                            };
+                            let thread = next.waiter_thread.clone();
+                            next.state
+                                .store(BATCH_NODE_BECOME_COMBINER, Ordering::Release);
+                            Some(thread)
+                        } else {
+                            queue.combiner_running = false;
+                            None
+                        }
+                    };
+                    if let Some(thread) = next_thread {
+                        thread.unpark();
+                    }
+                }
+            }
+        }
+
+        let mut combiner_guard = CombinerGuard {
+            mvcc: self,
+            popped: [None; MAX_V8_BATCH_ADMISSION_MAX],
+            popped_len: 0,
+            completed_len: 0,
+            handoff_done: false,
+        };
+
         #[cfg(feature = "bench")]
         let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
         let write_lock_guard = self.write_lock.lock();
@@ -1718,6 +1957,114 @@ impl LsmMvccInner {
             sample.observation.sequencer_wait_wall_ns = wall_ns;
             sample.observation.sequencer_wait_cpu_ns = cpu_ns;
         }
+
+        let combiner_result = self.admit_v8_point_put_locked(
+            prepared,
+            memtable,
+            guard,
+            #[cfg(feature = "bench")]
+            cpu_attribution,
+        );
+
+        let extra_limit = max_batch
+            .saturating_sub(1)
+            .min(MAX_V8_BATCH_ADMISSION_MAX - 1);
+        if extra_limit > 0 {
+            let mut queue = self.batch_admission_queue.lock();
+            while combiner_guard.popped_len < extra_limit {
+                let Some(ptr) = queue.waiters.pop_front() else {
+                    break;
+                };
+                combiner_guard.popped[combiner_guard.popped_len] = Some(ptr);
+                combiner_guard.popped_len += 1;
+            }
+        }
+
+        let mut wake_threads: [Option<std::thread::Thread>; MAX_V8_BATCH_ADMISSION_MAX] =
+            std::array::from_fn(|_| None);
+        for idx in 0..combiner_guard.popped_len {
+            let ptr = combiner_guard.popped[idx]
+                .take()
+                .expect("popped slot populated");
+            // SAFETY: `ptr` points to a parked waiter's `BatchAdmissionNode` whose stack
+            // frame remains alive until `BATCH_NODE_DONE` is stored.
+            let node =
+                unsafe { &mut *(ptr.0.as_ptr() as *mut BatchAdmissionNode<'mvcc, 'mem, '_, '_>) };
+            let waiter_prepared = node.prepared.take().expect("waiter prepared present");
+            let waiter_guard = node.guard.take();
+            #[cfg(feature = "bench")]
+            let mut no_cpu_attr = None;
+            let res = self.admit_v8_point_put_locked(
+                waiter_prepared,
+                node.memtable,
+                waiter_guard,
+                #[cfg(feature = "bench")]
+                &mut no_cpu_attr,
+            );
+            wake_threads[idx] = Some(node.waiter_thread.clone());
+            node.result = Some(res);
+            node.state.store(BATCH_NODE_DONE, Ordering::Release);
+            combiner_guard.completed_len += 1;
+        }
+
+        #[cfg(feature = "bench")]
+        memtable
+            .write_profile()
+            .record_wal_v8_batch_admission(1 + combiner_guard.completed_len);
+
+        // Release the sequencer lock before unparking waiters or handing off combiner role.
+        drop(write_lock_guard);
+
+        for thread in wake_threads
+            .iter_mut()
+            .take(combiner_guard.completed_len)
+            .filter_map(Option::take)
+        {
+            thread.unpark();
+        }
+
+        let next_thread = {
+            let mut queue = self.batch_admission_queue.lock();
+            if let Some(next_ptr) = queue.waiters.pop_front() {
+                // SAFETY: `next_ptr` points to a parked waiter's `BatchAdmissionNode` whose
+                // stack frame remains alive until `BECOME_COMBINER` is stored.
+                let next = unsafe {
+                    &mut *(next_ptr.0.as_ptr() as *mut BatchAdmissionNode<'mvcc, 'mem, '_, '_>)
+                };
+                let thread = next.waiter_thread.clone();
+                next.state
+                    .store(BATCH_NODE_BECOME_COMBINER, Ordering::Release);
+                Some(thread)
+            } else {
+                queue.combiner_running = false;
+                None
+            }
+        };
+        combiner_guard.handoff_done = true;
+        if let Some(thread) = next_thread {
+            thread.unpark();
+        }
+
+        combiner_result
+    }
+
+    fn admit_v8_point_put_locked<'mvcc, 'mem>(
+        &'mvcc self,
+        prepared: PreparedV8PointPut<'mem>,
+        memtable: &'mem MemTable,
+        guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
+        #[cfg(feature = "bench")] cpu_attribution: &mut Option<
+            crate::mem_table::WalCpuAttributionSample<'_>,
+        >,
+    ) -> Result<AdmittedV8PointPut<'mvcc, 'mem>, anyhow::Error> {
+        let PreparedV8PointPut {
+            prefixed,
+            point_scratch,
+            point_buffer_preallocated,
+        } = prepared;
+
+        #[cfg(feature = "bench")]
+        let outer_only = Self::seq_diag_outer_only_enabled();
         #[cfg(feature = "bench")]
         let hold_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
 
@@ -1819,7 +2166,6 @@ impl LsmMvccInner {
             sample.observation.sequencer_hold_wall_ns = wall_ns;
             sample.observation.sequencer_hold_cpu_ns = cpu_ns;
         }
-        drop(write_lock_guard);
 
         Ok(AdmittedV8PointPut {
             commit_ts,
@@ -4144,5 +4490,143 @@ mod async_cancellation_tests {
         assert_eq!(mvcc.reserve_commit_ts().unwrap(), 3);
         mvcc.publish_commit_ts_async(3).await.unwrap();
         assert_eq!(mvcc.latest_commit_ts(), 3);
+    }
+}
+
+#[cfg(test)]
+mod rfc039_m3a_tests {
+    use crate::PitrWriterFormat;
+    use crate::lsm_storage::{KvEngine, LsmStorageOptions};
+    use crate::wal::WalIoMode;
+
+    fn open_v8_native_async_engine(
+        dir: &std::path::Path,
+        enable_pitr: bool,
+    ) -> std::sync::Arc<KvEngine> {
+        let mut options = LsmStorageOptions::default_for_test();
+        options.enable_wal = true;
+        options.pitr_writer_format = PitrWriterFormat::V8;
+        let engine = KvEngine::open_with_wal_io_mode(dir, options, WalIoMode::Parallel).unwrap();
+        if enable_pitr {
+            engine
+                .enable_pitr(crate::pitr::api::PitrOptions {
+                    repository: dir.join("pitr-repo"),
+                    config: crate::pitr::api::PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(60),
+                        max_segment_bytes: 16 * 1024 * 1024,
+                        max_unarchived_bytes: 64 * 1024 * 1024,
+                        max_source_spool_bytes: 128 * 1024 * 1024,
+                    },
+                    runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                })
+                .unwrap();
+        }
+        engine
+    }
+
+    #[test]
+    fn rfc039_m3a_batch_admission_concurrent_point_puts_preserve_order_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_v8_native_async_engine(dir.path(), true);
+        let mvcc = engine.inner.mvcc.as_ref().expect("mvcc enabled");
+        mvcc.set_v8_batch_admission_max_for_test(8);
+
+        let threads = 8usize;
+        let per_thread = 100usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let engine = std::sync::Arc::clone(&engine);
+                let barrier = std::sync::Arc::clone(&barrier);
+                s.spawn(move || {
+                    barrier.wait();
+                    for i in 0..per_thread {
+                        let key = format!("m3a-k-{t:02}-{i:04}");
+                        let val = format!("m3a-v-{t:02}-{i:04}-payload");
+                        engine.put(key.as_bytes(), val.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+
+        for t in 0..threads {
+            for i in 0..per_thread {
+                let key = format!("m3a-k-{t:02}-{i:04}");
+                let expected = format!("m3a-v-{t:02}-{i:04}-payload");
+                let got = engine.get(key.as_bytes()).unwrap().unwrap();
+                assert_eq!(got.as_ref(), expected.as_bytes());
+            }
+        }
+
+        #[cfg(feature = "bench")]
+        {
+            let snap = engine.write_profile();
+            assert!(snap.wal_v8_batch_admission_batches > 0);
+            assert_eq!(
+                snap.wal_v8_batch_admission_requests,
+                (threads * per_thread) as u64
+            );
+        }
+
+        engine.close().unwrap();
+        let reopened = open_v8_native_async_engine(dir.path(), false);
+        for t in 0..threads {
+            for i in 0..per_thread {
+                let key = format!("m3a-k-{t:02}-{i:04}");
+                let expected = format!("m3a-v-{t:02}-{i:04}-payload");
+                let got = reopened.get(key.as_bytes()).unwrap().unwrap();
+                assert_eq!(got.as_ref(), expected.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn rfc039_m3a_batch_admission_isolates_per_request_errors_without_hanging_waiters() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_v8_native_async_engine(dir.path(), true);
+        let mvcc = engine.inner.mvcc.as_ref().expect("mvcc enabled");
+        mvcc.set_v8_batch_admission_max_for_test(4);
+
+        // Close commit admission to force `reserve_commit_ts()` errors inside the combiner.
+        mvcc.stop_commit_admission(false).unwrap();
+        let threads = 4usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let engine = std::sync::Arc::clone(&engine);
+                let barrier = std::sync::Arc::clone(&barrier);
+                s.spawn(move || {
+                    barrier.wait();
+                    let key = format!("err-k-{t}");
+                    let res = engine.put(key.as_bytes(), b"val");
+                    assert!(res.is_err());
+                });
+            }
+        });
+
+        // Queue must be clean (`combiner_running == false`) and subsequent reopened admission
+        // works.
+        assert!(!mvcc.batch_admission_queue.lock().combiner_running);
+        mvcc.resume_commit_admission();
+        engine.put(b"after-err-k", b"after-err-v").unwrap();
+        assert_eq!(
+            engine.get(b"after-err-k").unwrap().unwrap().as_ref(),
+            b"after-err-v"
+        );
+    }
+
+    #[test]
+    fn rfc039_m3a_batch_admission_default_max_1_preserves_single_op_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_v8_native_async_engine(dir.path(), true);
+        let mvcc = engine.inner.mvcc.as_ref().expect("mvcc enabled");
+        mvcc.set_v8_batch_admission_max_for_test(1);
+
+        for i in 0..16 {
+            let key = format!("single-{i}");
+            engine.put(key.as_bytes(), b"v").unwrap();
+        }
+        #[cfg(feature = "bench")]
+        assert_eq!(engine.write_profile().wal_v8_batch_admission_batches, 0);
     }
 }

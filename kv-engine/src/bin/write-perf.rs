@@ -1788,6 +1788,23 @@ struct WalPipelineRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     sequencer_handoff_trace:
         Option<kv_engine_wrapper::wal::mutex_diagnostics::SequencerHandoffSnapshot>,
+    #[cfg(feature = "bench")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequencer_batch_admission: Option<WalV8SequencerBatchAdmissionRecord>,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+struct WalV8SequencerBatchAdmissionRecord {
+    max_batch_size: usize,
+    batches: u64,
+    requests: u64,
+    avg_batch_size: f64,
+    size_1: u64,
+    size_2: u64,
+    size_3_4: u64,
+    size_5_8: u64,
+    size_9_plus: u64,
 }
 
 #[cfg(feature = "bench")]
@@ -3880,6 +3897,31 @@ fn wal_pipeline_record(
                 })
         },
         sequencer_handoff_trace: engine.sequencer_handoff_trace_snapshot(),
+        sequencer_batch_admission: {
+            let max_batch_size = std::env::var("TOYKV_WAL_V8_BATCH_ADMISSION_MAX")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .map_or(1, |value| value.clamp(1, 16));
+            (profile.wal_v8_batch_admission_batches > 0 || max_batch_size > 1).then(|| {
+                let batches = profile.wal_v8_batch_admission_batches;
+                let requests = profile.wal_v8_batch_admission_requests;
+                WalV8SequencerBatchAdmissionRecord {
+                    max_batch_size,
+                    batches,
+                    requests,
+                    avg_batch_size: if batches > 0 {
+                        (requests as f64) / (batches as f64)
+                    } else {
+                        0.0
+                    },
+                    size_1: profile.wal_v8_batch_admission_size_1,
+                    size_2: profile.wal_v8_batch_admission_size_2,
+                    size_3_4: profile.wal_v8_batch_admission_size_3_4,
+                    size_5_8: profile.wal_v8_batch_admission_size_5_8,
+                    size_9_plus: profile.wal_v8_batch_admission_size_9_plus,
+                }
+            })
+        },
     }))
 }
 
