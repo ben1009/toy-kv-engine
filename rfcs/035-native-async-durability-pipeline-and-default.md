@@ -108,3 +108,11 @@ Native Async replaces `V8 Segment` as the production default only when all of th
   1. `io_uring` `IORING_OP_FSYNC` (`t5_to_t6`) takes `33.9–42.6 µs` end-to-end mean vs `6.3–24.6 µs` for synchronous `fdatasync()` in `v8_segment` (`+27.6 µs` on `point1`, `+15–21 µs` on `point8/16/async_c16`).
   2. `Short` coalescing (`8.0–12.4 µs` vs `24.5–45.0 µs` in `v8_segment`) increases `FRONTIER` / `Fsync` cycles by `+82.1%` on `point8` (`18,971` vs `10,420`) and `+24.5%` on `point16`, accounting for `+33.4 MiB` of `point8`'s `+72.6 MiB` total device write increase (`+10.1%`).
   3. `v8_native` exhibits `~261–262 µs` `extent_prepare` P99 across `point8/16/async_c16` alongside `wait_prev_cycle_observed` (`299–374 µs` P99, noting `v8_segment`'s `0.00 µs` reflects a different observation point) and `t5_to_t6` (`187–341 µs` P99); investigating the `~261 µs` `extent_prepare` tail is the immediate P0 follow-up before `mvcc_sequencer` / admission splitting.
+
+## U6b Event-Driven `ExtentPending` A/B Verification (2026-12-14)
+
+- **U6b** 40-run `--wal-durability-cycle-trace` A/B comparison ([`docs/wal/benchmarks/rfc-035-u6b-gcp-20261214/README.md`](../docs/wal/benchmarks/rfc-035-u6b-gcp-20261214/README.md)) on `point1`, `point8`, `point16`, and `async_c16` (`native_async` with `TOYKV_BENCH_V8_EXTENT_PENDING_RETRY_MODE=timer` vs `event_driven`, 5 counterbalanced reps) confirmed:
+  1. `extent_prepare` P99 dropped from `260.6–262.5 µs` to `35.61 µs` (`point8`, `-86.45%`, `5/5`), `109.01 µs` (`point16`, `-58.28%`, `5/5`), and `110.15 µs` (`async_c16`, `-58.01%`, `5/5`).
+  2. `timer_fallback_count` dropped from `8–426` to `0` (`point1`, `point8`) and `2` (`point16`, `async_c16`), `bg_ready_to_retry` P99 dropped from `~271 µs` to `46.4–48.9 µs`, and `lock_wait_to_retry` P99 dropped from `~273 µs` to `4.7–34.6 µs`.
+  3. API P99 improved by `9.76%–17.54%` across all 4 workloads (`19/20` pairs), `point16` TPS rose `+4.28%` (`5/5`), `async_c16` TPS rose `+1.36%` (`5/5`), `CPU/put` stayed flat (`-0.56%` to `+0.44%`), and `synchronous_extent_prepare_count` / `dropped_samples` were `0` across all 40 runs.
+
