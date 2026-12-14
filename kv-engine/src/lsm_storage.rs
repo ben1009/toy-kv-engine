@@ -10530,6 +10530,30 @@ impl KvEngine {
     }
 
     #[cfg(feature = "bench")]
+    /// Sampled durations from background extent-pending entry to ready transition.
+    pub fn wal_v8_extent_bg_pending_to_ready_samples(&self) -> Vec<u64> {
+        self.inner
+            .write_profile
+            .wal_v8_extent_bg_pending_to_ready_samples()
+    }
+
+    #[cfg(feature = "bench")]
+    /// Sampled durations from background extent-ready notification to poll retry.
+    pub fn wal_v8_extent_bg_ready_to_retry_samples(&self) -> Vec<u64> {
+        self.inner
+            .write_profile
+            .wal_v8_extent_bg_ready_to_retry_samples()
+    }
+
+    #[cfg(feature = "bench")]
+    /// Sampled durations from lock-contended extent-pending entry to poll retry.
+    pub fn wal_v8_extent_lock_wait_to_retry_samples(&self) -> Vec<u64> {
+        self.inner
+            .write_profile
+            .wal_v8_extent_lock_wait_to_retry_samples()
+    }
+
+    #[cfg(feature = "bench")]
     /// Number of sampled follower waits dropped after reaching the bounded limit.
     pub fn wal_v8_follower_wait_dropped_samples(&self) -> u64 {
         self.inner

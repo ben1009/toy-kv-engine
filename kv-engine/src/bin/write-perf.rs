@@ -1791,10 +1791,12 @@ struct WalV8ExtentPendingDiagnosticsRecord {
     background_wait_count: u64,
     wake_count: u64,
     timer_fallback_count: u64,
-    pending_to_ready_samples: u64,
-    pending_to_ready_mean_ns: Option<f64>,
-    ready_to_retry_samples: u64,
-    ready_to_retry_mean_ns: Option<f64>,
+    bg_pending_to_ready: WalV8DurabilityCycleStageSummary,
+    bg_ready_to_retry: WalV8DurabilityCycleStageSummary,
+    lock_wait_to_retry: WalV8DurabilityCycleStageSummary,
+    synchronous_extent_prepare_count: u64,
+    synchronous_extent_prepare_ns: u64,
+    synchronous_extent_prepare_max_ns: u64,
 }
 
 #[cfg(feature = "bench")]
@@ -3770,25 +3772,26 @@ fn wal_pipeline_record(
         durability_cycle_trace,
         extent_pending_diagnostics: (profile.wal_v8_extent_pending_entered_count > 0
             || profile.wal_v8_extent_pending_wake_count > 0
-            || profile.wal_v8_extent_pending_timer_fallback_count > 0)
+            || profile.wal_v8_extent_pending_timer_fallback_count > 0
+            || profile.wal_v8_sync_extent_prepare_count > 0)
             .then(|| WalV8ExtentPendingDiagnosticsRecord {
                 entered_count: profile.wal_v8_extent_pending_entered_count,
                 lock_contended_count: profile.wal_v8_extent_pending_lock_contended_count,
                 background_wait_count: profile.wal_v8_extent_pending_background_wait_count,
                 wake_count: profile.wal_v8_extent_pending_wake_count,
                 timer_fallback_count: profile.wal_v8_extent_pending_timer_fallback_count,
-                pending_to_ready_samples: profile.wal_v8_extent_pending_to_ready_samples,
-                pending_to_ready_mean_ns: (profile.wal_v8_extent_pending_to_ready_samples > 0)
-                    .then_some(
-                        profile.wal_v8_extent_pending_to_ready_ns_total as f64
-                            / profile.wal_v8_extent_pending_to_ready_samples as f64,
-                    ),
-                ready_to_retry_samples: profile.wal_v8_extent_ready_to_retry_samples,
-                ready_to_retry_mean_ns: (profile.wal_v8_extent_ready_to_retry_samples > 0)
-                    .then_some(
-                        profile.wal_v8_extent_ready_to_retry_ns_total as f64
-                            / profile.wal_v8_extent_ready_to_retry_samples as f64,
-                    ),
+                bg_pending_to_ready: summarize_ns_samples(
+                    engine.wal_v8_extent_bg_pending_to_ready_samples(),
+                ),
+                bg_ready_to_retry: summarize_ns_samples(
+                    engine.wal_v8_extent_bg_ready_to_retry_samples(),
+                ),
+                lock_wait_to_retry: summarize_ns_samples(
+                    engine.wal_v8_extent_lock_wait_to_retry_samples(),
+                ),
+                synchronous_extent_prepare_count: profile.wal_v8_sync_extent_prepare_count,
+                synchronous_extent_prepare_ns: profile.wal_v8_sync_extent_prepare_ns,
+                synchronous_extent_prepare_max_ns: profile.wal_v8_sync_extent_prepare_max_ns,
             }),
     }))
 }

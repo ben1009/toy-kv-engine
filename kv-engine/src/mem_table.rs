@@ -132,6 +132,17 @@ pub struct WriteProfile {
     pub wal_v8_extent_pending_to_ready_samples: AtomicU64,
     pub wal_v8_extent_ready_to_retry_ns_total: AtomicU64,
     pub wal_v8_extent_ready_to_retry_samples: AtomicU64,
+    pub wal_v8_extent_lock_wait_to_retry_ns_total: AtomicU64,
+    pub wal_v8_extent_lock_wait_to_retry_samples: AtomicU64,
+    pub wal_v8_sync_extent_prepare_count: AtomicU64,
+    pub wal_v8_sync_extent_prepare_ns: AtomicU64,
+    pub wal_v8_sync_extent_prepare_max_ns: AtomicU64,
+    #[cfg(feature = "bench")]
+    wal_v8_extent_bg_pending_to_ready_ns_vec: parking_lot::Mutex<Vec<u64>>,
+    #[cfg(feature = "bench")]
+    wal_v8_extent_bg_ready_to_retry_ns_vec: parking_lot::Mutex<Vec<u64>>,
+    #[cfg(feature = "bench")]
+    wal_v8_extent_lock_wait_to_retry_ns_vec: parking_lot::Mutex<Vec<u64>>,
     /// Count of `put_async` calls routed to blocking batch fallback.
     pub async_point_blocking_batch_count: AtomicU64,
     /// Count of `put_async` calls routed to blocking Point Put (`blocking_point`).
@@ -1666,6 +1677,17 @@ impl WriteProfile {
         self.wal_v8_extent_pending_to_ready_samples.store(0, o);
         self.wal_v8_extent_ready_to_retry_ns_total.store(0, o);
         self.wal_v8_extent_ready_to_retry_samples.store(0, o);
+        self.wal_v8_extent_lock_wait_to_retry_ns_total.store(0, o);
+        self.wal_v8_extent_lock_wait_to_retry_samples.store(0, o);
+        self.wal_v8_sync_extent_prepare_count.store(0, o);
+        self.wal_v8_sync_extent_prepare_ns.store(0, o);
+        self.wal_v8_sync_extent_prepare_max_ns.store(0, o);
+        #[cfg(feature = "bench")]
+        {
+            self.wal_v8_extent_bg_pending_to_ready_ns_vec.lock().clear();
+            self.wal_v8_extent_bg_ready_to_retry_ns_vec.lock().clear();
+            self.wal_v8_extent_lock_wait_to_retry_ns_vec.lock().clear();
+        }
         self.async_point_blocking_batch_count.store(0, o);
         self.async_point_blocking_point_count.store(0, o);
         self.async_point_native_count.store(0, o);
@@ -1845,6 +1867,15 @@ impl WriteProfile {
                 .wal_v8_extent_ready_to_retry_ns_total
                 .load(o),
             wal_v8_extent_ready_to_retry_samples: self.wal_v8_extent_ready_to_retry_samples.load(o),
+            wal_v8_extent_lock_wait_to_retry_ns_total: self
+                .wal_v8_extent_lock_wait_to_retry_ns_total
+                .load(o),
+            wal_v8_extent_lock_wait_to_retry_samples: self
+                .wal_v8_extent_lock_wait_to_retry_samples
+                .load(o),
+            wal_v8_sync_extent_prepare_count: self.wal_v8_sync_extent_prepare_count.load(o),
+            wal_v8_sync_extent_prepare_ns: self.wal_v8_sync_extent_prepare_ns.load(o),
+            wal_v8_sync_extent_prepare_max_ns: self.wal_v8_sync_extent_prepare_max_ns.load(o),
             async_point_blocking_batch_count: self.async_point_blocking_batch_count.load(o),
             async_point_blocking_point_count: self.async_point_blocking_point_count.load(o),
             async_point_native_count: self.async_point_native_count.load(o),
@@ -2631,6 +2662,10 @@ impl WriteProfile {
         self.wal_v8_extent_pending_to_ready_ns_total
             .fetch_add(nanos, o);
         self.wal_v8_extent_pending_to_ready_samples.fetch_add(1, o);
+        let mut samples = self.wal_v8_extent_bg_pending_to_ready_ns_vec.lock();
+        if samples.len() < 8192 {
+            samples.push(nanos);
+        }
     }
 
     #[cfg(feature = "bench")]
@@ -2639,6 +2674,46 @@ impl WriteProfile {
         self.wal_v8_extent_ready_to_retry_ns_total
             .fetch_add(nanos, o);
         self.wal_v8_extent_ready_to_retry_samples.fetch_add(1, o);
+        let mut samples = self.wal_v8_extent_bg_ready_to_retry_ns_vec.lock();
+        if samples.len() < 8192 {
+            samples.push(nanos);
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_extent_lock_wait_to_retry_ns(&self, nanos: u64) {
+        let o = std::sync::atomic::Ordering::Relaxed;
+        self.wal_v8_extent_lock_wait_to_retry_ns_total
+            .fetch_add(nanos, o);
+        self.wal_v8_extent_lock_wait_to_retry_samples
+            .fetch_add(1, o);
+        let mut samples = self.wal_v8_extent_lock_wait_to_retry_ns_vec.lock();
+        if samples.len() < 8192 {
+            samples.push(nanos);
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_sync_extent_prepare_ns(&self, nanos: u64) {
+        let o = std::sync::atomic::Ordering::Relaxed;
+        self.wal_v8_sync_extent_prepare_count.fetch_add(1, o);
+        self.wal_v8_sync_extent_prepare_ns.fetch_add(nanos, o);
+        self.wal_v8_sync_extent_prepare_max_ns.fetch_max(nanos, o);
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn wal_v8_extent_bg_pending_to_ready_samples(&self) -> Vec<u64> {
+        self.wal_v8_extent_bg_pending_to_ready_ns_vec.lock().clone()
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn wal_v8_extent_bg_ready_to_retry_samples(&self) -> Vec<u64> {
+        self.wal_v8_extent_bg_ready_to_retry_ns_vec.lock().clone()
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn wal_v8_extent_lock_wait_to_retry_samples(&self) -> Vec<u64> {
+        self.wal_v8_extent_lock_wait_to_retry_ns_vec.lock().clone()
     }
 
     #[cfg(feature = "bench")]
@@ -3363,6 +3438,11 @@ pub struct WriteProfileSnapshot {
     pub wal_v8_extent_pending_to_ready_samples: u64,
     pub wal_v8_extent_ready_to_retry_ns_total: u64,
     pub wal_v8_extent_ready_to_retry_samples: u64,
+    pub wal_v8_extent_lock_wait_to_retry_ns_total: u64,
+    pub wal_v8_extent_lock_wait_to_retry_samples: u64,
+    pub wal_v8_sync_extent_prepare_count: u64,
+    pub wal_v8_sync_extent_prepare_ns: u64,
+    pub wal_v8_sync_extent_prepare_max_ns: u64,
     pub async_point_blocking_batch_count: u64,
     pub async_point_blocking_point_count: u64,
     pub async_point_native_count: u64,
@@ -3497,6 +3577,21 @@ impl WriteProfileSnapshot {
             wal_v8_extent_ready_to_retry_samples: self
                 .wal_v8_extent_ready_to_retry_samples
                 .saturating_sub(before.wal_v8_extent_ready_to_retry_samples),
+            wal_v8_extent_lock_wait_to_retry_ns_total: self
+                .wal_v8_extent_lock_wait_to_retry_ns_total
+                .saturating_sub(before.wal_v8_extent_lock_wait_to_retry_ns_total),
+            wal_v8_extent_lock_wait_to_retry_samples: self
+                .wal_v8_extent_lock_wait_to_retry_samples
+                .saturating_sub(before.wal_v8_extent_lock_wait_to_retry_samples),
+            wal_v8_sync_extent_prepare_count: self
+                .wal_v8_sync_extent_prepare_count
+                .saturating_sub(before.wal_v8_sync_extent_prepare_count),
+            wal_v8_sync_extent_prepare_ns: self
+                .wal_v8_sync_extent_prepare_ns
+                .saturating_sub(before.wal_v8_sync_extent_prepare_ns),
+            wal_v8_sync_extent_prepare_max_ns: self
+                .wal_v8_sync_extent_prepare_max_ns
+                .max(before.wal_v8_sync_extent_prepare_max_ns),
             async_point_blocking_batch_count: self
                 .async_point_blocking_batch_count
                 .saturating_sub(before.async_point_blocking_batch_count),

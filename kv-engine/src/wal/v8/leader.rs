@@ -3280,9 +3280,11 @@ struct WalV8ExtentPendingWakeState {
     #[cfg(feature = "bench")]
     epoch: Instant,
     #[cfg(feature = "bench")]
-    pending_entered_at_ns: std::sync::atomic::AtomicU64,
+    bg_pending_entered_at_ns: std::sync::atomic::AtomicU64,
     #[cfg(feature = "bench")]
-    ready_at_ns: std::sync::atomic::AtomicU64,
+    bg_ready_at_ns: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "bench")]
+    lock_pending_entered_at_ns: std::sync::atomic::AtomicU64,
     #[cfg(feature = "bench")]
     profile: arc_swap::ArcSwapOption<crate::mem_table::WriteProfile>,
 }
@@ -3298,9 +3300,11 @@ impl WalV8ExtentPendingWakeState {
             #[cfg(feature = "bench")]
             epoch: Instant::now(),
             #[cfg(feature = "bench")]
-            pending_entered_at_ns: std::sync::atomic::AtomicU64::new(0),
+            bg_pending_entered_at_ns: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "bench")]
-            ready_at_ns: std::sync::atomic::AtomicU64::new(0),
+            bg_ready_at_ns: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "bench")]
+            lock_pending_entered_at_ns: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "bench")]
             profile: arc_swap::ArcSwapOption::empty(),
         }
@@ -3310,6 +3314,10 @@ impl WalV8ExtentPendingWakeState {
     fn now_ns(&self) -> u64 {
         let elapsed = self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         elapsed.max(1)
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
     }
 
     fn set_enabled(&self, enabled: bool) {
@@ -3326,7 +3334,7 @@ impl WalV8ExtentPendingWakeState {
     }
 
     fn arm_lock_wait(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
+        if self.is_enabled() {
             self.wait_lock.store(true, Ordering::SeqCst);
         }
     }
@@ -3336,8 +3344,7 @@ impl WalV8ExtentPendingWakeState {
     }
 
     fn arm_prepared_end_wait(&self, required_end: u64) {
-        let should_arm = self.enabled.load(Ordering::Relaxed) || cfg!(feature = "bench");
-        if should_arm {
+        if self.is_enabled() || cfg!(feature = "bench") {
             self.wait_required_end.store(required_end, Ordering::SeqCst);
         }
     }
@@ -3348,31 +3355,62 @@ impl WalV8ExtentPendingWakeState {
     }
 
     #[cfg(feature = "bench")]
-    fn record_entered(&self, lock_contended: bool) {
+    fn record_lock_entered(&self) {
         let now = self.now_ns();
-        let _ = self.pending_entered_at_ns.compare_exchange(
+        let _ = self.lock_pending_entered_at_ns.compare_exchange(
             0,
             now,
             Ordering::AcqRel,
             Ordering::Relaxed,
         );
         if let Some(profile) = self.profile.load().as_ref() {
-            profile.record_wal_v8_extent_pending_entered(lock_contended);
+            profile.record_wal_v8_extent_pending_entered(true);
         }
     }
 
     #[cfg(not(feature = "bench"))]
-    fn record_entered(&self, _lock_contended: bool) {}
+    fn record_lock_entered(&self) {}
 
     #[cfg(feature = "bench")]
-    fn record_ready_timestamp(&self) {
+    fn record_lock_resumed_if_pending(&self) {
+        let entered = self.lock_pending_entered_at_ns.swap(0, Ordering::AcqRel);
+        if entered > 0 {
+            let now = self.now_ns();
+            if let Some(profile) = self.profile.load().as_ref() {
+                profile.record_wal_v8_extent_lock_wait_to_retry_ns(now.saturating_sub(entered));
+            }
+        }
+    }
+
+    #[cfg(not(feature = "bench"))]
+    fn record_lock_resumed_if_pending(&self) {}
+
+    #[cfg(feature = "bench")]
+    fn record_bg_entered(&self) {
+        let now = self.now_ns();
+        let _ = self.bg_pending_entered_at_ns.compare_exchange(
+            0,
+            now,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+        if let Some(profile) = self.profile.load().as_ref() {
+            profile.record_wal_v8_extent_pending_entered(false);
+        }
+    }
+
+    #[cfg(not(feature = "bench"))]
+    fn record_bg_entered(&self) {}
+
+    #[cfg(feature = "bench")]
+    fn record_bg_ready_timestamp(&self) {
         let now = self.now_ns();
         if self
-            .ready_at_ns
+            .bg_ready_at_ns
             .compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            let entered = self.pending_entered_at_ns.load(Ordering::Acquire);
+            let entered = self.bg_pending_entered_at_ns.load(Ordering::Acquire);
             if entered > 0
                 && let Some(profile) = self.profile.load().as_ref()
             {
@@ -3382,12 +3420,12 @@ impl WalV8ExtentPendingWakeState {
     }
 
     #[cfg(not(feature = "bench"))]
-    fn record_ready_timestamp(&self) {}
+    fn record_bg_ready_timestamp(&self) {}
 
     #[cfg(feature = "bench")]
-    fn record_resumed_if_pending(&self) {
-        let entered = self.pending_entered_at_ns.swap(0, Ordering::AcqRel);
-        let ready = self.ready_at_ns.swap(0, Ordering::AcqRel);
+    fn record_bg_resumed_if_pending(&self) {
+        let entered = self.bg_pending_entered_at_ns.swap(0, Ordering::AcqRel);
+        let ready = self.bg_ready_at_ns.swap(0, Ordering::AcqRel);
         if entered > 0 && ready > 0 {
             let now = self.now_ns();
             if let Some(profile) = self.profile.load().as_ref() {
@@ -3397,10 +3435,10 @@ impl WalV8ExtentPendingWakeState {
     }
 
     #[cfg(not(feature = "bench"))]
-    fn record_resumed_if_pending(&self) {}
+    fn record_bg_resumed_if_pending(&self) {}
 
     fn trigger_wake(&self) {
-        if !self.enabled.load(Ordering::Relaxed) {
+        if !self.is_enabled() {
             return;
         }
         self.notified.store(true, Ordering::Release);
@@ -3414,6 +3452,9 @@ impl WalV8ExtentPendingWakeState {
     }
 
     fn on_prepared_end_advanced(&self, new_prepared_end: u64) {
+        if !self.is_enabled() && !cfg!(feature = "bench") {
+            return;
+        }
         std::sync::atomic::fence(Ordering::SeqCst);
         let required_end = self.wait_required_end.load(Ordering::Relaxed);
         if required_end > 0
@@ -3423,55 +3464,95 @@ impl WalV8ExtentPendingWakeState {
                 .compare_exchange(required_end, 0, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         {
-            self.record_ready_timestamp();
+            self.record_bg_ready_timestamp();
             self.trigger_wake();
         }
     }
 
     fn on_failed(&self) {
+        if !self.is_enabled() && !cfg!(feature = "bench") {
+            return;
+        }
         std::sync::atomic::fence(Ordering::SeqCst);
         let had_req = self.wait_required_end.swap(0, Ordering::AcqRel) > 0;
         let had_lock = self.wait_lock.swap(false, Ordering::AcqRel);
+        if had_req {
+            self.record_bg_ready_timestamp();
+        }
         if had_req || had_lock {
-            self.record_ready_timestamp();
             self.trigger_wake();
         }
     }
 
     fn on_state_unlocked(&self) {
+        if !self.is_enabled() {
+            return;
+        }
         std::sync::atomic::fence(Ordering::SeqCst);
         if self.wait_lock.load(Ordering::Relaxed) && self.wait_lock.swap(false, Ordering::AcqRel) {
-            self.record_ready_timestamp();
             self.trigger_wake();
         }
     }
 
     fn take_notified(&self) -> bool {
-        if !self.enabled.load(Ordering::Relaxed) {
+        if !self.is_enabled() {
             return false;
         }
         self.notified.swap(false, Ordering::AcqRel)
     }
 }
 
-struct ExtentStateGuard<'a> {
-    _timer: mutex_diagnostics::MutexLockTimer,
-    guard: Option<parking_lot::MutexGuard<'a, WalV8ExtentPreallocationState>>,
-    wake: &'a WalV8ExtentPendingWakeState,
+struct ExtentStateLock {
+    mutex: Mutex<WalV8ExtentPreallocationState>,
+    wake: Arc<WalV8ExtentPendingWakeState>,
 }
 
-impl<'a> ExtentStateGuard<'a> {
-    fn lock(
-        mutex: &'a Mutex<WalV8ExtentPreallocationState>,
-        wake: &'a WalV8ExtentPendingWakeState,
-    ) -> Self {
-        let (timer, guard) = mutex_diagnostics::lock(mutex, MutexLockKind::ExtentState);
+impl ExtentStateLock {
+    fn new(state: WalV8ExtentPreallocationState, wake: Arc<WalV8ExtentPendingWakeState>) -> Self {
         Self {
-            _timer: timer,
-            guard: Some(guard),
+            mutex: Mutex::new(state),
             wake,
         }
     }
+
+    fn lock(&self) -> ExtentStateGuard<'_> {
+        let (timer, guard) = mutex_diagnostics::lock(&self.mutex, MutexLockKind::ExtentState);
+        ExtentStateGuard {
+            timer: Some(timer),
+            guard: Some(guard),
+            wake: &self.wake,
+        }
+    }
+
+    fn try_lock(&self) -> Option<ExtentStateGuard<'_>> {
+        self.mutex.try_lock().map(|guard| ExtentStateGuard {
+            timer: None,
+            guard: Some(guard),
+            wake: &self.wake,
+        })
+    }
+
+    fn wait_condvar(&self, cv: &Condvar, guard: &mut ExtentStateGuard<'_>) {
+        // Condvar::wait releases the mutex while sleeping, so notify any lock waiter first.
+        self.wake.on_state_unlocked();
+        let inner = guard
+            .guard
+            .as_mut()
+            .expect("extent state guard missing during condvar wait");
+        if let Some(timer) = guard.timer.as_mut() {
+            let paused_at = timer.pause_for_condvar();
+            cv.wait(inner);
+            timer.resume_after_condvar(paused_at);
+        } else {
+            cv.wait(inner);
+        }
+    }
+}
+
+struct ExtentStateGuard<'a> {
+    timer: Option<mutex_diagnostics::MutexLockTimer>,
+    guard: Option<parking_lot::MutexGuard<'a, WalV8ExtentPreallocationState>>,
+    wake: &'a WalV8ExtentPendingWakeState,
 }
 
 impl std::ops::Deref for ExtentStateGuard<'_> {
@@ -3495,6 +3576,7 @@ impl std::ops::DerefMut for ExtentStateGuard<'_> {
 impl Drop for ExtentStateGuard<'_> {
     fn drop(&mut self) {
         drop(self.guard.take());
+        drop(self.timer.take());
         self.wake.on_state_unlocked();
     }
 }
@@ -3510,7 +3592,7 @@ struct WalV8ExtentPreallocator {
     source_allocation_unit: u64,
     reservation_owner: Option<Arc<WalV8ReservationOwner>>,
     strategy: WalV8ExtentPreparationStrategy,
-    state: Arc<Mutex<WalV8ExtentPreallocationState>>,
+    state: Arc<ExtentStateLock>,
     prepared_end_atomic: Arc<std::sync::atomic::AtomicU64>,
     failed_atomic: Arc<std::sync::atomic::AtomicBool>,
     last_lookahead_extent_start: Arc<std::sync::atomic::AtomicU64>,
@@ -3672,54 +3754,57 @@ impl WalV8ExtentPreallocator {
             "V8 extent lookahead requires a quota reservation owner"
         );
 
-        let state = Arc::new(Mutex::new(WalV8ExtentPreallocationState {
-            prepared_end: start_offset,
-            allocated_end: start_offset,
-            requested_end: start_offset,
-            background_request_pending: false,
-            extent_policies: WalV8ExtentPolicies::new(
-                start_offset,
-                window_bytes,
-                extent_policy_storage_kind,
-            ),
-            slack: Vec::new(),
-            window_preallocation_disabled: false,
-            failure: None,
-            #[cfg(feature = "bench")]
-            fallocate_calls: 0,
-            #[cfg(feature = "bench")]
-            allocated_bytes: 0,
-            #[cfg(feature = "bench")]
-            initialization_chunks: 0,
-            #[cfg(any(test, feature = "bench"))]
-            initialized_bytes: 0,
-            #[cfg(feature = "bench")]
-            initialization_elapsed_ns: 0,
-            #[cfg(feature = "bench")]
-            fallocate_elapsed_ns: 0,
-            #[cfg(feature = "bench")]
-            elapsed_ns: 0,
-            #[cfg(feature = "bench")]
-            wait_calls: 0,
-            #[cfg(feature = "bench")]
-            wait_ns: 0,
-            #[cfg(feature = "bench")]
-            lookahead_check_calls: 0,
-            #[cfg(feature = "bench")]
-            extent_policy_scan_diagnostics_enabled,
-            #[cfg(feature = "bench")]
-            extent_policy_entries_scanned: 0,
-            #[cfg(feature = "bench")]
-            extent_policy_map_max_entries: 0,
-            #[cfg(feature = "bench")]
-            lookahead_worker_cpu_ns: 0,
-        }));
+        let extent_pending_wake = Arc::new(WalV8ExtentPendingWakeState::new());
+        let state = Arc::new(ExtentStateLock::new(
+            WalV8ExtentPreallocationState {
+                prepared_end: start_offset,
+                allocated_end: start_offset,
+                requested_end: start_offset,
+                background_request_pending: false,
+                extent_policies: WalV8ExtentPolicies::new(
+                    start_offset,
+                    window_bytes,
+                    extent_policy_storage_kind,
+                ),
+                slack: Vec::new(),
+                window_preallocation_disabled: false,
+                failure: None,
+                #[cfg(feature = "bench")]
+                fallocate_calls: 0,
+                #[cfg(feature = "bench")]
+                allocated_bytes: 0,
+                #[cfg(feature = "bench")]
+                initialization_chunks: 0,
+                #[cfg(any(test, feature = "bench"))]
+                initialized_bytes: 0,
+                #[cfg(feature = "bench")]
+                initialization_elapsed_ns: 0,
+                #[cfg(feature = "bench")]
+                fallocate_elapsed_ns: 0,
+                #[cfg(feature = "bench")]
+                elapsed_ns: 0,
+                #[cfg(feature = "bench")]
+                wait_calls: 0,
+                #[cfg(feature = "bench")]
+                wait_ns: 0,
+                #[cfg(feature = "bench")]
+                lookahead_check_calls: 0,
+                #[cfg(feature = "bench")]
+                extent_policy_scan_diagnostics_enabled,
+                #[cfg(feature = "bench")]
+                extent_policy_entries_scanned: 0,
+                #[cfg(feature = "bench")]
+                extent_policy_map_max_entries: 0,
+                #[cfg(feature = "bench")]
+                lookahead_worker_cpu_ns: 0,
+            },
+            Arc::clone(&extent_pending_wake),
+        ));
         let prepared_end_atomic = Arc::new(std::sync::atomic::AtomicU64::new(start_offset));
         let failed_atomic = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let last_lookahead_extent_start = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let prepared = Arc::new(Condvar::new());
         let preparation_lock = Arc::new(Mutex::new(()));
-        let extent_pending_wake = Arc::new(WalV8ExtentPendingWakeState::new());
         #[cfg(test)]
         let worker_hook_for_test: WalV8LookaheadWorkerHook = Arc::new(Mutex::new(None));
         let (request_sender, worker) = if lookahead {
@@ -3770,7 +3855,7 @@ impl WalV8ExtentPreallocator {
                         Err(_) => Some("background V8 extent lookahead panicked".to_owned()),
                     };
                     if let Some(failure) = failure {
-                        let mut state = ExtentStateGuard::lock(&worker_state, &worker_failure_wake);
+                        let mut state = worker_state.lock();
                         worker_failed_atomic.store(true, std::sync::atomic::Ordering::Release);
                         worker_last_lookahead_extent_start
                             .store(u64::MAX, std::sync::atomic::Ordering::Release);
@@ -3907,8 +3992,7 @@ impl WalV8ExtentPreallocator {
         {
             return Ok(());
         }
-        let (_extent_state_timer, mut state) =
-            mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
+        let mut state = self.state.lock();
         if let Some(failure) = &state.failure {
             anyhow::bail!("V8 extent lookahead failed: {failure}");
         }
@@ -4053,23 +4137,29 @@ impl WalV8ExtentPreallocator {
         let mut state = match self.state.try_lock() {
             Some(guard) => guard,
             None => {
-                self.extent_pending_wake.arm_lock_wait();
-                if let Some(guard) = self.state.try_lock() {
-                    self.extent_pending_wake.clear_lock_wait();
-                    guard
+                if self.extent_pending_wake.is_enabled() {
+                    self.extent_pending_wake.arm_lock_wait();
+                    if let Some(guard) = self.state.try_lock() {
+                        self.extent_pending_wake.clear_lock_wait();
+                        guard
+                    } else {
+                        self.extent_pending_wake.record_lock_entered();
+                        return Ok(ExtentReadiness::BackgroundPending);
+                    }
                 } else {
-                    self.extent_pending_wake.record_entered(true);
+                    self.extent_pending_wake.record_lock_entered();
                     return Ok(ExtentReadiness::BackgroundPending);
                 }
             }
         };
+        self.extent_pending_wake.record_lock_resumed_if_pending();
         if let Some(failure) = &state.failure {
             self.extent_pending_wake.clear_all_waits();
             anyhow::bail!("V8 extent preparation failed: {failure}");
         }
         if required_end <= state.prepared_end {
             self.extent_pending_wake.clear_all_waits();
-            self.extent_pending_wake.record_resumed_if_pending();
+            self.extent_pending_wake.record_bg_resumed_if_pending();
             let pending =
                 self.consume_source_credit_collect_locked(&mut state, start, required_end)?;
             let _detached_guard = (!pending.is_empty())
@@ -4084,7 +4174,7 @@ impl WalV8ExtentPreallocator {
         }
         if self.strategy.uses_lookahead() {
             self.extent_pending_wake.arm_prepared_end_wait(required_end);
-            self.extent_pending_wake.record_entered(false);
+            self.extent_pending_wake.record_bg_entered();
             if required_end > state.requested_end {
                 if !state.background_request_pending {
                     self.worker_handle.send(
@@ -4120,8 +4210,7 @@ impl WalV8ExtentPreallocator {
         }
         if self.strategy.uses_lookahead()
             && (!self.strategy.is_point_only() || {
-                let (_extent_state_timer, mut state) =
-                    mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
+                let mut state = self.state.lock();
                 self.has_unprepared_lookahead_extent(&mut state, required_end)
             })
         {
@@ -4149,7 +4238,7 @@ impl WalV8ExtentPreallocator {
                 mutex_diagnostics::lock(&self.preparation_lock, MutexLockKind::ExtentPreparation)
             })
             .unzip();
-        let mut state = ExtentStateGuard::lock(&self.state, &self.extent_pending_wake);
+        let mut state = self.state.lock();
         if let Some(failure) = &state.failure {
             anyhow::bail!("V8 extent preparation failed: {failure}");
         }
@@ -4245,17 +4334,17 @@ impl WalV8ExtentPreallocator {
         state.prepared_end = target_end;
         self.prepared_end_atomic
             .store(target_end, std::sync::atomic::Ordering::Release);
-        self.extent_pending_wake
-            .on_prepared_end_advanced(target_end);
         #[cfg(feature = "bench")]
         {
             state.allocated_bytes = state.allocated_bytes.saturating_add(allocated_bytes);
         }
-
         ensure!(
             state.prepared_end >= required_end,
             "V8 sliding extent preparation did not cover the requested write"
         );
+        drop(state);
+        self.extent_pending_wake
+            .on_prepared_end_advanced(target_end);
 
         Ok(())
     }
@@ -4272,8 +4361,7 @@ impl WalV8ExtentPreallocator {
             required_end <= self.max_file_size,
             "V8 sliding extent preparation exceeds the WAL segment limit"
         );
-        let (_extent_state_timer, mut state) =
-            mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
+        let mut state = self.state.lock();
         if let Some(failure) = &state.failure {
             anyhow::bail!("V8 extent lookahead failed: {failure}");
         }
@@ -4301,8 +4389,7 @@ impl WalV8ExtentPreallocator {
 
     fn wait_for_prepared_through(&self, required_end: u64) -> Result<()> {
         self.queue_background_preparation(required_end)?;
-        let (mut extent_state_timer, mut state) =
-            mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
+        let mut state = self.state.lock();
         while required_end > state.prepared_end && state.failure.is_none() {
             #[cfg(feature = "bench")]
             {
@@ -4310,9 +4397,7 @@ impl WalV8ExtentPreallocator {
             }
             #[cfg(feature = "bench")]
             let wait_started = Instant::now();
-            let paused_at = extent_state_timer.pause_for_condvar();
-            self.prepared.wait(&mut state);
-            extent_state_timer.resume_after_condvar(paused_at);
+            self.state.wait_condvar(&self.prepared, &mut state);
             #[cfg(feature = "bench")]
             {
                 state.wait_ns = state.wait_ns.saturating_add(
@@ -4344,8 +4429,7 @@ impl WalV8ExtentPreallocator {
             return Ok(());
         };
         let (to_release, _detached_guard) = {
-            let (_extent_state_timer, mut state) =
-                mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
+            let mut state = self.state.lock();
             let to_release = self.consume_source_credit_collect_locked(&mut state, start, end)?;
             let guard = (!to_release.is_empty())
                 .then(|| CreditTransferGuard::enter(&self.in_flight_detached_slack_releases));
@@ -4412,8 +4496,7 @@ impl WalV8ExtentPreallocator {
         };
         let mut to_release = smallvec::SmallVec::<[(u64, u64); 4]>::new();
         let local_guard = {
-            let (_extent_state_timer, mut state) =
-                mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
+            let mut state = self.state.lock();
             for window in &mut state.slack {
                 if window.pending_release_bytes == 0 {
                     continue;
@@ -4472,8 +4555,7 @@ impl WalV8ExtentPreallocator {
                 mutex_diagnostics::lock(&self.preparation_lock, MutexLockKind::ExtentPreparation)
             })
             .unzip();
-        let (_extent_state_timer, mut state) =
-            mutex_diagnostics::lock(&self.state, MutexLockKind::ExtentState);
+        let mut state = self.state.lock();
         state.window_preallocation_disabled = true;
         self.last_lookahead_extent_start
             .store(u64::MAX, std::sync::atomic::Ordering::Release);
@@ -4557,7 +4639,7 @@ impl Drop for WalV8ExtentPreallocator {
 struct WalV8ExtentLookaheadWorker {
     data_file: File,
     requests: mpsc::Receiver<()>,
-    state: Arc<Mutex<WalV8ExtentPreallocationState>>,
+    state: Arc<ExtentStateLock>,
     prepared_end_atomic: Arc<std::sync::atomic::AtomicU64>,
     prepared: Arc<Condvar>,
     preparation_lock: Arc<Mutex<()>>,
@@ -4597,8 +4679,7 @@ impl WalV8ExtentLookaheadWorker {
             let (_preparation_timer, _preparation) =
                 mutex_diagnostics::lock(&preparation_lock, MutexLockKind::ExtentPreparation);
             loop {
-                let (_extent_state_timer, mut state_guard) =
-                    mutex_diagnostics::lock(&state, MutexLockKind::ExtentState);
+                let mut state_guard = state.lock();
                 let required_end = state_guard.requested_end;
                 if required_end <= state_guard.prepared_end {
                     state_guard.background_request_pending = false;
@@ -4650,7 +4731,6 @@ impl WalV8ExtentLookaheadWorker {
                 let allocated_start = state_guard.allocated_end;
                 let mut preallocation_disabled = state_guard.window_preallocation_disabled;
                 drop(state_guard);
-                drop(_extent_state_timer);
 
                 let mut fallocate_calls = 0_u64;
                 let allocation_started = Instant::now();
@@ -4675,7 +4755,7 @@ impl WalV8ExtentLookaheadWorker {
                 let allocation_elapsed_ns =
                     u64::try_from(allocation_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
-                let mut state_guard = ExtentStateGuard::lock(&state, &extent_pending_wake);
+                let mut state_guard = state.lock();
                 ensure!(
                     state_guard.allocated_end == allocated_start,
                     "V8 extent lookahead lost its serialized allocation prefix"
@@ -4700,7 +4780,7 @@ impl WalV8ExtentLookaheadWorker {
                 drop(state_guard);
 
                 loop {
-                    let mut state_guard = ExtentStateGuard::lock(&state, &extent_pending_wake);
+                    let mut state_guard = state.lock();
                     let initialized_start = state_guard.prepared_end;
                     if initialized_start >= allocated_end {
                         break;
@@ -4725,6 +4805,7 @@ impl WalV8ExtentLookaheadWorker {
                         state_guard.prepared_end = extent_end;
                         prepared_end_atomic.store(extent_end, std::sync::atomic::Ordering::Release);
                         prepared.notify_all();
+                        drop(state_guard);
                         extent_pending_wake.on_prepared_end_advanced(extent_end);
                         continue;
                     }
@@ -4758,12 +4839,10 @@ impl WalV8ExtentLookaheadWorker {
                     })?;
 
                     #[allow(unused_mut)]
-                    let (extent_state_timer, mut state_guard) =
-                        mutex_diagnostics::lock(&state, MutexLockKind::ExtentState);
+                    let mut state_guard = state.lock();
                     let new_prepared_end = state_guard.prepared_end;
                     prepared_end_atomic
                         .store(new_prepared_end, std::sync::atomic::Ordering::Release);
-                    extent_pending_wake.on_prepared_end_advanced(new_prepared_end);
                     ensure!(
                         state_guard.prepared_end == initialized_end,
                         "V8 extent lookahead failed to publish its initialized prefix"
@@ -4796,8 +4875,8 @@ impl WalV8ExtentLookaheadWorker {
                     #[cfg(not(feature = "bench"))]
                     let _ = initialization_started;
                     drop(state_guard);
-                    drop(extent_state_timer);
                     prepared.notify_all();
+                    extent_pending_wake.on_prepared_end_advanced(new_prepared_end);
                 }
             }
         }
@@ -4807,7 +4886,7 @@ impl WalV8ExtentLookaheadWorker {
 }
 
 fn initialize_v8_extent_chunk(
-    state: &Mutex<WalV8ExtentPreallocationState>,
+    state: &ExtentStateLock,
     initialized_start: u64,
     initialized_end: u64,
     write_chunk: impl FnOnce() -> Result<()>,
@@ -4818,8 +4897,7 @@ fn initialize_v8_extent_chunk(
     );
     write_chunk()?;
 
-    let (_extent_state_timer, mut state) =
-        mutex_diagnostics::lock(state, MutexLockKind::ExtentState);
+    let mut state = state.lock();
     ensure!(
         state.prepared_end == initialized_start,
         "V8 extent lookahead lost its serialized initialization prefix"
@@ -10656,6 +10734,8 @@ struct WalV8DurabilityStateMachine {
     extent_pending_notified_for_poll: bool,
     #[cfg(feature = "bench")]
     extent_pending_timer_fallback_in_poll: bool,
+    #[cfg(feature = "bench")]
+    sync_extent_prepare_ns_in_poll: Option<u64>,
 }
 
 #[cfg(feature = "bench")]
@@ -10680,6 +10760,8 @@ impl WalV8DurabilityStateMachine {
             extent_pending_notified_for_poll: false,
             #[cfg(feature = "bench")]
             extent_pending_timer_fallback_in_poll: false,
+            #[cfg(feature = "bench")]
+            sync_extent_prepare_ns_in_poll: None,
         }
     }
 
@@ -10935,10 +11017,17 @@ impl WalV8DurabilityStateMachine {
             drop(cycle);
             anyhow::bail!("NeedsPreparation cycle already consumed extent source credit");
         }
+        #[cfg(feature = "bench")]
+        let sync_started = Instant::now();
         if let Err(error) = prepare_extent_fallback(cycle.reservation.frame_offset, required_end) {
             self.poison();
             drop(cycle);
             return Err(error);
+        }
+        #[cfg(feature = "bench")]
+        {
+            self.sync_extent_prepare_ns_in_poll =
+                Some(sync_started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         }
         cycle.extent_credit_consumed = true;
         self.begin_cycle(cycle)
@@ -11348,12 +11437,19 @@ impl WalV8DurabilityStateMachine {
                     drop(cycle);
                     anyhow::bail!("NeedsPreparation cycle already consumed extent source credit");
                 }
+                #[cfg(feature = "bench")]
+                let sync_started = Instant::now();
                 if let Err(error) =
                     prepare_extent_fallback(cycle.reservation.frame_offset, required_end)
                 {
                     self.poison();
                     drop(cycle);
                     return Err(error);
+                }
+                #[cfg(feature = "bench")]
+                {
+                    self.sync_extent_prepare_ns_in_poll =
+                        Some(sync_started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
                 }
                 cycle.extent_credit_consumed = true;
                 let buffer = cycle
@@ -13895,6 +13991,12 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     && let Some(profile) = self.progress.profile()
                 {
                     profile.record_wal_v8_extent_pending_timer_fallback();
+                }
+                #[cfg(feature = "bench")]
+                if let Some(sync_ns) = self.state_machine.sync_extent_prepare_ns_in_poll.take()
+                    && let Some(profile) = self.progress.profile()
+                {
+                    profile.record_wal_v8_sync_extent_prepare_ns(sync_ns);
                 }
                 if self.state_machine.is_poisoned() {
                     self.state_machine.coordinator.wake_segment_driver_waiters();
@@ -43620,6 +43722,80 @@ mod tests {
 
     #[test]
     fn u6b_extent_pending_event_driven_wakes_on_lock_contention_release() {
+        let wake_state = Arc::new(WalV8ExtentPendingWakeState::new());
+        wake_state.set_enabled(true);
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        wake_state.set_embedded_worker_wake(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let state_lock = ExtentStateLock::new(
+            WalV8ExtentPreallocationState {
+                prepared_end: FRAME_LEN_U64,
+                allocated_end: FRAME_LEN_U64,
+                requested_end: FRAME_LEN_U64,
+                background_request_pending: false,
+                extent_policies: WalV8ExtentPolicies::new(
+                    FRAME_LEN_U64,
+                    64 * 1024,
+                    WalV8ExtentPolicyStorageKind::Vec,
+                ),
+                slack: Vec::new(),
+                window_preallocation_disabled: false,
+                failure: None,
+                #[cfg(feature = "bench")]
+                fallocate_calls: 0,
+                #[cfg(feature = "bench")]
+                allocated_bytes: 0,
+                #[cfg(feature = "bench")]
+                initialization_chunks: 0,
+                #[cfg(any(test, feature = "bench"))]
+                initialized_bytes: 0,
+                #[cfg(feature = "bench")]
+                initialization_elapsed_ns: 0,
+                #[cfg(feature = "bench")]
+                fallocate_elapsed_ns: 0,
+                #[cfg(feature = "bench")]
+                elapsed_ns: 0,
+                #[cfg(feature = "bench")]
+                wait_calls: 0,
+                #[cfg(feature = "bench")]
+                wait_ns: 0,
+                #[cfg(feature = "bench")]
+                lookahead_check_calls: 0,
+                #[cfg(feature = "bench")]
+                extent_policy_scan_diagnostics_enabled: false,
+                #[cfg(feature = "bench")]
+                extent_policy_entries_scanned: 0,
+                #[cfg(feature = "bench")]
+                extent_policy_map_max_entries: 0,
+                #[cfg(feature = "bench")]
+                lookahead_worker_cpu_ns: 0,
+            },
+            Arc::clone(&wake_state),
+        );
+
+        // 1. Contention on `.lock()` wakes on drop.
+        let guard = state_lock.lock();
+        assert!(state_lock.try_lock().is_none());
+        wake_state.arm_lock_wait();
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        drop(guard);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(wake_state.take_notified());
+        assert!(!wake_state.take_notified());
+
+        // 2. Contention on `.try_lock()` also wakes on drop.
+        let guard2 = state_lock.try_lock().expect("try_lock must succeed");
+        wake_state.arm_lock_wait();
+        drop(guard2);
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert!(wake_state.take_notified());
+    }
+
+    #[test]
+    fn u6b_extent_pending_event_driven_wakes_on_background_failure() {
         let wake_state = WalV8ExtentPendingWakeState::new();
         wake_state.set_enabled(true);
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -43628,58 +43804,98 @@ mod tests {
             wakes_cb.fetch_add(1, Ordering::Relaxed);
         }));
 
-        let state = Mutex::new(WalV8ExtentPreallocationState {
-            prepared_end: FRAME_LEN_U64,
-            allocated_end: FRAME_LEN_U64,
-            requested_end: FRAME_LEN_U64,
-            background_request_pending: false,
-            extent_policies: WalV8ExtentPolicies::new(
-                FRAME_LEN_U64,
-                64 * 1024,
-                WalV8ExtentPolicyStorageKind::Vec,
-            ),
-            slack: Vec::new(),
-            window_preallocation_disabled: false,
-            failure: None,
-            #[cfg(feature = "bench")]
-            fallocate_calls: 0,
-            #[cfg(feature = "bench")]
-            allocated_bytes: 0,
-            #[cfg(feature = "bench")]
-            initialization_chunks: 0,
-            #[cfg(any(test, feature = "bench"))]
-            initialized_bytes: 0,
-            #[cfg(feature = "bench")]
-            initialization_elapsed_ns: 0,
-            #[cfg(feature = "bench")]
-            fallocate_elapsed_ns: 0,
-            #[cfg(feature = "bench")]
-            elapsed_ns: 0,
-            #[cfg(feature = "bench")]
-            wait_calls: 0,
-            #[cfg(feature = "bench")]
-            wait_ns: 0,
-            #[cfg(feature = "bench")]
-            lookahead_check_calls: 0,
-            #[cfg(feature = "bench")]
-            extent_policy_scan_diagnostics_enabled: false,
-            #[cfg(feature = "bench")]
-            extent_policy_entries_scanned: 0,
-            #[cfg(feature = "bench")]
-            extent_policy_map_max_entries: 0,
-            #[cfg(feature = "bench")]
-            lookahead_worker_cpu_ns: 0,
-        });
-
-        let guard = ExtentStateGuard::lock(&state, &wake_state);
-        assert!(state.try_lock().is_none());
-        wake_state.arm_lock_wait();
-        assert_eq!(wakes.load(Ordering::Relaxed), 0);
-
-        drop(guard);
+        wake_state.arm_prepared_end_wait(8192);
+        wake_state.on_failed();
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
         assert!(wake_state.take_notified());
         assert!(!wake_state.take_notified());
+    }
+
+    #[test]
+    fn u6b_extent_pending_event_driven_handles_early_notification_before_pending_installed()
+    -> Result<()> {
+        let wake_state = WalV8ExtentPendingWakeState::new();
+        wake_state.set_enabled(true);
+        wake_state.arm_prepared_end_wait(FRAME_LEN_U64 * 2);
+        // Notification arrives before `enter_extent_pending` installs the pending slot.
+        wake_state.on_prepared_end_advanced(FRAME_LEN_U64 * 2);
+
+        let wal_header = header();
+        let initial_prefix_digest = wal_header.initial_prefix_digest()?;
+        let coordinator = WalV8ParallelCoordinator::new(
+            wal_header,
+            WalV8ParallelConfig {
+                next_ticket: 0,
+                next_data_offset: HEADER_LEN_U64 + FRAME_LEN_U64,
+                last_commit_ts: 0,
+                last_recorded_at: None,
+                durable_prefix_digest: initial_prefix_digest,
+                max_inflight_tickets: 16,
+                max_inflight_bytes: 16 * 1024 * 1024,
+                max_file_size: MAX_WAL_FILE_SIZE,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )?;
+        let mut sm = WalV8DurabilityStateMachine::new(coordinator.clone());
+        let b0 = batch(1);
+        let encoded = PreparedWalV8Batch::<()>::preflight(&b0, LIVE_WAL_V5_LIMITS, |_| Ok(()))?
+            .admit(&coordinator)?
+            .encode()?;
+        let digest = encoded.digest_ready()?;
+        let ticket = digest.segment_ticket;
+        let _ = coordinator.publish_digest_and_frames_ready_before_data(digest, false)?;
+        let _guard = encoded.into_durability_guard();
+        let _ = coordinator.apply_worker_data_group_and_snapshot(&(0..1))?;
+        let reservation = coordinator.reserve_frontier(ticket + 1)?;
+        let t0 = Instant::now();
+        let cycle = PendingDurabilityCycle {
+            reservation,
+            first_ticket: 0,
+            ticket_end: ticket + 1,
+            frontier: WalV8Frontier {
+                generation: 1,
+                ticket_end: ticket + 1,
+                durable_end: reservation.frame_offset,
+                last_commit_ts: 1,
+                prefix_digest: reservation.prefix_digest,
+                previous_frontier_offset: HEADER_LEN_U64,
+                previous_frontier_digest: initial_prefix_digest,
+            },
+            frontier_buffer: Some(DirectBuf::new(WAL_V8_FRAME_LEN)),
+            frontier_digest: [0x33; 32],
+            cycle_guard: WalV8FrontierCycleGuard::new(&coordinator),
+            extent_credit_consumed: false,
+            fsync_started: None,
+            fsync_elapsed: None,
+            durability_latency: None,
+            validated_prefix: None,
+            #[cfg(feature = "bench")]
+            data_bytes: 4096,
+            #[cfg(feature = "bench")]
+            preparation_wall_ns: 0,
+            #[cfg(feature = "bench")]
+            preparation_cpu_ns: 0,
+            #[cfg(feature = "bench")]
+            extent_wait_ns: 0,
+            frontier_write_started: None,
+            #[cfg(feature = "bench")]
+            frontier_write_ns: 0,
+            #[cfg(feature = "bench")]
+            trace: CycleTraceTimestamps::default(),
+        };
+        sm.enter_extent_pending(cycle, FRAME_LEN_U64 * 2, t0 + Duration::from_micros(200))?;
+
+        // Next poll consumes the latched early notification and immediately retries.
+        if wake_state.take_notified() {
+            sm.force_extent_pending_retry_now(t0 + Duration::from_micros(5));
+        }
+        let op = sm.poll_extent_pending(
+            t0 + Duration::from_micros(5),
+            |_, _| Ok(ExtentReadiness::Ready),
+            |_, _| Ok(()),
+        )?;
+        assert!(matches!(op, DurabilityNextOp::EnqueueFrontierWrite { .. }));
+        Ok(())
     }
 
     #[test]
