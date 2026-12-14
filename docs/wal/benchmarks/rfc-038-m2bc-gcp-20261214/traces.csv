@@ -1,0 +1,5 @@
+run_id,arm,durability_mode,data_submit_order,ops_per_sec,process_cpu_us_per_op,puts_per_frontier,worker_fsync_sqe_count,worker_data_dsync_cqe_count,worker_frontier_dsync_cqe_count,io_uring_submit_req,io_uring_queue_async_work,io_wq_worker_events,ext4_sync_file_enter,ext4_sync_file_exit,jbd2_start_commit,jbd2_commit_flushing,jbd2_task_events,block_rq_issue,block_rq_complete,rwbs_ws,rwbs_wsm,report_returncode
+m2b-61-batch16-a,a,io_uring,ticket_prefix,366862.95,7.332,237.7,1346,0,0,22692,1682,3028,1449,1449,1421,1421,5728,18567,16506,15686,2880,0
+m2b-62-batch16-b,b,io_uring,any_ready_ticket,382161.01,7.035,244.3,1310,0,0,22620,1455,2769,1413,1413,1385,1385,5580,22755,19298,19945,2809,0
+m2b-63-batch16-c,c,rwf_dsync,any_ready_ticket,317094.95,7.255,236.7,0,20000,1352,21353,185,190,104,104,7023,7023,28243,33743,28670,19581,14161,0
+m2b-64-batch16-d,d,rwf_dsync,ticket_prefix,299819.92,7.216,230.7,0,20000,1387,21388,401,411,104,104,6770,6770,27226,29391,26350,15742,13648,0
