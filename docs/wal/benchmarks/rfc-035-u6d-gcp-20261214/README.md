@@ -30,9 +30,9 @@ Parent RFC: [RFC 035 — Native Async Durability Pipeline & Production Default](
 | `async_c64` | 79,462.0 | 77,232.0 | -2.72% | 57.66 µs | 54.52 µs | **-5.10%** | 1,913.0 | 1,752.6 | **-5.35%** | **-4.71%** | FAIL |
 | `async_c128` | 79,541.1 | 77,186.2 | -2.96% | 57.78 µs | 54.88 µs | **-4.85%** | 2,506.4 | 2,508.2 | **+0.84%** | **-2.40%** | FAIL |
 
-*Gate: `Δ TPS >= -2.0%`, `Δ CPU/put <= 0.0%`, `Δ API P99 <= +5.0%` (`2/11` passing: `batch64`, `mixed`).*
+*Gate: `Δ TPS >= -2.0%` (`>= 98%` of `v8_segment` for Point/Mixed/Async) or `Δ TPS >= -3.0%` (`>= 97%` of `v8_segment` for `batch16`/`batch64`), `Δ CPU/put <= 0.0%`, `Δ API P99 <= +5.0%` (`2/11` passing: `batch64`, `mixed`). Note: `batch64` passes on 5-rep medians, though only `2/5` individual pairs (`r2`, `r4`) simultaneously satisfy all three thresholds.*
 
-## 3. Comparison vs U5b & Next Steps
+## 3. Comparison vs U5b, Outliers & Next Steps
 
 1. **Production `EventDriven` `ExtentPending` substantially recovered mid/low-concurrency tail latency and throughput**:
    - `point8`: API P99 delta improved from `+33.33%` (U5b) to `+2.34%`; TPS delta improved from `-11.81%` to `-4.40%`.
@@ -40,8 +40,10 @@ Parent RFC: [RFC 035 — Native Async Durability Pipeline & Production Default](
    - `async_c16`: API P99 delta improved from `+29.84%` to `+9.35%`; TPS delta improved from `-11.73%` to `-6.40%`.
    - `mixed`: transitioned from FAIL (`-0.64%` TPS, `+11.89%` P99) to **PASS** (`+6.02%` TPS, `-4.96%` P99, `-18.07%` CPU/put).
    - `async_c32` / `async_c64` / `async_c128`: API P99 deltas improved from `+3.24% / +4.89% / +4.30%` to `-5.33% / -5.35% / +0.84%`.
-2. **CPU savings remain consistent (`11/11`)**: `-4.20%` to `-18.07%` CPU/put across all 11 workloads.
-3. **Transition to RFC 039**: With `v8_native` passing `2/11` gates (up from `1/11` in U5b) and high-concurrency Point (`point32`, `async_c32`–`c128`) still plateauing near `~77.2K` vs `~79.5K` ops/s (`-2.72%` to `-3.00%`), `v8_native` remains opt-in while the next focus shifts to **RFC 039** (MVCC sequencer / admission critical-section splitting).
+   - *Cross-run caveat*: U5b and U6d were executed on separate disposable GCP VMs/runs, so cross-batch deltas cannot be attributed exclusively to `EventDriven`.
+2. **CPU savings remain consistent (`11/11` workloads, `53/55` individual pairs)**: `-4.20%` to `-18.07%` median `CPU/put`. One single-run outlier occurred in `u6d-083-async_c32-r1-v8_native` (`86.02 µs` vs paired `v8_segment` `56.19 µs`, `+53.10%`), whereas reps `r0`/`r2`/`r3`/`r4` ranged from `-5.63%` to `-7.96%`.
+3. **Per-rep API P99.9 variance**: Single-rep P99.9 deltas showed wide spread (`point1` `-61.05%` to `+72.31%`; `point8` `-5.29%` to `+41.36%`; `point16` `-60.57%` to `+83.34%` in `r4` `865 → 1,585 µs`; `point32` `+3.45%` to `+52.76%`; `batch16` `-17.76%` to `+99.48%` in `r0` `1,155 → 2,303 µs`; `batch64` `-5.24%` to `+13.21%`; `mixed` `-72.75%` in `r4` to `+73.27%` in `r3`; `async_c16` `-62.26%` to `+33.58%`; `async_c32` `-16.29%` to `+12.31%`; `async_c64` `-12.04%` to `+9.39%`; `async_c128` `-42.96%` to `+29.54%`).
+4. **Transition to RFC 039**: With `v8_native` passing `2/11` gates (up from `1/11` in U5b) and high-concurrency Point (`point32`, `async_c32`–`c128`) still plateauing near `~77.2K` vs `~79.5K` ops/s (`-2.72%` to `-3.00%`), `v8_native` remains opt-in while the next focus shifts to **RFC 039** (MVCC sequencer / admission critical-section splitting).
 
 ## 4. Artifacts
 
