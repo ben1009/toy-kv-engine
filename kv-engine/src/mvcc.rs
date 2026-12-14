@@ -314,7 +314,14 @@ impl<S: FlatCombinerSpec> FlatCombinerQueue<S> {
         }
     }
 
-    fn begin_batch<'a, 'mvcc>(&'a self) -> CombinerBatch<'a, 'mvcc, S> {
+    /// # Safety
+    ///
+    /// - All concurrent callers sharing this `FlatCombinerQueue<S>` must use the same `'mvcc` owner
+    ///   (the owner of `self`), and every parked waiter's `'mvcc` borrow must remain valid at least
+    ///   until its `BATCH_NODE_DONE` or `BATCH_NODE_BECOME_COMBINER` transition completes.
+    /// - Any `WaiterHandler<'mvcc, S>` used with the returned `CombinerBatch` must only construct
+    ///   `S::Resp<'mvcc, 'mem>` borrowing from that same `'mvcc` owner.
+    unsafe fn begin_batch<'a, 'mvcc>(&'a self) -> CombinerBatch<'a, 'mvcc, S> {
         CombinerBatch {
             queue: self,
             slots: std::array::from_fn(|_| PoppedSlotState::Empty),
@@ -325,7 +332,14 @@ impl<S: FlatCombinerSpec> FlatCombinerQueue<S> {
         }
     }
 
-    fn submit<'mvcc, 'mem, 'g, 'w, F>(
+    /// # Safety
+    ///
+    /// - All concurrent callers submitting to this `FlatCombinerQueue<S>` must share the same
+    ///   `'mvcc` owner, and every waiter's `'mvcc` borrow must outlive its parked wait
+    ///   (`BATCH_NODE_DONE` / `BATCH_NODE_BECOME_COMBINER`).
+    /// - `run_combiner` and any `WaiterHandler<'mvcc, S>` it invokes must only construct
+    ///   `S::Resp<'mvcc, 'mem>` borrowing from that same `'mvcc` owner.
+    unsafe fn submit<'mvcc, 'mem, 'g, 'w, F>(
         &self,
         req: S::Req<'mvcc, 'mem, 'g, 'w>,
         #[cfg(feature = "bench")] on_wait: impl FnOnce(u64),
@@ -347,7 +361,8 @@ impl<S: FlatCombinerSpec> FlatCombinerQueue<S> {
         };
 
         if is_combiner {
-            let batch = self.begin_batch();
+            // SAFETY: Caller upholds the shared `'mvcc` owner contract for `self`.
+            let batch = unsafe { self.begin_batch() };
             return run_combiner(req, batch);
         }
 
@@ -375,7 +390,8 @@ impl<S: FlatCombinerSpec> FlatCombinerQueue<S> {
             if !queue.combiner_running {
                 queue.combiner_running = true;
                 drop(queue);
-                let batch = self.begin_batch();
+                // SAFETY: Caller upholds the shared `'mvcc` owner contract for `self`.
+                let batch = unsafe { self.begin_batch() };
                 // SAFETY: Never enqueued; exclusively owned by this thread.
                 let immediate_req =
                     unsafe { (*node.payload.get()).req.take().expect("node req present") };
@@ -415,7 +431,8 @@ impl<S: FlatCombinerSpec> FlatCombinerQueue<S> {
         // Bind the `combiner_running` token immediately to `CombinerBatch` before any
         // callbacks so a panic in `on_wait` or `on_handoff` still releases/hands off
         // the combiner role cleanly.
-        let batch = self.begin_batch();
+        // SAFETY: Caller upholds the shared `'mvcc` owner contract for `self`.
+        let batch = unsafe { self.begin_batch() };
         #[cfg(feature = "bench")]
         on_wait(
             node.header
@@ -2269,30 +2286,35 @@ impl LsmMvccInner {
             memtable,
             guard,
         };
-        self.batch_admission_queue.submit(
-            req,
-            #[cfg(feature = "bench")]
-            |wait_ns| {
-                memtable
-                    .write_profile()
-                    .record_wal_v8_batch_admission_queue_wait(wait_ns);
-            },
-            #[cfg(feature = "bench")]
-            |handoff_ns| {
-                memtable
-                    .write_profile()
-                    .record_wal_v8_batch_admission_combiner_handoff(handoff_ns);
-            },
-            |combiner_req, batch| {
-                self.run_v8_batch_combiner(
-                    max_batch,
-                    combiner_req,
-                    batch,
-                    #[cfg(feature = "bench")]
-                    cpu_attribution,
-                )
-            },
-        )
+        // SAFETY: `self: &'mvcc LsmMvccInner` owns `self.batch_admission_queue`; all
+        // callers share the same `LsmMvccInner` instance (`'mvcc`) and stay alive across
+        // their synchronous `submit` call.
+        unsafe {
+            self.batch_admission_queue.submit(
+                req,
+                #[cfg(feature = "bench")]
+                |wait_ns| {
+                    memtable
+                        .write_profile()
+                        .record_wal_v8_batch_admission_queue_wait(wait_ns);
+                },
+                #[cfg(feature = "bench")]
+                |handoff_ns| {
+                    memtable
+                        .write_profile()
+                        .record_wal_v8_batch_admission_combiner_handoff(handoff_ns);
+                },
+                |combiner_req, batch| {
+                    self.run_v8_batch_combiner(
+                        max_batch,
+                        combiner_req,
+                        batch,
+                        #[cfg(feature = "bench")]
+                        cpu_attribution,
+                    )
+                },
+            )
+        }
     }
 
     fn run_v8_batch_combiner<'mvcc, 'mem, 'g, 'w>(
@@ -4885,22 +4907,25 @@ mod flat_combiner_protocol_tests {
             capacity_limit: Option<usize>,
             panic_on_waiter_idx: Option<usize>,
         ) -> Result<usize, &'static str> {
-            self.queue.submit(
-                input,
-                #[cfg(feature = "bench")]
-                |_| {},
-                #[cfg(feature = "bench")]
-                |_| {},
-                |own_input, batch| {
-                    self.run_combiner(
-                        own_input,
-                        batch,
-                        max_batch,
-                        capacity_limit,
-                        panic_on_waiter_idx,
-                    )
-                },
-            )
+            // SAFETY: `TestCombiner` uses `'static` `usize` / `&'static str`.
+            unsafe {
+                self.queue.submit(
+                    input,
+                    #[cfg(feature = "bench")]
+                    |_| {},
+                    #[cfg(feature = "bench")]
+                    |_| {},
+                    |own_input, batch| {
+                        self.run_combiner(
+                            own_input,
+                            batch,
+                            max_batch,
+                            capacity_limit,
+                            panic_on_waiter_idx,
+                        )
+                    },
+                )
+            }
         }
 
         fn run_combiner<'a, 'mvcc>(
@@ -4975,7 +5000,8 @@ mod flat_combiner_protocol_tests {
             }
             let c = s.spawn(|| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let batch = combiner.queue.begin_batch();
+                    // SAFETY: `TestCombiner` uses `'static` `usize` / `&'static str`.
+                    let batch = unsafe { combiner.queue.begin_batch() };
                     combiner.run_combiner(0, batch, 8, None, Some(1))
                 }))
             });
@@ -5006,7 +5032,8 @@ mod flat_combiner_protocol_tests {
             }
             // Capacity limit = 1 extra waiter: w0 completes in first batch; w1 & w2 are
             // requeued at the front in FIFO order and w1 becomes the next combiner.
-            let batch = combiner.queue.begin_batch();
+            // SAFETY: `TestCombiner` uses `'static` `usize` / `&'static str`.
+            let batch = unsafe { combiner.queue.begin_batch() };
             let c_res = combiner.run_combiner(0, batch, 8, Some(1), None).unwrap();
             let r0 = w0.join().unwrap().unwrap();
             let r1 = w1.join().unwrap().unwrap();
@@ -5026,23 +5053,27 @@ mod flat_combiner_protocol_tests {
         thread::scope(|s| {
             let w0 = s.spawn(|| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    combiner.queue.submit(
-                        1,
-                        #[cfg(feature = "bench")]
-                        |_| {},
-                        #[cfg(feature = "bench")]
-                        |_| {},
-                        |_own, _batch| -> Result<usize, &'static str> {
-                            panic!("panic immediately on BECOME_COMBINER before run_combiner");
-                        },
-                    )
+                    // SAFETY: `TestCombiner` uses `'static` `usize` / `&'static str`.
+                    unsafe {
+                        combiner.queue.submit(
+                            1,
+                            #[cfg(feature = "bench")]
+                            |_| {},
+                            #[cfg(feature = "bench")]
+                            |_| {},
+                            |_own, _batch| -> Result<usize, &'static str> {
+                                panic!("panic immediately on BECOME_COMBINER before run_combiner");
+                            },
+                        )
+                    }
                 }))
             });
             while combiner.queue.waiter_len() < 1 {
                 thread::yield_now();
             }
             // Initial combiner finishes empty batch, handing `BECOME_COMBINER` to w0.
-            let batch = combiner.queue.begin_batch();
+            // SAFETY: `TestCombiner` uses `'static` `usize` / `&'static str`.
+            let batch = unsafe { combiner.queue.begin_batch() };
             batch.finish();
             assert!(w0.join().unwrap().is_err());
         });
@@ -5090,6 +5121,65 @@ mod flat_combiner_protocol_tests {
     fn flat_combiner_protocol_borrowed_non_static_requests_and_responses() {
         let queue = Arc::new(FlatCombinerQueue::<BorrowedTestSpec>::default());
         let seq = Arc::new(AtomicUsize::new(1));
+
+        // Phase 1: deterministically form a 4-request batch (`batch_size == 4`) with
+        // non-'static stack-local `&str` and `&mut usize` borrows.
+        queue.set_combiner_running_for_test(true);
+        thread::scope(|s| {
+            let mut handles = Vec::new();
+            for i in 0..3usize {
+                let queue_clone = Arc::clone(&queue);
+                let seq = Arc::clone(&seq);
+                handles.push(s.spawn(move || {
+                    let local_msg = format!("det-waiter-{i}");
+                    let mut local_counter = 0usize;
+                    // SAFETY: `BorrowedTestSpec::Resp` borrows only from the waiter's own
+                    // `'mem` (`&'mem str`), not from `'mvcc`.
+                    let ret = unsafe {
+                        queue_clone.submit(
+                            (local_msg.as_str(), &mut local_counter),
+                            #[cfg(feature = "bench")]
+                            |_| {},
+                            #[cfg(feature = "bench")]
+                            |_| {},
+                            |(msg, counter), mut batch| {
+                                *counter = seq.fetch_add(1, Ordering::Relaxed);
+                                let popped = batch.pop_waiters(7);
+                                for idx in 0..popped {
+                                    assert!(
+                                        batch.try_process_waiter(idx, BorrowedWaiterHandler(&seq),)
+                                    );
+                                }
+                                batch.finish();
+                                Ok(msg)
+                            },
+                        )
+                    }
+                    .unwrap();
+                    assert_eq!(ret, local_msg.as_str());
+                    assert!(local_counter > 0);
+                }));
+                while queue.waiter_len() <= i {
+                    thread::yield_now();
+                }
+            }
+
+            // SAFETY: `BorrowedTestSpec::Resp` borrows only from each waiter's `'mem`.
+            let mut batch = unsafe { queue.begin_batch() };
+            let popped = batch.pop_waiters(7);
+            assert_eq!(popped, 3);
+            for idx in 0..popped {
+                assert!(batch.try_process_waiter(idx, BorrowedWaiterHandler(&seq)));
+            }
+            let processed = batch.finish();
+            assert_eq!(processed, 3);
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+        assert!(!queue.is_combiner_running());
+
+        // Phase 2: concurrent 4-thread x 10-iteration borrowed-lifetime stress.
         let barrier = Arc::new(std::sync::Barrier::new(4));
         thread::scope(|s| {
             for t in 0..4usize {
@@ -5101,9 +5191,11 @@ mod flat_combiner_protocol_tests {
                     for i in 0..10usize {
                         let local_msg = format!("thread-{t}-iter-{i}");
                         let mut local_counter = 0usize;
+                        // SAFETY: `BorrowedTestSpec::Resp` borrows only from the waiter's
+                        // own `'mem` (`&'mem str`), not from `'mvcc`.
                         let ret =
-                            queue
-                                .submit(
+                            unsafe {
+                                queue.submit(
                                     (local_msg.as_str(), &mut local_counter),
                                     #[cfg(feature = "bench")]
                                     |_| {},
@@ -5122,7 +5214,8 @@ mod flat_combiner_protocol_tests {
                                         Ok(msg)
                                     },
                                 )
-                                .unwrap();
+                            }
+                            .unwrap();
                         assert_eq!(ret, local_msg.as_str());
                         assert!(local_counter > 0);
                     }
