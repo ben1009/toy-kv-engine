@@ -436,6 +436,9 @@ struct CoordinatorInner {
     /// sync workloads with no queued async wakers.
     segment_driver_wakes_pending: AtomicBool,
     outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize,
+    /// Mirrors `state.tickets.len()` so batch admission combiners can stop
+    /// before hitting the `max_inflight_tickets` blocking condvar.
+    inflight_tickets: std::sync::atomic::AtomicUsize,
     /// Avoid timestamping every DATA completion unless detailed sync
     /// diagnostics are enabled for this WAL.
     #[cfg(feature = "bench")]
@@ -1467,6 +1470,12 @@ impl WalV8ParallelCoordinator {
         self.inner.max_inflight_tickets
     }
 
+    pub(crate) fn remaining_inflight_tickets(&self) -> usize {
+        self.inner
+            .max_inflight_tickets
+            .saturating_sub(self.inner.inflight_tickets.load(Ordering::Acquire))
+    }
+
     pub(crate) fn has_outstanding_batch_tickets_atomic(&self) -> bool {
         self.inner
             .outstanding_batch_tickets_atomic
@@ -1885,6 +1894,7 @@ impl WalV8ParallelCoordinator {
                 durable_ticket_end_atomic: AtomicU64::new(config.next_ticket),
                 segment_driver_wakes_pending: AtomicBool::new(false),
                 outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize::new(0),
+                inflight_tickets: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(feature = "bench")]
                 data_completion_timestamps_enabled: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "bench")]
@@ -3501,6 +3511,9 @@ impl WalV8ParallelCoordinator {
         for _ in 0..ticket_count {
             let _ = state.tickets.pop_front();
         }
+        self.inner
+            .inflight_tickets
+            .store(state.tickets.len(), Ordering::Release);
         state.outstanding_batch_tickets -= prefix.batch_ticket_count;
         self.inner
             .outstanding_batch_tickets_atomic
@@ -3712,6 +3725,9 @@ impl WalV8ParallelCoordinator {
                 }
             }
         }
+        self.inner
+            .inflight_tickets
+            .store(state.tickets.len(), Ordering::Release);
         debug_assert_eq!(
             state.outstanding_batch_tickets,
             state
@@ -5133,6 +5149,9 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             #[cfg(feature = "bench")]
             data_completion_hol_started_at: None,
         });
+        self.inner
+            .inflight_tickets
+            .store(state.tickets.len(), Ordering::Release);
         if is_batch_ticket {
             state.outstanding_batch_tickets += 1;
             self.inner

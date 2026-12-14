@@ -713,6 +713,27 @@ thread_local! {
     static WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE: std::cell::Cell<Option<WalV8RequestedConfig>> = const {
         std::cell::Cell::new(None)
     };
+    static V8_MAX_INFLIGHT_TICKETS_TEST_OVERRIDE: std::cell::Cell<Option<usize>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
+pub(crate) fn with_v8_max_inflight_tickets_for_test<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            V8_MAX_INFLIGHT_TICKETS_TEST_OVERRIDE.with(|current| current.set(self.0));
+        }
+    }
+
+    let clamped = limit.clamp(1, MAX_PARALLEL_INFLIGHT_TICKETS);
+    let previous =
+        V8_MAX_INFLIGHT_TICKETS_TEST_OVERRIDE.with(|current| current.replace(Some(clamped)));
+    let _restore = Restore(previous);
+
+    run()
 }
 
 #[cfg(test)]
@@ -14992,6 +15013,12 @@ impl WalV8LeaderWriter {
                 && installed.next_ticket == installed.active_boundary.ticket_end,
             "installed v8 FRONTIER does not match its logical recovery boundary"
         );
+        #[cfg(test)]
+        let max_inflight_tickets = V8_MAX_INFLIGHT_TICKETS_TEST_OVERRIDE
+            .with(std::cell::Cell::get)
+            .unwrap_or(MAX_PARALLEL_INFLIGHT_TICKETS);
+        #[cfg(not(test))]
+        let max_inflight_tickets = MAX_PARALLEL_INFLIGHT_TICKETS;
         let coordinator = WalV8ParallelCoordinator::new(
             header,
             WalV8ParallelConfig {
@@ -15000,7 +15027,7 @@ impl WalV8LeaderWriter {
                 last_commit_ts: installed.active_boundary.last_commit_ts,
                 last_recorded_at: installed.last_recorded_at,
                 durable_prefix_digest: installed.active_boundary.prefix_digest,
-                max_inflight_tickets: MAX_PARALLEL_INFLIGHT_TICKETS,
+                max_inflight_tickets,
                 max_inflight_bytes: max_file_size,
                 max_file_size,
                 progress_mode: WalV8ProgressMode::Eager,
@@ -16419,6 +16446,10 @@ impl WalV8ParallelWriter {
 
     pub(crate) fn active_data_backend(&self) -> WalV8DataBackendKind {
         self.effective_config.data_backend
+    }
+
+    pub(crate) fn remaining_inflight_tickets(&self) -> usize {
+        self.coordinator.remaining_inflight_tickets()
     }
 
     #[cfg(test)]
