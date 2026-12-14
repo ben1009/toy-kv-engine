@@ -43,14 +43,16 @@ Parent RFC: [RFC 035 — Native Async Durability Pipeline & Production Default](
 | `ready_tickets_at_fsync_cqe_mean` | 0.00 | 1.67 | 4.39 | 4.45 |
 | `empty_queue_on_fsync_cqe_pct` | 100.0% | 8.73% | 1.82% | 1.76% |
 
-## 4. Attributed Root Causes
+Note: `u6a-02-point1-r0-v8_native` recorded a single-run `dev_qd_estimate` outlier of `6.3415` (vs `0.3882–0.7440` in reps 1–4); this outlier is not representative of steady-state device parallelism.
 
-1. **`io_uring` `IORING_OP_FSYNC` (`t5_to_t6`) is `+15` to `+28 µs` slower per cycle than `fdatasync()`**:
-   On `point1` (identical `40,000` cycles, `inflight = 1`, zero contention), `v8_native` is faster on `t0_to_t1` (`0.21` vs `12.90 µs`) and `prev_t7_to_t3` (`82.5` vs `101.2 µs`), yet `t5_to_t6` (`33.90` vs `6.32 µs` via `io-wq`) + `t3_to_t4` (`+2.7 µs`) + `t6_to_t7` (`+1.6 µs`) adds `~32 µs` per cycle. The same `t5_to_t6` penalty (`39.2–42.6 µs` vs `21.3–24.6 µs`) persists across `point8`, `point16`, and `async_c16`.
-2. **`Short` coalescing nearly doubles `FRONTIER` / `Fsync` cycles on `point8` (`+82.1%`), explaining the `+10.1%` device write amplification**:
-   `v8_segment` coalesces for `44.99 µs` (`point8`) / `32.34 µs` (`point16`), forming `10,420` / `11,696` groups. `v8_native` (`Short`) coalesces for `7.99 µs` / `11.22 µs`, forming `18,971` / `14,565` groups — adding `+33.4 MiB` of 4 KiB `FRONTIER` writes on `point8` and triggering 82% more `io_uring Fsync` operations.
-3. **`P99` tail regression (`+24%` to `+33%`) comes from `wait_prev_cycle_observed` + `extent_prepare` + `t5_to_t6`**:
-   On `point8/16/async_c16`, `wait_prev_cycle_observed` P99 reaches `299–374 µs` (`extent_prepare` P99 `261 µs`), compounded by `t4_to_t5` (`1.2–2.3 µs`, `13 µs` P99) and `t5_to_t6` (`187–341 µs` P99).
+## 4. Attributed Root Causes & Caveats
+
+1. **Observed `IORING_OP_FSYNC` vs `fdatasync()` end-to-end latency gap (`t5_to_t6`: `+15` to `+28 µs` per cycle)**:
+   On `point1` (identical `40,000` cycles, `inflight = 1`, zero contention), `v8_native` is faster on `t0_to_t1` (`0.21` vs `12.90 µs`) and `prev_t7_to_t3` (`82.5` vs `101.2 µs`), yet `t5_to_t6` (`33.90` vs `6.32 µs`) + `t3_to_t4` (`+2.7 µs`) + `t6_to_t7` (`+1.6 µs`) adds `~32 µs` per cycle. The same `t5_to_t6` difference (`39.2–42.6 µs` vs `21.3–24.6 µs`) persists across `point8`, `point16`, and `async_c16`. Because U6a did not collect kernel traces, this establishes only the end-to-end `IORING_OP_FSYNC` vs `fdatasync()` duration difference (`io-wq` dispatch remains a prior-trace hypothesis rather than a direct U6a measurement).
+2. **`Short` coalescing nearly doubles `FRONTIER` / `Fsync` cycles on `point8` (`+82.1%`), partially explaining the `+72.6 MiB` device write increase**:
+   `v8_segment` coalesces for `44.99 µs` (`point8`) / `32.34 µs` (`point16`), forming `10,420` / `11,696` groups. `v8_native` (`Short`) coalesces for `7.99 µs` / `11.22 µs`, forming `18,971` / `14,565` groups. On `point8`, total `dev_write_bytes` increases by `+72.6 MiB` (`717.9` → `790.5 MiB`), of which additional 4 KiB `FRONTIER` writes account for `+33.4 MiB` (`40.70` → `74.11 MiB`, ~46%); the remaining `~39.2 MiB` is unattributed in U6a (plausibly additional filesystem/journal metadata writes from `+82.1%` more syncs, not directly traced).
+3. **Stage P99 vs API P99 caveat & `extent_prepare` P0 follow-up**:
+   Per-stage P99s in Section 2 (`wait_prev_cycle_observed` `299–374 µs` P99, `extent_prepare` `261–262 µs` P99, `t5_to_t6` `187–341 µs` P99) cannot be summed directly to explain end-to-end API P99 without correlated slowest-request analysis. Notably, `v8_native` `extent_prepare` P99 sits consistently at `261–262 µs` across `point8`, `point16`, and `async_c16`, making its source (e.g., fixed retry/wait cadence or extent-credit exhaustion) a primary P0 follow-up target. Additionally, `v8_segment` and `v8_native` observe cycle readiness at different points in their execution models, so `wait_prev_cycle_observed = 0.00 µs` in `v8_segment` does not prove absence of inter-cycle waiting.
 
 ## 5. Artifacts
 

@@ -104,7 +104,7 @@ Native Async replaces `V8 Segment` as the production default only when all of th
 
 ## U6a Critical-Path Attribution (2026-12-14)
 
-- **U6a** 40-run `--wal-durability-cycle-trace` attribution ([`docs/wal/benchmarks/rfc-035-u6a-gcp-20261214/README.md`](../docs/wal/benchmarks/rfc-035-u6a-gcp-20261214/README.md)) on `point1`, `point8`, `point16`, and `async_c16` (`v8_segment` vs `v8_native`, unpinned) identified three concrete drivers of the remaining Native Async gap:
-  1. `io_uring` `IORING_OP_FSYNC` (`t5_to_t6`) takes `33.9–42.6 µs` mean vs `6.3–24.6 µs` for synchronous `fdatasync()` in `v8_segment` (`+27.6 µs` on `point1`, `+15–21 µs` on `point8/16/async_c16`).
-  2. `Short` coalescing (`8.0–12.4 µs` vs `24.5–45.0 µs` in `v8_segment`) increases `FRONTIER` / `Fsync` cycles by `+82.1%` on `point8` (`18,971` vs `10,420`) and `+24.5%` on `point16`, explaining the `+10.1%` device write amplification (`+33.4 MiB` of 4 KiB `FRONTIER` writes on `point8`).
-  3. `P99` tail spikes (`+24%` to `+33%`) are driven by `wait_prev_cycle_observed` (`299–374 µs` P99), `extent_prepare` (`261 µs` P99), and `t5_to_t6` (`187–341 µs` P99).
+- **U6a** 40-run `--wal-durability-cycle-trace` attribution ([`docs/wal/benchmarks/rfc-035-u6a-gcp-20261214/README.md`](../docs/wal/benchmarks/rfc-035-u6a-gcp-20261214/README.md)) on `point1`, `point8`, `point16`, and `async_c16` (`v8_segment` vs `v8_native`, unpinned) identified three key observations (without kernel traces):
+  1. `io_uring` `IORING_OP_FSYNC` (`t5_to_t6`) takes `33.9–42.6 µs` end-to-end mean vs `6.3–24.6 µs` for synchronous `fdatasync()` in `v8_segment` (`+27.6 µs` on `point1`, `+15–21 µs` on `point8/16/async_c16`).
+  2. `Short` coalescing (`8.0–12.4 µs` vs `24.5–45.0 µs` in `v8_segment`) increases `FRONTIER` / `Fsync` cycles by `+82.1%` on `point8` (`18,971` vs `10,420`) and `+24.5%` on `point16`, accounting for `+33.4 MiB` of `point8`'s `+72.6 MiB` total device write increase (`+10.1%`).
+  3. `v8_native` exhibits `~261–262 µs` `extent_prepare` P99 across `point8/16/async_c16` alongside `wait_prev_cycle_observed` (`299–374 µs` P99, noting `v8_segment`'s `0.00 µs` reflects a different observation point) and `t5_to_t6` (`187–341 µs` P99); investigating the `~261 µs` `extent_prepare` tail is the immediate P0 follow-up before `mvcc_sequencer` / admission splitting.
