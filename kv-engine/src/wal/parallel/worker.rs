@@ -1343,7 +1343,9 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
     }
 
     #[cfg(feature = "bench")]
-    fn on_data_cqe_completed(&mut self) {}
+    fn on_data_cqe_completed(&mut self, succeeded: bool) {
+        let _ = succeeded;
+    }
 
     #[cfg(feature = "bench")]
     fn worker_critical_path_enabled(&self) -> bool {
@@ -1783,6 +1785,15 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         self.coalesced_sqes
             .get(&request_id)
             .map_or(1, |coalesced| coalesced.members.len())
+    }
+
+    #[cfg(feature = "bench")]
+    fn data_sqe_expected_write_len(&self, request_id: RequestId) -> Option<usize> {
+        if let Some(coalesced) = self.coalesced_sqes.get(&request_id) {
+            Some(coalesced.total_write_len)
+        } else {
+            self.writes.get(&request_id).map(|write| write.write_len)
+        }
     }
 
     fn enqueue(&mut self, group: WriteGroup<B>) -> Result<GroupId, WorkerError> {
@@ -5572,6 +5583,8 @@ fn process_completions_impl<'h, B: WorkerBuffer>(
                     } else {
                         cqe_result
                     };
+                    #[cfg(feature = "bench")]
+                    let expected_write_len = core.data_sqe_expected_write_len(request_id);
                     let events = match core.complete_write(request_id, cqe_result) {
                         Ok(events) => events,
                         Err(error) => {
@@ -5581,10 +5594,11 @@ fn process_completions_impl<'h, B: WorkerBuffer>(
                         }
                     };
                     #[cfg(feature = "bench")]
-                    if cqe_result > 0
-                        && let Some(handler) = durability_handler.as_deref_mut()
-                    {
-                        handler.on_data_cqe_completed();
+                    if let Some(handler) = durability_handler.as_deref_mut() {
+                        let succeeded = expected_write_len.is_some_and(|expected| {
+                            cqe_result >= 0 && cqe_result as usize == expected
+                        });
+                        handler.on_data_cqe_completed(succeeded);
                     }
                     if core.poison_ticket.is_some() {
                         close_group_admission(slots);

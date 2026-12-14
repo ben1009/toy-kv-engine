@@ -12921,11 +12921,11 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
     }
 
     #[cfg(feature = "bench")]
-    fn on_data_cqe_completed(&mut self) {
+    fn on_data_cqe_completed(&mut self, succeeded: bool) {
         self.durability_counters
             .data_cqes_completed
             .fetch_add(1, Ordering::Relaxed);
-        if self.dsync_mode {
+        if succeeded && self.dsync_mode {
             self.durability_counters
                 .data_dsync_cqe_count
                 .fetch_add(1, Ordering::Relaxed);
@@ -41935,7 +41935,7 @@ mod tests {
         .with_durability_counters(Arc::clone(&counters));
 
         // Out-of-order completion: ticket 1..2 arrives before ticket 0..1.
-        handler.on_data_cqe_completed();
+        handler.on_data_cqe_completed(true);
         handler.on_data_group_finished(&crate::wal::parallel_worker::GroupWriteResult {
             group_id: 2,
             tickets: 1..2,
@@ -41950,7 +41950,7 @@ mod tests {
         assert_eq!(writer.coordinator.durable_ticket_end(), 0);
 
         // Now ticket 0..1 completes -> contiguous prefix 0..2 becomes eligible for FRONTIER.
-        handler.on_data_cqe_completed();
+        handler.on_data_cqe_completed(true);
         handler.on_data_group_finished(&crate::wal::parallel_worker::GroupWriteResult {
             group_id: 1,
             tickets: 0..1,
@@ -41980,12 +41980,18 @@ mod tests {
         assert!(writer.frontier.lock().last_sync_latency.is_some());
         assert_eq!(counters.fsync_sqe_count.load(Ordering::Relaxed), 0);
         assert_eq!(counters.data_buffers_completed.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.data_cqes_completed.load(Ordering::Relaxed), 2);
         assert_eq!(counters.data_dsync_cqe_count.load(Ordering::Relaxed), 2);
         assert_eq!(counters.frontier_dsync_cqe_count.load(Ordering::Relaxed), 1);
         assert_eq!(
             counters.durability_completion_count.load(Ordering::Relaxed),
             1
         );
+        // Failed/short DATA CQE increments data_cqes_completed without counting as a successful
+        // DSYNC CQE.
+        handler.on_data_cqe_completed(false);
+        assert_eq!(counters.data_cqes_completed.load(Ordering::Relaxed), 3);
+        assert_eq!(counters.data_dsync_cqe_count.load(Ordering::Relaxed), 2);
         Ok(())
     }
 
