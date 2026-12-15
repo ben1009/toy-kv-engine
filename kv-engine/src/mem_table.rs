@@ -5962,6 +5962,29 @@ impl MemTable {
     }
 
     /// Preflight a v8 batch before entering the MVCC commit sequencer.
+    pub(crate) fn prepare_v8_pitr_wal_batch_with_credit<'a>(
+        &self,
+        batch: &'a crate::pitr::WalBatch,
+        limits: crate::pitr::WalV5Limits,
+        credit: Option<&crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+    ) -> Result<crate::wal::v8::leader::WalV8PreparedBatch<'a>> {
+        let wal = self
+            .wal
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("PITR WAL is not configured"))?;
+        anyhow::ensure!(
+            wal.is_v8() && wal.is_parallel(),
+            "prepared v8 batch requires a Parallel v8 WAL"
+        );
+
+        wal.preflight_v8_leader_batch_with_write_class_and_credit(
+            batch,
+            limits,
+            crate::wal::v8::prepare::WalV8WriteClass::Batch,
+            credit,
+        )
+    }
+
     pub(crate) fn prepare_v8_pitr_wal_batch<'a>(
         &self,
         batch: &'a crate::pitr::WalBatch,

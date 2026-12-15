@@ -16785,6 +16785,16 @@ impl WalV8ParallelWriter {
         limits: WalV5Limits,
         write_class: WalV8WriteClass,
     ) -> Result<WalV8PreparedBatch<'a>> {
+        self.preflight_batch_with_write_class_and_credit(batch, limits, write_class, None)
+    }
+
+    pub(crate) fn preflight_batch_with_write_class_and_credit<'a>(
+        &self,
+        batch: &'a WalBatch,
+        limits: WalV5Limits,
+        write_class: WalV8WriteClass,
+        credit: Option<&crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+    ) -> Result<WalV8PreparedBatch<'a>> {
         ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
         ensure!(
             !matches!(self.io.data_backend, WalV8DataBackend::SoloDirect { .. })
@@ -16804,7 +16814,9 @@ impl WalV8ParallelWriter {
                 .map(|owner| owner.reserve_preparation_buffer(bytes))
                 .transpose()?
                 .flatten();
-            let coordinator = self.coordinator.reserve_preparation(bytes)?;
+            let coordinator = self
+                .coordinator
+                .reserve_preparation_with_credit(bytes, credit)?;
 
             Ok(WalV8PreflightReservation {
                 _coordinator: coordinator,

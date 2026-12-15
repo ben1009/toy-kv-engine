@@ -3584,9 +3584,11 @@ impl LsmMvccInner {
             _ => None,
         };
         let prepared_v8 = match (prepare_v8, preparation_batch.as_ref()) {
-            (true, Some(batch)) => {
-                Some(memtable.prepare_v8_pitr_wal_batch(batch, crate::pitr::LIVE_WAL_V5_LIMITS)?)
-            }
+            (true, Some(batch)) => Some(memtable.prepare_v8_pitr_wal_batch_with_credit(
+                batch,
+                crate::pitr::LIVE_WAL_V5_LIMITS,
+                v8_credit.as_ref(),
+            )?),
             _ => None,
         };
 

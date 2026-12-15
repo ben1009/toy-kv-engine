@@ -17619,7 +17619,7 @@ impl LsmStorageInner {
         match attempt_result {
             Ok(()) => match self.try_freeze_memtable() {
                 Ok(()) => native_write::NativeV8BatchAttempt::Complete,
-                Err(error) => native_write::NativeV8BatchAttempt::FatalErr(error),
+                Err(error) => native_write::NativeV8BatchAttempt::CompleteWithFollowUpError(error),
             },
             Err(error) => {
                 if crate::wal::Wal::is_retryable_full_error(&error)

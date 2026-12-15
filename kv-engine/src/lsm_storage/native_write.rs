@@ -80,6 +80,7 @@ enum NativeV8PointAttempt {
 
 pub(crate) enum NativeV8BatchAttempt {
     Complete,
+    CompleteWithFollowUpError(anyhow::Error),
     ExclusivePending,
     RetryCredit,
     CapacityRetry(anyhow::Error, Arc<crate::mem_table::MemTable>),
@@ -125,7 +126,11 @@ impl LsmStorageInner {
                     {
                         drop(preparation);
                         let lease = self.active_memtable_lock.read_async().await;
+                        let rotated = !Arc::ptr_eq(&self.state.load().memtable, &snapshot_memtable);
                         drop(lease);
+                        if !rotated {
+                            return Err(error);
+                        }
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -419,7 +424,14 @@ impl LsmStorageInner {
                                         .is_some() =>
                                 {
                                     let lease = self.active_memtable_lock.read_async().await;
+                                    let rotated = !Arc::ptr_eq(
+                                        &self.state.load().memtable,
+                                        &snapshot_memtable,
+                                    );
                                     drop(lease);
+                                    if !rotated {
+                                        return Err(error);
+                                    }
                                     continue;
                                 }
                                 Err(error) => return Err(error),
@@ -448,6 +460,9 @@ impl LsmStorageInner {
                         .await;
                     match attempt {
                         NativeV8BatchAttempt::Complete => return Ok(()),
+                        NativeV8BatchAttempt::CompleteWithFollowUpError(error) => {
+                            return Err(error);
+                        }
                         NativeV8BatchAttempt::ExclusivePending => {
                             let lease = self.active_memtable_lock.read_async().await;
                             drop(lease);
@@ -3499,7 +3514,7 @@ mod tests {
                     engine.enable_pitr(crate::pitr::api::PitrOptions {
                         repository,
                         config: crate::pitr::api::PersistedPitrConfig {
-                            archive_interval: Duration::from_millis(20),
+                            archive_interval: Duration::from_secs(60),
                             max_segment_bytes: 16 * 1024 * 1024,
                             max_unarchived_bytes: 64 * 1024 * 1024,
                             max_source_spool_bytes: 128 * 1024 * 1024,
@@ -3539,7 +3554,17 @@ mod tests {
                 .unwrap();
             assert_eq!(old_memtable.v8_parallel_reserved_credit_tickets(), Some(1));
 
-            // 2. Wait for PITR rotation to new_memtable while Batch A holds old_memtable's credit.
+            // 2. Trigger PITR rotation to new_memtable while Batch A holds old_memtable's credit.
+            let rotate_engine = Arc::clone(&engine);
+            let old_segment_id = engine
+                .pitr_manifest_state
+                .lock()
+                .active_segment_id
+                .expect("active PITR segment id");
+            std::thread::spawn(move || rotate_engine.run_pitr_maintenance(old_segment_id))
+                .join()
+                .expect("PITR maintenance thread panicked")
+                .expect("explicit PITR rotation to new_memtable must succeed");
             tokio::time::timeout(
                 Duration::from_secs(5),
                 until(|| {
@@ -4009,6 +4034,65 @@ mod tests {
             );
             drop(txn);
             engine.close_async().await.unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_native_async_transaction_commit_on_closed_engine_returns_error_without_spinning() {
+        use crate::{
+            tests::harness::is_io_uring_unavailable_error,
+            wal::v8::leader::with_v8_native_async_for_test,
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let database = dir.path().join("db");
+            let repository = dir.path().join("repository");
+            let engine = with_v8_native_async_for_test(|| {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(crate::pitr::api::PitrOptions {
+                    repository,
+                    config: crate::pitr::api::PersistedPitrConfig {
+                        archive_interval: Duration::from_secs(60),
+                        max_segment_bytes: 16 * 1024 * 1024,
+                        max_unarchived_bytes: 64 * 1024 * 1024,
+                        max_source_spool_bytes: 128 * 1024 * 1024,
+                    },
+                    runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })
+            .unwrap();
+            let Some(engine) = engine else {
+                return;
+            };
+
+            let txn = engine.new_txn().unwrap();
+            txn.put(b"closed-k", b"closed-v").unwrap();
+            engine.close_async().await.unwrap();
+
+            let err = tokio::time::timeout(Duration::from_secs(5), txn.commit_async())
+                .await
+                .expect("commit_async on closed engine must not spin")
+                .expect_err("commit_async on closed engine must return Err");
+            assert!(
+                !txn.committed.load(Ordering::SeqCst),
+                "failed closed-engine commit must reset claim, err={err:#}"
+            );
+            drop(txn);
         });
     }
 }

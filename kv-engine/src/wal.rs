@@ -3364,13 +3364,28 @@ impl Wal {
         limits: crate::pitr::WalV5Limits,
         write_class: v8::prepare::WalV8WriteClass,
     ) -> Result<v8::leader::WalV8PreparedBatch<'a>> {
+        self.preflight_v8_leader_batch_with_write_class_and_credit(batch, limits, write_class, None)
+    }
+
+    pub(crate) fn preflight_v8_leader_batch_with_write_class_and_credit<'a>(
+        &self,
+        batch: &'a crate::pitr::WalBatch,
+        limits: crate::pitr::WalV5Limits,
+        write_class: v8::prepare::WalV8WriteClass,
+        credit: Option<&v8::parallel::WalV8AsyncResourceCredit>,
+    ) -> Result<v8::leader::WalV8PreparedBatch<'a>> {
         ensure!(
             self.format_version == WAL_FORMAT_VERSION_V8,
             "v8 batch preflight selected for format {}",
             self.format_version
         );
         if let Some(writer) = &self.v8_parallel {
-            return writer.preflight_batch_with_write_class(batch, limits, write_class);
+            return writer.preflight_batch_with_write_class_and_credit(
+                batch,
+                limits,
+                write_class,
+                credit,
+            );
         }
 
         self.v8_leader

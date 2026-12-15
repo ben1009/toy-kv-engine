@@ -759,6 +759,12 @@ impl Transaction {
                                 owned.read_guard.lock().take();
                                 return Ok(());
                             }
+                            crate::lsm_storage::native_write::NativeV8BatchAttempt::CompleteWithFollowUpError(error) => {
+                                // The batch is already durable and published; keep `committed = true`
+                                // and release `read_guard` so retries cannot duplicate writes.
+                                owned.read_guard.lock().take();
+                                return Err(error);
+                            }
                             crate::lsm_storage::native_write::NativeV8BatchAttempt::ExclusivePending => {
                                 let lease = owned.inner.active_memtable_lock.read_async().await;
                                 drop(lease);
@@ -989,7 +995,11 @@ async fn acquire_v8_txn_credit(
                         .is_some() =>
                 {
                     let lease = inner.active_memtable_lock.read_async().await;
+                    let rotated = !Arc::ptr_eq(&inner.state.load().memtable, &snapshot_memtable);
                     drop(lease);
+                    if !rotated {
+                        return Err(error);
+                    }
                     continue;
                 }
                 Err(error) => return Err(error),

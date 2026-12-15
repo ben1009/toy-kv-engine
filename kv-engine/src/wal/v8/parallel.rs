@@ -5097,11 +5097,32 @@ impl WalV8ParallelCoordinator {
     /// The charge shares the admission byte window so concurrent producers
     /// cannot each allocate an unbounded pre-admission index.
     pub(crate) fn reserve_preparation(&self, bytes: u64) -> Result<WalV8PreparationReservation> {
+        self.reserve_preparation_with_credit(bytes, None)
+    }
+
+    pub(crate) fn reserve_preparation_with_credit(
+        &self,
+        bytes: u64,
+        credit: Option<&WalV8AsyncResourceCredit>,
+    ) -> Result<WalV8PreparationReservation> {
         ensure!(
             bytes <= self.inner.max_inflight_bytes,
             "v8 preparation index exceeds the configured byte window"
         );
-        if bytes == 0 {
+        let effective_bytes = if let Some(credit) = credit {
+            ensure!(
+                credit.matches_coordinator(self),
+                "v8 async resource credit belongs to another coordinator"
+            );
+            ensure!(
+                !credit.consumed,
+                "v8 async resource credit was already consumed"
+            );
+            bytes.saturating_sub(credit.bytes)
+        } else {
+            bytes
+        };
+        if effective_bytes == 0 {
             let flags = self.inner.lifecycle_flags.load(Ordering::Acquire);
             ensure!(
                 (flags & COORDINATOR_FLAG_POISONED) == 0,
@@ -5126,7 +5147,7 @@ impl WalV8ParallelCoordinator {
         let new_preparation_bytes = state
             .resources
             .reserved_preparation_bytes
-            .checked_add(bytes)
+            .checked_add(effective_bytes)
             .context("v8 preparation reservation accounting overflows")?;
         let total_reserved_bytes = state
             .resources
@@ -5142,7 +5163,7 @@ impl WalV8ParallelCoordinator {
 
         Ok(WalV8PreparationReservation {
             coordinator: self.clone(),
-            bytes,
+            bytes: effective_bytes,
         })
     }
 }
@@ -13041,6 +13062,29 @@ mod tests {
         let sync_credit = coord.acquire_resource_credit_blocking(3500)?;
         drop(sync_credit);
         assert!(coord.is_quiescent_for_demotion());
+        Ok(())
+    }
+
+    #[test]
+    fn async_resource_credit_preparation_draws_from_own_credit_and_does_not_double_charge()
+    -> Result<()> {
+        // Case 1: Solo batch whose credit + preparation exceeds window, while preparation fits.
+        let coord = coordinator_with_limits(4, 4096, MAX_WAL_FILE_SIZE)?;
+        let credit = coord.acquire_resource_credit_blocking(3500)?;
+        let prep = coord.reserve_preparation_with_credit(1024, Some(&credit))?;
+        drop(prep);
+        drop(credit);
+        assert!(coord.is_quiescent_for_demotion());
+
+        // Case 2: Two concurrent credited batches filling the 65536-byte window.
+        let coord2 = coordinator_with_limits(4, 65536, MAX_WAL_FILE_SIZE)?;
+        let credit_a = coord2.acquire_resource_credit_blocking(28464)?;
+        let credit_b = coord2.acquire_resource_credit_blocking(37072)?;
+        let prep_a = coord2.reserve_preparation_with_credit(48, Some(&credit_a))?;
+        drop(prep_a);
+        drop(credit_a);
+        drop(credit_b);
+        assert!(coord2.is_quiescent_for_demotion());
         Ok(())
     }
 }
