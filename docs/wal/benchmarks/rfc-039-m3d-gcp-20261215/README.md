@@ -2,12 +2,12 @@
 
 ## Verdict & Key Finding
 
-**Expanding `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS` (`32 -> 64 -> 128`) broke through the `~75–89K ops/s` high-concurrency ceiling on 4× Local SSD RAID-0, pushing `Async C64` to `104,994 ops/s` (`+42.83%`, `5/5` wins) and `Async C128` to `116,618 ops/s` (`+67.02%`, `5/5` wins) while cutting `P99` by `-31.91%` to `-35.67%` and `P99.9` by `-27.49%` to `-39.97%` with no `w=32` regression (`-0.71%` TPS, `+0.15%` CPU/put).**
+**Expanding `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS` (`32 -> 64 -> 128`) broke through the `~75–89K ops/s` high-concurrency ceiling on 4× Local SSD RAID-0, pushing `Async C64` to `104,994 ops/s` (`+42.83%`, `5/5` wins) and `Async C128` to `116,618 ops/s` (`+67.02%`, `5/5` wins) while cutting `P99` by `-31.91%` to `-35.67%` and `P99.9` by `-27.49%` to `-39.97%` with no consistent `w=32` regression observed (`-0.71%` paired TPS, `2/5` wins, `+0.15%` CPU/put).**
 
 - **`Async C64`** (`--bench wal_async_point --threads 64`): jumped from **`72,834 ops/s`** (`w=32`) to **`103,459 ops/s`** (`w=64`, `+42.05%`, `5/5` wins) and **`104,994 ops/s`** (`w=128`, `+42.83%`, `5/5` wins), cutting `P99` from `2.094 ms` to `1.415 ms` (`-31.91%`) and `CPU/put` by `-1.58%` (`53.78 -> 52.78 µs`).
 - **`Async C128`** (`--bench wal_async_point --threads 128`): scaled from **`69,386 ops/s`** (`w=32`) to **`101,142 ops/s`** (`w=64`, `+46.40%`, `5/5` wins) and **`116,618 ops/s`** (`w=128`, `+67.02%`, `5/5` wins), cutting `P99` from `3.460 ms` to `2.221 ms` (`-35.67%`) and `P99.9` from `4.462 ms` to `2.711 ms` (`-39.97%`), while raising NVMe write bandwidth (`elapsed_s` denominator) from `544.0` to **`835.4 MiB/s`** (`978.4 MiB/s` over `bench_s`) and `QD` from `2.47` to **`3.46`** (`4.13` over `bench_s`).
 - **`Point64`** (`--bench wal_concurrent --threads 64`): improved from **`63,687 ops/s`** (`w=32`) to **`75,421 ops/s`** (`w=64`, `+16.69%`, `5/5` wins) and **`74,532 ops/s`** (`w=128`, `+16.17%`, `5/5` wins), cutting `P99` by `-21.41%` to `-21.70%` and `P99.9` by `-28.53%` to `-28.77%` with `+2.62%`–`+3.00%` `CPU/put`. Because 64 synchronous threads hold at most 64 inflight requests (`v8_inflight_tickets_max = 64` even at `w=128`), `Point64` captures its full gain at `w=64`.
-- **`Window=32` Regression Control** (`Async C64`, `new` `5d785a22` vs `old` `c597ebe3`, 10 counterbalanced runs): `-0.71%` TPS (`2/5` wins), `+0.15%` `CPU/put`, `-1.39%` `P99`, `-1.96%` `P99.9` — confirming no meaningful regression at the default `32`-ticket window.
+- **`Window=32` Regression Control** (`Async C64`, `new` `5d785a22` vs `old` `c597ebe3`, 10 counterbalanced runs): `new` won `2/5` paired reps with `-0.71%` paired median TPS (`+0.15%` `CPU/put`, `-1.39%` `P99`, `-1.96%` `P99.9`), while the unpaired absolute median TPS differed by `-3.76%` (`68,802 -> 66,218 ops/s`) — indicating no consistent regression observed at `w=32`, rather than proof of zero regression.
 - **Diagnostics (`write-perf-bench`)**: At `w=32`, ticket-full backpressure stalled `1,886` (`point64`), `4,570` (`async_c64`), and `5,100` (`async_c128`) requests (`359.9`–`704.7 ms` cumulative wait). Expanding to `w=128` eliminated all ticket-full waits (`0`), nearly doubled group-commit batching on `async_c128` (`12.79 -> 23.00` buffers/`fsync`), and halved `fsync` count (`7,816 -> 4,348`).
 
 ---
@@ -85,14 +85,18 @@ Single-rep (`rep=0`) diagnostic runs are directional only and are reported separ
 
 ### Caveats & Scope Boundaries
 
-1. **Short 100k-put run durations**: Each run lasted `~0.97–1.89 s` (`elapsed_s`) because V8 segment rotation under sustained load is still deferred; steady-state `>= 30 s` validation remains a follow-up requirement before changing the production default.
-2. **Single-rep diagnostic runs**: The 9 `write-perf-bench` runs are `rep=0` only and carry profiling overhead (`--features bench`), so they are directional attribution evidence rather than formal throughput scores.
-3. **Synchronous `point64` concurrency cap**: With 64 synchronous writer threads, at most 64 tickets can be in flight simultaneously (`v8_inflight_tickets_max = 64` at `w=128`), explaining why `point64` gains level off at `w=64`.
-4. **Production default remains `32`**: `DEFAULT_PARALLEL_INFLIGHT_TICKETS` stays `32` (`TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS` opt-in `32/64/128`) pending `>= 30 s` steady-state and low-concurrency (`Point1`/`Point8`/`Point16`/`Point32`) regression verification.
+1. **Short `< 2 s` 100k-put run durations**: Each run lasted only `0.97–1.89 s` (`elapsed_s`) because V8 segment rotation under sustained load is still deferred; long-term steady-state stability (`>= 30 s`) and cross-segment rotation behavior remain unverified and are required before changing the production default (`32`).
+2. **Single-rep outliers in formal runs**:
+   - `formal_async_c64_w64_rep3`: `CPU/put` spiked to `107.07 µs` (~2× the `52.53–52.75 µs` across the other 4 reps), with `83,130 ops/s`, `P99 1.822 ms`, and `P99.9 2.418 ms`.
+   - `formal_async_c128_w128_rep1`: `P99.9` spiked to `6.520 ms` (`+59.34%` vs paired `w=32` `rep1` `4.092 ms`), whereas the other 4 reps measured `2.494–2.731 ms`.
+3. **Single-rep diagnostic runs**: The 9 `write-perf-bench` runs are `rep=0` only and carry profiling overhead (`--features bench`), so they are directional attribution evidence rather than formal throughput scores.
+4. **Synchronous `point64` concurrency cap**: With 64 synchronous writer threads, at most 64 tickets can be in flight simultaneously (`v8_inflight_tickets_max = 64` at `w=128`), explaining why `point64` gains level off at `w=64`.
+5. **Production default remains `32`**: `DEFAULT_PARALLEL_INFLIGHT_TICKETS` stays `32` (`TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS` opt-in `32/64/128`) pending `>= 30 s` steady-state, cross-segment rotation, and low-concurrency (`Point1`/`Point8`/`Point16`/`Point32`) regression verification, as well as a matched-hardware comparison against V7 and V8 Segment.
 
 ---
 
 ## Next Steps
 
-1. Keep `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=32` as the default while evaluating `64`/`128` promotion in a `>= 30 s` steady-state + low-concurrency (`Point1`–`Point32`) qualification run.
-2. Pair `w=128` with `M3a` (`TOYKV_WAL_V8_BATCH_ADMISSION_MAX > 1`) on 4× SSD to test whether eliminating ticket-window starvation unlocks `Batch Admission` gains on `Point64` / `Async C128`.
+1. **M3e — Ticket Window × Batch Admission** (`30` formal non-`bench` runs): Test `Point64` and `Async C128` at `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=128` across `TOYKV_WAL_V8_BATCH_ADMISSION_MAX={1, 4, 8}` (`5` reps each) to determine whether removing `w=32` starvation unlocks `M3a` Batch Admission gains.
+2. **Tokio worker count scan**: Sweep Tokio worker threads (`4 / 8 / 12`) on `Async C128` (`w=128`) to evaluate scheduler supply scaling.
+3. **Hold `w=32` as default & defer `w=256`**: Keep `DEFAULT_PARALLEL_INFLIGHT_TICKETS=32` and defer expanding to `256` until `128` is fully utilized, validated over `>= 30 s` steady-state runs, and formally compared against V7 and V8 Segment on matched hardware.
