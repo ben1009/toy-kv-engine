@@ -15597,6 +15597,11 @@ impl WalV8LeaderWriter {
         requested.validate_worker_window(worker_durability_enabled)?;
         let worker_durability_factory: Option<WalV8WorkerDurabilityFactory> =
             if worker_durability_enabled {
+                if requested.worker_durability_state_mode
+                    == WalV8WorkerDurabilityStateMode::WorkerLocal
+                {
+                    self.coordinator.set_worker_local_execution_mode()?;
+                }
                 self.coordinator.enable_segment_driver();
                 let coordinator_for_handler = self.coordinator.clone();
                 let extent_preallocator_for_handler = extent_preallocator.clone();

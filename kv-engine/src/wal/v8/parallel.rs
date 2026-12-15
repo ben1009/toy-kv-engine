@@ -473,6 +473,7 @@ struct CoordinatorInner {
     event_driven_worker_retry: AtomicBool,
     worker_retry_interest: AtomicBool,
     worker_retry_notified: AtomicBool,
+    legacy_driver_state_enabled: AtomicBool,
     #[cfg(feature = "bench")]
     progress_token_attempts: AtomicU64,
     #[cfg(feature = "bench")]
@@ -1566,6 +1567,10 @@ impl WalV8ParallelCoordinator {
     pub(crate) fn shadow_durability_snapshot_for_test(
         &self,
     ) -> ShadowCoordinatorDurabilitySnapshot {
+        debug_assert!(
+            self.legacy_driver_state_enabled(),
+            "shadow_durability_snapshot_for_test requires legacy driver state"
+        );
         let state = self.inner.state.lock();
         let ready_ticket_end = state
             .legacy
@@ -1663,6 +1668,31 @@ impl WalV8ParallelCoordinator {
 
     pub(crate) fn completion_queue_capacity(&self) -> usize {
         self.inner.max_inflight_tickets
+    }
+
+    pub(crate) fn legacy_driver_state_enabled(&self) -> bool {
+        self.inner
+            .legacy_driver_state_enabled
+            .load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_worker_local_execution_mode(&self) -> Result<()> {
+        let state = self.inner.state.lock();
+        ensure!(
+            self.inner.progress_ring.is_some(),
+            "v8 WorkerLocal execution mode requires Cursor progress ring"
+        );
+        ensure!(
+            state.protocol.inflight_tickets() == 0
+                && !state.protocol.durability_driver_active
+                && !state.protocol.closed
+                && !state.protocol.poisoned,
+            "v8 WorkerLocal execution mode must be selected before Parallel admission"
+        );
+        self.inner
+            .legacy_driver_state_enabled
+            .store(false, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn progress_cursor_enabled(&self) -> bool {
@@ -1997,6 +2027,7 @@ impl WalV8ParallelCoordinator {
                 event_driven_worker_retry: AtomicBool::new(false),
                 worker_retry_interest: AtomicBool::new(false),
                 worker_retry_notified: AtomicBool::new(false),
+                legacy_driver_state_enabled: AtomicBool::new(true),
                 #[cfg(feature = "bench")]
                 progress_token_attempts: AtomicU64::new(0),
                 #[cfg(feature = "bench")]
@@ -2188,6 +2219,10 @@ impl WalV8ParallelCoordinator {
     /// ready durability prefix. A lone producer or fully ready window never
     /// waits, and close/poison terminates the optional wait immediately.
     pub(crate) fn coalesce_frontier_ready(&self, budget: Duration) -> bool {
+        debug_assert!(
+            self.legacy_driver_state_enabled(),
+            "coalesce_frontier_ready requires legacy driver state"
+        );
         #[cfg(feature = "bench")]
         {
             self.coalesce_frontier_ready_observed(budget, false).waited
@@ -2372,6 +2407,10 @@ impl WalV8ParallelCoordinator {
         &self,
         capture_monotonic_ns: bool,
     ) -> WalV8FrontierReadySnapshot {
+        debug_assert!(
+            self.legacy_driver_state_enabled(),
+            "frontier_ready_snapshot requires legacy driver state"
+        );
         #[cfg(not(feature = "bench"))]
         let _ = capture_monotonic_ns;
 
@@ -2395,6 +2434,9 @@ impl WalV8ParallelCoordinator {
     /// reclamation) so the Worker never blocks CQE reaping.
     #[allow(dead_code)]
     pub(crate) fn try_frontier_ready_snapshot(&self) -> Option<WalV8FrontierReadySnapshot> {
+        if !self.legacy_driver_state_enabled() {
+            return None;
+        }
         let mut state = self.try_lock_state_for_worker()?;
         match frontier_ready_snapshot_locked(&self.inner, &state, false) {
             Ok(snapshot) => Some(snapshot),
@@ -2417,6 +2459,10 @@ impl WalV8ParallelCoordinator {
         &self,
         groups: &[Range<u64>],
     ) -> Result<Option<WalV8FrontierReadySnapshot>> {
+        ensure!(
+            self.legacy_driver_state_enabled(),
+            "try_apply_worker_data_groups is disabled in WorkerLocal mode"
+        );
         if groups.is_empty() {
             return Ok(self.try_frontier_ready_snapshot());
         }
@@ -2477,6 +2523,10 @@ impl WalV8ParallelCoordinator {
         &self,
         tickets: &Range<u64>,
     ) -> Result<WalV8FrontierReadySnapshot> {
+        ensure!(
+            self.legacy_driver_state_enabled(),
+            "apply_worker_data_group_and_snapshot is disabled in WorkerLocal mode"
+        );
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         self.apply_worker_data_groups_locked(&mut state, std::slice::from_ref(tickets))
     }
@@ -2520,6 +2570,10 @@ impl WalV8ParallelCoordinator {
         ensure!(
             self.inner.progress_ring.is_some(),
             "v8 progress-ring advance requested while disabled"
+        );
+        ensure!(
+            self.legacy_driver_state_enabled(),
+            "advance_and_snapshot is disabled in WorkerLocal mode"
         );
         ensure!(
             self.owns_durability_driver(driver),
@@ -2765,6 +2819,10 @@ impl WalV8ParallelCoordinator {
             return Ok(frame_ready_at);
         }
 
+        ensure!(
+            self.legacy_driver_state_enabled(),
+            "legacy mark_frames_ready without progress ring is disabled in WorkerLocal mode"
+        );
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         ensure!(
             !state.protocol.poisoned,
@@ -2804,6 +2862,9 @@ impl WalV8ParallelCoordinator {
     /// readiness timestamp.
     #[cfg(feature = "bench")]
     pub(crate) fn mark_data_write_started(&self, ticket: u64) -> Result<()> {
+        if !self.legacy_driver_state_enabled() {
+            return Ok(());
+        }
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         ensure!(
             !state.protocol.poisoned,
@@ -2855,6 +2916,10 @@ impl WalV8ParallelCoordinator {
             return Ok(0);
         }
 
+        ensure!(
+            self.legacy_driver_state_enabled(),
+            "legacy mark_digest_ready without progress ring is disabled in WorkerLocal mode"
+        );
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         ensure!(
             !state.protocol.poisoned,
@@ -2952,6 +3017,10 @@ impl WalV8ParallelCoordinator {
     /// Publish that a submitted DATA write has completed. Frame readiness must
     /// already have been published, while digest readiness can arrive later.
     pub(crate) fn mark_data_complete(&self, ticket: u64) -> Result<()> {
+        ensure!(
+            self.legacy_driver_state_enabled(),
+            "mark_data_complete is disabled in WorkerLocal mode"
+        );
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         ensure!(
             !state.protocol.poisoned,
@@ -3035,6 +3104,10 @@ impl WalV8ParallelCoordinator {
             crate::wal::parallel_worker::WalWorkerGroupCompletionTimeline,
         >,
     ) -> Result<()> {
+        ensure!(
+            self.legacy_driver_state_enabled(),
+            "mark_data_group_complete is disabled in WorkerLocal mode"
+        );
         #[cfg(feature = "bench")]
         let timeline_sampled = timeline.is_some();
         #[cfg(feature = "bench")]
@@ -3370,6 +3443,10 @@ impl WalV8ParallelCoordinator {
     where
         F: FnOnce(WalV8FrontierReservation) -> Result<()>,
     {
+        ensure!(
+            self.legacy_driver_state_enabled(),
+            "reserve_frontier is disabled in WorkerLocal mode"
+        );
         ensure!(
             !state.protocol.poisoned,
             "v8 Parallel coordinator is poisoned"
@@ -3710,6 +3787,10 @@ impl WalV8ParallelCoordinator {
         reservation: WalV8FrontierReservation,
         sample: bool,
     ) -> Result<WalV8DurabilityPublishMetrics> {
+        ensure!(
+            self.legacy_driver_state_enabled(),
+            "publish_durable_frontier is disabled in WorkerLocal mode"
+        );
         #[cfg(feature = "bench")]
         let publish_started = sample.then(Instant::now);
         #[cfg(feature = "bench")]
@@ -3938,6 +4019,9 @@ impl WalV8ParallelCoordinator {
         state.legacy.last_frontier_ticket_end = reservation.preceding_ticket_end;
         let current_inflight = state.protocol.inflight_tickets();
         debug_assert!(current_inflight <= self.inner.max_inflight_tickets);
+        if self.legacy_driver_state_enabled() {
+            debug_assert_eq!(state.legacy.tickets.len(), current_inflight);
+        }
         self.inner
             .inflight_tickets
             .store(current_inflight, Ordering::Release);
@@ -4538,7 +4622,17 @@ impl WalV8ParallelCoordinator {
 
     #[cfg(test)]
     pub(crate) fn set_durable_ticket_end_for_test(&self, ticket_end: u64) {
-        self.inner.state.lock().protocol.durable_ticket_end = ticket_end;
+        let mut state = self.inner.state.lock();
+        state.protocol.durable_ticket_end = ticket_end;
+        while state
+            .legacy
+            .tickets
+            .front()
+            .is_some_and(|entry| entry.assignment.segment_ticket < ticket_end)
+        {
+            let _ = state.legacy.tickets.pop_front();
+        }
+        drop(state);
         self.inner
             .durable_ticket_end_atomic
             .store(ticket_end, Ordering::Release);
@@ -4670,6 +4764,10 @@ impl WalV8ParallelCoordinator {
         &self,
         ticket_end: u64,
     ) -> Result<Option<WalV8DurabilityDriver>> {
+        ensure!(
+            self.legacy_driver_state_enabled(),
+            "acquire_durability_driver is disabled in WorkerLocal mode"
+        );
         self.acquire_or_follow_durability_driver(ticket_end, true)
     }
 
@@ -5414,6 +5512,9 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
         state.resources.reserved_bytes = new_reserved_bytes;
         let current_inflight = state.protocol.inflight_tickets();
         debug_assert!(current_inflight <= self.inner.max_inflight_tickets);
+        if self.legacy_driver_state_enabled() {
+            debug_assert_eq!(state.legacy.tickets.len(), current_inflight);
+        }
         self.inner
             .inflight_tickets
             .store(current_inflight, Ordering::Release);
@@ -6370,7 +6471,17 @@ mod tests {
     }
 
     fn set_durable_ticket_end_for_test(coordinator: &WalV8ParallelCoordinator, ticket_end: u64) {
-        coordinator.inner.state.lock().protocol.durable_ticket_end = ticket_end;
+        let mut state = coordinator.inner.state.lock();
+        state.protocol.durable_ticket_end = ticket_end;
+        while state
+            .legacy
+            .tickets
+            .front()
+            .is_some_and(|entry| entry.assignment.segment_ticket < ticket_end)
+        {
+            let _ = state.legacy.tickets.pop_front();
+        }
+        drop(state);
         coordinator
             .inner
             .durable_ticket_end_atomic
@@ -11315,8 +11426,7 @@ mod tests {
 
         let mut prefix_digest = coord.durable_prefix_digest();
         let mut encoded = Vec::with_capacity(4);
-        let mut data_bytes = 0_u64;
-        let mut logical_bytes = 0_u64;
+        let mut digests = Vec::with_capacity(4);
         for ts in 1..=4_u64 {
             let enc = admit(&batch(ts), &coord)?.encode()?;
             let d = enc.digest_ready()?;
@@ -11327,8 +11437,7 @@ mod tests {
                 d.logical_batch_bytes,
                 &d.batch_digest,
             );
-            data_bytes += u64::try_from(enc.frame_buffer_bytes())?;
-            logical_bytes += d.logical_batch_bytes;
+            digests.push((d, prefix_digest));
             encoded.push(enc);
         }
 
@@ -11349,60 +11458,148 @@ mod tests {
             let b5 = batch(5);
             admit(&b5, &coord_bg)?.encode()
         });
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
         while coord.inner.state.lock().protocol.ticket_admission_waiters == 0 {
+            ensure!(
+                Instant::now() < wait_deadline,
+                "timed out waiting for 5th admission to hit ticket window backpressure"
+            );
             std::thread::yield_now();
         }
 
-        let tail_enc = &encoded[3];
-        let prefix = super::super::worker_durability::ValidatedReadyPrefix {
+        // Partial retirement: retire tickets 0..2 while leaving tickets 2..4 inflight.
+        let partial_data_bytes: u64 = encoded[..2]
+            .iter()
+            .map(|e| u64::try_from(e.frame_buffer_bytes()))
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .sum();
+        let partial_logical_bytes: u64 = digests[..2]
+            .iter()
+            .map(|(d, _)| d.logical_batch_bytes)
+            .sum();
+        let partial_prefix = super::super::worker_durability::ValidatedReadyPrefix {
             segment_incarnation: coord.segment_incarnation(),
             ticket_start: 0,
-            ticket_end: 4,
-            prefix_digest,
-            tail_assignment: tail_enc.assignment(),
-            tail_frame_buffer_bytes: tail_enc.frame_buffer_bytes(),
-            reserved_bytes: data_bytes + logical_bytes,
-            data_bytes,
-            batch_ticket_count: 4,
+            ticket_end: 2,
+            prefix_digest: digests[1].1,
+            tail_assignment: encoded[1].assignment(),
+            tail_frame_buffer_bytes: encoded[1].frame_buffer_bytes(),
+            reserved_bytes: partial_data_bytes + partial_logical_bytes,
+            data_bytes: partial_data_bytes,
+            batch_ticket_count: 2,
         };
-        let reservation = coord
-            .try_reserve_frontier_with_validated_prefix(prefix, |_| Ok(()))?
-            .context("expected frontier reservation")?;
-        coord.publish_durable_frontier_with_validated_prefix(reservation, prefix)?;
-        for mut enc in encoded {
+        let partial_res = coord
+            .try_reserve_frontier_with_validated_prefix(partial_prefix, |_| Ok(()))?
+            .context("expected partial frontier reservation for tickets 0..2")?;
+        coord.publish_durable_frontier_with_validated_prefix(partial_res, partial_prefix)?;
+        for enc in &mut encoded[..2] {
             enc.disarm_after_durable();
         }
 
+        // 5th ticket (ticket 4) now admits while tickets 2..4 remain inflight (3 inflight total).
         let mut enc5 = blocked.join().expect("blocked writer joined")?;
         assert_eq!(enc5.assignment().segment_ticket, 4);
-        assert_eq!(coord.remaining_inflight_tickets(), 3);
+        assert_eq!(coord.remaining_inflight_tickets(), 1);
+        assert!(!coord.is_quiescent_for_demotion());
         let d5 = enc5.digest_ready()?;
         coord.publish_digest_and_frames_ready_before_data(d5, true)?;
-        prefix_digest = super::super::digest::advance_prefix(
-            &prefix_digest,
+        let final_prefix_digest = super::super::digest::advance_prefix(
+            &digests[3].1,
             4,
             d5.logical_batch_bytes,
             &d5.batch_digest,
         );
-        let p5 = super::super::worker_durability::ValidatedReadyPrefix {
+
+        let rem_data_bytes: u64 = encoded[2..4]
+            .iter()
+            .map(|e| u64::try_from(e.frame_buffer_bytes()))
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .sum::<u64>()
+            + u64::try_from(enc5.frame_buffer_bytes())?;
+        let rem_logical_bytes: u64 = digests[2..4]
+            .iter()
+            .map(|(d, _)| d.logical_batch_bytes)
+            .sum::<u64>()
+            + d5.logical_batch_bytes;
+        let p_rem = super::super::worker_durability::ValidatedReadyPrefix {
             segment_incarnation: coord.segment_incarnation(),
-            ticket_start: 4,
+            ticket_start: 2,
             ticket_end: 5,
-            prefix_digest,
+            prefix_digest: final_prefix_digest,
             tail_assignment: enc5.assignment(),
             tail_frame_buffer_bytes: enc5.frame_buffer_bytes(),
-            reserved_bytes: u64::try_from(enc5.frame_buffer_bytes())? + d5.logical_batch_bytes,
-            data_bytes: u64::try_from(enc5.frame_buffer_bytes())?,
-            batch_ticket_count: 1,
+            reserved_bytes: rem_data_bytes + rem_logical_bytes,
+            data_bytes: rem_data_bytes,
+            batch_ticket_count: 3,
         };
-        let r5 = coord
-            .try_reserve_frontier_with_validated_prefix(p5, |_| Ok(()))?
-            .context("expected frontier reservation for ticket 4")?;
-        coord.publish_durable_frontier_with_validated_prefix(r5, p5)?;
+        let r_rem = coord
+            .try_reserve_frontier_with_validated_prefix(p_rem, |_| Ok(()))?
+            .context("expected frontier reservation for remaining tickets 2..5")?;
+        coord.publish_durable_frontier_with_validated_prefix(r_rem, p_rem)?;
+        for enc in &mut encoded[2..] {
+            enc.disarm_after_durable();
+        }
         enc5.disarm_after_durable();
 
         assert_eq!(coord.remaining_inflight_tickets(), 4);
         assert!(coord.is_quiescent_for_demotion());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_local_execution_mode_isolates_legacy_driver_paths() -> Result<()> {
+        let eager = coordinator_with_progress_mode(4, 0, WalV8ProgressMode::Eager)?;
+        assert!(eager.legacy_driver_state_enabled());
+        assert!(eager.set_worker_local_execution_mode().is_err());
+
+        let coord = coordinator_with_progress_ring(4, 0)?;
+        assert!(coord.legacy_driver_state_enabled());
+        coord.set_worker_local_execution_mode()?;
+        assert!(!coord.legacy_driver_state_enabled());
+
+        // Legacy driver paths are rejected once WorkerLocal execution mode is active.
+        assert!(coord.acquire_durability_driver(1).is_err());
+        assert!(coord.reserve_frontier(1).is_err());
+        assert!(coord.mark_data_complete(0).is_err());
+        assert!(coord.mark_data_group_complete(0..1).is_err());
+        assert!(coord.try_apply_worker_data_groups(&[]).is_err());
+        assert!(coord.apply_worker_data_group_and_snapshot(&(0..1)).is_err());
+
+        // WorkerLocal validated-prefix path works end-to-end.
+        let mut enc = admit(&batch(1), &coord)?.encode()?;
+        let d = enc.digest_ready()?;
+        coord.publish_digest_and_frames_ready_before_data(d, true)?;
+        let prefix_digest = super::super::digest::advance_prefix(
+            &coord.durable_prefix_digest(),
+            0,
+            d.logical_batch_bytes,
+            &d.batch_digest,
+        );
+        let prefix = super::super::worker_durability::ValidatedReadyPrefix {
+            segment_incarnation: coord.segment_incarnation(),
+            ticket_start: 0,
+            ticket_end: 1,
+            prefix_digest,
+            tail_assignment: enc.assignment(),
+            tail_frame_buffer_bytes: enc.frame_buffer_bytes(),
+            reserved_bytes: u64::try_from(enc.frame_buffer_bytes())? + d.logical_batch_bytes,
+            data_bytes: u64::try_from(enc.frame_buffer_bytes())?,
+            batch_ticket_count: 1,
+        };
+        let res = coord
+            .try_reserve_frontier_with_validated_prefix(prefix, |_| Ok(()))?
+            .context("expected frontier reservation in WorkerLocal mode")?;
+        coord.publish_durable_frontier_with_validated_prefix(res, prefix)?;
+        enc.disarm_after_durable();
+        assert!(coord.is_quiescent_for_demotion());
+
+        // Rejects switching after admission has started on a fresh coordinator.
+        let coord2 = coordinator_with_progress_ring(4, 0)?;
+        let mut enc2 = admit(&batch(1), &coord2)?.encode()?;
+        assert!(coord2.set_worker_local_execution_mode().is_err());
+        enc2.disarm_after_durable();
         Ok(())
     }
 }
