@@ -44615,7 +44615,7 @@ mod tests {
     }
 
     #[test]
-    fn rfc039_m3d_parse_max_inflight_tickets_accepts_32_64_128_and_rejects_invalid() {
+    fn parse_max_inflight_tickets_accepts_32_64_128_and_rejects_invalid() {
         use std::ffi::OsStr;
 
         assert_eq!(parse_v8_max_inflight_tickets(None).unwrap(), 32);

@@ -10655,7 +10655,7 @@ mod tests {
     }
 
     #[test]
-    fn rfc039_m3d_progress_ring_wrap_and_rollback_at_64_and_128() -> Result<()> {
+    fn progress_ring_wrap_and_rollback_at_64_and_128() -> Result<()> {
         for capacity in [64_usize, 128_usize] {
             let coord = coordinator_with_progress_ring(capacity, 0)?;
             let ring = coord
@@ -10768,7 +10768,7 @@ mod tests {
     }
 
     #[test]
-    fn rfc039_m3d_full_128_window_backpressure_ooo_and_reuse() -> Result<()> {
+    fn full_128_ticket_window_backpressure_ooo_and_reuse() -> Result<()> {
         let coord = coordinator_with_progress_ring(128, 0)?;
         assert_eq!(coord.max_inflight_tickets(), 128);
         assert_eq!(coord.remaining_inflight_tickets(), 128);

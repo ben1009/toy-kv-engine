@@ -7427,7 +7427,7 @@ mod tests {
     }
 
     #[test]
-    fn rfc039_m3d_worker_core_respects_128_group_limit() {
+    fn worker_core_respects_128_group_limit() {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut core = WorkerCore::with_limits(true, 128);
         for ticket in 0..128_u64 {

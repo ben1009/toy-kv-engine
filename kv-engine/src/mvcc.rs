@@ -5801,7 +5801,7 @@ mod rfc039_m3a_tests {
     }
 
     #[test]
-    fn rfc039_m3d_native_async_128_inflight_tickets_rotation_and_recovery() {
+    fn v8_native_async_128_inflight_tickets_rotation_and_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let Some(engine) = with_v8_max_inflight_tickets_for_test(128, || {
             open_v8_native_async_engine(dir.path(), true)
