@@ -497,9 +497,10 @@ struct CoordinatorInner {
     /// so batch admission combiners can stop before hitting the `max_inflight_tickets`
     /// blocking condvar.
     inflight_tickets: std::sync::atomic::AtomicUsize,
-    /// Mirrors `state.resources.reserved_credit_tickets` so
-    /// `remaining_inflight_tickets()` reflects both inflight and pre-credited capacity.
+    /// Mirrors `state.resources.reserved_credit_tickets`.
     reserved_credit_tickets_atomic: std::sync::atomic::AtomicUsize,
+    /// Single consistent atomic snapshot of `inflight_tickets() + reserved_credit_tickets`.
+    occupied_ticket_slots: std::sync::atomic::AtomicUsize,
     /// Avoid timestamping every DATA completion unless detailed sync
     /// diagnostics are enabled for this WAL.
     #[cfg(feature = "bench")]
@@ -1608,16 +1609,9 @@ impl WalV8ParallelCoordinator {
     }
 
     pub(crate) fn remaining_inflight_tickets(&self) -> usize {
-        let used = self
-            .inner
-            .inflight_tickets
-            .load(Ordering::Acquire)
-            .saturating_add(
-                self.inner
-                    .reserved_credit_tickets_atomic
-                    .load(Ordering::Acquire),
-            );
-        self.inner.max_inflight_tickets.saturating_sub(used)
+        self.inner
+            .max_inflight_tickets
+            .saturating_sub(self.inner.occupied_ticket_slots.load(Ordering::Acquire))
     }
 
     pub(crate) fn reserved_credit_tickets(&self) -> usize {
@@ -2088,6 +2082,7 @@ impl WalV8ParallelCoordinator {
                 outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize::new(0),
                 inflight_tickets: std::sync::atomic::AtomicUsize::new(0),
                 reserved_credit_tickets_atomic: std::sync::atomic::AtomicUsize::new(0),
+                occupied_ticket_slots: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(feature = "bench")]
                 data_completion_timestamps_enabled: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "bench")]
@@ -4016,6 +4011,10 @@ impl WalV8ParallelCoordinator {
         self.inner
             .inflight_tickets
             .store(current_inflight, Ordering::Release);
+        self.inner.occupied_ticket_slots.store(
+            current_inflight.saturating_add(state.resources.reserved_credit_tickets),
+            Ordering::Release,
+        );
         #[cfg(feature = "bench")]
         {
             self.inner
@@ -4614,6 +4613,12 @@ impl WalV8ParallelCoordinator {
         {
             let _ = state.legacy.tickets.pop_front();
         }
+        let occupied = usize::try_from(state.protocol.next_ticket.saturating_sub(ticket_end))
+            .unwrap_or(0)
+            .saturating_add(state.resources.reserved_credit_tickets);
+        self.inner
+            .occupied_ticket_slots
+            .store(occupied, Ordering::Release);
         drop(state);
         self.inner
             .durable_ticket_end_atomic
@@ -5318,6 +5323,13 @@ impl WalV8ParallelCoordinator {
                 self.inner
                     .reserved_credit_tickets_atomic
                     .store(state.resources.reserved_credit_tickets, Ordering::Release);
+                self.inner.occupied_ticket_slots.store(
+                    state
+                        .protocol
+                        .inflight_tickets()
+                        .saturating_add(state.resources.reserved_credit_tickets),
+                    Ordering::Release,
+                );
                 return Ok(WalV8AsyncResourceCredit {
                     coordinator: self.clone(),
                     bytes,
@@ -5609,6 +5621,7 @@ impl WalV8ParallelCoordinator {
         state.protocol.last_commit_ts = plan.commit_ts;
         state.protocol.last_recorded_at = Some(recorded_at);
         state.resources.reserved_bytes = new_reserved_bytes;
+        let had_credit = credit.is_some();
         if let Some(credit) = credit {
             state.resources.reserved_credit_tickets = state
                 .resources
@@ -5635,6 +5648,17 @@ impl WalV8ParallelCoordinator {
         self.inner
             .inflight_tickets
             .store(current_inflight, Ordering::Release);
+        let occupied = current_inflight.saturating_add(state.resources.reserved_credit_tickets);
+        if had_credit {
+            debug_assert_eq!(
+                self.inner.occupied_ticket_slots.load(Ordering::Acquire),
+                occupied
+            );
+        } else {
+            self.inner
+                .occupied_ticket_slots
+                .store(occupied, Ordering::Release);
+        }
         #[cfg(feature = "bench")]
         {
             self.inner
@@ -5764,6 +5788,13 @@ impl Drop for WalV8AsyncResourceCredit {
             .inner
             .reserved_credit_tickets_atomic
             .store(next_tickets, Ordering::Release);
+        self.coordinator.inner.occupied_ticket_slots.store(
+            state
+                .protocol
+                .inflight_tickets()
+                .saturating_add(next_tickets),
+            Ordering::Release,
+        );
         signal_change(&self.coordinator.inner, &mut state);
     }
 }
@@ -5842,6 +5873,13 @@ impl std::future::Future for WalV8AsyncResourceCreditFuture {
                 .inner
                 .reserved_credit_tickets_atomic
                 .store(state.resources.reserved_credit_tickets, Ordering::Release);
+            coordinator.inner.occupied_ticket_slots.store(
+                state
+                    .protocol
+                    .inflight_tickets()
+                    .saturating_add(state.resources.reserved_credit_tickets),
+                Ordering::Release,
+            );
             this.completed = true;
             return std::task::Poll::Ready(Ok(WalV8AsyncResourceCredit {
                 coordinator: coordinator.clone(),
@@ -6971,6 +7009,13 @@ mod tests {
         {
             let _ = state.legacy.tickets.pop_front();
         }
+        let occupied = usize::try_from(state.protocol.next_ticket.saturating_sub(ticket_end))
+            .unwrap_or(0)
+            .saturating_add(state.resources.reserved_credit_tickets);
+        coordinator
+            .inner
+            .occupied_ticket_slots
+            .store(occupied, Ordering::Release);
         drop(state);
         coordinator
             .inner

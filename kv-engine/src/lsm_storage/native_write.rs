@@ -78,6 +78,14 @@ enum NativeV8PointAttempt {
     FallbackToLegacy,
 }
 
+pub(crate) enum NativeV8BatchAttempt {
+    Complete,
+    ExclusivePending,
+    RetryCredit,
+    CapacityRetry(anyhow::Error, Arc<crate::mem_table::MemTable>),
+    FatalErr(anyhow::Error),
+}
+
 impl LsmStorageInner {
     pub(super) fn uses_native_async_writes(&self) -> bool {
         self.selects_parallel_wal_io() && self.mvcc.is_some() && !self.options.serializable
@@ -382,39 +390,88 @@ impl LsmStorageInner {
                 if origin == NativeWriteOrigin::PointPut {
                     self.write_profile.record_async_point_blocking_batch();
                 }
-                let credit = if memtable.uses_parallel_wal() {
-                    let reserved_bytes =
+                let reserved_bytes = if memtable.uses_parallel_wal() {
+                    Some(
                         crate::wal::v8::prepare::PreparedWalV8Batch::<()>::batch_upper_bound_reserved_bytes(
                             &entries,
-                        )?;
-                    match memtable.acquire_v8_async_resource_credit(reserved_bytes) {
-                        Some(credit_future) => match credit_future.await {
-                            Ok(credit) => Some(credit),
-                            Err(error)
-                                if error
-                                    .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>(
-                                    )
-                                    .is_some() =>
-                            {
-                                let lease = self.active_memtable_lock.read_async().await;
-                                drop(lease);
-                                continue;
-                            }
-                            Err(error) => return Err(error),
-                        },
-                        None => None,
-                    }
+                        )?,
+                    )
                 } else {
                     None
                 };
-                return self
-                    .blocking
-                    .run_result(move || {
-                        let _admission = admission;
-
-                        inner.mvcc_write_batch_with_v8_credit(&entries, memtable, credit)
-                    })
-                    .await;
+                let mut v8_batch_retries = 0;
+                loop {
+                    let snapshot_memtable = self.state.load().memtable.clone();
+                    if !snapshot_memtable.uses_v8_wal() {
+                        break;
+                    }
+                    let credit = if let Some(reserved_bytes) = reserved_bytes {
+                        match snapshot_memtable.acquire_v8_async_resource_credit(reserved_bytes) {
+                            Some(credit_future) => match credit_future.await {
+                                Ok(credit) => Some(credit),
+                                Err(error)
+                                    if error
+                                        .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>(
+                                        )
+                                        .is_some() =>
+                                {
+                                    let lease = self.active_memtable_lock.read_async().await;
+                                    drop(lease);
+                                    continue;
+                                }
+                                Err(error) => return Err(error),
+                            },
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    #[cfg(test)]
+                    self.pause_native_write(NativeWriteStage::BatchCreditAcquired, 0)
+                        .await;
+                    let inner = Arc::clone(self);
+                    let batch_entries = entries.clone();
+                    let batch_admission = Arc::clone(&admission);
+                    let attempt = self
+                        .blocking
+                        .run(move || {
+                            let _admission = batch_admission;
+                            inner.mvcc_write_batch_single_attempt_with_v8_credit(
+                                &batch_entries,
+                                &snapshot_memtable,
+                                credit,
+                            )
+                        })
+                        .await;
+                    match attempt {
+                        NativeV8BatchAttempt::Complete => return Ok(()),
+                        NativeV8BatchAttempt::ExclusivePending => {
+                            let lease = self.active_memtable_lock.read_async().await;
+                            drop(lease);
+                            continue;
+                        }
+                        NativeV8BatchAttempt::RetryCredit => continue,
+                        NativeV8BatchAttempt::CapacityRetry(error, err_memtable) => {
+                            let inner = Arc::clone(self);
+                            let rotation_admission = Arc::clone(&admission);
+                            v8_batch_retries = self
+                                .blocking
+                                .run_result_with_reserved_capacity(move || {
+                                    let _admission = rotation_admission;
+                                    inner.retry_after_capacity_error_admitted(
+                                        error,
+                                        &err_memtable,
+                                        &mut v8_batch_retries,
+                                    )?;
+                                    Ok::<_, anyhow::Error>(v8_batch_retries)
+                                })
+                                .await?;
+                            continue;
+                        }
+                        NativeV8BatchAttempt::FatalErr(error) => return Err(error),
+                    }
+                }
+                continue;
             }
             if !memtable.uses_parallel_wal()
                 || (memtable.uses_pitr_batch_wal() && !memtable.uses_v7_wal())
@@ -431,37 +488,12 @@ impl LsmStorageInner {
                 if origin == NativeWriteOrigin::PointPut {
                     self.write_profile.record_async_point_blocking_batch();
                 }
-                let credit = if memtable.uses_parallel_wal() {
-                    let reserved_bytes =
-                        crate::wal::v8::prepare::PreparedWalV8Batch::<()>::batch_upper_bound_reserved_bytes(
-                            &entries,
-                        )?;
-                    match memtable.acquire_v8_async_resource_credit(reserved_bytes) {
-                        Some(credit_future) => match credit_future.await {
-                            Ok(credit) => Some(credit),
-                            Err(error)
-                                if error
-                                    .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>(
-                                    )
-                                    .is_some() =>
-                            {
-                                let lease = self.active_memtable_lock.read_async().await;
-                                drop(lease);
-                                continue;
-                            }
-                            Err(error) => return Err(error),
-                        },
-                        None => None,
-                    }
-                } else {
-                    None
-                };
                 return self
                     .blocking
                     .run_result(move || {
                         let _admission = admission;
 
-                        inner.mvcc_write_batch_with_v8_credit(&entries, memtable, credit)
+                        inner.mvcc_write_batch(&entries)
                     })
                     .await;
             }
@@ -949,6 +981,7 @@ impl LsmStorageInner {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeWriteStage {
     BeforeWalAdmission,
+    BatchCreditAcquired,
     Admitted,
     Durable,
     CapacityRetry,
@@ -3424,5 +3457,135 @@ mod tests {
             Some(0)
         );
         engine.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_native_async_batch_rotation_exits_blocking_pool_and_reacquires_credit_deterministically()
+    {
+        use crate::{
+            lsm_storage::WriteBatchRecord,
+            tests::harness::is_io_uring_unavailable_error,
+            wal::v8::{
+                leader::{with_v8_max_inflight_tickets_for_test, with_v8_native_async_for_test},
+                prepare::PreparedWalV8Batch,
+            },
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let database = dir.path().join("db");
+            let repository = dir.path().join("repository");
+            let engine = with_v8_native_async_for_test(|| {
+                with_v8_max_inflight_tickets_for_test(1, || {
+                    let engine = match KvEngine::open_with_wal_io_mode(
+                        &database,
+                        options(),
+                        WalIoMode::Parallel,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                    engine.enable_pitr(crate::pitr::api::PitrOptions {
+                        repository,
+                        config: crate::pitr::api::PersistedPitrConfig {
+                            archive_interval: Duration::from_millis(20),
+                            max_segment_bytes: 16 * 1024 * 1024,
+                            max_unarchived_bytes: 64 * 1024 * 1024,
+                            max_source_spool_bytes: 128 * 1024 * 1024,
+                        },
+                        runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                    })?;
+                    Ok(Some(engine))
+                })
+            })
+            .unwrap();
+            let Some(engine) = engine else {
+                return;
+            };
+            assert_eq!(engine.v8_max_inflight_tickets(), Some(1));
+            engine.put(b"warm-rot", b"1").unwrap();
+
+            let pause = NativeWritePause::new(NativeWriteStage::BatchCreditAcquired);
+            *engine.inner.native_write_pause.lock() = Some(Arc::clone(&pause));
+
+            let old_memtable = engine.inner.state.load().memtable.clone();
+            let batch_engine = Arc::clone(&engine);
+            let batch_handle = tokio::spawn(async move {
+                batch_engine
+                    .write_batch_async(&[WriteBatchRecord::Put(
+                        b"det-rot-k".to_vec(),
+                        b"det-rot-v".to_vec(),
+                    )])
+                    .await
+                    .unwrap();
+            });
+
+            // 1. Batch A holds old_memtable's sole credit before entering blocking pool.
+            tokio::time::timeout(Duration::from_secs(5), pause.reached.notified())
+                .await
+                .unwrap();
+            assert_eq!(old_memtable.v8_parallel_reserved_credit_tickets(), Some(1));
+
+            // 2. Wait for PITR rotation to new_memtable while Batch A holds old_memtable's credit.
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                until(|| {
+                    let current = engine.inner.state.load().memtable.clone();
+                    !Arc::ptr_eq(&current, &old_memtable)
+                }),
+            )
+            .await
+            .expect("PITR rotation to new_memtable must complete");
+            let new_memtable = engine.inner.state.load().memtable.clone();
+            assert_ne!(new_memtable.id(), old_memtable.id());
+
+            // 3. Occupy all of new_memtable's ticket credits (simulating Point B holding the last
+            //    slot).
+            let point_b_bytes = PreparedWalV8Batch::<()>::point_put_reserved_bytes(4, 4).unwrap();
+            let new_limit = new_memtable.v8_max_inflight_tickets().unwrap();
+            let mut new_memtable_credits = Vec::with_capacity(new_limit);
+            for _ in 0..new_limit {
+                let credit = new_memtable
+                    .acquire_v8_async_resource_credit(point_b_bytes)
+                    .expect("new_memtable supports V8 async credit")
+                    .await
+                    .unwrap();
+                new_memtable_credits.push(credit);
+            }
+            assert_eq!(
+                new_memtable.v8_parallel_remaining_inflight_tickets(),
+                Some(0)
+            );
+
+            // 4. Release Batch A into the sole Blocking Pool slot: it must see rotation, drop old
+            //    credit, return RetryCredit, and exit the Blocking Pool without waiting.
+            pause.release.notify_one();
+            let pool_probe =
+                tokio::time::timeout(Duration::from_secs(5), engine.inner.blocking.run(|| 42_u32))
+                    .await
+                    .expect("Blocking Pool slot must remain free while Batch A awaits new credit");
+            assert_eq!(pool_probe, 42);
+
+            // 5. Release the held credits: Batch A must re-acquire credit and complete cleanly.
+            drop(new_memtable_credits);
+            tokio::time::timeout(Duration::from_secs(5), batch_handle)
+                .await
+                .expect("Batch A must complete after credit release")
+                .unwrap();
+
+            assert_eq!(
+                engine.get(b"det-rot-k").unwrap().as_deref(),
+                Some(b"det-rot-v".as_slice())
+            );
+            assert_eq!(new_memtable.v8_parallel_reserved_credit_tickets(), Some(0));
+            engine.close_async().await.unwrap();
+        });
     }
 }
