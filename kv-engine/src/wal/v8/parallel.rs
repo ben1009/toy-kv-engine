@@ -3728,44 +3728,27 @@ impl WalV8ParallelCoordinator {
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 durable FRONTIER end overflows");
         };
-        let mut alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
-        if !validate_frontier_reservation_locked(&alloc, &reservation, frontier_end) {
-            drop(alloc);
-            poison_locked(&self.inner, &mut state);
-            anyhow::bail!("v8 durable FRONTIER differs from its active reservation");
-        }
-        if ticket_count == 0
-            || ticket_count > state.protocol.inflight_tickets()
-            || prefix.segment_incarnation != self.inner.segment_incarnation
-            || prefix.ticket_start != state.protocol.durable_ticket_end
-            || prefix.ticket_end != reservation.ticket_end
-            || prefix.prefix_digest != reservation.prefix_digest
-            || reservation.preceding_ticket_end < reservation.ticket_end
-            || reservation.preceding_ticket_end > state.protocol.next_ticket
-            || frontier_end > self.inner.max_file_size
-            || prefix.reserved_bytes > state.resources.reserved_bytes
-            || prefix.batch_ticket_count > state.resources.outstanding_batch_tickets
-        {
-            drop(alloc);
-            poison_locked(&self.inner, &mut state);
-            anyhow::bail!("v8 durable FRONTIER covers an invalid ValidatedReadyPrefix");
-        }
-        if let Some(progress_ring) = &self.inner.progress_ring
-            && let Err(error) = progress_ring
-                .retire_prefix(state.protocol.durable_ticket_end, reservation.ticket_end)
-        {
-            drop(alloc);
-            poison_locked(&self.inner, &mut state);
-            return Err(error).context("retire v8 progress ring durable prefix");
-        }
-        commit_frontier_allocator_locked(&mut alloc, reservation, frontier_end);
-        drop(alloc);
-        state.resources.outstanding_batch_tickets -= prefix.batch_ticket_count;
+        let prepared = prepare_validated_prefix_retirement(
+            &self.inner,
+            &state,
+            reservation,
+            frontier_end,
+            ticket_count,
+            prefix,
+        );
+        let prepared = commit_prepared_frontier_retirement(
+            &self.inner,
+            &mut state,
+            reservation,
+            frontier_end,
+            prepared,
+        )?;
+        state.resources.outstanding_batch_tickets -= prepared.batch_ticket_count;
         self.inner
             .outstanding_batch_tickets_atomic
-            .fetch_sub(prefix.batch_ticket_count, Ordering::Release);
+            .fetch_sub(prepared.batch_ticket_count, Ordering::Release);
         if self.legacy_driver_state_enabled() {
-            for _ in 0..ticket_count {
+            for _ in 0..prepared.ticket_count {
                 let _ = state.legacy.tickets.pop_front();
             }
             debug_assert_eq!(
@@ -3801,7 +3784,7 @@ impl WalV8ParallelCoordinator {
             state,
             reservation,
             ticket_span,
-            prefix.reserved_bytes,
+            prepared.reserved_bytes,
             sample,
             #[cfg(feature = "bench")]
             publish_started,
@@ -3872,132 +3855,23 @@ impl WalV8ParallelCoordinator {
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 durable FRONTIER end overflows");
         };
-        let mut alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
-        if !validate_frontier_reservation_locked(&alloc, &reservation, frontier_end) {
-            drop(alloc);
-            poison_locked(&self.inner, &mut state);
-            anyhow::bail!("v8 durable FRONTIER differs from its active reservation");
-        }
-        let valid_ticket_prefix = (|| -> Result<bool> {
-            if ticket_count == 0 || ticket_count > state.legacy.tickets.len() {
-                return Ok(false);
-            }
-            if let Some(cursor) = state.legacy.ready_cursor {
-                // Reservation identity matched above. The cursor recorded
-                // this exact ticket range under the same Coordinator lock.
-                return Ok(reservation.ticket_end <= cursor.ticket_end
-                    && state.legacy.tickets[ticket_count - 1]
-                        .assignment
-                        .segment_ticket
-                        == reservation.ticket_end - 1);
-            }
-            for (index, entry) in state.legacy.tickets.iter().take(ticket_count).enumerate() {
-                let Some(expected_ticket) = u64::try_from(index)
-                    .ok()
-                    .and_then(|index| state.protocol.durable_ticket_end.checked_add(index))
-                else {
-                    return Ok(false);
-                };
-                if entry.assignment.segment_ticket != expected_ticket
-                    || !ticket_is_frontier_ready(&self.inner, entry)?
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        })();
-        let valid_ticket_prefix = match valid_ticket_prefix {
-            Ok(valid) => valid,
-            Err(error) => {
-                drop(alloc);
-                poison_locked(&self.inner, &mut state);
-                return Err(error).context("validate v8 durable FRONTIER ticket readiness");
-            }
-        };
-        let Some(prefix_reserved_bytes) = state
-            .legacy
-            .tickets
-            .iter()
-            .take(ticket_count)
-            .try_fold(0_u64, |total, entry| {
-                total.checked_add(entry.reserved_bytes)
-            })
-        else {
-            drop(alloc);
-            poison_locked(&self.inner, &mut state);
-            anyhow::bail!("v8 durable ticket reservation sum overflows");
-        };
-        if !valid_ticket_prefix
-            || state.legacy.tickets[ticket_count - 1].prefix_digest_after
-                != Some(reservation.prefix_digest)
-            || reservation.preceding_ticket_end < reservation.ticket_end
-            || reservation.preceding_ticket_end > state.protocol.next_ticket
-            || frontier_end > self.inner.max_file_size
-            || prefix_reserved_bytes > state.resources.reserved_bytes
-        {
-            drop(alloc);
-            poison_locked(&self.inner, &mut state);
-            anyhow::bail!("v8 durable FRONTIER covers an invalid ticket prefix");
-        }
-        #[cfg(feature = "bench")]
-        let remaining_ready_data_bytes = if let Some(cursor) = state.legacy.ready_cursor {
-            let remaining = if reservation.ticket_end == cursor.ticket_end {
-                0
-            } else {
-                // Physical Parallel advances normally retire the entire ready
-                // prefix. Preserve accounting if a caller reserves a subset.
-                let covered_data_bytes = state
-                    .legacy
-                    .tickets
-                    .iter()
-                    .take(ticket_count)
-                    .map(|ticket| ticket.plan.frame_buffer_bytes as u64)
-                    .sum();
-                let Some(remaining) = cursor.data_bytes.checked_sub(covered_data_bytes) else {
-                    drop(alloc);
-                    poison_locked(&self.inner, &mut state);
-                    anyhow::bail!("v8 ready prefix DATA byte count underflows");
-                };
-                remaining
-            };
-            Some(remaining)
-        } else {
-            None
-        };
-        let retired_batch_tickets = state
-            .legacy
-            .tickets
-            .iter()
-            .take(ticket_count)
-            .filter(|ticket| ticket.plan.write_class == WalV8WriteClass::Batch)
-            .count();
-        let Some(next_outstanding_batch_tickets) = state
-            .resources
-            .outstanding_batch_tickets
-            .checked_sub(retired_batch_tickets)
-        else {
-            drop(alloc);
-            poison_locked(&self.inner, &mut state);
-            anyhow::bail!("v8 outstanding_batch_tickets underflowed on Batch retirement");
-        };
-        if let Some(progress_ring) = &self.inner.progress_ring
-            && let Err(error) = progress_ring
-                .retire_prefix(state.protocol.durable_ticket_end, reservation.ticket_end)
-        {
-            drop(alloc);
-            poison_locked(&self.inner, &mut state);
-            return Err(error).context("retire v8 progress ring durable prefix");
-        }
-        commit_frontier_allocator_locked(&mut alloc, reservation, frontier_end);
-        drop(alloc);
-        for _ in 0..ticket_count {
+        let prepared =
+            prepare_legacy_retirement(&self.inner, &state, reservation, frontier_end, ticket_count);
+        let prepared = commit_prepared_frontier_retirement(
+            &self.inner,
+            &mut state,
+            reservation,
+            frontier_end,
+            prepared,
+        )?;
+        for _ in 0..prepared.ticket_count {
             let _ = state.legacy.tickets.pop_front();
         }
-        state.resources.outstanding_batch_tickets = next_outstanding_batch_tickets;
-        if retired_batch_tickets > 0 {
+        state.resources.outstanding_batch_tickets = prepared.next_outstanding_batch_tickets;
+        if prepared.retired_batch_tickets > 0 {
             self.inner
                 .outstanding_batch_tickets_atomic
-                .fetch_sub(retired_batch_tickets, Ordering::Release);
+                .fetch_sub(prepared.retired_batch_tickets, Ordering::Release);
         }
         debug_assert_eq!(
             state.resources.outstanding_batch_tickets,
@@ -4010,16 +3884,17 @@ impl WalV8ParallelCoordinator {
             "outstanding_batch_tickets out of sync after retirement"
         );
         #[cfg(feature = "bench")]
-        if let (Some(cursor), Some(data_bytes)) =
-            (&mut state.legacy.ready_cursor, remaining_ready_data_bytes)
-        {
+        if let (Some(cursor), Some(data_bytes)) = (
+            &mut state.legacy.ready_cursor,
+            prepared.remaining_ready_data_bytes,
+        ) {
             cursor.data_bytes = data_bytes;
         }
         self.finish_durable_publish_locked(
             state,
             reservation,
             ticket_span,
-            prefix_reserved_bytes,
+            prepared.prefix_reserved_bytes,
             sample,
             #[cfg(feature = "bench")]
             publish_started,
@@ -6398,6 +6273,189 @@ impl CoordinatorInner {
             }
         }
     }
+}
+
+struct PreparedValidatedPrefixRetirement {
+    ticket_count: usize,
+    reserved_bytes: u64,
+    batch_ticket_count: usize,
+}
+
+struct PreparedLegacyRetirement {
+    ticket_count: usize,
+    prefix_reserved_bytes: u64,
+    retired_batch_tickets: usize,
+    next_outstanding_batch_tickets: usize,
+    #[cfg(feature = "bench")]
+    remaining_ready_data_bytes: Option<u64>,
+}
+
+fn prepare_validated_prefix_retirement(
+    inner: &CoordinatorInner,
+    state: &CoordinatorState,
+    reservation: WalV8FrontierReservation,
+    frontier_end: u64,
+    ticket_count: usize,
+    prefix: super::worker_durability::ValidatedReadyPrefix,
+) -> Result<PreparedValidatedPrefixRetirement> {
+    if ticket_count == 0
+        || ticket_count > state.protocol.inflight_tickets()
+        || prefix.segment_incarnation != inner.segment_incarnation
+        || prefix.ticket_start != state.protocol.durable_ticket_end
+        || prefix.ticket_end != reservation.ticket_end
+        || prefix.prefix_digest != reservation.prefix_digest
+        || reservation.preceding_ticket_end < reservation.ticket_end
+        || reservation.preceding_ticket_end > state.protocol.next_ticket
+        || frontier_end > inner.max_file_size
+        || prefix.reserved_bytes > state.resources.reserved_bytes
+        || prefix.batch_ticket_count > state.resources.outstanding_batch_tickets
+    {
+        anyhow::bail!("v8 durable FRONTIER covers an invalid ValidatedReadyPrefix");
+    }
+    Ok(PreparedValidatedPrefixRetirement {
+        ticket_count,
+        reserved_bytes: prefix.reserved_bytes,
+        batch_ticket_count: prefix.batch_ticket_count,
+    })
+}
+
+fn prepare_legacy_retirement(
+    inner: &CoordinatorInner,
+    state: &CoordinatorState,
+    reservation: WalV8FrontierReservation,
+    frontier_end: u64,
+    ticket_count: usize,
+) -> Result<PreparedLegacyRetirement> {
+    let valid_ticket_prefix = (|| -> Result<bool> {
+        if ticket_count == 0 || ticket_count > state.legacy.tickets.len() {
+            return Ok(false);
+        }
+        if let Some(cursor) = state.legacy.ready_cursor {
+            return Ok(reservation.ticket_end <= cursor.ticket_end
+                && state.legacy.tickets[ticket_count - 1]
+                    .assignment
+                    .segment_ticket
+                    == reservation.ticket_end - 1);
+        }
+        for (index, entry) in state.legacy.tickets.iter().take(ticket_count).enumerate() {
+            let Some(expected_ticket) = u64::try_from(index)
+                .ok()
+                .and_then(|index| state.protocol.durable_ticket_end.checked_add(index))
+            else {
+                return Ok(false);
+            };
+            if entry.assignment.segment_ticket != expected_ticket
+                || !ticket_is_frontier_ready(inner, entry)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })()
+    .context("validate v8 durable FRONTIER ticket readiness")?;
+    let Some(prefix_reserved_bytes) = state
+        .legacy
+        .tickets
+        .iter()
+        .take(ticket_count)
+        .try_fold(0_u64, |total, entry| {
+            total.checked_add(entry.reserved_bytes)
+        })
+    else {
+        anyhow::bail!("v8 durable ticket reservation sum overflows");
+    };
+    if !valid_ticket_prefix
+        || state.legacy.tickets[ticket_count - 1].prefix_digest_after
+            != Some(reservation.prefix_digest)
+        || reservation.preceding_ticket_end < reservation.ticket_end
+        || reservation.preceding_ticket_end > state.protocol.next_ticket
+        || frontier_end > inner.max_file_size
+        || prefix_reserved_bytes > state.resources.reserved_bytes
+    {
+        anyhow::bail!("v8 durable FRONTIER covers an invalid ticket prefix");
+    }
+    #[cfg(feature = "bench")]
+    let remaining_ready_data_bytes = if let Some(cursor) = state.legacy.ready_cursor {
+        let remaining = if reservation.ticket_end == cursor.ticket_end {
+            0
+        } else {
+            let covered_data_bytes = state
+                .legacy
+                .tickets
+                .iter()
+                .take(ticket_count)
+                .map(|ticket| ticket.plan.frame_buffer_bytes as u64)
+                .sum();
+            let Some(remaining) = cursor.data_bytes.checked_sub(covered_data_bytes) else {
+                anyhow::bail!("v8 ready prefix DATA byte count underflows");
+            };
+            remaining
+        };
+        Some(remaining)
+    } else {
+        None
+    };
+    let retired_batch_tickets = state
+        .legacy
+        .tickets
+        .iter()
+        .take(ticket_count)
+        .filter(|ticket| ticket.plan.write_class == WalV8WriteClass::Batch)
+        .count();
+    let Some(next_outstanding_batch_tickets) = state
+        .resources
+        .outstanding_batch_tickets
+        .checked_sub(retired_batch_tickets)
+    else {
+        anyhow::bail!("v8 outstanding_batch_tickets underflowed on Batch retirement");
+    };
+    Ok(PreparedLegacyRetirement {
+        ticket_count,
+        prefix_reserved_bytes,
+        retired_batch_tickets,
+        next_outstanding_batch_tickets,
+        #[cfg(feature = "bench")]
+        remaining_ready_data_bytes,
+    })
+}
+
+fn commit_prepared_frontier_retirement<T>(
+    inner: &CoordinatorInner,
+    state: &mut DurabilityStateGuard<'_>,
+    reservation: WalV8FrontierReservation,
+    frontier_end: u64,
+    prepared: Result<T>,
+) -> Result<T> {
+    let mut alloc = AllocatorStateGuard::new(inner, inner.allocator.lock());
+    if alloc.poisoned {
+        drop(alloc);
+        poison_locked(inner, state);
+        anyhow::bail!("v8 Parallel coordinator is poisoned");
+    }
+    if !validate_frontier_reservation_locked(&alloc, &reservation, frontier_end) {
+        drop(alloc);
+        poison_locked(inner, state);
+        anyhow::bail!("v8 durable FRONTIER differs from its active reservation");
+    }
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            drop(alloc);
+            poison_locked(inner, state);
+            return Err(error);
+        }
+    };
+    if let Some(progress_ring) = &inner.progress_ring
+        && let Err(error) =
+            progress_ring.retire_prefix(state.protocol.durable_ticket_end, reservation.ticket_end)
+    {
+        drop(alloc);
+        poison_locked(inner, state);
+        return Err(error).context("retire v8 progress ring durable prefix");
+    }
+    commit_frontier_allocator_locked(&mut alloc, reservation, frontier_end);
+    drop(alloc);
+    Ok(prepared)
 }
 
 fn validate_frontier_reservation_locked(
@@ -12136,6 +12194,93 @@ mod tests {
         assert_eq!(alloc.pending_frontiers.front(), Some(&res));
         drop(alloc);
         enc.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn publish_durable_frontier_rejects_when_allocator_poisoned_before_state() -> Result<()> {
+        // WorkerLocal path: allocator poisoned before state.lock() observes it.
+        let coord = coordinator_with_progress_ring(4, 0)?;
+        coord.set_worker_local_execution_mode()?;
+        let mut enc = admit(&batch(1), &coord)?.encode()?;
+        let d = enc.digest_ready()?;
+        coord.publish_digest_and_frames_ready_before_data(d, true)?;
+        let prefix_digest = super::super::digest::advance_prefix(
+            &coord.durable_prefix_digest(),
+            0,
+            d.logical_batch_bytes,
+            &d.batch_digest,
+        );
+        let prefix = super::super::worker_durability::ValidatedReadyPrefix {
+            segment_incarnation: coord.segment_incarnation(),
+            ticket_start: 0,
+            ticket_end: 1,
+            prefix_digest,
+            tail_assignment: enc.assignment(),
+            tail_frame_buffer_bytes: enc.frame_buffer_bytes(),
+            reserved_bytes: u64::try_from(enc.frame_buffer_bytes())? + d.logical_batch_bytes,
+            data_bytes: u64::try_from(enc.frame_buffer_bytes())?,
+            batch_ticket_count: 1,
+        };
+        let res = coord
+            .try_reserve_frontier_with_validated_prefix(prefix, |_| Ok(()))?
+            .context("expected frontier reservation in WorkerLocal mode")?;
+
+        coord.inner.allocator.lock().poisoned = true;
+        assert!(!coord.is_poisoned());
+
+        let err = coord
+            .publish_durable_frontier_with_validated_prefix(res, prefix)
+            .expect_err("poisoned allocator must reject WorkerLocal publish");
+        assert!(
+            err.to_string()
+                .contains("v8 Parallel coordinator is poisoned"),
+            "unexpected error: {err}"
+        );
+        assert!(coord.is_poisoned());
+        assert_eq!(coord.durable_ticket_end(), 0);
+        let (durable, _reserved, _floor, _next, pending_len) =
+            coord.allocator_watermarks_for_test();
+        assert_eq!(durable, 0);
+        assert_eq!(pending_len, 1);
+        let alloc = coord.inner.allocator.lock();
+        assert_eq!(alloc.last_frontier_end, DATA_START);
+        assert_eq!(alloc.pending_frontiers.front(), Some(&res));
+        drop(alloc);
+        enc.disarm_after_durable();
+
+        // Legacy path: allocator poisoned before state.lock() observes it.
+        let legacy = coordinator_with_limits(4, 1024 * 1024, MAX_WAL_FILE_SIZE)?;
+        let mut legacy_enc = admit(&batch(2), &legacy)?.encode()?;
+        let legacy_d = legacy_enc.digest_ready()?;
+        legacy.mark_digest_ready(legacy_d)?;
+        legacy.mark_frames_ready(0)?;
+        legacy.mark_data_complete(0)?;
+        let legacy_res = legacy.reserve_frontier(1)?;
+
+        legacy.inner.allocator.lock().poisoned = true;
+        assert!(!legacy.is_poisoned());
+
+        let legacy_err = legacy
+            .publish_durable_frontier(legacy_res)
+            .expect_err("poisoned allocator must reject legacy publish");
+        assert!(
+            legacy_err
+                .to_string()
+                .contains("v8 Parallel coordinator is poisoned"),
+            "unexpected error: {legacy_err}"
+        );
+        assert!(legacy.is_poisoned());
+        assert_eq!(legacy.durable_ticket_end(), 0);
+        let (durable, _reserved, _floor, _next, pending_len) =
+            legacy.allocator_watermarks_for_test();
+        assert_eq!(durable, 0);
+        assert_eq!(pending_len, 1);
+        let alloc = legacy.inner.allocator.lock();
+        assert_eq!(alloc.last_frontier_end, DATA_START);
+        assert_eq!(alloc.pending_frontiers.front(), Some(&legacy_res));
+        drop(alloc);
+        legacy_enc.disarm_after_durable();
         Ok(())
     }
 }
