@@ -2055,6 +2055,10 @@ impl WalV8ParallelCoordinator {
     /// Return all admitted tickets, including producers that have not finished
     /// encoding. This is the group-visibility source for the Parallel packer.
     pub(crate) fn admitted_window(&self) -> Vec<WalV8TicketProgress> {
+        assert!(
+            self.legacy_driver_state_enabled(),
+            "admitted_window is disabled in WorkerLocal mode"
+        );
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         match state
             .legacy
@@ -2173,6 +2177,10 @@ impl WalV8ParallelCoordinator {
 
     /// Return the contiguous head prefix whose DATA frames are ready to submit.
     pub(crate) fn frame_ready_prefix(&self) -> Vec<WalV8TicketProgress> {
+        assert!(
+            self.legacy_driver_state_enabled(),
+            "frame_ready_prefix is disabled in WorkerLocal mode"
+        );
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         if state.protocol.poisoned {
             return Vec::new();
@@ -2194,6 +2202,10 @@ impl WalV8ParallelCoordinator {
     /// Return the contiguous head prefix whose frames, ordered digest fold,
     /// and DATA completion are ready for an embedded FRONTIER.
     pub(crate) fn frontier_ready_prefix(&self) -> Vec<WalV8TicketProgress> {
+        assert!(
+            self.legacy_driver_state_enabled(),
+            "frontier_ready_prefix is disabled in WorkerLocal mode"
+        );
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         if state.protocol.poisoned {
             return Vec::new();
@@ -2219,7 +2231,7 @@ impl WalV8ParallelCoordinator {
     /// ready durability prefix. A lone producer or fully ready window never
     /// waits, and close/poison terminates the optional wait immediately.
     pub(crate) fn coalesce_frontier_ready(&self, budget: Duration) -> bool {
-        debug_assert!(
+        assert!(
             self.legacy_driver_state_enabled(),
             "coalesce_frontier_ready requires legacy driver state"
         );
@@ -2283,6 +2295,10 @@ impl WalV8ParallelCoordinator {
         budget: Duration,
         capture_metrics: bool,
     ) -> WalV8CoalescingObservation {
+        assert!(
+            self.legacy_driver_state_enabled(),
+            "coalesce_frontier_ready_observed is disabled in WorkerLocal mode"
+        );
         let lock_wait_started = capture_metrics.then(Instant::now);
         let lock_wait_cpu_started = capture_metrics.then(super::digest::thread_cpu_time_ns);
         let mut observation = WalV8CoalescingObservation::default();
@@ -2407,7 +2423,7 @@ impl WalV8ParallelCoordinator {
         &self,
         capture_monotonic_ns: bool,
     ) -> WalV8FrontierReadySnapshot {
-        debug_assert!(
+        assert!(
             self.legacy_driver_state_enabled(),
             "frontier_ready_snapshot requires legacy driver state"
         );
@@ -2860,6 +2876,11 @@ impl WalV8ParallelCoordinator {
     /// Record when a producer begins publishing DATA to the ordered worker
     /// submitter for opt-in diagnostics. This is not a physical-write or
     /// readiness timestamp.
+    ///
+    /// In `WorkerLocal` mode (`!legacy_driver_state_enabled()`), legacy
+    /// `TicketState::data_write_started_at` is intentionally skipped because
+    /// `WorkerLocal` uses its own worker-side diagnostics
+    /// (`WorkerCriticalPathCollector` / `WorkerLocalDurabilityState` timestamps).
     #[cfg(feature = "bench")]
     pub(crate) fn mark_data_write_started(&self, ticket: u64) -> Result<()> {
         if !self.legacy_driver_state_enabled() {
@@ -3729,38 +3750,42 @@ impl WalV8ParallelCoordinator {
             poison_locked(&self.inner, &mut state);
             return Err(error).context("retire v8 progress ring durable prefix");
         }
-        for _ in 0..ticket_count {
-            let _ = state.legacy.tickets.pop_front();
-        }
         state.resources.outstanding_batch_tickets -= prefix.batch_ticket_count;
         self.inner
             .outstanding_batch_tickets_atomic
             .fetch_sub(prefix.batch_ticket_count, Ordering::Release);
-        debug_assert_eq!(
-            state.resources.outstanding_batch_tickets,
-            state
-                .legacy
-                .tickets
-                .iter()
-                .filter(|ticket| ticket.plan.write_class == WalV8WriteClass::Batch)
-                .count(),
-            "outstanding_batch_tickets out of sync after validated-prefix retirement"
-        );
-        if let Some(cursor) = &mut state.legacy.ready_cursor
-            && cursor.ticket_end < reservation.ticket_end
-        {
-            cursor.ticket_end = reservation.ticket_end;
-            #[cfg(feature = "bench")]
-            {
-                cursor.data_bytes = 0;
+        if self.legacy_driver_state_enabled() {
+            for _ in 0..ticket_count {
+                let _ = state.legacy.tickets.pop_front();
             }
-        }
-        // Keep Coordinator's folded watermark monotonic with durable publication
-        // so `durable_ticket_end <= ready_cursor.ticket_end <= folded_ticket_end`
-        // holds in `worker_local` mode without copying intermediate state back.
-        if state.legacy.folded_ticket_end < reservation.ticket_end {
-            state.legacy.folded_ticket_end = reservation.ticket_end;
-            state.legacy.folded_prefix_digest = reservation.prefix_digest;
+            debug_assert_eq!(
+                state.resources.outstanding_batch_tickets,
+                state
+                    .legacy
+                    .tickets
+                    .iter()
+                    .filter(|ticket| ticket.plan.write_class == WalV8WriteClass::Batch)
+                    .count(),
+                "outstanding_batch_tickets out of sync after validated-prefix retirement"
+            );
+            if let Some(cursor) = &mut state.legacy.ready_cursor
+                && cursor.ticket_end < reservation.ticket_end
+            {
+                cursor.ticket_end = reservation.ticket_end;
+                #[cfg(feature = "bench")]
+                {
+                    cursor.data_bytes = 0;
+                }
+            }
+            // Keep Coordinator's folded watermark monotonic with durable publication
+            // so `durable_ticket_end <= ready_cursor.ticket_end <= folded_ticket_end`
+            // holds when legacy driver state is enabled.
+            if state.legacy.folded_ticket_end < reservation.ticket_end {
+                state.legacy.folded_ticket_end = reservation.ticket_end;
+                state.legacy.folded_prefix_digest = reservation.prefix_digest;
+            }
+        } else {
+            debug_assert!(state.legacy.tickets.is_empty());
         }
         self.finish_durable_publish_locked(
             state,
@@ -4016,11 +4041,13 @@ impl WalV8ParallelCoordinator {
         let durable_ticket_start = state.protocol.durable_ticket_end;
         state.protocol.durable_ticket_end = reservation.ticket_end;
         state.protocol.durable_prefix_digest = reservation.prefix_digest;
-        state.legacy.last_frontier_ticket_end = reservation.preceding_ticket_end;
         let current_inflight = state.protocol.inflight_tickets();
         debug_assert!(current_inflight <= self.inner.max_inflight_tickets);
         if self.legacy_driver_state_enabled() {
+            state.legacy.last_frontier_ticket_end = reservation.preceding_ticket_end;
             debug_assert_eq!(state.legacy.tickets.len(), current_inflight);
+        } else {
+            debug_assert!(state.legacy.tickets.is_empty());
         }
         self.inner
             .inflight_tickets
@@ -5489,23 +5516,27 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
         }
 
         let is_batch_ticket = plan.write_class == WalV8WriteClass::Batch;
-        state.legacy.tickets.push_back(TicketState {
-            assignment,
-            plan,
-            reserved_bytes,
-            frames_ready: false,
-            digest_ready: None,
-            prefix_digest_after: None,
-            data_complete: false,
-            #[cfg(feature = "bench")]
-            data_write_started_at: None,
-            #[cfg(feature = "bench")]
-            data_completed_at: None,
-            #[cfg(feature = "bench")]
-            digest_hol_started_at: None,
-            #[cfg(feature = "bench")]
-            data_completion_hol_started_at: None,
-        });
+        if self.legacy_driver_state_enabled() {
+            state.legacy.tickets.push_back(TicketState {
+                assignment,
+                plan,
+                reserved_bytes,
+                frames_ready: false,
+                digest_ready: None,
+                prefix_digest_after: None,
+                data_complete: false,
+                #[cfg(feature = "bench")]
+                data_write_started_at: None,
+                #[cfg(feature = "bench")]
+                data_completed_at: None,
+                #[cfg(feature = "bench")]
+                digest_hol_started_at: None,
+                #[cfg(feature = "bench")]
+                data_completion_hol_started_at: None,
+            });
+        } else {
+            debug_assert!(state.legacy.tickets.is_empty());
+        }
         state.protocol.next_ticket = next_ticket;
         state.protocol.last_commit_ts = plan.commit_ts;
         state.protocol.last_recorded_at = Some(recorded_at);
@@ -5514,6 +5545,8 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
         debug_assert!(current_inflight <= self.inner.max_inflight_tickets);
         if self.legacy_driver_state_enabled() {
             debug_assert_eq!(state.legacy.tickets.len(), current_inflight);
+        } else {
+            debug_assert!(state.legacy.tickets.is_empty());
         }
         self.inner
             .inflight_tickets
@@ -11600,6 +11633,152 @@ mod tests {
         let mut enc2 = admit(&batch(1), &coord2)?.encode()?;
         assert!(coord2.set_worker_local_execution_mode().is_err());
         enc2.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn worker_local_mode_skips_legacy_queue_and_cursors() -> Result<()> {
+        let coord = coordinator_with_progress_ring(4, 0)?;
+        coord.set_worker_local_execution_mode()?;
+        assert!(!coord.legacy_driver_state_enabled());
+
+        let mut prefix_digest = coord.durable_prefix_digest();
+        let mut encoded = Vec::with_capacity(4);
+        let mut digests = Vec::with_capacity(4);
+        for ts in 1..=4_u64 {
+            let enc = admit(&batch(ts), &coord)?.encode()?;
+            let d = enc.digest_ready()?;
+            coord.publish_digest_and_frames_ready_before_data(d, true)?;
+            prefix_digest = super::super::digest::advance_prefix(
+                &prefix_digest,
+                ts - 1,
+                d.logical_batch_bytes,
+                &d.batch_digest,
+            );
+            digests.push((d, prefix_digest));
+            encoded.push(enc);
+        }
+
+        {
+            let state = coord.inner.state.lock();
+            assert!(state.legacy.tickets.is_empty());
+            assert_eq!(state.legacy.folded_ticket_end, 0);
+            assert_eq!(state.legacy.ready_cursor.map(|c| c.ticket_end), Some(0));
+            assert_eq!(state.legacy.last_frontier_ticket_end, 0);
+            assert_eq!(state.protocol.inflight_tickets(), 4);
+            assert_eq!(state.resources.outstanding_batch_tickets, 4);
+            assert!(state.resources.reserved_bytes > 0);
+        }
+        assert_eq!(coord.remaining_inflight_tickets(), 0);
+
+        // 5th admission hits backpressure until partial retirement frees slots.
+        let coord_bg = coord.clone();
+        let blocked = std::thread::spawn(move || {
+            let b5 = batch(5);
+            admit(&b5, &coord_bg)?.encode()
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while coord.inner.state.lock().protocol.ticket_admission_waiters == 0 {
+            ensure!(
+                Instant::now() < wait_deadline,
+                "timed out waiting for 5th admission in WorkerLocal mode"
+            );
+            std::thread::yield_now();
+        }
+
+        let partial_data_bytes: u64 = encoded[..2]
+            .iter()
+            .map(|e| u64::try_from(e.frame_buffer_bytes()))
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .sum();
+        let partial_logical_bytes: u64 = digests[..2]
+            .iter()
+            .map(|(d, _)| d.logical_batch_bytes)
+            .sum();
+        let partial_prefix = super::super::worker_durability::ValidatedReadyPrefix {
+            segment_incarnation: coord.segment_incarnation(),
+            ticket_start: 0,
+            ticket_end: 2,
+            prefix_digest: digests[1].1,
+            tail_assignment: encoded[1].assignment(),
+            tail_frame_buffer_bytes: encoded[1].frame_buffer_bytes(),
+            reserved_bytes: partial_data_bytes + partial_logical_bytes,
+            data_bytes: partial_data_bytes,
+            batch_ticket_count: 2,
+        };
+        let partial_res = coord
+            .try_reserve_frontier_with_validated_prefix(partial_prefix, |_| Ok(()))?
+            .context("expected partial frontier reservation")?;
+        coord.publish_durable_frontier_with_validated_prefix(partial_res, partial_prefix)?;
+        for enc in &mut encoded[..2] {
+            enc.disarm_after_durable();
+        }
+
+        let mut enc5 = blocked.join().expect("blocked writer joined")?;
+        assert_eq!(enc5.assignment().segment_ticket, 4);
+        {
+            let state = coord.inner.state.lock();
+            assert!(state.legacy.tickets.is_empty());
+            assert_eq!(state.legacy.folded_ticket_end, 0);
+            assert_eq!(state.legacy.ready_cursor.map(|c| c.ticket_end), Some(0));
+            assert_eq!(state.legacy.last_frontier_ticket_end, 0);
+            assert_eq!(state.protocol.inflight_tickets(), 3);
+            assert_eq!(state.resources.outstanding_batch_tickets, 3);
+        }
+        assert_eq!(coord.durable_ticket_end(), 2);
+        assert_eq!(coord.remaining_inflight_tickets(), 1);
+
+        let d5 = enc5.digest_ready()?;
+        coord.publish_digest_and_frames_ready_before_data(d5, true)?;
+        let final_prefix_digest = super::super::digest::advance_prefix(
+            &digests[3].1,
+            4,
+            d5.logical_batch_bytes,
+            &d5.batch_digest,
+        );
+        let rem_data_bytes: u64 = encoded[2..4]
+            .iter()
+            .map(|e| u64::try_from(e.frame_buffer_bytes()))
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .sum::<u64>()
+            + u64::try_from(enc5.frame_buffer_bytes())?;
+        let rem_logical_bytes: u64 = digests[2..4]
+            .iter()
+            .map(|(d, _)| d.logical_batch_bytes)
+            .sum::<u64>()
+            + d5.logical_batch_bytes;
+        let p_rem = super::super::worker_durability::ValidatedReadyPrefix {
+            segment_incarnation: coord.segment_incarnation(),
+            ticket_start: 2,
+            ticket_end: 5,
+            prefix_digest: final_prefix_digest,
+            tail_assignment: enc5.assignment(),
+            tail_frame_buffer_bytes: enc5.frame_buffer_bytes(),
+            reserved_bytes: rem_data_bytes + rem_logical_bytes,
+            data_bytes: rem_data_bytes,
+            batch_ticket_count: 3,
+        };
+        let r_rem = coord
+            .try_reserve_frontier_with_validated_prefix(p_rem, |_| Ok(()))?
+            .context("expected remaining frontier reservation")?;
+        coord.publish_durable_frontier_with_validated_prefix(r_rem, p_rem)?;
+        for enc in &mut encoded[2..] {
+            enc.disarm_after_durable();
+        }
+        enc5.disarm_after_durable();
+
+        let state = coord.inner.state.lock();
+        assert!(state.legacy.tickets.is_empty());
+        assert_eq!(state.legacy.folded_ticket_end, 0);
+        assert_eq!(state.legacy.ready_cursor.map(|c| c.ticket_end), Some(0));
+        assert_eq!(state.legacy.last_frontier_ticket_end, 0);
+        assert_eq!(state.protocol.durable_ticket_end, 5);
+        assert_eq!(state.resources.reserved_bytes, 0);
+        assert_eq!(state.resources.outstanding_batch_tickets, 0);
+        drop(state);
+        assert!(coord.is_quiescent_for_demotion());
         Ok(())
     }
 }
