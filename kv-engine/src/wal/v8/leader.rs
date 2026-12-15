@@ -15188,7 +15188,14 @@ impl WalV8LeaderWriter {
 
     #[cfg(feature = "bench")]
     pub(crate) fn io_diagnostics(&self) -> WalIoDiagnostics {
-        self.io_diagnostics.clone()
+        let mut diagnostics = self.io_diagnostics.clone();
+        let (full_wait_requests, full_wait_count, full_wait_ns, max_inflight_observed) =
+            self.coordinator.ticket_window_diagnostics();
+        diagnostics.ticket_window_full_wait_requests = full_wait_requests;
+        diagnostics.ticket_window_full_wait_count = full_wait_count;
+        diagnostics.ticket_window_full_wait_ns = full_wait_ns;
+        diagnostics.max_inflight_tickets_observed = max_inflight_observed;
+        diagnostics
     }
 
     /// Transfer the validated image and coordinator to the concurrent

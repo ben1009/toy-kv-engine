@@ -10694,6 +10694,7 @@ mod tests {
                     .collect::<std::result::Result<Vec<_>, _>>()?
                     .into_iter()
                     .sum();
+                let total_logical: u64 = digests.iter().map(|d| d.logical_batch_bytes).sum();
                 let prefix = super::super::worker_durability::ValidatedReadyPrefix {
                     segment_incarnation: coord.segment_incarnation(),
                     ticket_start: base,
@@ -10701,7 +10702,7 @@ mod tests {
                     prefix_digest,
                     tail_assignment: tail_enc.assignment(),
                     tail_frame_buffer_bytes: tail_enc.frame_buffer_bytes(),
-                    reserved_bytes: total_bytes,
+                    reserved_bytes: total_bytes + total_logical,
                     data_bytes: total_bytes,
                     batch_ticket_count: 4,
                 };
@@ -10709,6 +10710,7 @@ mod tests {
                     .try_reserve_frontier_with_validated_prefix(prefix, |_| Ok(()))?
                     .context("expected frontier reservation")?;
                 coord.publish_durable_frontier_with_validated_prefix(reservation, prefix)?;
+                assert_eq!(coord.inner.state.lock().reserved_bytes, 0);
                 for mut enc in encoded {
                     enc.disarm_after_durable();
                 }
@@ -10805,6 +10807,7 @@ mod tests {
         // 4. Advance durable frontier for 0..64, unblocking the 129th ticket.
         let mut prefix_digest = coord.durable_prefix_digest();
         let mut bytes_first_half = 0_u64;
+        let mut logical_first_half = 0_u64;
         for (i, d) in wave1_digests.iter().take(64).enumerate() {
             prefix_digest = super::super::digest::advance_prefix(
                 &prefix_digest,
@@ -10813,6 +10816,7 @@ mod tests {
                 &d.batch_digest,
             );
             bytes_first_half += u64::try_from(wave1[i].frame_buffer_bytes())?;
+            logical_first_half += d.logical_batch_bytes;
         }
         let p_first = super::super::worker_durability::ValidatedReadyPrefix {
             segment_incarnation: coord.segment_incarnation(),
@@ -10821,7 +10825,7 @@ mod tests {
             prefix_digest,
             tail_assignment: wave1[63].assignment(),
             tail_frame_buffer_bytes: wave1[63].frame_buffer_bytes(),
-            reserved_bytes: bytes_first_half,
+            reserved_bytes: bytes_first_half + logical_first_half,
             data_bytes: bytes_first_half,
             batch_ticket_count: 64,
         };
@@ -10844,6 +10848,7 @@ mod tests {
         // 5. Retire remaining 64..129 (64..128 + ticket 128), then run a second
         // full 128-ticket wave (129..257) to verify slot reuse at capacity 128.
         let mut bytes_second_half = 0_u64;
+        let mut logical_second_half = 0_u64;
         for (offset, d) in wave1_digests.iter().skip(64).enumerate() {
             prefix_digest = super::super::digest::advance_prefix(
                 &prefix_digest,
@@ -10852,6 +10857,7 @@ mod tests {
                 &d.batch_digest,
             );
             bytes_second_half += u64::try_from(wave1[offset].frame_buffer_bytes())?;
+            logical_second_half += d.logical_batch_bytes;
         }
         let d_129 = enc_129.digest_ready()?;
         prefix_digest = super::super::digest::advance_prefix(
@@ -10861,6 +10867,7 @@ mod tests {
             &d_129.batch_digest,
         );
         bytes_second_half += u64::try_from(enc_129.frame_buffer_bytes())?;
+        logical_second_half += d_129.logical_batch_bytes;
         let p_second = super::super::worker_durability::ValidatedReadyPrefix {
             segment_incarnation: coord.segment_incarnation(),
             ticket_start: 64,
@@ -10868,7 +10875,7 @@ mod tests {
             prefix_digest,
             tail_assignment: enc_129.assignment(),
             tail_frame_buffer_bytes: enc_129.frame_buffer_bytes(),
-            reserved_bytes: bytes_second_half,
+            reserved_bytes: bytes_second_half + logical_second_half,
             data_bytes: bytes_second_half,
             batch_ticket_count: 65,
         };
@@ -10879,6 +10886,7 @@ mod tests {
         coord
             .publish_durable_frontier_with_validated_prefix(r_second, p_second)
             .context("step 5 publish r_second")?;
+        assert_eq!(coord.inner.state.lock().reserved_bytes, 0);
         for mut enc in wave1 {
             enc.disarm_after_durable();
         }
@@ -10888,6 +10896,7 @@ mod tests {
 
         let mut wave2 = Vec::with_capacity(128);
         let mut wave2_bytes = 0_u64;
+        let mut wave2_logical = 0_u64;
         for i in 0..128_u64 {
             let enc = admit(&batch(130 + i), &coord)?.encode()?;
             let d = enc.digest_ready()?;
@@ -10899,6 +10908,7 @@ mod tests {
                 &d.batch_digest,
             );
             wave2_bytes += u64::try_from(enc.frame_buffer_bytes())?;
+            wave2_logical += d.logical_batch_bytes;
             wave2.push(enc);
         }
         assert_eq!(coord.remaining_inflight_tickets(), 0);
@@ -10909,7 +10919,7 @@ mod tests {
             prefix_digest,
             tail_assignment: wave2[127].assignment(),
             tail_frame_buffer_bytes: wave2[127].frame_buffer_bytes(),
-            reserved_bytes: wave2_bytes,
+            reserved_bytes: wave2_bytes + wave2_logical,
             data_bytes: wave2_bytes,
             batch_ticket_count: 128,
         };
@@ -10917,6 +10927,7 @@ mod tests {
             .try_reserve_frontier_with_validated_prefix(p_wave2, |_| Ok(()))?
             .context("expected wave2 frontier reservation")?;
         coord.publish_durable_frontier_with_validated_prefix(r_wave2, p_wave2)?;
+        assert_eq!(coord.inner.state.lock().reserved_bytes, 0);
         for mut enc in wave2 {
             enc.disarm_after_durable();
         }
