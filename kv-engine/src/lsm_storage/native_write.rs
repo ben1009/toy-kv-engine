@@ -382,12 +382,37 @@ impl LsmStorageInner {
                 if origin == NativeWriteOrigin::PointPut {
                     self.write_profile.record_async_point_blocking_batch();
                 }
+                let credit = if memtable.uses_parallel_wal() {
+                    let reserved_bytes =
+                        crate::wal::v8::prepare::PreparedWalV8Batch::<()>::batch_upper_bound_reserved_bytes(
+                            &entries,
+                        )?;
+                    match memtable.acquire_v8_async_resource_credit(reserved_bytes) {
+                        Some(credit_future) => match credit_future.await {
+                            Ok(credit) => Some(credit),
+                            Err(error)
+                                if error
+                                    .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>(
+                                    )
+                                    .is_some() =>
+                            {
+                                let lease = self.active_memtable_lock.read_async().await;
+                                drop(lease);
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        },
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 return self
                     .blocking
                     .run_result(move || {
                         let _admission = admission;
 
-                        inner.mvcc_write_batch(&entries)
+                        inner.mvcc_write_batch_with_v8_credit(&entries, memtable, credit)
                     })
                     .await;
             }
@@ -406,12 +431,37 @@ impl LsmStorageInner {
                 if origin == NativeWriteOrigin::PointPut {
                     self.write_profile.record_async_point_blocking_batch();
                 }
+                let credit = if memtable.uses_parallel_wal() {
+                    let reserved_bytes =
+                        crate::wal::v8::prepare::PreparedWalV8Batch::<()>::batch_upper_bound_reserved_bytes(
+                            &entries,
+                        )?;
+                    match memtable.acquire_v8_async_resource_credit(reserved_bytes) {
+                        Some(credit_future) => match credit_future.await {
+                            Ok(credit) => Some(credit),
+                            Err(error)
+                                if error
+                                    .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>(
+                                    )
+                                    .is_some() =>
+                            {
+                                let lease = self.active_memtable_lock.read_async().await;
+                                drop(lease);
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        },
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 return self
                     .blocking
                     .run_result(move || {
                         let _admission = admission;
 
-                        inner.mvcc_write_batch(&entries)
+                        inner.mvcc_write_batch_with_v8_credit(&entries, memtable, credit)
                     })
                     .await;
             }
@@ -3113,6 +3163,266 @@ mod tests {
         .expect("cancelled native Put must still complete durability and publish");
 
         assert_eq!(mvcc.v8_native_preparation_available_permits(), 4);
+        engine.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_native_async_mixed_point_and_batch_ticket_window_1_and_2() {
+        use crate::{
+            lsm_storage::WriteBatchRecord,
+            tests::harness::is_io_uring_unavailable_error,
+            wal::v8::leader::{
+                with_v8_max_inflight_tickets_for_test, with_v8_native_async_for_test,
+            },
+        };
+
+        for (ticket_limit, max_blocking) in [(1, 1), (1, 2), (2, 1)] {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(max_blocking)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let database = dir.path().join("db");
+                let repository = dir.path().join("repository");
+                let engine = with_v8_native_async_for_test(|| {
+                    with_v8_max_inflight_tickets_for_test(ticket_limit, || {
+                        let engine = match KvEngine::open_with_wal_io_mode(
+                            &database,
+                            options(),
+                            WalIoMode::Parallel,
+                        ) {
+                            Ok(engine) => engine,
+                            Err(error) if is_io_uring_unavailable_error(&error) => {
+                                return Ok(None);
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        engine.enable_pitr(crate::pitr::api::PitrOptions {
+                            repository,
+                            config: crate::pitr::api::PersistedPitrConfig {
+                                archive_interval: Duration::from_secs(60),
+                                max_segment_bytes: 16 * 1024 * 1024,
+                                max_unarchived_bytes: 64 * 1024 * 1024,
+                                max_source_spool_bytes: 128 * 1024 * 1024,
+                            },
+                            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                        })?;
+                        Ok(Some(engine))
+                    })
+                })
+                .unwrap();
+                let Some(engine) = engine else {
+                    return;
+                };
+                assert_eq!(engine.v8_max_inflight_tickets(), Some(ticket_limit));
+
+                let mut tasks = Vec::new();
+                // Async Point Puts
+                for w in 0..4u32 {
+                    let e = Arc::clone(&engine);
+                    tasks.push(tokio::spawn(async move {
+                        for i in 0..6u32 {
+                            e.put_async(
+                                format!("pt-{ticket_limit}-{w}-{i}").as_bytes(),
+                                format!("pv-{w}-{i}").as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }));
+                }
+                // Async Batches
+                for w in 0..2u32 {
+                    let e = Arc::clone(&engine);
+                    tasks.push(tokio::spawn(async move {
+                        for i in 0..4u32 {
+                            e.write_batch_async(&[
+                                WriteBatchRecord::Put(
+                                    format!("ab-{ticket_limit}-{w}-{i}-a").into_bytes(),
+                                    b"bv1".to_vec(),
+                                ),
+                                WriteBatchRecord::Put(
+                                    format!("ab-{ticket_limit}-{w}-{i}-b").into_bytes(),
+                                    b"bv2".to_vec(),
+                                ),
+                            ])
+                            .await
+                            .unwrap();
+                        }
+                    }));
+                }
+                // Uncredited synchronous Batch + Put on a dedicated OS thread
+                let sync_engine = Arc::clone(&engine);
+                let sync_handle = std::thread::spawn(move || {
+                    for i in 0..4u32 {
+                        sync_engine
+                            .write_batch(&[WriteBatchRecord::Put(
+                                format!("sb-{ticket_limit}-{i}").into_bytes(),
+                                b"sbv".to_vec(),
+                            )])
+                            .unwrap();
+                        sync_engine
+                            .put(format!("sp-{ticket_limit}-{i}").as_bytes(), b"spv")
+                            .unwrap();
+                    }
+                });
+
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    for t in tasks {
+                        t.await.unwrap();
+                    }
+                })
+                .await
+                .expect("mixed Point/Batch workload must complete without deadlock");
+                sync_handle.join().unwrap();
+
+                assert_eq!(
+                    engine
+                        .inner
+                        .state
+                        .load()
+                        .memtable
+                        .v8_parallel_reserved_credit_tickets(),
+                    Some(0)
+                );
+                engine.close_async().await.unwrap();
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v8_native_async_flat_combiner_with_ticket_window_2_and_mixed_writers() {
+        use crate::wal::v8::leader::{
+            with_v8_max_inflight_tickets_for_test, with_v8_native_async_for_test,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let Some(engine) = with_v8_native_async_for_test(|| {
+            with_v8_max_inflight_tickets_for_test(2, || open_v8_pitr_engine(dir.path(), true))
+        })
+        .unwrap() else {
+            return;
+        };
+        engine
+            .inner
+            .mvcc
+            .as_ref()
+            .unwrap()
+            .set_v8_batch_admission_max_for_test(4);
+
+        let mut tasks = Vec::new();
+        for w in 0..6u32 {
+            let e = Arc::clone(&engine);
+            tasks.push(tokio::spawn(async move {
+                for i in 0..6u32 {
+                    e.put_async(format!("fc-a-{w}-{i}").as_bytes(), b"v")
+                        .await
+                        .unwrap();
+                }
+            }));
+        }
+        let sync_engine = Arc::clone(&engine);
+        let sync_handle = std::thread::spawn(move || {
+            for i in 0..8u32 {
+                sync_engine
+                    .put(format!("fc-s-{i}").as_bytes(), b"v")
+                    .unwrap();
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            for t in tasks {
+                t.await.unwrap();
+            }
+        })
+        .await
+        .expect("FlatCombiner + ticket window 2 must not deadlock");
+        sync_handle.join().unwrap();
+        assert_eq!(
+            engine
+                .inner
+                .state
+                .load()
+                .memtable
+                .v8_parallel_reserved_credit_tickets(),
+            Some(0)
+        );
+        engine.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v8_native_async_credit_cancellation_and_rotation_with_outstanding_credits() {
+        use crate::wal::v8::leader::{
+            with_v8_max_inflight_tickets_for_test, with_v8_native_async_for_test,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let Some(engine) = with_v8_native_async_for_test(|| {
+            with_v8_max_inflight_tickets_for_test(2, || open_v8_pitr_engine(dir.path(), true))
+        })
+        .unwrap() else {
+            return;
+        };
+
+        let mut tasks = Vec::new();
+        for w in 0..6u32 {
+            let e = Arc::clone(&engine);
+            tasks.push(tokio::spawn(async move {
+                for i in 0..10u32 {
+                    e.put_async(format!("rot-{w}-{i}").as_bytes(), b"rv")
+                        .await
+                        .unwrap();
+                }
+            }));
+        }
+        let cancel_engine = Arc::clone(&engine);
+        let cancelled = tokio::spawn(async move {
+            for i in 0..20u32 {
+                cancel_engine
+                    .put_async(format!("rot-cancel-{i}").as_bytes(), b"rv")
+                    .await
+                    .unwrap();
+            }
+        });
+        // Trigger memtable freeze/rotation and task cancellation while credited Point Puts are in
+        // flight.
+        for step in 0..3 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            if step == 1 {
+                cancelled.abort();
+            }
+            let e = Arc::clone(&engine);
+            tokio::task::spawn_blocking(move || {
+                let state_lock = e.inner.state_lock.lock();
+                let _ = e.inner.force_freeze_memtable(&state_lock);
+            })
+            .await
+            .unwrap();
+        }
+        let _ = cancelled.await;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            for t in tasks {
+                t.await.unwrap();
+            }
+        })
+        .await
+        .expect("rotation with outstanding credits must complete without deadlock");
+
+        assert_eq!(
+            engine
+                .inner
+                .state
+                .load()
+                .memtable
+                .v8_parallel_reserved_credit_tickets(),
+            Some(0)
+        );
         engine.close_async().await.unwrap();
     }
 }

@@ -274,29 +274,28 @@ impl Drop for DurabilityStateGuard<'_> {
                         .map(|waiter| waiter.waker),
                 );
             } else {
-                let mut free_tickets = self.inner.max_inflight_tickets.saturating_sub(
+                let free_tickets = self.inner.max_inflight_tickets.saturating_sub(
                     state
                         .protocol
                         .inflight_tickets()
                         .saturating_add(state.resources.reserved_credit_tickets),
                 );
-                let mut free_bytes = self.inner.max_inflight_bytes.saturating_sub(
+                let free_bytes = self.inner.max_inflight_bytes.saturating_sub(
                     state
                         .resources
                         .reserved_bytes
                         .saturating_add(state.resources.reserved_preparation_bytes)
                         .saturating_add(state.resources.reserved_credit_bytes),
                 );
-                for waiter in state.protocol.async_credit_waiters.values_mut() {
-                    if free_tickets == 0 || waiter.bytes > free_bytes {
-                        break;
-                    }
-                    free_tickets -= 1;
-                    free_bytes -= waiter.bytes;
-                    if !waiter.notified {
-                        waiter.notified = true;
-                        waking.push(waiter.waker.clone());
-                    }
+                // Wake only the FIFO head waiter when it fits to prevent
+                // non-head waiters from waking early and re-polling.
+                if let Some((_, head)) = state.protocol.async_credit_waiters.iter_mut().next()
+                    && free_tickets > 0
+                    && head.bytes <= free_bytes
+                    && !head.notified
+                {
+                    head.notified = true;
+                    waking.push(head.waker.clone());
                 }
             }
         }
@@ -498,6 +497,9 @@ struct CoordinatorInner {
     /// so batch admission combiners can stop before hitting the `max_inflight_tickets`
     /// blocking condvar.
     inflight_tickets: std::sync::atomic::AtomicUsize,
+    /// Mirrors `state.resources.reserved_credit_tickets` so
+    /// `remaining_inflight_tickets()` reflects both inflight and pre-credited capacity.
+    reserved_credit_tickets_atomic: std::sync::atomic::AtomicUsize,
     /// Avoid timestamping every DATA completion unless detailed sync
     /// diagnostics are enabled for this WAL.
     #[cfg(feature = "bench")]
@@ -1606,9 +1608,22 @@ impl WalV8ParallelCoordinator {
     }
 
     pub(crate) fn remaining_inflight_tickets(&self) -> usize {
+        let used = self
+            .inner
+            .inflight_tickets
+            .load(Ordering::Acquire)
+            .saturating_add(
+                self.inner
+                    .reserved_credit_tickets_atomic
+                    .load(Ordering::Acquire),
+            );
+        self.inner.max_inflight_tickets.saturating_sub(used)
+    }
+
+    pub(crate) fn reserved_credit_tickets(&self) -> usize {
         self.inner
-            .max_inflight_tickets
-            .saturating_sub(self.inner.inflight_tickets.load(Ordering::Acquire))
+            .reserved_credit_tickets_atomic
+            .load(Ordering::Acquire)
     }
 
     pub(crate) fn has_outstanding_batch_tickets_atomic(&self) -> bool {
@@ -2072,6 +2087,7 @@ impl WalV8ParallelCoordinator {
                 segment_driver_wakes_pending: AtomicBool::new(false),
                 outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize::new(0),
                 inflight_tickets: std::sync::atomic::AtomicUsize::new(0),
+                reserved_credit_tickets_atomic: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(feature = "bench")]
                 data_completion_timestamps_enabled: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "bench")]
@@ -5264,6 +5280,59 @@ impl WalV8ParallelCoordinator {
         }
     }
 
+    /// Synchronously acquire ticket + byte credit before entering the MVCC
+    /// sequencer (`write_lock`). Never called while holding `write_lock`.
+    pub(crate) fn acquire_resource_credit_blocking(
+        &self,
+        bytes: u64,
+    ) -> Result<WalV8AsyncResourceCredit> {
+        ensure!(
+            bytes <= self.inner.max_inflight_bytes,
+            "v8 Parallel batch exceeds the configured byte window"
+        );
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
+        loop {
+            ensure!(
+                !state.protocol.poisoned,
+                "v8 Parallel coordinator is poisoned"
+            );
+            if state.protocol.closed {
+                return Err(anyhow::Error::new(WalV8CoordinatorClosedError));
+            }
+            let has_ticket_capacity = state
+                .protocol
+                .inflight_tickets()
+                .saturating_add(state.resources.reserved_credit_tickets)
+                < self.inner.max_inflight_tickets;
+            let combined_bytes = state
+                .resources
+                .reserved_bytes
+                .checked_add(state.resources.reserved_preparation_bytes)
+                .and_then(|b| b.checked_add(state.resources.reserved_credit_bytes))
+                .and_then(|b| b.checked_add(bytes));
+            let has_byte_capacity =
+                combined_bytes.is_some_and(|total| total <= self.inner.max_inflight_bytes);
+            if has_ticket_capacity && has_byte_capacity {
+                state.resources.reserved_credit_tickets += 1;
+                state.resources.reserved_credit_bytes += bytes;
+                self.inner
+                    .reserved_credit_tickets_atomic
+                    .store(state.resources.reserved_credit_tickets, Ordering::Release);
+                return Ok(WalV8AsyncResourceCredit {
+                    coordinator: self.clone(),
+                    bytes,
+                    consumed: false,
+                });
+            }
+            self.inner.notify_worker_retry_if_interested();
+            let condvar_started = state.pause_for_condvar();
+            state.protocol.changed_waiters += 1;
+            self.inner.changed.wait(&mut state);
+            state.protocol.changed_waiters -= 1;
+            state.resume_after_condvar(condvar_started);
+        }
+    }
+
     pub(crate) fn admit_and_publish_with_credit<F>(
         &self,
         plan: WalV8AdmissionPlan,
@@ -5551,6 +5620,9 @@ impl WalV8ParallelCoordinator {
                 .reserved_credit_bytes
                 .checked_sub(credit.bytes)
                 .expect("pre-credited admission must have reserved_credit_bytes >= credit.bytes");
+            self.inner
+                .reserved_credit_tickets_atomic
+                .store(state.resources.reserved_credit_tickets, Ordering::Release);
             credit.consumed = true;
         }
         let current_inflight = state.protocol.inflight_tickets();
@@ -5641,6 +5713,7 @@ impl Drop for WalV8PreparationReservation {
             return;
         };
         state.resources.reserved_preparation_bytes = remaining;
+        signal_change(&self.coordinator.inner, &mut state);
     }
 }
 
@@ -5687,6 +5760,10 @@ impl Drop for WalV8AsyncResourceCredit {
         };
         state.resources.reserved_credit_tickets = next_tickets;
         state.resources.reserved_credit_bytes = next_bytes;
+        self.coordinator
+            .inner
+            .reserved_credit_tickets_atomic
+            .store(next_tickets, Ordering::Release);
         signal_change(&self.coordinator.inner, &mut state);
     }
 }
@@ -5761,6 +5838,10 @@ impl std::future::Future for WalV8AsyncResourceCreditFuture {
             }
             state.resources.reserved_credit_tickets += 1;
             state.resources.reserved_credit_bytes += this.bytes;
+            coordinator
+                .inner
+                .reserved_credit_tickets_atomic
+                .store(state.resources.reserved_credit_tickets, Ordering::Release);
             this.completed = true;
             return std::task::Poll::Ready(Ok(WalV8AsyncResourceCredit {
                 coordinator: coordinator.clone(),
@@ -12800,6 +12881,73 @@ mod tests {
         );
         drop(small_credit);
         assert!(coord1.is_quiescent_for_demotion());
+        Ok(())
+    }
+
+    #[test]
+    fn async_resource_credit_fifo_out_of_order_poll_and_remaining_tickets() -> Result<()> {
+        let coord = coordinator_with_limits(2, 64 * 1024, MAX_WAL_FILE_SIZE)?;
+        assert_eq!(coord.remaining_inflight_tickets(), 2);
+        assert_eq!(coord.reserved_credit_tickets(), 0);
+
+        let probe0 = AsyncWakeProbe::new(&coord);
+        let waker0: task::Waker = Arc::clone(&probe0).into();
+        let mut cx0 = task::Context::from_waker(&waker0);
+        let probe1 = AsyncWakeProbe::new(&coord);
+        let waker1: task::Waker = Arc::clone(&probe1).into();
+        let mut cx1 = task::Context::from_waker(&waker1);
+        let probe2 = AsyncWakeProbe::new(&coord);
+        let waker2: task::Waker = Arc::clone(&probe2).into();
+        let mut cx2 = task::Context::from_waker(&waker2);
+
+        // Occupy both ticket slots with async credits.
+        let mut f0a = coord.acquire_async_resource_credit(4096);
+        let mut f0b = coord.acquire_async_resource_credit(4096);
+        let Poll::Ready(Ok(c0a)) = Pin::new(&mut f0a).poll(&mut cx0) else {
+            panic!("expected c0a ready");
+        };
+        let Poll::Ready(Ok(c0b)) = Pin::new(&mut f0b).poll(&mut cx0) else {
+            panic!("expected c0b ready");
+        };
+        assert_eq!(coord.reserved_credit_tickets(), 2);
+        assert_eq!(coord.remaining_inflight_tickets(), 0);
+
+        // Queue W1 and W2 in FIFO order.
+        let mut f1 = coord.acquire_async_resource_credit(4096);
+        let mut f2 = coord.acquire_async_resource_credit(4096);
+        assert!(matches!(Pin::new(&mut f1).poll(&mut cx1), Poll::Pending));
+        assert!(matches!(Pin::new(&mut f2).poll(&mut cx2), Poll::Pending));
+
+        // Free BOTH tickets at once: head-only notification wakes only W1, not W2.
+        drop(c0a);
+        drop(c0b);
+        assert_eq!(probe1.count(), 1);
+        assert_eq!(probe2.count(), 0);
+        assert_eq!(coord.remaining_inflight_tickets(), 2);
+
+        // Out-of-order poll of W2 returns Pending and must NOT self-wake W2.
+        assert!(matches!(Pin::new(&mut f2).poll(&mut cx2), Poll::Pending));
+        assert_eq!(probe2.count(), 0);
+
+        // Polling W1 grants credit to W1 and advances head notification to W2.
+        let Poll::Ready(Ok(c1)) = Pin::new(&mut f1).poll(&mut cx1) else {
+            panic!("expected W1 ready");
+        };
+        assert_eq!(coord.reserved_credit_tickets(), 1);
+        assert_eq!(coord.remaining_inflight_tickets(), 1);
+        assert_eq!(probe2.count(), 1);
+
+        let Poll::Ready(Ok(c2)) = Pin::new(&mut f2).poll(&mut cx2) else {
+            panic!("expected W2 ready");
+        };
+        assert_eq!(coord.reserved_credit_tickets(), 2);
+        assert_eq!(coord.remaining_inflight_tickets(), 0);
+
+        drop(c1);
+        drop(c2);
+        assert_eq!(coord.reserved_credit_tickets(), 0);
+        assert_eq!(coord.remaining_inflight_tickets(), 2);
+        assert!(coord.is_quiescent_for_demotion());
         Ok(())
     }
 }

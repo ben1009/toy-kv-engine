@@ -17527,14 +17527,40 @@ impl LsmStorageInner {
     }
 
     /// Write a batch through MVCC (used by transaction commit).
+    #[allow(dead_code)]
     pub(crate) fn mvcc_write_batch(
         &self,
         entries: &[(bytes::Bytes, bytes::Bytes, crate::mvcc::BatchEntryKind)],
     ) -> Result<()> {
         let mut preparation = None;
 
-        self.mvcc_write_batch_with_native_preparation(entries, &mut preparation, false, false)?
-            .into_result()
+        self.mvcc_write_batch_with_native_preparation_and_credit(
+            entries,
+            &mut preparation,
+            false,
+            false,
+            None,
+        )?
+        .into_result()
+    }
+
+    pub(crate) fn mvcc_write_batch_with_v8_credit(
+        &self,
+        entries: &[(bytes::Bytes, bytes::Bytes, crate::mvcc::BatchEntryKind)],
+        snapshot_memtable: Arc<crate::mem_table::MemTable>,
+        credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+    ) -> Result<()> {
+        let mut preparation = None;
+        let pre_credit = credit.map(|c| (snapshot_memtable, c));
+
+        self.mvcc_write_batch_with_native_preparation_and_credit(
+            entries,
+            &mut preparation,
+            false,
+            false,
+            pre_credit,
+        )?
+        .into_result()
     }
 
     /// Async v7 transactions acquire this permit before worker dispatch. Keep
@@ -17547,11 +17573,44 @@ impl LsmStorageInner {
         allow_lifecycle_closing: bool,
         defer_source_spool_wait: bool,
     ) -> Result<MvccWriteBatchOutcome> {
+        self.mvcc_write_batch_with_native_preparation_and_credit(
+            entries,
+            preparation,
+            allow_lifecycle_closing,
+            defer_source_spool_wait,
+            None,
+        )
+    }
+
+    fn mvcc_write_batch_with_native_preparation_and_credit(
+        &self,
+        entries: &[(bytes::Bytes, bytes::Bytes, crate::mvcc::BatchEntryKind)],
+        preparation: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+        allow_lifecycle_closing: bool,
+        defer_source_spool_wait: bool,
+        mut pre_credit: Option<(
+            Arc<crate::mem_table::MemTable>,
+            crate::wal::v8::parallel::WalV8AsyncResourceCredit,
+        )>,
+    ) -> Result<MvccWriteBatchOutcome> {
         let mvcc = self.mvcc.as_ref().expect("mvcc_write_batch requires MVCC");
         let mut retries = 0;
         loop {
             let expected_memtable = self.state.load().memtable.clone();
-            let result = self.mvcc_write_batch_attempt(entries, mvcc, preparation);
+            let attempt_credit = match pre_credit.take() {
+                Some((snap, credit)) if Arc::ptr_eq(&snap, &expected_memtable) => Some(credit),
+                other => {
+                    drop(other);
+                    None
+                }
+            };
+            let result = self.mvcc_write_batch_attempt(
+                entries,
+                mvcc,
+                preparation,
+                &expected_memtable,
+                attempt_credit,
+            );
             match result {
                 Ok(()) => break,
                 Err(error) => {
@@ -17594,16 +17653,27 @@ impl LsmStorageInner {
         entries: &[(bytes::Bytes, bytes::Bytes, crate::mvcc::BatchEntryKind)],
         mvcc: &crate::mvcc::LsmMvccInner,
         preparation: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+        expected_memtable: &Arc<crate::mem_table::MemTable>,
+        mut v8_credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
     ) -> Result<()> {
         self.with_v8_execution_guard(
             crate::wal::v8::prepare::WalV8WriteClass::Batch,
             |state, mut execution_guard| {
-                let (commit_ts, data, ticket) = mvcc.write_batch_wal_only_with_v8_guard(
-                    entries,
-                    &state.memtable,
-                    Self::use_owned_batch_publish(entries.len()),
-                    execution_guard.as_deref_mut(),
-                )?;
+                let credit = match v8_credit.take() {
+                    Some(c) if Arc::ptr_eq(&state.memtable, expected_memtable) => Some(c),
+                    other => {
+                        drop(other);
+                        None
+                    }
+                };
+                let (commit_ts, data, ticket) = mvcc
+                    .write_batch_wal_only_with_v8_guard_and_credit(
+                        entries,
+                        &state.memtable,
+                        Self::use_owned_batch_publish(entries.len()),
+                        credit,
+                        execution_guard.as_deref_mut(),
+                    )?;
                 let memtable = state.memtable.clone();
                 // Admission succeeded, so this attempt cannot rotate. Let subsequent
                 // preparers proceed while the WAL's own worker handles durability.

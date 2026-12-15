@@ -152,6 +152,48 @@ impl<'a, R> PreparedWalV8Batch<'a, R> {
             .context("v8 point put reserved bytes overflow")
     }
 
+    /// Calculate an upper bound on the coordinator byte-window reservation
+    /// (`logical_batch_bytes + frame_buffer_bytes`) for a raw batch of entries
+    /// before entering the blocking executor or canonicalizing the batch.
+    pub(crate) fn batch_upper_bound_reserved_bytes(
+        entries: &[(bytes::Bytes, bytes::Bytes, crate::mvcc::BatchEntryKind)],
+    ) -> Result<u64> {
+        let mut entry_stream_len = 0_usize;
+        for (key, value, kind) in entries {
+            let entry_len = match kind {
+                crate::mvcc::BatchEntryKind::PutRaw => 6_usize
+                    .checked_add(8)
+                    .and_then(|len| len.checked_add(key.len()))
+                    .and_then(|len| len.checked_add(value.len()))
+                    .and_then(|len| len.checked_add(1)),
+                crate::mvcc::BatchEntryKind::PutPrefixed => 6_usize
+                    .checked_add(8)
+                    .and_then(|len| len.checked_add(key.len()))
+                    .and_then(|len| len.checked_add(value.len())),
+                crate::mvcc::BatchEntryKind::Delete => 6_usize
+                    .checked_add(4)
+                    .and_then(|len| len.checked_add(key.len())),
+            }
+            .context("v8 batch entry length overflows")?;
+            entry_stream_len = entry_stream_len
+                .checked_add(entry_len)
+                .context("v8 batch stream length overflows")?;
+        }
+        let logical_batch_bytes = codec::WAL_V8_LOGICAL_BATCH_HEADER_LEN
+            .checked_add(entry_stream_len)
+            .context("v8 logical batch length overflows")?;
+        let logical_batch_bytes_u64 =
+            u64::try_from(logical_batch_bytes).context("v8 logical batch length exceeds u64")?;
+        let fragment_count = codec::data_fragment_count(logical_batch_bytes_u64)
+            .context("v8 logical batch length is outside wire bounds")?;
+        let frame_buffer_bytes = u64::from(fragment_count)
+            .checked_mul(u64::try_from(codec::WAL_V8_FRAME_LEN)?)
+            .context("v8 DATA frame buffer length overflows")?;
+        logical_batch_bytes_u64
+            .checked_add(frame_buffer_bytes)
+            .context("v8 batch reserved bytes overflow")
+    }
+
     /// Reserve the canonicalization index before allocating it. This only
     /// canonicalizes operations and computes encoded sizes; it does not
     /// serialize or hash payload bytes.

@@ -185,6 +185,14 @@ impl<'a> WalV8PointAdmissionScratch<'a> {
         self.async_credit.is_some()
     }
 
+    pub(crate) fn prepared_logical_batch_bytes(&self) -> usize {
+        self.prepared.logical_batch_bytes()
+    }
+
+    pub(crate) fn prepared_frame_buffer_bytes(&self) -> usize {
+        self.prepared.frame_buffer_bytes()
+    }
+
     pub(crate) fn into_prepared(self) -> WalV8PreparedBatch<'a> {
         self.prepared
     }
@@ -16481,6 +16489,10 @@ impl WalV8ParallelWriter {
         self.coordinator.remaining_inflight_tickets()
     }
 
+    pub(crate) fn reserved_credit_tickets(&self) -> usize {
+        self.coordinator.reserved_credit_tickets()
+    }
+
     pub(crate) fn max_inflight_tickets(&self) -> usize {
         self.coordinator.max_inflight_tickets()
     }
@@ -16823,6 +16835,7 @@ impl WalV8ParallelWriter {
             commit_ts,
             recorded_at,
             None,
+            None,
             after_admission,
         )?;
         let assignment = job.assignment();
@@ -16857,7 +16870,7 @@ impl WalV8ParallelWriter {
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
     ) -> Result<WalV8FrameJob<'a>> {
-        self.admit_prepared_batch_inner(prepared, commit_ts, recorded_at, None, || {})
+        self.admit_prepared_batch_inner(prepared, commit_ts, recorded_at, None, None, || {})
     }
 
     pub(crate) fn admit_prepared_batch_with_guard<'a>(
@@ -16867,7 +16880,25 @@ impl WalV8ParallelWriter {
         recorded_at: crate::pitr::RecordedAt,
         guard: Option<&mut WriteExecutionGuard<'_>>,
     ) -> Result<WalV8FrameJob<'a>> {
-        self.admit_prepared_batch_inner(prepared, commit_ts, recorded_at, guard, || {})
+        self.admit_prepared_batch_inner(prepared, commit_ts, recorded_at, None, guard, || {})
+    }
+
+    pub(crate) fn admit_prepared_batch_with_guard_and_credit<'a>(
+        &'a self,
+        prepared: WalV8PreparedBatch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        async_credit: Option<&mut WalV8AsyncResourceCredit>,
+        guard: Option<&mut WriteExecutionGuard<'_>>,
+    ) -> Result<WalV8FrameJob<'a>> {
+        self.admit_prepared_batch_inner(
+            prepared,
+            commit_ts,
+            recorded_at,
+            async_credit,
+            guard,
+            || {},
+        )
     }
 
     /// Prepare optional Point scratch before the sequencer. The return value
@@ -17066,6 +17097,7 @@ impl WalV8ParallelWriter {
         prepared: WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
+        async_credit: Option<&mut WalV8AsyncResourceCredit>,
         guard: Option<&mut WriteExecutionGuard<'_>>,
         after_admission: F,
     ) -> Result<WalV8FrameJob<'a>>
@@ -17088,7 +17120,7 @@ impl WalV8ParallelWriter {
             commit_ts,
             recorded_at,
             resources,
-            None,
+            async_credit,
             false,
             execution_mode,
             guard,
@@ -19238,6 +19270,14 @@ impl WalV8ParallelWriter {
     ) -> WalV8AsyncResourceCreditFuture {
         self.coordinator
             .acquire_async_resource_credit(reserved_bytes)
+    }
+
+    pub(crate) fn acquire_resource_credit_blocking(
+        &self,
+        reserved_bytes: u64,
+    ) -> Result<WalV8AsyncResourceCredit> {
+        self.coordinator
+            .acquire_resource_credit_blocking(reserved_bytes)
     }
 
     pub(crate) async fn wait_durable_async(&self, ticket: u64) -> Result<()> {

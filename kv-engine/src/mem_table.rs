@@ -6015,7 +6015,13 @@ impl MemTable {
         Option<u64>,
         Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
     )> {
-        self.admit_prepared_v8_pitr_wal_batch_only_inner(prepared, commit_ts, recorded_at, None)
+        self.admit_prepared_v8_pitr_wal_batch_only_inner(
+            prepared,
+            commit_ts,
+            recorded_at,
+            None,
+            None,
+        )
     }
 
     #[allow(dead_code)]
@@ -6029,7 +6035,33 @@ impl MemTable {
         Option<u64>,
         Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
     )> {
-        self.admit_prepared_v8_pitr_wal_batch_only_inner(prepared, commit_ts, recorded_at, guard)
+        self.admit_prepared_v8_pitr_wal_batch_only_inner(
+            prepared,
+            commit_ts,
+            recorded_at,
+            None,
+            guard,
+        )
+    }
+
+    pub(crate) fn admit_prepared_v8_pitr_wal_batch_only_with_guard_and_credit<'a>(
+        &'a self,
+        prepared: crate::wal::v8::leader::WalV8PreparedBatch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        async_credit: Option<&mut crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+        guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
+    ) -> Result<(
+        Option<u64>,
+        Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
+    )> {
+        self.admit_prepared_v8_pitr_wal_batch_only_inner(
+            prepared,
+            commit_ts,
+            recorded_at,
+            async_credit,
+            guard,
+        )
     }
 
     fn admit_prepared_v8_pitr_wal_batch_only_inner<'a>(
@@ -6037,6 +6069,7 @@ impl MemTable {
         prepared: crate::wal::v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
+        async_credit: Option<&mut crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
         guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(
         Option<u64>,
@@ -6050,10 +6083,11 @@ impl MemTable {
             wal.is_v8() && wal.is_parallel(),
             "prepared v8 batch requires a Parallel v8 WAL"
         );
-        let (ticket, frame_job) = wal.admit_v8_prepared_parallel_batch_with_guard(
+        let (ticket, frame_job) = wal.admit_v8_prepared_parallel_batch_with_guard_and_credit(
             prepared,
             commit_ts,
             recorded_at,
+            async_credit,
             guard,
         )?;
         self.last_ticket
@@ -6077,6 +6111,22 @@ impl MemTable {
         self.wal
             .as_ref()
             .and_then(|wal| wal.v8_parallel_remaining_inflight_tickets())
+    }
+
+    pub(crate) fn v8_parallel_reserved_credit_tickets(&self) -> Option<usize> {
+        self.wal
+            .as_ref()
+            .and_then(|wal| wal.v8_parallel_reserved_credit_tickets())
+    }
+
+    pub(crate) fn acquire_v8_resource_credit_blocking(
+        &self,
+        reserved_bytes: u64,
+    ) -> Result<Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>> {
+        let Some(wal) = self.wal.as_ref() else {
+            return Ok(None);
+        };
+        wal.acquire_v8_resource_credit_blocking(reserved_bytes)
     }
 
     pub(crate) fn admit_prepared_v8_point_pitr_wal_batch_only_with_guard<'a>(
