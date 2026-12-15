@@ -2,7 +2,7 @@
 
 ## Verdict & Key Finding
 
-**At `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=128` on 4× Local SSD RAID-0, removing `w=32` ticket-window starvation unlocked `M3a` Batch Admission on synchronous `Point64` (`+17.00%` TPS to `90,898 ops/s`, `5/5` wins, `P99 -38.13%`), whereas `Async C128` (`tokio-threads=4`) peaked at `MaxBatch=1` (`126,212 ops/s`, `912.5 MiB/s` `elapsed_s` / `1,060.2 MiB/s` `bench_s` BW) and regressed `-5.21%` to `-5.45%` (`0/5` wins) at `MaxBatch=4/8` due to shallow sequencer queue depth (`avg_batch_size = 1.56–1.57`).**
+**At `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=128` on 4× Local SSD RAID-0, removing `w=32` ticket-window starvation unlocked `M3a` Batch Admission on synchronous `Point64` (`+17.00%` TPS to `90,898 ops/s`, `5/5` wins, `P99 -38.13%`), whereas `Async C128` (`tokio-threads=4`, `DEFAULT_V8_NATIVE_PREP_PERMITS=4`) peaked at `MaxBatch=1` (`126,212 ops/s`, `912.5 MiB/s` `elapsed_s` / `1,060.2 MiB/s` `bench_s` BW) and regressed `-5.21%` to `-5.45%` (`0/5` wins) at `MaxBatch=4/8` due to shallow sequencer queue depth (`avg_batch_size = 1.56–1.57`).**
 
 - **`Point64` (`w=128`, `--bench wal_concurrent --threads 64`)**:
   - `MaxBatch=4`: **`87,597 ops/s`** (`+13.34%` vs `MaxBatch=1` `77,690 ops/s`, `5/5` wins), cutting `P99` by **`-37.95%`** (`2.391 -> 1.448 ms`) and `P99.9` by **`-45.71%`** (`3.542 -> 1.923 ms`), at `+6.18%` `CPU/put` (`59.56 -> 63.13 µs`).
@@ -11,7 +11,7 @@
 - **`Async C128` (`w=128`, `--bench wal_async_point --threads 128 --tokio-threads 4`)**:
   - `MaxBatch=1`: **`126,212 ops/s`**, `54.70 µs` `CPU/put`, `P50 1.004 ms`, `P99 1.948 ms`, `P99.9 2.507 ms`, `912.5 MiB/s` `elapsed_s` BW (`1,060.2 MiB/s` `bench_s` BW).
   - `MaxBatch=4` / `MaxBatch=8`: **`119,673`** (`-5.21%`, `0/5` wins) / **`120,325 ops/s`** (`-5.45%`, `0/5` wins), with `+2.48%` / `+1.62%` `CPU/put` and flat `P99` (`-0.64%` / `+1.32%`).
-  - Diagnostics (`write-perf-bench`): With only 4 Tokio worker threads feeding the Blocking Executor, `FlatCombinerQueue` achieved only **`avg_batch_size = 1.56–1.57`** (`0` batches of size `5–8`), adding `14.55–14.59 µs` mean queue wait (`~47.5K` waits) and `5.52–5.56 µs` combiner handoff (`~11.4K` handoffs), lowering inflight occupancy (`53.04 -> 45.16`) and increasing `fsyncs` (`4,736 -> 5,435`).
+  - Diagnostics (`write-perf-bench`): Constrained by both `DEFAULT_V8_NATIVE_PREP_PERMITS = 4` (`kv-engine/src/mvcc.rs:37`, configurable `1..=64` via `TOYKV_BENCH_V8_NATIVE_PREP_PERMITS` under `--features bench`, capping concurrent Async clients entering Preparation / Blocking Executor / Sequencer Admission to at most 4) and `--tokio-threads 4`, `FlatCombinerQueue` achieved only **`avg_batch_size = 1.56–1.57`** (`0` batches of size `5–8`), adding `14.55–14.59 µs` mean queue wait (`~47.5K` waits) and `5.52–5.56 µs` combiner handoff (`~11.4K` handoffs), lowering inflight occupancy (`53.04 -> 45.16`) and increasing `fsyncs` (`4,736 -> 5,435`).
 
 ---
 
@@ -71,11 +71,13 @@ Single-rep (`rep=0`) diagnostic runs are directional only and are reported separ
 1. **Short `< 2 s` 100k-put run durations**: Each run lasted `0.90–1.57 s` (`elapsed_s`) because V8 segment rotation under sustained load is still deferred; `>= 30 s` steady-state and cross-segment rotation stability remain unverified.
 2. **Single-rep tail-latency variance**: Across the 5 formal reps per cell, `CPU/put` stayed tight (`58.73–59.85 µs` for `point64` `b=1`, `64.07–65.15 µs` for `point64` `b=8`, `53.71–54.94 µs` for `async_c128` `b=1`), while single reps exhibited higher `P99.9` (`point64` `b=1` up to `6.338 ms`, `point64` `b=8` up to `4.874 ms`, `async_c128` `b=4` up to `3.685 ms`).
 3. **Single-rep diagnostic runs**: The 6 `write-perf-bench` runs are `rep=0` only and carry `--features bench` + `SequencerHandoffTrace` overhead.
-4. **Production defaults remain `w=32` and `MaxBatch=1`**: `MaxBatch=8` helps synchronous `Point64` (`+17.00%` TPS, `+9.37%` `CPU/put`) but hurts `Async C128` (`-5.45%` TPS), so `TOYKV_WAL_V8_BATCH_ADMISSION_MAX` stays `1` by default.
+4. **Batch Admission does not meet the default-promotion gate; defaults remain `w=32` and `MaxBatch=1`**: Although `Point64` `MaxBatch=8` improved TPS by `+17.00%` and `P99` by `-38.13%`, `CPU/put` regressed `+9.37%` (failing the CPU non-regression gate), and `Async C128` regressed `-5.21%` to `-5.45%` TPS. `TOYKV_WAL_V8_BATCH_ADMISSION_MAX=1` and `DEFAULT_PARALLEL_INFLIGHT_TICKETS=32` remain the production defaults, with Batch Admission kept as an opt-in experimental switch.
 
 ---
 
 ## Next Steps
 
-1. **Tokio worker count scan (`4 / 8 / 12`) + Blocking Executor / Preparation Permit attribution** on `Async C128` (`w=128`, `MaxBatch=1`) to push past `126.2K ops/s` toward the `130K`–`150K` exploratory targets.
+1. **M3f — Async Supply Scaling (`35` runs, `w=128`, `MaxBatch=1`, `Async C128`, single-factor isolation)**:
+   - **Tokio Scaling (`15` formal non-`bench` Release runs)**: Sweep `--tokio-threads {4, 8, 12}` × `5` reps (`prep_permits = 4`).
+   - **Preparation Permit Scaling (`20` exploratory `--features bench` runs)**: Sweep `TOYKV_BENCH_V8_NATIVE_PREP_PERMITS {4, 8, 16, 32}` × `5` reps (`--tokio-threads 4`), capturing Blocking Executor `peak_active` / `avg_active_on_acquire`, Preparation Wait, Sequencer Wait, DATA QD, and Group Commit Size (followed by a formal non-`bench` Release configuration if gains are clear).
 2. **Long-duration (`>= 30 s`) steady-state & matched-hardware V7/V8 Segment comparison** before promoting `w=128` or any `MaxBatch` change to default.
