@@ -27,7 +27,7 @@
   - `v7`: `--pitr-format v7 --wal-io-mode parallel` (no `TOYKV_WAL_V8_*` overrides)
   - `v8_segment`: `--pitr-format v8 --wal-io-mode parallel`, `TOYKV_WAL_V8_DURABILITY_MODE=segment`, `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=32`, `TOYKV_WAL_V8_BATCH_ADMISSION_MAX=1`, `TOYKV_WAL_V8_NATIVE_PREP_PERMITS=4`
   - `v8_native`: `--pitr-format v8 --wal-io-mode parallel`, `TOYKV_WAL_V8_DURABILITY_MODE=native_async`, `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=128`, `TOYKV_WAL_V8_BATCH_ADMISSION_MAX=1`, `TOYKV_WAL_V8_NATIVE_PREP_PERMITS=16`
-- **Common `write-perf` flags**: `--path <scratch-db> --value-size 1024 --compaction none --wal --pitr --wal-io-mode parallel --latency-sample-every 10 --output json`, with `--bench wal_async_point --tokio-threads 4` for `Async` and `--bench wal_concurrent` for `Point`.
+- **Common `write-perf` flags**: `--path <scratch-db> --threads <N> --value-size 1024 --compaction none --wal --pitr --wal-io-mode parallel --latency-sample-every 10 --output json` (`--threads <N>` sets the workload concurrency `{1..128}`, distinct from `--tokio-threads 4`), with `--bench wal_async_point --tokio-threads 4` for `Async` and `--bench wal_concurrent` for `Point`.
 - **Run Matrix (180 formal runs = 12 workloads × 3 arms × 5 reps)**:
   - `Async`: `async_c1` (`--num 25000`), `async_c2` (`50000`), `async_c4`, `async_c8`, `async_c16`, `async_c32`, `async_c64`, `async_c128` (`100000`)
   - `Point`: `point1` (`25000`), `point8`, `point32`, `point64` (`100000`)
@@ -42,7 +42,7 @@ Artifacts in this directory:
 
 ## Async Concurrency Scaling (`Async C1..C128`, 120 Runs)
 
-Values are 5-rep medians taken directly from [`summary_medians.csv`](summary_medians.csv); paired deltas and win counts compare per-rep matched runs (`V8 Native Async` with `w=128, prep=16` vs `V7` and vs `V8 Segment` with `w=32, prep=4`). `S(N/2) = TPS(N) / (2 × TPS(N/2))`. `BW bn` is `nvme_write_mib / bench_s` (`ops / ops_per_sec`).
+Values are 5-rep medians taken directly from [`summary_medians.csv`](summary_medians.csv); paired deltas and win counts are medians of per-rep percentage changes (`(arm - base) / base * 100`) comparing matched repetitions (`V8 Native Async` with `w=128, prep=16` vs `V7` and vs `V8 Segment` with `w=32, prep=4`), rather than ratios of the displayed cell medians. `S(N/2) = TPS(N) / (2 × TPS(N/2))`. `BW bn` is `nvme_write_mib / bench_s` (`ops / ops_per_sec`).
 
 | `N` (Tasks) | V7 TPS (ops/s) | Seg TPS (ops/s) | Nat TPS (ops/s) | Nat vs V7 | Nat vs Seg (Wins) | V7/Seg/Nat `S(N/2)` | V7/Seg/Nat CPU (µs) | Nat vs Seg CPU | V7/Seg/Nat P99 (ms) | Nat vs Seg P99 | V7/Seg/Nat BW `bn` (MiB/s) | V7/Seg/Nat `KiB/put` |
 | :---: | ---: | ---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -72,7 +72,7 @@ At `Async C128`, overall speedup vs `C1` (`E(128)`) is `7.55×` (`5.9%`) for `V7
 
 ## Caveats & Scope Boundaries
 
-1. **Asymmetric V8 arm settings (`w=32, prep=4` vs `w=128, prep=16`)**: `V8 Segment` ran at its production defaults (`TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=32`, `TOYKV_WAL_V8_NATIVE_PREP_PERMITS=4`), whereas `V8 Native Async` ran with the M3g-tuned settings (`w=128`, `prep_permits=16`). `V8 Segment` also enters the native async point-put path (`supports_native_async_point_put()` in `kv-engine/src/wal/parallel/leader.rs` enables it for both `segment_driver_enabled` and `worker_durability_enabled`, acquiring `mvcc.v8_native_preparation_permit()` in `kv-engine/src/lsm_storage/native_write.rs`), so both V8 arms are gated by `prep_permits` and `w`. Consequently, the `+45.71%` (`C128`) and `+25.83%` (`C64`) gains reflect the combined effect of the tuned settings (`w=128, prep=16`) and the `WorkerLocal` Native Async architecture rather than the architecture alone.
+1. **Asymmetric V8 arm settings (`w=32, prep=4` vs `w=128, prep=16`)**: `V8 Segment` ran at its production defaults (`TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=32`, `TOYKV_WAL_V8_NATIVE_PREP_PERMITS=4`), whereas `V8 Native Async` ran with the M3g-tuned settings (`w=128`, `prep_permits=16`). `V8 Segment` also enters the native async point-put path (`supports_native_async_point_put()` in `kv-engine/src/wal/v8/leader.rs` enables it for both `segment_driver_enabled` and `worker_durability_enabled`, acquiring `mvcc.v8_native_preparation_permit()` in `kv-engine/src/lsm_storage/native_write.rs`), so both V8 arms are gated by `prep_permits` and `w`. Consequently, the `+45.71%` (`C128`) and `+25.83%` (`C64`) gains reflect the combined effect of the tuned settings (`w=128, prep=16`) and the `WorkerLocal` Native Async architecture rather than the architecture alone.
 2. **Measurement-window vs full-process throughput**: `139,405.2 ops/s` is the `write-perf` measurement-window throughput (`bench_s`); over full-process `elapsed_s` (including open/setup/close), the `Async C128` median throughput is `30,176.8 ops/s` (`V7`), `83,153.2 ops/s` (`V8 Segment`), and `117,357.1 ops/s` (`V8 Native Async`).
 3. **Short high-concurrency run durations**: `Async C16..C128` and `Point32..Point64` V8 runs lasted `0.83–1.88 s` (`elapsed_s`; `V7` `Async C16..C128` lasted `3.30–3.52 s`) because V8 cross-segment sustained-write support is still deferred; `>= 30 s` stability remains unverified.
 4. **Single-rep outliers**:
