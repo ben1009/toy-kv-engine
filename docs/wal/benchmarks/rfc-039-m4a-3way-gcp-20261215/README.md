@@ -72,7 +72,7 @@ At `Async C128`, overall speedup vs `C1` (`E(128)`) is `7.55×` (`5.9%`) for `V7
 
 ## Caveats & Scope Boundaries
 
-1. **Asymmetric V8 arm settings (`w=32, prep=4` vs `w=128, prep=16`)**: `V8 Segment` ran at its production defaults (`TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=32`, `TOYKV_WAL_V8_NATIVE_PREP_PERMITS=4`), whereas `V8 Native Async` ran with the M3g-tuned settings (`w=128`, `prep_permits=16`). `V8 Segment` does not use `prep_permits`, and its `~96K ops/s` ceiling at `C64–C128` reflects `w=32` backpressure alongside its segment-driver architecture rather than an isolated `w=128` comparison.
+1. **Asymmetric V8 arm settings (`w=32, prep=4` vs `w=128, prep=16`)**: `V8 Segment` ran at its production defaults (`TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=32`, `TOYKV_WAL_V8_NATIVE_PREP_PERMITS=4`), whereas `V8 Native Async` ran with the M3g-tuned settings (`w=128`, `prep_permits=16`). `V8 Segment` also enters the native async point-put path (`supports_native_async_point_put()` in `kv-engine/src/wal/parallel/leader.rs` enables it for both `segment_driver_enabled` and `worker_durability_enabled`, acquiring `mvcc.v8_native_preparation_permit()` in `kv-engine/src/lsm_storage/native_write.rs`), so both V8 arms are gated by `prep_permits` and `w`. Consequently, the `+45.71%` (`C128`) and `+25.83%` (`C64`) gains reflect the combined effect of the tuned settings (`w=128, prep=16`) and the `WorkerLocal` Native Async architecture rather than the architecture alone.
 2. **Measurement-window vs full-process throughput**: `139,405.2 ops/s` is the `write-perf` measurement-window throughput (`bench_s`); over full-process `elapsed_s` (including open/setup/close), the `Async C128` median throughput is `30,176.8 ops/s` (`V7`), `83,153.2 ops/s` (`V8 Segment`), and `117,357.1 ops/s` (`V8 Native Async`).
 3. **Short high-concurrency run durations**: `Async C16..C128` and `Point32..Point64` V8 runs lasted `0.83–1.88 s` (`elapsed_s`; `V7` `Async C16..C128` lasted `3.30–3.52 s`) because V8 cross-segment sustained-write support is still deferred; `>= 30 s` stability remains unverified.
 4. **Single-rep outliers**:
@@ -85,8 +85,9 @@ At `Async C128`, overall speedup vs `C1` (`E(128)`) is `7.55×` (`5.9%`) for `V7
 
 ## Next Steps
 
-1. **P1 — Cross-segment sustained writes (`>= 30 s`)**: Implement and validate `>= 30 s` sustained-write / cross-segment rotation stability before promoting `w=128` or `prep_permits=16` to defaults.
-2. **P2 — Low/mid-concurrency `V8 Native Async` latency & throughput gap**: Investigate why `V8 Native Async` trails `V8 Segment` by `5%–15%` TPS and `+9.8%–31.3%` `P99` across `Async C1–C32` and `Point1`/`Point8`.
-3. **P3 — `Point64` gap vs `V7`**: Investigate why `V7` (`83.4K ops/s`) outperforms `V8 Native Async` (`78.9K ops/s`) and `V8 Segment` (`69.8K ops/s`) on 64-thread synchronous `Point64` (`BatchAdmission=1`).
-4. **P4 — Physical write amplification optimization**: Investigate reducing device write amplification (`8.50 KiB/put` at `Async C128` and `16.65 KiB/put` at `Async C1` for `1 KiB` user values).
-5. **P5 — Matched-window `V8 Segment` (`w=128`) check (optional)**: If isolating `Segment` vs `Native Async` architecture at `w=128` is needed later, run a small `C32/C64/C128` check; `Window=256`, `Permit=32`, and `Async FlatCombiner` remain deferred.
+1. **P0 — Matched-config architecture comparison (`M4b`, 60 runs)**: Compare 4 arms — `Segment (w=32, p=4)`, `Segment (w=128, p=16)`, `Native Async (w=32, p=4)`, `Native Async (w=128, p=16)` — across `Async C32`, `C64`, `C128` × 5 reps (60 non-`bench` Release runs) to isolate architectural gain from configuration gain; `Window=256`, `Permit=32`, and `Async FlatCombiner` remain deferred.
+2. **P1 — Cross-segment sustained writes (`>= 30 s`)**: Validate sustained-write / cross-segment rotation stability before promoting `w=128` or `prep_permits=16` to defaults.
+3. **P2 — Architecture convergence & state ownership cleanup**: Simplify and converge the production path without adding new state machines, schedulers, or hybrid modes.
+4. **P3 — Low/mid-concurrency `V8 Native Async` gap & `Point64` vs `V7`**: Investigate the `5%–15%` TPS and `P99` gap vs `V8 Segment` across `Async C1–C32` and `Point1`/`Point8`, and `Point64` vs `V7` (`78.9K` vs `83.4K` ops/s).
+5. **P4 — Non-blocking Admission**: Evaluate moving async admission off the blocking executor.
+6. **P5 — Physical write amplification reduction**: Investigate reducing device write amplification (`8.50 KiB/put` at `Async C128` and `16.65 KiB/put` at `Async C1` for `1 KiB` user values).
