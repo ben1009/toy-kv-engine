@@ -58,6 +58,7 @@ Native Async durability-pipeline optimization and default-promotion plan.
 
 ## Benchmark reports
 
+- [RFC 039 M3g Production Concurrency Scaling 120-run qualification on GCP (`c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-15)](wal/benchmarks/rfc-039-m3g-gcp-20261215/README.md)
 - [RFC 039 M3f Async Supply Scaling & Concurrency Scaling Curve 74-run qualification on GCP (`c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-15)](wal/benchmarks/rfc-039-m3f-gcp-20261215/README.md)
 - [RFC 039 M3e Ticket Window × Batch Admission 36-run qualification on GCP (`c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-15)](wal/benchmarks/rfc-039-m3e-gcp-20261215/README.md)
 - [RFC 039 M3d Ticket Window Scaling 64-run qualification on GCP (`c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-15)](wal/benchmarks/rfc-039-m3d-gcp-20261215/README.md)
