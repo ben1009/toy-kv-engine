@@ -30,6 +30,7 @@ Native Async durability-pipeline optimization and default-promotion plan.
 
 ## WAL implementation
 
+- [RFC 039 M5a: WorkerLocal Architecture Audit & Convergence Plan](wal/rfc-039-m5a-workerlocal-architecture-audit.md)
 - [RFC 038: Native Async RWF_DSYNC WAL Durability Protocol (proposed, M0)](../rfcs/038-native-async-dsync-wal.md)
 - [RFC 037: Native Async Durability Primitives (closed, 343 runs)](../rfcs/037-native-async-durability-primitives.md)
 - [RFC 035: Native Async Durability Pipeline & Production Default (proposed)](../rfcs/035-native-async-durability-pipeline-and-default.md)
