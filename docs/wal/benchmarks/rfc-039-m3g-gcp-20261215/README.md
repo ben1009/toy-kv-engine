@@ -2,16 +2,16 @@
 
 ## Verdict & Key Finding
 
-**In unprofiled non-`bench` Release builds (`write-perf-prod`, `--no-default-features`, `tokio=4`, `w=128`, `MaxBatch=1`), `TOYKV_WAL_V8_NATIVE_PREP_PERMITS=16` achieved `26.52×` concurrency scaling (`5,172.3 -> 137,174.4 ops/s`, peaking at `139,719 ops/s`), maintaining adjacent doubling efficiency `S(N) >= 80%` across every step from `C1` to `C32` (`82.0%`, `102.1%`, `88.2%`, `90.5%`, `80.3%`) with zero `C1–C16` regression and delivering `5/5` wins at `C64` (`+4.08%`, `119,358.9 ops/s`, `P99 -3.62%`) and `C128` (`+9.37%`, `137,174.4 ops/s`, `P99 -5.42%`).**
+**In unprofiled non-`bench` Release builds (`write-perf-prod`, `--no-default-features`, `tokio=4`, `w=128`, `MaxBatch=1`), `TOYKV_WAL_V8_NATIVE_PREP_PERMITS=16` achieved `26.52×` concurrency scaling (`5,172.3 -> 137,174.4 ops/s` measurement-window TPS; `112,208.3 ops/s` full-process `elapsed_s` TPS; `139,719 ops/s` peak), maintaining adjacent doubling efficiency `S(N) >= 80%` across every step from `C1` to `C32` (`82.0%`, `102.1%`, `88.2%`, `90.5%`, `80.3%`) and delivering `5/5` TPS wins at `C64` (`+4.08%`, `119,358.9 ops/s`, `P99 -3.62%`) and `C128` (`+9.37%`, `137,174.4 ops/s`, `P99 -5.42%`), while `C16` `P99.9` (`+59.42%`), `C128` `P99.9` (`+14.53%`), and `C128` `CPU/put` (`+3.38%`) regressed.**
 
-1. **`C1–C16` (Zero low-concurrency regression; `S(N) >= 80%` up to `C32`)**:
-   - `prep_permits=16` vs `4` is flat within noise across `C1–C32` (`+1.77%`, `+0.79%`, `-0.74%`, `-0.71%`, `+0.45%`, `+0.08%`), while slightly improving `C1`–`C2` `P99` (`-7.62%` / `-3.81%`).
+1. **`C1–C16` (Flat median TPS, but `C16` `P99.9` regresses `+59.42%`; `S(N) >= 80%` up to `C32`)**:
+   - `prep_permits=16` vs `4` is flat on median TPS across `C1–C32` (`+1.77%`, `+0.79%`, `-0.74%`, `-0.71%`, `+0.45%`, `+0.08%`), and improves `C1`–`C2` `P99` (`-7.62%` / `-3.81%`). However, `C16` `P99.9` regressed **`+59.42%`** (`1.715 -> 2.712 ms` median) and `C4` `P99` increased `+5.71%`.
    - Removing `--features bench` profiling eliminated the `1->2` (`65.6%`) and `4->8` (`73.7%`) `S(N)` dips observed in M3f: in production Release, `S(N)` exceeds `80%` at every doubling step from `C1` to `C32`.
 2. **`C32–C64` (`p=16` improves throughput `5/5` and cuts `P99`)**:
    - `p=8` and `p=16` both win `5/5` reps at `C64` (`+3.93%` to `117,873.0 ops/s` and `+4.08%` to `119,358.9 ops/s`, `P99 -3.62%`), pushing `bench_s` NVMe write bandwidth to **`1,015.50 MiB/s`** (`887.26 MiB/s` `elapsed_s`), while `S(32->64)` is `67.2%` (`64.4%` at `p=4`).
-3. **`C64–C128` (`p=16` reaches `137.2K` median / `139.7K` peak, `84.8%` of `fio` SSD write ceiling)**:
-   - `p=16` wins `5/5` reps over `p=4` (`+9.37%`, `125,449.7 -> 137,174.4 ops/s`, `P99 -5.42%`; `p=8` wins `5/5`, `+6.12%` to `133,425.0 ops/s`).
-   - At `C128` (`p=16`), `CPU/put` is `56.86 µs` (~`7.8` equivalent cores out of 16 vCPUs), while `bench_s` NVMe write bandwidth reaches **`1,136.65 MiB/s`** (`929.77 MiB/s` `elapsed_s`) at `QD(bn) = 4.03` — **84.8%** of `fio`'s `1,341 MiB/s` raw `O_DIRECT` write ceiling (without WAL `fsync` ordering), indicating physical SSD write/durability bandwidth is the dominant limiter above `~120K–137K ops/s`.
+3. **`C64–C128` (`p=16` reaches `137.2K` measurement-window / `112.2K` `elapsed_s` TPS, approaching SSD bandwidth limits)**:
+   - `p=16` wins `5/5` reps over `p=4` (`+9.37%`, `125,449.7 -> 137,174.4 ops/s` measurement-window TPS; `P99 -5.42%`; `p=8` wins `5/5`, `+6.12%` to `133,425.0 ops/s`), while `CPU/put` increased **`+3.38%`** (`55.02 -> 56.86 µs`, ~`7.8` equivalent cores out of 16 vCPUs) and `P99.9` regressed **`+14.53%`** (`2.464 -> 2.822 ms`).
+   - At `C128` (`p=16`), `bench_s` NVMe write bandwidth reaches **`1,136.65 MiB/s`** (**84.8%** of `fio`'s `1,341 MiB/s` raw `O_DIRECT` ceiling) while `elapsed_s` bandwidth is **`929.77 MiB/s`** (**69.3%**) at `QD(bn) = 4.03`. This indicates the workload is approaching device bandwidth limits, without proving SSD bandwidth is the sole bottleneck (since `fio` omits WAL `fsync` ordering).
 
 ---
 
@@ -85,14 +85,18 @@ Values are 5-rep medians taken directly from [`summary_medians.csv`](summary_med
 1. **Single-rep outliers**:
    - `formal_c128_p4_rep1`: dropped to `96,329.35 ops/s` (vs `125,449.7` cell median) with anomalous CPU (`CPU/put = 102.20 µs` vs `55.02 µs`, `System CPU = 6,752.74 ms`, `P99 = 2.051 ms`, `P99.9 = 2.268 ms`).
    - `formal_c2_p4_rep2`: dropped to `7,195.84 ops/s` (vs `8,480.6` cell median, `CPU/put = 85.23 µs` vs `76.60 µs`, `System CPU = 2,275.01 ms`).
-   - Because 5-rep paired medians are insensitive to single-rep outliers, neither outlier skewed the reported medians.
-2. **Short high-concurrency run durations**: `N >= 16` runs lasted `0.84–2.02 s` (`elapsed_s`) because V8 segment rotation under sustained load is still deferred; `>= 30 s` sustained-write stability remains unverified.
-3. **`fio` vs WAL semantics**: `1,341 MiB/s` (`fio`) measures high-QD `O_DIRECT` writes without WAL `fsync` barriers, so `1,136.65 MiB/s` (`bench_s`) at `C128` (`84.8%` of `fio`) reflects substantial physical SSD saturation under `fsync`-ordered WAL traffic.
-4. **Production defaults unchanged**: `DEFAULT_PARALLEL_INFLIGHT_TICKETS=32`, `TOYKV_WAL_V8_BATCH_ADMISSION_MAX=1`, and `DEFAULT_V8_NATIVE_PREP_PERMITS=4` remain the production defaults.
+   - `formal_c8_p4_rep4`: exhibited a `14.818 ms` `max_ms` latency spike (`P99.9 = 1.618 ms`).
+   - 5-rep paired medians reduce sensitivity to single-rep outliers, though a single outlier can still shift paired-median rank order.
+2. **Measurement-window vs full-process throughput**: `137,174.4 ops/s` is the `write-perf` measurement-window throughput (`bench_s`); over full-process `elapsed_s` (including open/setup/close), the `C128` `p=16` median throughput is `112,208.3 ops/s`.
+3. **Short high-concurrency run durations**: `N >= 16` runs lasted `0.84–2.02 s` (`elapsed_s`) because V8 segment rotation under sustained load is still deferred; `>= 30 s` sustained-write stability remains unverified.
+4. **`fio` vs WAL semantics**: `1,341 MiB/s` (`fio`) measures high-QD `O_DIRECT` writes without WAL `fsync` barriers; `1,136.65 MiB/s` (`bench_s`, `84.8%`) and `929.77 MiB/s` (`elapsed_s`, `69.3%`) at `C128` indicate approaching SSD limits rather than strict proof of a sole SSD bottleneck.
+5. **Production defaults unchanged**: `DEFAULT_PARALLEL_INFLIGHT_TICKETS=32`, `TOYKV_WAL_V8_BATCH_ADMISSION_MAX=1`, and `DEFAULT_V8_NATIVE_PREP_PERMITS=4` remain the production defaults (especially given `C16` `P99.9 +59.42%`, `C128` `P99.9 +14.53%`, and `C128` `CPU/put +3.38%` at `p=16`).
 
 ---
 
 ## Next Steps
 
-1. **Long-duration (`>= 30 s`) sustained-write & cross-segment rotation stability validation** before promoting `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=128` and `TOYKV_WAL_V8_NATIVE_PREP_PERMITS=16` to production defaults.
-2. **Matched-hardware V7 and V8 Segment comparison** on `c4-standard-24-lssd` (16 vCPUs pinned, 4× SSD RAID-0) across the same concurrency scaling matrix (`C1..C128`) and synchronous `Point` workloads (`Point1..Point64`).
+1. **P0 — Matched-hardware V7 vs V8 Segment vs Native Async scaling curve**: Run a three-way Concurrency Scaling Curve (`C1..C128`) and synchronous `Point` comparison on `c4-standard-24-lssd` (16 vCPUs pinned, 4× SSD RAID-0).
+2. **P1 — Cross-segment sustained writes (`>= 30 s`)**: Implement and validate `>= 30 s` sustained-write / cross-segment rotation stability before promoting `w=128` or `prep_permits=16` to defaults.
+3. **P2 — Physical write amplification optimization**: Investigate reducing device write amplification (`8.49 KiB/put` at `C128` and `16.57 KiB/put` at `C1` for `1 KiB` user values).
+4. **Deferred**: `Window=256`, `Permit=32`, and `Async FlatCombiner` remain deferred.
