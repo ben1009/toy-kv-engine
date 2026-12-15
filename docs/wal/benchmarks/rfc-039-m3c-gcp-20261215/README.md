@@ -18,7 +18,7 @@
 - **Host**: GCP `c4-standard-24-lssd` (24 vCPUs / 12 physical cores, Intel Granite Rapids, 4× 375 GiB Titanium Local SSDs in RAID-0 `/dev/md127`, `ext4` mounted at `/mnt/test-ssd`, `us-central1-c`)
 - **CPU pinning**: `taskset -c 0-7,12-19` (8 physical cores × 2 SMT threads = 16 vCPUs, verified via `lscpu`)
 - **Binary**: `cargo build --package kv-engine --bin write-perf --release --no-default-features` (`TOYKV_BENCH_*` unset, `TOYKV_WAL_V8_DURABILITY_MODE=native_async`)
-- **Common `write-perf` flags**: `--value-size 1024 --compaction none --wal --pitr --pitr-format v8 --wal-io-mode parallel --latency-sample-every 10 --output json`
+- **Common `write-perf` flags**: `--path /mnt/test-ssd/work/db/<run_id> --value-size 1024 --compaction none --wal --pitr --pitr-format v8 --wal-io-mode parallel --latency-sample-every 10 --output json`
 - **Workloads (30 formal runs, counterbalanced `MaxBatch` `1, 8` × 5 reps each)**:
   - `point32`: `--bench wal_concurrent --threads 32 --num 100000`
   - `point64`: `--bench wal_concurrent --threads 64 --num 100000`
