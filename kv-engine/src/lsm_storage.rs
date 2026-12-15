@@ -10267,6 +10267,14 @@ impl KvEngine {
         self.inner.state.load().memtable.v8_max_inflight_tickets()
     }
 
+    #[doc(hidden)]
+    pub fn v8_native_preparation_permits(&self) -> Option<usize> {
+        self.inner
+            .mvcc
+            .as_deref()
+            .map(crate::mvcc::LsmMvccInner::v8_native_preparation_permits)
+    }
+
     #[cfg(feature = "bench")]
     #[doc(hidden)]
     pub fn benchmark_adaptive_solo_state(&self) -> Option<(bool, bool)> {
@@ -15636,7 +15644,7 @@ impl LsmStorageInner {
             options: plan.options.into(),
             wal_io_mode: plan.wal_io_mode,
             wal_v8_requested_config: Mutex::new(plan.wal_v8_requested_config),
-            mvcc: Some(Arc::new(LsmMvccInner::new(plan.max_commit_ts))),
+            mvcc: Some(Arc::new(LsmMvccInner::try_new(plan.max_commit_ts)?)),
             reserved_ssts: Mutex::new(HashSet::new()),
             compaction_filters: Mutex::new(CompactionFilterRegistry {
                 active_filters: plan.recovered_compaction_filters,
