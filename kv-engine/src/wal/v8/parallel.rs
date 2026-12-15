@@ -5341,6 +5341,12 @@ impl WalV8ParallelCoordinator {
                     consumed: false,
                 });
             }
+            if !has_byte_capacity
+                && state.resources.reserved_bytes == 0
+                && state.resources.reserved_credit_bytes == 0
+            {
+                anyhow::bail!("v8 Parallel buffer reservation is full");
+            }
             self.inner.notify_worker_retry_if_interested();
             let condvar_started = state.pause_for_condvar();
             state.protocol.changed_waiters += 1;
@@ -12997,6 +13003,43 @@ mod tests {
         drop(c2);
         assert_eq!(coord.reserved_credit_tickets(), 0);
         assert_eq!(coord.remaining_inflight_tickets(), 2);
+        assert!(coord.is_quiescent_for_demotion());
+        Ok(())
+    }
+
+    #[test]
+    fn async_resource_credit_blocking_fails_instead_of_waiting_forever_when_preparation_fills_window()
+    -> Result<()> {
+        let coord = coordinator_with_limits(4, 4096, MAX_WAL_FILE_SIZE)?;
+        let prep = coord.reserve_preparation(1024)?;
+
+        let err = match coord.acquire_resource_credit_blocking(3500) {
+            Ok(_) => {
+                panic!("blocking credit must fail when preparation prevents fitting in window")
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("v8 Parallel buffer reservation is full"),
+            "unexpected error: {err:#}"
+        );
+
+        let probe = AsyncWakeProbe::new(&coord);
+        let waker: task::Waker = Arc::clone(&probe).into();
+        let mut cx = task::Context::from_waker(&waker);
+        let mut fut = coord.acquire_async_resource_credit(3500);
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+
+        drop(prep);
+        assert_eq!(probe.count(), 1);
+        let Poll::Ready(Ok(async_credit)) = Pin::new(&mut fut).poll(&mut cx) else {
+            panic!("expected async credit ready after preparation reservation dropped");
+        };
+        drop(async_credit);
+
+        let sync_credit = coord.acquire_resource_credit_blocking(3500)?;
+        drop(sync_credit);
         assert!(coord.is_quiescent_for_demotion());
         Ok(())
     }

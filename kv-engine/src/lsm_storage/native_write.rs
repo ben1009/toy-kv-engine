@@ -3514,7 +3514,9 @@ mod tests {
                 return;
             };
             assert_eq!(engine.v8_max_inflight_tickets(), Some(1));
-            engine.put(b"warm-rot", b"1").unwrap();
+            put_async_through_transient_pitr_barrier(&engine, b"warm-rot", b"1")
+                .await
+                .unwrap();
 
             let pause = NativeWritePause::new(NativeWriteStage::BatchCreditAcquired);
             *engine.inner.native_write_pause.lock() = Some(Arc::clone(&pause));
@@ -3770,7 +3772,7 @@ mod tests {
                     engine.enable_pitr(crate::pitr::api::PitrOptions {
                         repository,
                         config: crate::pitr::api::PersistedPitrConfig {
-                            archive_interval: Duration::from_millis(20),
+                            archive_interval: Duration::from_millis(50),
                             max_segment_bytes: 256 * 1024,
                             max_unarchived_bytes: 2 * 1024 * 1024,
                             max_source_spool_bytes: 2 * 1024 * 1024,
@@ -3787,9 +3789,13 @@ mod tests {
             let seed_val = vec![b's'; 32 * 1024];
             let prev_memtable = engine.inner.state.load().memtable.clone();
             for entry_idx in 0..6usize {
-                engine
-                    .put(format!("seed-spool-0-{entry_idx}").as_bytes(), &seed_val)
-                    .unwrap();
+                put_async_through_transient_pitr_barrier(
+                    &engine,
+                    format!("seed-spool-0-{entry_idx}").as_bytes(),
+                    &seed_val,
+                )
+                .await
+                .unwrap();
             }
             tokio::time::timeout(
                 Duration::from_secs(5),
