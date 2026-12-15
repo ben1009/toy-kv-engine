@@ -6478,6 +6478,15 @@ impl MemTable {
             .is_some_and(Wal::supports_v8_native_async_point_put)
     }
 
+    pub(crate) fn acquire_v8_async_resource_credit(
+        &self,
+        reserved_bytes: u64,
+    ) -> Option<crate::wal::v8::parallel::WalV8AsyncResourceCreditFuture> {
+        self.wal
+            .as_ref()
+            .and_then(|wal| wal.acquire_v8_async_resource_credit(reserved_bytes))
+    }
+
     #[cfg(test)]
     pub(crate) fn v8_worker_durability_enabled(&self) -> bool {
         self.wal

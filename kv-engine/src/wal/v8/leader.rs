@@ -79,7 +79,8 @@ use super::{
     digest,
     install::WalV8InstalledRecovery,
     parallel::{
-        DEFAULT_PARALLEL_INFLIGHT_TICKETS, WalV8CompletedGroupEvent, WalV8DurabilityDriver,
+        DEFAULT_PARALLEL_INFLIGHT_TICKETS, WalV8AsyncResourceCredit,
+        WalV8AsyncResourceCreditFuture, WalV8CompletedGroupEvent, WalV8DurabilityDriver,
         WalV8FrontierReadySnapshot, WalV8FrontierReservation, WalV8ParallelAdmissionGuard,
         WalV8ParallelConfig, WalV8ParallelCoordinator, WalV8PreparationReservation,
         WalV8ProgressMode, WalV8ProgressTokenWait, WalV8ReadyPrefix,
@@ -128,6 +129,7 @@ pub(crate) type WalV8PreparedBatch<'a> = PreparedWalV8Batch<'a, WalV8PreflightRe
 pub(crate) struct WalV8PointAdmissionScratch<'a> {
     prepared: WalV8PreparedBatch<'a>,
     preallocated_buffer: Option<WalV8PointBufferPreallocation>,
+    async_credit: Option<WalV8AsyncResourceCredit>,
 }
 
 /// A bounded speculative DATA buffer allocation. It has no quota reservation;
@@ -167,7 +169,20 @@ impl<'a> WalV8PointAdmissionScratch<'a> {
         Self {
             prepared,
             preallocated_buffer: None,
+            async_credit: None,
         }
+    }
+
+    pub(crate) fn with_async_credit(
+        mut self,
+        async_credit: Option<WalV8AsyncResourceCredit>,
+    ) -> Self {
+        self.async_credit = async_credit;
+        self
+    }
+
+    pub(crate) fn has_async_credit(&self) -> bool {
+        self.async_credit.is_some()
     }
 
     pub(crate) fn into_prepared(self) -> WalV8PreparedBatch<'a> {
@@ -14863,6 +14878,7 @@ impl WalV8FrameJob<'_> {
 struct WalV8LeaderAdmissionPublisher<'a> {
     coordinator: &'a WalV8ParallelCoordinator,
     reservation: RefCell<&'a mut Option<WalV7OwnedBatchReservation>>,
+    async_credit: RefCell<Option<&'a mut WalV8AsyncResourceCredit>>,
     extent_preallocator: Option<&'a WalV8ExtentPreallocator>,
 }
 
@@ -14873,9 +14889,10 @@ impl WalV8AdmissionPublisher for WalV8LeaderAdmissionPublisher<'_> {
         &self,
         plan: WalV8AdmissionPlan,
     ) -> Result<(WalV8BatchAssignment, Self::Guard)> {
-        let admitted = self
-            .coordinator
-            .admit_and_publish_with(plan, |assignment| {
+        let admitted = self.coordinator.admit_and_publish_with_credit(
+            plan,
+            self.async_credit.borrow_mut().as_deref_mut(),
+            |assignment| {
                 if let Some(preallocator) = self
                     .extent_preallocator
                     .filter(|preallocator| preallocator.strategy.is_point_only())
@@ -14893,7 +14910,8 @@ impl WalV8AdmissionPublisher for WalV8LeaderAdmissionPublisher<'_> {
                 }
 
                 Ok(())
-            })?;
+            },
+        )?;
         if let Some(reservation) = self.reservation.borrow_mut().as_mut() {
             reservation.mark_admitted();
         }
@@ -16065,6 +16083,7 @@ impl WalV8LeaderWriter {
             let publisher = WalV8LeaderAdmissionPublisher {
                 coordinator: &self.coordinator,
                 reservation: RefCell::new(reservation),
+                async_credit: RefCell::new(None),
                 extent_preallocator: None,
             };
             admitted_batches.push(prepared.admit_with_metadata(
@@ -16983,6 +17002,7 @@ impl WalV8ParallelWriter {
         let WalV8PointAdmissionScratch {
             prepared,
             preallocated_buffer,
+            mut async_credit,
         } = scratch;
         let logical_bytes = u64::try_from(prepared.logical_batch_bytes())?;
         let frame_bytes = u64::try_from(prepared.frame_buffer_bytes())?;
@@ -16998,6 +17018,7 @@ impl WalV8ParallelWriter {
             commit_ts,
             recorded_at,
             resources,
+            async_credit.as_mut(),
             true,
             execution_mode,
             guard,
@@ -17067,6 +17088,7 @@ impl WalV8ParallelWriter {
             commit_ts,
             recorded_at,
             resources,
+            None,
             false,
             execution_mode,
             guard,
@@ -17122,6 +17144,7 @@ impl WalV8ParallelWriter {
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
         mut resources: WalV8AdmissionResources,
+        async_credit: Option<&mut WalV8AsyncResourceCredit>,
         defer_frontier_resource_registration: bool,
         execution_mode: WalV8ExecutionMode,
         guard: Option<&mut WriteExecutionGuard<'_>>,
@@ -17134,6 +17157,7 @@ impl WalV8ParallelWriter {
         let publisher = WalV8LeaderAdmissionPublisher {
             coordinator: &self.coordinator,
             reservation: RefCell::new(&mut resources.reservation),
+            async_credit: RefCell::new(async_credit),
             extent_preallocator: self.io.extent_preallocator.as_deref(),
         };
         let admitted = prepared.admit_with_metadata(commit_ts, recorded_at, &publisher)?;
@@ -19206,6 +19230,14 @@ impl WalV8ParallelWriter {
         (self.segment_driver_enabled || self.worker_durability_enabled)
             && matches!(self.io.data_backend, WalV8DataBackend::Worker { .. })
             && self.coordinator.progress_ring_enabled()
+    }
+
+    pub(crate) fn acquire_async_resource_credit(
+        &self,
+        reserved_bytes: u64,
+    ) -> WalV8AsyncResourceCreditFuture {
+        self.coordinator
+            .acquire_async_resource_credit(reserved_bytes)
     }
 
     pub(crate) async fn wait_durable_async(&self, ticket: u64) -> Result<()> {
@@ -23700,6 +23732,7 @@ mod tests {
         let publisher = WalV8LeaderAdmissionPublisher {
             coordinator: &writer.coordinator,
             reservation: RefCell::new(&mut reservation),
+            async_credit: RefCell::new(None),
             extent_preallocator: writer.io.extent_preallocator.as_deref(),
         };
         let admitted = prepared.admit_with_metadata(10, first_batch.recorded_at, &publisher)?;

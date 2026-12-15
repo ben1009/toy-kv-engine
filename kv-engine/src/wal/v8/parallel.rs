@@ -115,6 +115,17 @@ pub(crate) struct WalV8ParallelConfig {
     pub(crate) progress_mode: WalV8ProgressMode,
 }
 
+#[derive(Debug)]
+pub(crate) struct WalV8CoordinatorClosedError;
+
+impl std::fmt::Display for WalV8CoordinatorClosedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("v8 Parallel coordinator is closed")
+    }
+}
+
+impl std::error::Error for WalV8CoordinatorClosedError {}
+
 #[derive(Clone)]
 pub(crate) struct WalV8ParallelCoordinator {
     inner: Arc<CoordinatorInner>,
@@ -253,6 +264,40 @@ impl Drop for DurabilityStateGuard<'_> {
                 self.inner
                     .segment_driver_wakes_pending
                     .store(true, Ordering::Release);
+            }
+        }
+        if !state.protocol.async_credit_waiters.is_empty() {
+            if state.protocol.poisoned || state.protocol.closed {
+                waking.extend(
+                    std::mem::take(&mut state.protocol.async_credit_waiters)
+                        .into_values()
+                        .map(|waiter| waiter.waker),
+                );
+            } else {
+                let mut free_tickets = self.inner.max_inflight_tickets.saturating_sub(
+                    state
+                        .protocol
+                        .inflight_tickets()
+                        .saturating_add(state.resources.reserved_credit_tickets),
+                );
+                let mut free_bytes = self.inner.max_inflight_bytes.saturating_sub(
+                    state
+                        .resources
+                        .reserved_bytes
+                        .saturating_add(state.resources.reserved_preparation_bytes)
+                        .saturating_add(state.resources.reserved_credit_bytes),
+                );
+                for waiter in state.protocol.async_credit_waiters.values_mut() {
+                    if free_tickets == 0 || waiter.bytes > free_bytes {
+                        break;
+                    }
+                    free_tickets -= 1;
+                    free_bytes -= waiter.bytes;
+                    if !waiter.notified {
+                        waiter.notified = true;
+                        waking.push(waiter.waker.clone());
+                    }
+                }
             }
         }
         drop(state);
@@ -903,6 +948,12 @@ pub(super) struct SegmentDurabilityCycleTrace {
     pub(super) first_ready_at: Option<(u64, Instant)>,
 }
 
+struct AsyncResourceCreditWaiter {
+    bytes: u64,
+    waker: Waker,
+    notified: bool,
+}
+
 struct SharedProtocolState {
     durable_ticket_end: u64,
     durable_prefix_digest: WalV8Digest,
@@ -917,6 +968,8 @@ struct SharedProtocolState {
     follower_waiters: FollowerRegistry,
     async_waiters: BTreeMap<(u64, u64), Waker>,
     next_async_waiter_id: u64,
+    async_credit_waiters: BTreeMap<u64, AsyncResourceCreditWaiter>,
+    next_async_credit_waiter_id: u64,
     segment_driver_wakes: Option<Vec<Waker>>,
     closed: bool,
     poisoned: bool,
@@ -960,6 +1013,8 @@ impl SharedProtocolState {
 struct ResourceAccounting {
     reserved_bytes: u64,
     reserved_preparation_bytes: u64,
+    reserved_credit_tickets: usize,
+    reserved_credit_bytes: u64,
     outstanding_batch_tickets: usize,
 }
 
@@ -1953,6 +2008,8 @@ impl WalV8ParallelCoordinator {
                         follower_waiters: SmallVec::new(),
                         async_waiters: BTreeMap::new(),
                         next_async_waiter_id: 0,
+                        async_credit_waiters: BTreeMap::new(),
+                        next_async_credit_waiter_id: 0,
                         segment_driver_wakes: None,
                         closed: false,
                         poisoned: false,
@@ -1982,6 +2039,8 @@ impl WalV8ParallelCoordinator {
                     resources: ResourceAccounting {
                         reserved_bytes: 0,
                         reserved_preparation_bytes: 0,
+                        reserved_credit_tickets: 0,
+                        reserved_credit_bytes: 0,
                         outstanding_batch_tickets: 0,
                     },
                     legacy: LegacyDriverState {
@@ -4200,7 +4259,7 @@ impl WalV8ParallelCoordinator {
 
     /// Stop new admissions and wake packer/durability waiters.
     pub(crate) fn close(&self) {
-        let mut state = self.inner.state.lock();
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
 
         if !state.protocol.closed {
             state.protocol.closed = true;
@@ -4612,6 +4671,8 @@ impl WalV8ParallelCoordinator {
     pub(crate) fn is_quiescent_for_demotion(&self) -> bool {
         let state = self.inner.state.lock();
         let quiescent = state.protocol.inflight_tickets() == 0
+            && state.resources.reserved_credit_tickets == 0
+            && state.resources.reserved_credit_bytes == 0
             && !state.protocol.durability_driver_active
             && state.protocol.durability_driver_waiters == 0
             && !state.protocol.closed
@@ -5045,6 +5106,7 @@ impl WalV8ParallelCoordinator {
             .resources
             .reserved_bytes
             .checked_add(new_preparation_bytes)
+            .and_then(|bytes| bytes.checked_add(state.resources.reserved_credit_bytes))
             .context("v8 combined admission reservation accounting overflows")?;
         ensure!(
             total_reserved_bytes <= self.inner.max_inflight_bytes,
@@ -5185,6 +5247,32 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
     where
         F: FnOnce(WalV8BatchAssignment) -> Result<()>,
     {
+        self.admit_and_publish_with_credit(plan, None, register)
+    }
+}
+
+impl WalV8ParallelCoordinator {
+    pub(crate) fn acquire_async_resource_credit(
+        &self,
+        bytes: u64,
+    ) -> WalV8AsyncResourceCreditFuture {
+        WalV8AsyncResourceCreditFuture {
+            coordinator: self.clone(),
+            bytes,
+            waiter_id: None,
+            completed: false,
+        }
+    }
+
+    pub(crate) fn admit_and_publish_with_credit<F>(
+        &self,
+        plan: WalV8AdmissionPlan,
+        credit: Option<&mut WalV8AsyncResourceCredit>,
+        register: F,
+    ) -> Result<(WalV8BatchAssignment, WalV8ParallelAdmissionGuard)>
+    where
+        F: FnOnce(WalV8BatchAssignment) -> Result<()>,
+    {
         validate_plan(plan)?;
         let data_bytes = u64::try_from(plan.frame_buffer_bytes)?;
         let reserved_bytes = u64::try_from(plan.logical_batch_bytes)?
@@ -5194,6 +5282,20 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             reserved_bytes <= self.inner.max_inflight_bytes,
             "v8 Parallel batch exceeds the configured byte window"
         );
+        if let Some(credit) = credit.as_deref() {
+            ensure!(
+                credit.matches_coordinator(self),
+                "v8 async resource credit belongs to another coordinator"
+            );
+            ensure!(
+                !credit.consumed,
+                "v8 async resource credit was already consumed"
+            );
+            ensure!(
+                credit.bytes >= reserved_bytes,
+                "v8 async resource credit is smaller than the admitted batch"
+            );
+        }
 
         #[cfg(feature = "bench")]
         let coord_lock_timer = crate::mem_table::AdmissionSubstageTimer::start(
@@ -5206,64 +5308,71 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
                 MutexLockKind::V8CoordinatorStateAdmission,
             ),
         );
-        #[cfg(feature = "bench")]
-        let mut entered_full_wait = false;
-        while state.protocol.inflight_tickets() >= self.inner.max_inflight_tickets {
-            ensure!(
-                !state.protocol.poisoned,
-                "v8 Parallel coordinator is poisoned"
-            );
-            ensure!(!state.protocol.closed, "v8 Parallel coordinator is closed");
-            // Ticket capacity is a backpressure boundary, not a failed write.
-            // The durability worker frees slots and signals this condition
-            // after publishing a successful FRONTIER.
+        if credit.is_none() {
             #[cfg(feature = "bench")]
-            let full_wait_started = Instant::now();
-            #[cfg(feature = "bench")]
-            if !entered_full_wait {
-                entered_full_wait = true;
-                self.inner
-                    .ticket_window_full_wait_requests
-                    .fetch_add(1, Ordering::Relaxed);
-                if let Some(profile) = self.inner.profile.load().as_ref() {
-                    profile
-                        .wal_v8_ticket_window_full_wait_requests
+            let mut entered_full_wait = false;
+            while state
+                .protocol
+                .inflight_tickets()
+                .saturating_add(state.resources.reserved_credit_tickets)
+                >= self.inner.max_inflight_tickets
+            {
+                ensure!(
+                    !state.protocol.poisoned,
+                    "v8 Parallel coordinator is poisoned"
+                );
+                ensure!(!state.protocol.closed, "v8 Parallel coordinator is closed");
+                // Ticket capacity is a backpressure boundary, not a failed write.
+                // The durability worker frees slots and signals this condition
+                // after publishing a successful FRONTIER.
+                #[cfg(feature = "bench")]
+                let full_wait_started = Instant::now();
+                #[cfg(feature = "bench")]
+                if !entered_full_wait {
+                    entered_full_wait = true;
+                    self.inner
+                        .ticket_window_full_wait_requests
                         .fetch_add(1, Ordering::Relaxed);
+                    if let Some(profile) = self.inner.profile.load().as_ref() {
+                        profile
+                            .wal_v8_ticket_window_full_wait_requests
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-            }
-            #[cfg(test)]
-            {
-                state.protocol.ticket_admission_waiters += 1;
-            }
-            // Best-effort pre-wait wake: `wait()` releases the mutex internally, so a worker
-            // waking immediately may re-contend once; the fallback timer guarantees progress.
-            self.inner.notify_worker_retry_if_interested();
-            let condvar_started = state.pause_for_condvar();
-            state.protocol.changed_waiters += 1;
-            self.inner.changed.wait(&mut state);
-            state.protocol.changed_waiters -= 1;
-            state.resume_after_condvar(condvar_started);
-            #[cfg(test)]
-            {
-                state.protocol.ticket_admission_waiters -= 1;
-            }
-            #[cfg(feature = "bench")]
-            {
-                self.inner
-                    .ticket_window_full_wait_count
-                    .fetch_add(1, Ordering::Relaxed);
-                let waited_ns =
-                    u64::try_from(full_wait_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                self.inner
-                    .ticket_window_full_wait_ns
-                    .fetch_add(waited_ns, Ordering::Relaxed);
-                if let Some(profile) = self.inner.profile.load().as_ref() {
-                    profile
-                        .wal_v8_ticket_window_full_wait_count
+                #[cfg(test)]
+                {
+                    state.protocol.ticket_admission_waiters += 1;
+                }
+                // Best-effort pre-wait wake: `wait()` releases the mutex internally, so a worker
+                // waking immediately may re-contend once; the fallback timer guarantees progress.
+                self.inner.notify_worker_retry_if_interested();
+                let condvar_started = state.pause_for_condvar();
+                state.protocol.changed_waiters += 1;
+                self.inner.changed.wait(&mut state);
+                state.protocol.changed_waiters -= 1;
+                state.resume_after_condvar(condvar_started);
+                #[cfg(test)]
+                {
+                    state.protocol.ticket_admission_waiters -= 1;
+                }
+                #[cfg(feature = "bench")]
+                {
+                    self.inner
+                        .ticket_window_full_wait_count
                         .fetch_add(1, Ordering::Relaxed);
-                    profile
-                        .wal_v8_ticket_window_full_wait_ns
+                    let waited_ns =
+                        u64::try_from(full_wait_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    self.inner
+                        .ticket_window_full_wait_ns
                         .fetch_add(waited_ns, Ordering::Relaxed);
+                    if let Some(profile) = self.inner.profile.load().as_ref() {
+                        profile
+                            .wal_v8_ticket_window_full_wait_count
+                            .fetch_add(1, Ordering::Relaxed);
+                        profile
+                            .wal_v8_ticket_window_full_wait_ns
+                            .fetch_add(waited_ns, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -5277,13 +5386,16 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             .reserved_bytes
             .checked_add(reserved_bytes)
             .context("v8 Parallel reservation accounting overflows")?;
-        let total_reserved_bytes = new_reserved_bytes
-            .checked_add(state.resources.reserved_preparation_bytes)
-            .context("v8 combined admission reservation accounting overflows")?;
-        ensure!(
-            total_reserved_bytes <= self.inner.max_inflight_bytes,
-            "v8 Parallel buffer reservation is full"
-        );
+        if credit.is_none() {
+            let total_reserved_bytes = new_reserved_bytes
+                .checked_add(state.resources.reserved_preparation_bytes)
+                .and_then(|bytes| bytes.checked_add(state.resources.reserved_credit_bytes))
+                .context("v8 combined admission reservation accounting overflows")?;
+            ensure!(
+                total_reserved_bytes <= self.inner.max_inflight_bytes,
+                "v8 Parallel buffer reservation is full"
+            );
+        }
         ensure!(
             plan.commit_ts > state.protocol.last_commit_ts,
             "v8 Parallel commit timestamp does not advance"
@@ -5428,6 +5540,19 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
         state.protocol.last_commit_ts = plan.commit_ts;
         state.protocol.last_recorded_at = Some(recorded_at);
         state.resources.reserved_bytes = new_reserved_bytes;
+        if let Some(credit) = credit {
+            state.resources.reserved_credit_tickets = state
+                .resources
+                .reserved_credit_tickets
+                .checked_sub(1)
+                .expect("pre-credited admission must have reserved_credit_tickets > 0");
+            state.resources.reserved_credit_bytes = state
+                .resources
+                .reserved_credit_bytes
+                .checked_sub(credit.bytes)
+                .expect("pre-credited admission must have reserved_credit_bytes >= credit.bytes");
+            credit.consumed = true;
+        }
         let current_inflight = state.protocol.inflight_tickets();
         debug_assert!(current_inflight <= self.inner.max_inflight_tickets);
         if self.legacy_driver_state_enabled() {
@@ -5516,6 +5641,162 @@ impl Drop for WalV8PreparationReservation {
             return;
         };
         state.resources.reserved_preparation_bytes = remaining;
+    }
+}
+
+/// Pre-acquired async ticket + byte credit for a V8 admission (RFC 039 M7a).
+///
+/// Held across async backpressure waits and consumed at `Coordinator` commit;
+/// dropping an unconsumed credit returns its ticket and byte capacity and wakes
+/// both sync and async waiters.
+pub(crate) struct WalV8AsyncResourceCredit {
+    coordinator: WalV8ParallelCoordinator,
+    bytes: u64,
+    consumed: bool,
+}
+
+impl WalV8AsyncResourceCredit {
+    fn matches_coordinator(&self, coordinator: &WalV8ParallelCoordinator) -> bool {
+        Arc::ptr_eq(&self.coordinator.inner, &coordinator.inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for WalV8AsyncResourceCredit {
+    fn drop(&mut self) {
+        if self.consumed {
+            return;
+        }
+        let mut state =
+            DurabilityStateGuard::new(&self.coordinator.inner, self.coordinator.inner.state.lock());
+        let Some(next_tickets) = state.resources.reserved_credit_tickets.checked_sub(1) else {
+            poison_locked(&self.coordinator.inner, &mut state);
+            return;
+        };
+        let Some(next_bytes) = state
+            .resources
+            .reserved_credit_bytes
+            .checked_sub(self.bytes)
+        else {
+            poison_locked(&self.coordinator.inner, &mut state);
+            return;
+        };
+        state.resources.reserved_credit_tickets = next_tickets;
+        state.resources.reserved_credit_bytes = next_bytes;
+        signal_change(&self.coordinator.inner, &mut state);
+    }
+}
+
+/// Future that waits asynchronously for `WalV8ParallelCoordinator` ticket and
+/// byte window capacity in strict FIFO order without blocking executor threads.
+pub(crate) struct WalV8AsyncResourceCreditFuture {
+    coordinator: WalV8ParallelCoordinator,
+    bytes: u64,
+    waiter_id: Option<u64>,
+    completed: bool,
+}
+
+impl std::future::Future for WalV8AsyncResourceCreditFuture {
+    type Output = Result<WalV8AsyncResourceCredit>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.bytes > this.coordinator.inner.max_inflight_bytes {
+            this.completed = true;
+            return std::task::Poll::Ready(Err(anyhow::anyhow!(
+                "v8 Parallel batch exceeds the configured byte window"
+            )));
+        }
+
+        let coordinator = &this.coordinator;
+        let mut state =
+            DurabilityStateGuard::new(&coordinator.inner, coordinator.inner.state.lock());
+        if state.protocol.poisoned {
+            if let Some(id) = this.waiter_id.take() {
+                state.protocol.async_credit_waiters.remove(&id);
+            }
+            this.completed = true;
+            return std::task::Poll::Ready(Err(anyhow::anyhow!(
+                "v8 Parallel coordinator is poisoned"
+            )));
+        }
+        if state.protocol.closed {
+            if let Some(id) = this.waiter_id.take() {
+                state.protocol.async_credit_waiters.remove(&id);
+            }
+            this.completed = true;
+            return std::task::Poll::Ready(Err(anyhow::Error::new(WalV8CoordinatorClosedError)));
+        }
+
+        let is_fifo_head = state.protocol.async_credit_waiters.is_empty()
+            || state
+                .protocol
+                .async_credit_waiters
+                .first_key_value()
+                .is_some_and(|(id, _)| Some(*id) == this.waiter_id);
+        let has_ticket_capacity = state
+            .protocol
+            .inflight_tickets()
+            .saturating_add(state.resources.reserved_credit_tickets)
+            < coordinator.inner.max_inflight_tickets;
+        let combined_bytes = state
+            .resources
+            .reserved_bytes
+            .checked_add(state.resources.reserved_preparation_bytes)
+            .and_then(|bytes| bytes.checked_add(state.resources.reserved_credit_bytes))
+            .and_then(|bytes| bytes.checked_add(this.bytes));
+        let has_byte_capacity =
+            combined_bytes.is_some_and(|total| total <= coordinator.inner.max_inflight_bytes);
+
+        if is_fifo_head && has_ticket_capacity && has_byte_capacity {
+            if let Some(id) = this.waiter_id.take() {
+                state.protocol.async_credit_waiters.remove(&id);
+            }
+            state.resources.reserved_credit_tickets += 1;
+            state.resources.reserved_credit_bytes += this.bytes;
+            this.completed = true;
+            return std::task::Poll::Ready(Ok(WalV8AsyncResourceCredit {
+                coordinator: coordinator.clone(),
+                bytes: this.bytes,
+                consumed: false,
+            }));
+        }
+
+        let waiter = AsyncResourceCreditWaiter {
+            bytes: this.bytes,
+            waker: cx.waker().clone(),
+            notified: false,
+        };
+        if let Some(id) = this.waiter_id {
+            state.protocol.async_credit_waiters.insert(id, waiter);
+        } else {
+            let id = state.protocol.next_async_credit_waiter_id;
+            state.protocol.next_async_credit_waiter_id = id.wrapping_add(1);
+            state.protocol.async_credit_waiters.insert(id, waiter);
+            this.waiter_id = Some(id);
+        }
+        std::task::Poll::Pending
+    }
+}
+
+impl Drop for WalV8AsyncResourceCreditFuture {
+    fn drop(&mut self) {
+        if !self.completed
+            && let Some(id) = self.waiter_id.take()
+        {
+            let mut state = DurabilityStateGuard::new(
+                &self.coordinator.inner,
+                self.coordinator.inner.state.lock(),
+            );
+            state.protocol.async_credit_waiters.remove(&id);
+        }
     }
 }
 
@@ -12281,6 +12562,244 @@ mod tests {
         assert_eq!(alloc.pending_frontiers.front(), Some(&legacy_res));
         drop(alloc);
         legacy_enc.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn async_resource_credit_acquire_consume_and_release() -> Result<()> {
+        let coord = coordinator_with_limits(2, 32 * 1024, MAX_WAL_FILE_SIZE)?;
+        let b = batch(1);
+        let prepared =
+            PreparedWalV8Batch::preflight(&b, crate::pitr::LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let reserved_bytes =
+            u64::try_from(prepared.logical_batch_bytes() + prepared.frame_buffer_bytes())?;
+
+        let probe = AsyncWakeProbe::new(&coord);
+        let mut fut = coord.acquire_async_resource_credit(reserved_bytes);
+        let waker = Arc::clone(&probe).into();
+        let Poll::Ready(Ok(mut credit)) =
+            Pin::new(&mut fut).poll(&mut task::Context::from_waker(&waker))
+        else {
+            panic!("expected immediate async resource credit");
+        };
+        assert_eq!(credit.bytes(), reserved_bytes);
+        {
+            let state = coord.inner.state.lock();
+            assert_eq!(state.resources.reserved_credit_tickets, 1);
+            assert_eq!(state.resources.reserved_credit_bytes, reserved_bytes);
+        }
+
+        let plan = WalV8AdmissionPlan {
+            commit_ts: b.commit_ts,
+            recorded_at: b.recorded_at,
+            write_class: prepared.write_class(),
+            logical_batch_bytes: prepared.logical_batch_bytes(),
+            #[cfg(feature = "bench")]
+            operation_count: 1,
+            fragment_count: prepared.fragment_count(),
+            frame_buffer_bytes: prepared.frame_buffer_bytes(),
+        };
+        let (_assignment, mut guard) =
+            coord.admit_and_publish_with_credit(plan, Some(&mut credit), |_| Ok(()))?;
+        {
+            let state = coord.inner.state.lock();
+            assert_eq!(state.resources.reserved_credit_tickets, 0);
+            assert_eq!(state.resources.reserved_credit_bytes, 0);
+            assert_eq!(state.resources.reserved_bytes, reserved_bytes);
+            assert_eq!(state.protocol.inflight_tickets(), 1);
+        }
+        // Reusing an already-consumed credit must be rejected.
+        let Err(reuse_err) =
+            coord.admit_and_publish_with_credit(plan, Some(&mut credit), |_| Ok(()))
+        else {
+            panic!("reusing consumed credit must fail");
+        };
+        assert!(reuse_err.to_string().contains("already consumed"));
+        guard.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn async_resource_credit_waits_for_ticket_and_byte_windows_and_wakes_off_lock() -> Result<()> {
+        let single_bytes = {
+            let b = batch(1);
+            let p = PreparedWalV8Batch::preflight(&b, crate::pitr::LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+            u64::try_from(p.logical_batch_bytes() + p.frame_buffer_bytes())?
+        };
+        let coord = coordinator_with_limits(1, single_bytes * 2, MAX_WAL_FILE_SIZE)?;
+
+        // 1. Ticket window full: admit 1 ticket synchronously.
+        let b0 = batch(1);
+        let mut enc0 = admit(&b0, &coord)?.encode()?;
+        mark_producer_ready(&mut enc0, &coord, true)?;
+
+        let probe = AsyncWakeProbe::new(&coord);
+        let waker: task::Waker = Arc::clone(&probe).into();
+        let mut cx = task::Context::from_waker(&waker);
+        let mut fut1 = coord.acquire_async_resource_credit(single_bytes);
+        assert!(matches!(Pin::new(&mut fut1).poll(&mut cx), Poll::Pending));
+        assert_eq!(probe.count(), 0);
+
+        let res0 = coord.reserve_frontier(1)?;
+        coord.publish_durable_frontier(res0)?;
+        enc0.disarm_after_durable();
+        assert_eq!(probe.count(), 1);
+
+        let Poll::Ready(Ok(credit1)) = Pin::new(&mut fut1).poll(&mut cx) else {
+            panic!("expected credit1 ready after durable publish");
+        };
+        drop(credit1);
+
+        // 2. Byte window full: preparation consumes single_bytes + 1, leaving < single_bytes.
+        let prep = coord.reserve_preparation(single_bytes + 1)?;
+        let mut fut2 = coord.acquire_async_resource_credit(single_bytes);
+        assert!(matches!(Pin::new(&mut fut2).poll(&mut cx), Poll::Pending));
+        drop(prep);
+
+        let Poll::Ready(Ok(credit2)) = Pin::new(&mut fut2).poll(&mut cx) else {
+            panic!("expected credit2 ready after preparation bytes released");
+        };
+        drop(credit2);
+        assert!(coord.is_quiescent_for_demotion());
+        Ok(())
+    }
+
+    #[test]
+    fn async_resource_credit_cancel_and_drop_unblock_fifo_and_sync() -> Result<()> {
+        let coord = coordinator_with_limits(1, 64 * 1024, MAX_WAL_FILE_SIZE)?;
+        let probe1 = AsyncWakeProbe::new(&coord);
+        let waker1: task::Waker = Arc::clone(&probe1).into();
+        let mut cx1 = task::Context::from_waker(&waker1);
+
+        let probe2 = AsyncWakeProbe::new(&coord);
+        let waker2: task::Waker = Arc::clone(&probe2).into();
+        let mut cx2 = task::Context::from_waker(&waker2);
+
+        let mut f1 = coord.acquire_async_resource_credit(4096);
+        let Poll::Ready(Ok(c1)) = Pin::new(&mut f1).poll(&mut cx1) else {
+            panic!("expected c1 ready");
+        };
+
+        // f2 and f3 queue in FIFO order behind c1.
+        let mut f2 = coord.acquire_async_resource_credit(4096);
+        let mut f3 = coord.acquire_async_resource_credit(4096);
+        assert!(matches!(Pin::new(&mut f2).poll(&mut cx1), Poll::Pending));
+        assert!(matches!(Pin::new(&mut f3).poll(&mut cx2), Poll::Pending));
+
+        // Dropping c1 wakes f2 (FIFO head), not f3.
+        drop(c1);
+        assert_eq!(probe1.count(), 1);
+        assert_eq!(probe2.count(), 0);
+
+        // Cancelling f2 (without polling) must remove it and wake f3.
+        drop(f2);
+        assert_eq!(probe2.count(), 1);
+        let Poll::Ready(Ok(c3)) = Pin::new(&mut f3).poll(&mut cx2) else {
+            panic!("expected f3 ready after f2 cancelled");
+        };
+
+        // Dropping unconsumed c3 returns ticket and wakes a blocked sync writer.
+        let coord_sync = coord.clone();
+        let sync_thread = std::thread::spawn(move || -> Result<()> {
+            let mut enc = admit(&batch(1), &coord_sync)?.encode()?;
+            enc.disarm_after_durable();
+            Ok(())
+        });
+        while coord.ticket_admission_waiter_count() == 0 {
+            std::thread::yield_now();
+        }
+        drop(c3);
+        sync_thread.join().expect("sync thread joined")?;
+        Ok(())
+    }
+
+    #[test]
+    fn async_resource_credit_close_and_poison_wake_waiters() -> Result<()> {
+        // Close wakes pending credit waiters with WalV8CoordinatorClosedError,
+        // while still allowing an already-admitted ticket to finish.
+        let coord = coordinator_with_limits(1, 64 * 1024, MAX_WAL_FILE_SIZE)?;
+        let mut enc = admit(&batch(1), &coord)?.encode()?;
+        mark_producer_ready(&mut enc, &coord, true)?;
+
+        let probe = AsyncWakeProbe::new(&coord);
+        let waker: task::Waker = Arc::clone(&probe).into();
+        let mut cx = task::Context::from_waker(&waker);
+        let mut fut = coord.acquire_async_resource_credit(4096);
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+
+        coord.close();
+        assert_eq!(probe.count(), 1);
+        let Poll::Ready(Err(err)) = Pin::new(&mut fut).poll(&mut cx) else {
+            panic!("expected closed error");
+        };
+        assert!(err.downcast_ref::<WalV8CoordinatorClosedError>().is_some());
+
+        let res = coord.reserve_frontier(1)?;
+        coord.publish_durable_frontier(res)?;
+        enc.disarm_after_durable();
+
+        // Poison wakes pending credit waiters with poisoned error.
+        let coord_p = coordinator_with_limits(1, 64 * 1024, MAX_WAL_FILE_SIZE)?;
+        let mut enc_p = admit(&batch(2), &coord_p)?.encode()?;
+        let probe_p = AsyncWakeProbe::new(&coord_p);
+        let waker_p: task::Waker = Arc::clone(&probe_p).into();
+        let mut cx_p = task::Context::from_waker(&waker_p);
+        let mut fut_p = coord_p.acquire_async_resource_credit(4096);
+        assert!(matches!(
+            Pin::new(&mut fut_p).poll(&mut cx_p),
+            Poll::Pending
+        ));
+
+        coord_p.poison();
+        assert_eq!(probe_p.count(), 1);
+        let Poll::Ready(Err(err_p)) = Pin::new(&mut fut_p).poll(&mut cx_p) else {
+            panic!("expected poisoned error");
+        };
+        assert!(err_p.to_string().contains("is poisoned"));
+        enc_p.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn async_resource_credit_rejects_invalid_credit_on_admission() -> Result<()> {
+        let coord1 = coordinator_with_limits(2, 64 * 1024, MAX_WAL_FILE_SIZE)?;
+        let coord2 = coordinator_with_limits(2, 64 * 1024, MAX_WAL_FILE_SIZE)?;
+        let probe = AsyncWakeProbe::new(&coord1);
+        let waker: task::Waker = Arc::clone(&probe).into();
+        let mut cx = task::Context::from_waker(&waker);
+
+        let mut fut = coord1.acquire_async_resource_credit(1);
+        let Poll::Ready(Ok(mut small_credit)) = Pin::new(&mut fut).poll(&mut cx) else {
+            panic!("expected credit");
+        };
+        let b = batch(1);
+        let prepared =
+            PreparedWalV8Batch::preflight(&b, crate::pitr::LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let plan = WalV8AdmissionPlan {
+            commit_ts: b.commit_ts,
+            recorded_at: b.recorded_at,
+            write_class: prepared.write_class(),
+            logical_batch_bytes: prepared.logical_batch_bytes(),
+            #[cfg(feature = "bench")]
+            operation_count: 1,
+            fragment_count: prepared.fragment_count(),
+            frame_buffer_bytes: prepared.frame_buffer_bytes(),
+        };
+
+        // Foreign coordinator rejected.
+        assert!(
+            coord2
+                .admit_and_publish_with_credit(plan, Some(&mut small_credit), |_| Ok(()))
+                .is_err()
+        );
+        // Insufficient bytes rejected.
+        assert!(
+            coord1
+                .admit_and_publish_with_credit(plan, Some(&mut small_credit), |_| Ok(()))
+                .is_err()
+        );
+        drop(small_credit);
+        assert!(coord1.is_quiescent_for_demotion());
         Ok(())
     }
 }

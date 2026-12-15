@@ -125,6 +125,33 @@ impl<'a, R> PreparedWalV8Batch<'a, R> {
         CanonicalWalEntryStream::preparation_buffer_bytes(batch, limits)
     }
 
+    /// Calculate the exact coordinator byte-window reservation (`logical_batch_bytes +
+    /// frame_buffer_bytes`) for a single inline Point Put before entering the blocking
+    /// executor or canonicalizing the batch.
+    pub(crate) fn point_put_reserved_bytes(user_key_len: usize, value_len: usize) -> Result<u64> {
+        let prefixed_value_len = value_len
+            .checked_add(1)
+            .context("v8 point put prefixed value length overflows")?;
+        let entry_len = 6_usize
+            .checked_add(8)
+            .and_then(|len| len.checked_add(user_key_len))
+            .and_then(|len| len.checked_add(prefixed_value_len))
+            .context("v8 point put entry length overflows")?;
+        let logical_batch_bytes = codec::WAL_V8_LOGICAL_BATCH_HEADER_LEN
+            .checked_add(entry_len)
+            .context("v8 logical batch length overflows")?;
+        let logical_batch_bytes_u64 =
+            u64::try_from(logical_batch_bytes).context("v8 logical batch length exceeds u64")?;
+        let fragment_count = codec::data_fragment_count(logical_batch_bytes_u64)
+            .context("v8 logical batch length is outside wire bounds")?;
+        let frame_buffer_bytes = u64::from(fragment_count)
+            .checked_mul(u64::try_from(codec::WAL_V8_FRAME_LEN)?)
+            .context("v8 DATA frame buffer length overflows")?;
+        logical_batch_bytes_u64
+            .checked_add(frame_buffer_bytes)
+            .context("v8 point put reserved bytes overflow")
+    }
+
     /// Reserve the canonicalization index before allocating it. This only
     /// canonicalizes operations and computes encoded sizes; it does not
     /// serialize or hash payload bytes.
@@ -1537,6 +1564,35 @@ mod tests {
         drop(guard_drop);
         assert!(publisher_drop.is_poisoned());
 
+        Ok(())
+    }
+
+    #[test]
+    fn point_put_reserved_bytes_matches_preflight_exact_bytes() -> Result<()> {
+        for (key_len, val_len) in [(0, 0), (16, 64), (32, 4096), (64, 16384)] {
+            let key = vec![b'k'; key_len];
+            let mut prefixed = Vec::with_capacity(1 + val_len);
+            prefixed.push(1);
+            prefixed.resize(1 + val_len, b'v');
+            let wal_batch = WalBatch {
+                commit_ts: 1,
+                recorded_at: RecordedAt { secs: 0, nanos: 0 },
+                entries: vec![WalEntry::Put {
+                    key,
+                    value: prefixed,
+                }],
+            };
+            let prepared = PreparedWalV8Batch::preflight_with_write_class(
+                &wal_batch,
+                crate::pitr::LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+                |_| Ok(()),
+            )?;
+            let expected =
+                u64::try_from(prepared.logical_batch_bytes() + prepared.frame_buffer_bytes())?;
+            let actual = PreparedWalV8Batch::<()>::point_put_reserved_bytes(key_len, val_len)?;
+            assert_eq!(actual, expected, "mismatch for ({key_len}, {val_len})");
+        }
         Ok(())
     }
 }

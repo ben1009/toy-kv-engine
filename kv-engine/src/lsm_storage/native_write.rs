@@ -91,6 +91,11 @@ impl LsmStorageInner {
         admission: &Arc<AdmissionGuard>,
     ) -> Result<bool> {
         let (key, value) = extract_inline_point_put_entry(entries)?;
+        let reserved_bytes =
+            crate::wal::v8::prepare::PreparedWalV8Batch::<()>::point_put_reserved_bytes(
+                key.len(),
+                value.len(),
+            )?;
         let mut retries = 0;
 
         loop {
@@ -100,6 +105,25 @@ impl LsmStorageInner {
             #[cfg(feature = "bench")]
             self.write_profile
                 .record_native_preparation_wait_ns(prep_started.elapsed().as_nanos() as u64);
+
+            let snapshot_memtable = self.state.load().memtable.clone();
+            let credit = match snapshot_memtable.acquire_v8_async_resource_credit(reserved_bytes) {
+                Some(credit_future) => match credit_future.await {
+                    Ok(credit) => Some(credit),
+                    Err(error)
+                        if error
+                            .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>()
+                            .is_some() =>
+                    {
+                        drop(preparation);
+                        let lease = self.active_memtable_lock.read_async().await;
+                        drop(lease);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                },
+                None => None,
+            };
 
             #[cfg(feature = "bench")]
             let started = std::time::Instant::now();
@@ -116,6 +140,7 @@ impl LsmStorageInner {
                     // behind an exclusive freeze/rotation so max_blocking == 1
                     // cannot deadlock against maintenance.
                     let Some(lease) = inner.active_memtable_lock.try_read_lease() else {
+                        drop(credit);
                         drop(preparation);
                         return NativeV8PointAttempt::ExclusivePending;
                     };
@@ -124,18 +149,26 @@ impl LsmStorageInner {
                         || !memtable.uses_parallel_wal()
                         || !memtable.supports_v8_native_async_point_put()
                     {
+                        drop(credit);
                         drop(lease);
                         drop(preparation);
                         return NativeV8PointAttempt::FallbackToLegacy;
                     }
+                    if credit.is_some() && !Arc::ptr_eq(&memtable, &snapshot_memtable) {
+                        drop(credit);
+                        drop(lease);
+                        drop(preparation);
+                        return NativeV8PointAttempt::ExclusivePending;
+                    }
 
                     let mut preparation = Some(preparation);
                     let mut admitted = false;
-                    let published = append_mvcc.write_v8_parallel_wal_only_staged(
+                    let published = append_mvcc.write_v8_parallel_wal_only_staged_with_credit(
                         &append_key,
                         &append_value,
                         &memtable,
                         None,
+                        credit,
                         |_commit_ts| {
                             admitted = true;
                             // Release the V8 preparation permit immediately

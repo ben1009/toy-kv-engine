@@ -2850,6 +2850,16 @@ impl Wal {
             .is_some_and(|writer| writer.supports_native_async_point_put())
     }
 
+    pub(crate) fn acquire_v8_async_resource_credit(
+        &self,
+        reserved_bytes: u64,
+    ) -> Option<v8::parallel::WalV8AsyncResourceCreditFuture> {
+        self.v8_parallel
+            .as_ref()
+            .filter(|writer| writer.supports_native_async_point_put())
+            .map(|writer| writer.acquire_async_resource_credit(reserved_bytes))
+    }
+
     #[cfg(test)]
     pub(crate) fn v8_worker_durability_enabled(&self) -> bool {
         self.v8_parallel

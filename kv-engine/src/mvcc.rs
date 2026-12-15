@@ -2534,7 +2534,7 @@ impl LsmMvccInner {
         } else {
             None
         };
-        let admission_result = if point_buffer_preallocated {
+        let admission_result = if point_buffer_preallocated || point_scratch.has_async_credit() {
             memtable.admit_prepared_v8_point_pitr_wal_batch_only_with_guard(
                 point_scratch,
                 commit_ts,
@@ -2716,6 +2716,25 @@ impl LsmMvccInner {
         guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
         on_admitted: impl FnOnce(u64),
     ) -> Result<WalPublish, anyhow::Error> {
+        self.write_v8_parallel_wal_only_staged_with_credit(
+            user_key,
+            value,
+            memtable,
+            guard,
+            None,
+            on_admitted,
+        )
+    }
+
+    pub(crate) fn write_v8_parallel_wal_only_staged_with_credit(
+        &self,
+        user_key: &[u8],
+        value: &[u8],
+        memtable: &MemTable,
+        guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
+        async_credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+        on_admitted: impl FnOnce(u64),
+    ) -> Result<WalPublish, anyhow::Error> {
         #[cfg(feature = "bench")]
         let profile = memtable.write_profile();
         #[cfg(feature = "bench")]
@@ -2730,13 +2749,14 @@ impl LsmMvccInner {
             sample.observation.input_build_cpu_ns = cpu_ns;
         }
 
-        let prepared = self.prepare_v8_point_put(
+        let mut prepared = self.prepare_v8_point_put(
             &batch,
             prefixed,
             memtable,
             #[cfg(feature = "bench")]
             &mut cpu_attribution,
         )?;
+        prepared.point_scratch = prepared.point_scratch.with_async_credit(async_credit);
         let admitted = self.admit_v8_point_put(
             prepared,
             memtable,
