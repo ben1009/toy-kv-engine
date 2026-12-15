@@ -277,6 +277,10 @@ struct AllocatorStateGuard<'a> {
 
 impl<'a> AllocatorStateGuard<'a> {
     fn new(inner: &'a CoordinatorInner, state: MutexGuard<'a, FrontierAllocatorState>) -> Self {
+        #[cfg(test)]
+        inner
+            .allocator_lock_acquisitions
+            .fetch_add(1, Ordering::Relaxed);
         Self {
             inner,
             state: Some(state),
@@ -288,6 +292,10 @@ impl<'a> AllocatorStateGuard<'a> {
         inner: &'a CoordinatorInner,
         (lock_timer, state): (MutexLockTimer, MutexGuard<'a, FrontierAllocatorState>),
     ) -> Self {
+        #[cfg(test)]
+        inner
+            .allocator_lock_acquisitions
+            .fetch_add(1, Ordering::Relaxed);
         Self {
             inner,
             state: Some(state),
@@ -494,6 +502,8 @@ struct CoordinatorInner {
     worker_retry_interest_observer_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     after_allocator_advance_before_ring_init_hook_for_test: Mutex<Option<TicketHookForTest>>,
+    #[cfg(test)]
+    allocator_lock_acquisitions: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2048,6 +2058,8 @@ impl WalV8ParallelCoordinator {
                 worker_retry_interest_observer_for_test: Mutex::new(None),
                 #[cfg(test)]
                 after_allocator_advance_before_ring_init_hook_for_test: Mutex::new(None),
+                #[cfg(test)]
+                allocator_lock_acquisitions: std::sync::atomic::AtomicUsize::new(0),
             }),
         })
     }
@@ -3716,18 +3728,7 @@ impl WalV8ParallelCoordinator {
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 durable FRONTIER end overflows");
         };
-        {
-            let alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
-            if alloc.pending_frontiers.front() != Some(&reservation)
-                || frontier_end < alloc.last_frontier_end
-                || frontier_end > alloc.next_data_offset
-                || reservation.preceding_ticket_end > alloc.next_ticket
-            {
-                drop(alloc);
-                poison_locked(&self.inner, &mut state);
-                anyhow::bail!("v8 durable FRONTIER differs from its active reservation");
-            }
-        }
+        validate_and_commit_frontier_allocator(&self.inner, &mut state, reservation, frontier_end)?;
         if ticket_count == 0
             || ticket_count > state.protocol.inflight_tickets()
             || prefix.segment_incarnation != self.inner.segment_incarnation
@@ -3791,7 +3792,6 @@ impl WalV8ParallelCoordinator {
             state,
             reservation,
             ticket_span,
-            frontier_end,
             prefix.reserved_bytes,
             sample,
             #[cfg(feature = "bench")]
@@ -3863,18 +3863,7 @@ impl WalV8ParallelCoordinator {
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 durable FRONTIER end overflows");
         };
-        {
-            let alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
-            if alloc.pending_frontiers.front() != Some(&reservation)
-                || frontier_end < alloc.last_frontier_end
-                || frontier_end > alloc.next_data_offset
-                || reservation.preceding_ticket_end > alloc.next_ticket
-            {
-                drop(alloc);
-                poison_locked(&self.inner, &mut state);
-                anyhow::bail!("v8 durable FRONTIER differs from its active reservation");
-            }
-        }
+        validate_and_commit_frontier_allocator(&self.inner, &mut state, reservation, frontier_end)?;
         let valid_ticket_prefix = (|| -> Result<bool> {
             if ticket_count == 0 || ticket_count > state.legacy.tickets.len() {
                 return Ok(false);
@@ -3957,6 +3946,21 @@ impl WalV8ParallelCoordinator {
         } else {
             None
         };
+        let retired_batch_tickets = state
+            .legacy
+            .tickets
+            .iter()
+            .take(ticket_count)
+            .filter(|ticket| ticket.plan.write_class == WalV8WriteClass::Batch)
+            .count();
+        let Some(next_outstanding_batch_tickets) = state
+            .resources
+            .outstanding_batch_tickets
+            .checked_sub(retired_batch_tickets)
+        else {
+            poison_locked(&self.inner, &mut state);
+            anyhow::bail!("v8 outstanding_batch_tickets underflowed on Batch retirement");
+        };
         if let Some(progress_ring) = &self.inner.progress_ring
             && let Err(error) = progress_ring
                 .retire_prefix(state.protocol.durable_ticket_end, reservation.ticket_end)
@@ -3965,23 +3969,13 @@ impl WalV8ParallelCoordinator {
             return Err(error).context("retire v8 progress ring durable prefix");
         }
         for _ in 0..ticket_count {
-            if let Some(retired) = state.legacy.tickets.pop_front()
-                && retired.plan.write_class == WalV8WriteClass::Batch
-            {
-                debug_assert!(
-                    state.resources.outstanding_batch_tickets > 0,
-                    "outstanding_batch_tickets underflow on Batch retirement"
-                );
-                if let Some(next) = state.resources.outstanding_batch_tickets.checked_sub(1) {
-                    state.resources.outstanding_batch_tickets = next;
-                    self.inner
-                        .outstanding_batch_tickets_atomic
-                        .fetch_sub(1, Ordering::Release);
-                } else {
-                    poison_locked(&self.inner, &mut state);
-                    anyhow::bail!("v8 outstanding_batch_tickets underflowed on Batch retirement");
-                }
-            }
+            let _ = state.legacy.tickets.pop_front();
+        }
+        state.resources.outstanding_batch_tickets = next_outstanding_batch_tickets;
+        if retired_batch_tickets > 0 {
+            self.inner
+                .outstanding_batch_tickets_atomic
+                .fetch_sub(retired_batch_tickets, Ordering::Release);
         }
         debug_assert_eq!(
             state.resources.outstanding_batch_tickets,
@@ -4003,7 +3997,6 @@ impl WalV8ParallelCoordinator {
             state,
             reservation,
             ticket_span,
-            frontier_end,
             prefix_reserved_bytes,
             sample,
             #[cfg(feature = "bench")]
@@ -4025,7 +4018,6 @@ impl WalV8ParallelCoordinator {
         mut state: DurabilityStateGuard<'_>,
         reservation: WalV8FrontierReservation,
         ticket_span: u64,
-        frontier_end: u64,
         prefix_reserved_bytes: u64,
         sample: bool,
         #[cfg(feature = "bench")] publish_started: Option<Instant>,
@@ -4070,30 +4062,13 @@ impl WalV8ParallelCoordinator {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
-        {
-            let mut alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
-            alloc.durable_ticket_end = reservation.ticket_end;
-            alloc.last_frontier_end = frontier_end;
-            alloc.last_frontier_ticket_end = alloc
-                .last_frontier_ticket_end
-                .max(reservation.preceding_ticket_end);
-            let popped = alloc.pending_frontiers.pop_front();
-            debug_assert_eq!(popped, Some(reservation));
-        }
         #[cfg(feature = "bench")]
         let durable_published_at = Instant::now();
         self.inner
             .durable_ticket_end_atomic
             .store(reservation.ticket_end, Ordering::Release);
         #[cfg(feature = "bench")]
-        if let Some(profile) = self.inner.profile.load_full() {
-            profile.record_commit_order_frontier_published(
-                durable_ticket_start,
-                reservation.ticket_end,
-            );
-        }
-        #[cfg(feature = "bench")]
-        if let Some(profile) = self.inner.profile.load_full() {
+        if let Some(profile) = self.inner.profile.load().as_ref() {
             let every = profile.wal_v8_durability_sample_every();
             if every > 0 {
                 let first_sample_end = state
@@ -4132,7 +4107,9 @@ impl WalV8ParallelCoordinator {
             }
         }
         #[cfg(feature = "bench")]
-        let covered_timeline_samples = {
+        let covered_timeline_samples = if self.legacy_driver_state_enabled()
+            && !state.legacy.completion_timeline_samples.is_empty()
+        {
             let covered_ends = state
                 .legacy
                 .completion_timeline_samples
@@ -4145,6 +4122,8 @@ impl WalV8ParallelCoordinator {
                     state.legacy.completion_timeline_samples.remove(&ticket_end)
                 })
                 .collect::<Vec<_>>()
+        } else {
+            Vec::new()
         };
         #[cfg(feature = "bench")]
         let wake_started = sample.then(Instant::now);
@@ -4207,6 +4186,10 @@ impl WalV8ParallelCoordinator {
 
         #[cfg(feature = "bench")]
         if let Some(profile) = self.inner.profile.load_full() {
+            profile.record_commit_order_frontier_published(
+                durable_ticket_start,
+                reservation.ticket_end,
+            );
             for sample in covered_timeline_samples {
                 let Some(prefix_ready_at) = sample.prefix_ready_at else {
                     continue;
@@ -4702,10 +4685,10 @@ impl WalV8ParallelCoordinator {
     /// admission window, or the current durable digest. Older durable prefixes
     /// are intentionally not retained here.
     ///
-    /// Note: in `worker_local` durability mode, intermediate digest folding
-    /// lives in `WorkerLocalDurabilityState` and `CoordinatorState::folded_ticket_end`
-    /// only advances on durable publication, so this returns `None` for
-    /// undurable worker-local tickets.
+    /// Note: in `worker_local` durability mode (`!legacy_driver_state_enabled()`),
+    /// `LegacyDriverState` (`tickets`, `folded_ticket_end`, `folded_prefix_digest`)
+    /// is not maintained, so this returns `Some(durable_prefix_digest)` at
+    /// `durable_ticket_end` and `None` for any undurable ticket.
     pub(crate) fn prefix_digest_at(&self, ticket_end: u64) -> Option<WalV8Digest> {
         let state = self.inner.state.lock();
         if state.protocol.poisoned || ticket_end < state.protocol.durable_ticket_end {
@@ -5093,6 +5076,13 @@ impl WalV8ParallelCoordinator {
     #[cfg(test)]
     fn ticket_admission_waiter_count(&self) -> usize {
         self.inner.state.lock().protocol.ticket_admission_waiters
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocator_lock_acquisitions_for_test(&self) -> usize {
+        self.inner
+            .allocator_lock_acquisitions
+            .load(Ordering::Relaxed)
     }
 
     /// Wait until admission, readiness, close, or poison changes, with a
@@ -6386,6 +6376,32 @@ impl CoordinatorInner {
             }
         }
     }
+}
+
+fn validate_and_commit_frontier_allocator(
+    inner: &CoordinatorInner,
+    state: &mut DurabilityStateGuard<'_>,
+    reservation: WalV8FrontierReservation,
+    frontier_end: u64,
+) -> Result<()> {
+    let mut alloc = AllocatorStateGuard::new(inner, inner.allocator.lock());
+    if alloc.pending_frontiers.front() != Some(&reservation)
+        || frontier_end < alloc.last_frontier_end
+        || frontier_end > alloc.next_data_offset
+        || reservation.preceding_ticket_end > alloc.next_ticket
+    {
+        drop(alloc);
+        poison_locked(inner, state);
+        anyhow::bail!("v8 durable FRONTIER differs from its active reservation");
+    }
+    alloc.durable_ticket_end = reservation.ticket_end;
+    alloc.last_frontier_end = frontier_end;
+    alloc.last_frontier_ticket_end = alloc
+        .last_frontier_ticket_end
+        .max(reservation.preceding_ticket_end);
+    let popped = alloc.pending_frontiers.pop_front();
+    debug_assert_eq!(popped, Some(reservation));
+    Ok(())
 }
 
 fn poison_locked(inner: &CoordinatorInner, state: &mut DurabilityStateGuard<'_>) {
@@ -11779,6 +11795,107 @@ mod tests {
         assert_eq!(state.resources.outstanding_batch_tickets, 0);
         drop(state);
         assert!(coord.is_quiescent_for_demotion());
+        Ok(())
+    }
+
+    #[test]
+    fn publish_durable_frontier_with_validated_prefix_acquires_allocator_once() -> Result<()> {
+        let coord = coordinator_with_progress_ring(4, 0)?;
+        coord.set_worker_local_execution_mode()?;
+        let mut enc = admit(&batch(1), &coord)?.encode()?;
+        let d = enc.digest_ready()?;
+        coord.publish_digest_and_frames_ready_before_data(d, true)?;
+        let prefix_digest = super::super::digest::advance_prefix(
+            &coord.durable_prefix_digest(),
+            0,
+            d.logical_batch_bytes,
+            &d.batch_digest,
+        );
+        let prefix = super::super::worker_durability::ValidatedReadyPrefix {
+            segment_incarnation: coord.segment_incarnation(),
+            ticket_start: 0,
+            ticket_end: 1,
+            prefix_digest,
+            tail_assignment: enc.assignment(),
+            tail_frame_buffer_bytes: enc.frame_buffer_bytes(),
+            reserved_bytes: u64::try_from(enc.frame_buffer_bytes())? + d.logical_batch_bytes,
+            data_bytes: u64::try_from(enc.frame_buffer_bytes())?,
+            batch_ticket_count: 1,
+        };
+        let res = coord
+            .try_reserve_frontier_with_validated_prefix(prefix, |_| Ok(()))?
+            .context("expected frontier reservation in WorkerLocal mode")?;
+
+        let before = coord.allocator_lock_acquisitions_for_test();
+        coord.publish_durable_frontier_with_validated_prefix(res, prefix)?;
+        let after = coord.allocator_lock_acquisitions_for_test();
+        assert_eq!(after - before, 1);
+
+        enc.disarm_after_durable();
+        assert!(coord.is_quiescent_for_demotion());
+        Ok(())
+    }
+
+    #[test]
+    fn publish_durable_frontier_legacy_acquires_allocator_once() -> Result<()> {
+        let coord = coordinator_with_limits(4, 1024 * 1024, MAX_WAL_FILE_SIZE)?;
+        let mut enc = admit(&batch(1), &coord)?.encode()?;
+        let d = enc.digest_ready()?;
+        coord.mark_digest_ready(d)?;
+        coord.mark_frames_ready(0)?;
+        coord.mark_data_complete(0)?;
+        let res = coord.reserve_frontier(1)?;
+
+        let before = coord.allocator_lock_acquisitions_for_test();
+        coord.publish_durable_frontier(res)?;
+        let after = coord.allocator_lock_acquisitions_for_test();
+        assert_eq!(after - before, 1);
+
+        enc.disarm_after_durable();
+        assert!(coord.is_quiescent_for_demotion());
+        Ok(())
+    }
+
+    #[test]
+    fn publish_durable_frontier_with_validated_prefix_mismatched_reservation_poisons_cleanly()
+    -> Result<()> {
+        let coord = coordinator_with_progress_ring(4, 0)?;
+        coord.set_worker_local_execution_mode()?;
+        let mut enc = admit(&batch(1), &coord)?.encode()?;
+        let d = enc.digest_ready()?;
+        coord.publish_digest_and_frames_ready_before_data(d, true)?;
+        let prefix_digest = super::super::digest::advance_prefix(
+            &coord.durable_prefix_digest(),
+            0,
+            d.logical_batch_bytes,
+            &d.batch_digest,
+        );
+        let prefix = super::super::worker_durability::ValidatedReadyPrefix {
+            segment_incarnation: coord.segment_incarnation(),
+            ticket_start: 0,
+            ticket_end: 1,
+            prefix_digest,
+            tail_assignment: enc.assignment(),
+            tail_frame_buffer_bytes: enc.frame_buffer_bytes(),
+            reserved_bytes: u64::try_from(enc.frame_buffer_bytes())? + d.logical_batch_bytes,
+            data_bytes: u64::try_from(enc.frame_buffer_bytes())?,
+            batch_ticket_count: 1,
+        };
+        let mut res = coord
+            .try_reserve_frontier_with_validated_prefix(prefix, |_| Ok(()))?
+            .context("expected frontier reservation in WorkerLocal mode")?;
+        res.frame_offset += FRAME_LEN_U64;
+
+        let err = coord
+            .publish_durable_frontier_with_validated_prefix(res, prefix)
+            .expect_err("mismatched reservation must fail and poison");
+        assert!(
+            err.to_string()
+                .contains("v8 durable FRONTIER differs from its active reservation"),
+            "unexpected error: {err}"
+        );
+        assert!(coord.is_poisoned());
+        enc.disarm_after_durable();
         Ok(())
     }
 }
