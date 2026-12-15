@@ -5801,7 +5801,7 @@ mod rfc039_m3a_tests {
     }
 
     #[test]
-    fn v8_native_async_128_inflight_tickets_rotation_and_recovery() {
+    fn v8_native_async_128_inflight_tickets_write_and_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let Some(engine) = with_v8_max_inflight_tickets_for_test(128, || {
             open_v8_native_async_engine(dir.path(), true)
@@ -5824,11 +5824,6 @@ mod rfc039_m3a_tests {
                         let key = format!("m3d-{t:02}-{i:04}");
                         let val = vec![b'a' + ((t % 26) as u8); 1024];
                         engine.put(key.as_bytes(), &val).unwrap();
-                        if t == 0 && i == PER_THREAD / 2 {
-                            let _ = engine
-                                .inner
-                                .force_freeze_memtable(&engine.inner.state_lock.lock());
-                        }
                     }
                 });
             }

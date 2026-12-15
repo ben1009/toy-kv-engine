@@ -1734,8 +1734,8 @@ struct WalPipelineRecord {
     v8_ticket_window_full_wait_count: u64,
     v8_ticket_window_full_wait_ns: u64,
     v8_inflight_tickets_max: u64,
-    v8_inflight_tickets_occupancy_sum: u64,
-    v8_inflight_tickets_occupancy_samples: u64,
+    v8_inflight_tickets_event_sampled_occupancy_sum: u64,
+    v8_inflight_tickets_event_sampled_occupancy_samples: u64,
     outstanding_write_sqes_max: u64,
     sync_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3811,8 +3811,10 @@ fn wal_pipeline_record(
         v8_ticket_window_full_wait_count: profile.wal_v8_ticket_window_full_wait_count,
         v8_ticket_window_full_wait_ns: profile.wal_v8_ticket_window_full_wait_ns,
         v8_inflight_tickets_max: profile.wal_v8_inflight_tickets_max,
-        v8_inflight_tickets_occupancy_sum: profile.wal_v8_inflight_tickets_occupancy_sum,
-        v8_inflight_tickets_occupancy_samples: profile.wal_v8_inflight_tickets_occupancy_samples,
+        v8_inflight_tickets_event_sampled_occupancy_sum: profile
+            .wal_v8_inflight_tickets_event_sampled_occupancy_sum,
+        v8_inflight_tickets_event_sampled_occupancy_samples: profile
+            .wal_v8_inflight_tickets_event_sampled_occupancy_samples,
         outstanding_write_sqes_max: profile.wal_outstanding_write_sqes_max,
         sync_count: profile.wal_sync_count,
         sync_groups_total: detailed.then_some(profile.wal_sync_groups_total),

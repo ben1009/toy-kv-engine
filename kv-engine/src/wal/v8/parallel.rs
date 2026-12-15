@@ -3567,10 +3567,10 @@ impl WalV8ParallelCoordinator {
                     .wal_v8_inflight_tickets_max
                     .fetch_max(current_u64, Ordering::Relaxed);
                 profile
-                    .wal_v8_inflight_tickets_occupancy_sum
+                    .wal_v8_inflight_tickets_event_sampled_occupancy_sum
                     .fetch_add(current_u64, Ordering::Relaxed);
                 profile
-                    .wal_v8_inflight_tickets_occupancy_samples
+                    .wal_v8_inflight_tickets_event_sampled_occupancy_samples
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -3800,10 +3800,10 @@ impl WalV8ParallelCoordinator {
                     .wal_v8_inflight_tickets_max
                     .fetch_max(current_u64, Ordering::Relaxed);
                 profile
-                    .wal_v8_inflight_tickets_occupancy_sum
+                    .wal_v8_inflight_tickets_event_sampled_occupancy_sum
                     .fetch_add(current_u64, Ordering::Relaxed);
                 profile
-                    .wal_v8_inflight_tickets_occupancy_samples
+                    .wal_v8_inflight_tickets_event_sampled_occupancy_samples
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -5278,10 +5278,10 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
                     .wal_v8_inflight_tickets_max
                     .fetch_max(current_u64, Ordering::Relaxed);
                 profile
-                    .wal_v8_inflight_tickets_occupancy_sum
+                    .wal_v8_inflight_tickets_event_sampled_occupancy_sum
                     .fetch_add(current_u64, Ordering::Relaxed);
                 profile
-                    .wal_v8_inflight_tickets_occupancy_samples
+                    .wal_v8_inflight_tickets_event_sampled_occupancy_samples
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
