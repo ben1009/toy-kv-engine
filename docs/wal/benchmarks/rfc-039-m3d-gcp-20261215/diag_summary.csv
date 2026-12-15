@@ -1,0 +1,10 @@
+run_id,workload,window,ops_per_sec,v8_inflight_tickets_max,event_sampled_occupancy_avg,v8_ticket_window_full_wait_requests,v8_ticket_window_full_wait_count,v8_ticket_window_full_wait_ms,inflight_groups_max,worker_fsync_sqe_count,worker_data_buffers_completed,bufs_per_fsync,group_size_1,group_size_2,group_size_3_4,group_size_5_8,group_size_9_16,group_size_17_plus
+diag_point64_w32_rep0,point64,32,58919.58,32,17.71,1886,1886,359.91,30,10460,100000,9.56,76873,5208,2440,738,0,0
+diag_point64_w64_rep0,point64,64,67025.77,64,23.54,0,0,0.00,38,9134,100000,10.95,76549,4926,2354,897,0,0
+diag_point64_w128_rep0,point64,128,67436.34,64,23.34,0,0,0.00,47,9165,100000,10.91,76182,5061,2313,931,0,0
+diag_async_c64_w32_rep0,async_c64,32,76160.56,32,22.45,4570,4570,554.27,29,7998,100000,12.50,80065,4425,1965,695,0,0
+diag_async_c64_w64_rep0,async_c64,64,88787.42,64,38.84,0,0,0.00,53,5147,100000,19.43,74315,4423,2205,1363,0,0
+diag_async_c64_w128_rep0,async_c64,128,93968.11,64,37.88,0,0,0.00,52,5335,100000,18.74,73457,4532,2240,1444,0,0
+diag_async_c128_w32_rep0,async_c128,32,67353.04,32,22.64,5100,5100,704.72,30,7816,100000,12.79,81862,4063,1706,657,0,0
+diag_async_c128_w64_rep0,async_c128,64,91214.10,64,38.18,1633,1633,296.07,58,5368,100000,18.63,73715,4419,2243,1428,0,0
+diag_async_c128_w128_rep0,async_c128,128,108470.22,128,58.74,0,0,0.00,104,4348,100000,23.00,68686,4401,2352,2050,0,0
