@@ -16493,6 +16493,11 @@ impl WalV8ParallelWriter {
         self.coordinator.reserved_credit_tickets()
     }
 
+    #[cfg(test)]
+    pub(crate) fn async_credit_waiters_len_for_test(&self) -> usize {
+        self.coordinator.async_credit_waiters_len_for_test()
+    }
+
     pub(crate) fn max_inflight_tickets(&self) -> usize {
         self.coordinator.max_inflight_tickets()
     }

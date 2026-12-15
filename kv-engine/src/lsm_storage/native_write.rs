@@ -132,6 +132,9 @@ impl LsmStorageInner {
                 },
                 None => None,
             };
+            #[cfg(test)]
+            self.pause_native_write(NativeWriteStage::PointCreditAcquired, 0)
+                .await;
 
             #[cfg(feature = "bench")]
             let started = std::time::Instant::now();
@@ -981,6 +984,7 @@ impl LsmStorageInner {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeWriteStage {
     BeforeWalAdmission,
+    PointCreditAcquired,
     BatchCreditAcquired,
     Admitted,
     Durable,
@@ -1028,7 +1032,7 @@ impl NativeWritePause {
 
 #[cfg(test)]
 impl LsmStorageInner {
-    async fn pause_native_write(&self, stage: NativeWriteStage, timestamp: u64) {
+    pub(crate) async fn pause_native_write(&self, stage: NativeWriteStage, timestamp: u64) {
         let pause = self.native_write_pause.lock().clone();
 
         if let Some(pause) = pause
@@ -3567,6 +3571,17 @@ mod tests {
             // 4. Release Batch A into the sole Blocking Pool slot: it must see rotation, drop old
             //    credit, return RetryCredit, and exit the Blocking Pool without waiting.
             pause.release.notify_one();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                until(|| {
+                    old_memtable.v8_parallel_reserved_credit_tickets() == Some(0)
+                        && new_memtable.v8_parallel_async_credit_waiters_len_for_test() == Some(1)
+                }),
+            )
+            .await
+            .expect(
+                "Batch A must drop old credit, return RetryCredit, and park on new_memtable async credit queue",
+            );
             let pool_probe =
                 tokio::time::timeout(Duration::from_secs(5), engine.inner.blocking.run(|| 42_u32))
                     .await
@@ -3585,6 +3600,408 @@ mod tests {
                 Some(b"det-rot-v".as_slice())
             );
             assert_eq!(new_memtable.v8_parallel_reserved_credit_tickets(), Some(0));
+            engine.close_async().await.unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_native_async_transaction_and_point_put_window_1_blocking_1_no_deadlock() {
+        use crate::{
+            tests::harness::is_io_uring_unavailable_error,
+            wal::v8::leader::{
+                with_v8_max_inflight_tickets_for_test, with_v8_native_async_for_test,
+            },
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let database = dir.path().join("db");
+            let repository = dir.path().join("repository");
+            let engine = with_v8_native_async_for_test(|| {
+                with_v8_max_inflight_tickets_for_test(1, || {
+                    let engine = match KvEngine::open_with_wal_io_mode(
+                        &database,
+                        options(),
+                        WalIoMode::Parallel,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                    engine.enable_pitr(crate::pitr::api::PitrOptions {
+                        repository,
+                        config: crate::pitr::api::PersistedPitrConfig {
+                            archive_interval: Duration::from_secs(60),
+                            max_segment_bytes: 16 * 1024 * 1024,
+                            max_unarchived_bytes: 64 * 1024 * 1024,
+                            max_source_spool_bytes: 128 * 1024 * 1024,
+                        },
+                        runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                    })?;
+                    Ok(Some(engine))
+                })
+            })
+            .unwrap();
+            let Some(engine) = engine else {
+                return;
+            };
+            assert_eq!(engine.v8_max_inflight_tickets(), Some(1));
+            engine.put(b"warm-txn-w1", b"1").unwrap();
+
+            let memtable = engine.inner.state.load().memtable.clone();
+            let pause = NativeWritePause::new(NativeWriteStage::PointCreditAcquired);
+            *engine.inner.native_write_pause.lock() = Some(Arc::clone(&pause));
+
+            let point_engine = Arc::clone(&engine);
+            let point_handle = tokio::spawn(async move {
+                point_engine.put_async(b"point-a", b"va").await.unwrap();
+            });
+            tokio::time::timeout(Duration::from_secs(5), pause.reached.notified())
+                .await
+                .unwrap();
+
+            let txn = engine.new_txn_async().unwrap();
+            txn.put(b"txn-b", b"vb").unwrap();
+            let commit_fut = txn.commit_async();
+            let txn_handle = tokio::spawn(async move { commit_fut.await.unwrap() });
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                until(|| memtable.v8_parallel_async_credit_waiters_len_for_test() == Some(1)),
+            )
+            .await
+            .expect("Transaction commit must park on async credit queue");
+
+            let pool_probe =
+                tokio::time::timeout(Duration::from_secs(5), engine.inner.blocking.run(|| 42_u32))
+                    .await
+                    .expect("Sole Blocking Pool slot must remain free while txn awaits credit");
+            assert_eq!(pool_probe, 42);
+
+            pause.release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                point_handle.await.unwrap();
+                txn_handle.await.unwrap();
+            })
+            .await
+            .expect("Point Put and Transaction commit must complete without deadlock");
+            drop(txn);
+
+            assert_eq!(
+                engine.get(b"point-a").unwrap().as_deref(),
+                Some(b"va".as_slice())
+            );
+            assert_eq!(
+                engine.get(b"txn-b").unwrap().as_deref(),
+                Some(b"vb".as_slice())
+            );
+            assert_eq!(memtable.v8_parallel_reserved_credit_tickets(), Some(0));
+
+            *engine.inner.native_write_pause.lock() = None;
+            let mut wave = Vec::with_capacity(16);
+            for i in 0..8usize {
+                let pe = Arc::clone(&engine);
+                wave.push(tokio::spawn(async move {
+                    pe.put_async(format!("wave-p-{i}").as_bytes(), b"pv")
+                        .await
+                        .unwrap();
+                }));
+                let te = Arc::clone(&engine);
+                wave.push(tokio::spawn(async move {
+                    let commit_fut = {
+                        let txn = te.new_txn_async().unwrap();
+                        txn.put(format!("wave-t-{i}").as_bytes(), b"tv").unwrap();
+                        txn.commit_async()
+                    };
+                    commit_fut.await.unwrap();
+                }));
+            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                for handle in wave {
+                    handle.await.unwrap();
+                }
+            })
+            .await
+            .expect(
+                "Concurrent Point Put + Transaction wave under window=1, blocking=1 must complete",
+            );
+
+            engine.close_async().await.unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_native_async_transaction_capacity_retry_reacquires_credit_asynchronously() {
+        use crate::{
+            tests::harness::is_io_uring_unavailable_error,
+            wal::v8::{
+                leader::{with_v8_max_inflight_tickets_for_test, with_v8_native_async_for_test},
+                prepare::PreparedWalV8Batch,
+            },
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let database = dir.path().join("db");
+            let repository = dir.path().join("repository");
+            let engine = with_v8_native_async_for_test(|| {
+                with_v8_max_inflight_tickets_for_test(1, || {
+                    let engine = match KvEngine::open_with_wal_io_mode(
+                        &database,
+                        options(),
+                        WalIoMode::Parallel,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                    engine.enable_pitr(crate::pitr::api::PitrOptions {
+                        repository,
+                        config: crate::pitr::api::PersistedPitrConfig {
+                            archive_interval: Duration::from_millis(20),
+                            max_segment_bytes: 256 * 1024,
+                            max_unarchived_bytes: 2 * 1024 * 1024,
+                            max_source_spool_bytes: 2 * 1024 * 1024,
+                        },
+                        runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                    })?;
+                    Ok(Some(engine))
+                })
+            })
+            .unwrap();
+            let Some(engine) = engine else {
+                return;
+            };
+            let seed_val = vec![b's'; 32 * 1024];
+            let prev_memtable = engine.inner.state.load().memtable.clone();
+            for entry_idx in 0..6usize {
+                engine
+                    .put(format!("seed-spool-0-{entry_idx}").as_bytes(), &seed_val)
+                    .unwrap();
+            }
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                until(|| !Arc::ptr_eq(&engine.inner.state.load().memtable, &prev_memtable)),
+            )
+            .await
+            .expect("PITR must rotate seed memtable");
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                until(|| {
+                    let guard = engine.pitr_manifest_state.lock();
+                    !guard.obligations.is_empty()
+                        && guard
+                            .obligations
+                            .values()
+                            .all(|o| o.state == crate::pitr::manifest::ObligationState::Reclaimable)
+                }),
+            )
+            .await
+            .expect("PITR must archive seed segment and mark it reclaimable");
+
+            let active_owner = engine
+                .inner
+                .state
+                .load()
+                .memtable
+                .wal_v8_reservation_owner()
+                .expect("active V8 PITR memtable has reservation owner");
+            let chunk_bytes = 32 * 1024_u64;
+            let chunk_frame_bytes =
+                crate::wal::v7::admission::WalV7ResourceCharge::for_batch(chunk_bytes)
+                    .unwrap()
+                    .logical_wal_bytes
+                    - crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64;
+            let mut spool_holds = Vec::new();
+            while let Ok(hold) = active_owner.reserve_batch(chunk_bytes, chunk_frame_bytes) {
+                spool_holds.push(hold);
+            }
+
+            let pause = NativeWritePause::new(NativeWriteStage::CapacityRetry);
+            *engine.inner.native_write_pause.lock() = Some(Arc::clone(&pause));
+
+            let txn = engine.new_txn_async().unwrap();
+            let txn_val = vec![b'x'; 32 * 1024];
+            for entry_idx in 0..2usize {
+                txn.put(format!("cap-txn-k-{entry_idx}").as_bytes(), &txn_val)
+                    .unwrap();
+            }
+            let commit_fut = txn.commit_async();
+            let txn_handle = tokio::spawn(async move { commit_fut.await.unwrap() });
+
+            tokio::time::timeout(Duration::from_secs(5), pause.reached.notified())
+                .await
+                .expect("Transaction must hit SourceSpoolLimit CapacityRetry and flush spool");
+
+            let retry_memtable = engine.inner.state.load().memtable.clone();
+
+            let point_bytes = PreparedWalV8Batch::<()>::point_put_reserved_bytes(4, 4).unwrap();
+            let retry_limit = retry_memtable.v8_max_inflight_tickets().unwrap();
+            let mut retry_memtable_credits = Vec::with_capacity(retry_limit);
+            for _ in 0..retry_limit {
+                let credit = retry_memtable
+                    .acquire_v8_async_resource_credit(point_bytes)
+                    .expect("retry_memtable supports V8 async credit")
+                    .await
+                    .unwrap();
+                retry_memtable_credits.push(credit);
+            }
+            assert_eq!(
+                retry_memtable.v8_parallel_remaining_inflight_tickets(),
+                Some(0)
+            );
+
+            pause.release.notify_one();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                until(|| retry_memtable.v8_parallel_async_credit_waiters_len_for_test() == Some(1)),
+            )
+            .await
+            .expect(
+                "Transaction must park on retry_memtable async credit queue after CapacityRetry",
+            );
+
+            let pool_probe =
+                tokio::time::timeout(Duration::from_secs(5), engine.inner.blocking.run(|| 42_u32))
+                    .await
+                    .expect("Sole Blocking Pool slot must remain free after CapacityRetry");
+            assert_eq!(pool_probe, 42);
+
+            drop(retry_memtable_credits);
+            tokio::time::timeout(Duration::from_secs(5), txn_handle)
+                .await
+                .expect("Transaction must complete after credit release")
+                .unwrap();
+
+            drop(spool_holds);
+            assert!(txn.read_guard.lock().is_none());
+            drop(txn);
+            assert_eq!(
+                engine.get(b"cap-txn-k-0").unwrap().as_deref(),
+                Some(txn_val.as_slice())
+            );
+            assert_eq!(
+                retry_memtable.v8_parallel_reserved_credit_tickets(),
+                Some(0)
+            );
+            engine.close_async().await.unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_native_async_transaction_cancellation_releases_credit_and_resets_claim() {
+        use crate::{
+            tests::harness::is_io_uring_unavailable_error,
+            wal::v8::{
+                leader::{with_v8_max_inflight_tickets_for_test, with_v8_native_async_for_test},
+                prepare::PreparedWalV8Batch,
+            },
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let database = dir.path().join("db");
+            let repository = dir.path().join("repository");
+            let engine = with_v8_native_async_for_test(|| {
+                with_v8_max_inflight_tickets_for_test(1, || {
+                    let engine = match KvEngine::open_with_wal_io_mode(
+                        &database,
+                        options(),
+                        WalIoMode::Parallel,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                    engine.enable_pitr(crate::pitr::api::PitrOptions {
+                        repository,
+                        config: crate::pitr::api::PersistedPitrConfig {
+                            archive_interval: Duration::from_secs(60),
+                            max_segment_bytes: 16 * 1024 * 1024,
+                            max_unarchived_bytes: 64 * 1024 * 1024,
+                            max_source_spool_bytes: 128 * 1024 * 1024,
+                        },
+                        runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                    })?;
+                    Ok(Some(engine))
+                })
+            })
+            .unwrap();
+            let Some(engine) = engine else {
+                return;
+            };
+            assert_eq!(engine.v8_max_inflight_tickets(), Some(1));
+            engine.put(b"warm-cancel-txn", b"1").unwrap();
+
+            let memtable = engine.inner.state.load().memtable.clone();
+            let hold_bytes = PreparedWalV8Batch::<()>::point_put_reserved_bytes(4, 4).unwrap();
+            let held_credit = memtable
+                .acquire_v8_async_resource_credit(hold_bytes)
+                .expect("memtable supports V8 async credit")
+                .await
+                .unwrap();
+            assert_eq!(memtable.v8_parallel_remaining_inflight_tickets(), Some(0));
+
+            let txn = engine.new_txn_async().unwrap();
+            txn.put(b"cancel-txn-k", b"cancel-txn-v").unwrap();
+            let commit_fut = txn.commit_async();
+            let commit_handle = tokio::spawn(commit_fut);
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                until(|| memtable.v8_parallel_async_credit_waiters_len_for_test() == Some(1)),
+            )
+            .await
+            .expect("Cancelled transaction must wait on async credit queue");
+            assert!(txn.committed.load(Ordering::SeqCst));
+            assert!(txn.read_guard.lock().is_some());
+
+            commit_handle.abort();
+            assert!(commit_handle.await.unwrap_err().is_cancelled());
+
+            assert_eq!(
+                memtable.v8_parallel_async_credit_waiters_len_for_test(),
+                Some(0)
+            );
+            assert!(!txn.committed.load(Ordering::SeqCst));
+            assert!(txn.read_guard.lock().is_some());
+            assert_eq!(engine.get(b"cancel-txn-k").unwrap(), None);
+
+            drop(held_credit);
+            txn.commit_async().await.unwrap();
+            assert!(txn.committed.load(Ordering::SeqCst));
+            assert!(txn.read_guard.lock().is_none());
+            assert_eq!(
+                engine.get(b"cancel-txn-k").unwrap().as_deref(),
+                Some(b"cancel-txn-v".as_slice())
+            );
+            assert_eq!(memtable.v8_parallel_reserved_credit_tickets(), Some(0));
+
+            let second_err = txn.commit_async().await.unwrap_err();
+            assert!(
+                second_err
+                    .to_string()
+                    .contains("transaction already committed"),
+                "unexpected error: {second_err:#}"
+            );
+            drop(txn);
             engine.close_async().await.unwrap();
         });
     }

@@ -668,6 +668,167 @@ impl Transaction {
                 .weak_engine
                 .get()
                 .and_then(std::sync::Weak::upgrade);
+            if !owned.inner.options.serializable && owned.inner.state.load().memtable.uses_v8_wal()
+            {
+                let Some((claim_guard, entries)) = owned.claim_and_collect_entries()? else {
+                    return Ok(());
+                };
+                let reserved_bytes =
+                    crate::wal::v8::prepare::PreparedWalV8Batch::<()>::batch_upper_bound_reserved_bytes(
+                        &entries,
+                    )?;
+                // Acquire initial V8 credit before entering the blocking pool or
+                // spawning the owned coordinator. Dropping this future on
+                // cancellation releases the credit/waiter and resets the claim
+                // via `claim_guard` while retaining `read_guard`.
+                let (initial_memtable, initial_credit) =
+                    acquire_v8_txn_credit(&owned.inner, reserved_bytes).await?;
+                claim_guard.disarm();
+                return tokio::spawn(async move {
+                    let _engine_owner = engine_owner;
+                    let allow_lifecycle_closing = owned.lifecycle_guard.lock().is_some();
+                    let mut initial = Some((initial_memtable, initial_credit));
+                    let mut retries = 0;
+                    loop {
+                        let (snapshot_memtable, credit) = match initial.take() {
+                            Some(pair) => pair,
+                            None => match acquire_v8_txn_credit(&owned.inner, reserved_bytes).await
+                            {
+                                Ok(pair) => pair,
+                                Err(error) => {
+                                    owned
+                                        .committed
+                                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                                    return Err(error);
+                                }
+                            },
+                        };
+                        if !snapshot_memtable.uses_v8_wal() {
+                            let mut already_claimed = true;
+                            loop {
+                                let attempt = owned.clone_for_async_commit();
+                                let attempt_result = blocking
+                                    .run(move || {
+                                        attempt.commit_with_native_preparation_mode(
+                                            &mut None,
+                                            true,
+                                            already_claimed,
+                                        )
+                                    })
+                                    .await;
+                                match attempt_result {
+                                    Ok(MvccWriteBatchOutcome::Complete) => return Ok(()),
+                                    Ok(MvccWriteBatchOutcome::SourceSpoolWait {
+                                        generation,
+                                        error,
+                                    }) => {
+                                        already_claimed = true;
+                                        if let Err(wait_error) = wait_for_v7_source_spool_capacity(
+                                            Arc::clone(&owned.inner),
+                                            blocking.clone(),
+                                            generation,
+                                            allow_lifecycle_closing,
+                                            error,
+                                        )
+                                        .await
+                                        {
+                                            owned
+                                                .committed
+                                                .store(false, std::sync::atomic::Ordering::SeqCst);
+                                            return Err(wait_error);
+                                        }
+                                    }
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                        }
+
+                        let inner = Arc::clone(&owned.inner);
+                        let batch_entries = entries.clone();
+                        let attempt = blocking
+                            .run(move || {
+                                inner.mvcc_write_batch_single_attempt_with_v8_credit(
+                                    &batch_entries,
+                                    &snapshot_memtable,
+                                    credit,
+                                )
+                            })
+                            .await;
+                        match attempt {
+                            crate::lsm_storage::native_write::NativeV8BatchAttempt::Complete => {
+                                owned.read_guard.lock().take();
+                                return Ok(());
+                            }
+                            crate::lsm_storage::native_write::NativeV8BatchAttempt::ExclusivePending => {
+                                let lease = owned.inner.active_memtable_lock.read_async().await;
+                                drop(lease);
+                                continue;
+                            }
+                            crate::lsm_storage::native_write::NativeV8BatchAttempt::RetryCredit => {
+                                continue;
+                            }
+                            crate::lsm_storage::native_write::NativeV8BatchAttempt::CapacityRetry(
+                                error,
+                                err_memtable,
+                            ) => {
+                                let inner = Arc::clone(&owned.inner);
+                                let retry_result = blocking
+                                    .run_result_with_reserved_capacity(move || {
+                                        if crate::wal::Wal::is_retryable_full_error(&error)
+                                            || crate::wal::Wal::is_v7_capacity_retry_error(&error)
+                                        {
+                                            #[cfg(all(test, feature = "chaos-testing"))]
+                                            crate::chaos::failpoint::before_parallel_wal_transaction_rotation();
+                                        }
+                                        if allow_lifecycle_closing {
+                                            inner.retry_after_capacity_error_admitted(
+                                                error,
+                                                &err_memtable,
+                                                &mut retries,
+                                            )?;
+                                        } else {
+                                            inner.retry_after_capacity_error(
+                                                error,
+                                                &err_memtable,
+                                                &mut retries,
+                                            )?;
+                                        }
+                                        Ok::<_, anyhow::Error>(retries)
+                                    })
+                                    .await;
+                                match retry_result {
+                                    Ok(updated_retries) => {
+                                        retries = updated_retries;
+                                        #[cfg(test)]
+                                        owned
+                                            .inner
+                                            .pause_native_write(
+                                                crate::lsm_storage::native_write::NativeWriteStage::CapacityRetry,
+                                                0,
+                                            )
+                                            .await;
+                                        continue;
+                                    }
+                                    Err(rotation_error) => {
+                                        owned
+                                            .committed
+                                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                                        return Err(rotation_error);
+                                    }
+                                }
+                            }
+                            crate::lsm_storage::native_write::NativeV8BatchAttempt::FatalErr(error) => {
+                                owned
+                                    .committed
+                                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                                return Err(error);
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("transaction commit coordinator panicked");
+            }
             // Preserve the existing pre-dispatch admission point. Once the
             // coordinator is spawned, it owns the transaction across quota
             // waits and retries even if the caller drops its JoinHandle.
@@ -720,6 +881,44 @@ impl Transaction {
         }
     }
 
+    fn claim_and_collect_entries(&self) -> Result<Option<ClaimedTransactionBatch>> {
+        let _operation = self.operation_lock.lock();
+        if self
+            .committed
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            anyhow::bail!("transaction already committed");
+        }
+        let guard = TransactionClaimGuard::new(Arc::clone(&self.committed));
+        let entries: Vec<(Bytes, Bytes, crate::mvcc::BatchEntryKind)> = self
+            .local_storage
+            .iter()
+            .map(|e| {
+                let val = e.value();
+                let kind = if crate::vlog::KvKind::is_tombstone_value(val) {
+                    crate::mvcc::BatchEntryKind::Delete
+                } else {
+                    crate::mvcc::BatchEntryKind::PutRaw
+                };
+
+                (e.key().clone(), val.clone(), kind)
+            })
+            .collect();
+        if entries.is_empty() {
+            self.read_guard.lock().take();
+            guard.disarm();
+            return Ok(None);
+        }
+
+        Ok(Some((guard, entries)))
+    }
+
     fn clone_for_async_commit(&self) -> Self {
         Self {
             read_ts: self.read_ts,
@@ -733,6 +932,69 @@ impl Transaction {
             lifecycle_guard: Arc::clone(&self.lifecycle_guard),
             blocking: self.blocking.clone(),
             _not_sync: std::marker::PhantomData,
+        }
+    }
+}
+
+type ClaimedTransactionBatch = (
+    TransactionClaimGuard,
+    Vec<(Bytes, Bytes, crate::mvcc::BatchEntryKind)>,
+);
+
+struct TransactionClaimGuard {
+    committed: Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
+}
+
+impl TransactionClaimGuard {
+    fn new(committed: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            committed,
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TransactionClaimGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.committed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+async fn acquire_v8_txn_credit(
+    inner: &LsmStorageInner,
+    reserved_bytes: u64,
+) -> Result<(
+    Arc<crate::mem_table::MemTable>,
+    Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+)> {
+    loop {
+        let snapshot_memtable = inner.state.load().memtable.clone();
+        if !snapshot_memtable.uses_v8_wal() {
+            return Ok((snapshot_memtable, None));
+        }
+        match snapshot_memtable.acquire_v8_async_resource_credit(reserved_bytes) {
+            Some(credit_future) => match credit_future.await {
+                Ok(credit) => return Ok((snapshot_memtable, Some(credit))),
+                Err(error)
+                    if error
+                        .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>()
+                        .is_some() =>
+                {
+                    let lease = inner.active_memtable_lock.read_async().await;
+                    drop(lease);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
+            None => return Ok((snapshot_memtable, None)),
         }
     }
 }

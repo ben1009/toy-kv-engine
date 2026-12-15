@@ -6119,6 +6119,13 @@ impl MemTable {
             .and_then(|wal| wal.v8_parallel_reserved_credit_tickets())
     }
 
+    #[cfg(test)]
+    pub(crate) fn v8_parallel_async_credit_waiters_len_for_test(&self) -> Option<usize> {
+        self.wal
+            .as_ref()
+            .and_then(|wal| wal.v8_parallel_async_credit_waiters_len_for_test())
+    }
+
     pub(crate) fn acquire_v8_resource_credit_blocking(
         &self,
         reserved_bytes: u64,

@@ -20,7 +20,7 @@ use sha2::Digest;
 
 mod async_close;
 pub use async_close::{AsyncCloseError, AsyncCloseErrorKind};
-mod native_write;
+pub(crate) mod native_write;
 mod write_gate;
 
 use write_gate::{ActiveMemtableGate, ActiveMemtableWriteGuard};
@@ -17538,7 +17538,7 @@ impl LsmStorageInner {
             .into_result()
     }
 
-    fn mvcc_write_batch_single_attempt_with_v8_credit(
+    pub(crate) fn mvcc_write_batch_single_attempt_with_v8_credit(
         &self,
         entries: &[(bytes::Bytes, bytes::Bytes, crate::mvcc::BatchEntryKind)],
         snapshot_memtable: &Arc<crate::mem_table::MemTable>,

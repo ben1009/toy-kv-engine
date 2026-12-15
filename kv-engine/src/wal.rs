@@ -3532,6 +3532,13 @@ impl Wal {
     }
 
     #[cfg(test)]
+    pub(crate) fn v8_parallel_async_credit_waiters_len_for_test(&self) -> Option<usize> {
+        self.v8_parallel
+            .as_ref()
+            .map(|writer| writer.async_credit_waiters_len_for_test())
+    }
+
+    #[cfg(test)]
     pub(crate) fn v8_effective_config_for_test(&self) -> Option<v8::leader::WalV8EffectiveConfig> {
         self.v8_parallel
             .as_ref()

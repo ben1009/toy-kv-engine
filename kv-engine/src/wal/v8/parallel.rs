@@ -1620,6 +1620,11 @@ impl WalV8ParallelCoordinator {
             .load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn async_credit_waiters_len_for_test(&self) -> usize {
+        self.inner.state.lock().protocol.async_credit_waiters.len()
+    }
+
     pub(crate) fn has_outstanding_batch_tickets_atomic(&self) -> bool {
         self.inner
             .outstanding_batch_tickets_atomic
