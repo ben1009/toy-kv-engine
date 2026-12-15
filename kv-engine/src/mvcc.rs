@@ -5799,4 +5799,63 @@ mod rfc039_m3a_tests {
         assert!(reopened.get(b"iso-w-1").unwrap().is_none());
         assert_eq!(reopened.get(b"iso-w-2").unwrap().unwrap().as_ref(), b"v-w");
     }
+
+    #[test]
+    fn rfc039_m3d_native_async_128_inflight_tickets_rotation_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(engine) = with_v8_max_inflight_tickets_for_test(128, || {
+            open_v8_native_async_engine(dir.path(), true)
+        }) else {
+            return;
+        };
+
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 40;
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let engine = Arc::clone(&engine);
+                let barrier = Arc::clone(&barrier);
+                s.spawn(move || {
+                    barrier.wait();
+                    for i in 0..PER_THREAD {
+                        let key = format!("m3d-{t:02}-{i:04}");
+                        let val = vec![b'a' + (t as u8); 1024];
+                        engine.put(key.as_bytes(), &val).unwrap();
+                        if t == 0 && i == PER_THREAD / 2 {
+                            let _ = engine
+                                .inner
+                                .force_freeze_memtable(&engine.inner.state_lock.lock());
+                        }
+                    }
+                });
+            }
+        });
+
+        #[cfg(feature = "bench")]
+        {
+            let diag = engine
+                .benchmark_wal_io_diagnostics()
+                .expect("v8 diagnostics available");
+            assert_eq!(diag.max_inflight_tickets, 128);
+            assert!(diag.max_inflight_tickets_observed > 0);
+        }
+
+        engine.close().unwrap();
+        let Some(reopened) = with_v8_max_inflight_tickets_for_test(128, || {
+            open_v8_native_async_engine(dir.path(), false)
+        }) else {
+            return;
+        };
+        for t in 0..THREADS {
+            let expected = vec![b'a' + (t as u8); 1024];
+            for i in 0..PER_THREAD {
+                let key = format!("m3d-{t:02}-{i:04}");
+                assert_eq!(
+                    reopened.get(key.as_bytes()).unwrap().unwrap().as_ref(),
+                    expected.as_slice()
+                );
+            }
+        }
+    }
 }

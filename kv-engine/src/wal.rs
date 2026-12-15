@@ -279,6 +279,10 @@ pub struct WalIoDiagnostics {
     /// Sum of sampled thread CPU time around admission-time promotion.
     pub point_resource_preclaim_promotion_cpu_ns: u64,
     pub point_resource_preclaim_promotion_cpu_samples: u64,
+    pub max_inflight_tickets: usize,
+    pub ticket_window_full_wait_count: u64,
+    pub ticket_window_full_wait_ns: u64,
+    pub max_inflight_tickets_observed: usize,
     pub progress_diagnostics: Option<WalV8ProgressDiagnostics>,
 }
 

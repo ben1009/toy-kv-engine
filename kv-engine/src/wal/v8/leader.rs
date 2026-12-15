@@ -68,6 +68,8 @@ use super::parallel::{
     WalV8DurabilityPublishMetrics, WalV8ProgressAdvanceTiming, WalV8TicketProgress,
 };
 
+#[cfg(test)]
+use super::parallel::MAX_PARALLEL_INFLIGHT_TICKETS;
 use super::{
     WAL_V8_HEADER_LEN,
     codec::{
@@ -77,7 +79,7 @@ use super::{
     digest,
     install::WalV8InstalledRecovery,
     parallel::{
-        MAX_PARALLEL_INFLIGHT_TICKETS, WalV8CompletedGroupEvent, WalV8DurabilityDriver,
+        DEFAULT_PARALLEL_INFLIGHT_TICKETS, WalV8CompletedGroupEvent, WalV8DurabilityDriver,
         WalV8FrontierReadySnapshot, WalV8FrontierReservation, WalV8ParallelAdmissionGuard,
         WalV8ParallelConfig, WalV8ParallelCoordinator, WalV8PreparationReservation,
         WalV8ProgressMode, WalV8ProgressTokenWait, WalV8ReadyPrefix,
@@ -1326,6 +1328,35 @@ fn solo_serial_point_from_environment() -> Result<bool> {
 const DEFAULT_WORKER_COORDINATOR_RETRY_US: u64 = 200;
 const NATIVE_ASYNC_COORDINATOR_RETRY_US: u64 = 5;
 const WAL_V8_DURABILITY_MODE_ENV: &str = "TOYKV_WAL_V8_DURABILITY_MODE";
+const WAL_V8_MAX_INFLIGHT_TICKETS_ENV: &str = "TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS";
+
+fn parse_v8_max_inflight_tickets(value: Option<&std::ffi::OsStr>) -> Result<usize> {
+    let Some(raw) = value else {
+        return Ok(DEFAULT_PARALLEL_INFLIGHT_TICKETS);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("{WAL_V8_MAX_INFLIGHT_TICKETS_ENV} must be valid UTF-8"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_PARALLEL_INFLIGHT_TICKETS);
+    }
+    match trimmed.parse::<usize>() {
+        Ok(32) => Ok(32),
+        Ok(64) => Ok(64),
+        Ok(128) => Ok(128),
+        Ok(other) => anyhow::bail!(
+            "unsupported {WAL_V8_MAX_INFLIGHT_TICKETS_ENV}={other}; expected 32, 64, or 128"
+        ),
+        Err(err) => anyhow::bail!(
+            "invalid {WAL_V8_MAX_INFLIGHT_TICKETS_ENV}={text:?}; expected 32, 64, or 128: {err}"
+        ),
+    }
+}
+
+fn v8_max_inflight_tickets_from_env() -> Result<usize> {
+    parse_v8_max_inflight_tickets(std::env::var_os(WAL_V8_MAX_INFLIGHT_TICKETS_ENV).as_deref())
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum WalV8DurabilityMode {
@@ -8381,92 +8412,60 @@ impl WalV8ParallelIo {
                     let buffer_pool = Arc::new(ArrayQueue::<WalV8DataBuffer>::new(1));
                     let direct_completion_handle = coordinator.worker_completion_handle();
                     let embedded_durability = worker_durability_factory.is_some();
-                    let (mut worker, direct_completions) =
-                        if let Some(factory) = worker_durability_factory {
-                            let offsets = Arc::clone(&pending_frontier_offsets);
-                            let ready_cv = Arc::clone(&frames_ready);
-                            #[cfg(test)]
-                            let worker = if let Some(group_limit) = worker_group_limit {
-                                IoWorker::spawn_embedded_durability_with_group_limit(
-                                    worker_file,
-                                    buffer_pool,
-                                    None,
-                                    submit_any_ready_ticket,
-                                    direct_completion_handle,
-                                    move |progress| factory(progress, offsets, ready_cv),
-                                    group_limit,
-                                )?
-                            } else {
-                                IoWorker::spawn_embedded_durability(
-                                    worker_file,
-                                    buffer_pool,
-                                    None,
-                                    submit_any_ready_ticket,
-                                    direct_completion_handle,
-                                    move |progress| factory(progress, offsets, ready_cv),
-                                )?
-                            };
-                            #[cfg(not(test))]
-                            let worker = IoWorker::spawn_embedded_durability(
-                                worker_file,
-                                buffer_pool,
-                                None,
-                                submit_any_ready_ticket,
-                                direct_completion_handle,
-                                move |progress| factory(progress, offsets, ready_cv),
-                            )?;
-                            coordinator.set_embedded_worker_wake(worker.wake_handle());
-                            if let Some(preallocator) = extent_preallocator.as_ref() {
-                                preallocator.set_embedded_worker_wake(worker.wake_handle());
-                            }
-                            (worker, None)
-                        } else if direct_completion_enabled {
-                            // Each queued group covers at least one distinct admitted ticket.
-                            // A ticket stays in flight until durability, which requires consuming
-                            // its DATA completion. Thus a drain cannot enqueue more groups than
-                            // this ticket-sized queue can hold, even before notifying the consumer.
-                            let capacity = coordinator.completion_queue_capacity();
-                            ensure!(capacity > 0, "v8 direct completion queue capacity is empty");
-                            let (sender, receiver) = crossbeam_channel::bounded(capacity);
-                            #[cfg(test)]
-                            let worker = if let Some(group_limit) = worker_group_limit {
-                                IoWorker::spawn_cursor_direct_completions_with_group_limit(
-                                    worker_file,
-                                    buffer_pool,
-                                    None,
-                                    submit_any_ready_ticket,
-                                    sender,
-                                    direct_completion_handle,
-                                    group_limit,
-                                )?
-                            } else {
-                                IoWorker::spawn_cursor_direct_completions(
-                                    worker_file,
-                                    buffer_pool,
-                                    None,
-                                    submit_any_ready_ticket,
-                                    sender,
-                                    direct_completion_handle,
-                                )?
-                            };
-                            #[cfg(not(test))]
-                            let worker = IoWorker::spawn_cursor_direct_completions(
-                                worker_file,
-                                buffer_pool,
-                                None,
-                                submit_any_ready_ticket,
-                                sender,
-                                direct_completion_handle,
-                            )?;
-                            (worker, Some(receiver))
+                    let coordinator_ticket_limit = coordinator.max_inflight_tickets();
+                    let (mut worker, direct_completions) = if let Some(factory) =
+                        worker_durability_factory
+                    {
+                        let offsets = Arc::clone(&pending_frontier_offsets);
+                        let ready_cv = Arc::clone(&frames_ready);
+                        #[cfg(test)]
+                        let group_limit = worker_group_limit.unwrap_or(coordinator_ticket_limit);
+                        #[cfg(not(test))]
+                        let group_limit = coordinator_ticket_limit;
+                        let worker = IoWorker::spawn_embedded_durability_with_group_limit(
+                            worker_file,
+                            buffer_pool,
+                            None,
+                            submit_any_ready_ticket,
+                            direct_completion_handle,
+                            move |progress| factory(progress, offsets, ready_cv),
+                            group_limit,
+                        )?;
+                        coordinator.set_embedded_worker_wake(worker.wake_handle());
+                        if let Some(preallocator) = extent_preallocator.as_ref() {
+                            preallocator.set_embedded_worker_wake(worker.wake_handle());
+                        }
+                        (worker, None)
+                    } else if direct_completion_enabled {
+                        // Each queued group covers at least one distinct admitted ticket.
+                        // A ticket stays in flight until durability, which requires consuming
+                        // its DATA completion. Thus a drain cannot enqueue more groups than
+                        // this ticket-sized queue can hold, even before notifying the consumer.
+                        let capacity = coordinator.completion_queue_capacity();
+                        ensure!(capacity > 0, "v8 direct completion queue capacity is empty");
+                        let (sender, receiver) = crossbeam_channel::bounded(capacity);
+                        #[cfg(test)]
+                        let group_limit = worker_group_limit.unwrap_or(coordinator_ticket_limit);
+                        #[cfg(not(test))]
+                        let group_limit = coordinator_ticket_limit;
+                        let worker = IoWorker::spawn_cursor_direct_completions_with_group_limit(
+                            worker_file,
+                            buffer_pool,
+                            None,
+                            submit_any_ready_ticket,
+                            sender,
+                            direct_completion_handle,
+                            group_limit,
+                        )?;
+                        (worker, Some(receiver))
+                    } else {
+                        let worker = if submit_any_ready_ticket {
+                            IoWorker::spawn_out_of_order(worker_file, buffer_pool, None)?
                         } else {
-                            let worker = if submit_any_ready_ticket {
-                                IoWorker::spawn_out_of_order(worker_file, buffer_pool, None)?
-                            } else {
-                                IoWorker::spawn(worker_file, buffer_pool, None)?
-                            };
-                            (worker, None)
+                            IoWorker::spawn(worker_file, buffer_pool, None)?
                         };
+                        (worker, None)
+                    };
                     let client = worker.client();
                     let progress = worker.sync_progress();
                     progress.initialize_frontiers(first_ticket);
@@ -15013,12 +15012,13 @@ impl WalV8LeaderWriter {
                 && installed.next_ticket == installed.active_boundary.ticket_end,
             "installed v8 FRONTIER does not match its logical recovery boundary"
         );
+        let env_max_inflight_tickets = v8_max_inflight_tickets_from_env()?;
         #[cfg(test)]
         let max_inflight_tickets = V8_MAX_INFLIGHT_TICKETS_TEST_OVERRIDE
             .with(std::cell::Cell::get)
-            .unwrap_or(MAX_PARALLEL_INFLIGHT_TICKETS);
+            .unwrap_or(env_max_inflight_tickets);
         #[cfg(not(test))]
-        let max_inflight_tickets = MAX_PARALLEL_INFLIGHT_TICKETS;
+        let max_inflight_tickets = env_max_inflight_tickets;
         let coordinator = WalV8ParallelCoordinator::new(
             header,
             WalV8ParallelConfig {
@@ -15122,6 +15122,10 @@ impl WalV8LeaderWriter {
             point_resource_preclaim_cpu_samples: 0,
             point_resource_preclaim_promotion_cpu_ns: 0,
             point_resource_preclaim_promotion_cpu_samples: 0,
+            max_inflight_tickets,
+            ticket_window_full_wait_count: 0,
+            ticket_window_full_wait_ns: 0,
+            max_inflight_tickets_observed: 0,
             progress_diagnostics: None,
         };
 
@@ -16554,6 +16558,12 @@ impl WalV8ParallelWriter {
             .map(|slot| Arc::new(*slot.lock()));
         diagnostics.progress_ring_enabled = self.coordinator.progress_ring_enabled();
         diagnostics.progress_cursor_enabled = self.coordinator.progress_cursor_enabled();
+        let (full_wait_count, full_wait_ns, max_inflight_observed) =
+            self.coordinator.ticket_window_diagnostics();
+        diagnostics.max_inflight_tickets = self.coordinator.max_inflight_tickets();
+        diagnostics.ticket_window_full_wait_count = full_wait_count;
+        diagnostics.ticket_window_full_wait_ns = full_wait_ns;
+        diagnostics.max_inflight_tickets_observed = max_inflight_observed;
         diagnostics.coalesce_ready_target = self.io.coalesce_ready_target.target_count();
         diagnostics.coalesce_ready_target_hits =
             self.io.coalesce_ready_target_hits.load(Ordering::Relaxed);
@@ -44603,5 +44613,35 @@ mod tests {
             expected_total as usize
         );
         Ok(())
+    }
+
+    #[test]
+    fn rfc039_m3d_parse_max_inflight_tickets_accepts_32_64_128_and_rejects_invalid() {
+        use std::ffi::OsStr;
+
+        assert_eq!(parse_v8_max_inflight_tickets(None).unwrap(), 32);
+        assert_eq!(
+            parse_v8_max_inflight_tickets(Some(OsStr::new(""))).unwrap(),
+            32
+        );
+        assert_eq!(
+            parse_v8_max_inflight_tickets(Some(OsStr::new("32"))).unwrap(),
+            32
+        );
+        assert_eq!(
+            parse_v8_max_inflight_tickets(Some(OsStr::new(" 64 "))).unwrap(),
+            64
+        );
+        assert_eq!(
+            parse_v8_max_inflight_tickets(Some(OsStr::new("128"))).unwrap(),
+            128
+        );
+
+        for invalid in ["0", "16", "48", "256", "abc"] {
+            assert!(
+                parse_v8_max_inflight_tickets(Some(OsStr::new(invalid))).is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
     }
 }

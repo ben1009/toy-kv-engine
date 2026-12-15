@@ -3139,6 +3139,10 @@ struct WalIoDiagnosticsRecord {
     point_resource_preclaim_cpu_samples: u64,
     point_resource_preclaim_promotion_cpu_ns: u64,
     point_resource_preclaim_promotion_cpu_samples: u64,
+    max_inflight_tickets: usize,
+    ticket_window_full_wait_count: u64,
+    ticket_window_full_wait_ns: u64,
+    max_inflight_tickets_observed: usize,
     #[cfg(feature = "bench")]
     #[serde(skip_serializing_if = "Option::is_none")]
     progress_diagnostics: Option<kv_engine::wal::WalV8ProgressDiagnostics>,
@@ -3361,6 +3365,10 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
                 .point_resource_preclaim_promotion_cpu_ns,
             point_resource_preclaim_promotion_cpu_samples: diagnostics
                 .point_resource_preclaim_promotion_cpu_samples,
+            max_inflight_tickets: diagnostics.max_inflight_tickets,
+            ticket_window_full_wait_count: diagnostics.ticket_window_full_wait_count,
+            ticket_window_full_wait_ns: diagnostics.ticket_window_full_wait_ns,
+            max_inflight_tickets_observed: diagnostics.max_inflight_tickets_observed,
             progress_diagnostics: diagnostics.progress_diagnostics,
         }
     }
@@ -3405,6 +3413,7 @@ impl WalIoDiagnosticsRecord {
             && self.dedicated_durability_diagnostics_enabled
                 == other.dedicated_durability_diagnostics_enabled
             && self.point_resource_retirement_mode == other.point_resource_retirement_mode
+            && self.max_inflight_tickets == other.max_inflight_tickets
             && self.point_resource_preclaim_enabled == other.point_resource_preclaim_enabled
             && self.point_resource_preclaim_sum_cache_enabled
                 == other.point_resource_preclaim_sum_cache_enabled
@@ -15454,6 +15463,10 @@ mod tests {
                         point_resource_preclaim_cpu_samples: 0,
                         point_resource_preclaim_promotion_cpu_ns: 0,
                         point_resource_preclaim_promotion_cpu_samples: 0,
+                        max_inflight_tickets: 32,
+                        ticket_window_full_wait_count: 0,
+                        ticket_window_full_wait_ns: 0,
+                        max_inflight_tickets_observed: 0,
                         #[cfg(feature = "bench")]
                         progress_diagnostics: None,
                     }),
@@ -15550,6 +15563,10 @@ mod tests {
                         point_resource_preclaim_cpu_samples: 0,
                         point_resource_preclaim_promotion_cpu_ns: 0,
                         point_resource_preclaim_promotion_cpu_samples: 0,
+                        max_inflight_tickets: 32,
+                        ticket_window_full_wait_count: 0,
+                        ticket_window_full_wait_ns: 0,
+                        max_inflight_tickets_observed: 0,
                         #[cfg(feature = "bench")]
                         progress_diagnostics: None,
                     }),

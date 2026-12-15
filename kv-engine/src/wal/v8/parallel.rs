@@ -48,8 +48,10 @@ use super::{
 
 const DATA_START: u64 = (WAL_V8_HEADER_LEN + WAL_V8_FRAME_LEN) as u64;
 const FRAME_LEN_U64: u64 = WAL_V8_FRAME_LEN as u64;
-/// Bound both admission and the allocation-free cursor retirement snapshot.
-pub(crate) const MAX_PARALLEL_INFLIGHT_TICKETS: usize = 32;
+/// Default and upper-bound limits for concurrent unresolved v8 tickets and
+/// the allocation-free cursor retirement scratch buffer.
+pub(crate) const DEFAULT_PARALLEL_INFLIGHT_TICKETS: usize = 32;
+pub(crate) const MAX_PARALLEL_INFLIGHT_TICKETS: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WalV8ProgressTokenWait {
@@ -471,6 +473,12 @@ struct CoordinatorInner {
     progress_token_attempts: AtomicU64,
     #[cfg(feature = "bench")]
     progress_token_accepts: AtomicU64,
+    #[cfg(feature = "bench")]
+    ticket_window_full_wait_count: AtomicU64,
+    #[cfg(feature = "bench")]
+    ticket_window_full_wait_ns: AtomicU64,
+    #[cfg(feature = "bench")]
+    max_inflight_tickets_observed: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     driver_drop_hook_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -490,6 +498,9 @@ pub(crate) struct TicketCellIdentity {
 struct TicketProgressRing {
     segment_incarnation: [u8; 16],
     cells: Box<[TicketProgressCell]>,
+    /// Preallocated scratch snapshot used by `retire_prefix` to roll back
+    /// partial retirements without allocating or putting a large array on stack.
+    retirement_scratch: Mutex<Box<[TicketProgressPayload]>>,
     /// Set only by the Coordinator's terminal poison transition.
     poisoned: AtomicBool,
 }
@@ -548,6 +559,9 @@ impl TicketProgressRing {
         Ok(Self {
             segment_incarnation,
             cells: cells.into_boxed_slice(),
+            retirement_scratch: Mutex::new(
+                vec![TicketProgressPayload::default(); capacity].into_boxed_slice(),
+            ),
             poisoned: AtomicBool::new(false),
         })
     }
@@ -760,12 +774,11 @@ impl TicketProgressRing {
         // The Coordinator lock excludes admission and reuse. Once a cell
         // validates here, producers can only repeat the accepted digest or
         // frame event. Neither operation can change the payload. Keep a
-        // bounded stack snapshot so the successful path validates and clears
+        // preallocated scratch snapshot so the successful path validates and clears
         // each cell while holding its mutex once. If a later cell is invalid,
         // restore the already-cleared prefix before returning the error,
         // preserving all-or-nothing retirement.
-        let mut retired_payloads =
-            [TicketProgressPayload::default(); MAX_PARALLEL_INFLIGHT_TICKETS];
+        let mut retired_payloads = self.retirement_scratch.lock();
         let capacity = u64::try_from(self.cells.len())?;
         let start = usize::try_from(ticket_start % capacity)?;
         let (before, after) = self.cells.split_at(start);
@@ -1470,6 +1483,21 @@ impl WalV8ParallelCoordinator {
         self.inner.max_inflight_tickets
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) fn ticket_window_diagnostics(&self) -> (u64, u64, usize) {
+        (
+            self.inner
+                .ticket_window_full_wait_count
+                .load(Ordering::Relaxed),
+            self.inner
+                .ticket_window_full_wait_ns
+                .load(Ordering::Relaxed),
+            self.inner
+                .max_inflight_tickets_observed
+                .load(Ordering::Relaxed),
+        )
+    }
+
     pub(crate) fn remaining_inflight_tickets(&self) -> usize {
         self.inner
             .max_inflight_tickets
@@ -1923,6 +1951,12 @@ impl WalV8ParallelCoordinator {
                 progress_token_attempts: AtomicU64::new(0),
                 #[cfg(feature = "bench")]
                 progress_token_accepts: AtomicU64::new(0),
+                #[cfg(feature = "bench")]
+                ticket_window_full_wait_count: AtomicU64::new(0),
+                #[cfg(feature = "bench")]
+                ticket_window_full_wait_ns: AtomicU64::new(0),
+                #[cfg(feature = "bench")]
+                max_inflight_tickets_observed: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 driver_drop_hook_for_test: Mutex::new(None),
                 #[cfg(test)]
@@ -3514,6 +3548,12 @@ impl WalV8ParallelCoordinator {
         self.inner
             .inflight_tickets
             .store(state.tickets.len(), Ordering::Release);
+        #[cfg(feature = "bench")]
+        {
+            self.inner
+                .max_inflight_tickets_observed
+                .fetch_max(state.tickets.len(), Ordering::Relaxed);
+        }
         state.outstanding_batch_tickets -= prefix.batch_ticket_count;
         self.inner
             .outstanding_batch_tickets_atomic
@@ -3728,6 +3768,12 @@ impl WalV8ParallelCoordinator {
         self.inner
             .inflight_tickets
             .store(state.tickets.len(), Ordering::Release);
+        #[cfg(feature = "bench")]
+        {
+            self.inner
+                .max_inflight_tickets_observed
+                .fetch_max(state.tickets.len(), Ordering::Relaxed);
+        }
         debug_assert_eq!(
             state.outstanding_batch_tickets,
             state
@@ -4984,6 +5030,8 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             // Ticket capacity is a backpressure boundary, not a failed write.
             // The durability worker frees slots and signals this condition
             // after publishing a successful FRONTIER.
+            #[cfg(feature = "bench")]
+            let full_wait_started = Instant::now();
             #[cfg(test)]
             {
                 state.ticket_admission_waiters += 1;
@@ -4999,6 +5047,17 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             #[cfg(test)]
             {
                 state.ticket_admission_waiters -= 1;
+            }
+            #[cfg(feature = "bench")]
+            {
+                self.inner
+                    .ticket_window_full_wait_count
+                    .fetch_add(1, Ordering::Relaxed);
+                let waited_ns =
+                    u64::try_from(full_wait_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.inner
+                    .ticket_window_full_wait_ns
+                    .fetch_add(waited_ns, Ordering::Relaxed);
             }
         }
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
@@ -5152,6 +5211,12 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
         self.inner
             .inflight_tickets
             .store(state.tickets.len(), Ordering::Release);
+        #[cfg(feature = "bench")]
+        {
+            self.inner
+                .max_inflight_tickets_observed
+                .fetch_max(state.tickets.len(), Ordering::Relaxed);
+        }
         if is_batch_ticket {
             state.outstanding_batch_tickets += 1;
             self.inner
@@ -10518,6 +10583,119 @@ mod tests {
 
         c0.disarm_after_durable();
         c1.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn rfc039_m3d_progress_ring_wrap_and_rollback_at_64_and_128() -> Result<()> {
+        for capacity in [64_usize, 128_usize] {
+            let coord = coordinator_with_progress_ring(capacity, 0)?;
+            let ring = coord
+                .inner
+                .progress_ring
+                .as_ref()
+                .expect("test enables progress ring");
+            let mut prefix_digest = coord.durable_prefix_digest();
+            let total_tickets = u64::try_from(capacity * 2 + 12)?;
+
+            // Wrap around the ring more than twice in out-of-order 4-ticket waves.
+            for base in (0..total_tickets).step_by(4) {
+                let mut encoded = Vec::with_capacity(4);
+                let mut digests = Vec::with_capacity(4);
+                for offset in 0..4_u64 {
+                    let enc = admit(&batch(base + offset + 1), &coord)?.encode()?;
+                    digests.push(enc.digest_ready()?);
+                    encoded.push(enc);
+                }
+                // Complete DATA/digest out-of-order before retiring the contiguous prefix.
+                for idx in [3_usize, 1, 2, 0] {
+                    coord.publish_digest_and_frames_ready_before_data(digests[idx], true)?;
+                }
+                for (offset, d) in digests.iter().enumerate() {
+                    prefix_digest = super::super::digest::advance_prefix(
+                        &prefix_digest,
+                        base + offset as u64,
+                        d.logical_batch_bytes,
+                        &d.batch_digest,
+                    );
+                }
+                let tail_enc = &encoded[3];
+                let total_bytes: u64 = encoded
+                    .iter()
+                    .map(|e| u64::try_from(e.frame_buffer_bytes()))
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .sum();
+                let prefix = super::super::worker_durability::ValidatedReadyPrefix {
+                    segment_incarnation: coord.segment_incarnation(),
+                    ticket_start: base,
+                    ticket_end: base + 4,
+                    prefix_digest,
+                    tail_assignment: tail_enc.assignment(),
+                    tail_frame_buffer_bytes: tail_enc.frame_buffer_bytes(),
+                    reserved_bytes: total_bytes,
+                    data_bytes: total_bytes,
+                    batch_ticket_count: 4,
+                };
+                let reservation = coord
+                    .try_reserve_frontier_with_validated_prefix(prefix, |_| Ok(()))?
+                    .context("expected frontier reservation")?;
+                coord.publish_durable_frontier_with_validated_prefix(reservation, prefix)?;
+                for mut enc in encoded {
+                    enc.disarm_after_durable();
+                }
+            }
+            assert_eq!(coord.durable_ticket_end(), total_tickets);
+
+            // Verify atomic retirement rollback when a later cell is incomplete.
+            let mut partial = Vec::with_capacity(4);
+            let mut partial_digests = Vec::with_capacity(4);
+            for offset in 0..4_u64 {
+                let enc = admit(&batch(total_tickets + offset + 1), &coord)?.encode()?;
+                partial_digests.push(enc.digest_ready()?);
+                partial.push(enc);
+            }
+            // Mark cells 0, 1, 3 ready, leaving cell 2 without frames_ready.
+            for idx in [0_usize, 1, 3] {
+                ring.publish_digest(
+                    partial_digests[idx],
+                    #[cfg(feature = "bench")]
+                    false,
+                )?;
+                ring.mark_frames_ready(
+                    coord.segment_incarnation(),
+                    total_tickets + idx as u64,
+                    #[cfg(feature = "bench")]
+                    false,
+                )?;
+            }
+            ring.publish_digest(
+                partial_digests[2],
+                #[cfg(feature = "bench")]
+                false,
+            )?;
+
+            let snap0 = ring.snapshot(total_tickets)?;
+            let snap1 = ring.snapshot(total_tickets + 1)?;
+            assert!(
+                ring.retire_prefix(total_tickets, total_tickets + 4)
+                    .is_err()
+            );
+            assert_eq!(ring.snapshot(total_tickets)?, snap0);
+            assert_eq!(ring.snapshot(total_tickets + 1)?, snap1);
+
+            // Now complete cell 2 and verify retirement succeeds cleanly.
+            ring.mark_frames_ready(
+                coord.segment_incarnation(),
+                total_tickets + 2,
+                #[cfg(feature = "bench")]
+                false,
+            )?;
+            ring.retire_prefix(total_tickets, total_tickets + 4)?;
+            for mut enc in partial {
+                enc.disarm_after_durable();
+            }
+        }
         Ok(())
     }
 }

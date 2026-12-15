@@ -804,7 +804,8 @@ impl WalSyncProgress {
     }
 }
 
-const MAX_INFLIGHT_GROUPS: usize = 32;
+const DEFAULT_INFLIGHT_GROUPS: usize = 32;
+const MAX_INFLIGHT_GROUPS: usize = 128;
 const MAX_OUTSTANDING_SQES: usize = RING_SIZE;
 const DIRECT_IO_ALIGNMENT: usize = 4096;
 
@@ -1563,7 +1564,6 @@ struct WorkerCompletionConfig<B: WorkerBuffer> {
     receiver: Option<Receiver<GroupWriteResult>>,
     failure_events: Option<Sender<GroupWriteResult>>,
     durability_handler: Option<Box<dyn DurabilityCqeHandler<B> + Send>>,
-    #[cfg(test)]
     group_limit: Option<usize>,
 }
 
@@ -3226,7 +3226,6 @@ pub(crate) struct GroupSlots {
     active_groups: AtomicUsize,
     capacity_waiters: AtomicUsize,
     available: Condvar,
-    #[cfg(test)]
     limit: usize,
 }
 
@@ -3255,13 +3254,11 @@ impl GroupSlots {
             active_groups: AtomicUsize::new(0),
             capacity_waiters: AtomicUsize::new(0),
             available: Condvar::new(),
-            #[cfg(test)]
-            limit: MAX_INFLIGHT_GROUPS,
+            limit: DEFAULT_INFLIGHT_GROUPS,
         }
     }
 
-    #[cfg(test)]
-    fn with_limit(limit: usize) -> Self {
+    pub(crate) fn with_limit(limit: usize) -> Self {
         assert!(limit > 0, "WAL worker group-slot limit must be nonzero");
         assert!(
             limit <= MAX_INFLIGHT_GROUPS,
@@ -3280,14 +3277,7 @@ impl GroupSlots {
     }
 
     fn limit(&self) -> usize {
-        #[cfg(test)]
-        {
-            self.limit
-        }
-        #[cfg(not(test))]
-        {
-            MAX_INFLIGHT_GROUPS
-        }
+        self.limit
     }
 }
 
@@ -3670,7 +3660,6 @@ impl<B: WorkerBuffer> IoWorker<B> {
                 receiver: Some(completion_rx),
                 failure_events: Some(failure_events),
                 durability_handler: None,
-                #[cfg(test)]
                 group_limit: None,
             },
         )
@@ -3694,12 +3683,10 @@ impl<B: WorkerBuffer> IoWorker<B> {
             allow_out_of_order_groups,
             completion_handle,
             make_handler,
-            #[cfg(test)]
             None,
         )
     }
 
-    #[cfg(test)]
     pub(crate) fn spawn_embedded_durability_with_group_limit<F>(
         wal_file: Arc<File>,
         buffer_pool: Arc<ArrayQueue<B>>,
@@ -3730,7 +3717,7 @@ impl<B: WorkerBuffer> IoWorker<B> {
         allow_out_of_order_groups: bool,
         completion_handle: WalV8WorkerCompletionHandle,
         make_handler: F,
-        #[cfg(test)] group_limit: Option<usize>,
+        group_limit: Option<usize>,
     ) -> Result<Self>
     where
         F: FnOnce(Arc<WalSyncProgress>) -> Box<dyn DurabilityCqeHandler<B> + Send>,
@@ -3750,7 +3737,6 @@ impl<B: WorkerBuffer> IoWorker<B> {
                 receiver: None,
                 failure_events: None,
                 durability_handler: Some(handler),
-                #[cfg(test)]
                 group_limit,
             },
         )
@@ -3777,13 +3763,11 @@ impl<B: WorkerBuffer> IoWorker<B> {
                 receiver: None,
                 failure_events: None,
                 durability_handler: None,
-                #[cfg(test)]
                 group_limit: None,
             },
         )
     }
 
-    #[cfg(test)]
     pub(crate) fn spawn_cursor_direct_completions_with_group_limit(
         wal_file: Arc<File>,
         buffer_pool: Arc<ArrayQueue<B>>,
@@ -3840,15 +3824,11 @@ impl<B: WorkerBuffer> IoWorker<B> {
         let completion_receiver = completion.receiver;
         let failure_events = completion.failure_events;
         let durability_handler = completion.durability_handler;
-        #[cfg(test)]
         let group_limit = completion.group_limit;
 
         let (command_tx, command_rx) = unbounded();
         let (startup_tx, startup_rx) = bounded::<Result<()>>(1);
-        #[cfg(test)]
         let slots = Arc::new(group_limit.map_or_else(GroupSlots::new, GroupSlots::with_limit));
-        #[cfg(not(test))]
-        let slots = Arc::new(GroupSlots::new());
         let worker_slots = Arc::clone(&slots);
         let worker_sync_progress = Arc::clone(&sync_progress);
         let worker_file = Arc::clone(&wal_file);
