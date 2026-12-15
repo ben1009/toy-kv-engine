@@ -690,6 +690,7 @@ struct RecoveryPlan {
     options: LsmStorageOptions,
     wal_io_mode: crate::wal::WalIoMode,
     wal_v8_requested_config: Option<crate::wal::v8::leader::WalV8RequestedConfig>,
+    v8_native_prep_permits: usize,
     compaction_controller: CompactionController,
     pitr_state: crate::pitr::manifest::PitrState,
     /// The newest segment the database has on disk, measured at recovery.
@@ -13663,6 +13664,7 @@ impl LsmStorageInner {
         use std::os::unix::fs::MetadataExt;
 
         options.prefix_bloom.validate()?;
+        let v8_native_prep_permits = crate::mvcc::v8_native_preparation_permits_from_env()?;
         let mut wal_v8_requested_config = None;
         let vlog_enabled = options
             .value_separation
@@ -15257,6 +15259,7 @@ impl LsmStorageInner {
             options,
             wal_io_mode,
             wal_v8_requested_config,
+            v8_native_prep_permits,
             compaction_controller,
             pitr_state,
             recovered_pitr_segment_id,
@@ -15644,7 +15647,10 @@ impl LsmStorageInner {
             options: plan.options.into(),
             wal_io_mode: plan.wal_io_mode,
             wal_v8_requested_config: Mutex::new(plan.wal_v8_requested_config),
-            mvcc: Some(Arc::new(LsmMvccInner::try_new(plan.max_commit_ts)?)),
+            mvcc: Some(Arc::new(LsmMvccInner::new_with_v8_native_prep_permits(
+                plan.max_commit_ts,
+                plan.v8_native_prep_permits,
+            ))),
             reserved_ssts: Mutex::new(HashSet::new()),
             compaction_filters: Mutex::new(CompactionFilterRegistry {
                 active_filters: plan.recovered_compaction_filters,

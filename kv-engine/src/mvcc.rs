@@ -655,7 +655,7 @@ fn resolve_v8_native_prep_permits(
     Ok(DEFAULT_V8_NATIVE_PREP_PERMITS)
 }
 
-fn v8_native_preparation_permits_from_env() -> anyhow::Result<usize> {
+pub(crate) fn v8_native_preparation_permits_from_env() -> anyhow::Result<usize> {
     resolve_v8_native_prep_permits(
         std::env::var_os(WAL_V8_NATIVE_PREP_PERMITS_ENV).as_deref(),
         #[cfg(feature = "bench")]
@@ -1314,12 +1314,13 @@ impl LsmMvccInner {
         Self::new_with_v8_native_prep_permits(initial_ts, permits)
     }
 
+    #[cfg(test)]
     pub(crate) fn try_new(initial_ts: u64) -> anyhow::Result<Self> {
         let permits = v8_native_preparation_permits_from_env()?;
         Ok(Self::new_with_v8_native_prep_permits(initial_ts, permits))
     }
 
-    fn new_with_v8_native_prep_permits(
+    pub(crate) fn new_with_v8_native_prep_permits(
         initial_ts: u64,
         v8_native_preparation_permits: usize,
     ) -> Self {
@@ -5973,6 +5974,35 @@ mod rfc039_m3a_tests {
                 )
                 .is_err(),
                 "expected {invalid:?} to fail validation"
+            );
+        }
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(
+                resolve_v8_native_prep_permits(
+                    Some(std::ffi::OsStr::new("16")),
+                    Some(std::ffi::OsStr::new("8")),
+                )
+                .unwrap(),
+                16
+            );
+            assert_eq!(
+                resolve_v8_native_prep_permits(None, Some(std::ffi::OsStr::new("8"))).unwrap(),
+                8
+            );
+            assert!(
+                resolve_v8_native_prep_permits(
+                    Some(std::ffi::OsStr::new("0")),
+                    Some(std::ffi::OsStr::new("8")),
+                )
+                .is_err()
+            );
+            assert!(
+                resolve_v8_native_prep_permits(None, Some(std::ffi::OsStr::new("65"))).is_err()
+            );
+            assert_eq!(
+                resolve_v8_native_prep_permits(None, None).unwrap(),
+                DEFAULT_V8_NATIVE_PREP_PERMITS
             );
         }
     }
