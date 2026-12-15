@@ -3728,7 +3728,12 @@ impl WalV8ParallelCoordinator {
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 durable FRONTIER end overflows");
         };
-        validate_and_commit_frontier_allocator(&self.inner, &mut state, reservation, frontier_end)?;
+        let mut alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
+        if !validate_frontier_reservation_locked(&alloc, &reservation, frontier_end) {
+            drop(alloc);
+            poison_locked(&self.inner, &mut state);
+            anyhow::bail!("v8 durable FRONTIER differs from its active reservation");
+        }
         if ticket_count == 0
             || ticket_count > state.protocol.inflight_tickets()
             || prefix.segment_incarnation != self.inner.segment_incarnation
@@ -3741,6 +3746,7 @@ impl WalV8ParallelCoordinator {
             || prefix.reserved_bytes > state.resources.reserved_bytes
             || prefix.batch_ticket_count > state.resources.outstanding_batch_tickets
         {
+            drop(alloc);
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 durable FRONTIER covers an invalid ValidatedReadyPrefix");
         }
@@ -3748,9 +3754,12 @@ impl WalV8ParallelCoordinator {
             && let Err(error) = progress_ring
                 .retire_prefix(state.protocol.durable_ticket_end, reservation.ticket_end)
         {
+            drop(alloc);
             poison_locked(&self.inner, &mut state);
             return Err(error).context("retire v8 progress ring durable prefix");
         }
+        commit_frontier_allocator_locked(&mut alloc, reservation, frontier_end);
+        drop(alloc);
         state.resources.outstanding_batch_tickets -= prefix.batch_ticket_count;
         self.inner
             .outstanding_batch_tickets_atomic
@@ -3863,7 +3872,12 @@ impl WalV8ParallelCoordinator {
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 durable FRONTIER end overflows");
         };
-        validate_and_commit_frontier_allocator(&self.inner, &mut state, reservation, frontier_end)?;
+        let mut alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
+        if !validate_frontier_reservation_locked(&alloc, &reservation, frontier_end) {
+            drop(alloc);
+            poison_locked(&self.inner, &mut state);
+            anyhow::bail!("v8 durable FRONTIER differs from its active reservation");
+        }
         let valid_ticket_prefix = (|| -> Result<bool> {
             if ticket_count == 0 || ticket_count > state.legacy.tickets.len() {
                 return Ok(false);
@@ -3895,6 +3909,7 @@ impl WalV8ParallelCoordinator {
         let valid_ticket_prefix = match valid_ticket_prefix {
             Ok(valid) => valid,
             Err(error) => {
+                drop(alloc);
                 poison_locked(&self.inner, &mut state);
                 return Err(error).context("validate v8 durable FRONTIER ticket readiness");
             }
@@ -3908,6 +3923,7 @@ impl WalV8ParallelCoordinator {
                 total.checked_add(entry.reserved_bytes)
             })
         else {
+            drop(alloc);
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 durable ticket reservation sum overflows");
         };
@@ -3919,6 +3935,7 @@ impl WalV8ParallelCoordinator {
             || frontier_end > self.inner.max_file_size
             || prefix_reserved_bytes > state.resources.reserved_bytes
         {
+            drop(alloc);
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 durable FRONTIER covers an invalid ticket prefix");
         }
@@ -3937,6 +3954,7 @@ impl WalV8ParallelCoordinator {
                     .map(|ticket| ticket.plan.frame_buffer_bytes as u64)
                     .sum();
                 let Some(remaining) = cursor.data_bytes.checked_sub(covered_data_bytes) else {
+                    drop(alloc);
                     poison_locked(&self.inner, &mut state);
                     anyhow::bail!("v8 ready prefix DATA byte count underflows");
                 };
@@ -3958,6 +3976,7 @@ impl WalV8ParallelCoordinator {
             .outstanding_batch_tickets
             .checked_sub(retired_batch_tickets)
         else {
+            drop(alloc);
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 outstanding_batch_tickets underflowed on Batch retirement");
         };
@@ -3965,9 +3984,12 @@ impl WalV8ParallelCoordinator {
             && let Err(error) = progress_ring
                 .retire_prefix(state.protocol.durable_ticket_end, reservation.ticket_end)
         {
+            drop(alloc);
             poison_locked(&self.inner, &mut state);
             return Err(error).context("retire v8 progress ring durable prefix");
         }
+        commit_frontier_allocator_locked(&mut alloc, reservation, frontier_end);
+        drop(alloc);
         for _ in 0..ticket_count {
             let _ = state.legacy.tickets.pop_front();
         }
@@ -4069,6 +4091,10 @@ impl WalV8ParallelCoordinator {
             .store(reservation.ticket_end, Ordering::Release);
         #[cfg(feature = "bench")]
         if let Some(profile) = self.inner.profile.load().as_ref() {
+            profile.record_commit_order_frontier_published(
+                durable_ticket_start,
+                reservation.ticket_end,
+            );
             let every = profile.wal_v8_durability_sample_every();
             if every > 0 {
                 let first_sample_end = state
@@ -4186,10 +4212,6 @@ impl WalV8ParallelCoordinator {
 
         #[cfg(feature = "bench")]
         if let Some(profile) = self.inner.profile.load_full() {
-            profile.record_commit_order_frontier_published(
-                durable_ticket_start,
-                reservation.ticket_end,
-            );
             for sample in covered_timeline_samples {
                 let Some(prefix_ready_at) = sample.prefix_ready_at else {
                     continue;
@@ -6378,22 +6400,22 @@ impl CoordinatorInner {
     }
 }
 
-fn validate_and_commit_frontier_allocator(
-    inner: &CoordinatorInner,
-    state: &mut DurabilityStateGuard<'_>,
+fn validate_frontier_reservation_locked(
+    alloc: &FrontierAllocatorState,
+    reservation: &WalV8FrontierReservation,
+    frontier_end: u64,
+) -> bool {
+    alloc.pending_frontiers.front() == Some(reservation)
+        && frontier_end >= alloc.last_frontier_end
+        && frontier_end <= alloc.next_data_offset
+        && reservation.preceding_ticket_end <= alloc.next_ticket
+}
+
+fn commit_frontier_allocator_locked(
+    alloc: &mut FrontierAllocatorState,
     reservation: WalV8FrontierReservation,
     frontier_end: u64,
-) -> Result<()> {
-    let mut alloc = AllocatorStateGuard::new(inner, inner.allocator.lock());
-    if alloc.pending_frontiers.front() != Some(&reservation)
-        || frontier_end < alloc.last_frontier_end
-        || frontier_end > alloc.next_data_offset
-        || reservation.preceding_ticket_end > alloc.next_ticket
-    {
-        drop(alloc);
-        poison_locked(inner, state);
-        anyhow::bail!("v8 durable FRONTIER differs from its active reservation");
-    }
+) {
     alloc.durable_ticket_end = reservation.ticket_end;
     alloc.last_frontier_end = frontier_end;
     alloc.last_frontier_ticket_end = alloc
@@ -6401,7 +6423,6 @@ fn validate_and_commit_frontier_allocator(
         .max(reservation.preceding_ticket_end);
     let popped = alloc.pending_frontiers.pop_front();
     debug_assert_eq!(popped, Some(reservation));
-    Ok(())
 }
 
 fn poison_locked(inner: &CoordinatorInner, state: &mut DurabilityStateGuard<'_>) {
@@ -11895,6 +11916,225 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(coord.is_poisoned());
+        enc.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn publish_durable_frontier_with_validated_prefix_invalid_prefix_preserves_allocator_state()
+    -> Result<()> {
+        let coord = coordinator_with_progress_ring(4, 0)?;
+        coord.set_worker_local_execution_mode()?;
+        let mut enc = admit(&batch(1), &coord)?.encode()?;
+        let d = enc.digest_ready()?;
+        coord.publish_digest_and_frames_ready_before_data(d, true)?;
+        let prefix_digest = super::super::digest::advance_prefix(
+            &coord.durable_prefix_digest(),
+            0,
+            d.logical_batch_bytes,
+            &d.batch_digest,
+        );
+        let prefix = super::super::worker_durability::ValidatedReadyPrefix {
+            segment_incarnation: coord.segment_incarnation(),
+            ticket_start: 0,
+            ticket_end: 1,
+            prefix_digest,
+            tail_assignment: enc.assignment(),
+            tail_frame_buffer_bytes: enc.frame_buffer_bytes(),
+            reserved_bytes: u64::try_from(enc.frame_buffer_bytes())? + d.logical_batch_bytes,
+            data_bytes: u64::try_from(enc.frame_buffer_bytes())?,
+            batch_ticket_count: 1,
+        };
+        let res = coord
+            .try_reserve_frontier_with_validated_prefix(prefix, |_| Ok(()))?
+            .context("expected frontier reservation in WorkerLocal mode")?;
+
+        let mut bad_prefix = prefix;
+        bad_prefix.reserved_bytes += 1;
+
+        let err = coord
+            .publish_durable_frontier_with_validated_prefix(res, bad_prefix)
+            .expect_err("invalid ValidatedReadyPrefix must fail and poison");
+        assert!(
+            err.to_string()
+                .contains("v8 durable FRONTIER covers an invalid ValidatedReadyPrefix"),
+            "unexpected error: {err}"
+        );
+        assert!(coord.is_poisoned());
+        assert_eq!(coord.durable_ticket_end(), 0);
+        let (durable, _reserved, _floor, _next, pending_len) =
+            coord.allocator_watermarks_for_test();
+        assert_eq!(durable, 0);
+        assert_eq!(pending_len, 1);
+        let alloc = coord.inner.allocator.lock();
+        assert_eq!(alloc.last_frontier_end, DATA_START);
+        assert_eq!(alloc.pending_frontiers.front(), Some(&res));
+        drop(alloc);
+        enc.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn publish_durable_frontier_with_validated_prefix_ring_retire_failure_preserves_allocator_state()
+    -> Result<()> {
+        let coord = coordinator_with_progress_ring(4, 0)?;
+        coord.set_worker_local_execution_mode()?;
+        let mut enc = admit(&batch(1), &coord)?.encode()?;
+        let d = enc.digest_ready()?;
+        // Intentionally skip publish_digest_and_frames_ready_before_data so
+        // progress_ring.retire_prefix fails after reservation validation passes.
+        let prefix_digest = super::super::digest::advance_prefix(
+            &coord.durable_prefix_digest(),
+            0,
+            d.logical_batch_bytes,
+            &d.batch_digest,
+        );
+        let prefix = super::super::worker_durability::ValidatedReadyPrefix {
+            segment_incarnation: coord.segment_incarnation(),
+            ticket_start: 0,
+            ticket_end: 1,
+            prefix_digest,
+            tail_assignment: enc.assignment(),
+            tail_frame_buffer_bytes: enc.frame_buffer_bytes(),
+            reserved_bytes: u64::try_from(enc.frame_buffer_bytes())? + d.logical_batch_bytes,
+            data_bytes: u64::try_from(enc.frame_buffer_bytes())?,
+            batch_ticket_count: 1,
+        };
+        let res = coord
+            .try_reserve_frontier_with_validated_prefix(prefix, |_| Ok(()))?
+            .context("expected frontier reservation in WorkerLocal mode")?;
+
+        let err = coord
+            .publish_durable_frontier_with_validated_prefix(res, prefix)
+            .expect_err("incomplete progress ring must fail retirement");
+        assert!(
+            err.to_string()
+                .contains("retire v8 progress ring durable prefix"),
+            "unexpected error: {err}"
+        );
+        assert!(coord.is_poisoned());
+        assert_eq!(coord.durable_ticket_end(), 0);
+        let (durable, _reserved, _floor, _next, pending_len) =
+            coord.allocator_watermarks_for_test();
+        assert_eq!(durable, 0);
+        assert_eq!(pending_len, 1);
+        let alloc = coord.inner.allocator.lock();
+        assert_eq!(alloc.last_frontier_end, DATA_START);
+        assert_eq!(alloc.pending_frontiers.front(), Some(&res));
+        drop(alloc);
+        enc.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn publish_durable_frontier_with_two_pending_frontiers_first_failure_preserves_both()
+    -> Result<()> {
+        let coord = coordinator_with_progress_ring(8, 0)?;
+        coord.set_worker_local_execution_mode()?;
+        coord.set_max_pending_frontiers_for_test(2);
+
+        let mut c0 = admit(&batch(1), &coord)?.encode()?;
+        let d0 = c0.digest_ready()?;
+        let p0 = super::super::worker_durability::ValidatedReadyPrefix {
+            segment_incarnation: coord.segment_incarnation(),
+            ticket_start: 0,
+            ticket_end: 1,
+            prefix_digest: super::super::digest::advance_prefix(
+                &coord.durable_prefix_digest(),
+                0,
+                d0.logical_batch_bytes,
+                &d0.batch_digest,
+            ),
+            tail_assignment: c0.assignment(),
+            tail_frame_buffer_bytes: c0.frame_buffer_bytes(),
+            reserved_bytes: u64::try_from(c0.frame_buffer_bytes())? + d0.logical_batch_bytes,
+            data_bytes: u64::try_from(c0.frame_buffer_bytes())?,
+            batch_ticket_count: 1,
+        };
+        let r0 = coord
+            .try_reserve_frontier_with_validated_prefix(p0, |_| Ok(()))?
+            .context("expected r0")?;
+
+        let mut c1 = admit(&batch(2), &coord)?.encode()?;
+        let d1 = c1.digest_ready()?;
+        coord.publish_digest_and_frames_ready_before_data(d1, true)?;
+        let p1 = super::super::worker_durability::ValidatedReadyPrefix {
+            segment_incarnation: coord.segment_incarnation(),
+            ticket_start: 1,
+            ticket_end: 2,
+            prefix_digest: super::super::digest::advance_prefix(
+                &p0.prefix_digest,
+                1,
+                d1.logical_batch_bytes,
+                &d1.batch_digest,
+            ),
+            tail_assignment: c1.assignment(),
+            tail_frame_buffer_bytes: c1.frame_buffer_bytes(),
+            reserved_bytes: u64::try_from(c1.frame_buffer_bytes())? + d1.logical_batch_bytes,
+            data_bytes: u64::try_from(c1.frame_buffer_bytes())?,
+            batch_ticket_count: 1,
+        };
+        let r1 = coord
+            .try_reserve_frontier_with_validated_prefix(p1, |_| Ok(()))?
+            .context("expected r1")?;
+
+        // c0 was never published to the progress ring, so r0 fails retirement.
+        let err = coord
+            .publish_durable_frontier_with_validated_prefix(r0, p0)
+            .expect_err("r0 must fail progress ring retirement");
+        assert!(
+            err.to_string()
+                .contains("retire v8 progress ring durable prefix"),
+            "unexpected error: {err}"
+        );
+        assert!(coord.is_poisoned());
+        assert_eq!(coord.durable_ticket_end(), 0);
+        let (durable, _reserved, _floor, _next, pending_len) =
+            coord.allocator_watermarks_for_test();
+        assert_eq!(durable, 0);
+        assert_eq!(pending_len, 2);
+        let alloc = coord.inner.allocator.lock();
+        assert_eq!(alloc.last_frontier_end, DATA_START);
+        assert_eq!(alloc.pending_frontiers.front(), Some(&r0));
+        assert_eq!(alloc.pending_frontiers.back(), Some(&r1));
+        drop(alloc);
+
+        c0.disarm_after_durable();
+        c1.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn publish_durable_frontier_legacy_failure_preserves_allocator_state() -> Result<()> {
+        let coord = coordinator_with_limits(4, 1024 * 1024, MAX_WAL_FILE_SIZE)?;
+        let mut enc = admit(&batch(1), &coord)?.encode()?;
+        let d = enc.digest_ready()?;
+        coord.mark_digest_ready(d)?;
+        coord.mark_frames_ready(0)?;
+        coord.mark_data_complete(0)?;
+        let res = coord.reserve_frontier(1)?;
+
+        // Corrupt legacy ticket readiness after reserving FRONTIER so legacy validation fails.
+        coord.inner.state.lock().legacy.tickets[0].prefix_digest_after = None;
+
+        let err = coord
+            .publish_durable_frontier(res)
+            .expect_err("corrupted legacy prefix must fail and poison");
+        assert!(
+            err.to_string()
+                .contains("v8 durable FRONTIER covers an invalid ticket prefix"),
+            "unexpected error: {err}"
+        );
+        assert!(coord.is_poisoned());
+        assert_eq!(coord.durable_ticket_end(), 0);
+        let (durable, _reserved, _floor, _next, pending_len) =
+            coord.allocator_watermarks_for_test();
+        assert_eq!(durable, 0);
+        assert_eq!(pending_len, 1);
+        let alloc = coord.inner.allocator.lock();
+        assert_eq!(alloc.last_frontier_end, DATA_START);
+        assert_eq!(alloc.pending_frontiers.front(), Some(&res));
+        drop(alloc);
         enc.disarm_after_durable();
         Ok(())
     }
