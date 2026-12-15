@@ -2,13 +2,13 @@
 
 ## Verdict & Key Finding
 
-**`Async C32` was constrained by the `660 MiB/s` 2-SSD write-bandwidth ceiling on `c4-standard-16-lssd`, whereas `Point32` / `Point64` remain bounded by synchronous closed-loop pipeline latency / concurrency limits rather than disk write bandwidth.**
+**Strong evidence indicates that SSD write bandwidth on `c4-standard-16-lssd` was an important limiting factor for `Async C32`, whereas `Point32` / `Point64` remain bounded by synchronous closed-loop pipeline latency / concurrency limits rather than sequential SSD write bandwidth.** (Because M3b and M3c ran on different hosts and availability zones, and `fio` measures high-QD direct writes without WAL `fsync` semantics, SSD bandwidth saturation on M3b is not strictly proven.)
 
-- **`fio` direct-write verification** on 4× NVMe Local SSD RAID-0 (`/mnt/test-ssd`) measured **`1,340.64 MiB/s`** (`1 MiB`) and **`1,340.97 MiB/s`** (`16 KiB`, `85,822.2 IOPS`) — ~2× the `660 MiB/s` `c4-standard-16-lssd` ceiling.
+- **`fio` direct-write verification** on 4× NVMe Local SSD RAID-0 (`/mnt/test-ssd`) measured **`1,340.64 MiB/s`** (`1 MiB`) and **`1,340.97 MiB/s`** (`16 KiB`, `85,822.2 IOPS`) — ~2× the `660 MiB/s` published `c4-standard-16-lssd` ceiling.
 - With compute pinned to **16 vCPUs (`taskset -c 0-7,12-19`, 8 physical cores × 2 SMT)** to match `c4-standard-16-lssd`:
-  - **`Async C32`** (`MaxBatch=1`) jumped **`+15.46%`** from `77,132` (`c4-16`) to **`89,057 ops/s`**, pushing device write rate to **`700.7 MiB/s`** and cutting `P99` by **`-30.07%`** (`1.297 ms` → `0.907 ms`).
-  - **`Point32`** remained flat at **`76,176`** (`MaxBatch=1`) / **`75,445`** (`MaxBatch=8`) ops/s (`613.7–625.4 MiB/s`), essentially unchanged from `c4-standard-16-lssd` (`75,029` / `76,456`).
-  - **`Point64`** (`MaxBatch=8` vs `1`) gained **`+5.56%`** (`76,446` vs `72,423`, `5/5` wins) and cut `P99` by **`-48.34%`** (`2.752 ms` → `1.434 ms`), yet still plateaued at **`~76.4K ops/s`** (`608.6 MiB/s`).
+  - **`Async C32`** (`MaxBatch=1`) increased **`+15.46%`** from `77,132` (`c4-16`) to **`89,057 ops/s`**, pushing unified device write rate (`nvme_write_mib / elapsed_s`) from `614.4` to **`700.7 MiB/s`** and cutting `P99` by **`-30.07%`** (`1.297 ms` → `0.907 ms`), though `P99.9` regressed **`+42.43%`** (`1.645 ms` → `2.343 ms`; `MaxBatch=8` improved `P99.9` to `1.481 ms`).
+  - **`Point32`** remained flat at **`76,176`** (`MaxBatch=1`) / **`75,445`** (`MaxBatch=8`) ops/s (`625.3` / `613.7 MiB/s`), essentially unchanged from `c4-standard-16-lssd` (`75,029` / `76,456` ops/s; `619.8` / `604.3 MiB/s`).
+  - **`Point64`** (`MaxBatch=8` vs `1`) gained **`+5.56%`** (`76,446` vs `72,423`, `5/5` wins) and cut `P99` by **`-48.34%`** (`2.752 ms` → `1.434 ms`) and `P99.9` from `3.913` to `2.102 ms`, yet still plateaued at **`~76.4K ops/s`** (`608.6 MiB/s`).
 
 ---
 
@@ -59,18 +59,25 @@ Values are 5-rep medians; deltas are medians of per-rep paired percentage change
 
 ## M3b (2× SSD `c4-16`) vs M3c (4× SSD `c4-24`, 16 vCPU Pinned)
 
-| Workload | MaxBatch | M3b (`c4-16`, 2× SSD) TPS | M3c (`c4-24`, 4× SSD) TPS | TPS Change | M3b P99 (ms) | M3c P99 (ms) | P99 Change |
-| :--- | :---: | ---: | ---: | :---: | ---: | ---: | :---: |
-| `point32` | 1 | 75,029 | 76,176 | `+1.53%` | 1.122 | 1.057 | `-5.79%` |
-| `point32` | 8 | 76,456 | 75,445 | `-1.32%` | 0.982 | 0.975 | `-0.71%` |
-| `async_c32` | 1 | 77,132 | **89,057** | **`+15.46%`** | 1.297 | **0.907** | **`-30.07%`** |
-| `async_c32` | 8 | 76,869 | **88,017** | **`+14.50%`** | 1.283 | **0.869** | **`-32.27%`** |
+Using the unified `nvme_write_mib / elapsed_s` device-accounting window across both studies (note: M3b's README also reported `669.2–672.3 MiB/s` derived from measurement-phase `TPS` rather than total `elapsed_s`):
 
-*Cross-host comparisons (`M3b` vs `M3c`) are indicative rather than paired same-host tests; `c4-standard-24-lssd` was pinned to 8 physical cores × 2 SMT (`taskset -c 0-7,12-19`) to isolate SSD scaling from vCPU count.*
+| Workload | MaxBatch | M3b (`c4-16`) TPS | M3c (`c4-24`) TPS | TPS Change | M3b BW (MiB/s) | M3c BW (MiB/s) | M3b P99 (ms) | M3c P99 (ms) | P99 Change | M3b P99.9 (ms) | M3c P99.9 (ms) | P99.9 Change |
+| :--- | :---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | :---: |
+| `point32` | 1 | 75,029 | 76,176 | `+1.53%` | 619.8 | 625.3 | 1.122 | 1.057 | `-5.79%` | 1.412 | 1.448 | `+2.55%` |
+| `point32` | 8 | 76,456 | 75,445 | `-1.32%` | 604.3 | 613.7 | 0.982 | 0.975 | `-0.71%` | 1.209 | 1.402 | `+15.96%` |
+| `async_c32` | 1 | 77,132 | **89,057** | **`+15.46%`** | 614.4 | **700.7** | 1.297 | **0.907** | **`-30.07%`** | 1.645 | **2.343** | **`+42.43%`** |
+| `async_c32` | 8 | 76,869 | **88,017** | **`+14.50%`** | 613.9 | **698.1** | 1.283 | **0.869** | **`-32.27%`** | 1.556 | 1.481 | `-4.82%` |
+
+### Caveats & Scope Boundaries
+
+1. **Cross-host / cross-zone comparison**: M3b (`us-central1-a`) and M3c (`us-central1-c`) ran on separate VMs in different availability zones; `c4-standard-24-lssd` was pinned to 8 physical cores × 2 SMT (`taskset -c 0-7,12-19`) to isolate SSD scaling from vCPU count.
+2. **`fio` vs WAL semantics**: `fio` tests high-QD direct writes (`O_DIRECT`) without WAL `fsync` ordering or durability barriers, so `1,341 MiB/s` is a raw device write-bandwidth ceiling rather than an achievable WAL commit rate.
+3. **`Async C32` `P99.9` regression**: At `MaxBatch=1`, `Async C32` `P99.9` increased `+42.43%` (`1.645 ms` → `2.343 ms`) despite higher throughput and lower `P99`; `MaxBatch=8` returned `P99.9` to `1.481 ms`.
+4. **Short run duration**: Each 100k-put run lasted only `~1.25–1.50 s` (`elapsed_s`), making results sensitive to startup, file initialization, and short-window scheduling variance. Subsequent qualification runs should target `>= 30 s` steady-state windows.
 
 ---
 
-## Next Steps
+## Next Steps (M3d — Ticket Window Scaling)
 
-1. Keep `TOYKV_WAL_V8_BATCH_ADMISSION_MAX=1` as the default (in M3c, `MaxBatch=8` helped `Point64` recover from lock-contention degradation `+5.56%`, `P99 -48.34%`, without breaking the `~76.4K` ceiling).
-2. Focus next optimization / attribution on why synchronous `Point32` and `Point64` remain capped at `~76.4K ops/s` (`~610–625 MiB/s`) while `Async C32` reaches `89.1K ops/s` (`700.7 MiB/s`) on the same 16 vCPUs and 4× SSDs (e.g., `MAX_PARALLEL_INFLIGHT_TICKETS=32`, synchronous thread wakeup/publication latency, and closed-loop per-thread cycle time).
+1. Keep `TOYKV_WAL_V8_BATCH_ADMISSION_MAX=1` and `MAX_PARALLEL_INFLIGHT_TICKETS=32` as the production defaults (in M3c, `MaxBatch=8` helped `Point64` recover `+5.56%` TPS and `-48.34%` `P99` without breaking the `~76.4K` ceiling).
+2. Run **M3d — Ticket Window Scaling** (`60` runs across `Point32`, `Point64`, `Async C32`, `Async C64` × experimental ticket window `32 / 64 / 128` × `5` reps) on 4× SSD / 16 vCPU / `native_async` / `MaxBatch=1` with longer run durations (`>= 30 s`), capturing Ticket Occupancy, Ticket Full Wait, Durable Wait, Publication Wait, Wakeup Latency, and DATA QD while keeping `32` as the default.
