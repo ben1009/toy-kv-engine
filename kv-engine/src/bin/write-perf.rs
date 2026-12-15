@@ -574,6 +574,7 @@ struct WalRunInfo {
     format_version: u16,
     io_mode: &'static str,
     v8_data_backend: Option<&'static str>,
+    v8_max_inflight_tickets: Option<usize>,
 }
 
 impl WalRunInfo {
@@ -582,6 +583,7 @@ impl WalRunInfo {
             format_version: 4,
             io_mode: io_mode.as_str(),
             v8_data_backend: None,
+            v8_max_inflight_tickets: None,
         }
     }
 
@@ -1480,6 +1482,8 @@ struct MeasurementParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     v8_data_backend: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    v8_max_inflight_tickets: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     wal_runtime_counters_available: Option<bool>,
     settle_timeout_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1726,6 +1730,12 @@ struct WalPipelineRecord {
     v8_data_completion_hol_wait_ns: u64,
     cqe_count: u64,
     inflight_groups_max: u64,
+    v8_ticket_window_full_wait_requests: u64,
+    v8_ticket_window_full_wait_count: u64,
+    v8_ticket_window_full_wait_ns: u64,
+    v8_inflight_tickets_max: u64,
+    v8_inflight_tickets_event_sampled_occupancy_sum: u64,
+    v8_inflight_tickets_event_sampled_occupancy_samples: u64,
     outstanding_write_sqes_max: u64,
     sync_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3139,6 +3149,11 @@ struct WalIoDiagnosticsRecord {
     point_resource_preclaim_cpu_samples: u64,
     point_resource_preclaim_promotion_cpu_ns: u64,
     point_resource_preclaim_promotion_cpu_samples: u64,
+    max_inflight_tickets: usize,
+    ticket_window_full_wait_requests: u64,
+    ticket_window_full_wait_count: u64,
+    ticket_window_full_wait_ns: u64,
+    max_inflight_tickets_observed: usize,
     #[cfg(feature = "bench")]
     #[serde(skip_serializing_if = "Option::is_none")]
     progress_diagnostics: Option<kv_engine::wal::WalV8ProgressDiagnostics>,
@@ -3361,6 +3376,11 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
                 .point_resource_preclaim_promotion_cpu_ns,
             point_resource_preclaim_promotion_cpu_samples: diagnostics
                 .point_resource_preclaim_promotion_cpu_samples,
+            max_inflight_tickets: diagnostics.max_inflight_tickets,
+            ticket_window_full_wait_requests: diagnostics.ticket_window_full_wait_requests,
+            ticket_window_full_wait_count: diagnostics.ticket_window_full_wait_count,
+            ticket_window_full_wait_ns: diagnostics.ticket_window_full_wait_ns,
+            max_inflight_tickets_observed: diagnostics.max_inflight_tickets_observed,
             progress_diagnostics: diagnostics.progress_diagnostics,
         }
     }
@@ -3405,6 +3425,7 @@ impl WalIoDiagnosticsRecord {
             && self.dedicated_durability_diagnostics_enabled
                 == other.dedicated_durability_diagnostics_enabled
             && self.point_resource_retirement_mode == other.point_resource_retirement_mode
+            && self.max_inflight_tickets == other.max_inflight_tickets
             && self.point_resource_preclaim_enabled == other.point_resource_preclaim_enabled
             && self.point_resource_preclaim_sum_cache_enabled
                 == other.point_resource_preclaim_sum_cache_enabled
@@ -3786,6 +3807,14 @@ fn wal_pipeline_record(
         v8_data_completion_hol_wait_ns: profile.wal_v8_data_completion_hol_wait_ns,
         cqe_count: profile.wal_cqe_count,
         inflight_groups_max: profile.wal_inflight_groups_max,
+        v8_ticket_window_full_wait_requests: profile.wal_v8_ticket_window_full_wait_requests,
+        v8_ticket_window_full_wait_count: profile.wal_v8_ticket_window_full_wait_count,
+        v8_ticket_window_full_wait_ns: profile.wal_v8_ticket_window_full_wait_ns,
+        v8_inflight_tickets_max: profile.wal_v8_inflight_tickets_max,
+        v8_inflight_tickets_event_sampled_occupancy_sum: profile
+            .wal_v8_inflight_tickets_event_sampled_occupancy_sum,
+        v8_inflight_tickets_event_sampled_occupancy_samples: profile
+            .wal_v8_inflight_tickets_event_sampled_occupancy_samples,
         outstanding_write_sqes_max: profile.wal_outstanding_write_sqes_max,
         sync_count: profile.wal_sync_count,
         sync_groups_total: detailed.then_some(profile.wal_sync_groups_total),
@@ -6795,6 +6824,7 @@ fn pitr_workload_limits(cfg: &HarnessConfig, batch_size: usize) -> Result<(u64, 
 fn pitr_wal_run_info(
     status: &PitrStatus,
     v8_data_backend: Option<&'static str>,
+    v8_max_inflight_tickets: Option<usize>,
 ) -> Result<WalRunInfo> {
     let format_version = status
         .active_wal_format_version
@@ -6810,6 +6840,7 @@ fn pitr_wal_run_info(
             PitrWalIoMode::Parallel => "parallel",
         },
         v8_data_backend,
+        v8_max_inflight_tickets,
     })
 }
 
@@ -6880,7 +6911,11 @@ fn enable_pitr_for_workload(
         cursor: None,
         page_size: MAX_STATUS_PAGE_SIZE,
     })?;
-    let actual = pitr_wal_run_info(&status, engine.active_v8_data_backend())?;
+    let actual = pitr_wal_run_info(
+        &status,
+        engine.active_v8_data_backend(),
+        engine.v8_max_inflight_tickets(),
+    )?;
     ensure!(
         actual.format_version == expected_version,
         "requested PITR v{expected_version}, but Active WAL is v{} on {} (v7 migration capacity: {:?})",
@@ -7259,6 +7294,7 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             wal_format_version: Some(wal_run_info.format_version),
             wal_io_mode: Some(wal_run_info.io_mode),
             v8_data_backend: wal_run_info.v8_data_backend,
+            v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -7485,6 +7521,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             wal_format_version: Some(wal_run_info.format_version),
             wal_io_mode: Some(wal_run_info.io_mode),
             v8_data_backend: wal_run_info.v8_data_backend,
+            v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -7744,6 +7781,7 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
             wal_format_version: Some(wal_run_info.format_version),
             wal_io_mode: Some(wal_run_info.io_mode),
             v8_data_backend: wal_run_info.v8_data_backend,
+            v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -8079,6 +8117,7 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
             wal_format_version: Some(wal_run_info.format_version),
             wal_io_mode: Some(wal_run_info.io_mode),
             v8_data_backend: wal_run_info.v8_data_backend,
+            v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -13099,6 +13138,7 @@ mod tests {
             format_version: 8,
             io_mode: "parallel",
             v8_data_backend: None,
+            v8_max_inflight_tickets: None,
         };
         assert_eq!(
             effective_wal_v8_durability_sample_every(None, Some(128), v8_parallel, true),
@@ -13122,6 +13162,7 @@ mod tests {
                     format_version: 7,
                     io_mode: "parallel",
                     v8_data_backend: None,
+                    v8_max_inflight_tickets: None,
                 },
                 false,
             ),
@@ -13527,6 +13568,7 @@ mod tests {
                 format_version: 8,
                 io_mode: "leader",
                 v8_data_backend: None,
+                v8_max_inflight_tickets: None,
             }
             .runtime_counters_available(),
             cfg!(feature = "bench")
@@ -15454,6 +15496,11 @@ mod tests {
                         point_resource_preclaim_cpu_samples: 0,
                         point_resource_preclaim_promotion_cpu_ns: 0,
                         point_resource_preclaim_promotion_cpu_samples: 0,
+                        max_inflight_tickets: 32,
+                        ticket_window_full_wait_requests: 0,
+                        ticket_window_full_wait_count: 0,
+                        ticket_window_full_wait_ns: 0,
+                        max_inflight_tickets_observed: 0,
                         #[cfg(feature = "bench")]
                         progress_diagnostics: None,
                     }),
@@ -15550,6 +15597,11 @@ mod tests {
                         point_resource_preclaim_cpu_samples: 0,
                         point_resource_preclaim_promotion_cpu_ns: 0,
                         point_resource_preclaim_promotion_cpu_samples: 0,
+                        max_inflight_tickets: 32,
+                        ticket_window_full_wait_requests: 0,
+                        ticket_window_full_wait_count: 0,
+                        ticket_window_full_wait_ns: 0,
+                        max_inflight_tickets_observed: 0,
                         #[cfg(feature = "bench")]
                         progress_diagnostics: None,
                     }),

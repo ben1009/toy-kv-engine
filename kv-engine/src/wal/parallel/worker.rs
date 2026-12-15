@@ -804,7 +804,8 @@ impl WalSyncProgress {
     }
 }
 
-const MAX_INFLIGHT_GROUPS: usize = 32;
+const DEFAULT_INFLIGHT_GROUPS: usize = 32;
+const MAX_INFLIGHT_GROUPS: usize = 128;
 const MAX_OUTSTANDING_SQES: usize = RING_SIZE;
 const DIRECT_IO_ALIGNMENT: usize = 4096;
 
@@ -1563,7 +1564,6 @@ struct WorkerCompletionConfig<B: WorkerBuffer> {
     receiver: Option<Receiver<GroupWriteResult>>,
     failure_events: Option<Sender<GroupWriteResult>>,
     durability_handler: Option<Box<dyn DurabilityCqeHandler<B> + Send>>,
-    #[cfg(test)]
     group_limit: Option<usize>,
 }
 
@@ -1735,6 +1735,7 @@ pub(crate) struct WorkerCore<B: WorkerBuffer> {
     data_writev_max_iovecs: usize,
     durability_ops: [Option<OwnedDurabilityOp<B>>; MAX_INFLIGHT_DURABILITY_OPS],
     max_active_durability_ops: usize,
+    max_inflight_groups: usize,
     allow_out_of_order_groups: bool,
     next_ticket: Option<u64>,
     next_file_offset: Option<u64>,
@@ -1754,6 +1755,14 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     }
 
     fn with_ordering(allow_out_of_order_groups: bool) -> Self {
+        Self::with_limits(allow_out_of_order_groups, DEFAULT_INFLIGHT_GROUPS)
+    }
+
+    fn with_limits(allow_out_of_order_groups: bool, max_inflight_groups: usize) -> Self {
+        assert!(
+            (1..=MAX_INFLIGHT_GROUPS).contains(&max_inflight_groups),
+            "WAL worker max_inflight_groups must be within 1..={MAX_INFLIGHT_GROUPS}"
+        );
         Self {
             groups: HashMap::new(),
             group_order: VecDeque::new(),
@@ -1762,6 +1771,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             data_writev_max_iovecs: 1,
             durability_ops: std::array::from_fn(|_| None),
             max_active_durability_ops: 1,
+            max_inflight_groups,
             allow_out_of_order_groups,
             next_ticket: None,
             next_file_offset: None,
@@ -1805,7 +1815,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         {
             return Err(WorkerError::Poisoned);
         }
-        if self.groups.len() >= MAX_INFLIGHT_GROUPS {
+        if self.groups.len() >= self.max_inflight_groups {
             return Err(WorkerError::TooManyGroups);
         }
 
@@ -3021,7 +3031,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     }
 
     fn can_receive_command(&self, stopping: bool) -> bool {
-        !stopping && self.group_count() < MAX_INFLIGHT_GROUPS
+        !stopping && self.group_count() < self.max_inflight_groups
     }
 
     #[cfg(feature = "chaos-testing")]
@@ -3150,7 +3160,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     }
 
     fn assert_invariants(&self) {
-        debug_assert!(self.groups.len() <= MAX_INFLIGHT_GROUPS);
+        debug_assert!(self.groups.len() <= self.max_inflight_groups);
         debug_assert_eq!(self.group_order.len(), self.groups.len());
         debug_assert!(self.active_durability_op_count() <= self.max_active_durability_ops);
         debug_assert!(self.staged_sqes + self.outstanding_sqes <= MAX_OUTSTANDING_SQES);
@@ -3226,7 +3236,6 @@ pub(crate) struct GroupSlots {
     active_groups: AtomicUsize,
     capacity_waiters: AtomicUsize,
     available: Condvar,
-    #[cfg(test)]
     limit: usize,
 }
 
@@ -3255,13 +3264,11 @@ impl GroupSlots {
             active_groups: AtomicUsize::new(0),
             capacity_waiters: AtomicUsize::new(0),
             available: Condvar::new(),
-            #[cfg(test)]
-            limit: MAX_INFLIGHT_GROUPS,
+            limit: DEFAULT_INFLIGHT_GROUPS,
         }
     }
 
-    #[cfg(test)]
-    fn with_limit(limit: usize) -> Self {
+    pub(crate) fn with_limit(limit: usize) -> Self {
         assert!(limit > 0, "WAL worker group-slot limit must be nonzero");
         assert!(
             limit <= MAX_INFLIGHT_GROUPS,
@@ -3280,14 +3287,7 @@ impl GroupSlots {
     }
 
     fn limit(&self) -> usize {
-        #[cfg(test)]
-        {
-            self.limit
-        }
-        #[cfg(not(test))]
-        {
-            MAX_INFLIGHT_GROUPS
-        }
+        self.limit
     }
 }
 
@@ -3652,11 +3652,43 @@ impl<B: WorkerBuffer> IoWorker<B> {
         Self::spawn_with_group_ordering(wal_file, buffer_pool, async_write_min_bytes, true)
     }
 
+    pub(crate) fn spawn_with_group_limit(
+        wal_file: Arc<File>,
+        buffer_pool: Arc<ArrayQueue<B>>,
+        async_write_min_bytes: Option<usize>,
+        allow_out_of_order_groups: bool,
+        group_limit: usize,
+    ) -> Result<Self> {
+        Self::spawn_with_group_ordering_and_limit(
+            wal_file,
+            buffer_pool,
+            async_write_min_bytes,
+            allow_out_of_order_groups,
+            Some(group_limit),
+        )
+    }
+
     fn spawn_with_group_ordering(
         wal_file: Arc<File>,
         buffer_pool: Arc<ArrayQueue<B>>,
         async_write_min_bytes: Option<usize>,
         allow_out_of_order_groups: bool,
+    ) -> Result<Self> {
+        Self::spawn_with_group_ordering_and_limit(
+            wal_file,
+            buffer_pool,
+            async_write_min_bytes,
+            allow_out_of_order_groups,
+            None,
+        )
+    }
+
+    fn spawn_with_group_ordering_and_limit(
+        wal_file: Arc<File>,
+        buffer_pool: Arc<ArrayQueue<B>>,
+        async_write_min_bytes: Option<usize>,
+        allow_out_of_order_groups: bool,
+        group_limit: Option<usize>,
     ) -> Result<Self> {
         let (completion_tx, completion_rx) = unbounded::<GroupWriteResult>();
         let failure_events = completion_tx.clone();
@@ -3670,8 +3702,7 @@ impl<B: WorkerBuffer> IoWorker<B> {
                 receiver: Some(completion_rx),
                 failure_events: Some(failure_events),
                 durability_handler: None,
-                #[cfg(test)]
-                group_limit: None,
+                group_limit,
             },
         )
     }
@@ -3694,12 +3725,10 @@ impl<B: WorkerBuffer> IoWorker<B> {
             allow_out_of_order_groups,
             completion_handle,
             make_handler,
-            #[cfg(test)]
             None,
         )
     }
 
-    #[cfg(test)]
     pub(crate) fn spawn_embedded_durability_with_group_limit<F>(
         wal_file: Arc<File>,
         buffer_pool: Arc<ArrayQueue<B>>,
@@ -3730,7 +3759,7 @@ impl<B: WorkerBuffer> IoWorker<B> {
         allow_out_of_order_groups: bool,
         completion_handle: WalV8WorkerCompletionHandle,
         make_handler: F,
-        #[cfg(test)] group_limit: Option<usize>,
+        group_limit: Option<usize>,
     ) -> Result<Self>
     where
         F: FnOnce(Arc<WalSyncProgress>) -> Box<dyn DurabilityCqeHandler<B> + Send>,
@@ -3750,7 +3779,6 @@ impl<B: WorkerBuffer> IoWorker<B> {
                 receiver: None,
                 failure_events: None,
                 durability_handler: Some(handler),
-                #[cfg(test)]
                 group_limit,
             },
         )
@@ -3777,13 +3805,11 @@ impl<B: WorkerBuffer> IoWorker<B> {
                 receiver: None,
                 failure_events: None,
                 durability_handler: None,
-                #[cfg(test)]
                 group_limit: None,
             },
         )
     }
 
-    #[cfg(test)]
     pub(crate) fn spawn_cursor_direct_completions_with_group_limit(
         wal_file: Arc<File>,
         buffer_pool: Arc<ArrayQueue<B>>,
@@ -3840,15 +3866,11 @@ impl<B: WorkerBuffer> IoWorker<B> {
         let completion_receiver = completion.receiver;
         let failure_events = completion.failure_events;
         let durability_handler = completion.durability_handler;
-        #[cfg(test)]
         let group_limit = completion.group_limit;
 
         let (command_tx, command_rx) = unbounded();
         let (startup_tx, startup_rx) = bounded::<Result<()>>(1);
-        #[cfg(test)]
         let slots = Arc::new(group_limit.map_or_else(GroupSlots::new, GroupSlots::with_limit));
-        #[cfg(not(test))]
-        let slots = Arc::new(GroupSlots::new());
         let worker_slots = Arc::clone(&slots);
         let worker_sync_progress = Arc::clone(&sync_progress);
         let worker_file = Arc::clone(&wal_file);
@@ -4295,7 +4317,7 @@ fn run_worker<B: WorkerBuffer>(
     allow_out_of_order_groups: bool,
     mut durability_handler: Option<Box<dyn DurabilityCqeHandler<B> + Send>>,
 ) -> Result<()> {
-    let mut core = WorkerCore::<B>::with_ordering(allow_out_of_order_groups);
+    let mut core = WorkerCore::<B>::with_limits(allow_out_of_order_groups, slots.limit());
     if let Some(handler) = durability_handler.as_deref() {
         core.set_max_active_durability_ops(handler.max_active_durability_ops());
         #[cfg(feature = "bench")]
@@ -7345,7 +7367,7 @@ mod tests {
 
         let drops = Arc::new(AtomicUsize::new(0));
         let mut core = WorkerCore::new();
-        for ticket in 0..super::MAX_INFLIGHT_GROUPS as u64 {
+        for ticket in 0..super::DEFAULT_INFLIGHT_GROUPS as u64 {
             core.enqueue(make_group(
                 ticket..ticket + 1,
                 (ticket + 1) * DIRECT_IO_ALIGNMENT as u64,
@@ -7355,7 +7377,7 @@ mod tests {
             ))
             .expect("fill worker groups");
         }
-        let requests = submitted_ids(&mut core, super::MAX_INFLIGHT_GROUPS);
+        let requests = submitted_ids(&mut core, super::DEFAULT_INFLIGHT_GROUPS);
         let (fake_cq, mut peer) = UnixStream::pair().expect("fake CQ socket");
         peer.write_all(b"completion").expect("make CQ ready");
         let wake = WorkerWake::new().expect("eventfd");
@@ -7398,7 +7420,36 @@ mod tests {
             );
         }
         assert!(core.is_idle());
-        assert_eq!(drops.load(Ordering::Acquire), super::MAX_INFLIGHT_GROUPS);
+        assert_eq!(
+            drops.load(Ordering::Acquire),
+            super::DEFAULT_INFLIGHT_GROUPS
+        );
+    }
+
+    #[test]
+    fn worker_core_respects_128_group_limit() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::with_limits(true, 128);
+        for ticket in 0..128_u64 {
+            core.enqueue(make_group(
+                ticket..ticket + 1,
+                (ticket + 1) * DIRECT_IO_ALIGNMENT as u64,
+                1,
+                DIRECT_IO_ALIGNMENT,
+                &drops,
+            ))
+            .expect("enqueue group within 128 limit");
+        }
+        assert!(matches!(
+            core.enqueue(make_group(
+                128..129,
+                129 * DIRECT_IO_ALIGNMENT as u64,
+                1,
+                DIRECT_IO_ALIGNMENT,
+                &drops,
+            )),
+            Err(WorkerError::TooManyGroups)
+        ));
     }
 
     #[test]
