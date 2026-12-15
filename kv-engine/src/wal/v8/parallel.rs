@@ -232,20 +232,21 @@ impl Drop for DurabilityStateGuard<'_> {
     fn drop(&mut self) {
         let mut state = self.state.take().unwrap();
         let mut waking = Vec::new();
-        if !state.async_waiters.is_empty() {
-            if state.poisoned {
-                waking.extend(std::mem::take(&mut state.async_waiters).into_values());
+        if !state.protocol.async_waiters.is_empty() {
+            if state.protocol.poisoned {
+                waking.extend(std::mem::take(&mut state.protocol.async_waiters).into_values());
             } else {
-                let durable_end = state.durable_ticket_end;
+                let durable_end = state.protocol.durable_ticket_end;
                 while state
+                    .protocol
                     .async_waiters
                     .first_key_value()
                     .is_some_and(|((end, _), _)| *end <= durable_end)
                 {
-                    waking.push(state.async_waiters.pop_first().unwrap().1);
+                    waking.push(state.protocol.async_waiters.pop_first().unwrap().1);
                 }
             }
-            if let Some(deferred) = &mut state.segment_driver_wakes
+            if let Some(deferred) = &mut state.protocol.segment_driver_wakes
                 && !waking.is_empty()
             {
                 deferred.append(&mut waking);
@@ -332,34 +333,35 @@ impl Future for WalV8AsyncDurabilityWaiter {
         let this = self.get_mut();
         let retry_notify = WorkerRetryNotifyGuard(&this.coordinator.inner);
         let mut state = this.coordinator.inner.state.lock();
-        if state.poisoned {
+        if state.protocol.poisoned {
             return Poll::Ready(Err(anyhow::anyhow!("v8 Parallel coordinator is poisoned")));
         }
-        if this.ticket_end > state.next_ticket {
+        if this.ticket_end > state.protocol.next_ticket {
             return Poll::Ready(Err(anyhow::anyhow!(
                 "v8 durability waiter names an unassigned ticket"
             )));
         }
-        if state.durable_ticket_end >= this.ticket_end {
+        if state.protocol.durable_ticket_end >= this.ticket_end {
             return Poll::Ready(Ok(()));
         }
 
         let id = match this.id {
             Some(id) => id,
             None => {
-                let id = state.next_async_waiter_id;
+                let id = state.protocol.next_async_waiter_id;
                 let Some(next) = id.checked_add(1) else {
                     return Poll::Ready(Err(anyhow::anyhow!(
                         "v8 async durability waiter ID overflow"
                     )));
                 };
-                state.next_async_waiter_id = next;
+                state.protocol.next_async_waiter_id = next;
                 this.id = Some(id);
                 id
             }
         };
         let key = (this.ticket_end, id);
         if state
+            .protocol
             .async_waiters
             .get(&key)
             .is_some_and(|old| old.will_wake(cx.waker()))
@@ -376,13 +378,13 @@ impl Future for WalV8AsyncDurabilityWaiter {
         }
         let _retry_notify = WorkerRetryNotifyGuard(&this.coordinator.inner);
         let mut state = this.coordinator.inner.state.lock();
-        if state.poisoned {
+        if state.protocol.poisoned {
             return Poll::Ready(Err(anyhow::anyhow!("v8 Parallel coordinator is poisoned")));
         }
-        if state.durable_ticket_end >= this.ticket_end {
+        if state.protocol.durable_ticket_end >= this.ticket_end {
             return Poll::Ready(Ok(()));
         }
-        let old = state.async_waiters.insert(key, waker);
+        let old = state.protocol.async_waiters.insert(key, waker);
         drop(state);
         drop(old);
         Poll::Pending
@@ -398,6 +400,7 @@ impl Drop for WalV8AsyncDurabilityWaiter {
                 .inner
                 .state
                 .lock()
+                .protocol
                 .async_waiters
                 .remove(&(self.ticket_end, id));
             drop(old);
@@ -429,16 +432,16 @@ struct CoordinatorInner {
     /// DATA submitter can identify a lone admitted head without taking the
     /// coordinator lock under its submission lock.
     admitted_ticket_end: AtomicU64,
-    /// Mirrors the monotonically non-decreasing `state.durable_ticket_end` so
+    /// Mirrors the monotonically non-decreasing `state.protocol.durable_ticket_end` so
     /// `poison_ticket_prefix_if_pending` can verify already-published prefixes
     /// without re-acquiring `state.lock()`.
     durable_ticket_end_atomic: AtomicU64,
-    /// Mirrors whether `state.segment_driver_wakes` is non-empty so
+    /// Mirrors whether `state.protocol.segment_driver_wakes` is non-empty so
     /// `wake_segment_driver_waiters*` can skip acquiring `state.lock()` on
     /// sync workloads with no queued async wakers.
     segment_driver_wakes_pending: AtomicBool,
     outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize,
-    /// Mirrors `state.tickets.len()` so batch admission combiners can stop
+    /// Mirrors `state.legacy.tickets.len()` so batch admission combiners can stop
     /// before hitting the `max_inflight_tickets` blocking condvar.
     inflight_tickets: std::sync::atomic::AtomicUsize,
     /// Avoid timestamping every DATA completion unless detailed sync
@@ -888,34 +891,12 @@ pub(super) struct SegmentDurabilityCycleTrace {
     pub(super) first_ready_at: Option<(u64, Instant)>,
 }
 
-struct CoordinatorState {
+struct SharedProtocolState {
     durable_ticket_end: u64,
     durable_prefix_digest: WalV8Digest,
-    folded_ticket_end: u64,
-    folded_prefix_digest: WalV8Digest,
-    /// Exclusive end of the prefix whose frames, DATA and ordered digest
-    /// were validated by the driver. Only Coordinator-owned state moves it.
-    ready_cursor: Option<WalV8ReadyCursor>,
-    /// Cursor mode lends this buffer to the elected driver until handoff.
-    completion_batch: Option<Vec<WalV8CompletedGroupEvent>>,
-    #[cfg(feature = "bench")]
-    progress_diagnostics: WalV8ProgressDiagnostics,
-    #[cfg(feature = "bench")]
-    cycle_trace_state: Option<SegmentDurabilityCycleTrace>,
-    #[cfg(feature = "bench")]
-    last_scanned_ready_ticket_end: u64,
     next_ticket: u64,
     last_commit_ts: u64,
     last_recorded_at: Option<RecordedAt>,
-    reserved_bytes: u64,
-    reserved_preparation_bytes: u64,
-    tickets: VecDeque<TicketState>,
-    outstanding_batch_tickets: usize,
-    /// Read-only mirror of `FrontierAllocatorState::last_frontier_ticket_end`,
-    /// updated under `state.lock()` during `finish_durable_publish_locked()` so
-    /// non-blocking Coordinator-mode `try_frontier_ready_snapshot()` never blocks
-    /// on `allocator.lock()`.
-    last_frontier_ticket_end: u64,
     change_generation: u64,
     changed_waiters: usize,
     durability_generation: u64,
@@ -927,6 +908,10 @@ struct CoordinatorState {
     segment_driver_wakes: Option<Vec<Waker>>,
     closed: bool,
     poisoned: bool,
+    #[cfg(feature = "bench")]
+    durability_notification_generation: u64,
+    #[cfg(feature = "bench")]
+    durable_publish_sample_timestamps: BTreeMap<u64, Instant>,
     #[cfg(test)]
     ticket_admission_waiters: usize,
     #[cfg(test)]
@@ -937,16 +922,6 @@ struct CoordinatorState {
     durable_followers: usize,
     #[cfg(test)]
     follower_wait_returns_for_test: u64,
-    #[cfg(feature = "bench")]
-    ordered_link_hash_cpu_ns: u64,
-    #[cfg(feature = "bench")]
-    completion_timeline_frontier_ready_end: u64,
-    #[cfg(feature = "bench")]
-    completion_timeline_samples: BTreeMap<u64, PendingCompletionTimeline>,
-    #[cfg(feature = "bench")]
-    durability_notification_generation: u64,
-    #[cfg(feature = "bench")]
-    durable_publish_sample_timestamps: BTreeMap<u64, Instant>,
     #[cfg(test)]
     publish_notify_all_count: u64,
     #[cfg(test)]
@@ -955,6 +930,46 @@ struct CoordinatorState {
     driver_drop_notify_all_count: u64,
     #[cfg(test)]
     driver_drop_notify_one_count: u64,
+}
+
+struct ResourceAccounting {
+    reserved_bytes: u64,
+    reserved_preparation_bytes: u64,
+    outstanding_batch_tickets: usize,
+}
+
+struct LegacyDriverState {
+    tickets: VecDeque<TicketState>,
+    folded_ticket_end: u64,
+    folded_prefix_digest: WalV8Digest,
+    /// Exclusive end of the prefix whose frames, DATA and ordered digest
+    /// were validated by the driver. Only Coordinator-owned state moves it.
+    ready_cursor: Option<WalV8ReadyCursor>,
+    /// Cursor mode lends this buffer to the elected driver until handoff.
+    completion_batch: Option<Vec<WalV8CompletedGroupEvent>>,
+    /// Read-only mirror of `FrontierAllocatorState::last_frontier_ticket_end`,
+    /// updated under `state.lock()` during `finish_durable_publish_locked()` so
+    /// non-blocking Coordinator-mode `try_frontier_ready_snapshot()` never blocks
+    /// on `allocator.lock()`.
+    last_frontier_ticket_end: u64,
+    #[cfg(feature = "bench")]
+    progress_diagnostics: WalV8ProgressDiagnostics,
+    #[cfg(feature = "bench")]
+    cycle_trace_state: Option<SegmentDurabilityCycleTrace>,
+    #[cfg(feature = "bench")]
+    last_scanned_ready_ticket_end: u64,
+    #[cfg(feature = "bench")]
+    ordered_link_hash_cpu_ns: u64,
+    #[cfg(feature = "bench")]
+    completion_timeline_frontier_ready_end: u64,
+    #[cfg(feature = "bench")]
+    completion_timeline_samples: BTreeMap<u64, PendingCompletionTimeline>,
+}
+
+struct CoordinatorState {
+    protocol: SharedProtocolState,
+    resources: ResourceAccounting,
+    legacy: LegacyDriverState,
 }
 
 thread_local! {
@@ -1117,7 +1132,10 @@ fn apply_data_group_completion_locked(
     #[cfg(feature = "bench")] timeline_sampled: bool,
     #[cfg(feature = "bench")] data_completed_at: Option<Instant>,
 ) -> Result<WalV8DataGroupCompletionMetrics> {
-    ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+    ensure!(
+        !state.protocol.poisoned,
+        "v8 Parallel coordinator is poisoned"
+    );
     let ticket_count = tickets
         .end
         .checked_sub(tickets.start)
@@ -1131,17 +1149,18 @@ fn apply_data_group_completion_locked(
     #[cfg(feature = "bench")]
     let ticket_lookup_started_cpu =
         timeline_sampled.then(crate::wal::v8::digest::thread_cpu_time_ns);
-    let start_index = if state.ready_cursor.is_some() {
+    let start_index = if state.legacy.ready_cursor.is_some() {
         tickets
             .start
-            .checked_sub(state.durable_ticket_end)
+            .checked_sub(state.protocol.durable_ticket_end)
             .and_then(|offset| {
                 usize::try_from(offset)
                     .ok()
-                    .filter(|&index| index < state.tickets.len())
+                    .filter(|&index| index < state.legacy.tickets.len())
             })
     } else {
         state
+            .legacy
             .tickets
             .iter()
             .position(|entry| entry.assignment.segment_ticket == tickets.start)
@@ -1170,12 +1189,13 @@ fn apply_data_group_completion_locked(
         .checked_add(ticket_count)
         .context("v8 DATA-completion group index overflows")?;
     ensure!(
-        end_index <= state.tickets.len(),
+        end_index <= state.legacy.tickets.len(),
         "v8 DATA-completion group extends past admitted tickets"
     );
 
     let mut all_complete = true;
     for (offset, entry) in state
+        .legacy
         .tickets
         .iter()
         .skip(start_index)
@@ -1196,6 +1216,7 @@ fn apply_data_group_completion_locked(
     ensure!(
         all_complete
             || !state
+                .legacy
                 .tickets
                 .iter()
                 .skip(start_index)
@@ -1228,6 +1249,7 @@ fn apply_data_group_completion_locked(
     #[cfg(feature = "bench")]
     let mark_started_cpu = timeline_sampled.then(crate::wal::v8::digest::thread_cpu_time_ns);
     for entry in state
+        .legacy
         .tickets
         .iter_mut()
         .skip(start_index)
@@ -1532,12 +1554,15 @@ impl WalV8ParallelCoordinator {
     ) -> ShadowCoordinatorDurabilitySnapshot {
         let state = self.inner.state.lock();
         let ready_ticket_end = state
+            .legacy
             .ready_cursor
-            .map_or(state.durable_ticket_end, |cursor| cursor.ticket_end);
+            .map_or(state.protocol.durable_ticket_end, |cursor| {
+                cursor.ticket_end
+            });
         let ready_count =
-            usize::try_from(ready_ticket_end.saturating_sub(state.durable_ticket_end))
+            usize::try_from(ready_ticket_end.saturating_sub(state.protocol.durable_ticket_end))
                 .unwrap_or(0)
-                .min(state.tickets.len());
+                .min(state.legacy.tickets.len());
         let mut ready_prefix_digest = None;
         let mut ready_tail_assignment = None;
         let mut ready_tail_frame_buffer_bytes = None;
@@ -1545,7 +1570,7 @@ impl WalV8ParallelCoordinator {
         let mut ready_data_bytes = 0_u64;
         let mut ready_batch_ticket_count = 0_usize;
         if ready_count > 0 {
-            for ticket in state.tickets.iter().take(ready_count) {
+            for ticket in state.legacy.tickets.iter().take(ready_count) {
                 ready_reserved_bytes = ready_reserved_bytes.saturating_add(ticket.reserved_bytes);
                 ready_data_bytes =
                     ready_data_bytes.saturating_add(ticket.plan.frame_buffer_bytes as u64);
@@ -1553,17 +1578,17 @@ impl WalV8ParallelCoordinator {
                     ready_batch_ticket_count += 1;
                 }
             }
-            if let Some(last) = state.tickets.get(ready_count - 1) {
+            if let Some(last) = state.legacy.tickets.get(ready_count - 1) {
                 ready_prefix_digest = last.prefix_digest_after;
                 ready_tail_assignment = Some(last.assignment);
                 ready_tail_frame_buffer_bytes = Some(last.plan.frame_buffer_bytes);
             }
         }
         ShadowCoordinatorDurabilitySnapshot {
-            durable_ticket_end: state.durable_ticket_end,
-            durable_prefix_digest: state.durable_prefix_digest,
-            folded_ticket_end: state.folded_ticket_end,
-            folded_prefix_digest: state.folded_prefix_digest,
+            durable_ticket_end: state.protocol.durable_ticket_end,
+            durable_prefix_digest: state.protocol.durable_prefix_digest,
+            folded_ticket_end: state.legacy.folded_ticket_end,
+            folded_prefix_digest: state.legacy.folded_prefix_digest,
             ready_ticket_end,
             ready_prefix_digest,
             ready_tail_assignment,
@@ -1571,7 +1596,7 @@ impl WalV8ParallelCoordinator {
             ready_reserved_bytes,
             ready_data_bytes,
             ready_batch_ticket_count,
-            poisoned: state.poisoned,
+            poisoned: state.protocol.poisoned,
         }
     }
 
@@ -1590,14 +1615,14 @@ impl WalV8ParallelCoordinator {
         let state = self.inner.state.lock();
         let alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
         ensure!(
-            state.tickets.is_empty()
-                && state.next_ticket == state.durable_ticket_end
-                && state.reserved_bytes == 0
-                && state.reserved_preparation_bytes == 0
+            state.legacy.tickets.is_empty()
+                && state.protocol.next_ticket == state.protocol.durable_ticket_end
+                && state.resources.reserved_bytes == 0
+                && state.resources.reserved_preparation_bytes == 0
                 && alloc.pending_frontiers.is_empty()
-                && !state.durability_driver_active
-                && !state.closed
-                && !state.poisoned
+                && !state.protocol.durability_driver_active
+                && !state.protocol.closed
+                && !state.protocol.poisoned
                 && !alloc.poisoned,
             "v8 progress mode must be selected before Parallel admission"
         );
@@ -1609,11 +1634,11 @@ impl WalV8ParallelCoordinator {
         Self::new(
             header,
             WalV8ParallelConfig {
-                next_ticket: state.next_ticket,
+                next_ticket: state.protocol.next_ticket,
                 next_data_offset: alloc.next_data_offset,
-                last_commit_ts: state.last_commit_ts,
-                last_recorded_at: state.last_recorded_at,
-                durable_prefix_digest: state.durable_prefix_digest,
+                last_commit_ts: state.protocol.last_commit_ts,
+                last_recorded_at: state.protocol.last_recorded_at,
+                durable_prefix_digest: state.protocol.durable_prefix_digest,
                 max_inflight_tickets: self.inner.max_inflight_tickets,
                 max_inflight_bytes: self.inner.max_inflight_bytes,
                 max_file_size: self.inner.max_file_size,
@@ -1659,7 +1684,7 @@ impl WalV8ParallelCoordinator {
         Some(WalV8ProgressDiagnostics {
             token_accepts: self.inner.progress_token_accepts.load(Ordering::Relaxed),
             token_attempts: self.inner.progress_token_attempts.load(Ordering::Relaxed),
-            ..self.inner.state.lock().progress_diagnostics
+            ..self.inner.state.lock().legacy.progress_diagnostics
         })
     }
 
@@ -1761,7 +1786,7 @@ impl WalV8ParallelCoordinator {
             return;
         }
         let mut state = self.inner.state.lock();
-        if !state.poisoned {
+        if !state.protocol.poisoned {
             signal_durability_progress(&self.inner, &mut state);
         }
     }
@@ -1860,65 +1885,71 @@ impl WalV8ParallelCoordinator {
                     poisoned: false,
                 }),
                 state: Mutex::new(CoordinatorState {
-                    durable_ticket_end: config.next_ticket,
-                    durable_prefix_digest: config.durable_prefix_digest,
-                    folded_ticket_end: config.next_ticket,
-                    folded_prefix_digest: config.durable_prefix_digest,
-                    ready_cursor,
-                    completion_batch,
-                    #[cfg(feature = "bench")]
-                    progress_diagnostics: WalV8ProgressDiagnostics::default(),
-                    #[cfg(feature = "bench")]
-                    cycle_trace_state: None,
-                    #[cfg(feature = "bench")]
-                    last_scanned_ready_ticket_end: config.next_ticket,
-                    next_ticket: config.next_ticket,
-                    last_commit_ts: config.last_commit_ts,
-                    last_recorded_at: config.last_recorded_at,
-                    reserved_bytes: 0,
-                    reserved_preparation_bytes: 0,
-                    tickets,
-                    outstanding_batch_tickets: 0,
-                    last_frontier_ticket_end: config.next_ticket,
-                    change_generation: 0,
-                    changed_waiters: 0,
-                    durability_generation: 0,
-                    durability_driver_active: false,
-                    durability_driver_waiters: 0,
-                    follower_waiters: SmallVec::new(),
-                    async_waiters: BTreeMap::new(),
-                    next_async_waiter_id: 0,
-                    segment_driver_wakes: None,
-                    closed: false,
-                    poisoned: false,
-                    #[cfg(test)]
-                    ticket_admission_waiters: 0,
-                    #[cfg(test)]
-                    frontier_coalesce_waiters: 0,
-                    #[cfg(test)]
-                    durability_waiters: 0,
-                    #[cfg(test)]
-                    durable_followers: 0,
-                    #[cfg(test)]
-                    follower_wait_returns_for_test: 0,
-                    #[cfg(feature = "bench")]
-                    ordered_link_hash_cpu_ns: 0,
-                    #[cfg(feature = "bench")]
-                    completion_timeline_frontier_ready_end: config.next_ticket,
-                    #[cfg(feature = "bench")]
-                    completion_timeline_samples: BTreeMap::new(),
-                    #[cfg(feature = "bench")]
-                    durability_notification_generation: 0,
-                    #[cfg(feature = "bench")]
-                    durable_publish_sample_timestamps: BTreeMap::new(),
-                    #[cfg(test)]
-                    publish_notify_all_count: 0,
-                    #[cfg(test)]
-                    publish_notify_skipped_count: 0,
-                    #[cfg(test)]
-                    driver_drop_notify_all_count: 0,
-                    #[cfg(test)]
-                    driver_drop_notify_one_count: 0,
+                    protocol: SharedProtocolState {
+                        durable_ticket_end: config.next_ticket,
+                        durable_prefix_digest: config.durable_prefix_digest,
+                        next_ticket: config.next_ticket,
+                        last_commit_ts: config.last_commit_ts,
+                        last_recorded_at: config.last_recorded_at,
+                        change_generation: 0,
+                        changed_waiters: 0,
+                        durability_generation: 0,
+                        durability_driver_active: false,
+                        durability_driver_waiters: 0,
+                        follower_waiters: SmallVec::new(),
+                        async_waiters: BTreeMap::new(),
+                        next_async_waiter_id: 0,
+                        segment_driver_wakes: None,
+                        closed: false,
+                        poisoned: false,
+                        #[cfg(feature = "bench")]
+                        durability_notification_generation: 0,
+                        #[cfg(feature = "bench")]
+                        durable_publish_sample_timestamps: BTreeMap::new(),
+                        #[cfg(test)]
+                        ticket_admission_waiters: 0,
+                        #[cfg(test)]
+                        frontier_coalesce_waiters: 0,
+                        #[cfg(test)]
+                        durability_waiters: 0,
+                        #[cfg(test)]
+                        durable_followers: 0,
+                        #[cfg(test)]
+                        follower_wait_returns_for_test: 0,
+                        #[cfg(test)]
+                        publish_notify_all_count: 0,
+                        #[cfg(test)]
+                        publish_notify_skipped_count: 0,
+                        #[cfg(test)]
+                        driver_drop_notify_all_count: 0,
+                        #[cfg(test)]
+                        driver_drop_notify_one_count: 0,
+                    },
+                    resources: ResourceAccounting {
+                        reserved_bytes: 0,
+                        reserved_preparation_bytes: 0,
+                        outstanding_batch_tickets: 0,
+                    },
+                    legacy: LegacyDriverState {
+                        tickets,
+                        folded_ticket_end: config.next_ticket,
+                        folded_prefix_digest: config.durable_prefix_digest,
+                        ready_cursor,
+                        completion_batch,
+                        last_frontier_ticket_end: config.next_ticket,
+                        #[cfg(feature = "bench")]
+                        progress_diagnostics: WalV8ProgressDiagnostics::default(),
+                        #[cfg(feature = "bench")]
+                        cycle_trace_state: None,
+                        #[cfg(feature = "bench")]
+                        last_scanned_ready_ticket_end: config.next_ticket,
+                        #[cfg(feature = "bench")]
+                        ordered_link_hash_cpu_ns: 0,
+                        #[cfg(feature = "bench")]
+                        completion_timeline_frontier_ready_end: config.next_ticket,
+                        #[cfg(feature = "bench")]
+                        completion_timeline_samples: BTreeMap::new(),
+                    },
                 }),
                 changed: Condvar::new(),
                 durability_changed: Condvar::new(),
@@ -1981,6 +2012,7 @@ impl WalV8ParallelCoordinator {
     pub(crate) fn admitted_window(&self) -> Vec<WalV8TicketProgress> {
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         match state
+            .legacy
             .tickets
             .iter()
             .map(|ticket| ticket_progress(&self.inner, ticket))
@@ -2001,19 +2033,24 @@ impl WalV8ParallelCoordinator {
     ) -> Result<WalV8DataGroupWindow> {
         ensure!(max_tickets > 0, "v8 DATA group window must be nonempty");
         let state = self.inner.state.lock();
-        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         ensure!(
-            first_ticket >= state.durable_ticket_end && first_ticket <= state.next_ticket,
+            !state.protocol.poisoned,
+            "v8 Parallel coordinator is poisoned"
+        );
+        ensure!(
+            first_ticket >= state.protocol.durable_ticket_end
+                && first_ticket <= state.protocol.next_ticket,
             "v8 DATA group starts outside the admitted window"
         );
-        let count =
-            usize::try_from((state.next_ticket - first_ticket).min(u64::try_from(max_tickets)?))?;
+        let count = usize::try_from(
+            (state.protocol.next_ticket - first_ticket).min(u64::try_from(max_tickets)?),
+        )?;
         let ticket_count = count;
         ensure!(ticket_count > 0, "v8 DATA group has no admitted tickets");
 
         Ok(WalV8DataGroupWindow {
             ticket_end: first_ticket + u64::try_from(ticket_count)?,
-            closed: state.closed,
+            closed: state.protocol.closed,
         })
     }
 
@@ -2036,7 +2073,8 @@ impl WalV8ParallelCoordinator {
         );
         let state = self.inner.state.lock();
         ensure!(
-            state.next_ticket == state.durable_ticket_end && state.tickets.is_empty(),
+            state.protocol.next_ticket == state.protocol.durable_ticket_end
+                && state.legacy.tickets.is_empty(),
             "lightweight v8 progress counters must be configured before admission"
         );
         self.inner
@@ -2091,11 +2129,11 @@ impl WalV8ParallelCoordinator {
     /// Return the contiguous head prefix whose DATA frames are ready to submit.
     pub(crate) fn frame_ready_prefix(&self) -> Vec<WalV8TicketProgress> {
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
-        if state.poisoned {
+        if state.protocol.poisoned {
             return Vec::new();
         }
         let mut prefix = Vec::new();
-        for ticket in &state.tickets {
+        for ticket in &state.legacy.tickets {
             match ticket_progress(&self.inner, ticket) {
                 Ok(progress) if progress.frames_ready => prefix.push(progress),
                 Ok(_) => break,
@@ -2112,11 +2150,11 @@ impl WalV8ParallelCoordinator {
     /// and DATA completion are ready for an embedded FRONTIER.
     pub(crate) fn frontier_ready_prefix(&self) -> Vec<WalV8TicketProgress> {
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
-        if state.poisoned {
+        if state.protocol.poisoned {
             return Vec::new();
         }
         let mut prefix = Vec::new();
-        for ticket in &state.tickets {
+        for ticket in &state.legacy.tickets {
             match ticket_progress(&self.inner, ticket) {
                 Ok(progress) if progress.is_frontier_ready() => prefix.push(progress),
                 Ok(_) => break,
@@ -2146,13 +2184,15 @@ impl WalV8ParallelCoordinator {
             let deadline = Instant::now() + budget;
             let mut waited = false;
             loop {
-                if state.closed
-                    || state.poisoned
+                if state.protocol.closed
+                    || state.protocol.poisoned
                     || !state
+                        .legacy
                         .tickets
                         .front()
                         .is_some_and(TicketState::is_frontier_ready)
                     || !state
+                        .legacy
                         .tickets
                         .iter()
                         .any(|ticket| !ticket.is_frontier_ready())
@@ -2165,14 +2205,14 @@ impl WalV8ParallelCoordinator {
                 waited = true;
                 #[cfg(test)]
                 {
-                    state.frontier_coalesce_waiters += 1;
+                    state.protocol.frontier_coalesce_waiters += 1;
                 }
                 self.inner
                     .durability_changed
                     .wait_for(&mut state, remaining);
                 #[cfg(test)]
                 {
-                    state.frontier_coalesce_waiters -= 1;
+                    state.protocol.frontier_coalesce_waiters -= 1;
                 }
             }
 
@@ -2211,13 +2251,15 @@ impl WalV8ParallelCoordinator {
             if capture_metrics {
                 observation.loop_check_count = observation.loop_check_count.saturating_add(1);
             }
-            if state.closed
-                || state.poisoned
+            if state.protocol.closed
+                || state.protocol.poisoned
                 || !state
+                    .legacy
                     .tickets
                     .front()
                     .is_some_and(TicketState::is_frontier_ready)
                 || !state
+                    .legacy
                     .tickets
                     .iter()
                     .any(|ticket| !ticket.is_frontier_ready())
@@ -2233,11 +2275,12 @@ impl WalV8ParallelCoordinator {
             }
             #[cfg(test)]
             {
-                state.frontier_coalesce_waiters += 1;
+                state.protocol.frontier_coalesce_waiters += 1;
             }
-            let prior_generation = state.durability_generation;
+            let prior_generation = state.protocol.durability_generation;
             let prior_ready = capture_metrics.then(|| {
                 state
+                    .legacy
                     .tickets
                     .iter()
                     .take_while(|ticket| ticket.is_frontier_ready())
@@ -2265,13 +2308,14 @@ impl WalV8ParallelCoordinator {
                     observation.condvar_timeout_returns =
                         observation.condvar_timeout_returns.saturating_add(1);
                 }
-                if state.durability_generation != prior_generation {
+                if state.protocol.durability_generation != prior_generation {
                     observation.condvar_generation_changed_returns = observation
                         .condvar_generation_changed_returns
                         .saturating_add(1);
                 }
                 if prior_ready.is_some_and(|before| {
                     state
+                        .legacy
                         .tickets
                         .iter()
                         .take_while(|ticket| ticket.is_frontier_ready())
@@ -2290,7 +2334,7 @@ impl WalV8ParallelCoordinator {
             }
             #[cfg(test)]
             {
-                state.frontier_coalesce_waiters -= 1;
+                state.protocol.frontier_coalesce_waiters -= 1;
             }
         }
 
@@ -2321,7 +2365,7 @@ impl WalV8ParallelCoordinator {
         match frontier_ready_snapshot_locked(&self.inner, &state, capture_monotonic_ns) {
             Ok(snapshot) => snapshot,
             Err(_) => {
-                let durable_ticket_end = state.durable_ticket_end;
+                let durable_ticket_end = state.protocol.durable_ticket_end;
                 poison_locked(&self.inner, &mut state);
                 let mut snapshot = empty_frontier_ready_snapshot();
                 snapshot.durable_ticket_end = durable_ticket_end;
@@ -2341,7 +2385,7 @@ impl WalV8ParallelCoordinator {
         match frontier_ready_snapshot_locked(&self.inner, &state, false) {
             Ok(snapshot) => Some(snapshot),
             Err(_) => {
-                let durable_ticket_end = state.durable_ticket_end;
+                let durable_ticket_end = state.protocol.durable_ticket_end;
                 poison_locked(&self.inner, &mut state);
                 let mut snapshot = empty_frontier_ready_snapshot();
                 snapshot.durable_ticket_end = durable_ticket_end;
@@ -2374,7 +2418,10 @@ impl WalV8ParallelCoordinator {
         state: &mut DurabilityStateGuard<'_>,
         groups: &[Range<u64>],
     ) -> Result<WalV8FrontierReadySnapshot> {
-        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+        ensure!(
+            !state.protocol.poisoned,
+            "v8 Parallel coordinator is poisoned"
+        );
 
         for tickets in groups {
             let applied = apply_data_group_completion_locked(
@@ -2498,10 +2545,13 @@ impl WalV8ParallelCoordinator {
                 );
         }
         ensure!(
-            state.durability_driver_active,
+            state.protocol.durability_driver_active,
             "v8 progress-ring advance has no active durability driver"
         );
-        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+        ensure!(
+            !state.protocol.poisoned,
+            "v8 Parallel coordinator is poisoned"
+        );
 
         #[cfg(feature = "bench")]
         let completion_apply_wall_started = timing.as_ref().map(|_| Instant::now());
@@ -2549,7 +2599,7 @@ impl WalV8ParallelCoordinator {
         }
 
         #[cfg(feature = "bench")]
-        let fold_cpu_before = state.ordered_link_hash_cpu_ns;
+        let fold_cpu_before = state.legacy.ordered_link_hash_cpu_ns;
         #[cfg(feature = "bench")]
         let digest_fold_wall_started = timing.as_ref().map(|_| Instant::now());
         #[cfg(feature = "bench")]
@@ -2604,6 +2654,7 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")]
         {
             let fold_cpu_ns = state
+                .legacy
                 .ordered_link_hash_cpu_ns
                 .saturating_sub(fold_cpu_before);
             if fold_cpu_ns != 0
@@ -2616,7 +2667,7 @@ impl WalV8ParallelCoordinator {
         // Applying progress does not free admission capacity. The owner
         // already has the progress token, and durable publication wakes
         // admission and ACK waiters.
-        let snapshot = if let Some(cursor) = state.ready_cursor
+        let snapshot = if let Some(cursor) = state.legacy.ready_cursor
             && !capture_monotonic_ns
         {
             cursor_frontier_snapshot_locked(&state, cursor)
@@ -2629,10 +2680,11 @@ impl WalV8ParallelCoordinator {
                 if capture_monotonic_ns
                     || self.inner.progress_counters_enabled.load(Ordering::Acquire)
                 {
-                    let ready_end = state.durable_ticket_end + snapshot.ready_prefix.len() as u64;
-                    let advanced = ready_end > state.last_scanned_ready_ticket_end;
-                    state.last_scanned_ready_ticket_end = ready_end;
-                    let stats = &mut state.progress_diagnostics;
+                    let ready_end =
+                        state.protocol.durable_ticket_end + snapshot.ready_prefix.len() as u64;
+                    let advanced = ready_end > state.legacy.last_scanned_ready_ticket_end;
+                    state.legacy.last_scanned_ready_ticket_end = ready_end;
+                    let stats = &mut state.legacy.progress_diagnostics;
                     stats.owner_scans += 1;
                     stats.scans_without_ready_progress += u64::from(!advanced);
                     stats.completion_events_drained += events.len() as u64;
@@ -2700,8 +2752,12 @@ impl WalV8ParallelCoordinator {
         }
 
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
-        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+        ensure!(
+            !state.protocol.poisoned,
+            "v8 Parallel coordinator is poisoned"
+        );
         let Some(index) = state
+            .legacy
             .tickets
             .iter()
             .position(|entry| entry.assignment.segment_ticket == ticket)
@@ -2709,10 +2765,10 @@ impl WalV8ParallelCoordinator {
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 frame-ready event names an unknown ticket")
         };
-        if state.tickets[index].frames_ready {
+        if state.legacy.tickets[index].frames_ready {
             return Ok(None);
         }
-        state.tickets[index].frames_ready = true;
+        state.legacy.tickets[index].frames_ready = true;
         #[cfg(feature = "bench")]
         let frame_ready_at = sample_timeline.then(Instant::now);
         #[cfg(not(feature = "bench"))]
@@ -2735,8 +2791,12 @@ impl WalV8ParallelCoordinator {
     #[cfg(feature = "bench")]
     pub(crate) fn mark_data_write_started(&self, ticket: u64) -> Result<()> {
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
-        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+        ensure!(
+            !state.protocol.poisoned,
+            "v8 Parallel coordinator is poisoned"
+        );
         let Some(index) = state
+            .legacy
             .tickets
             .iter()
             .position(|entry| entry.assignment.segment_ticket == ticket)
@@ -2744,7 +2804,7 @@ impl WalV8ParallelCoordinator {
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 DATA-write start event names an unknown ticket")
         };
-        let frames_ready = match ticket_frames_ready(&self.inner, &state.tickets[index]) {
+        let frames_ready = match ticket_frames_ready(&self.inner, &state.legacy.tickets[index]) {
             Ok(frames_ready) => frames_ready,
             Err(error) => {
                 poison_locked(&self.inner, &mut state);
@@ -2752,13 +2812,13 @@ impl WalV8ParallelCoordinator {
             }
         };
         if !frames_ready
-            || state.tickets[index].data_complete
-            || state.tickets[index].data_write_started_at.is_some()
+            || state.legacy.tickets[index].data_complete
+            || state.legacy.tickets[index].data_write_started_at.is_some()
         {
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 DATA-write start event is invalid for its ticket")
         }
-        state.tickets[index].data_write_started_at = Some(Instant::now());
+        state.legacy.tickets[index].data_write_started_at = Some(Instant::now());
 
         Ok(())
     }
@@ -2782,8 +2842,12 @@ impl WalV8ParallelCoordinator {
         }
 
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
-        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+        ensure!(
+            !state.protocol.poisoned,
+            "v8 Parallel coordinator is poisoned"
+        );
         let Some(index) = state
+            .legacy
             .tickets
             .iter()
             .position(|entry| entry.assignment.segment_ticket == digest.segment_ticket)
@@ -2792,7 +2856,7 @@ impl WalV8ParallelCoordinator {
             anyhow::bail!("v8 digest-ready event names an unknown ticket")
         };
         let expected_batch_bytes =
-            match u64::try_from(state.tickets[index].plan.logical_batch_bytes) {
+            match u64::try_from(state.legacy.tickets[index].plan.logical_batch_bytes) {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     poison_locked(&self.inner, &mut state);
@@ -2805,25 +2869,25 @@ impl WalV8ParallelCoordinator {
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 digest-ready event does not match its admitted ticket");
         }
-        match state.tickets[index].digest_ready {
+        match state.legacy.tickets[index].digest_ready {
             Some(existing) if existing == digest => return Ok(0),
             Some(_) => {
                 poison_locked(&self.inner, &mut state);
                 anyhow::bail!("conflicting v8 digest-ready event")
             }
             None => {
-                state.tickets[index].digest_ready = Some(digest);
+                state.legacy.tickets[index].digest_ready = Some(digest);
                 #[cfg(feature = "bench")]
                 if self.inner.hol_diagnostics_enabled.load(Ordering::Acquire)
-                    && digest.segment_ticket > state.folded_ticket_end
+                    && digest.segment_ticket > state.legacy.folded_ticket_end
                 {
-                    state.tickets[index].digest_hol_started_at = Some(Instant::now());
+                    state.legacy.tickets[index].digest_hol_started_at = Some(Instant::now());
                 }
             }
         }
         #[cfg(feature = "bench")]
-        let cpu_before = state.ordered_link_hash_cpu_ns;
-        let folded_before = state.folded_ticket_end;
+        let cpu_before = state.legacy.ordered_link_hash_cpu_ns;
+        let folded_before = state.legacy.folded_ticket_end;
         let hol_profile: Option<Arc<crate::mem_table::WriteProfile>> = {
             #[cfg(feature = "bench")]
             {
@@ -2847,15 +2911,19 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")]
         advance_completion_timeline_prefix(&mut state);
         #[cfg(feature = "bench")]
-        let ordered_link_hash_cpu_ns = state.ordered_link_hash_cpu_ns.saturating_sub(cpu_before);
+        let ordered_link_hash_cpu_ns = state
+            .legacy
+            .ordered_link_hash_cpu_ns
+            .saturating_sub(cpu_before);
         #[cfg(not(feature = "bench"))]
         let ordered_link_hash_cpu_ns = 0;
         signal_change(&self.inner, &mut state);
         // DATA may complete before the producer digest. Only a newly folded
         // digest inside the contiguous ready prefix can unblock durability;
         // hashing in front of unfinished DATA is preparation progress only.
-        if state.folded_ticket_end > folded_before
+        if state.legacy.folded_ticket_end > folded_before
             && state
+                .legacy
                 .tickets
                 .iter()
                 .take_while(|ticket| ticket.is_frontier_ready())
@@ -2871,8 +2939,12 @@ impl WalV8ParallelCoordinator {
     /// already have been published, while digest readiness can arrive later.
     pub(crate) fn mark_data_complete(&self, ticket: u64) -> Result<()> {
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
-        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+        ensure!(
+            !state.protocol.poisoned,
+            "v8 Parallel coordinator is poisoned"
+        );
         let Some(index) = state
+            .legacy
             .tickets
             .iter()
             .position(|entry| entry.assignment.segment_ticket == ticket)
@@ -2889,23 +2961,23 @@ impl WalV8ParallelCoordinator {
                 }
             }
         } else {
-            state.tickets[index].frames_ready
+            state.legacy.tickets[index].frames_ready
         };
         if !frames_ready {
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 DATA completed before its frames were published ready");
         }
-        if state.tickets[index].data_complete {
+        if state.legacy.tickets[index].data_complete {
             return Ok(());
         }
-        state.tickets[index].data_complete = true;
+        state.legacy.tickets[index].data_complete = true;
         #[cfg(feature = "bench")]
         if self
             .inner
             .data_completion_timestamps_enabled
             .load(Ordering::Acquire)
         {
-            state.tickets[index].data_completed_at = Some(Instant::now());
+            state.legacy.tickets[index].data_completed_at = Some(Instant::now());
         }
         #[cfg(feature = "bench")]
         refresh_data_completion_order_hol(&self.inner, &mut state);
@@ -2975,11 +3047,14 @@ impl WalV8ParallelCoordinator {
 
         #[cfg(feature = "bench")]
         if let Some(group) = timeline {
-            ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+            ensure!(
+                !state.protocol.poisoned,
+                "v8 Parallel coordinator is poisoned"
+            );
             ensure!(
                 group.ticket_start < group.ticket_end
-                    && group.ticket_start >= state.durable_ticket_end
-                    && group.ticket_end <= state.next_ticket,
+                    && group.ticket_start >= state.protocol.durable_ticket_end
+                    && group.ticket_end <= state.protocol.next_ticket,
                 "v8 completion timeline names an invalid ticket range"
             );
             ensure!(
@@ -2991,21 +3066,22 @@ impl WalV8ParallelCoordinator {
                 "v8 completion timeline request is outside its group"
             );
             ensure!(
-                group.ticket_end > state.completion_timeline_frontier_ready_end,
+                group.ticket_end > state.legacy.completion_timeline_frontier_ready_end,
                 "v8 completion timeline was recorded after its prefix became ready"
             );
             ensure!(
-                state.completion_timeline_samples.len() < self.inner.max_inflight_tickets,
+                state.legacy.completion_timeline_samples.len() < self.inner.max_inflight_tickets,
                 "v8 completion timeline exceeded the bounded ticket window"
             );
             ensure!(
                 !state
+                    .legacy
                     .completion_timeline_samples
                     .contains_key(&group.ticket_end),
                 "v8 completion timeline duplicates a ticket range"
             );
             let ticket_end = group.ticket_end;
-            state.completion_timeline_samples.insert(
+            state.legacy.completion_timeline_samples.insert(
                 ticket_end,
                 PendingCompletionTimeline {
                     group,
@@ -3063,6 +3139,7 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")]
         let hol_blocker = timeline_sampled.then(|| {
             state
+                .legacy
                 .tickets
                 .iter()
                 .find(|entry| !entry.data_complete)
@@ -3129,6 +3206,7 @@ impl WalV8ParallelCoordinator {
                 .unwrap_or_default();
             let ticket_end = tickets.end;
             let pending = state
+                .legacy
                 .completion_timeline_samples
                 .get_mut(&ticket_end)
                 .context("sampled DATA completion timeline disappeared")?;
@@ -3278,7 +3356,10 @@ impl WalV8ParallelCoordinator {
     where
         F: FnOnce(WalV8FrontierReservation) -> Result<()>,
     {
-        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
+        ensure!(
+            !state.protocol.poisoned,
+            "v8 Parallel coordinator is poisoned"
+        );
         ensure!(!alloc.poisoned, "v8 Parallel coordinator is poisoned");
         ensure!(
             alloc.pending_frontiers.len() < alloc.max_pending_frontiers,
@@ -3292,12 +3373,13 @@ impl WalV8ParallelCoordinator {
             ticket_end >= alloc.reserved_frontier_floor,
             "v8 FRONTIER does not cover DATA allocated before its predecessor"
         );
-        let ticket_count = usize::try_from(ticket_end - state.durable_ticket_end)
+        let ticket_count = usize::try_from(ticket_end - state.protocol.durable_ticket_end)
             .context("v8 FRONTIER ticket count exceeds usize")?;
-        let ready = if let Some(cursor) = state.ready_cursor {
+        let ready = if let Some(cursor) = state.legacy.ready_cursor {
             let within_cursor = ticket_end <= cursor.ticket_end;
             if within_cursor
                 && !state
+                    .legacy
                     .tickets
                     .get(ticket_count - 1)
                     .is_some_and(|entry| entry.assignment.segment_ticket == ticket_end - 1)
@@ -3310,7 +3392,7 @@ impl WalV8ParallelCoordinator {
             within_cursor
         } else {
             let mut ready_count = 0;
-            for entry in &state.tickets {
+            for entry in &state.legacy.tickets {
                 match ticket_is_frontier_ready(&self.inner, entry) {
                     Ok(true) => ready_count += 1,
                     Ok(false) => break,
@@ -3329,6 +3411,7 @@ impl WalV8ParallelCoordinator {
             anyhow::bail!("v8 FRONTIER extends past the contiguous completed ticket prefix");
         }
         let Some(prefix_digest) = state
+            .legacy
             .tickets
             .get(ticket_count - 1)
             .and_then(|ticket| ticket.prefix_digest_after)
@@ -3448,7 +3531,7 @@ impl WalV8ParallelCoordinator {
     }
 
     /// Publish a FRONTIER reserved from a Worker-validated `ValidatedReadyPrefix`
-    /// (RFC 034 U4.1b), retiring the prefix without scanning `state.tickets` for
+    /// (RFC 034 U4.1b), retiring the prefix without scanning `state.legacy.tickets` for
     /// `data_complete` or `prefix_digest_after`.
     pub(crate) fn publish_durable_frontier_with_validated_prefix(
         &self,
@@ -3499,8 +3582,14 @@ impl WalV8ParallelCoordinator {
         let coordinator_lock_wait_cpu_ns = lock_wait_cpu_started
             .map(|started| super::digest::thread_cpu_time_ns().saturating_sub(started))
             .unwrap_or_default();
-        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
-        let Some(ticket_span) = reservation.ticket_end.checked_sub(state.durable_ticket_end) else {
+        ensure!(
+            !state.protocol.poisoned,
+            "v8 Parallel coordinator is poisoned"
+        );
+        let Some(ticket_span) = reservation
+            .ticket_end
+            .checked_sub(state.protocol.durable_ticket_end)
+        else {
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 durable FRONTIER moves the ticket boundary backwards");
         };
@@ -3528,36 +3617,36 @@ impl WalV8ParallelCoordinator {
             }
         }
         if ticket_count == 0
-            || ticket_count > state.tickets.len()
+            || ticket_count > state.legacy.tickets.len()
             || prefix.segment_incarnation != self.inner.segment_incarnation
-            || prefix.ticket_start != state.durable_ticket_end
+            || prefix.ticket_start != state.protocol.durable_ticket_end
             || prefix.ticket_end != reservation.ticket_end
             || prefix.prefix_digest != reservation.prefix_digest
             || reservation.preceding_ticket_end < reservation.ticket_end
-            || reservation.preceding_ticket_end > state.next_ticket
+            || reservation.preceding_ticket_end > state.protocol.next_ticket
             || frontier_end > self.inner.max_file_size
-            || prefix.reserved_bytes > state.reserved_bytes
-            || prefix.batch_ticket_count > state.outstanding_batch_tickets
+            || prefix.reserved_bytes > state.resources.reserved_bytes
+            || prefix.batch_ticket_count > state.resources.outstanding_batch_tickets
         {
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 durable FRONTIER covers an invalid ValidatedReadyPrefix");
         }
         if let Some(progress_ring) = &self.inner.progress_ring
-            && let Err(error) =
-                progress_ring.retire_prefix(state.durable_ticket_end, reservation.ticket_end)
+            && let Err(error) = progress_ring
+                .retire_prefix(state.protocol.durable_ticket_end, reservation.ticket_end)
         {
             poison_locked(&self.inner, &mut state);
             return Err(error).context("retire v8 progress ring durable prefix");
         }
         for _ in 0..ticket_count {
-            let _ = state.tickets.pop_front();
+            let _ = state.legacy.tickets.pop_front();
         }
         self.inner
             .inflight_tickets
-            .store(state.tickets.len(), Ordering::Release);
+            .store(state.legacy.tickets.len(), Ordering::Release);
         #[cfg(feature = "bench")]
         {
-            let current_inflight = state.tickets.len();
+            let current_inflight = state.legacy.tickets.len();
             self.inner
                 .max_inflight_tickets_observed
                 .fetch_max(current_inflight, Ordering::Relaxed);
@@ -3574,20 +3663,21 @@ impl WalV8ParallelCoordinator {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
-        state.outstanding_batch_tickets -= prefix.batch_ticket_count;
+        state.resources.outstanding_batch_tickets -= prefix.batch_ticket_count;
         self.inner
             .outstanding_batch_tickets_atomic
             .fetch_sub(prefix.batch_ticket_count, Ordering::Release);
         debug_assert_eq!(
-            state.outstanding_batch_tickets,
+            state.resources.outstanding_batch_tickets,
             state
+                .legacy
                 .tickets
                 .iter()
                 .filter(|ticket| ticket.plan.write_class == WalV8WriteClass::Batch)
                 .count(),
             "outstanding_batch_tickets out of sync after validated-prefix retirement"
         );
-        if let Some(cursor) = &mut state.ready_cursor
+        if let Some(cursor) = &mut state.legacy.ready_cursor
             && cursor.ticket_end < reservation.ticket_end
         {
             cursor.ticket_end = reservation.ticket_end;
@@ -3599,9 +3689,9 @@ impl WalV8ParallelCoordinator {
         // Keep Coordinator's folded watermark monotonic with durable publication
         // so `durable_ticket_end <= ready_cursor.ticket_end <= folded_ticket_end`
         // holds in `worker_local` mode without copying intermediate state back.
-        if state.folded_ticket_end < reservation.ticket_end {
-            state.folded_ticket_end = reservation.ticket_end;
-            state.folded_prefix_digest = reservation.prefix_digest;
+        if state.legacy.folded_ticket_end < reservation.ticket_end {
+            state.legacy.folded_ticket_end = reservation.ticket_end;
+            state.legacy.folded_prefix_digest = reservation.prefix_digest;
         }
         self.finish_durable_publish_locked(
             state,
@@ -3653,8 +3743,14 @@ impl WalV8ParallelCoordinator {
         let coordinator_lock_wait_cpu_ns = lock_wait_cpu_started
             .map(|started| super::digest::thread_cpu_time_ns().saturating_sub(started))
             .unwrap_or_default();
-        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
-        let Some(ticket_span) = reservation.ticket_end.checked_sub(state.durable_ticket_end) else {
+        ensure!(
+            !state.protocol.poisoned,
+            "v8 Parallel coordinator is poisoned"
+        );
+        let Some(ticket_span) = reservation
+            .ticket_end
+            .checked_sub(state.protocol.durable_ticket_end)
+        else {
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 durable FRONTIER moves the ticket boundary backwards");
         };
@@ -3682,20 +3778,22 @@ impl WalV8ParallelCoordinator {
             }
         }
         let valid_ticket_prefix = (|| -> Result<bool> {
-            if ticket_count == 0 || ticket_count > state.tickets.len() {
+            if ticket_count == 0 || ticket_count > state.legacy.tickets.len() {
                 return Ok(false);
             }
-            if let Some(cursor) = state.ready_cursor {
+            if let Some(cursor) = state.legacy.ready_cursor {
                 // Reservation identity matched above. The cursor recorded
                 // this exact ticket range under the same Coordinator lock.
                 return Ok(reservation.ticket_end <= cursor.ticket_end
-                    && state.tickets[ticket_count - 1].assignment.segment_ticket
+                    && state.legacy.tickets[ticket_count - 1]
+                        .assignment
+                        .segment_ticket
                         == reservation.ticket_end - 1);
             }
-            for (index, entry) in state.tickets.iter().take(ticket_count).enumerate() {
+            for (index, entry) in state.legacy.tickets.iter().take(ticket_count).enumerate() {
                 let Some(expected_ticket) = u64::try_from(index)
                     .ok()
-                    .and_then(|index| state.durable_ticket_end.checked_add(index))
+                    .and_then(|index| state.protocol.durable_ticket_end.checked_add(index))
                 else {
                     return Ok(false);
                 };
@@ -3715,6 +3813,7 @@ impl WalV8ParallelCoordinator {
             }
         };
         let Some(prefix_reserved_bytes) = state
+            .legacy
             .tickets
             .iter()
             .take(ticket_count)
@@ -3726,24 +3825,25 @@ impl WalV8ParallelCoordinator {
             anyhow::bail!("v8 durable ticket reservation sum overflows");
         };
         if !valid_ticket_prefix
-            || state.tickets[ticket_count - 1].prefix_digest_after
+            || state.legacy.tickets[ticket_count - 1].prefix_digest_after
                 != Some(reservation.prefix_digest)
             || reservation.preceding_ticket_end < reservation.ticket_end
-            || reservation.preceding_ticket_end > state.next_ticket
+            || reservation.preceding_ticket_end > state.protocol.next_ticket
             || frontier_end > self.inner.max_file_size
-            || prefix_reserved_bytes > state.reserved_bytes
+            || prefix_reserved_bytes > state.resources.reserved_bytes
         {
             poison_locked(&self.inner, &mut state);
             anyhow::bail!("v8 durable FRONTIER covers an invalid ticket prefix");
         }
         #[cfg(feature = "bench")]
-        let remaining_ready_data_bytes = if let Some(cursor) = state.ready_cursor {
+        let remaining_ready_data_bytes = if let Some(cursor) = state.legacy.ready_cursor {
             let remaining = if reservation.ticket_end == cursor.ticket_end {
                 0
             } else {
                 // Physical Parallel advances normally retire the entire ready
                 // prefix. Preserve accounting if a caller reserves a subset.
                 let covered_data_bytes = state
+                    .legacy
                     .tickets
                     .iter()
                     .take(ticket_count)
@@ -3760,22 +3860,22 @@ impl WalV8ParallelCoordinator {
             None
         };
         if let Some(progress_ring) = &self.inner.progress_ring
-            && let Err(error) =
-                progress_ring.retire_prefix(state.durable_ticket_end, reservation.ticket_end)
+            && let Err(error) = progress_ring
+                .retire_prefix(state.protocol.durable_ticket_end, reservation.ticket_end)
         {
             poison_locked(&self.inner, &mut state);
             return Err(error).context("retire v8 progress ring durable prefix");
         }
         for _ in 0..ticket_count {
-            if let Some(retired) = state.tickets.pop_front()
+            if let Some(retired) = state.legacy.tickets.pop_front()
                 && retired.plan.write_class == WalV8WriteClass::Batch
             {
                 debug_assert!(
-                    state.outstanding_batch_tickets > 0,
+                    state.resources.outstanding_batch_tickets > 0,
                     "outstanding_batch_tickets underflow on Batch retirement"
                 );
-                if let Some(next) = state.outstanding_batch_tickets.checked_sub(1) {
-                    state.outstanding_batch_tickets = next;
+                if let Some(next) = state.resources.outstanding_batch_tickets.checked_sub(1) {
+                    state.resources.outstanding_batch_tickets = next;
                     self.inner
                         .outstanding_batch_tickets_atomic
                         .fetch_sub(1, Ordering::Release);
@@ -3787,10 +3887,10 @@ impl WalV8ParallelCoordinator {
         }
         self.inner
             .inflight_tickets
-            .store(state.tickets.len(), Ordering::Release);
+            .store(state.legacy.tickets.len(), Ordering::Release);
         #[cfg(feature = "bench")]
         {
-            let current_inflight = state.tickets.len();
+            let current_inflight = state.legacy.tickets.len();
             self.inner
                 .max_inflight_tickets_observed
                 .fetch_max(current_inflight, Ordering::Relaxed);
@@ -3808,8 +3908,9 @@ impl WalV8ParallelCoordinator {
             }
         }
         debug_assert_eq!(
-            state.outstanding_batch_tickets,
+            state.resources.outstanding_batch_tickets,
             state
+                .legacy
                 .tickets
                 .iter()
                 .filter(|ticket| ticket.plan.write_class == WalV8WriteClass::Batch)
@@ -3818,7 +3919,7 @@ impl WalV8ParallelCoordinator {
         );
         #[cfg(feature = "bench")]
         if let (Some(cursor), Some(data_bytes)) =
-            (&mut state.ready_cursor, remaining_ready_data_bytes)
+            (&mut state.legacy.ready_cursor, remaining_ready_data_bytes)
         {
             cursor.data_bytes = data_bytes;
         }
@@ -3859,12 +3960,12 @@ impl WalV8ParallelCoordinator {
     ) -> Result<WalV8DurabilityPublishMetrics> {
         #[cfg(not(feature = "bench"))]
         let _ = ticket_span;
-        state.reserved_bytes -= prefix_reserved_bytes;
+        state.resources.reserved_bytes -= prefix_reserved_bytes;
         #[cfg(feature = "bench")]
-        let durable_ticket_start = state.durable_ticket_end;
-        state.durable_ticket_end = reservation.ticket_end;
-        state.durable_prefix_digest = reservation.prefix_digest;
-        state.last_frontier_ticket_end = reservation.preceding_ticket_end;
+        let durable_ticket_start = state.protocol.durable_ticket_end;
+        state.protocol.durable_ticket_end = reservation.ticket_end;
+        state.protocol.durable_prefix_digest = reservation.prefix_digest;
+        state.legacy.last_frontier_ticket_end = reservation.preceding_ticket_end;
         {
             let mut alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
             alloc.durable_ticket_end = reservation.ticket_end;
@@ -3892,6 +3993,7 @@ impl WalV8ParallelCoordinator {
             let every = profile.wal_v8_durability_sample_every();
             if every > 0 {
                 let first_sample_end = state
+                    .protocol
                     .durable_ticket_end
                     .checked_sub(ticket_span)
                     .and_then(|previous_end| previous_end.checked_div(every))
@@ -3900,6 +4002,7 @@ impl WalV8ParallelCoordinator {
                 if let Some(mut sample_end) = first_sample_end {
                     while sample_end <= reservation.ticket_end {
                         state
+                            .protocol
                             .durable_publish_sample_timestamps
                             .insert(sample_end, durable_published_at);
                         sample_end = match sample_end.checked_add(every) {
@@ -3908,28 +4011,35 @@ impl WalV8ParallelCoordinator {
                         };
                     }
                 }
-                while state.durable_publish_sample_timestamps.len() > 4096 {
+                while state.protocol.durable_publish_sample_timestamps.len() > 4096 {
                     let Some(oldest) = state
+                        .protocol
                         .durable_publish_sample_timestamps
                         .first_key_value()
                         .map(|(ticket_end, _)| *ticket_end)
                     else {
                         break;
                     };
-                    state.durable_publish_sample_timestamps.remove(&oldest);
+                    state
+                        .protocol
+                        .durable_publish_sample_timestamps
+                        .remove(&oldest);
                 }
             }
         }
         #[cfg(feature = "bench")]
         let covered_timeline_samples = {
             let covered_ends = state
+                .legacy
                 .completion_timeline_samples
                 .range(..=reservation.ticket_end)
                 .map(|(ticket_end, _)| *ticket_end)
                 .collect::<Vec<_>>();
             covered_ends
                 .into_iter()
-                .filter_map(|ticket_end| state.completion_timeline_samples.remove(&ticket_end))
+                .filter_map(|ticket_end| {
+                    state.legacy.completion_timeline_samples.remove(&ticket_end)
+                })
                 .collect::<Vec<_>>()
         };
         #[cfg(feature = "bench")]
@@ -3946,17 +4056,18 @@ impl WalV8ParallelCoordinator {
         signal_change(&self.inner, &mut state);
         signal_durability_progress(&self.inner, &mut state);
         #[cfg(feature = "bench")]
-        let followers_waiting = state.durability_driver_waiters;
+        let followers_waiting = state.protocol.durability_driver_waiters;
         #[cfg(feature = "bench")]
         let notify_started = sample.then(Instant::now);
         if state
+            .protocol
             .follower_waiters
             .first()
-            .is_some_and(|((end, _), _)| *end <= state.durable_ticket_end)
+            .is_some_and(|((end, _), _)| *end <= state.protocol.durable_ticket_end)
         {
             #[cfg(test)]
             {
-                state.publish_notify_all_count += 1;
+                state.protocol.publish_notify_all_count += 1;
             }
             let _notified = notify_covered_followers(&self.inner, &mut state);
             #[cfg(feature = "bench")]
@@ -3968,10 +4079,10 @@ impl WalV8ParallelCoordinator {
                 profile.record_wal_v8_acquire(Counter::TargetedPublishCycles, 1);
                 profile.record_wal_v8_acquire(Counter::TargetedPublishWakeups, _notified);
             }
-        } else if state.durability_driver_waiters > 0 {
+        } else if state.protocol.durability_driver_waiters > 0 {
             #[cfg(test)]
             {
-                state.publish_notify_skipped_count += 1;
+                state.protocol.publish_notify_skipped_count += 1;
             }
             #[cfg(feature = "bench")]
             if let Some(profile) = self.inner.profile.load().as_ref()
@@ -4107,14 +4218,14 @@ impl WalV8ParallelCoordinator {
     pub(crate) fn close(&self) {
         let mut state = self.inner.state.lock();
 
-        if !state.closed {
-            state.closed = true;
+        if !state.protocol.closed {
+            state.protocol.closed = true;
             self.inner
                 .lifecycle_flags
                 .fetch_or(COORDINATOR_FLAG_CLOSED, Ordering::Release);
             signal_change(&self.inner, &mut state);
             signal_durability_progress(&self.inner, &mut state);
-            if state.segment_driver_wakes.is_none() {
+            if state.protocol.segment_driver_wakes.is_none() {
                 notify_terminal_followers(&self.inner, &mut state, false);
             }
         }
@@ -4138,7 +4249,7 @@ impl WalV8ParallelCoordinator {
 
     #[cfg(feature = "bench")]
     pub(crate) fn ordered_link_hash_cpu_ns(&self) -> u64 {
-        self.inner.state.lock().ordered_link_hash_cpu_ns
+        self.inner.state.lock().legacy.ordered_link_hash_cpu_ns
     }
 
     /// Wait for a previously admitted ticket without acquiring durability ownership.
@@ -4157,10 +4268,10 @@ impl WalV8ParallelCoordinator {
     pub(crate) fn enable_segment_driver(&self) {
         let mut state = self.inner.state.lock();
         assert!(
-            state.segment_driver_wakes.is_none(),
+            state.protocol.segment_driver_wakes.is_none(),
             "segment driver wake dispatch must only be enabled once"
         );
-        state.segment_driver_wakes = Some(Vec::new());
+        state.protocol.segment_driver_wakes = Some(Vec::new());
     }
 
     pub(crate) fn set_embedded_worker_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -4318,19 +4429,22 @@ impl WalV8ParallelCoordinator {
     pub(crate) fn segment_driver_work(&self) -> Result<Option<u64>> {
         let mut state = self.inner.state.lock();
         loop {
-            ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
-            if state.next_ticket > state.durable_ticket_end {
-                return Ok(Some(state.next_ticket));
+            ensure!(
+                !state.protocol.poisoned,
+                "v8 Parallel coordinator is poisoned"
+            );
+            if state.protocol.next_ticket > state.protocol.durable_ticket_end {
+                return Ok(Some(state.protocol.next_ticket));
             }
-            if state.closed {
+            if state.protocol.closed {
                 return Ok(None);
             }
             // Best-effort pre-wait wake: `wait()` releases the mutex internally, so a worker
             // waking immediately may re-contend once; the fallback timer guarantees progress.
             self.inner.notify_worker_retry_if_interested();
-            state.changed_waiters += 1;
+            state.protocol.changed_waiters += 1;
             self.inner.changed.wait(&mut state);
-            state.changed_waiters -= 1;
+            state.protocol.changed_waiters -= 1;
         }
     }
 
@@ -4358,6 +4472,7 @@ impl WalV8ParallelCoordinator {
                 .store(false, Ordering::Release);
             std::mem::take(
                 state
+                    .protocol
                     .segment_driver_wakes
                     .as_mut()
                     .expect("segment driver must own async wake dispatch"),
@@ -4379,7 +4494,11 @@ impl WalV8ParallelCoordinator {
             self.inner
                 .segment_driver_wakes_pending
                 .store(false, Ordering::Release);
-            state.segment_driver_wakes.as_mut().map(std::mem::take)
+            state
+                .protocol
+                .segment_driver_wakes
+                .as_mut()
+                .map(std::mem::take)
         }) else {
             return;
         };
@@ -4396,12 +4515,12 @@ impl WalV8ParallelCoordinator {
 
     #[cfg(test)]
     pub(crate) fn registered_durability_followers_for_test(&self) -> usize {
-        self.inner.state.lock().follower_waiters.len()
+        self.inner.state.lock().protocol.follower_waiters.len()
     }
 
     #[cfg(test)]
     pub(crate) fn registered_async_durability_waiters_for_test(&self) -> usize {
-        self.inner.state.lock().async_waiters.len()
+        self.inner.state.lock().protocol.async_waiters.len()
     }
 
     #[cfg(test)]
@@ -4416,7 +4535,7 @@ impl WalV8ParallelCoordinator {
     }
 
     pub(crate) fn durable_ticket_end(&self) -> u64 {
-        self.inner.state.lock().durable_ticket_end
+        self.inner.state.lock().protocol.durable_ticket_end
     }
 
     #[cfg(test)]
@@ -4426,7 +4545,7 @@ impl WalV8ParallelCoordinator {
 
     #[cfg(test)]
     pub(crate) fn set_durable_ticket_end_for_test(&self, ticket_end: u64) {
-        self.inner.state.lock().durable_ticket_end = ticket_end;
+        self.inner.state.lock().protocol.durable_ticket_end = ticket_end;
         self.inner
             .durable_ticket_end_atomic
             .store(ticket_end, Ordering::Release);
@@ -4440,6 +4559,7 @@ impl WalV8ParallelCoordinator {
         self.inner
             .state
             .lock()
+            .protocol
             .durable_publish_sample_timestamps
             .remove(&ticket_end)
     }
@@ -4453,15 +4573,15 @@ impl WalV8ParallelCoordinator {
         let last_frontier_end = self.inner.allocator.lock().last_frontier_end;
 
         (
-            state.durable_ticket_end,
+            state.protocol.durable_ticket_end,
             last_frontier_end,
-            state.next_ticket,
+            state.protocol.next_ticket,
         )
     }
 
     /// Return the verified digest at the current durable ticket boundary.
     pub(crate) fn durable_prefix_digest(&self) -> WalV8Digest {
-        self.inner.state.lock().durable_prefix_digest
+        self.inner.state.lock().protocol.durable_prefix_digest
     }
 
     /// Return the folded digest at a ticket end still represented in the live
@@ -4474,33 +4594,35 @@ impl WalV8ParallelCoordinator {
     /// undurable worker-local tickets.
     pub(crate) fn prefix_digest_at(&self, ticket_end: u64) -> Option<WalV8Digest> {
         let state = self.inner.state.lock();
-        if state.poisoned || ticket_end < state.durable_ticket_end {
+        if state.protocol.poisoned || ticket_end < state.protocol.durable_ticket_end {
             return None;
         }
-        if ticket_end == state.durable_ticket_end {
-            return Some(state.durable_prefix_digest);
+        if ticket_end == state.protocol.durable_ticket_end {
+            return Some(state.protocol.durable_prefix_digest);
         }
-        if ticket_end > state.folded_ticket_end {
+        if ticket_end > state.legacy.folded_ticket_end {
             return None;
         }
         let previous_ticket = ticket_end.checked_sub(1)?;
-        let index = usize::try_from(previous_ticket.checked_sub(state.durable_ticket_end)?).ok()?;
+        let index =
+            usize::try_from(previous_ticket.checked_sub(state.protocol.durable_ticket_end)?)
+                .ok()?;
 
-        state.tickets.get(index)?.prefix_digest_after
+        state.legacy.tickets.get(index)?.prefix_digest_after
     }
 
     pub(crate) fn next_ticket(&self) -> u64 {
-        self.inner.state.lock().next_ticket
+        self.inner.state.lock().protocol.next_ticket
     }
 
     pub(crate) fn is_quiescent_for_demotion(&self) -> bool {
         let state = self.inner.state.lock();
-        state.tickets.is_empty()
-            && state.next_ticket == state.durable_ticket_end
-            && !state.durability_driver_active
-            && state.durability_driver_waiters == 0
-            && !state.closed
-            && !state.poisoned
+        state.legacy.tickets.is_empty()
+            && state.protocol.next_ticket == state.protocol.durable_ticket_end
+            && !state.protocol.durability_driver_active
+            && state.protocol.durability_driver_waiters == 0
+            && !state.protocol.closed
+            && !state.protocol.poisoned
             && AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock())
                 .pending_frontiers
                 .is_empty()
@@ -4513,7 +4635,7 @@ impl WalV8ParallelCoordinator {
     pub(crate) fn with_next_ticket<T>(&self, update: impl FnOnce(u64) -> T) -> T {
         let state = self.inner.state.lock();
 
-        update(state.next_ticket)
+        update(state.protocol.next_ticket)
     }
 
     pub(crate) fn last_frontier_end(&self) -> u64 {
@@ -4531,20 +4653,20 @@ impl WalV8ParallelCoordinator {
         let state = self.inner.state.lock();
         let alloc = self.inner.allocator.lock();
         ensure!(
-            !state.poisoned && !alloc.poisoned,
+            !state.protocol.poisoned && !alloc.poisoned,
             "v8 Parallel coordinator is poisoned"
         );
         update(alloc.next_data_offset)
     }
 
     pub(crate) fn change_generation(&self) -> u64 {
-        self.inner.state.lock().change_generation
+        self.inner.state.lock().protocol.change_generation
     }
 
     /// Notification generation for DATA/prefix readiness and durable
     /// publication. This is independent of the on-disk FRONTIER generation.
     pub(crate) fn durability_generation(&self) -> u64 {
-        self.inner.state.lock().durability_generation
+        self.inner.state.lock().protocol.durability_generation
     }
 
     /// Elect one caller to form FRONTIERs. Other callers wait for published
@@ -4599,9 +4721,12 @@ impl WalV8ParallelCoordinator {
         let coordinator_lock_wait_cpu_ns = lock_wait_cpu_started
             .map(|started| super::digest::thread_cpu_time_ns().saturating_sub(started))
             .unwrap_or_default();
-        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
         ensure!(
-            ticket_end <= state.next_ticket,
+            !state.protocol.poisoned,
+            "v8 Parallel coordinator is poisoned"
+        );
+        ensure!(
+            ticket_end <= state.protocol.next_ticket,
             "v8 durability driver names an unassigned ticket"
         );
 
@@ -4634,19 +4759,22 @@ impl WalV8ParallelCoordinator {
         let mut rewaits = 0;
 
         let driver = loop {
-            ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
-            if state.durable_ticket_end >= ticket_end {
+            ensure!(
+                !state.protocol.poisoned,
+                "v8 Parallel coordinator is poisoned"
+            );
+            if state.protocol.durable_ticket_end >= ticket_end {
                 break None;
             }
-            if can_drive && !state.durability_driver_active {
-                let completion_batch = state.completion_batch.take();
+            if can_drive && !state.protocol.durability_driver_active {
+                let completion_batch = state.legacy.completion_batch.take();
                 #[cfg(feature = "bench")]
-                let cycle_trace_state = state.cycle_trace_state.take();
+                let cycle_trace_state = state.legacy.cycle_trace_state.take();
                 if completion_batch.is_none() && self.progress_cursor_enabled() {
                     poison_locked(&self.inner, &mut state);
                     anyhow::bail!("v8 durability driver completion buffer is missing");
                 }
-                state.durability_driver_active = true;
+                state.protocol.durability_driver_active = true;
                 let driver = WalV8DurabilityDriver {
                     coordinator: self.clone(),
                     completed: false,
@@ -4674,7 +4802,7 @@ impl WalV8ParallelCoordinator {
             }
             #[cfg(test)]
             {
-                state.durable_followers += 1;
+                state.protocol.durable_followers += 1;
             }
             // Close wakes followers as well, but admitted tickets may still
             // drain through the active driver. Poison or driver failure is
@@ -4693,10 +4821,11 @@ impl WalV8ParallelCoordinator {
                 .condvar();
             let key = (ticket_end, Arc::as_ptr(waiter) as usize);
             let index = state
+                .protocol
                 .follower_waiters
                 .binary_search_by_key(&key, |(registered, _)| *registered)
                 .expect_err("unique durability follower registration");
-            state.follower_waiters.insert(
+            state.protocol.follower_waiters.insert(
                 index,
                 (
                     key,
@@ -4707,28 +4836,30 @@ impl WalV8ParallelCoordinator {
                     },
                 ),
             );
-            state.durability_driver_waiters += 1;
+            state.protocol.durability_driver_waiters += 1;
             #[cfg(feature = "bench")]
             if diagnostics_enabled {
-                registry_occupancy_sum += state.durability_driver_waiters;
+                registry_occupancy_sum += state.protocol.durability_driver_waiters;
                 // Count registrations served by a heap-backed registry, even after it shrinks.
-                registry_spilled_registrations += u64::from(state.follower_waiters.spilled());
+                registry_spilled_registrations +=
+                    u64::from(state.protocol.follower_waiters.spilled());
             }
             // Best-effort pre-wait wake: `wait()` releases the mutex internally, so a worker
             // waking immediately may re-contend once; the fallback timer guarantees progress.
             self.inner.notify_worker_retry_if_interested();
             waiter.wait(&mut state);
             let index = state
+                .protocol
                 .follower_waiters
                 .binary_search_by_key(&key, |(registered, _)| *registered)
                 .expect("registered durability follower");
-            let _registration = state.follower_waiters.remove(index).1;
+            let _registration = state.protocol.follower_waiters.remove(index).1;
 
             #[cfg(feature = "bench")]
             if diagnostics_enabled {
                 wait_returns += 1;
             }
-            state.durability_driver_waiters -= 1;
+            state.protocol.durability_driver_waiters -= 1;
             #[cfg(feature = "bench")]
             if diagnostics_enabled && follower_sample_id.is_some() {
                 follower_condvar_wait_count = follower_condvar_wait_count.saturating_add(1);
@@ -4741,12 +4872,12 @@ impl WalV8ParallelCoordinator {
             }
             #[cfg(test)]
             {
-                state.durable_followers -= 1;
-                state.follower_wait_returns_for_test += 1;
+                state.protocol.durable_followers -= 1;
+                state.protocol.follower_wait_returns_for_test += 1;
             }
         };
         #[cfg(feature = "bench")]
-        let durable_ticket_end_on_resume = state.durable_ticket_end;
+        let durable_ticket_end_on_resume = state.protocol.durable_ticket_end;
         drop(state);
         drop(waiter);
         #[cfg(feature = "bench")]
@@ -4813,34 +4944,36 @@ impl WalV8ParallelCoordinator {
     ) -> WalV8CoordinatorWake {
         let deadline = Instant::now() + timeout;
         let mut state = self.inner.state.lock();
-        while state.durability_generation == observed_generation && !state.closed && !state.poisoned
+        while state.protocol.durability_generation == observed_generation
+            && !state.protocol.closed
+            && !state.protocol.poisoned
         {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
             #[cfg(test)]
             {
-                state.durability_waiters += 1;
+                state.protocol.durability_waiters += 1;
             }
             self.inner
                 .durability_changed
                 .wait_for(&mut state, remaining);
             #[cfg(test)]
             {
-                state.durability_waiters -= 1;
+                state.protocol.durability_waiters -= 1;
             }
         }
 
         WalV8CoordinatorWake {
-            change_generation: state.durability_generation,
-            closed: state.closed,
-            poisoned: state.poisoned,
+            change_generation: state.protocol.durability_generation,
+            closed: state.protocol.closed,
+            poisoned: state.protocol.poisoned,
         }
     }
 
     #[cfg(test)]
     fn ticket_admission_waiter_count(&self) -> usize {
-        self.inner.state.lock().ticket_admission_waiters
+        self.inner.state.lock().protocol.ticket_admission_waiters
     }
 
     /// Wait until admission, readiness, close, or poison changes, with a
@@ -4851,16 +4984,19 @@ impl WalV8ParallelCoordinator {
         timeout: Duration,
     ) -> WalV8CoordinatorWake {
         let mut state = self.inner.state.lock();
-        if state.change_generation == observed_generation && !state.closed && !state.poisoned {
-            state.changed_waiters += 1;
+        if state.protocol.change_generation == observed_generation
+            && !state.protocol.closed
+            && !state.protocol.poisoned
+        {
+            state.protocol.changed_waiters += 1;
             self.inner.changed.wait_for(&mut state, timeout);
-            state.changed_waiters -= 1;
+            state.protocol.changed_waiters -= 1;
         }
 
         WalV8CoordinatorWake {
-            change_generation: state.change_generation,
-            closed: state.closed,
-            poisoned: state.poisoned,
+            change_generation: state.protocol.change_generation,
+            closed: state.protocol.closed,
+            poisoned: state.protocol.poisoned,
         }
     }
 
@@ -4889,13 +5025,18 @@ impl WalV8ParallelCoordinator {
         }
         let _retry_notify = WorkerRetryNotifyGuard(&self.inner);
         let mut state = self.inner.state.lock();
-        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
-        ensure!(!state.closed, "v8 Parallel coordinator is closed");
+        ensure!(
+            !state.protocol.poisoned,
+            "v8 Parallel coordinator is poisoned"
+        );
+        ensure!(!state.protocol.closed, "v8 Parallel coordinator is closed");
         let new_preparation_bytes = state
+            .resources
             .reserved_preparation_bytes
             .checked_add(bytes)
             .context("v8 preparation reservation accounting overflows")?;
         let total_reserved_bytes = state
+            .resources
             .reserved_bytes
             .checked_add(new_preparation_bytes)
             .context("v8 combined admission reservation accounting overflows")?;
@@ -4903,7 +5044,7 @@ impl WalV8ParallelCoordinator {
             total_reserved_bytes <= self.inner.max_inflight_bytes,
             "v8 preparation reservation window is full"
         );
-        state.reserved_preparation_bytes = new_preparation_bytes;
+        state.resources.reserved_preparation_bytes = new_preparation_bytes;
 
         Ok(WalV8PreparationReservation {
             coordinator: self.clone(),
@@ -4937,15 +5078,15 @@ impl Drop for WalV8DurabilityDriver {
         }
         if let Some(mut batch) = self.completion_batch.take() {
             batch.clear();
-            state.completion_batch = Some(batch);
+            state.legacy.completion_batch = Some(batch);
         }
         #[cfg(feature = "bench")]
         if let Some(cycle_trace_state) = self.cycle_trace_state.take() {
-            state.cycle_trace_state = Some(cycle_trace_state);
+            state.legacy.cycle_trace_state = Some(cycle_trace_state);
         }
-        state.durability_driver_active = false;
+        state.protocol.durability_driver_active = false;
         let inner = &self.coordinator.inner;
-        if !state.poisoned && state.segment_driver_wakes.is_none() {
+        if !state.protocol.poisoned && state.protocol.segment_driver_wakes.is_none() {
             let _covered = notify_covered_followers(inner, &mut state);
             #[cfg(feature = "bench")]
             if _covered > 0
@@ -4959,18 +5100,20 @@ impl Drop for WalV8DurabilityDriver {
             }
             // Skip covered followers. They return without taking ownership,
             // so one uncovered caller must also get a chance to drive.
-            let durable_ticket_end = state.durable_ticket_end;
+            let durable_ticket_end = state.protocol.durable_ticket_end;
             let first_uncovered = state
+                .protocol
                 .follower_waiters
                 .partition_point(|((ticket_end, _), _)| *ticket_end <= durable_ticket_end);
             #[cfg(feature = "bench")]
-            let handoff_notification_batch = if first_uncovered < state.follower_waiters.len() {
-                begin_durability_notification_batch(inner, &mut state)
-            } else {
-                None
-            };
+            let handoff_notification_batch =
+                if first_uncovered < state.protocol.follower_waiters.len() {
+                    begin_durability_notification_batch(inner, &mut state)
+                } else {
+                    None
+                };
             let mut next = false;
-            for (_, waiter) in &mut state.follower_waiters[first_uncovered..] {
+            for (_, waiter) in &mut state.protocol.follower_waiters[first_uncovered..] {
                 if waiter.condvar.notify_one() {
                     next = true;
                     #[cfg(feature = "bench")]
@@ -4987,7 +5130,7 @@ impl Drop for WalV8DurabilityDriver {
             if next {
                 #[cfg(test)]
                 {
-                    state.driver_drop_notify_one_count += 1;
+                    state.protocol.driver_drop_notify_one_count += 1;
                 }
                 #[cfg(feature = "bench")]
                 {
@@ -5059,9 +5202,12 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
         );
         #[cfg(feature = "bench")]
         let mut entered_full_wait = false;
-        while state.tickets.len() >= self.inner.max_inflight_tickets {
-            ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
-            ensure!(!state.closed, "v8 Parallel coordinator is closed");
+        while state.legacy.tickets.len() >= self.inner.max_inflight_tickets {
+            ensure!(
+                !state.protocol.poisoned,
+                "v8 Parallel coordinator is poisoned"
+            );
+            ensure!(!state.protocol.closed, "v8 Parallel coordinator is closed");
             // Ticket capacity is a backpressure boundary, not a failed write.
             // The durability worker frees slots and signals this condition
             // after publishing a successful FRONTIER.
@@ -5081,19 +5227,19 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             }
             #[cfg(test)]
             {
-                state.ticket_admission_waiters += 1;
+                state.protocol.ticket_admission_waiters += 1;
             }
             // Best-effort pre-wait wake: `wait()` releases the mutex internally, so a worker
             // waking immediately may re-contend once; the fallback timer guarantees progress.
             self.inner.notify_worker_retry_if_interested();
             let condvar_started = state.pause_for_condvar();
-            state.changed_waiters += 1;
+            state.protocol.changed_waiters += 1;
             self.inner.changed.wait(&mut state);
-            state.changed_waiters -= 1;
+            state.protocol.changed_waiters -= 1;
             state.resume_after_condvar(condvar_started);
             #[cfg(test)]
             {
-                state.ticket_admission_waiters -= 1;
+                state.protocol.ticket_admission_waiters -= 1;
             }
             #[cfg(feature = "bench")]
             {
@@ -5115,24 +5261,29 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
                 }
             }
         }
-        ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
-        ensure!(!state.closed, "v8 Parallel coordinator is closed");
+        ensure!(
+            !state.protocol.poisoned,
+            "v8 Parallel coordinator is poisoned"
+        );
+        ensure!(!state.protocol.closed, "v8 Parallel coordinator is closed");
         let new_reserved_bytes = state
+            .resources
             .reserved_bytes
             .checked_add(reserved_bytes)
             .context("v8 Parallel reservation accounting overflows")?;
         let total_reserved_bytes = new_reserved_bytes
-            .checked_add(state.reserved_preparation_bytes)
+            .checked_add(state.resources.reserved_preparation_bytes)
             .context("v8 combined admission reservation accounting overflows")?;
         ensure!(
             total_reserved_bytes <= self.inner.max_inflight_bytes,
             "v8 Parallel buffer reservation is full"
         );
         ensure!(
-            plan.commit_ts > state.last_commit_ts,
+            plan.commit_ts > state.protocol.last_commit_ts,
             "v8 Parallel commit timestamp does not advance"
         );
         let recorded_at = state
+            .protocol
             .last_recorded_at
             .map_or(plan.recorded_at, |previous| previous.max(plan.recorded_at));
         let (ticket, next_ticket, assignment, data_end) = {
@@ -5246,7 +5397,7 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
         }
 
         let is_batch_ticket = plan.write_class == WalV8WriteClass::Batch;
-        state.tickets.push_back(TicketState {
+        state.legacy.tickets.push_back(TicketState {
             assignment,
             plan,
             reserved_bytes,
@@ -5265,10 +5416,10 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
         });
         self.inner
             .inflight_tickets
-            .store(state.tickets.len(), Ordering::Release);
+            .store(state.legacy.tickets.len(), Ordering::Release);
         #[cfg(feature = "bench")]
         {
-            let current_inflight = state.tickets.len();
+            let current_inflight = state.legacy.tickets.len();
             self.inner
                 .max_inflight_tickets_observed
                 .fetch_max(current_inflight, Ordering::Relaxed);
@@ -5286,15 +5437,15 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             }
         }
         if is_batch_ticket {
-            state.outstanding_batch_tickets += 1;
+            state.resources.outstanding_batch_tickets += 1;
             self.inner
                 .outstanding_batch_tickets_atomic
                 .fetch_add(1, Ordering::Release);
         }
-        state.next_ticket = next_ticket;
-        state.last_commit_ts = plan.commit_ts;
-        state.last_recorded_at = Some(recorded_at);
-        state.reserved_bytes = new_reserved_bytes;
+        state.protocol.next_ticket = next_ticket;
+        state.protocol.last_commit_ts = plan.commit_ts;
+        state.protocol.last_recorded_at = Some(recorded_at);
+        state.resources.reserved_bytes = new_reserved_bytes;
         self.inner
             .admitted_ticket_end
             .store(next_ticket, Ordering::Release);
@@ -5340,11 +5491,15 @@ impl Drop for WalV8PreparationReservation {
         }
         let mut state =
             DurabilityStateGuard::new(&self.coordinator.inner, self.coordinator.inner.state.lock());
-        let Some(remaining) = state.reserved_preparation_bytes.checked_sub(self.bytes) else {
+        let Some(remaining) = state
+            .resources
+            .reserved_preparation_bytes
+            .checked_sub(self.bytes)
+        else {
             poison_locked(&self.coordinator.inner, &mut state);
             return;
         };
-        state.reserved_preparation_bytes = remaining;
+        state.resources.reserved_preparation_bytes = remaining;
     }
 }
 
@@ -5386,7 +5541,7 @@ impl WalV8ParallelCoordinator {
     fn poison_ticket_if_pending(&self, ticket: u64) {
         let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
 
-        if ticket >= state.durable_ticket_end {
+        if ticket >= state.protocol.durable_ticket_end {
             poison_locked(&self.inner, &mut state);
         }
     }
@@ -5400,7 +5555,7 @@ impl WalV8ParallelCoordinator {
         if ticket_end > self.inner.durable_ticket_end_atomic.load(Ordering::Acquire) {
             let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
 
-            if ticket_end > state.durable_ticket_end {
+            if ticket_end > state.protocol.durable_ticket_end {
                 poison_locked(&self.inner, &mut state);
             }
         }
@@ -5491,9 +5646,10 @@ fn empty_frontier_ready_snapshot() -> WalV8FrontierReadySnapshot {
 
 fn ready_prefix_reaches_frontier_floor(state: &CoordinatorState, ticket_count: usize) -> bool {
     state
+        .protocol
         .durable_ticket_end
         .saturating_add(u64::try_from(ticket_count).unwrap_or(u64::MAX))
-        >= state.last_frontier_ticket_end
+        >= state.legacy.last_frontier_ticket_end
 }
 
 fn empty_ready_prefix_like(prefix: &WalV8ReadyPrefix) -> WalV8ReadyPrefix {
@@ -5525,26 +5681,28 @@ fn frontier_ready_snapshot_locked(
     #[cfg(not(feature = "bench"))]
     let _ = capture_monotonic_ns;
     let mut snapshot = empty_frontier_ready_snapshot();
-    snapshot.durable_ticket_end = state.durable_ticket_end;
-    snapshot.poisoned = state.poisoned;
-    snapshot.closed = state.closed;
-    if state.poisoned {
+    snapshot.durable_ticket_end = state.protocol.durable_ticket_end;
+    snapshot.poisoned = state.protocol.poisoned;
+    snapshot.closed = state.protocol.closed;
+    if state.protocol.poisoned {
         return Ok(snapshot);
     }
-    snapshot.admitted_ticket_count = state.tickets.len();
+    snapshot.admitted_ticket_count = state.legacy.tickets.len();
     debug_assert_eq!(
-        state.outstanding_batch_tickets,
+        state.resources.outstanding_batch_tickets,
         state
+            .legacy
             .tickets
             .iter()
             .filter(|ticket| ticket.plan.write_class == WalV8WriteClass::Batch)
             .count(),
         "outstanding_batch_tickets out of sync in snapshot"
     );
-    snapshot.has_outstanding_batch_tickets = state.outstanding_batch_tickets > 0;
+    snapshot.has_outstanding_batch_tickets = state.resources.outstanding_batch_tickets > 0;
     if inner.progress_ring.is_none() {
         snapshot.ready_prefix = WalV8ReadyPrefix::Tickets(
             state
+                .legacy
                 .tickets
                 .iter()
                 .take_while(|ticket| ticket.is_frontier_ready())
@@ -5554,27 +5712,31 @@ fn frontier_ready_snapshot_locked(
         #[cfg(feature = "bench")]
         {
             snapshot.frames_ready_prefix_count = state
+                .legacy
                 .tickets
                 .iter()
                 .take_while(|ticket| ticket.frames_ready)
                 .count();
             snapshot.data_complete_prefix_count = state
+                .legacy
                 .tickets
                 .iter()
                 .take_while(|ticket| ticket.data_complete)
                 .count();
             snapshot.next_not_ready = state
+                .legacy
                 .tickets
                 .get(snapshot.ready_prefix.len())
                 .map(TicketState::progress);
             snapshot.data_hol_blocker = state
+                .legacy
                 .tickets
                 .get(snapshot.data_complete_prefix_count)
                 .map(TicketState::progress);
         }
     } else {
         let mut ready_prefix = Vec::new();
-        for (index, ticket) in state.tickets.iter().enumerate() {
+        for (index, ticket) in state.legacy.tickets.iter().enumerate() {
             // Producers can publish readiness while the Coordinator lock is
             // held. Reuse this view for both the counts and blocker fields.
             let progress = ticket_progress(inner, ticket)?;
@@ -5617,7 +5779,7 @@ fn frontier_ready_snapshot_locked(
     }
     #[cfg(feature = "bench")]
     {
-        snapshot.reserved_preparation_bytes = state.reserved_preparation_bytes;
+        snapshot.reserved_preparation_bytes = state.resources.reserved_preparation_bytes;
         snapshot.snapshot_monotonic_ns =
             capture_monotonic_ns.then(crate::mem_table::benchmark_monotonic_ns);
     }
@@ -5635,7 +5797,7 @@ fn cursor_frontier_snapshot_locked(
     let tail = if ticket_count == 0 {
         None
     } else {
-        let entry = &state.tickets[ticket_count - 1];
+        let entry = &state.legacy.tickets[ticket_count - 1];
         Some(WalV8FrontierTail {
             first_data_offset: entry.assignment.first_data_offset,
             commit_ts: entry.assignment.commit_ts,
@@ -5643,26 +5805,27 @@ fn cursor_frontier_snapshot_locked(
         })
     };
     let mut snapshot = empty_frontier_ready_snapshot();
-    snapshot.durable_ticket_end = state.durable_ticket_end;
-    snapshot.poisoned = state.poisoned;
+    snapshot.durable_ticket_end = state.protocol.durable_ticket_end;
+    snapshot.poisoned = state.protocol.poisoned;
     snapshot.ready_prefix = WalV8ReadyPrefix::Cursor {
         ticket_count,
         tail,
         #[cfg(feature = "bench")]
         data_bytes: cursor.data_bytes,
     };
-    snapshot.admitted_ticket_count = state.tickets.len();
+    snapshot.admitted_ticket_count = state.legacy.tickets.len();
     debug_assert_eq!(
-        state.outstanding_batch_tickets,
+        state.resources.outstanding_batch_tickets,
         state
+            .legacy
             .tickets
             .iter()
             .filter(|ticket| ticket.plan.write_class == WalV8WriteClass::Batch)
             .count(),
         "outstanding_batch_tickets out of sync in snapshot"
     );
-    snapshot.has_outstanding_batch_tickets = state.outstanding_batch_tickets > 0;
-    snapshot.closed = state.closed;
+    snapshot.has_outstanding_batch_tickets = state.resources.outstanding_batch_tickets > 0;
+    snapshot.closed = state.protocol.closed;
     enforce_frontier_ticket_floor(state, &mut snapshot);
     Ok(snapshot)
 }
@@ -5671,26 +5834,26 @@ fn ready_cursor_index(state: &CoordinatorState, cursor: WalV8ReadyCursor) -> Res
     let index = usize::try_from(
         cursor
             .ticket_end
-            .checked_sub(state.durable_ticket_end)
+            .checked_sub(state.protocol.durable_ticket_end)
             .context("v8 ready cursor precedes the durable boundary")?,
     )?;
     ensure!(
-        index <= state.tickets.len() && cursor.ticket_end <= state.folded_ticket_end,
+        index <= state.legacy.tickets.len() && cursor.ticket_end <= state.legacy.folded_ticket_end,
         "v8 ready cursor exceeds the admitted or folded boundary"
     );
     Ok(index)
 }
 
 fn advance_ready_cursor(state: &mut CoordinatorState) -> Result<()> {
-    let Some(mut cursor) = state.ready_cursor else {
+    let Some(mut cursor) = state.legacy.ready_cursor else {
         return Ok(());
     };
     let index = ready_cursor_index(state, cursor)?;
-    for ticket in state.tickets.range(index..) {
+    for ticket in state.legacy.tickets.range(index..) {
         // DATA completion validates frame readiness for every member of a
         // group before setting data_complete. Neither that flag nor the
         // accepted and folded producer digest can regress on a live ticket.
-        if !ticket.data_complete || cursor.ticket_end == state.folded_ticket_end {
+        if !ticket.data_complete || cursor.ticket_end == state.legacy.folded_ticket_end {
             break;
         }
         ensure!(
@@ -5710,7 +5873,7 @@ fn advance_ready_cursor(state: &mut CoordinatorState) -> Result<()> {
                 .context("v8 ready prefix DATA byte count overflows")?;
         }
     }
-    state.ready_cursor = Some(cursor);
+    state.legacy.ready_cursor = Some(cursor);
     Ok(())
 }
 
@@ -5727,12 +5890,13 @@ fn fold_ready_digests(
     loop {
         let index = usize::try_from(
             state
+                .legacy
                 .folded_ticket_end
-                .checked_sub(state.durable_ticket_end)
+                .checked_sub(state.protocol.durable_ticket_end)
                 .context("v8 folded ticket end precedes the durable boundary")?,
         )
         .context("v8 folded ticket index exceeds usize")?;
-        let Some(ticket) = state.tickets.get(index) else {
+        let Some(ticket) = state.legacy.tickets.get(index) else {
             break;
         };
         let batch_digest = if let Some(ring) = &inner.progress_ring {
@@ -5745,7 +5909,7 @@ fn fold_ready_digests(
             break;
         };
         ensure!(
-            ticket.assignment.segment_ticket == state.folded_ticket_end,
+            ticket.assignment.segment_ticket == state.legacy.folded_ticket_end,
             "v8 ordered digest fold encountered a noncontiguous ticket"
         );
         let logical_batch_bytes = u64::try_from(ticket.plan.logical_batch_bytes)
@@ -5753,34 +5917,36 @@ fn fold_ready_digests(
         #[cfg(feature = "bench")]
         let digest_hol_started_at = ticket.digest_hol_started_at;
         #[cfg(feature = "bench")]
-        let hash_started = super::digest::should_sample_hash_cpu(state.folded_ticket_end)
+        let hash_started = super::digest::should_sample_hash_cpu(state.legacy.folded_ticket_end)
             .then(super::digest::thread_cpu_time_ns);
         let prefix_digest = super::digest::advance_prefix(
-            &state.folded_prefix_digest,
-            state.folded_ticket_end,
+            &state.legacy.folded_prefix_digest,
+            state.legacy.folded_ticket_end,
             logical_batch_bytes,
             &batch_digest.batch_digest,
         );
         #[cfg(feature = "bench")]
         if let Some(hash_started) = hash_started {
-            state.ordered_link_hash_cpu_ns = state
+            state.legacy.ordered_link_hash_cpu_ns = state
+                .legacy
                 .ordered_link_hash_cpu_ns
                 .saturating_add(super::digest::thread_cpu_time_ns().saturating_sub(hash_started));
         }
         let next_ticket = state
+            .legacy
             .folded_ticket_end
             .checked_add(1)
             .context("v8 folded ticket cursor overflows")?;
-        state.tickets[index].prefix_digest_after = Some(prefix_digest);
+        state.legacy.tickets[index].prefix_digest_after = Some(prefix_digest);
         #[cfg(feature = "bench")]
         {
-            state.tickets[index].digest_hol_started_at = None;
+            state.legacy.tickets[index].digest_hol_started_at = None;
             if let (Some(profile), Some(started_at)) = (hol_profile, digest_hol_started_at) {
                 profile.record_wal_v8_digest_order_hol(elapsed_ns(started_at, Instant::now()));
             }
         }
-        state.folded_ticket_end = next_ticket;
-        state.folded_prefix_digest = prefix_digest;
+        state.legacy.folded_ticket_end = next_ticket;
+        state.legacy.folded_prefix_digest = prefix_digest;
     }
 
     Ok(())
@@ -5797,7 +5963,7 @@ fn refresh_data_completion_order_hol(inner: &CoordinatorInner, state: &mut Coord
 
     let now = Instant::now();
     let mut prefix_open = true;
-    for ticket in &mut state.tickets {
+    for ticket in &mut state.legacy.tickets {
         let ready = ticket.data_complete;
         if prefix_open && ready {
             if let Some(started_at) = ticket.data_completion_hol_started_at.take() {
@@ -5813,30 +5979,33 @@ fn refresh_data_completion_order_hol(inner: &CoordinatorInner, state: &mut Coord
 
 #[cfg(feature = "bench")]
 fn advance_completion_timeline_prefix(state: &mut CoordinatorState) {
-    state.completion_timeline_frontier_ready_end = state
+    state.legacy.completion_timeline_frontier_ready_end = state
+        .legacy
         .completion_timeline_frontier_ready_end
-        .max(state.durable_ticket_end);
-    let previous_end = state.completion_timeline_frontier_ready_end;
+        .max(state.protocol.durable_ticket_end);
+    let previous_end = state.legacy.completion_timeline_frontier_ready_end;
     while let Some(index) = state
+        .legacy
         .completion_timeline_frontier_ready_end
-        .checked_sub(state.durable_ticket_end)
+        .checked_sub(state.protocol.durable_ticket_end)
         .and_then(|offset| usize::try_from(offset).ok())
     {
-        let Some(ticket) = state.tickets.get(index) else {
+        let Some(ticket) = state.legacy.tickets.get(index) else {
             break;
         };
-        if ticket.assignment.segment_ticket != state.completion_timeline_frontier_ready_end
+        if ticket.assignment.segment_ticket != state.legacy.completion_timeline_frontier_ready_end
             || !ticket.is_frontier_ready()
         {
             break;
         }
-        state.completion_timeline_frontier_ready_end += 1;
+        state.legacy.completion_timeline_frontier_ready_end += 1;
     }
 
-    if state.completion_timeline_frontier_ready_end > previous_end {
+    if state.legacy.completion_timeline_frontier_ready_end > previous_end {
         let now = Instant::now();
-        let ready_end = state.completion_timeline_frontier_ready_end;
+        let ready_end = state.legacy.completion_timeline_frontier_ready_end;
         for sample in state
+            .legacy
             .completion_timeline_samples
             .range_mut((
                 std::ops::Bound::Excluded(previous_end),
@@ -5852,11 +6021,13 @@ fn advance_completion_timeline_prefix(state: &mut CoordinatorState) {
 #[cfg(feature = "bench")]
 fn data_complete_prefix_end(state: &CoordinatorState) -> u64 {
     let completed = state
+        .legacy
         .tickets
         .iter()
         .take_while(|ticket| ticket.data_complete)
         .count();
     state
+        .protocol
         .durable_ticket_end
         .saturating_add(u64::try_from(completed).unwrap_or(u64::MAX))
 }
@@ -5903,14 +6074,14 @@ fn validate_plan(plan: WalV8AdmissionPlan) -> Result<()> {
 }
 
 fn signal_change(inner: &CoordinatorInner, state: &mut CoordinatorState) {
-    state.change_generation = state.change_generation.wrapping_add(1);
-    if state.changed_waiters > 0 {
+    state.protocol.change_generation = state.protocol.change_generation.wrapping_add(1);
+    if state.protocol.changed_waiters > 0 {
         inner.changed.notify_all();
     }
 }
 
 fn signal_durability_progress(inner: &CoordinatorInner, state: &mut CoordinatorState) {
-    state.durability_generation = state.durability_generation.wrapping_add(1);
+    state.protocol.durability_generation = state.protocol.durability_generation.wrapping_add(1);
     inner.durability_changed.notify_all();
 }
 
@@ -5920,14 +6091,14 @@ fn notify_terminal_followers(
     _poison: bool,
 ) {
     #[cfg(feature = "bench")]
-    let notification_batch = if state.follower_waiters.is_empty() {
+    let notification_batch = if state.protocol.follower_waiters.is_empty() {
         None
     } else {
         begin_durability_notification_batch(_inner, state)
     };
     #[cfg(feature = "bench")]
     let mut notified = 0;
-    for (_, waiter) in &mut state.follower_waiters {
+    for (_, waiter) in &mut state.protocol.follower_waiters {
         if waiter.condvar.notify_one() {
             #[cfg(feature = "bench")]
             {
@@ -5954,8 +6125,9 @@ fn notify_terminal_followers(
 }
 
 fn notify_covered_followers(_inner: &CoordinatorInner, state: &mut CoordinatorState) -> u64 {
-    let durable_ticket_end = state.durable_ticket_end;
+    let durable_ticket_end = state.protocol.durable_ticket_end;
     let covered = state
+        .protocol
         .follower_waiters
         .partition_point(|((ticket_end, _), _)| *ticket_end <= durable_ticket_end);
     #[cfg(feature = "bench")]
@@ -5965,7 +6137,7 @@ fn notify_covered_followers(_inner: &CoordinatorInner, state: &mut CoordinatorSt
         None
     };
     let mut notified = 0;
-    for (_, waiter) in &mut state.follower_waiters[..covered] {
+    for (_, waiter) in &mut state.protocol.follower_waiters[..covered] {
         if waiter.condvar.notify_one() {
             notified += 1;
             #[cfg(feature = "bench")]
@@ -5990,10 +6162,12 @@ fn begin_durability_notification_batch(
     {
         return None;
     }
-    state.durability_notification_generation =
-        state.durability_notification_generation.wrapping_add(1);
+    state.protocol.durability_notification_generation = state
+        .protocol
+        .durability_notification_generation
+        .wrapping_add(1);
     Some(DurabilityFollowerNotificationBatch {
-        generation: state.durability_notification_generation,
+        generation: state.protocol.durability_notification_generation,
     })
 }
 
@@ -6023,7 +6197,7 @@ fn finish_durability_notification_batch(
     let Some(batch) = batch else {
         return;
     };
-    for (_, waiter) in &mut state.follower_waiters {
+    for (_, waiter) in &mut state.protocol.follower_waiters {
         if let Some(notification) = waiter
             .notification
             .as_mut()
@@ -6087,8 +6261,8 @@ impl CoordinatorInner {
 
 fn poison_locked(inner: &CoordinatorInner, state: &mut DurabilityStateGuard<'_>) {
     AllocatorStateGuard::new(inner, inner.allocator.lock()).poisoned = true;
-    if !state.poisoned {
-        state.poisoned = true;
+    if !state.protocol.poisoned {
+        state.protocol.poisoned = true;
         inner
             .lifecycle_flags
             .fetch_or(COORDINATOR_FLAG_POISONED, Ordering::Release);
@@ -6201,7 +6375,7 @@ mod tests {
     }
 
     fn set_durable_ticket_end_for_test(coordinator: &WalV8ParallelCoordinator, ticket_end: u64) {
-        coordinator.inner.state.lock().durable_ticket_end = ticket_end;
+        coordinator.inner.state.lock().protocol.durable_ticket_end = ticket_end;
         coordinator
             .inner
             .durable_ticket_end_atomic
@@ -6291,11 +6465,11 @@ mod tests {
         let wakes1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         {
             let mut state = DurabilityStateGuard::new(&coord1.inner, coord1.inner.state.lock());
-            state.async_waiters.insert(
+            state.protocol.async_waiters.insert(
                 (1, 0),
                 counting_waker(Arc::clone(&wakes1), Arc::downgrade(&coord1.inner)),
             );
-            state.durable_ticket_end = 1;
+            state.protocol.durable_ticket_end = 1;
         }
         assert!(
             coord1
@@ -6324,7 +6498,7 @@ mod tests {
         let wakes2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         {
             let mut state = DurabilityStateGuard::new(&coord2.inner, coord2.inner.state.lock());
-            state.async_waiters.insert(
+            state.protocol.async_waiters.insert(
                 (1, 0),
                 counting_waker(Arc::clone(&wakes2), Arc::downgrade(&coord2.inner)),
             );
@@ -6378,12 +6552,12 @@ mod tests {
 
         {
             let mut state = DurabilityStateGuard::new(&coord.inner, coord.inner.state.lock());
-            state.async_waiters.insert((1, 0), w1);
-            state.async_waiters.insert(
+            state.protocol.async_waiters.insert((1, 0), w1);
+            state.protocol.async_waiters.insert(
                 (2, 1),
                 counting_waker(Arc::clone(&wakes2), Arc::downgrade(&coord.inner)),
             );
-            state.durable_ticket_end = 1;
+            state.protocol.durable_ticket_end = 1;
         }
         assert!(
             coord
@@ -6623,7 +6797,7 @@ mod tests {
         assert!(result.is_err());
         assert!(coordinator.is_poisoned());
         assert_eq!(coordinator.admitted_ticket_end(), 0);
-        assert!(coordinator.inner.state.lock().tickets.is_empty());
+        assert!(coordinator.inner.state.lock().legacy.tickets.is_empty());
 
         Ok(())
     }
@@ -6656,7 +6830,7 @@ mod tests {
         assert!(coordinator.is_poisoned());
         assert_eq!(coordinator.durable_ticket_end(), 0);
         assert_eq!(ring.snapshot(0)?, first_before);
-        assert_eq!(coordinator.inner.state.lock().tickets.len(), 2);
+        assert_eq!(coordinator.inner.state.lock().legacy.tickets.len(), 2);
 
         Ok(())
     }
@@ -6871,7 +7045,7 @@ mod tests {
         third.disarm_after_durable();
         successor.complete();
         assert_eq!(coordinator.durable_ticket_end(), 4);
-        assert_eq!(coordinator.inner.state.lock().reserved_bytes, 0);
+        assert_eq!(coordinator.inner.state.lock().resources.reserved_bytes, 0);
         assert!(!coordinator.is_poisoned());
         assert!(
             coordinator
@@ -6901,7 +7075,7 @@ mod tests {
         assert!(failed.is_err());
         assert!(!coordinator.is_poisoned());
         assert_eq!(coordinator.admitted_ticket_end(), 0);
-        assert_eq!(coordinator.inner.state.lock().next_ticket, 0);
+        assert_eq!(coordinator.inner.state.lock().protocol.next_ticket, 0);
         coordinator
             .inner
             .progress_ring
@@ -7147,7 +7321,7 @@ mod tests {
                 .ready_prefix
                 .is_empty()
         );
-        assert_eq!(coordinator.inner.state.lock().folded_ticket_end, 0);
+        assert_eq!(coordinator.inner.state.lock().legacy.folded_ticket_end, 0);
 
         // A DATA completion is queued and its only token is consumed. The
         // owner applies the completion but still cannot advance without the
@@ -7170,7 +7344,7 @@ mod tests {
                 .ready_prefix
                 .is_empty()
         );
-        assert!(coordinator.inner.state.lock().tickets[0].data_complete);
+        assert!(coordinator.inner.state.lock().legacy.tickets[0].data_complete);
 
         // Publish after the scan and before the driver parks. The persistent
         // token must carry this wake into the subsequent receive.
@@ -7187,7 +7361,7 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(coordinator.inner.state.lock().folded_ticket_end, 1);
+        assert_eq!(coordinator.inner.state.lock().legacy.folded_ticket_end, 1);
 
         let frontier = coordinator.reserve_frontier(1)?;
         coordinator.publish_durable_frontier(frontier)?;
@@ -7440,11 +7614,11 @@ mod tests {
             .acquire_durability_driver(1)?
             .context("test driver was not elected")?;
         coordinator.advance_and_snapshot(&driver, &[], false)?;
-        let folded_prefix = coordinator.inner.state.lock().folded_ticket_end;
+        let folded_prefix = coordinator.inner.state.lock().legacy.folded_ticket_end;
         assert_eq!(folded_prefix, 1);
         coordinator.mark_digest_ready(digest)?;
         assert_eq!(
-            coordinator.inner.state.lock().folded_ticket_end,
+            coordinator.inner.state.lock().legacy.folded_ticket_end,
             folded_prefix
         );
         assert_eq!(
@@ -7636,7 +7810,12 @@ mod tests {
             );
             assert_eq!(snapshot.frames_ready_prefix_count, 2);
             assert_eq!(snapshot.data_complete_prefix_count, 2);
-            let fold_cpu_ns = coordinator.inner.state.lock().ordered_link_hash_cpu_ns;
+            let fold_cpu_ns = coordinator
+                .inner
+                .state
+                .lock()
+                .legacy
+                .ordered_link_hash_cpu_ns;
             assert_eq!(
                 profile.snapshot().wal_v8_ordered_link_hash_cpu_ns,
                 fold_cpu_ns
@@ -7721,8 +7900,8 @@ mod tests {
                 .is_err()
         );
         let state = coordinator.inner.state.lock();
-        assert_eq!(state.tickets[0].data_complete, partial_duplicate);
-        assert!(!state.tickets[1].data_complete);
+        assert_eq!(state.legacy.tickets[0].data_complete, partial_duplicate);
+        assert!(!state.legacy.tickets[1].data_complete);
         drop(state);
         assert!(coordinator.is_poisoned());
         drop(driver);
@@ -7764,7 +7943,7 @@ mod tests {
                 .advance_and_snapshot(&foreign_driver, &events, false)
                 .is_err()
         );
-        assert!(!coordinator.inner.state.lock().tickets[0].data_complete);
+        assert!(!coordinator.inner.state.lock().legacy.tickets[0].data_complete);
         assert!(!coordinator.is_poisoned());
 
         drop(foreign_driver);
@@ -7805,7 +7984,14 @@ mod tests {
 
     fn wait_for_frontier_coalescer(coordinator: &WalV8ParallelCoordinator) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(1);
-        while coordinator.inner.state.lock().frontier_coalesce_waiters == 0 {
+        while coordinator
+            .inner
+            .state
+            .lock()
+            .protocol
+            .frontier_coalesce_waiters
+            == 0
+        {
             ensure!(
                 Instant::now() < deadline,
                 "frontier coalescer did not start waiting"
@@ -8606,7 +8792,7 @@ mod tests {
 
     fn wait_for_durability_subscriber(coordinator: &WalV8ParallelCoordinator) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(1);
-        while coordinator.inner.state.lock().durability_waiters == 0 {
+        while coordinator.inner.state.lock().protocol.durability_waiters == 0 {
             ensure!(
                 Instant::now() < deadline,
                 "durability subscriber did not start waiting"
@@ -8773,7 +8959,15 @@ mod tests {
         assert!(matches!(probe.poll(&mut waiter), Poll::Ready(Ok(()))));
         assert!(waiter.before_registration.is_none());
         assert_eq!(probe.count(), 0);
-        assert!(coordinator.inner.state.lock().async_waiters.is_empty());
+        assert!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .protocol
+                .async_waiters
+                .is_empty()
+        );
         encoded.disarm_after_durable();
         Ok(())
     }
@@ -8797,7 +8991,15 @@ mod tests {
         assert!(error.to_string().contains("coordinator is poisoned"));
         assert!(waiter.before_registration.is_none());
         assert_eq!(probe.count(), 0);
-        assert!(coordinator.inner.state.lock().async_waiters.is_empty());
+        assert!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .protocol
+                .async_waiters
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -8822,9 +9024,15 @@ mod tests {
         }
         assert!(sibling.poll(&mut other).is_pending());
         assert!(cancelled.poll(&mut dropped).is_pending());
-        assert_eq!(coordinator.inner.state.lock().async_waiters.len(), 3);
+        assert_eq!(
+            coordinator.inner.state.lock().protocol.async_waiters.len(),
+            3
+        );
         drop(dropped);
-        assert_eq!(coordinator.inner.state.lock().async_waiters.len(), 2);
+        assert_eq!(
+            coordinator.inner.state.lock().protocol.async_waiters.len(),
+            2
+        );
 
         coordinator.close();
         assert!(current.poll(&mut waiter).is_pending());
@@ -8847,7 +9055,15 @@ mod tests {
         // Publication before registration also completes immediately.
         let mut late = coordinator.wait_durable_async(1);
         assert!(matches!(current.poll(&mut late), Poll::Ready(Ok(()))));
-        assert!(coordinator.inner.state.lock().async_waiters.is_empty());
+        assert!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .protocol
+                .async_waiters
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -8877,7 +9093,15 @@ mod tests {
             uncovered.poll(&mut second_wait),
             Poll::Ready(Err(_))
         ));
-        assert!(coordinator.inner.state.lock().async_waiters.is_empty());
+        assert!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .protocol
+                .async_waiters
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -8968,7 +9192,7 @@ mod tests {
 
     fn wait_for_durable_follower(coordinator: &WalV8ParallelCoordinator) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(1);
-        while coordinator.inner.state.lock().durable_followers == 0 {
+        while coordinator.inner.state.lock().protocol.durable_followers == 0 {
             ensure!(
                 Instant::now() < deadline,
                 "durable follower did not start waiting"
@@ -8998,14 +9222,29 @@ mod tests {
                 .spawn(move || second_tx.send(coordinator_ref.wait_durable_without_driving(2)));
             let result = (|| -> Result<()> {
                 let deadline = Instant::now() + Duration::from_secs(2);
-                while coordinator.inner.state.lock().follower_waiters.len() != 2 {
+                while coordinator
+                    .inner
+                    .state
+                    .lock()
+                    .protocol
+                    .follower_waiters
+                    .len()
+                    != 2
+                {
                     ensure!(
                         Instant::now() < deadline,
                         "wait-only callers did not register"
                     );
                     std::thread::yield_now();
                 }
-                ensure!(!coordinator.inner.state.lock().durability_driver_active);
+                ensure!(
+                    !coordinator
+                        .inner
+                        .state
+                        .lock()
+                        .protocol
+                        .durability_driver_active
+                );
                 let mut driver = coordinator
                     .acquire_durability_driver(1)?
                     .context("driver should be available")?;
@@ -9017,9 +9256,9 @@ mod tests {
                 first_rx.recv_timeout(Duration::from_secs(2))??;
                 {
                     let state = coordinator.inner.state.lock();
-                    ensure!(state.follower_wait_returns_for_test == 1);
-                    ensure!(state.driver_drop_notify_one_count == 0);
-                    ensure!(state.follower_waiters.len() == 1);
+                    ensure!(state.protocol.follower_wait_returns_for_test == 1);
+                    ensure!(state.protocol.driver_drop_notify_one_count == 0);
+                    ensure!(state.protocol.follower_waiters.len() == 1);
                 }
                 first.disarm_after_durable();
                 mark_producer_ready(&mut second, &coordinator, true)?;
@@ -9069,7 +9308,14 @@ mod tests {
         coordinator.publish_durable_frontier(frontier)?;
         first_encoded.disarm_after_durable();
         assert!(rx.recv_timeout(Duration::from_secs(1))??);
-        assert!(coordinator.inner.state.lock().durability_driver_active);
+        assert!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .protocol
+                .durability_driver_active
+        );
         assert_eq!(coordinator.durable_ticket_end(), 1);
         follower.join().expect("durable follower panicked");
 
@@ -9263,7 +9509,14 @@ mod tests {
 
         // Wait until both followers are parked on durable_published.
         let deadline = Instant::now() + Duration::from_secs(2);
-        while coordinator.inner.state.lock().durability_driver_waiters < 2 {
+        while coordinator
+            .inner
+            .state
+            .lock()
+            .protocol
+            .durability_driver_waiters
+            < 2
+        {
             assert!(Instant::now() < deadline, "followers did not park in time");
             std::thread::yield_now();
         }
@@ -9283,8 +9536,25 @@ mod tests {
         second_encoded.disarm_after_durable();
         third_encoded.disarm_after_durable();
         assert_eq!(coordinator.durable_ticket_end(), 3);
-        assert_eq!(coordinator.inner.state.lock().durability_driver_waiters, 0);
-        assert_eq!(coordinator.inner.state.lock().follower_waiters.len(), 0);
+        assert_eq!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .protocol
+                .durability_driver_waiters,
+            0
+        );
+        assert_eq!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .protocol
+                .follower_waiters
+                .len(),
+            0
+        );
 
         Ok(())
     }
@@ -9325,8 +9595,24 @@ mod tests {
         wait_for_waiter_count(&second, 1);
         drop(second_driver);
         follower.join().expect("follower panicked");
-        assert!(first.inner.state.lock().follower_waiters.is_empty());
-        assert!(second.inner.state.lock().follower_waiters.is_empty());
+        assert!(
+            first
+                .inner
+                .state
+                .lock()
+                .protocol
+                .follower_waiters
+                .is_empty()
+        );
+        assert!(
+            second
+                .inner
+                .state
+                .lock()
+                .protocol
+                .follower_waiters
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -9358,14 +9644,14 @@ mod tests {
         let first_key = (1, Arc::as_ptr(&first_condvar) as usize);
         let second_key = (2, Arc::as_ptr(&second_condvar) as usize);
         let mut state = coordinator.inner.state.lock();
-        state.follower_waiters.push((
+        state.protocol.follower_waiters.push((
             first_key,
             DurabilityFollowerWaiter {
                 condvar: first_condvar,
                 notification: None,
             },
         ));
-        state.follower_waiters.push((
+        state.protocol.follower_waiters.push((
             second_key,
             DurabilityFollowerWaiter {
                 condvar: second_condvar,
@@ -9376,6 +9662,7 @@ mod tests {
         let publish_batch = DurabilityFollowerNotificationBatch { generation: 1 };
         note_durability_follower_notification(
             state
+                .protocol
                 .follower_waiters
                 .iter_mut()
                 .find(|(key, _)| *key == first_key)
@@ -9385,6 +9672,7 @@ mod tests {
         );
         note_durability_follower_notification(
             state
+                .protocol
                 .follower_waiters
                 .iter_mut()
                 .find(|(key, _)| *key == second_key)
@@ -9394,6 +9682,7 @@ mod tests {
         );
         finish_durability_notification_batch(&mut state, Some(publish_batch), 2);
         let first_wake = state
+            .protocol
             .follower_waiters
             .iter()
             .find(|(key, _)| *key == first_key)
@@ -9404,6 +9693,7 @@ mod tests {
         let handoff_batch = DurabilityFollowerNotificationBatch { generation: 2 };
         note_durability_follower_notification(
             state
+                .protocol
                 .follower_waiters
                 .iter_mut()
                 .find(|(key, _)| *key == second_key)
@@ -9415,6 +9705,7 @@ mod tests {
 
         assert_eq!(
             state
+                .protocol
                 .follower_waiters
                 .iter()
                 .find(|(key, _)| *key == first_key)
@@ -9423,6 +9714,7 @@ mod tests {
             Some(first_wake),
         );
         let second_wake = state
+            .protocol
             .follower_waiters
             .iter()
             .find(|(key, _)| *key == second_key)
@@ -9439,16 +9731,23 @@ mod tests {
     fn wakeup_counts(coordinator: &WalV8ParallelCoordinator) -> (u64, u64, u64, u64) {
         let state = coordinator.inner.state.lock();
         (
-            state.publish_notify_all_count,
-            state.publish_notify_skipped_count,
-            state.driver_drop_notify_all_count,
-            state.driver_drop_notify_one_count,
+            state.protocol.publish_notify_all_count,
+            state.protocol.publish_notify_skipped_count,
+            state.protocol.driver_drop_notify_all_count,
+            state.protocol.driver_drop_notify_one_count,
         )
     }
 
     fn wait_for_waiter_count(coordinator: &WalV8ParallelCoordinator, expected: u64) {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while coordinator.inner.state.lock().durability_driver_waiters < expected {
+        while coordinator
+            .inner
+            .state
+            .lock()
+            .protocol
+            .durability_driver_waiters
+            < expected
+        {
             assert!(Instant::now() < deadline, "followers did not park in time");
             std::thread::yield_now();
         }
@@ -9486,7 +9785,15 @@ mod tests {
         for follower in followers {
             follower.join().expect("follower panicked");
         }
-        assert!(coordinator.inner.state.lock().follower_waiters.is_empty());
+        assert!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .protocol
+                .follower_waiters
+                .is_empty()
+        );
         driver.complete();
         Ok(())
     }
@@ -9530,10 +9837,11 @@ mod tests {
         }
         {
             let state = coordinator.inner.state.lock();
-            assert!(state.follower_waiters.spilled());
-            assert_eq!(state.follower_waiters.len(), 32);
+            assert!(state.protocol.follower_waiters.spilled());
+            assert_eq!(state.protocol.follower_waiters.len(), 32);
             assert!(
                 state
+                    .protocol
                     .follower_waiters
                     .windows(2)
                     .all(|pair| pair[0].0 < pair[1].0)
@@ -9549,10 +9857,17 @@ mod tests {
         }
         {
             let state = coordinator.inner.state.lock();
-            assert_eq!(state.follower_waiters.len(), 16);
-            assert!(state.follower_waiters.iter().all(|((end, _), _)| *end == 2));
+            assert_eq!(state.protocol.follower_waiters.len(), 16);
             assert!(
                 state
+                    .protocol
+                    .follower_waiters
+                    .iter()
+                    .all(|((end, _), _)| *end == 2)
+            );
+            assert!(
+                state
+                    .protocol
                     .follower_waiters
                     .windows(2)
                     .all(|pair| pair[0].0 < pair[1].0)
@@ -9573,8 +9888,24 @@ mod tests {
         second.disarm_after_durable();
         assert_eq!(elected, 1);
         assert_eq!(coordinator.durable_ticket_end(), 2);
-        assert_eq!(coordinator.inner.state.lock().durability_driver_waiters, 0);
-        assert!(coordinator.inner.state.lock().follower_waiters.is_empty());
+        assert_eq!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .protocol
+                .durability_driver_waiters,
+            0
+        );
+        assert!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .protocol
+                .follower_waiters
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -9613,7 +9944,15 @@ mod tests {
 
         // Publish covered only ticket 1 while follower waits for 2: no wakeup should fire.
         assert_eq!(wakeup_counts(&coordinator), (0, 1, 0, 0));
-        assert_eq!(coordinator.inner.state.lock().durability_driver_waiters, 1);
+        assert_eq!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .protocol
+                .durability_driver_waiters,
+            1
+        );
 
         driver1.complete();
         drop(driver1);
@@ -9686,6 +10025,7 @@ mod tests {
                 .inner
                 .state
                 .lock()
+                .protocol
                 .follower_waiters
                 .iter()
                 .map(|((end, _), _)| *end)
@@ -9698,6 +10038,7 @@ mod tests {
                 .inner
                 .state
                 .lock()
+                .protocol
                 .follower_wait_returns_for_test,
             1
         );
@@ -9786,7 +10127,15 @@ mod tests {
         follower.join().expect("follower panicked");
         e2.disarm_after_durable();
         assert_eq!(coordinator.durable_ticket_end(), 2);
-        assert_eq!(coordinator.inner.state.lock().durability_driver_waiters, 0);
+        assert_eq!(
+            coordinator
+                .inner
+                .state
+                .lock()
+                .protocol
+                .durability_driver_waiters,
+            0
+        );
 
         Ok(())
     }
@@ -9834,11 +10183,27 @@ mod tests {
         // 1. Zero-byte preparation leaves accounting unchanged and Drop is a no-op.
         let coord = coordinator(8)?;
         let zero_res = coord.reserve_preparation(0)?;
-        assert_eq!(coord.inner.state.lock().reserved_preparation_bytes, 0);
+        assert_eq!(
+            coord
+                .inner
+                .state
+                .lock()
+                .resources
+                .reserved_preparation_bytes,
+            0
+        );
         assert!(!coord.is_closed());
         assert!(!coord.is_poisoned());
         drop(zero_res);
-        assert_eq!(coord.inner.state.lock().reserved_preparation_bytes, 0);
+        assert_eq!(
+            coord
+                .inner
+                .state
+                .lock()
+                .resources
+                .reserved_preparation_bytes,
+            0
+        );
 
         // 2. Poison between zero-byte preflight and admission rejects admission without ticket.
         let coord_poison = coordinator(8)?;
@@ -10358,7 +10723,7 @@ mod tests {
             .expect_err("publish failure must propagate");
         assert!(err.to_string().contains("publish v8 FRONTIER offset"));
         assert!(coord.is_poisoned());
-        assert!(coord.inner.state.lock().poisoned);
+        assert!(coord.inner.state.lock().protocol.poisoned);
         assert!(coord.inner.allocator.lock().poisoned);
 
         encoded.disarm_after_durable();
@@ -10420,7 +10785,7 @@ mod tests {
         encoded0.disarm_after_durable();
         assert_eq!(coord.durable_ticket_end(), 1);
         assert_eq!(coord.inner.allocator.lock().last_frontier_ticket_end, 2);
-        assert_eq!(coord.inner.state.lock().last_frontier_ticket_end, 2);
+        assert_eq!(coord.inner.state.lock().legacy.last_frontier_ticket_end, 2);
 
         // Next FRONTIER covers ticket 1 (ticket_end == 2 >= last_frontier_ticket_end == 2).
         let prefix1 = make_validated_prefix_for_test(&coord, &encoded1)?;
@@ -10457,7 +10822,7 @@ mod tests {
                 .contains("initialize v8 progress ring admission slot")
         );
         assert!(coord.is_poisoned());
-        assert!(coord.inner.state.lock().poisoned);
+        assert!(coord.inner.state.lock().protocol.poisoned);
         assert!(coord.inner.allocator.lock().poisoned);
         Ok(())
     }
@@ -10465,11 +10830,11 @@ mod tests {
     #[test]
     fn signal_change_wakes_registered_waiters_and_restores_waiter_count() -> Result<()> {
         let coord = cursor_ring_coordinator(16)?;
-        assert_eq!(coord.inner.state.lock().changed_waiters, 0);
+        assert_eq!(coord.inner.state.lock().protocol.changed_waiters, 0);
 
         let timeout_wake = coord.wait_for_change(0, Duration::from_millis(5));
         assert_eq!(timeout_wake.change_generation, 0);
-        assert_eq!(coord.inner.state.lock().changed_waiters, 0);
+        assert_eq!(coord.inner.state.lock().protocol.changed_waiters, 0);
 
         let driver_coord = coord.clone();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
@@ -10482,7 +10847,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .context("driver thread did not start")?;
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while coord.inner.state.lock().changed_waiters == 0 {
+        while coord.inner.state.lock().protocol.changed_waiters == 0 {
             if std::time::Instant::now() >= deadline {
                 coord.close();
                 coord.inner.changed.notify_all();
@@ -10506,7 +10871,7 @@ mod tests {
         driver.join().expect("driver thread panicked");
         let woke = woke_result.context("segment_driver_work failed")?;
         assert_eq!(woke, Some(1));
-        assert_eq!(coord.inner.state.lock().changed_waiters, 0);
+        assert_eq!(coord.inner.state.lock().protocol.changed_waiters, 0);
         Ok(())
     }
 
@@ -10710,7 +11075,7 @@ mod tests {
                     .try_reserve_frontier_with_validated_prefix(prefix, |_| Ok(()))?
                     .context("expected frontier reservation")?;
                 coord.publish_durable_frontier_with_validated_prefix(reservation, prefix)?;
-                assert_eq!(coord.inner.state.lock().reserved_bytes, 0);
+                assert_eq!(coord.inner.state.lock().resources.reserved_bytes, 0);
                 for mut enc in encoded {
                     enc.disarm_after_durable();
                 }
@@ -10886,7 +11251,7 @@ mod tests {
         coord
             .publish_durable_frontier_with_validated_prefix(r_second, p_second)
             .context("step 5 publish r_second")?;
-        assert_eq!(coord.inner.state.lock().reserved_bytes, 0);
+        assert_eq!(coord.inner.state.lock().resources.reserved_bytes, 0);
         for mut enc in wave1 {
             enc.disarm_after_durable();
         }
@@ -10927,7 +11292,7 @@ mod tests {
             .try_reserve_frontier_with_validated_prefix(p_wave2, |_| Ok(()))?
             .context("expected wave2 frontier reservation")?;
         coord.publish_durable_frontier_with_validated_prefix(r_wave2, p_wave2)?;
-        assert_eq!(coord.inner.state.lock().reserved_bytes, 0);
+        assert_eq!(coord.inner.state.lock().resources.reserved_bytes, 0);
         for mut enc in wave2 {
             enc.disarm_after_durable();
         }
