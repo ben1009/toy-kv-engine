@@ -306,6 +306,13 @@ pub struct WriteProfile {
     pub wal_cqe_count: AtomicU64,
     /// Maximum write groups outstanding at once in the software pipeline.
     pub wal_inflight_groups_max: AtomicU64,
+    /// Cross-segment V8 ticket-window wait and occupancy counters (populated under `bench`).
+    pub wal_v8_ticket_window_full_wait_requests: AtomicU64,
+    pub wal_v8_ticket_window_full_wait_count: AtomicU64,
+    pub wal_v8_ticket_window_full_wait_ns: AtomicU64,
+    pub wal_v8_inflight_tickets_max: AtomicU64,
+    pub wal_v8_inflight_tickets_occupancy_sum: AtomicU64,
+    pub wal_v8_inflight_tickets_occupancy_samples: AtomicU64,
     /// Maximum submitted write SQEs whose CQEs had not yet been consumed.
     /// This is a software metric, not the block device queue depth.
     pub wal_outstanding_write_sqes_max: AtomicU64,
@@ -1862,6 +1869,12 @@ impl WriteProfile {
         self.wal_cqe_reap_ns.store(0, o);
         self.wal_cqe_count.store(0, o);
         self.wal_inflight_groups_max.store(0, o);
+        self.wal_v8_ticket_window_full_wait_requests.store(0, o);
+        self.wal_v8_ticket_window_full_wait_count.store(0, o);
+        self.wal_v8_ticket_window_full_wait_ns.store(0, o);
+        self.wal_v8_inflight_tickets_max.store(0, o);
+        self.wal_v8_inflight_tickets_occupancy_sum.store(0, o);
+        self.wal_v8_inflight_tickets_occupancy_samples.store(0, o);
         self.wal_outstanding_write_sqes_max.store(0, o);
         self.wal_sync_count.store(0, o);
         self.wal_sync_groups_total.store(0, o);
@@ -2099,6 +2112,18 @@ impl WriteProfile {
             wal_cqe_reap_ns: self.wal_cqe_reap_ns.load(o),
             wal_cqe_count: self.wal_cqe_count.load(o),
             wal_inflight_groups_max: self.wal_inflight_groups_max.load(o),
+            wal_v8_ticket_window_full_wait_requests: self
+                .wal_v8_ticket_window_full_wait_requests
+                .load(o),
+            wal_v8_ticket_window_full_wait_count: self.wal_v8_ticket_window_full_wait_count.load(o),
+            wal_v8_ticket_window_full_wait_ns: self.wal_v8_ticket_window_full_wait_ns.load(o),
+            wal_v8_inflight_tickets_max: self.wal_v8_inflight_tickets_max.load(o),
+            wal_v8_inflight_tickets_occupancy_sum: self
+                .wal_v8_inflight_tickets_occupancy_sum
+                .load(o),
+            wal_v8_inflight_tickets_occupancy_samples: self
+                .wal_v8_inflight_tickets_occupancy_samples
+                .load(o),
             wal_outstanding_write_sqes_max: self.wal_outstanding_write_sqes_max.load(o),
             wal_sync_count: self.wal_sync_count.load(o),
             wal_sync_groups_total: self.wal_sync_groups_total.load(o),
@@ -3818,6 +3843,12 @@ pub struct WriteProfileSnapshot {
     pub wal_cqe_reap_ns: u64,
     pub wal_cqe_count: u64,
     pub wal_inflight_groups_max: u64,
+    pub wal_v8_ticket_window_full_wait_requests: u64,
+    pub wal_v8_ticket_window_full_wait_count: u64,
+    pub wal_v8_ticket_window_full_wait_ns: u64,
+    pub wal_v8_inflight_tickets_max: u64,
+    pub wal_v8_inflight_tickets_occupancy_sum: u64,
+    pub wal_v8_inflight_tickets_occupancy_samples: u64,
     pub wal_outstanding_write_sqes_max: u64,
     pub wal_sync_count: u64,
     pub wal_sync_groups_total: u64,
@@ -4070,6 +4101,22 @@ impl WriteProfileSnapshot {
             wal_cqe_reap_ns: self.wal_cqe_reap_ns.saturating_sub(before.wal_cqe_reap_ns),
             wal_cqe_count: self.wal_cqe_count.saturating_sub(before.wal_cqe_count),
             wal_inflight_groups_max: self.wal_inflight_groups_max,
+            wal_v8_ticket_window_full_wait_requests: self
+                .wal_v8_ticket_window_full_wait_requests
+                .saturating_sub(before.wal_v8_ticket_window_full_wait_requests),
+            wal_v8_ticket_window_full_wait_count: self
+                .wal_v8_ticket_window_full_wait_count
+                .saturating_sub(before.wal_v8_ticket_window_full_wait_count),
+            wal_v8_ticket_window_full_wait_ns: self
+                .wal_v8_ticket_window_full_wait_ns
+                .saturating_sub(before.wal_v8_ticket_window_full_wait_ns),
+            wal_v8_inflight_tickets_max: self.wal_v8_inflight_tickets_max,
+            wal_v8_inflight_tickets_occupancy_sum: self
+                .wal_v8_inflight_tickets_occupancy_sum
+                .saturating_sub(before.wal_v8_inflight_tickets_occupancy_sum),
+            wal_v8_inflight_tickets_occupancy_samples: self
+                .wal_v8_inflight_tickets_occupancy_samples
+                .saturating_sub(before.wal_v8_inflight_tickets_occupancy_samples),
             wal_outstanding_write_sqes_max: self.wal_outstanding_write_sqes_max,
             wal_sync_count: self.wal_sync_count.saturating_sub(before.wal_sync_count),
             wal_sync_groups_total: self
@@ -6357,6 +6404,10 @@ impl MemTable {
 
     pub(crate) fn active_v8_data_backend(&self) -> Option<&'static str> {
         self.wal.as_ref()?.active_v8_data_backend()
+    }
+
+    pub(crate) fn v8_max_inflight_tickets(&self) -> Option<usize> {
+        self.wal.as_ref()?.v8_max_inflight_tickets()
     }
 
     #[cfg(test)]

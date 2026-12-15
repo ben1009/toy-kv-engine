@@ -474,6 +474,8 @@ struct CoordinatorInner {
     #[cfg(feature = "bench")]
     progress_token_accepts: AtomicU64,
     #[cfg(feature = "bench")]
+    ticket_window_full_wait_requests: AtomicU64,
+    #[cfg(feature = "bench")]
     ticket_window_full_wait_count: AtomicU64,
     #[cfg(feature = "bench")]
     ticket_window_full_wait_ns: AtomicU64,
@@ -1484,8 +1486,11 @@ impl WalV8ParallelCoordinator {
     }
 
     #[cfg(feature = "bench")]
-    pub(crate) fn ticket_window_diagnostics(&self) -> (u64, u64, usize) {
+    pub(crate) fn ticket_window_diagnostics(&self) -> (u64, u64, u64, usize) {
         (
+            self.inner
+                .ticket_window_full_wait_requests
+                .load(Ordering::Relaxed),
             self.inner
                 .ticket_window_full_wait_count
                 .load(Ordering::Relaxed),
@@ -1951,6 +1956,8 @@ impl WalV8ParallelCoordinator {
                 progress_token_attempts: AtomicU64::new(0),
                 #[cfg(feature = "bench")]
                 progress_token_accepts: AtomicU64::new(0),
+                #[cfg(feature = "bench")]
+                ticket_window_full_wait_requests: AtomicU64::new(0),
                 #[cfg(feature = "bench")]
                 ticket_window_full_wait_count: AtomicU64::new(0),
                 #[cfg(feature = "bench")]
@@ -3550,9 +3557,22 @@ impl WalV8ParallelCoordinator {
             .store(state.tickets.len(), Ordering::Release);
         #[cfg(feature = "bench")]
         {
+            let current_inflight = state.tickets.len();
             self.inner
                 .max_inflight_tickets_observed
-                .fetch_max(state.tickets.len(), Ordering::Relaxed);
+                .fetch_max(current_inflight, Ordering::Relaxed);
+            if let Some(profile) = self.inner.profile.load().as_ref() {
+                let current_u64 = current_inflight as u64;
+                profile
+                    .wal_v8_inflight_tickets_max
+                    .fetch_max(current_u64, Ordering::Relaxed);
+                profile
+                    .wal_v8_inflight_tickets_occupancy_sum
+                    .fetch_add(current_u64, Ordering::Relaxed);
+                profile
+                    .wal_v8_inflight_tickets_occupancy_samples
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
         state.outstanding_batch_tickets -= prefix.batch_ticket_count;
         self.inner
@@ -3770,9 +3790,22 @@ impl WalV8ParallelCoordinator {
             .store(state.tickets.len(), Ordering::Release);
         #[cfg(feature = "bench")]
         {
+            let current_inflight = state.tickets.len();
             self.inner
                 .max_inflight_tickets_observed
-                .fetch_max(state.tickets.len(), Ordering::Relaxed);
+                .fetch_max(current_inflight, Ordering::Relaxed);
+            if let Some(profile) = self.inner.profile.load().as_ref() {
+                let current_u64 = current_inflight as u64;
+                profile
+                    .wal_v8_inflight_tickets_max
+                    .fetch_max(current_u64, Ordering::Relaxed);
+                profile
+                    .wal_v8_inflight_tickets_occupancy_sum
+                    .fetch_add(current_u64, Ordering::Relaxed);
+                profile
+                    .wal_v8_inflight_tickets_occupancy_samples
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
         debug_assert_eq!(
             state.outstanding_batch_tickets,
@@ -5024,6 +5057,8 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
                 MutexLockKind::V8CoordinatorStateAdmission,
             ),
         );
+        #[cfg(feature = "bench")]
+        let mut entered_full_wait = false;
         while state.tickets.len() >= self.inner.max_inflight_tickets {
             ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
             ensure!(!state.closed, "v8 Parallel coordinator is closed");
@@ -5032,6 +5067,18 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             // after publishing a successful FRONTIER.
             #[cfg(feature = "bench")]
             let full_wait_started = Instant::now();
+            #[cfg(feature = "bench")]
+            if !entered_full_wait {
+                entered_full_wait = true;
+                self.inner
+                    .ticket_window_full_wait_requests
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Some(profile) = self.inner.profile.load().as_ref() {
+                    profile
+                        .wal_v8_ticket_window_full_wait_requests
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
             #[cfg(test)]
             {
                 state.ticket_admission_waiters += 1;
@@ -5058,6 +5105,14 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
                 self.inner
                     .ticket_window_full_wait_ns
                     .fetch_add(waited_ns, Ordering::Relaxed);
+                if let Some(profile) = self.inner.profile.load().as_ref() {
+                    profile
+                        .wal_v8_ticket_window_full_wait_count
+                        .fetch_add(1, Ordering::Relaxed);
+                    profile
+                        .wal_v8_ticket_window_full_wait_ns
+                        .fetch_add(waited_ns, Ordering::Relaxed);
+                }
             }
         }
         ensure!(!state.poisoned, "v8 Parallel coordinator is poisoned");
@@ -5213,9 +5268,22 @@ impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
             .store(state.tickets.len(), Ordering::Release);
         #[cfg(feature = "bench")]
         {
+            let current_inflight = state.tickets.len();
             self.inner
                 .max_inflight_tickets_observed
-                .fetch_max(state.tickets.len(), Ordering::Relaxed);
+                .fetch_max(current_inflight, Ordering::Relaxed);
+            if let Some(profile) = self.inner.profile.load().as_ref() {
+                let current_u64 = current_inflight as u64;
+                profile
+                    .wal_v8_inflight_tickets_max
+                    .fetch_max(current_u64, Ordering::Relaxed);
+                profile
+                    .wal_v8_inflight_tickets_occupancy_sum
+                    .fetch_add(current_u64, Ordering::Relaxed);
+                profile
+                    .wal_v8_inflight_tickets_occupancy_samples
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
         if is_batch_ticket {
             state.outstanding_batch_tickets += 1;
@@ -10696,6 +10764,175 @@ mod tests {
                 enc.disarm_after_durable();
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rfc039_m3d_full_128_window_backpressure_ooo_and_reuse() -> Result<()> {
+        let coord = coordinator_with_progress_ring(128, 0)?;
+        assert_eq!(coord.max_inflight_tickets(), 128);
+        assert_eq!(coord.remaining_inflight_tickets(), 128);
+
+        // 1. Admit 128 simultaneous inflight tickets without retiring any.
+        let mut wave1 = Vec::with_capacity(128);
+        let mut wave1_digests = Vec::with_capacity(128);
+        for i in 0..128_u64 {
+            let enc = admit(&batch(i + 1), &coord)?.encode()?;
+            wave1_digests.push(enc.digest_ready()?);
+            wave1.push(enc);
+        }
+        assert_eq!(coord.remaining_inflight_tickets(), 0);
+
+        // 2. 129th ticket must block on backpressure until capacity is retired.
+        let coord_blocked = coord.clone();
+        let blocked_handle = std::thread::spawn(move || -> Result<_> {
+            let enc = admit(&batch(129), &coord_blocked)?.encode()?;
+            let digest = enc.digest_ready()?;
+            coord_blocked.publish_digest_and_frames_ready_before_data(digest, true)?;
+            Ok(enc)
+        });
+        while coord.ticket_admission_waiter_count() < 1 {
+            std::thread::yield_now();
+        }
+
+        // 3. Complete wave1 DATA/digests out-of-order (reverse order 127..0).
+        for idx in (0..128_usize).rev() {
+            coord
+                .publish_digest_and_frames_ready_before_data(wave1_digests[idx], true)
+                .with_context(|| format!("step 3 publish idx={idx}"))?;
+        }
+
+        // 4. Advance durable frontier for 0..64, unblocking the 129th ticket.
+        let mut prefix_digest = coord.durable_prefix_digest();
+        let mut bytes_first_half = 0_u64;
+        for (i, d) in wave1_digests.iter().take(64).enumerate() {
+            prefix_digest = super::super::digest::advance_prefix(
+                &prefix_digest,
+                i as u64,
+                d.logical_batch_bytes,
+                &d.batch_digest,
+            );
+            bytes_first_half += u64::try_from(wave1[i].frame_buffer_bytes())?;
+        }
+        let p_first = super::super::worker_durability::ValidatedReadyPrefix {
+            segment_incarnation: coord.segment_incarnation(),
+            ticket_start: 0,
+            ticket_end: 64,
+            prefix_digest,
+            tail_assignment: wave1[63].assignment(),
+            tail_frame_buffer_bytes: wave1[63].frame_buffer_bytes(),
+            reserved_bytes: bytes_first_half,
+            data_bytes: bytes_first_half,
+            batch_ticket_count: 64,
+        };
+        let r_first = coord
+            .try_reserve_frontier_with_validated_prefix(p_first, |_| Ok(()))
+            .context("step 4 reserve r_first")?
+            .context("expected first half frontier reservation")?;
+        coord
+            .publish_durable_frontier_with_validated_prefix(r_first, p_first)
+            .context("step 4 publish r_first")?;
+        for mut enc in wave1.drain(..64) {
+            enc.disarm_after_durable();
+        }
+
+        let mut enc_129 = blocked_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("129th ticket thread panicked"))??;
+        assert_eq!(enc_129.assignment().segment_ticket, 128);
+
+        // 5. Retire remaining 64..129 (64..128 + ticket 128), then run a second
+        // full 128-ticket wave (129..257) to verify slot reuse at capacity 128.
+        let mut bytes_second_half = 0_u64;
+        for (offset, d) in wave1_digests.iter().skip(64).enumerate() {
+            prefix_digest = super::super::digest::advance_prefix(
+                &prefix_digest,
+                (64 + offset) as u64,
+                d.logical_batch_bytes,
+                &d.batch_digest,
+            );
+            bytes_second_half += u64::try_from(wave1[offset].frame_buffer_bytes())?;
+        }
+        let d_129 = enc_129.digest_ready()?;
+        prefix_digest = super::super::digest::advance_prefix(
+            &prefix_digest,
+            128,
+            d_129.logical_batch_bytes,
+            &d_129.batch_digest,
+        );
+        bytes_second_half += u64::try_from(enc_129.frame_buffer_bytes())?;
+        let p_second = super::super::worker_durability::ValidatedReadyPrefix {
+            segment_incarnation: coord.segment_incarnation(),
+            ticket_start: 64,
+            ticket_end: 129,
+            prefix_digest,
+            tail_assignment: enc_129.assignment(),
+            tail_frame_buffer_bytes: enc_129.frame_buffer_bytes(),
+            reserved_bytes: bytes_second_half,
+            data_bytes: bytes_second_half,
+            batch_ticket_count: 65,
+        };
+        let r_second = coord
+            .try_reserve_frontier_with_validated_prefix(p_second, |_| Ok(()))
+            .context("step 5 reserve r_second")?
+            .context("expected second half frontier reservation")?;
+        coord
+            .publish_durable_frontier_with_validated_prefix(r_second, p_second)
+            .context("step 5 publish r_second")?;
+        for mut enc in wave1 {
+            enc.disarm_after_durable();
+        }
+        enc_129.disarm_after_durable();
+        assert_eq!(coord.durable_ticket_end(), 129);
+        assert_eq!(coord.remaining_inflight_tickets(), 128);
+
+        let mut wave2 = Vec::with_capacity(128);
+        let mut wave2_bytes = 0_u64;
+        for i in 0..128_u64 {
+            let enc = admit(&batch(130 + i), &coord)?.encode()?;
+            let d = enc.digest_ready()?;
+            coord.publish_digest_and_frames_ready_before_data(d, true)?;
+            prefix_digest = super::super::digest::advance_prefix(
+                &prefix_digest,
+                129 + i,
+                d.logical_batch_bytes,
+                &d.batch_digest,
+            );
+            wave2_bytes += u64::try_from(enc.frame_buffer_bytes())?;
+            wave2.push(enc);
+        }
+        assert_eq!(coord.remaining_inflight_tickets(), 0);
+        let p_wave2 = super::super::worker_durability::ValidatedReadyPrefix {
+            segment_incarnation: coord.segment_incarnation(),
+            ticket_start: 129,
+            ticket_end: 257,
+            prefix_digest,
+            tail_assignment: wave2[127].assignment(),
+            tail_frame_buffer_bytes: wave2[127].frame_buffer_bytes(),
+            reserved_bytes: wave2_bytes,
+            data_bytes: wave2_bytes,
+            batch_ticket_count: 128,
+        };
+        let r_wave2 = coord
+            .try_reserve_frontier_with_validated_prefix(p_wave2, |_| Ok(()))?
+            .context("expected wave2 frontier reservation")?;
+        coord.publish_durable_frontier_with_validated_prefix(r_wave2, p_wave2)?;
+        for mut enc in wave2 {
+            enc.disarm_after_durable();
+        }
+        assert_eq!(coord.durable_ticket_end(), 257);
+
+        #[cfg(feature = "bench")]
+        {
+            let (full_reqs, full_cnt, _full_ns, max_obs) = coord.ticket_window_diagnostics();
+            assert_eq!(max_obs, 128);
+            assert!(full_reqs >= 1);
+            assert!(full_cnt >= 1);
+        }
+
+        // 6. Poisoning rejects subsequent admissions cleanly.
+        coord.poison();
+        assert!(admit(&batch(258), &coord).is_err());
         Ok(())
     }
 }

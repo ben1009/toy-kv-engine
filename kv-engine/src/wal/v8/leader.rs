@@ -7111,35 +7111,22 @@ impl AdaptiveDataBackend {
         let (sender, receiver) = crossbeam_channel::bounded(capacity);
         let buffer_pool = Arc::new(ArrayQueue::<WalV8DataBuffer>::new(1));
         let direct_completion_handle = self.worker_spec.coordinator.worker_completion_handle();
+        let coordinator_ticket_limit = self.worker_spec.coordinator.max_inflight_tickets();
         #[cfg(test)]
-        let worker = if let Some(group_limit) = self.worker_spec.worker_group_limit {
-            IoWorker::spawn_cursor_direct_completions_with_group_limit(
-                Arc::clone(&self.worker_spec.data_file),
-                buffer_pool,
-                None,
-                self.worker_spec.submit_any_ready_ticket,
-                sender,
-                direct_completion_handle,
-                group_limit,
-            )?
-        } else {
-            IoWorker::spawn_cursor_direct_completions(
-                Arc::clone(&self.worker_spec.data_file),
-                buffer_pool,
-                None,
-                self.worker_spec.submit_any_ready_ticket,
-                sender,
-                direct_completion_handle,
-            )?
-        };
+        let group_limit = self
+            .worker_spec
+            .worker_group_limit
+            .unwrap_or(coordinator_ticket_limit);
         #[cfg(not(test))]
-        let worker = IoWorker::spawn_cursor_direct_completions(
+        let group_limit = coordinator_ticket_limit;
+        let worker = IoWorker::spawn_cursor_direct_completions_with_group_limit(
             Arc::clone(&self.worker_spec.data_file),
             buffer_pool,
             None,
             self.worker_spec.submit_any_ready_ticket,
             sender,
             direct_completion_handle,
+            group_limit,
         )?;
         Ok((worker, receiver))
     }
@@ -8459,11 +8446,17 @@ impl WalV8ParallelIo {
                         )?;
                         (worker, Some(receiver))
                     } else {
-                        let worker = if submit_any_ready_ticket {
-                            IoWorker::spawn_out_of_order(worker_file, buffer_pool, None)?
-                        } else {
-                            IoWorker::spawn(worker_file, buffer_pool, None)?
-                        };
+                        #[cfg(test)]
+                        let group_limit = worker_group_limit.unwrap_or(coordinator_ticket_limit);
+                        #[cfg(not(test))]
+                        let group_limit = coordinator_ticket_limit;
+                        let worker = IoWorker::spawn_with_group_limit(
+                            worker_file,
+                            buffer_pool,
+                            None,
+                            submit_any_ready_ticket,
+                            group_limit,
+                        )?;
                         (worker, None)
                     };
                     let client = worker.client();
@@ -15123,6 +15116,7 @@ impl WalV8LeaderWriter {
             point_resource_preclaim_promotion_cpu_ns: 0,
             point_resource_preclaim_promotion_cpu_samples: 0,
             max_inflight_tickets,
+            ticket_window_full_wait_requests: 0,
             ticket_window_full_wait_count: 0,
             ticket_window_full_wait_ns: 0,
             max_inflight_tickets_observed: 0,
@@ -16456,6 +16450,10 @@ impl WalV8ParallelWriter {
         self.coordinator.remaining_inflight_tickets()
     }
 
+    pub(crate) fn max_inflight_tickets(&self) -> usize {
+        self.coordinator.max_inflight_tickets()
+    }
+
     #[cfg(test)]
     pub(crate) fn effective_config(&self) -> WalV8EffectiveConfig {
         self.effective_config
@@ -16558,9 +16556,10 @@ impl WalV8ParallelWriter {
             .map(|slot| Arc::new(*slot.lock()));
         diagnostics.progress_ring_enabled = self.coordinator.progress_ring_enabled();
         diagnostics.progress_cursor_enabled = self.coordinator.progress_cursor_enabled();
-        let (full_wait_count, full_wait_ns, max_inflight_observed) =
+        let (full_wait_requests, full_wait_count, full_wait_ns, max_inflight_observed) =
             self.coordinator.ticket_window_diagnostics();
         diagnostics.max_inflight_tickets = self.coordinator.max_inflight_tickets();
+        diagnostics.ticket_window_full_wait_requests = full_wait_requests;
         diagnostics.ticket_window_full_wait_count = full_wait_count;
         diagnostics.ticket_window_full_wait_ns = full_wait_ns;
         diagnostics.max_inflight_tickets_observed = max_inflight_observed;

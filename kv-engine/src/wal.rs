@@ -280,6 +280,7 @@ pub struct WalIoDiagnostics {
     pub point_resource_preclaim_promotion_cpu_ns: u64,
     pub point_resource_preclaim_promotion_cpu_samples: u64,
     pub max_inflight_tickets: usize,
+    pub ticket_window_full_wait_requests: u64,
     pub ticket_window_full_wait_count: u64,
     pub ticket_window_full_wait_ns: u64,
     pub max_inflight_tickets_observed: usize,
@@ -3462,6 +3463,12 @@ impl Wal {
         self.v8_parallel
             .as_ref()
             .map(|writer| writer.active_data_backend().as_str())
+    }
+
+    pub(crate) fn v8_max_inflight_tickets(&self) -> Option<usize> {
+        self.v8_parallel
+            .as_ref()
+            .map(|writer| writer.max_inflight_tickets())
     }
 
     pub(crate) fn v8_parallel_remaining_inflight_tickets(&self) -> Option<usize> {

@@ -10262,6 +10262,11 @@ impl KvEngine {
         self.inner.state.load().memtable.active_v8_data_backend()
     }
 
+    #[doc(hidden)]
+    pub fn v8_max_inflight_tickets(&self) -> Option<usize> {
+        self.inner.state.load().memtable.v8_max_inflight_tickets()
+    }
+
     #[cfg(feature = "bench")]
     #[doc(hidden)]
     pub fn benchmark_adaptive_solo_state(&self) -> Option<(bool, bool)> {

@@ -5809,8 +5809,10 @@ mod rfc039_m3a_tests {
             return;
         };
 
-        const THREADS: usize = 8;
-        const PER_THREAD: usize = 40;
+        assert_eq!(engine.v8_max_inflight_tickets(), Some(128));
+
+        const THREADS: usize = 64;
+        const PER_THREAD: usize = 8;
         let barrier = Arc::new(std::sync::Barrier::new(THREADS));
         std::thread::scope(|s| {
             for t in 0..THREADS {
@@ -5820,7 +5822,7 @@ mod rfc039_m3a_tests {
                     barrier.wait();
                     for i in 0..PER_THREAD {
                         let key = format!("m3d-{t:02}-{i:04}");
-                        let val = vec![b'a' + (t as u8); 1024];
+                        let val = vec![b'a' + ((t % 26) as u8); 1024];
                         engine.put(key.as_bytes(), &val).unwrap();
                         if t == 0 && i == PER_THREAD / 2 {
                             let _ = engine
@@ -5847,8 +5849,9 @@ mod rfc039_m3a_tests {
         }) else {
             return;
         };
+        assert_eq!(reopened.v8_max_inflight_tickets(), Some(128));
         for t in 0..THREADS {
-            let expected = vec![b'a' + (t as u8); 1024];
+            let expected = vec![b'a' + ((t % 26) as u8); 1024];
             for i in 0..PER_THREAD {
                 let key = format!("m3d-{t:02}-{i:04}");
                 assert_eq!(
