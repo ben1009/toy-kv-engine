@@ -73,24 +73,24 @@ Artifacts in this directory:
 
 ## Stage 3: Concurrency Scaling Curve (24 Runs, `write-perf-bench`, `prep=16`, `tokio=8`, `w=128`)
 
-`Speedup = TPS(N) / TPS(1)`, `E(N) = TPS(N) / (N × TPS(1))`, `Doubling = TPS(N) / TPS(N/2)`.
+`Speedup = TPS(N) / TPS(1)`, `E(N) = TPS(N) / (N × TPS(1))`, `Doubling = TPS(N) / TPS(N/2)`, and adjacent doubling scaling efficiency `S(N/2) = TPS(N) / (2 × TPS(N/2))`. Values are taken directly from [`summary_medians.csv`](summary_medians.csv).
 
-| `N` (Tasks) | TPS (ops/s) | Speedup | `E(N)` | Doubling | CPU/put (µs) | P50 (ms) | P99 (ms) | P99.9 (ms) | BW `el / bn` (MiB/s) | QD `el / bn` | `prep_wait` (µs) | `occ` | `fsyncs` | `bufs/fsync` |
-| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: |
-| 1 | 4,746 | 1.00× | 100.0% | — | 122.84 | 0.180 | 1.015 | 1.594 | `75.5 / 76.8` | `0.42 / 0.42` | 0.16 | 0.5 | 25,000 | 1.00 |
-| 2 | 6,223 | 1.31× | 65.6% | 1.31× | 85.80 | 0.283 | 1.091 | 1.446 | `97.6 / 98.8` | `0.68 / 0.68` | 0.15 | 1.2 | 33,239 | 1.50 |
-| 4 | 13,099 | 2.76× | 69.0% | **2.10×** | 62.02 | 0.208 | 1.066 | 1.519 | `141.4 / 143.6` | `0.81 / 0.83` | 0.15 | 2.4 | 34,230 | 2.92 |
-| 8 | 19,319 | 4.07× | 50.9% | 1.47× | **54.74** | 0.390 | 1.258 | 1.654 | `183.1 / 187.2` | `1.41 / 1.44` | 0.17 | 5.4 | 22,737 | 4.40 |
-| 16 | 35,923 | 7.57× | 47.3% | 1.86× | 56.27 | 0.381 | 1.428 | 1.981 | `317.7 / 325.7` | `1.97 / 2.02` | 0.20 | 11.2 | 13,098 | 7.63 |
-| 32 | 77,041 | 16.23× | 50.7% | **2.14×** | 65.00 | 0.342 | 1.193 | 2.181 | `637.3 / 673.6` | `1.96 / 2.07` | 0.38 | 22.0 | 8,222 | 12.16 |
-| 64 | 104,597 | 22.04× | 34.4% | 1.36× | 68.21 | 0.542 | 1.429 | 1.989 | `805.0 / 888.8` | `2.52 / 2.79` | 15.40 | 40.2 | 4,857 | 20.59 |
-| 128 | **123,955** | **26.12×** | 20.4% | 1.19× | 69.73 | 1.001 | 2.028 | 3.074 | **`898.8 / 1,030.3`** | **`3.45 / 3.96`** | 127.55 | **70.9** | **3,169** | **31.56** |
+| `N` (Tasks) | TPS (ops/s) | Speedup | `E(N)` | Doubling | `S(N/2)` | CPU/put (µs) | P50 (ms) | P99 (ms) | P99.9 (ms) | BW `el / bn` (MiB/s) | QD `el / bn` | `prep_wait` (µs) | `occ` | `fsyncs` | `bufs/fsync` |
+| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: |
+| 1 | 4,746 | 1.00× | 100.0% | — | — | 122.84 | 0.180 | 1.015 | 1.594 | `75.46 / 76.80` | `0.41 / 0.42` | 0.16 | 0.5 | 25,000 | 1.00 |
+| 2 | 6,223 | 1.31× | 65.6% | 1.31× | 65.6% | 85.80 | 0.283 | 1.091 | 1.446 | `97.42 / 98.77` | `0.67 / 0.68` | 0.15 | 1.2 | 33,239 | 1.50 |
+| 4 | 13,099 | 2.76× | 69.0% | **2.10×** | **105.2%** | 62.02 | 0.208 | 1.066 | 1.519 | `140.59 / 143.57` | `0.82 / 0.83` | 0.15 | 2.4 | 34,230 | 2.92 |
+| 8 | 19,319 | 4.07× | 50.9% | 1.47× | 73.7% | **54.74** | 0.390 | 1.258 | 1.654 | `181.58 / 187.18` | `1.40 / 1.45` | 0.17 | 5.4 | 22,737 | 4.40 |
+| 16 | 35,923 | 7.57× | 47.3% | 1.86× | 93.0% | 56.27 | 0.381 | 1.428 | 1.981 | `308.25 / 325.68` | `1.92 / 2.02` | 0.20 | 11.2 | 13,098 | 7.63 |
+| 32 | 77,041 | 16.23× | 50.7% | **2.14×** | **107.2%** | 65.00 | 0.342 | 1.193 | 2.181 | `612.46 / 673.61` | `1.85 / 2.07` | 0.38 | 22.0 | 8,222 | 12.16 |
+| 64 | 104,597 | 22.04× | 34.4% | 1.36× | 67.9% | 68.21 | 0.542 | 1.429 | 1.989 | `761.37 / 888.84` | `2.39 / 2.79` | 15.40 | 40.2 | 4,857 | 20.59 |
+| 128 | **123,955** | **26.12×** | 20.4% | 1.19× | 59.3% | 69.73 | 1.001 | 2.028 | 3.074 | **`886.67 / 1,030.27`** | **`3.35 / 3.96`** | 127.55 | **70.9** | **3,169** | **31.56** |
 
 ### Caveats & Scope Boundaries
 
-1. **`--features bench` overhead in Stages 1, 2b, and 3**: Only Stage 2a used the unprofiled `write-perf-prod` (`--no-default-features`) binary; Stages 1, 2b, and 3 used `write-perf-bench --wal-sync-diagnostics` (`TOYKV_BENCH_V8_NATIVE_PREP_PERMITS` is currently `bench`-gated in `kv-engine/src/mvcc.rs`).
+1. **Stage 3 scaling curve uses `--features bench`, not unprofiled production**: Only Stage 2a used `write-perf-prod` (`--no-default-features`); Stages 1, 2b, and 3 used `write-perf-bench --wal-sync-diagnostics` (`TOYKV_BENCH_V8_NATIVE_PREP_PERMITS` is currently `bench`-gated in `kv-engine/src/mvcc.rs`). Therefore, Stage 3 cannot serve as final proof of unprofiled production scaling and requires non-`bench` Release verification (`M3g`).
 2. **Single-rep outliers**:
-   - `stage2b_prep_p16_t4_c128_rep2`: dropped to `68,460 ops/s` (vs `119,883–125,526 ops/s` across the other 4 reps), inflating Stage 2b `t=8` vs `t=4` paired gain (`+2.94%`).
+   - `stage2b_prep_p16_t4_c128_rep2`: dropped to `68,460 ops/s` (vs `119,883–125,526 ops/s` across the other 4 reps) with anomalous CPU (`CPU/put = 184.43 µs`, `System CPU = 14,795.84 ms`, `User CPU = 3,647.51 ms`). Because the 5-rep paired median is insensitive to a single outlier, this anomaly did not materially skew the reported Stage 2b median paired delta.
    - `stage1_prep_p4_t4_c128_rep0`: dropped to `98,627 ops/s` (vs `112,990–114,341 ops/s` across reps `1–4`).
    - `stage3_scale_p16_t8_c16_rep2`: reached `45,827 ops/s` (vs `35,672` / `35,923 ops/s` in reps `0–1`).
 3. **Short high-concurrency run durations**: `N >= 32` runs lasted `0.90–1.50 s` (`elapsed_s`) because V8 segment rotation under sustained load is still deferred; `>= 30 s` steady-state stability remains unverified.
@@ -100,5 +100,5 @@ Artifacts in this directory:
 
 ## Next Steps
 
-1. **Promote `TOYKV_WAL_V8_NATIVE_PREP_PERMITS` to a non-`bench` configurable option** and run formal non-`bench` Release A/B qualification (`4 vs 8 vs 16`) across `Async C1..C128` (`w=128`) to validate the `+12%` supply scaling gain without `--features bench` overhead.
-2. **Long-duration (`>= 30 s`) steady-state & matched-hardware V7/V8 Segment comparison** before changing production defaults.
+1. **M3g — Production Concurrency Scaling (`120` non-`bench` Release runs)**: Expose `TOYKV_WAL_V8_NATIVE_PREP_PERMITS` in non-`bench` builds (keeping default `4`), and sweep `Tokio Tasks = {1, 2, 4, 8, 16, 32, 64, 128}` × `Preparation Permits = {4, 8, 16}` × `5` reps (`120` runs) at `Tokio Workers = 4`, `Ticket Window = 128`, `MaxBatch = 1`.
+2. **Scaling efficiency target**: Evaluate both cumulative `E(N) = TPS(N) / (N × TPS(1))` and adjacent doubling efficiency `S(N) = TPS(2N) / (2 × TPS(N))` (targeting `S(N) >= 80%` in pre-hardware-saturation regimes), focusing on why per-request cycle time grows past `N=32` (`415 -> 612 -> 1,033 µs`). Keep `w=128` (deferring `w=256`), keep `Tokio Workers = 4`, and do not pursue Hybrid.
