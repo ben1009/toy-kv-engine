@@ -35,8 +35,10 @@ const PUBLICATION_DISTANCE_THRESHOLD: u64 = 16;
 /// rather than a hang.
 const DRAIN_RECHECK: std::time::Duration = std::time::Duration::from_millis(1);
 pub(crate) const DEFAULT_V8_NATIVE_PREP_PERMITS: usize = 4;
-#[cfg(any(test, feature = "bench"))]
 const MAX_V8_NATIVE_PREP_PERMITS: usize = 64;
+const WAL_V8_NATIVE_PREP_PERMITS_ENV: &str = "TOYKV_WAL_V8_NATIVE_PREP_PERMITS";
+#[cfg(feature = "bench")]
+const BENCH_V8_NATIVE_PREP_PERMITS_ENV: &str = "TOYKV_BENCH_V8_NATIVE_PREP_PERMITS";
 const MAX_V8_BATCH_ADMISSION_MAX: usize = 16;
 
 fn v8_batch_admission_max_from_env() -> usize {
@@ -606,19 +608,59 @@ impl Drop for V8NativePrepPermitsTestGuard {
     }
 }
 
-fn v8_native_preparation_permits_from_env() -> usize {
+fn parse_v8_native_prep_permits(
+    value: Option<&std::ffi::OsStr>,
+    env_name: &str,
+) -> anyhow::Result<Option<usize>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("{env_name} must be valid UTF-8"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<usize>() {
+        Ok(permits) if (1..=MAX_V8_NATIVE_PREP_PERMITS).contains(&permits) => Ok(Some(permits)),
+        Ok(other) => anyhow::bail!(
+            "unsupported {env_name}={other}; expected an integer in 1..={MAX_V8_NATIVE_PREP_PERMITS}"
+        ),
+        Err(err) => anyhow::bail!(
+            "invalid {env_name}={text:?}; expected an integer in 1..={MAX_V8_NATIVE_PREP_PERMITS}: {err}"
+        ),
+    }
+}
+
+fn resolve_v8_native_prep_permits(
+    prod_value: Option<&std::ffi::OsStr>,
+    #[cfg(feature = "bench")] bench_value: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<usize> {
     #[cfg(test)]
     if let Some(permits) = V8_NATIVE_PREP_PERMITS_TEST_OVERRIDE.with(std::cell::Cell::get) {
-        return permits.clamp(1, MAX_V8_NATIVE_PREP_PERMITS);
+        return Ok(permits.clamp(1, MAX_V8_NATIVE_PREP_PERMITS));
+    }
+    if let Some(permits) = parse_v8_native_prep_permits(prod_value, WAL_V8_NATIVE_PREP_PERMITS_ENV)?
+    {
+        return Ok(permits);
     }
     #[cfg(feature = "bench")]
-    if let Some(raw) = std::env::var_os("TOYKV_BENCH_V8_NATIVE_PREP_PERMITS")
-        && let Ok(parsed) = raw.to_string_lossy().trim().parse::<usize>()
+    if let Some(permits) =
+        parse_v8_native_prep_permits(bench_value, BENCH_V8_NATIVE_PREP_PERMITS_ENV)?
     {
-        return parsed.clamp(1, MAX_V8_NATIVE_PREP_PERMITS);
+        return Ok(permits);
     }
 
-    DEFAULT_V8_NATIVE_PREP_PERMITS
+    Ok(DEFAULT_V8_NATIVE_PREP_PERMITS)
+}
+
+pub(crate) fn v8_native_preparation_permits_from_env() -> anyhow::Result<usize> {
+    resolve_v8_native_prep_permits(
+        std::env::var_os(WAL_V8_NATIVE_PREP_PERMITS_ENV).as_deref(),
+        #[cfg(feature = "bench")]
+        std::env::var_os(BENCH_V8_NATIVE_PREP_PERMITS_ENV).as_deref(),
+    )
 }
 
 struct PreparedV8PointPut<'a> {
@@ -771,6 +813,7 @@ pub(crate) struct LsmMvccInner {
     /// Held only across Stage 1 (prepare) and Stage 2 (ordered admission),
     /// then released before Stage 3 (encoding/DATA submission) and durability.
     v8_native_preparation: Arc<tokio::sync::Semaphore>,
+    v8_native_preparation_permits: usize,
     pub(crate) commit_lock: Mutex<()>,
     pub(crate) reader_lock: RwLock<()>,
     pub(crate) current_ts: AtomicU64,
@@ -1109,6 +1152,10 @@ impl LsmMvccInner {
             .await?)
     }
 
+    pub(crate) fn v8_native_preparation_permits(&self) -> usize {
+        self.v8_native_preparation_permits
+    }
+
     #[cfg(test)]
     pub(crate) fn v8_native_preparation_available_permits(&self) -> usize {
         self.v8_native_preparation.available_permits()
@@ -1260,7 +1307,23 @@ impl LsmMvccInner {
         }
     }
 
+    #[cfg(test)]
     pub fn new(initial_ts: u64) -> Self {
+        let permits =
+            v8_native_preparation_permits_from_env().unwrap_or(DEFAULT_V8_NATIVE_PREP_PERMITS);
+        Self::new_with_v8_native_prep_permits(initial_ts, permits)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_new(initial_ts: u64) -> anyhow::Result<Self> {
+        let permits = v8_native_preparation_permits_from_env()?;
+        Ok(Self::new_with_v8_native_prep_permits(initial_ts, permits))
+    }
+
+    pub(crate) fn new_with_v8_native_prep_permits(
+        initial_ts: u64,
+        v8_native_preparation_permits: usize,
+    ) -> Self {
         let instance_id = NEXT_MVCC_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         assert!(instance_id != 0, "MVCC instance identity exhausted");
 
@@ -1269,8 +1332,9 @@ impl LsmMvccInner {
             write_lock: crate::wal::mutex_diagnostics::SequencerLock::new(),
             native_preparation: Arc::new(tokio::sync::Semaphore::new(1)),
             v8_native_preparation: Arc::new(tokio::sync::Semaphore::new(
-                v8_native_preparation_permits_from_env(),
+                v8_native_preparation_permits,
             )),
+            v8_native_preparation_permits,
             commit_lock: Mutex::new(()),
             reader_lock: RwLock::new(()),
             current_ts: AtomicU64::new(initial_ts),
@@ -5271,6 +5335,10 @@ mod flat_combiner_protocol_tests {
 mod rfc039_m3a_tests {
     use crate::PitrWriterFormat;
     use crate::lsm_storage::{KvEngine, LsmStorageOptions};
+    use crate::mvcc::{
+        DEFAULT_V8_NATIVE_PREP_PERMITS, LsmMvccInner, V8NativePrepPermitsTestGuard,
+        resolve_v8_native_prep_permits,
+    };
     use crate::tests::harness::is_io_uring_unavailable_error;
     use crate::wal::WalIoMode;
     use crate::wal::v8::leader::{
@@ -5855,5 +5923,118 @@ mod rfc039_m3a_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parse_v8_native_prep_permits_accepts_default_and_valid_range_and_rejects_invalid() {
+        assert_eq!(
+            resolve_v8_native_prep_permits(
+                None,
+                #[cfg(feature = "bench")]
+                None,
+            )
+            .unwrap(),
+            DEFAULT_V8_NATIVE_PREP_PERMITS
+        );
+        assert_eq!(
+            resolve_v8_native_prep_permits(
+                Some(std::ffi::OsStr::new("")),
+                #[cfg(feature = "bench")]
+                None,
+            )
+            .unwrap(),
+            DEFAULT_V8_NATIVE_PREP_PERMITS
+        );
+        assert_eq!(
+            resolve_v8_native_prep_permits(
+                Some(std::ffi::OsStr::new("  ")),
+                #[cfg(feature = "bench")]
+                None,
+            )
+            .unwrap(),
+            DEFAULT_V8_NATIVE_PREP_PERMITS
+        );
+        for (raw, expected) in [("1", 1), ("4", 4), (" 16 ", 16), ("64", 64)] {
+            assert_eq!(
+                resolve_v8_native_prep_permits(
+                    Some(std::ffi::OsStr::new(raw)),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .unwrap(),
+                expected
+            );
+        }
+        for invalid in ["0", "65", "-1", "abc"] {
+            assert!(
+                resolve_v8_native_prep_permits(
+                    Some(std::ffi::OsStr::new(invalid)),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .is_err(),
+                "expected {invalid:?} to fail validation"
+            );
+        }
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(
+                resolve_v8_native_prep_permits(
+                    Some(std::ffi::OsStr::new("16")),
+                    Some(std::ffi::OsStr::new("8")),
+                )
+                .unwrap(),
+                16
+            );
+            assert_eq!(
+                resolve_v8_native_prep_permits(None, Some(std::ffi::OsStr::new("8"))).unwrap(),
+                8
+            );
+            assert!(
+                resolve_v8_native_prep_permits(
+                    Some(std::ffi::OsStr::new("0")),
+                    Some(std::ffi::OsStr::new("8")),
+                )
+                .is_err()
+            );
+            assert!(
+                resolve_v8_native_prep_permits(None, Some(std::ffi::OsStr::new("65"))).is_err()
+            );
+            assert_eq!(
+                resolve_v8_native_prep_permits(None, None).unwrap(),
+                DEFAULT_V8_NATIVE_PREP_PERMITS
+            );
+        }
+    }
+
+    #[test]
+    fn v8_native_prep_permits_enforces_limit_and_releases_on_drop() {
+        let _guard = V8NativePrepPermitsTestGuard::set(16);
+        let mvcc = LsmMvccInner::try_new(0).unwrap();
+        assert_eq!(mvcc.v8_native_preparation_permits(), 16);
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), 16);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut held = Vec::with_capacity(16);
+            for _ in 0..16 {
+                held.push(mvcc.v8_native_preparation_permit().await.unwrap());
+            }
+            assert_eq!(mvcc.v8_native_preparation_available_permits(), 0);
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(10),
+                    mvcc.v8_native_preparation_permit(),
+                )
+                .await
+                .is_err(),
+                "17th permit acquisition must block when all 16 permits are held"
+            );
+            drop(held);
+            assert_eq!(mvcc.v8_native_preparation_available_permits(), 16);
+        });
     }
 }

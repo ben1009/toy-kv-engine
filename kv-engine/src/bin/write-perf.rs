@@ -575,6 +575,7 @@ struct WalRunInfo {
     io_mode: &'static str,
     v8_data_backend: Option<&'static str>,
     v8_max_inflight_tickets: Option<usize>,
+    v8_native_prep_permits: Option<usize>,
 }
 
 impl WalRunInfo {
@@ -584,6 +585,7 @@ impl WalRunInfo {
             io_mode: io_mode.as_str(),
             v8_data_backend: None,
             v8_max_inflight_tickets: None,
+            v8_native_prep_permits: None,
         }
     }
 
@@ -1483,6 +1485,8 @@ struct MeasurementParams {
     v8_data_backend: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     v8_max_inflight_tickets: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    v8_native_prep_permits: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wal_runtime_counters_available: Option<bool>,
     settle_timeout_secs: Option<u64>,
@@ -6825,6 +6829,7 @@ fn pitr_wal_run_info(
     status: &PitrStatus,
     v8_data_backend: Option<&'static str>,
     v8_max_inflight_tickets: Option<usize>,
+    v8_native_prep_permits: Option<usize>,
 ) -> Result<WalRunInfo> {
     let format_version = status
         .active_wal_format_version
@@ -6841,6 +6846,7 @@ fn pitr_wal_run_info(
         },
         v8_data_backend,
         v8_max_inflight_tickets,
+        v8_native_prep_permits,
     })
 }
 
@@ -6915,6 +6921,7 @@ fn enable_pitr_for_workload(
         &status,
         engine.active_v8_data_backend(),
         engine.v8_max_inflight_tickets(),
+        engine.v8_native_preparation_permits(),
     )?;
     ensure!(
         actual.format_version == expected_version,
@@ -7295,6 +7302,7 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             wal_io_mode: Some(wal_run_info.io_mode),
             v8_data_backend: wal_run_info.v8_data_backend,
             v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
+            v8_native_prep_permits: wal_run_info.v8_native_prep_permits,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -7522,6 +7530,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             wal_io_mode: Some(wal_run_info.io_mode),
             v8_data_backend: wal_run_info.v8_data_backend,
             v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
+            v8_native_prep_permits: wal_run_info.v8_native_prep_permits,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -7782,6 +7791,7 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
             wal_io_mode: Some(wal_run_info.io_mode),
             v8_data_backend: wal_run_info.v8_data_backend,
             v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
+            v8_native_prep_permits: wal_run_info.v8_native_prep_permits,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -8118,6 +8128,7 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
             wal_io_mode: Some(wal_run_info.io_mode),
             v8_data_backend: wal_run_info.v8_data_backend,
             v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
+            v8_native_prep_permits: wal_run_info.v8_native_prep_permits,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -13139,6 +13150,7 @@ mod tests {
             io_mode: "parallel",
             v8_data_backend: None,
             v8_max_inflight_tickets: None,
+            v8_native_prep_permits: None,
         };
         assert_eq!(
             effective_wal_v8_durability_sample_every(None, Some(128), v8_parallel, true),
@@ -13163,6 +13175,7 @@ mod tests {
                     io_mode: "parallel",
                     v8_data_backend: None,
                     v8_max_inflight_tickets: None,
+                    v8_native_prep_permits: None,
                 },
                 false,
             ),
@@ -13569,6 +13582,7 @@ mod tests {
                 io_mode: "leader",
                 v8_data_backend: None,
                 v8_max_inflight_tickets: None,
+                v8_native_prep_permits: None,
             }
             .runtime_counters_available(),
             cfg!(feature = "bench")
