@@ -58,6 +58,7 @@ Native Async durability-pipeline optimization and default-promotion plan.
 
 ## Benchmark reports
 
+- [RFC 039 M3c 4× SSD Bandwidth Validation (`c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-15)](wal/benchmarks/rfc-039-m3c-gcp-20261215/README.md)
 - [RFC 039 M3b Caller-Led Natural Batch Admission 60-run qualification on GCP (2026-12-15)](wal/benchmarks/rfc-039-m3b-gcp-20261215/README.md)
 - [RFC 035 U6a Native Async 40-run critical-path attribution on GCP (2026-12-14)](wal/benchmarks/rfc-035-u6a-gcp-20261214/README.md)
 - [RFC 035 U6b Event-Driven `ExtentPending` 40-run A/B on GCP (2026-12-14)](wal/benchmarks/rfc-035-u6b-gcp-20261214/README.md)
