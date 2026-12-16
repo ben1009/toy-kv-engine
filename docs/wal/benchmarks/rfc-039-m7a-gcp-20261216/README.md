@@ -2,14 +2,14 @@
 
 ## Verdict & Key Findings
 
-**In 50 unprofiled non-`bench` Release runs (`--no-default-features`, `c4-standard-24-lssd` pinned to 16 vCPUs via `taskset -c 0-15` on 4× Local SSD RAID-0, `MaxBatch=1`), RFC 039 M7a (PR #743, `cfb1b4d3`) reduces CPU/op and tail latency under constrained ticket-window backpressure (`W=32, P=4`), while introducing small pre-admission credit overhead when the window is unconstrained (`W=128, P=16`) or on synchronous `point32` (`W=32, P=4`). PR #743 is merged into `main` as the architectural foundation for M7b (non-blocking admission), with the uncontended credit fast path tracked for follow-up optimization.**
+**In 50 unprofiled non-`bench` Release runs (`--no-default-features`, `c4-standard-24-lssd` pinned to 16 vCPUs via `taskset -c 0-15` on 4× Local SSD RAID-0, `MaxBatch=1`), RFC 039 M7a (PR #743, `cfb1b4d3`) reduces `CPU/put` at `Async C64`/`C128` and `P99` at `Async C128` under constrained ticket-window backpressure (`W=32, P=4`)—though paired `C64 P99.9` (`+9.22%`) and `C32 CPU/put` (`+0.56%`) increased—while introducing pre-admission credit overhead when the window is unconstrained (`W=128, P=16`) or on synchronous `point32` (`W=32, P=4`). PR #743 is merged into `main` as the architectural foundation for M7b (non-blocking admission), where credit fast-path consolidation will be addressed directly.**
 
 1. **Constrained-window async (`W=32, P=4`)**:
-   - Moving ticket/byte credit waiting ahead of the blocking pool and MVCC sequencer kept throughput flat (`-0.29%` at `C32`, `+0.29%` at `C64`, `+0.02%` at `C128`) while reducing `CPU/put` at `C64` (`59.40 -> 55.43 µs`, **`-6.90%`**) and `C128` (`59.12 -> 56.68 µs`, **`-4.15%`**) and improving `C128` tail latency (`P99` `2.103 -> 1.961 ms`, **`-8.21%`**; `P99.9` `2.917 -> 2.810 ms`, `-9.36%`).
+   - Moving ticket/byte credit waiting ahead of the blocking pool and MVCC sequencer kept `bench_s` throughput flat (`-0.29%` paired median at `C32`, `+0.29%` at `C64`, `+0.02%` at `C128`) while reducing `CPU/put` at `C64` (`59.40 -> 55.43 µs`, **`-6.90%`** paired median) and `C128` (`59.12 -> 56.68 µs`, **`-4.15%`** paired median) and improving `C128` tail latency (`P99` `2.103 -> 1.961 ms`, **`-8.21%`** paired median; `P99.9` `2.917 -> 2.810 ms`, `-9.36%` paired median). Note that paired `C32 CPU/put` (`+0.56%`) and `C64 P99.9` (`+9.22%`) increased, and paired percentages are medians of per-rep deltas rather than ratios of the displayed 5-rep cell medians.
 2. **Unconstrained-window async (`W=128, P=16`, `Async C128`)**:
-   - When the ticket window is not saturated, the extra pre-admission credit acquire/consume path reduced throughput by **`-2.38%`** (`135,871.6 -> 132,634.4 ops/s`, `0/5` wins), added **`+1.90%`** `CPU/put` (`63.78 -> 64.99 µs`), and increased `P99` by **`+5.40%`** (`1.944 -> 2.040 ms`).
+   - When the ticket window is not saturated, the extra pre-admission credit acquire/consume path reduced `bench_s` throughput by **`-2.38%`** paired median (`135,871.6 -> 132,634.4 ops/s`, `0/5` wins), added **`+1.90%`** paired median `CPU/put` (`63.78 -> 64.99 µs`), and increased `P99` by **`+5.40%`** paired median (`1.944 -> 2.040 ms`).
 3. **Synchronous `point32` (`W=32, P=4`)**:
-   - Pre-acquiring resource credit on the synchronous `wal_concurrent` path cost **`+6.55%`** `CPU/put` (`59.12 -> 62.99 µs`) and **`-1.38%`** TPS (`74,773.7 -> 73,016.4 ops/s`, `0/5` wins).
+   - Pre-acquiring resource credit on the synchronous `wal_concurrent` path cost **`+6.55%`** paired median `CPU/put` (`59.12 -> 62.99 µs`) and **`-1.38%`** paired median `bench_s` TPS (`74,773.7 -> 73,016.4 ops/s`, `0/5` wins).
 
 ---
 
@@ -59,7 +59,7 @@ Values are 5-rep medians from [`summary_medians.csv`](summary_medians.csv). `BW 
 
 All paired deltas are the median of per-rep percentage changes (`(m7a - base) / base * 100`) across matched repetitions `rep0..rep4`.
 
-| Workload | Config | TPS Delta (Wins) | CPU/put Delta | P99 Delta | P99.9 Delta |
+| Workload | Config | TPS (`bench_s`) Delta (Wins) | CPU/put Delta | P99 Delta | P99.9 Delta |
 | :--- | :---: | :---: | ---: | ---: | ---: |
 | `async_c32_w32_p4` | `W32 / P4` | `-0.29%` (`2/5`) | `+0.56%` | `-1.52%` | **`-22.86%`** |
 | `async_c64_w32_p4` | `W32 / P4` | `+0.29%` (`3/5`) | **`-6.90%`** | `-0.63%` | `+9.22%` |
@@ -69,7 +69,11 @@ All paired deltas are the median of per-rep percentage changes (`(m7a - base) / 
 
 ---
 
+## Scope & Limitations
+
+- This 50-run 100K-op A/B matrix does not cover `Batch16` or `Mixed` Point/Batch workloads, internal lock-wait or ticket-saturation diagnostic counters (excluded to keep the binaries unprofiled non-`bench` Release), or sustained cross-segment rotation (`>= 30 s`).
+
 ## Next Steps
 
-1. Proceed to **M7b (Non-blocking Admission)**: move parallelizable preparation and state setup out of the MVCC sequencer lock now that resource credit acquisition is decoupled in M7a.
-2. Track optimization of the uncontended credit fast path (`W128 / P16` and synchronous `point32`) so uncontended admission avoids unnecessary pre-admission credit overhead.
+1. Proceed directly to **M7b (Non-blocking Admission)** without a standalone Credit fast-path PR: move `Source Spool Reservation` and `Direct Buffer Allocation` out of the MVCC sequencer, implement non-blocking ordered admission, consolidate unnecessary Credit/`State` lock acquisitions, and remove `FlatCombiner`.
+2. Follow with **M7c** to remove the hot-path Blocking Executor.
