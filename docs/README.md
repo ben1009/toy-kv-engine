@@ -60,6 +60,7 @@ Native Async durability-pipeline optimization and default-promotion plan.
 
 ## Benchmark reports
 
+- [RFC 039 M7b.5 Experiment 3 2x2 Sequencer x Executor Factorial (20 formal runs on GCP `c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-16)](wal/benchmarks/rfc-039-m7b5-exp3-gcp-20261216/README.md)
 - [RFC 039 M7b.5 Experiment 2 Preparation Permit Sweep (18 formal + 3 diagnostic runs on GCP `c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-16)](wal/benchmarks/rfc-039-m7b5-exp2-gcp-20261216/README.md)
 - [RFC 039 M7b.5 Experiment 1 Tokio Worker Sweep (24 formal + 4 diagnostic runs on GCP `c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-16)](wal/benchmarks/rfc-039-m7b5-gcp-20261216/README.md)
 - [RFC 039 M7b.4 Non-Blocking Admission A/B/C Verification (75 formal + 2 diagnostic runs on GCP `c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-16)](wal/benchmarks/rfc-039-m7b4-gcp-20261216/README.md)
