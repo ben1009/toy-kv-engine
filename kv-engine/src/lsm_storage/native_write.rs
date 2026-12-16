@@ -3446,7 +3446,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn v8_native_async_flat_combiner_with_ticket_window_2_and_mixed_writers() {
+    async fn v8_native_async_ticket_window_2_and_mixed_writers() {
         use crate::wal::v8::leader::{
             with_v8_max_inflight_tickets_for_test, with_v8_native_async_for_test,
         };
@@ -4414,6 +4414,64 @@ mod tests {
                 );
             }
             assert_eq!(memtable.v8_parallel_reserved_credit_tickets(), Some(0));
+            engine.close_async().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn v8_native_async_mixed_put_batch_delete_with_prelock_resources_no_leak() {
+        use crate::lsm_storage::WriteBatchRecord;
+        use crate::wal::v8::leader::{
+            with_v8_max_inflight_tickets_for_test, with_v8_native_async_for_test,
+        };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = with_v8_native_async_for_test(|| {
+                with_v8_max_inflight_tickets_for_test(2, || open_v8_pitr_engine(dir.path(), true))
+            })
+            .unwrap();
+            let Some(engine) = engine else {
+                return;
+            };
+
+            let mut tasks = Vec::new();
+            for t in 0..4u32 {
+                let e = Arc::clone(&engine);
+                tasks.push(tokio::spawn(async move {
+                    for i in 0..8u32 {
+                        let k = format!("m7b2-p-{t}-{i}");
+                        e.put_async(k.as_bytes(), b"val-point").await.unwrap();
+                        if i % 2 == 0 {
+                            e.write_batch_async(&[
+                                WriteBatchRecord::Put(
+                                    format!("m7b2-b-{t}-{i}").into_bytes(),
+                                    b"val-batch".to_vec(),
+                                ),
+                                WriteBatchRecord::Del(k.into_bytes()),
+                            ])
+                            .await
+                            .unwrap();
+                        }
+                    }
+                }));
+            }
+            tokio::time::timeout(Duration::from_secs(15), async {
+                for task in tasks {
+                    task.await.unwrap();
+                }
+            })
+            .await
+            .expect("mixed async put/batch/delete with prelock resources must not deadlock");
+
+            let memtable = engine.inner.state.load().memtable.clone();
+            assert_eq!(memtable.v8_parallel_reserved_credit_tickets(), Some(0));
+            assert_eq!(memtable.v8_parallel_remaining_inflight_tickets(), Some(2));
             engine.close_async().await.unwrap();
         });
     }

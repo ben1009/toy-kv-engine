@@ -1833,7 +1833,10 @@ impl LsmMvccInner {
         } else {
             None
         };
-        let admission_result = if point_buffer_preallocated || point_scratch.has_async_credit() {
+        let admission_result = if point_scratch.has_prepared_resources()
+            || point_buffer_preallocated
+            || point_scratch.has_async_credit()
+        {
             memtable.admit_prepared_v8_point_pitr_wal_batch_only_with_guard(
                 point_scratch,
                 commit_ts,
@@ -2079,6 +2082,7 @@ impl LsmMvccInner {
             }
         };
         prepared.point_scratch = prepared.point_scratch.with_async_credit(async_credit);
+        memtable.prepare_v8_point_admission_resources(&mut prepared.point_scratch)?;
         let admitted = self.admit_v8_point_put(
             prepared,
             memtable,
@@ -2268,6 +2272,10 @@ impl LsmMvccInner {
                 )
             })
             .transpose()?;
+        let v8_resources = prepared_v8
+            .as_ref()
+            .map(|prepared| memtable.prepare_v8_admission_resources(prepared))
+            .transpose()?;
         let _write_lock_guard = self.write_lock.lock();
         let commit_ts = self.reserve_commit_ts()?;
         let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
@@ -2276,11 +2284,12 @@ impl LsmMvccInner {
         let (ticket, frame_job) = match if let Some(prepared) = prepared_v8 {
             let recorded_at = self.pitr_recorded_at_for_commit(commit_ts)?;
             memtable
-                .admit_prepared_v8_pitr_wal_batch_only_with_guard_and_credit(
+                .admit_prepared_v8_pitr_wal_batch_only_with_guard_credit_and_resources(
                     prepared,
                     commit_ts,
                     recorded_at,
                     v8_credit.as_mut(),
+                    v8_resources,
                     execution_guard,
                 )
                 .map(|(ticket, frame_job)| {
@@ -2386,6 +2395,10 @@ impl LsmMvccInner {
                 )
             })
             .transpose()?;
+        let v8_resources = prepared_v8
+            .as_ref()
+            .map(|prepared| memtable.prepare_v8_admission_resources(prepared))
+            .transpose()?;
         let _write_lock_guard = self.write_lock.lock();
         let commit_ts = self.reserve_commit_ts()?;
         let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
@@ -2393,11 +2406,12 @@ impl LsmMvccInner {
         let (ticket, frame_job) = match if let Some(prepared) = prepared_v8 {
             let recorded_at = self.pitr_recorded_at_for_commit(commit_ts)?;
             memtable
-                .admit_prepared_v8_pitr_wal_batch_only_with_guard_and_credit(
+                .admit_prepared_v8_pitr_wal_batch_only_with_guard_credit_and_resources(
                     prepared,
                     commit_ts,
                     recorded_at,
                     v8_credit.as_mut(),
+                    v8_resources,
                     execution_guard,
                 )
                 .map(|(ticket, frame_job)| {
@@ -2524,17 +2538,22 @@ impl LsmMvccInner {
                 )
             })
             .transpose()?;
+        let v8_resources = prepared_v8
+            .as_ref()
+            .map(|prepared| memtable.prepare_v8_admission_resources(prepared))
+            .transpose()?;
         let _write_lock_guard = self.write_lock.lock();
         let commit_ts = self.reserve_commit_ts()?;
         let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
         let (ticket, frame_job) = match if let Some(prepared) = prepared_v8 {
             let recorded_at = self.pitr_recorded_at_for_commit(commit_ts)?;
             memtable
-                .admit_prepared_v8_pitr_wal_batch_only_with_guard_and_credit(
+                .admit_prepared_v8_pitr_wal_batch_only_with_guard_credit_and_resources(
                     prepared,
                     commit_ts,
                     recorded_at,
                     v8_credit.as_mut(),
+                    v8_resources,
                     execution_guard,
                 )
                 .map(|(ticket, frame_job)| {
@@ -2725,27 +2744,6 @@ impl LsmMvccInner {
         )
     }
 
-    #[cfg(test)]
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn write_batch_wal_only_with_guard_for_test(
-        &self,
-        entries: &[(bytes::Bytes, bytes::Bytes, BatchEntryKind)],
-        memtable: &MemTable,
-        shared_publish_bytes: bool,
-        write_guard: crate::wal::mutex_diagnostics::SequencerLockGuard<'_>,
-    ) -> Result<(u64, DeferredBatchPublish, Option<u64>), anyhow::Error> {
-        self.write_batch_wal_only_inner(
-            entries,
-            memtable,
-            shared_publish_bytes,
-            false,
-            None,
-            Some(write_guard),
-            None,
-            None,
-        )
-    }
-
     /// Native async point writes prepare v7 batches while holding the bounded
     /// preparation permit, before waiting for the ordered MVCC sequencer.
     #[allow(clippy::type_complexity)]
@@ -2916,42 +2914,49 @@ impl LsmMvccInner {
             )?),
             _ => None,
         };
+        let v8_resources = match (write_guard.is_none(), prepared_v8.as_ref()) {
+            (true, Some(prepared)) => Some(memtable.prepare_v8_admission_resources(prepared)?),
+            _ => None,
+        };
 
         let _write_lock_guard = write_guard.unwrap_or_else(|| self.write_lock.lock());
         let commit_ts = self.reserve_commit_ts()?;
         let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
-        let publish_data: Vec<(Bytes, Bytes)> = entries
-            .iter()
-            .map(|(key, value, kind)| match kind {
-                BatchEntryKind::Delete => (
-                    Self::encode_internal_key_bytes(key, commit_ts, shared_publish_bytes),
-                    Bytes::from_static(TOMBSTONE_VALUE),
-                ),
-                BatchEntryKind::PutPrefixed => (
-                    Self::encode_internal_key_bytes(key, commit_ts, shared_publish_bytes),
-                    value.clone(),
-                ),
-                BatchEntryKind::PutRaw => {
-                    let mut p =
-                        Vec::with_capacity(1 + value.len() + usize::from(shared_publish_bytes));
-                    p.push(crate::vlog::KvKind::Inline as u8);
-                    p.extend_from_slice(value.as_ref());
-                    (
+        let build_publish_data = || -> Vec<(Bytes, Bytes)> {
+            entries
+                .iter()
+                .map(|(key, value, kind)| match kind {
+                    BatchEntryKind::Delete => (
                         Self::encode_internal_key_bytes(key, commit_ts, shared_publish_bytes),
-                        Bytes::from(p),
-                    )
-                }
-            })
-            .collect();
+                        Bytes::from_static(TOMBSTONE_VALUE),
+                    ),
+                    BatchEntryKind::PutPrefixed => (
+                        Self::encode_internal_key_bytes(key, commit_ts, shared_publish_bytes),
+                        value.clone(),
+                    ),
+                    BatchEntryKind::PutRaw => {
+                        let mut p =
+                            Vec::with_capacity(1 + value.len() + usize::from(shared_publish_bytes));
+                        p.push(crate::vlog::KvKind::Inline as u8);
+                        p.extend_from_slice(value.as_ref());
+                        (
+                            Self::encode_internal_key_bytes(key, commit_ts, shared_publish_bytes),
+                            Bytes::from(p),
+                        )
+                    }
+                })
+                .collect()
+        };
         if memtable.uses_pitr_batch_wal() {
             let ticket_result = if let Some(prepared) = prepared_v8 {
                 let recorded_at = self.pitr_recorded_at_for_commit(commit_ts)?;
                 memtable
-                    .admit_prepared_v8_pitr_wal_batch_only_with_guard_and_credit(
+                    .admit_prepared_v8_pitr_wal_batch_only_with_guard_credit_and_resources(
                         prepared,
                         commit_ts,
                         recorded_at,
                         v8_credit.as_mut(),
+                        v8_resources,
                         execution_guard,
                     )
                     .map(|(ticket, frame_job)| {
@@ -3034,6 +3039,7 @@ impl LsmMvccInner {
             if let Some(ticket) = small_v7_ticket {
                 crate::chaos::failpoint::after_parallel_wal_small_admission(ticket);
             }
+            let publish_data = build_publish_data();
             let publish_data = if shared_publish_bytes {
                 DeferredBatchPublish::from_entries_without_refs(publish_data)
             } else {
@@ -3042,6 +3048,7 @@ impl LsmMvccInner {
             return Ok((commit_ts, publish_data, ticket));
         }
         // Write to WAL buffer only — do NOT publish to skiplist yet.
+        let publish_data = build_publish_data();
         let (publish_data, ticket) = if let Some(buffer) = prepared {
             let ticket = match memtable.write_wal_prepared_batch_only(&publish_data, buffer) {
                 Ok(ticket) => ticket,
@@ -3141,27 +3148,33 @@ impl LsmMvccInner {
                 )
             })
             .transpose()?;
+        let v8_resources = prepared_v8
+            .as_ref()
+            .map(|prepared| memtable.prepare_v8_admission_resources(prepared))
+            .transpose()?;
         let _write_lock_guard = self.write_lock.lock();
         let commit_ts = self.reserve_commit_ts()?;
         let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
-        let publish_data: Vec<(Bytes, Bytes)> = keys
-            .iter()
-            .map(|key| {
-                (
-                    Self::encode_internal_key_bytes(key, commit_ts, shared_publish_bytes),
-                    Bytes::from_static(TOMBSTONE_VALUE),
-                )
-            })
-            .collect();
+        let build_publish_data = || -> Vec<(Bytes, Bytes)> {
+            keys.iter()
+                .map(|key| {
+                    (
+                        Self::encode_internal_key_bytes(key, commit_ts, shared_publish_bytes),
+                        Bytes::from_static(TOMBSTONE_VALUE),
+                    )
+                })
+                .collect()
+        };
         if memtable.uses_pitr_batch_wal() {
             let recorded_at = self.pitr_recorded_at_for_commit(commit_ts)?;
             let ticket_result = if let Some(prepared) = prepared_v8 {
                 memtable
-                    .admit_prepared_v8_pitr_wal_batch_only_with_guard_and_credit(
+                    .admit_prepared_v8_pitr_wal_batch_only_with_guard_credit_and_resources(
                         prepared,
                         commit_ts,
                         recorded_at,
                         v8_credit.as_mut(),
+                        v8_resources,
                         execution_guard,
                     )
                     .map(|(ticket, frame_job)| {
@@ -3201,6 +3214,7 @@ impl LsmMvccInner {
                 drop(_write_lock_guard);
                 self.finish_versioned_frame_job(memtable, commit_ts, frame_job)?;
             }
+            let publish_data = build_publish_data();
             let publish_data = if shared_publish_bytes {
                 DeferredBatchPublish::from_entries_without_refs(publish_data)
             } else {
@@ -3208,6 +3222,7 @@ impl LsmMvccInner {
             };
             return Ok((commit_ts, publish_data, ticket));
         }
+        let publish_data = build_publish_data();
         let (publish_data, ticket) = if shared_publish_bytes {
             let ticket = match memtable.write_wal_owned_batch_only(&publish_data) {
                 Ok(ticket) => ticket,

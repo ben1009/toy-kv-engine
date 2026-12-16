@@ -5891,6 +5891,7 @@ impl MemTable {
             recorded_at,
             None,
             None,
+            None,
         )
     }
 
@@ -5910,16 +5911,18 @@ impl MemTable {
             commit_ts,
             recorded_at,
             None,
+            None,
             guard,
         )
     }
 
-    pub(crate) fn admit_prepared_v8_pitr_wal_batch_only_with_guard_and_credit<'a>(
+    pub(crate) fn admit_prepared_v8_pitr_wal_batch_only_with_guard_credit_and_resources<'a>(
         &'a self,
         prepared: crate::wal::v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
         async_credit: Option<&mut crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+        prepared_resources: Option<crate::wal::v8::leader::WalV8AdmissionResources>,
         guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(
         Option<u64>,
@@ -5930,6 +5933,7 @@ impl MemTable {
             commit_ts,
             recorded_at,
             async_credit,
+            prepared_resources,
             guard,
         )
     }
@@ -5940,6 +5944,7 @@ impl MemTable {
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
         async_credit: Option<&mut crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+        prepared_resources: Option<crate::wal::v8::leader::WalV8AdmissionResources>,
         guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(
         Option<u64>,
@@ -5953,17 +5958,49 @@ impl MemTable {
             wal.is_v8() && wal.is_parallel(),
             "prepared v8 batch requires a Parallel v8 WAL"
         );
-        let (ticket, frame_job) = wal.admit_v8_prepared_parallel_batch_with_guard_and_credit(
-            prepared,
-            commit_ts,
-            recorded_at,
-            async_credit,
-            guard,
-        )?;
+        let (ticket, frame_job) = wal
+            .admit_v8_prepared_parallel_batch_with_guard_credit_and_resources(
+                prepared,
+                commit_ts,
+                recorded_at,
+                async_credit,
+                prepared_resources,
+                guard,
+            )?;
         self.last_ticket
             .fetch_max(ticket + 1, std::sync::atomic::Ordering::Release);
 
         Ok((Some(ticket), Some(frame_job)))
+    }
+
+    pub(crate) fn prepare_v8_point_admission_resources(
+        &self,
+        scratch: &mut crate::wal::v8::leader::WalV8PointAdmissionScratch<'_>,
+    ) -> Result<()> {
+        let wal = self
+            .wal
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("PITR WAL is not configured"))?;
+        anyhow::ensure!(
+            wal.is_v8() && wal.is_parallel(),
+            "prepared v8 batch requires a Parallel v8 WAL"
+        );
+        wal.prepare_v8_point_admission_resources(scratch)
+    }
+
+    pub(crate) fn prepare_v8_admission_resources(
+        &self,
+        prepared: &crate::wal::v8::leader::WalV8PreparedBatch<'_>,
+    ) -> Result<crate::wal::v8::leader::WalV8AdmissionResources> {
+        let wal = self
+            .wal
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("PITR WAL is not configured"))?;
+        anyhow::ensure!(
+            wal.is_v8() && wal.is_parallel(),
+            "prepared v8 batch requires a Parallel v8 WAL"
+        );
+        wal.prepare_v8_admission_resources(prepared)
     }
 
     pub(crate) fn try_preallocate_prepared_v8_point_buffer_only(
@@ -9425,7 +9462,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn v8_sequencer_held_batch_retains_shared_wal_quota_against_queued_put() -> Result<()> {
+    fn v8_prelock_reserved_batch_retains_shared_wal_quota_against_competing_put() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("sequencer-quota-order-v8.wal");
         let (header, empty_anchor) = install_empty_v8(&path)?;
@@ -9493,59 +9530,70 @@ mod tests {
             })
             .expect("fill_spool");
         let mvcc = LsmMvccInner::new(max_ts);
-        let batch_entries = [(
-            Bytes::from_static(b"batch-key"),
-            Bytes::from_static(b"batch-val"),
-            BatchEntryKind::PutRaw,
-        )];
+        let batch = crate::pitr::WalBatch {
+            commit_ts: 1,
+            recorded_at: crate::pitr::RecordedAt { secs: 0, nanos: 0 },
+            entries: vec![crate::pitr::WalEntry::Put {
+                key: b"batch-key".to_vec(),
+                value: vec![crate::vlog::KvKind::Inline as u8]
+                    .into_iter()
+                    .chain(*b"batch-val")
+                    .collect(),
+            }],
+        };
 
         std::thread::scope(|scope| -> Result<()> {
-            // Hold the MVCC sequencer lock as an in-progress batch before its WAL quota check.
+            // Reserve WAL quota and buffer outside the MVCC sequencer, then acquire write_lock.
+            let mut v8_credit = memtable
+                .acquire_v8_resource_credit_blocking(
+                    crate::wal::v8::prepare::PreparedWalV8Batch::<()>::wal_batch_upper_bound_reserved_bytes(&batch)?,
+                )?;
+            let prepared = memtable.prepare_v8_pitr_wal_batch_with_credit(
+                &batch,
+                crate::pitr::LIVE_WAL_V5_LIMITS,
+                v8_credit.as_mut(),
+            )?;
+            let v8_resources = memtable.prepare_v8_admission_resources(&prepared)?;
+
             let write_guard = mvcc.write_lock.lock();
             let competing_put =
                 scope.spawn(|| mvcc.write_wal_only(b"queued-put", b"queued-val", &memtable));
 
-            // Wait deterministically until the queued put has completed preflight and Stage A
-            // DATA buffer preallocation and is blocked on write_lock.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while memtable
-                .wal
-                .as_ref()
-                .expect("v8 WAL attached")
-                .v8_point_buffer_preallocations_in_flight_for_test()
-                == 0
-            {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "queued put did not reach Stage A preallocation before write_lock"
-                );
-                std::thread::yield_now();
-            }
-
-            // The batch holding the sequencer must still obtain the remaining shared WAL quota.
-            let (_commit_ts, _publish, batch_ticket) = mvcc
-                .write_batch_wal_only_with_guard_for_test(
-                    &batch_entries,
-                    &memtable,
-                    false,
-                    write_guard,
-                )
-                .expect("batch holding sequencer must not lose shared WAL quota to queued put");
-            memtable
-                .commit_wal_ticket(batch_ticket)
-                .expect("commit_wal_ticket");
-
+            // Competing put fails SourceSpoolLimit pre-lock without waiting for write_lock.
             let put_err = competing_put
                 .join()
                 .expect("competing put panicked")
-                .expect_err("queued put must fail SourceSpoolLimit after batch consumes quota");
+                .expect_err(
+                    "competing put must fail SourceSpoolLimit while pre-lock batch holds quota",
+                );
             assert!(
                 matches!(
                     put_err.downcast_ref::<crate::wal::v7::admission::WalV7ReservationError>(),
                     Some(crate::wal::v7::admission::WalV7ReservationError::SourceSpoolLimit { .. })
                 ),
-                "expected SourceSpoolLimit for queued put, got {put_err:#}"
+                "expected SourceSpoolLimit for competing put, got {put_err:#}"
             );
+
+            // Admit and commit the pre-reserved batch while holding write_lock.
+            let commit_ts = mvcc.reserve_commit_ts()?;
+            let recorded_at = crate::pitr::RecordedAt { secs: 1, nanos: 0 };
+            let (batch_ticket, frame_job) = memtable
+                .admit_prepared_v8_pitr_wal_batch_only_with_guard_credit_and_resources(
+                    prepared,
+                    commit_ts,
+                    recorded_at,
+                    v8_credit.as_mut(),
+                    Some(v8_resources),
+                    None,
+                )?;
+            drop(write_guard);
+            if let Some(job) = frame_job {
+                memtable.finish_v8_frame_job(job, false)?;
+            }
+            memtable
+                .commit_wal_ticket(batch_ticket)
+                .expect("commit_wal_ticket");
+            mvcc.publish_commit_ts(commit_ts)?;
 
             Ok(())
         })?;
