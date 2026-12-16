@@ -2265,7 +2265,7 @@ impl LsmMvccInner {
                 #[cfg(feature = "bench")]
                 storage
                     .write_profile
-                    .direct_tokio_slow_wal_io_dispatches
+                    .direct_tokio_reclaim_dispatches
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (resources, lease) = storage
                     .blocking
@@ -2316,38 +2316,86 @@ impl LsmMvccInner {
         };
         on_admitted();
         #[cfg(test)]
-        let pending_extent_work = self
+        let pending_extent = self
             .v8_direct_tokio_pending_extent_hook
             .lock()
             .take()
+            .map(crate::wal::v8::leader::PendingExtent::from_hook)
             .or_else(|| {
                 admitted
                     .frame_job
                     .as_ref()
                     .and_then(|job| job.pending_extent())
-                    .map(|work| Box::new(work) as PendingExtentHook)
             });
         #[cfg(not(test))]
-        let pending_extent_work = admitted
+        let pending_extent = admitted
             .frame_job
             .as_ref()
             .and_then(|job| job.pending_extent());
-        let lease = if let Some(work) = pending_extent_work {
-            #[cfg(feature = "bench")]
-            storage
-                .write_profile
-                .direct_tokio_slow_wal_io_dispatches
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // From here until the worker returns, cancellation or I/O failure
-            // must poison the assigned timestamp as well as the dropped job.
+        let mut lease = lease;
+        if let Some(pending) = pending_extent {
+            // From here until preparation completes or the worker returns,
+            // cancellation or I/O failure must poison the assigned timestamp.
             admitted._unwind_guard.extent_pending = true;
-            let (result, lease) = storage.blocking.run_wal_io(move || (work(), lease)).await?;
-            result?;
+            #[cfg(feature = "bench")]
+            let mut coalesced = false;
+            loop {
+                if pending.is_ready() {
+                    #[cfg(feature = "bench")]
+                    if coalesced {
+                        storage
+                            .write_profile
+                            .direct_tokio_extent_coalesced_waits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    break;
+                }
+                let extent_notified = pending.notified_owned();
+                let slot_notified = storage.blocking.wal_io_released_notified();
+                if let Some(slot) = storage.blocking.try_acquire_wal_io_slot()? {
+                    if pending.is_ready() {
+                        drop(slot);
+                        #[cfg(feature = "bench")]
+                        if coalesced {
+                            storage
+                                .write_profile
+                                .direct_tokio_extent_coalesced_waits
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                    #[cfg(feature = "bench")]
+                    storage
+                        .write_profile
+                        .direct_tokio_extent_miss_dispatches
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let work = pending.into_work();
+                    let (result, returned_lease) = storage
+                        .blocking
+                        .run_wal_io_with_slot(slot, move || (work(), lease))
+                        .await?;
+                    result?;
+                    lease = returned_lease;
+                    break;
+                }
+                #[cfg(feature = "bench")]
+                {
+                    coalesced = true;
+                }
+                match extent_notified {
+                    Some(extent_notified) => {
+                        tokio::select! {
+                            _ = extent_notified => {}
+                            _ = slot_notified => {}
+                        }
+                    }
+                    None => {
+                        slot_notified.await;
+                    }
+                }
+            }
             admitted._unwind_guard.extent_pending = false;
-            lease
-        } else {
-            lease
-        };
+        }
         #[cfg(feature = "bench")]
         let submit_started = std::time::Instant::now();
         let published = self.finish_v8_point_put_submission(

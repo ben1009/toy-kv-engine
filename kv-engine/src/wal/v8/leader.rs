@@ -3718,6 +3718,7 @@ impl WalV8ExtentPendingWakeState {
 struct ExtentPreparedSignal {
     seq: Mutex<u64>,
     cv: Condvar,
+    async_notify: Arc<tokio::sync::Notify>,
 }
 
 impl ExtentPreparedSignal {
@@ -3725,6 +3726,7 @@ impl ExtentPreparedSignal {
         Self {
             seq: Mutex::new(0),
             cv: Condvar::new(),
+            async_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -3736,6 +3738,7 @@ impl ExtentPreparedSignal {
         let mut seq = self.seq.lock();
         *seq = seq.wrapping_add(1);
         self.cv.notify_all();
+        self.async_notify.notify_waiters();
     }
 
     fn wait_if_unchanged(&self, expected_seq: u64) {
@@ -4641,6 +4644,9 @@ impl WalV8ExtentPreallocator {
             "V8 sliding extent preparation did not cover the requested write"
         );
         drop(state);
+        if advanced {
+            self.prepared.notify_all();
+        }
         if should_wake {
             self.extent_pending_wake.trigger_wake();
         }
@@ -14721,12 +14727,61 @@ pub(crate) struct WalV8ProducerCpuPhases {
     pub(crate) frames_ready_submit_cpu_ns: u64,
 }
 
+pub(crate) struct PendingExtent(PendingExtentInner);
+
+enum PendingExtentInner {
+    Real {
+        io: Arc<WalV8ParallelIo>,
+        end: u64,
+    },
+    #[cfg(test)]
+    Hook(Box<dyn FnOnce() -> Result<()> + Send>),
+}
+
+impl PendingExtent {
+    #[cfg(test)]
+    pub(crate) fn from_hook(hook: Box<dyn FnOnce() -> Result<()> + Send>) -> Self {
+        Self(PendingExtentInner::Hook(hook))
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        match &self.0 {
+            PendingExtentInner::Real { io, end } => io
+                .extent_preallocator
+                .as_ref()
+                .is_none_or(|p| p.is_prepared_fast(*end)),
+            #[cfg(test)]
+            PendingExtentInner::Hook(_) => false,
+        }
+    }
+
+    pub(crate) fn notified_owned(&self) -> Option<tokio::sync::futures::OwnedNotified> {
+        match &self.0 {
+            PendingExtentInner::Real { io, .. } => io
+                .extent_preallocator
+                .as_ref()
+                .map(|p| Arc::clone(&p.prepared.async_notify).notified_owned()),
+            #[cfg(test)]
+            PendingExtentInner::Hook(_) => None,
+        }
+    }
+
+    pub(crate) fn into_work(self) -> Box<dyn FnOnce() -> Result<()> + Send> {
+        match self.0 {
+            PendingExtentInner::Real { io, end } => Box::new(move || {
+                io.request_extent_preparation_through(end)?;
+                io.ensure_extent_prepared_through(end)
+            }),
+            #[cfg(test)]
+            PendingExtentInner::Hook(hook) => hook,
+        }
+    }
+}
+
 impl WalV8FrameJob<'_> {
     /// Assigned offsets are protected against speculative tail truncation.
     /// A ready extent stays ready through DATA submission.
-    pub(crate) fn pending_extent(
-        &self,
-    ) -> Option<impl FnOnce() -> Result<()> + Send + 'static + use<>> {
+    pub(crate) fn pending_extent(&self) -> Option<PendingExtent> {
         let io = &self.writer.io;
         let end = self
             .assignment
@@ -14736,21 +14791,13 @@ impl WalV8FrameJob<'_> {
             .extent_preallocator
             .as_ref()
             .is_none_or(|p| p.is_prepared_fast(end));
-        #[cfg(feature = "bench")]
-        let ready = ready
-            && io.extent_preparation.as_ref().is_none_or(|p| {
-                p.state
-                    .try_lock()
-                    .is_some_and(|s| s.failure.is_none() && end <= s.prepared_end)
-            });
         if ready {
             return None;
         }
-        let io = io.clone();
-        Some(move || {
-            io.request_extent_preparation_through(end)?;
-            io.ensure_extent_prepared_through(end)
-        })
+        Some(PendingExtent(PendingExtentInner::Real {
+            io: io.clone(),
+            end,
+        }))
     }
 
     pub(crate) fn assignment(&self) -> WalV8BatchAssignment {

@@ -112,6 +112,7 @@ pub(crate) struct BlockingExecutor {
     // blocking pool) while draining a lease. Lease-bound WAL work must be able
     // to complete independently on its dedicated OS worker thread.
     wal_io: Arc<tokio::sync::Semaphore>,
+    wal_io_released: Arc<tokio::sync::Notify>,
     wal_worker: Arc<WalIoWorker>,
     max_blocking: usize,
     active: Arc<AtomicUsize>,
@@ -137,6 +138,7 @@ impl BlockingExecutor {
     pub fn new(max_blocking: usize) -> Self {
         Self {
             wal_io: Arc::new(tokio::sync::Semaphore::new(1)),
+            wal_io_released: Arc::new(tokio::sync::Notify::new()),
             wal_worker: Arc::new(WalIoWorker::new()),
             max_blocking,
             active: Arc::new(AtomicUsize::new(0)),
@@ -197,6 +199,61 @@ impl BlockingExecutor {
         .expect("blocking task panicked")
     }
 
+    pub(crate) fn try_acquire_wal_io_slot(
+        &self,
+    ) -> anyhow::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        if self.wal_worker.is_poisoned() {
+            anyhow::bail!("wal-slow-io worker is poisoned");
+        }
+        Ok(self.wal_io.clone().try_acquire_owned().ok())
+    }
+
+    pub(crate) fn wal_io_released_notified(&self) -> tokio::sync::futures::OwnedNotified {
+        Arc::clone(&self.wal_io_released).notified_owned()
+    }
+
+    pub(crate) async fn run_wal_io_with_slot<F, R>(
+        &self,
+        slot: tokio::sync::OwnedSemaphorePermit,
+        f: F,
+    ) -> anyhow::Result<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        if self.wal_worker.is_poisoned() {
+            drop(slot);
+            self.wal_io_released.notify_waiters();
+            anyhow::bail!("wal-slow-io worker is poisoned");
+        }
+        let released = Arc::clone(&self.wal_io_released);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let dispatch_res = self.wal_worker.dispatch(Box::new(move || {
+            struct ReleaseGuard {
+                _slot: tokio::sync::OwnedSemaphorePermit,
+                released: Arc<tokio::sync::Notify>,
+            }
+            impl Drop for ReleaseGuard {
+                fn drop(&mut self) {
+                    self.released.notify_waiters();
+                }
+            }
+            let _guard = ReleaseGuard {
+                _slot: slot,
+                released,
+            };
+            let result = f();
+            let _ = done_tx.send(result);
+        }));
+        if let Err(err) = dispatch_res {
+            self.wal_io_released.notify_waiters();
+            return Err(err);
+        }
+        done_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("wal-slow-io worker panicked"))
+    }
+
     /// A single independently bounded slot for slow WAL I/O. Move the lease
     /// into the closure so cancelling its waiter cannot race file rotation.
     /// Executes on a dedicated OS thread isolated from Tokio's blocking pool.
@@ -214,18 +271,7 @@ impl BlockingExecutor {
             .acquire_owned()
             .await
             .map_err(|_| anyhow::anyhow!("WAL I/O semaphore closed"))?;
-        if self.wal_worker.is_poisoned() {
-            anyhow::bail!("wal-slow-io worker is poisoned");
-        }
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        self.wal_worker.dispatch(Box::new(move || {
-            let _slot = slot;
-            let result = f();
-            let _ = done_tx.send(result);
-        }))?;
-        done_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("wal-slow-io worker panicked"))
+        self.run_wal_io_with_slot(slot, f).await
     }
 
     /// Run a fallible synchronous closure on the blocking thread pool.
@@ -518,5 +564,39 @@ mod tests {
         let second = executor.run_wal_io(|| 7usize).await;
         assert!(second.is_err());
         assert_eq!(executor.wal_io.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn try_acquire_wal_io_slot_coalesces_and_wakes_waiters_on_completion() {
+        let executor = super::Arc::new(BlockingExecutor::new(1));
+        let slot = executor.try_acquire_wal_io_slot().unwrap().unwrap();
+        assert!(executor.try_acquire_wal_io_slot().unwrap().is_none());
+
+        let notified = executor.wal_io_released_notified();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = super::Arc::clone(&executor);
+        let runner = tokio::spawn(async move {
+            worker
+                .run_wal_io_with_slot(slot, move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    99usize
+                })
+                .await
+                .unwrap()
+        });
+        started_rx.await.unwrap();
+
+        let waiter = tokio::spawn(async move {
+            notified.await;
+        });
+        release_tx.send(()).unwrap();
+        assert_eq!(runner.await.unwrap(), 99);
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("coalesced waiter must wake when slot is released")
+            .unwrap();
+        assert!(executor.try_acquire_wal_io_slot().unwrap().is_some());
     }
 }

@@ -218,7 +218,9 @@ pub struct WriteProfile {
     pub direct_tokio_sequencer_wait_ns: AtomicU64,
     pub direct_tokio_sequencer_hold_ns: AtomicU64,
     pub direct_tokio_data_submit_ns: AtomicU64,
-    pub direct_tokio_slow_wal_io_dispatches: AtomicU64,
+    pub direct_tokio_reclaim_dispatches: AtomicU64,
+    pub direct_tokio_extent_miss_dispatches: AtomicU64,
+    pub direct_tokio_extent_coalesced_waits: AtomicU64,
     pub direct_tokio_producer_submit_completion_gap_ns: AtomicU64,
     pub direct_tokio_last_submit_epoch_ns: AtomicU64,
     pub wal_v8_point_buf_prealloc_hit_count: AtomicU64,
@@ -1799,7 +1801,9 @@ impl WriteProfile {
         self.direct_tokio_sequencer_wait_ns.store(0, o);
         self.direct_tokio_sequencer_hold_ns.store(0, o);
         self.direct_tokio_data_submit_ns.store(0, o);
-        self.direct_tokio_slow_wal_io_dispatches.store(0, o);
+        self.direct_tokio_reclaim_dispatches.store(0, o);
+        self.direct_tokio_extent_miss_dispatches.store(0, o);
+        self.direct_tokio_extent_coalesced_waits.store(0, o);
         self.direct_tokio_producer_submit_completion_gap_ns
             .store(0, o);
         self.direct_tokio_last_submit_epoch_ns.store(0, o);
@@ -2012,7 +2016,9 @@ impl WriteProfile {
             direct_tokio_sequencer_wait_ns: self.direct_tokio_sequencer_wait_ns.load(o),
             direct_tokio_sequencer_hold_ns: self.direct_tokio_sequencer_hold_ns.load(o),
             direct_tokio_data_submit_ns: self.direct_tokio_data_submit_ns.load(o),
-            direct_tokio_slow_wal_io_dispatches: self.direct_tokio_slow_wal_io_dispatches.load(o),
+            direct_tokio_reclaim_dispatches: self.direct_tokio_reclaim_dispatches.load(o),
+            direct_tokio_extent_miss_dispatches: self.direct_tokio_extent_miss_dispatches.load(o),
+            direct_tokio_extent_coalesced_waits: self.direct_tokio_extent_coalesced_waits.load(o),
             direct_tokio_producer_submit_completion_gap_ns: self
                 .direct_tokio_producer_submit_completion_gap_ns
                 .load(o),
@@ -3720,7 +3726,9 @@ pub struct WriteProfileSnapshot {
     pub direct_tokio_sequencer_wait_ns: u64,
     pub direct_tokio_sequencer_hold_ns: u64,
     pub direct_tokio_data_submit_ns: u64,
-    pub direct_tokio_slow_wal_io_dispatches: u64,
+    pub direct_tokio_reclaim_dispatches: u64,
+    pub direct_tokio_extent_miss_dispatches: u64,
+    pub direct_tokio_extent_coalesced_waits: u64,
     pub direct_tokio_producer_submit_completion_gap_ns: u64,
     pub wal_v8_point_buf_prealloc_hit_count: u64,
     pub wal_v8_point_buf_prealloc_permit_exhausted_count: u64,
@@ -3881,9 +3889,15 @@ impl WriteProfileSnapshot {
             direct_tokio_data_submit_ns: self
                 .direct_tokio_data_submit_ns
                 .saturating_sub(before.direct_tokio_data_submit_ns),
-            direct_tokio_slow_wal_io_dispatches: self
-                .direct_tokio_slow_wal_io_dispatches
-                .saturating_sub(before.direct_tokio_slow_wal_io_dispatches),
+            direct_tokio_reclaim_dispatches: self
+                .direct_tokio_reclaim_dispatches
+                .saturating_sub(before.direct_tokio_reclaim_dispatches),
+            direct_tokio_extent_miss_dispatches: self
+                .direct_tokio_extent_miss_dispatches
+                .saturating_sub(before.direct_tokio_extent_miss_dispatches),
+            direct_tokio_extent_coalesced_waits: self
+                .direct_tokio_extent_coalesced_waits
+                .saturating_sub(before.direct_tokio_extent_coalesced_waits),
             direct_tokio_producer_submit_completion_gap_ns: self
                 .direct_tokio_producer_submit_completion_gap_ns
                 .saturating_sub(before.direct_tokio_producer_submit_completion_gap_ns),
