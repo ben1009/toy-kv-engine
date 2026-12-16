@@ -3412,7 +3412,14 @@ impl Wal {
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
-        self.admit_v8_prepared_parallel_batch_inner(prepared, commit_ts, recorded_at, None, None)
+        self.admit_v8_prepared_parallel_batch_inner(
+            prepared,
+            commit_ts,
+            recorded_at,
+            None,
+            None,
+            None,
+        )
     }
 
     #[allow(dead_code)]
@@ -3423,15 +3430,73 @@ impl Wal {
         recorded_at: crate::pitr::RecordedAt,
         guard: Option<&mut v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
-        self.admit_v8_prepared_parallel_batch_inner(prepared, commit_ts, recorded_at, None, guard)
+        self.admit_v8_prepared_parallel_batch_inner(
+            prepared,
+            commit_ts,
+            recorded_at,
+            None,
+            None,
+            guard,
+        )
     }
 
-    pub(crate) fn admit_v8_prepared_parallel_batch_with_guard_and_credit<'a>(
+    pub(crate) fn prepare_v8_point_admission_resources(
+        &self,
+        scratch: &mut v8::leader::WalV8PointAdmissionScratch<'_>,
+    ) -> Result<()> {
+        ensure!(
+            self.format_version == WAL_FORMAT_VERSION_V8,
+            "v8 batch admission selected for format {}",
+            self.format_version
+        );
+        ensure!(
+            !self.poisoned.load(Ordering::Acquire),
+            "WAL is poisoned due to a previous I/O error"
+        );
+        let writer = self
+            .v8_parallel
+            .as_ref()
+            .context("v8 WAL has no Parallel writer")?;
+        if let Err(error) = writer.prepare_point_admission_resources(scratch) {
+            self.record_v8_parallel_error(writer, &error);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_v8_admission_resources(
+        &self,
+        prepared: &v8::leader::WalV8PreparedBatch<'_>,
+    ) -> Result<v8::leader::WalV8AdmissionResources> {
+        ensure!(
+            self.format_version == WAL_FORMAT_VERSION_V8,
+            "v8 batch admission selected for format {}",
+            self.format_version
+        );
+        ensure!(
+            !self.poisoned.load(Ordering::Acquire),
+            "WAL is poisoned due to a previous I/O error"
+        );
+        let writer = self
+            .v8_parallel
+            .as_ref()
+            .context("v8 WAL has no Parallel writer")?;
+        match writer.prepare_admission_resources(prepared) {
+            Ok(resources) => Ok(resources),
+            Err(error) => {
+                self.record_v8_parallel_error(writer, &error);
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn admit_v8_prepared_parallel_batch_with_guard_credit_and_resources<'a>(
         &'a self,
         prepared: v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
         async_credit: Option<&mut v8::parallel::WalV8AsyncResourceCredit>,
+        prepared_resources: Option<v8::leader::WalV8AdmissionResources>,
         guard: Option<&mut v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
         self.admit_v8_prepared_parallel_batch_inner(
@@ -3439,6 +3504,7 @@ impl Wal {
             commit_ts,
             recorded_at,
             async_credit,
+            prepared_resources,
             guard,
         )
     }
@@ -3449,6 +3515,7 @@ impl Wal {
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
         async_credit: Option<&mut v8::parallel::WalV8AsyncResourceCredit>,
+        prepared_resources: Option<v8::leader::WalV8AdmissionResources>,
         guard: Option<&mut v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
         ensure!(
@@ -3464,11 +3531,12 @@ impl Wal {
             .v8_parallel
             .as_ref()
             .context("v8 WAL has no Parallel writer")?;
-        let job_result = writer.admit_prepared_batch_with_guard_and_credit(
+        let job_result = writer.admit_prepared_batch_with_guard_credit_and_resources(
             prepared,
             commit_ts,
             recorded_at,
             async_credit,
+            prepared_resources,
             guard,
         );
         let job = match job_result {

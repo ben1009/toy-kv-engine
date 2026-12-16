@@ -130,6 +130,7 @@ pub(crate) struct WalV8PointAdmissionScratch<'a> {
     prepared: WalV8PreparedBatch<'a>,
     preallocated_buffer: Option<WalV8PointBufferPreallocation>,
     async_credit: Option<WalV8AsyncResourceCredit>,
+    prepared_resources: Option<WalV8AdmissionResources>,
 }
 
 /// A bounded speculative DATA buffer allocation. It has no quota reservation;
@@ -170,6 +171,7 @@ impl<'a> WalV8PointAdmissionScratch<'a> {
             prepared,
             preallocated_buffer: None,
             async_credit: None,
+            prepared_resources: None,
         }
     }
 
@@ -183,6 +185,10 @@ impl<'a> WalV8PointAdmissionScratch<'a> {
 
     pub(crate) fn has_async_credit(&self) -> bool {
         self.async_credit.is_some()
+    }
+
+    pub(crate) fn has_prepared_resources(&self) -> bool {
+        self.prepared_resources.is_some()
     }
 
     pub(crate) fn prepared_logical_batch_bytes(&self) -> usize {
@@ -203,7 +209,7 @@ impl<'a> WalV8PointAdmissionScratch<'a> {
     }
 }
 
-struct WalV8AdmissionResources {
+pub(crate) struct WalV8AdmissionResources {
     data_buffer: DirectBufAllocation,
     reservation: Option<WalV7OwnedBatchReservation>,
 }
@@ -16855,6 +16861,7 @@ impl WalV8ParallelWriter {
             recorded_at,
             None,
             None,
+            None,
             after_admission,
         )?;
         let assignment = job.assignment();
@@ -16889,7 +16896,7 @@ impl WalV8ParallelWriter {
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
     ) -> Result<WalV8FrameJob<'a>> {
-        self.admit_prepared_batch_inner(prepared, commit_ts, recorded_at, None, None, || {})
+        self.admit_prepared_batch_inner(prepared, commit_ts, recorded_at, None, None, None, || {})
     }
 
     pub(crate) fn admit_prepared_batch_with_guard<'a>(
@@ -16899,7 +16906,7 @@ impl WalV8ParallelWriter {
         recorded_at: crate::pitr::RecordedAt,
         guard: Option<&mut WriteExecutionGuard<'_>>,
     ) -> Result<WalV8FrameJob<'a>> {
-        self.admit_prepared_batch_inner(prepared, commit_ts, recorded_at, None, guard, || {})
+        self.admit_prepared_batch_inner(prepared, commit_ts, recorded_at, None, None, guard, || {})
     }
 
     pub(crate) fn admit_prepared_batch_with_guard_and_credit<'a>(
@@ -16910,13 +16917,73 @@ impl WalV8ParallelWriter {
         async_credit: Option<&mut WalV8AsyncResourceCredit>,
         guard: Option<&mut WriteExecutionGuard<'_>>,
     ) -> Result<WalV8FrameJob<'a>> {
+        self.admit_prepared_batch_with_guard_credit_and_resources(
+            prepared,
+            commit_ts,
+            recorded_at,
+            async_credit,
+            None,
+            guard,
+        )
+    }
+
+    pub(crate) fn admit_prepared_batch_with_guard_credit_and_resources<'a>(
+        &'a self,
+        prepared: WalV8PreparedBatch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        async_credit: Option<&mut WalV8AsyncResourceCredit>,
+        prepared_resources: Option<WalV8AdmissionResources>,
+        guard: Option<&mut WriteExecutionGuard<'_>>,
+    ) -> Result<WalV8FrameJob<'a>> {
         self.admit_prepared_batch_inner(
             prepared,
             commit_ts,
             recorded_at,
             async_credit,
+            prepared_resources,
             guard,
             || {},
+        )
+    }
+
+    /// Reserve source-spool quota and allocate the DATA direct buffer outside
+    /// the MVCC sequencer (`write_lock`) for a prepared Point scratch.
+    pub(crate) fn prepare_point_admission_resources(
+        &self,
+        scratch: &mut WalV8PointAdmissionScratch<'_>,
+    ) -> Result<()> {
+        ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+        if scratch.prepared_resources.is_some() {
+            return Ok(());
+        }
+        let logical_bytes = u64::try_from(scratch.prepared.logical_batch_bytes())?;
+        let frame_bytes = u64::try_from(scratch.prepared.frame_buffer_bytes())?;
+        let preallocated_buffer = scratch.preallocated_buffer.take();
+        let resources = self.reserve_and_allocate_batch_resources(
+            logical_bytes,
+            frame_bytes,
+            scratch.prepared.frame_buffer_bytes(),
+            preallocated_buffer,
+        )?;
+        scratch.prepared_resources = Some(resources);
+        Ok(())
+    }
+
+    /// Reserve source-spool quota and allocate the DATA direct buffer outside
+    /// the MVCC sequencer (`write_lock`) for a prepared V8 batch.
+    pub(crate) fn prepare_admission_resources(
+        &self,
+        prepared: &WalV8PreparedBatch<'_>,
+    ) -> Result<WalV8AdmissionResources> {
+        ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+        let logical_bytes = u64::try_from(prepared.logical_batch_bytes())?;
+        let frame_bytes = u64::try_from(prepared.frame_buffer_bytes())?;
+        self.reserve_and_allocate_batch_resources(
+            logical_bytes,
+            frame_bytes,
+            prepared.frame_buffer_bytes(),
+            None,
         )
     }
 
@@ -17053,15 +17120,21 @@ impl WalV8ParallelWriter {
             prepared,
             preallocated_buffer,
             mut async_credit,
+            prepared_resources,
         } = scratch;
-        let logical_bytes = u64::try_from(prepared.logical_batch_bytes())?;
-        let frame_bytes = u64::try_from(prepared.frame_buffer_bytes())?;
-        let resources = self.reserve_and_allocate_batch_resources(
-            logical_bytes,
-            frame_bytes,
-            prepared.frame_buffer_bytes(),
-            preallocated_buffer,
-        )?;
+        let resources = match prepared_resources {
+            Some(resources) => resources,
+            None => {
+                let logical_bytes = u64::try_from(prepared.logical_batch_bytes())?;
+                let frame_bytes = u64::try_from(prepared.frame_buffer_bytes())?;
+                self.reserve_and_allocate_batch_resources(
+                    logical_bytes,
+                    frame_bytes,
+                    prepared.frame_buffer_bytes(),
+                    preallocated_buffer,
+                )?
+            }
+        };
 
         self.admit_prepared_batch_with_resources(
             prepared,
@@ -17111,12 +17184,14 @@ impl WalV8ParallelWriter {
         reservation.map(Some)
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn admit_prepared_batch_inner<'a, F>(
         &'a self,
         prepared: WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
         async_credit: Option<&mut WalV8AsyncResourceCredit>,
+        prepared_resources: Option<WalV8AdmissionResources>,
         guard: Option<&mut WriteExecutionGuard<'_>>,
         after_admission: F,
     ) -> Result<WalV8FrameJob<'a>>
@@ -17126,14 +17201,19 @@ impl WalV8ParallelWriter {
         ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
         let execution_mode =
             self.validate_admission_guard(prepared.write_class(), guard.as_deref())?;
-        let logical_bytes = u64::try_from(prepared.logical_batch_bytes())?;
-        let frame_bytes = u64::try_from(prepared.frame_buffer_bytes())?;
-        let resources = self.reserve_and_allocate_batch_resources(
-            logical_bytes,
-            frame_bytes,
-            prepared.frame_buffer_bytes(),
-            None,
-        )?;
+        let resources = match prepared_resources {
+            Some(resources) => resources,
+            None => {
+                let logical_bytes = u64::try_from(prepared.logical_batch_bytes())?;
+                let frame_bytes = u64::try_from(prepared.frame_buffer_bytes())?;
+                self.reserve_and_allocate_batch_resources(
+                    logical_bytes,
+                    frame_bytes,
+                    prepared.frame_buffer_bytes(),
+                    None,
+                )?
+            }
+        };
         self.admit_prepared_batch_with_resources(
             prepared,
             commit_ts,
@@ -44746,5 +44826,132 @@ mod tests {
                 "expected {invalid:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn prelock_prepare_resources_drop_restores_source_spool_quota() -> Result<()> {
+        const SEGMENT_LIMIT: u64 = 64 * 1024;
+        const SOURCE_SPOOL_LIMIT: u64 = 256 * 1024;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("prelock-drop-quota.wal");
+        let installed = install_empty(&path, header())?;
+        let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let (leader, owner) = open_accounted_writer(
+            &path,
+            &installed,
+            SEGMENT_LIMIT,
+            SOURCE_SPOOL_LIMIT,
+            FRAME_LEN_U64,
+            sync_file,
+        )?;
+        let writer = match leader.into_parallel_with_worker_file_and_config(
+            OpenOptions::new().read(true).write(true).open(&path)?,
+            WalV8RequestedConfig::candidate(),
+        ) {
+            Ok(writer) => writer,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let initial_spool = owner.image_owner().snapshot().source_spool_bytes;
+        let pt_batch = batch(10);
+        {
+            let prepared = writer.preflight_batch_with_write_class(
+                &pt_batch,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let mut scratch = WalV8PointAdmissionScratch::new(prepared);
+            writer.prepare_point_admission_resources(&mut scratch)?;
+            assert!(scratch.has_prepared_resources());
+            assert!(owner.image_owner().snapshot().source_spool_bytes > initial_spool);
+        }
+        assert_eq!(
+            owner.image_owner().snapshot().source_spool_bytes,
+            initial_spool
+        );
+
+        {
+            let prepared = writer.preflight_batch(&pt_batch, LIVE_WAL_V5_LIMITS)?;
+            let resources = writer.prepare_admission_resources(&prepared)?;
+            assert!(owner.image_owner().snapshot().source_spool_bytes > initial_spool);
+            drop(resources);
+        }
+        assert_eq!(
+            owner.image_owner().snapshot().source_spool_bytes,
+            initial_spool
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prelock_prepare_point_resources_handles_source_spool_limit_and_admits() -> Result<()> {
+        const SEGMENT_LIMIT: u64 = 64 * 1024;
+        const INITIAL_SOURCE_CHARGE: u64 = HEADER_LEN_U64 + FRAME_LEN_U64;
+        const ONE_BATCH_SOURCE_CHARGE: u64 = 2 * WAL_V8_FRAME_LEN as u64;
+        const SOURCE_SPOOL_LIMIT: u64 =
+            SEGMENT_LIMIT + INITIAL_SOURCE_CHARGE + ONE_BATCH_SOURCE_CHARGE;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("prelock-spool-limit.wal");
+        let installed = install_empty(&path, header())?;
+        let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let (leader, owner) = open_accounted_writer(
+            &path,
+            &installed,
+            SEGMENT_LIMIT,
+            SOURCE_SPOOL_LIMIT,
+            FRAME_LEN_U64,
+            sync_file,
+        )?;
+        let writer = match leader.into_parallel_with_worker_file_and_config(
+            OpenOptions::new().read(true).write(true).open(&path)?,
+            WalV8RequestedConfig::candidate(),
+        ) {
+            Ok(writer) => writer,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let pt_batch = batch(10);
+        let prepared = writer.preflight_batch_with_write_class(
+            &pt_batch,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let held_reservation = owner.reserve_batch(
+            u64::try_from(prepared.logical_batch_bytes())?,
+            u64::try_from(prepared.frame_buffer_bytes())?,
+        )?;
+        let mut scratch = WalV8PointAdmissionScratch::new(prepared);
+        let err = writer
+            .prepare_point_admission_resources(&mut scratch)
+            .expect_err("source spool limit should reject pre-lock reservation while held");
+        assert!(
+            matches!(
+                err.downcast_ref::<WalV7ReservationError>(),
+                Some(WalV7ReservationError::SourceSpoolLimit { .. })
+            ),
+            "unexpected error: {err:#}"
+        );
+        assert!(!scratch.has_prepared_resources());
+
+        drop(held_reservation);
+        writer.prepare_point_admission_resources(&mut scratch)?;
+        assert!(scratch.has_prepared_resources());
+        let job =
+            writer.admit_prepared_point_batch(scratch, pt_batch.commit_ts, pt_batch.recorded_at)?;
+        let ticket = job.assignment().segment_ticket;
+        job.finish()?;
+        writer.advance_frontier_through(ticket)?;
+        drop(writer);
+        Ok(())
     }
 }
