@@ -16965,6 +16965,7 @@ impl WalV8ParallelWriter {
             frame_bytes,
             scratch.prepared.frame_buffer_bytes(),
             preallocated_buffer,
+            false,
         )?;
         scratch.prepared_resources = Some(resources);
         Ok(())
@@ -16984,6 +16985,7 @@ impl WalV8ParallelWriter {
             frame_bytes,
             prepared.frame_buffer_bytes(),
             None,
+            false,
         )
     }
 
@@ -17132,6 +17134,7 @@ impl WalV8ParallelWriter {
                     frame_bytes,
                     prepared.frame_buffer_bytes(),
                     preallocated_buffer,
+                    true,
                 )?
             }
         };
@@ -17211,6 +17214,7 @@ impl WalV8ParallelWriter {
                     frame_bytes,
                     prepared.frame_buffer_bytes(),
                     None,
+                    true,
                 )?
             }
         };
@@ -17233,6 +17237,7 @@ impl WalV8ParallelWriter {
         frame_bytes: u64,
         buffer_bytes: usize,
         preallocated_buffer: Option<WalV8PointBufferPreallocation>,
+        in_lock: bool,
     ) -> Result<WalV8AdmissionResources> {
         #[cfg(feature = "bench")]
         let reserve_timer = crate::mem_table::AdmissionSubstageTimer::start(
@@ -17254,11 +17259,14 @@ impl WalV8ParallelWriter {
         #[cfg(feature = "bench")]
         alloc_timer.finish();
         #[cfg(feature = "bench")]
-        if crate::mem_table::wal_v8_seq_hit_rate_diag_enabled()
+        if in_lock
+            && crate::mem_table::wal_v8_seq_hit_rate_diag_enabled()
             && let Some(profile) = self.profile.load().as_ref()
         {
             profile.record_wal_v8_in_lock_data_buf_alloc(used_preallocated);
         }
+        #[cfg(not(feature = "bench"))]
+        let _ = in_lock;
         // Own the allocation before publishing the ticket. Initialization is
         // payload-sized work, so defer it to finish after the MVCC sequencer
         // has been released.

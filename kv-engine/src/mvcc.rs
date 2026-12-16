@@ -2922,29 +2922,31 @@ impl LsmMvccInner {
         let _write_lock_guard = write_guard.unwrap_or_else(|| self.write_lock.lock());
         let commit_ts = self.reserve_commit_ts()?;
         let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
-        let publish_data: Vec<(Bytes, Bytes)> = entries
-            .iter()
-            .map(|(key, value, kind)| match kind {
-                BatchEntryKind::Delete => (
-                    Self::encode_internal_key_bytes(key, commit_ts, shared_publish_bytes),
-                    Bytes::from_static(TOMBSTONE_VALUE),
-                ),
-                BatchEntryKind::PutPrefixed => (
-                    Self::encode_internal_key_bytes(key, commit_ts, shared_publish_bytes),
-                    value.clone(),
-                ),
-                BatchEntryKind::PutRaw => {
-                    let mut p =
-                        Vec::with_capacity(1 + value.len() + usize::from(shared_publish_bytes));
-                    p.push(crate::vlog::KvKind::Inline as u8);
-                    p.extend_from_slice(value.as_ref());
-                    (
+        let build_publish_data = || -> Vec<(Bytes, Bytes)> {
+            entries
+                .iter()
+                .map(|(key, value, kind)| match kind {
+                    BatchEntryKind::Delete => (
                         Self::encode_internal_key_bytes(key, commit_ts, shared_publish_bytes),
-                        Bytes::from(p),
-                    )
-                }
-            })
-            .collect();
+                        Bytes::from_static(TOMBSTONE_VALUE),
+                    ),
+                    BatchEntryKind::PutPrefixed => (
+                        Self::encode_internal_key_bytes(key, commit_ts, shared_publish_bytes),
+                        value.clone(),
+                    ),
+                    BatchEntryKind::PutRaw => {
+                        let mut p =
+                            Vec::with_capacity(1 + value.len() + usize::from(shared_publish_bytes));
+                        p.push(crate::vlog::KvKind::Inline as u8);
+                        p.extend_from_slice(value.as_ref());
+                        (
+                            Self::encode_internal_key_bytes(key, commit_ts, shared_publish_bytes),
+                            Bytes::from(p),
+                        )
+                    }
+                })
+                .collect()
+        };
         if memtable.uses_pitr_batch_wal() {
             let ticket_result = if let Some(prepared) = prepared_v8 {
                 let recorded_at = self.pitr_recorded_at_for_commit(commit_ts)?;
@@ -3029,14 +3031,15 @@ impl LsmMvccInner {
             } else {
                 None
             };
+            drop(_write_lock_guard);
             if let Some(frame_job) = frame_job {
-                drop(_write_lock_guard);
                 self.finish_versioned_frame_job(memtable, commit_ts, frame_job)?;
             }
             #[cfg(all(test, feature = "chaos-testing"))]
             if let Some(ticket) = small_v7_ticket {
                 crate::chaos::failpoint::after_parallel_wal_small_admission(ticket);
             }
+            let publish_data = build_publish_data();
             let publish_data = if shared_publish_bytes {
                 DeferredBatchPublish::from_entries_without_refs(publish_data)
             } else {
@@ -3045,6 +3048,7 @@ impl LsmMvccInner {
             return Ok((commit_ts, publish_data, ticket));
         }
         // Write to WAL buffer only — do NOT publish to skiplist yet.
+        let publish_data = build_publish_data();
         let (publish_data, ticket) = if let Some(buffer) = prepared {
             let ticket = match memtable.write_wal_prepared_batch_only(&publish_data, buffer) {
                 Ok(ticket) => ticket,
@@ -3151,15 +3155,16 @@ impl LsmMvccInner {
         let _write_lock_guard = self.write_lock.lock();
         let commit_ts = self.reserve_commit_ts()?;
         let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
-        let publish_data: Vec<(Bytes, Bytes)> = keys
-            .iter()
-            .map(|key| {
-                (
-                    Self::encode_internal_key_bytes(key, commit_ts, shared_publish_bytes),
-                    Bytes::from_static(TOMBSTONE_VALUE),
-                )
-            })
-            .collect();
+        let build_publish_data = || -> Vec<(Bytes, Bytes)> {
+            keys.iter()
+                .map(|key| {
+                    (
+                        Self::encode_internal_key_bytes(key, commit_ts, shared_publish_bytes),
+                        Bytes::from_static(TOMBSTONE_VALUE),
+                    )
+                })
+                .collect()
+        };
         if memtable.uses_pitr_batch_wal() {
             let recorded_at = self.pitr_recorded_at_for_commit(commit_ts)?;
             let ticket_result = if let Some(prepared) = prepared_v8 {
@@ -3205,10 +3210,11 @@ impl LsmMvccInner {
                     return Err(error);
                 }
             };
+            drop(_write_lock_guard);
             if let Some(frame_job) = frame_job {
-                drop(_write_lock_guard);
                 self.finish_versioned_frame_job(memtable, commit_ts, frame_job)?;
             }
+            let publish_data = build_publish_data();
             let publish_data = if shared_publish_bytes {
                 DeferredBatchPublish::from_entries_without_refs(publish_data)
             } else {
@@ -3216,6 +3222,7 @@ impl LsmMvccInner {
             };
             return Ok((commit_ts, publish_data, ticket));
         }
+        let publish_data = build_publish_data();
         let (publish_data, ticket) = if shared_publish_bytes {
             let ticket = match memtable.write_wal_owned_batch_only(&publish_data) {
                 Ok(ticket) => ticket,
