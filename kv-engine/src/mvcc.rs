@@ -3031,8 +3031,8 @@ impl LsmMvccInner {
             } else {
                 None
             };
-            drop(_write_lock_guard);
             if let Some(frame_job) = frame_job {
+                drop(_write_lock_guard);
                 self.finish_versioned_frame_job(memtable, commit_ts, frame_job)?;
             }
             #[cfg(all(test, feature = "chaos-testing"))]
@@ -3210,8 +3210,8 @@ impl LsmMvccInner {
                     return Err(error);
                 }
             };
-            drop(_write_lock_guard);
             if let Some(frame_job) = frame_job {
+                drop(_write_lock_guard);
                 self.finish_versioned_frame_job(memtable, commit_ts, frame_job)?;
             }
             let publish_data = build_publish_data();
