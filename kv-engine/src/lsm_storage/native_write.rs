@@ -4774,7 +4774,10 @@ mod tests {
                 )
                 .await
         });
-        started_rx.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("pending extent hook was not invoked within timeout")
+            .unwrap();
         assert!(mvcc.v8_direct_tokio_pending_extent_hook.lock().is_none());
         assert_eq!(mvcc.in_flight_count_for_test(), 1);
 
