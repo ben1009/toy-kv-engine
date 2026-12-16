@@ -4756,7 +4756,8 @@ impl WalV8ExtentPreallocator {
         if let Some(failure) = &state.failure {
             anyhow::bail!("V8 extent lookahead failed: {failure}");
         }
-        if speculative_end <= state.prepared_end
+        if state.window_preallocation_disabled
+            || speculative_end <= state.prepared_end
             || speculative_end <= state.requested_end
             || speculative_end <= state.speculative_requested_end
         {
@@ -5165,6 +5166,15 @@ impl WalV8ExtentLookaheadWorker {
                 mutex_diagnostics::lock(&preparation_lock, MutexLockKind::ExtentPreparation);
             loop {
                 let mut state_guard = state.lock();
+                if state_guard.window_preallocation_disabled {
+                    state_guard.speculative_requested_end = state_guard
+                        .speculative_requested_end
+                        .min(state_guard.prepared_end);
+                    speculative_requested_end_atomic.store(
+                        state_guard.speculative_requested_end,
+                        std::sync::atomic::Ordering::Release,
+                    );
+                }
                 let required_end = state_guard.requested_end;
                 let speculative_end = state_guard.speculative_requested_end;
                 let demand_end = required_end.max(speculative_end);
@@ -5243,7 +5253,7 @@ impl WalV8ExtentLookaheadWorker {
                 let allocated_end = if target_end > allocated_start {
                     fallocate_sliding_extent_with_fallback(
                         allocated_start,
-                        demand_end.min(target_end),
+                        required_end,
                         target_end,
                         &mut preallocation_disabled,
                         |start, end| {
@@ -5267,6 +5277,22 @@ impl WalV8ExtentLookaheadWorker {
                     "V8 extent lookahead lost its serialized allocation prefix"
                 );
                 state_guard.window_preallocation_disabled = preallocation_disabled;
+                if preallocation_disabled {
+                    state_guard.speculative_requested_end =
+                        state_guard.speculative_requested_end.min(allocated_end);
+                    speculative_requested_end_atomic.store(
+                        state_guard.speculative_requested_end,
+                        std::sync::atomic::Ordering::Release,
+                    );
+                }
+                if let Some((reservation_id, charged_bytes)) = slack_reservation
+                    && allocated_end <= slack_start
+                {
+                    state_guard
+                        .slack
+                        .retain(|entry| entry.reservation_id != reservation_id);
+                    owner.release_extent_slack(reservation_id, charged_bytes)?;
+                }
                 state_guard.allocated_end = allocated_end;
                 #[cfg(feature = "bench")]
                 {
@@ -5465,32 +5491,35 @@ fn fallocate_sliding_extent_with_fallback(
     window_preallocation_disabled: &mut bool,
     mut fallocate: impl FnMut(u64, u64) -> Result<()>,
 ) -> Result<u64> {
+    let min_required_end = required_end.max(prepared_start);
     ensure!(
-        prepared_start < required_end,
-        "V8 fallocate prefix is empty"
-    );
-    ensure!(
-        target_end >= required_end,
+        target_end >= min_required_end,
         "V8 fallocate window misses the required prefix"
     );
 
-    let window_end = if *window_preallocation_disabled {
-        required_end
-    } else {
-        target_end
-    };
-    match fallocate(prepared_start, window_end) {
-        Ok(()) => Ok(window_end),
+    if *window_preallocation_disabled {
+        if min_required_end > prepared_start {
+            fallocate(prepared_start, min_required_end)
+                .context("fallocate sliding V8 WAL extent")?;
+        }
+        return Ok(min_required_end);
+    }
+
+    ensure!(target_end > prepared_start, "V8 fallocate prefix is empty");
+    match fallocate(prepared_start, target_end) {
+        Ok(()) => Ok(target_end),
         Err(window_error)
-            if window_end > required_end && is_fallocate_capacity_error(&window_error) =>
+            if target_end > min_required_end && is_fallocate_capacity_error(&window_error) =>
         {
             *window_preallocation_disabled = true;
-            fallocate(prepared_start, required_end).with_context(|| {
-                format!(
-                    "fallocate required V8 WAL prefix after speculative window failure: {window_error:#}"
-                )
-            })?;
-            Ok(required_end)
+            if min_required_end > prepared_start {
+                fallocate(prepared_start, min_required_end).with_context(|| {
+                    format!(
+                        "fallocate required V8 WAL prefix after speculative window failure: {window_error:#}"
+                    )
+                })?;
+            }
+            Ok(min_required_end)
         }
         Err(error) => Err(error).context("fallocate sliding V8 WAL extent"),
     }
@@ -45684,6 +45713,139 @@ mod tests {
             owner.image_owner().snapshot().source_spool_bytes,
             base_spool
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fallocate_sliding_extent_speculative_fallback_handles_enospc_and_edquot() -> Result<()> {
+        for errno in [libc::ENOSPC, libc::EDQUOT] {
+            let mut disabled = false;
+            let mut calls = Vec::new();
+            let prepared_end = fallocate_sliding_extent_with_fallback(
+                8192,
+                8192,
+                8192 + 16_384,
+                &mut disabled,
+                |start, end| {
+                    calls.push((start, end));
+                    Err(anyhow::Error::new(io::Error::from_raw_os_error(errno)))
+                },
+            )?;
+            assert!(disabled);
+            assert_eq!(prepared_end, 8192);
+            assert_eq!(calls, vec![(8192, 8192 + 16_384)]);
+
+            let mut disabled_req = false;
+            let mut req_calls = Vec::new();
+            let prepared_req = fallocate_sliding_extent_with_fallback(
+                8192,
+                12_288,
+                8192 + 16_384,
+                &mut disabled_req,
+                |start, end| {
+                    req_calls.push((start, end));
+                    if end > 12_288 {
+                        Err(anyhow::Error::new(io::Error::from_raw_os_error(errno)))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )?;
+            assert!(disabled_req);
+            assert_eq!(prepared_req, 12_288);
+            assert_eq!(req_calls, vec![(8192, 8192 + 16_384), (8192, 12_288)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn proactive_lookahead_speculative_fallback_clears_demand_without_spinning() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("proactive-lookahead-disabled.wal");
+        let installed = install_empty(&path, header())?;
+        let window = 4 * FRAME_LEN_U64;
+        let max_file_size = 64 * 1024;
+        let quota_limit = max_file_size + FIXED_IMAGE_TEST_BYTES + HEADER_LEN_U64 + window;
+        let (owner, preallocator) = match open_extent_accounted_parallel_writer_with_lookahead(
+            &path,
+            &installed,
+            max_file_size,
+            quota_limit,
+            window,
+            true,
+        ) {
+            Ok((_writer, owner, preallocator)) => (owner, preallocator),
+            Err(error)
+                if std::env::var_os("TOYKV_REQUIRE_IO_URING").is_none()
+                    && is_io_uring_unavailable_error(&error) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let first_end = installed.image_len + FRAME_LEN_U64;
+        preallocator.ensure_prepared_through(first_end)?;
+        let first_window_end = installed.image_len + window;
+
+        // Simulate a prior ENOSPC/EDQUOT fallback while a speculative request was left ahead
+        // of `prepared_end`, then wake the worker and verify it settles without spinning.
+        {
+            let mut state = preallocator.state.lock();
+            state.window_preallocation_disabled = true;
+            state.speculative_requested_end = first_window_end + window;
+            preallocator.speculative_requested_end_atomic.store(
+                first_window_end + window,
+                std::sync::atomic::Ordering::Release,
+            );
+            state.background_request_pending = true;
+            preallocator.worker_handle.send(
+                (),
+                "V8 extent lookahead worker is unavailable",
+                "V8 extent lookahead worker stopped unexpectedly",
+            )?;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while preallocator.state.lock().background_request_pending {
+            assert!(
+                Instant::now() < deadline,
+                "lookahead worker spun instead of clearing speculative demand"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let state = preallocator.state.lock();
+            assert_eq!(state.speculative_requested_end, first_window_end);
+            assert!(state.failure.is_none());
+        }
+        assert_eq!(
+            preallocator
+                .speculative_requested_end_atomic
+                .load(std::sync::atomic::Ordering::Acquire),
+            first_window_end
+        );
+
+        // Subsequent proactive lookahead calls must be a no-op once preallocation is disabled.
+        preallocator.maybe_queue_proactive_lookahead(first_window_end);
+        assert!(!preallocator.state.lock().background_request_pending);
+        assert_eq!(
+            preallocator
+                .speculative_requested_end_atomic
+                .load(std::sync::atomic::Ordering::Acquire),
+            first_window_end
+        );
+
+        // Real ticket-covered preparation must still succeed after fallback.
+        let required_next = first_window_end + FRAME_LEN_U64;
+        preallocator.ensure_prepared_through(required_next)?;
+        assert_eq!(
+            preallocator
+                .prepared_end_atomic
+                .load(std::sync::atomic::Ordering::Acquire),
+            required_next
+        );
+        drop(owner);
         Ok(())
     }
 }
