@@ -5966,7 +5966,7 @@ impl MemTable {
         &self,
         batch: &'a crate::pitr::WalBatch,
         limits: crate::pitr::WalV5Limits,
-        credit: Option<&crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+        credit: Option<&mut crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
     ) -> Result<crate::wal::v8::leader::WalV8PreparedBatch<'a>> {
         let wal = self
             .wal

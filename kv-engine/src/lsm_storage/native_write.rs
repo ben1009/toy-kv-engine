@@ -749,6 +749,105 @@ impl LsmStorageInner {
         }
     }
 
+    pub(super) async fn write_ranges_native_v8(
+        self: &Arc<Self>,
+        ranges: Vec<(Bytes, Bytes)>,
+        admission: AdmissionGuard,
+    ) -> Result<()> {
+        let admission = Arc::new(admission);
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let reserved_bytes =
+            crate::wal::v8::prepare::PreparedWalV8Batch::<()>::range_batch_upper_bound_reserved_bytes(
+                &ranges,
+            )?;
+        let mut v8_range_retries = 0;
+
+        loop {
+            let snapshot_memtable = self.state.load().memtable.clone();
+            if !snapshot_memtable.uses_v8_wal() {
+                let inner = Arc::clone(self);
+                let batch: Vec<super::WriteBatchRecord<Vec<u8>>> = ranges
+                    .iter()
+                    .map(|(start, end)| {
+                        super::WriteBatchRecord::DelRange(start.to_vec(), end.to_vec())
+                    })
+                    .collect();
+                return self
+                    .blocking
+                    .run_result(move || {
+                        let _admission = admission;
+
+                        inner.write_batch(&batch)
+                    })
+                    .await;
+            }
+            let credit = match snapshot_memtable.acquire_v8_async_resource_credit(reserved_bytes) {
+                Some(credit_future) => match credit_future.await {
+                    Ok(credit) => Some(credit),
+                    Err(error)
+                        if error
+                            .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>()
+                            .is_some() =>
+                    {
+                        let lease = self.active_memtable_lock.read_async().await;
+                        let rotated = !Arc::ptr_eq(&self.state.load().memtable, &snapshot_memtable);
+                        drop(lease);
+                        if !rotated {
+                            return Err(error);
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                },
+                None => None,
+            };
+            let inner = Arc::clone(self);
+            let range_entries = ranges.clone();
+            let range_admission = Arc::clone(&admission);
+            let attempt = self
+                .blocking
+                .run(move || {
+                    let _admission = range_admission;
+                    inner.mvcc_write_range_batch_single_attempt_with_v8_credit(
+                        &range_entries,
+                        &snapshot_memtable,
+                        credit,
+                    )
+                })
+                .await;
+            match attempt {
+                NativeV8BatchAttempt::Complete => return Ok(()),
+                NativeV8BatchAttempt::CompleteWithFollowUpError(error) => return Err(error),
+                NativeV8BatchAttempt::ExclusivePending => {
+                    let lease = self.active_memtable_lock.read_async().await;
+                    drop(lease);
+                    continue;
+                }
+                NativeV8BatchAttempt::RetryCredit => continue,
+                NativeV8BatchAttempt::CapacityRetry(error, err_memtable) => {
+                    let inner = Arc::clone(self);
+                    let rotation_admission = Arc::clone(&admission);
+                    v8_range_retries = self
+                        .blocking
+                        .run_result_with_reserved_capacity(move || {
+                            let _admission = rotation_admission;
+                            inner.retry_after_capacity_error_admitted(
+                                error,
+                                &err_memtable,
+                                &mut v8_range_retries,
+                            )?;
+                            Ok::<_, anyhow::Error>(v8_range_retries)
+                        })
+                        .await?;
+                    continue;
+                }
+                NativeV8BatchAttempt::FatalErr(error) => return Err(error),
+            }
+        }
+    }
+
     /// Write v7 Parallel range tombstones with asynchronous durability and
     /// ordered publication. Range payload preparation and WAL admission stay
     /// on the bounded blocking executor; the async task owns the commit through
@@ -4093,6 +4192,109 @@ mod tests {
                 "failed closed-engine commit must reset claim, err={err:#}"
             );
             drop(txn);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_native_async_range_delete_and_point_put_window_1_blocking_1_no_deadlock() {
+        use crate::{
+            tests::harness::is_io_uring_unavailable_error,
+            wal::v8::leader::{
+                with_v8_max_inflight_tickets_for_test, with_v8_native_async_for_test,
+            },
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let database = dir.path().join("db");
+            let repository = dir.path().join("repository");
+            let engine = with_v8_native_async_for_test(|| {
+                with_v8_max_inflight_tickets_for_test(1, || {
+                    let engine = match KvEngine::open_with_wal_io_mode(
+                        &database,
+                        options(),
+                        WalIoMode::Parallel,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                    engine.enable_pitr(crate::pitr::api::PitrOptions {
+                        repository,
+                        config: crate::pitr::api::PersistedPitrConfig {
+                            archive_interval: Duration::from_secs(60),
+                            max_segment_bytes: 16 * 1024 * 1024,
+                            max_unarchived_bytes: 64 * 1024 * 1024,
+                            max_source_spool_bytes: 128 * 1024 * 1024,
+                        },
+                        runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                    })?;
+                    Ok(Some(engine))
+                })
+            })
+            .unwrap();
+            let Some(engine) = engine else {
+                return;
+            };
+            assert_eq!(engine.v8_max_inflight_tickets(), Some(1));
+            engine.put(b"rng-b", b"vb").unwrap();
+
+            let memtable = engine.inner.state.load().memtable.clone();
+            let pause = NativeWritePause::new(NativeWriteStage::PointCreditAcquired);
+            *engine.inner.native_write_pause.lock() = Some(Arc::clone(&pause));
+
+            let point_engine = Arc::clone(&engine);
+            let point_handle = tokio::spawn(async move {
+                point_engine.put_async(b"point-rng", b"vp").await.unwrap();
+            });
+            tokio::time::timeout(Duration::from_secs(5), pause.reached.notified())
+                .await
+                .unwrap();
+
+            let range_engine = Arc::clone(&engine);
+            let range_handle = tokio::spawn(async move {
+                range_engine
+                    .delete_range_async(b"rng-a", b"rng-z")
+                    .await
+                    .unwrap();
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                until(|| memtable.v8_parallel_async_credit_waiters_len_for_test() == Some(1)),
+            )
+            .await
+            .expect("Range delete must park on async credit queue");
+
+            let pool_probe =
+                tokio::time::timeout(Duration::from_secs(5), engine.inner.blocking.run(|| 42_u32))
+                    .await
+                    .expect(
+                        "Sole Blocking Pool slot must remain free while range delete awaits credit",
+                    );
+            assert_eq!(pool_probe, 42);
+
+            pause.release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                point_handle.await.unwrap();
+                range_handle.await.unwrap();
+            })
+            .await
+            .expect("Point Put and Range Delete must complete without deadlock");
+
+            assert_eq!(
+                engine.get(b"point-rng").unwrap().as_deref(),
+                Some(b"vp".as_slice())
+            );
+            assert_eq!(engine.get(b"rng-b").unwrap(), None);
+            assert_eq!(memtable.v8_parallel_reserved_credit_tickets(), Some(0));
+            engine.close_async().await.unwrap();
         });
     }
 }

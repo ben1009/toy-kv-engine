@@ -5103,26 +5103,23 @@ impl WalV8ParallelCoordinator {
     pub(crate) fn reserve_preparation_with_credit(
         &self,
         bytes: u64,
-        credit: Option<&WalV8AsyncResourceCredit>,
+        credit: Option<&mut WalV8AsyncResourceCredit>,
     ) -> Result<WalV8PreparationReservation> {
         ensure!(
             bytes <= self.inner.max_inflight_bytes,
             "v8 preparation index exceeds the configured byte window"
         );
-        let effective_bytes = if let Some(credit) = credit {
-            ensure!(
-                credit.matches_coordinator(self),
-                "v8 async resource credit belongs to another coordinator"
-            );
-            ensure!(
-                !credit.consumed,
-                "v8 async resource credit was already consumed"
-            );
-            bytes.saturating_sub(credit.bytes)
-        } else {
-            bytes
-        };
-        if effective_bytes == 0 {
+        if bytes == 0 {
+            if let Some(credit) = credit {
+                ensure!(
+                    credit.matches_coordinator(self),
+                    "v8 async resource credit belongs to another coordinator"
+                );
+                ensure!(
+                    !credit.consumed,
+                    "v8 async resource credit was already consumed"
+                );
+            }
             let flags = self.inner.lifecycle_flags.load(Ordering::Acquire);
             ensure!(
                 (flags & COORDINATOR_FLAG_POISONED) == 0,
@@ -5147,23 +5144,50 @@ impl WalV8ParallelCoordinator {
         let new_preparation_bytes = state
             .resources
             .reserved_preparation_bytes
-            .checked_add(effective_bytes)
+            .checked_add(bytes)
             .context("v8 preparation reservation accounting overflows")?;
-        let total_reserved_bytes = state
-            .resources
-            .reserved_bytes
-            .checked_add(new_preparation_bytes)
-            .and_then(|bytes| bytes.checked_add(state.resources.reserved_credit_bytes))
-            .context("v8 combined admission reservation accounting overflows")?;
-        ensure!(
-            total_reserved_bytes <= self.inner.max_inflight_bytes,
-            "v8 preparation reservation window is full"
-        );
-        state.resources.reserved_preparation_bytes = new_preparation_bytes;
+        if let Some(credit) = credit {
+            ensure!(
+                credit.matches_coordinator(self),
+                "v8 async resource credit belongs to another coordinator"
+            );
+            ensure!(
+                !credit.consumed,
+                "v8 async resource credit was already consumed"
+            );
+            let transfer = bytes.min(credit.bytes);
+            let excess = bytes - transfer;
+            let total_reserved_bytes = state
+                .resources
+                .reserved_bytes
+                .checked_add(state.resources.reserved_preparation_bytes)
+                .and_then(|total| total.checked_add(state.resources.reserved_credit_bytes))
+                .and_then(|total| total.checked_add(excess))
+                .context("v8 combined admission reservation accounting overflows")?;
+            ensure!(
+                total_reserved_bytes <= self.inner.max_inflight_bytes,
+                "v8 preparation reservation window is full"
+            );
+            credit.bytes -= transfer;
+            state.resources.reserved_credit_bytes -= transfer;
+            state.resources.reserved_preparation_bytes = new_preparation_bytes;
+        } else {
+            let total_reserved_bytes = state
+                .resources
+                .reserved_bytes
+                .checked_add(new_preparation_bytes)
+                .and_then(|total| total.checked_add(state.resources.reserved_credit_bytes))
+                .context("v8 combined admission reservation accounting overflows")?;
+            ensure!(
+                total_reserved_bytes <= self.inner.max_inflight_bytes,
+                "v8 preparation reservation window is full"
+            );
+            state.resources.reserved_preparation_bytes = new_preparation_bytes;
+        }
 
         Ok(WalV8PreparationReservation {
             coordinator: self.clone(),
-            bytes: effective_bytes,
+            bytes,
         })
     }
 }
@@ -13068,23 +13092,60 @@ mod tests {
     #[test]
     fn async_resource_credit_preparation_draws_from_own_credit_and_does_not_double_charge()
     -> Result<()> {
-        // Case 1: Solo batch whose credit + preparation exceeds window, while preparation fits.
+        // Case 1: Solo batch transfers preparation bytes from its own credit so total
+        // reserved bytes stay unchanged while the preparation index remains charged.
         let coord = coordinator_with_limits(4, 4096, MAX_WAL_FILE_SIZE)?;
-        let credit = coord.acquire_resource_credit_blocking(3500)?;
-        let prep = coord.reserve_preparation_with_credit(1024, Some(&credit))?;
+        let mut credit = coord.acquire_resource_credit_blocking(3500)?;
+        let prep = coord.reserve_preparation_with_credit(1024, Some(&mut credit))?;
+        assert_eq!(credit.bytes, 2476);
+        {
+            let state = coord.inner.state.lock();
+            assert_eq!(state.resources.reserved_credit_bytes, 2476);
+            assert_eq!(state.resources.reserved_preparation_bytes, 1024);
+        }
         drop(prep);
+        {
+            let state = coord.inner.state.lock();
+            assert_eq!(state.resources.reserved_credit_bytes, 2476);
+            assert_eq!(state.resources.reserved_preparation_bytes, 0);
+        }
         drop(credit);
         assert!(coord.is_quiescent_for_demotion());
 
         // Case 2: Two concurrent credited batches filling the 65536-byte window.
         let coord2 = coordinator_with_limits(4, 65536, MAX_WAL_FILE_SIZE)?;
-        let credit_a = coord2.acquire_resource_credit_blocking(28464)?;
-        let credit_b = coord2.acquire_resource_credit_blocking(37072)?;
-        let prep_a = coord2.reserve_preparation_with_credit(48, Some(&credit_a))?;
+        let mut credit_a = coord2.acquire_resource_credit_blocking(28512)?;
+        let credit_b = coord2.acquire_resource_credit_blocking(37024)?;
+        let prep_a = coord2.reserve_preparation_with_credit(48, Some(&mut credit_a))?;
+        assert_eq!(credit_a.bytes, 28464);
+        {
+            let state = coord2.inner.state.lock();
+            assert_eq!(state.resources.reserved_credit_bytes, 28464 + 37024);
+            assert_eq!(state.resources.reserved_preparation_bytes, 48);
+        }
         drop(prep_a);
         drop(credit_a);
         drop(credit_b);
         assert!(coord2.is_quiescent_for_demotion());
+
+        // Case 3: When another credit occupies the remaining window and the excess index
+        // above the caller's own credit overflows the window, preparation fails consistently.
+        let coord3 = coordinator_with_limits(4, 4096, MAX_WAL_FILE_SIZE)?;
+        let mut credit3 = coord3.acquire_resource_credit_blocking(3000)?;
+        let credit3_other = coord3.acquire_resource_credit_blocking(1000)?;
+        let err = match coord3.reserve_preparation_with_credit(3500, Some(&mut credit3)) {
+            Ok(_) => panic!("excess preparation above credit that overflows window must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("v8 preparation reservation window is full"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(credit3.bytes, 3000);
+        drop(credit3);
+        drop(credit3_other);
+        assert!(coord3.is_quiescent_for_demotion());
         Ok(())
     }
 }

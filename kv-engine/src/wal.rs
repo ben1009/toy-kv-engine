@@ -3372,7 +3372,7 @@ impl Wal {
         batch: &'a crate::pitr::WalBatch,
         limits: crate::pitr::WalV5Limits,
         write_class: v8::prepare::WalV8WriteClass,
-        credit: Option<&v8::parallel::WalV8AsyncResourceCredit>,
+        credit: Option<&mut v8::parallel::WalV8AsyncResourceCredit>,
     ) -> Result<v8::leader::WalV8PreparedBatch<'a>> {
         ensure!(
             self.format_version == WAL_FORMAT_VERSION_V8,

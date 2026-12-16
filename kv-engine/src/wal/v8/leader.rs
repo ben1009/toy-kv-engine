@@ -16793,7 +16793,7 @@ impl WalV8ParallelWriter {
         batch: &'a WalBatch,
         limits: WalV5Limits,
         write_class: WalV8WriteClass,
-        credit: Option<&crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+        credit: Option<&mut crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
     ) -> Result<WalV8PreparedBatch<'a>> {
         ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
         ensure!(

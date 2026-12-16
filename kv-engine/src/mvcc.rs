@@ -3174,6 +3174,21 @@ impl LsmMvccInner {
         memtable: &MemTable,
         execution_guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(u64, Option<u64>), anyhow::Error> {
+        self.write_range_batch_wal_only_with_v8_guard_and_credit(
+            entries,
+            memtable,
+            None,
+            execution_guard,
+        )
+    }
+
+    pub(crate) fn write_range_batch_wal_only_with_v8_guard_and_credit(
+        &self,
+        entries: &[(&[u8], &[u8])],
+        memtable: &MemTable,
+        mut v8_credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+        execution_guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
+    ) -> Result<(u64, Option<u64>), anyhow::Error> {
         if entries.is_empty() {
             return Ok((0, None));
         }
@@ -3201,11 +3216,19 @@ impl LsmMvccInner {
         let prepared_v8 = v8_batch
             .as_ref()
             .filter(|_| memtable.uses_parallel_wal())
-            .map(|batch| memtable.prepare_v8_pitr_wal_batch(batch, crate::pitr::LIVE_WAL_V5_LIMITS))
+            .map(|batch| {
+                memtable.prepare_v8_pitr_wal_batch_with_credit(
+                    batch,
+                    crate::pitr::LIVE_WAL_V5_LIMITS,
+                    v8_credit.as_mut(),
+                )
+            })
             .transpose()?;
         let mut v8_credit = prepared_v8
             .as_ref()
-            .map(|prepared| Self::acquire_v8_credit_for_prepared_batch(memtable, prepared, None))
+            .map(|prepared| {
+                Self::acquire_v8_credit_for_prepared_batch(memtable, prepared, v8_credit)
+            })
             .transpose()?
             .flatten();
         let _write_lock_guard = self.write_lock.lock();
@@ -3530,7 +3553,7 @@ impl LsmMvccInner {
         prepare_v7_before_lock: bool,
         prepared: Option<crate::wal::EncodedWalBuffer>,
         write_guard: Option<crate::wal::mutex_diagnostics::SequencerLockGuard<'_>>,
-        v8_credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+        mut v8_credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
         execution_guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> anyhow::Result<(u64, DeferredBatchPublish, Option<u64>)> {
         if entries.is_empty() {
@@ -3587,7 +3610,7 @@ impl LsmMvccInner {
             (true, Some(batch)) => Some(memtable.prepare_v8_pitr_wal_batch_with_credit(
                 batch,
                 crate::pitr::LIVE_WAL_V5_LIMITS,
-                v8_credit.as_ref(),
+                v8_credit.as_mut(),
             )?),
             _ => None,
         };

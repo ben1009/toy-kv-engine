@@ -189,9 +189,50 @@ impl<'a, R> PreparedWalV8Batch<'a, R> {
         let frame_buffer_bytes = u64::from(fragment_count)
             .checked_mul(u64::try_from(codec::WAL_V8_FRAME_LEN)?)
             .context("v8 DATA frame buffer length overflows")?;
+        let preparation_bytes = if entries.len() <= 1 {
+            0_u64
+        } else {
+            u64::try_from(
+                entries
+                    .len()
+                    .checked_mul(std::mem::size_of::<(&[u8], usize)>())
+                    .context("v8 canonical point index size overflows")?,
+            )
+            .context("v8 canonical point index size exceeds u64")?
+        };
         logical_batch_bytes_u64
             .checked_add(frame_buffer_bytes)
+            .and_then(|bytes| bytes.checked_add(preparation_bytes))
             .context("v8 batch reserved bytes overflow")
+    }
+
+    pub(crate) fn range_batch_upper_bound_reserved_bytes(
+        ranges: &[(bytes::Bytes, bytes::Bytes)],
+    ) -> Result<u64> {
+        let mut entry_stream_len = 0_usize;
+        for (start, end) in ranges {
+            let entry_len = 6_usize
+                .checked_add(8)
+                .and_then(|len| len.checked_add(start.len()))
+                .and_then(|len| len.checked_add(end.len()))
+                .context("v8 range batch entry length overflows")?;
+            entry_stream_len = entry_stream_len
+                .checked_add(entry_len)
+                .context("v8 range batch stream length overflows")?;
+        }
+        let logical_batch_bytes = codec::WAL_V8_LOGICAL_BATCH_HEADER_LEN
+            .checked_add(entry_stream_len)
+            .context("v8 range logical batch length overflows")?;
+        let logical_batch_bytes_u64 = u64::try_from(logical_batch_bytes)
+            .context("v8 range logical batch length exceeds u64")?;
+        let fragment_count = codec::data_fragment_count(logical_batch_bytes_u64)
+            .context("v8 range logical batch length is outside wire bounds")?;
+        let frame_buffer_bytes = u64::from(fragment_count)
+            .checked_mul(u64::try_from(codec::WAL_V8_FRAME_LEN)?)
+            .context("v8 range DATA frame buffer length overflows")?;
+        logical_batch_bytes_u64
+            .checked_add(frame_buffer_bytes)
+            .context("v8 range batch reserved bytes overflow")
     }
 
     /// Reserve the canonicalization index before allocating it. This only
