@@ -2315,14 +2315,23 @@ impl LsmMvccInner {
             admitted
         };
         on_admitted();
-        let pending_extent_work: Option<Box<dyn FnOnce() -> anyhow::Result<()> + Send>> = admitted
+        #[cfg(test)]
+        let pending_extent_work = self
+            .v8_direct_tokio_pending_extent_hook
+            .lock()
+            .take()
+            .or_else(|| {
+                admitted
+                    .frame_job
+                    .as_ref()
+                    .and_then(|job| job.pending_extent())
+                    .map(|work| Box::new(work) as PendingExtentHook)
+            });
+        #[cfg(not(test))]
+        let pending_extent_work = admitted
             .frame_job
             .as_ref()
-            .and_then(|job| job.pending_extent())
-            .map(|work| Box::new(work) as Box<dyn FnOnce() -> anyhow::Result<()> + Send>);
-        #[cfg(test)]
-        let pending_extent_work =
-            pending_extent_work.or_else(|| self.v8_direct_tokio_pending_extent_hook.lock().take());
+            .and_then(|job| job.pending_extent());
         let lease = if let Some(work) = pending_extent_work {
             #[cfg(feature = "bench")]
             storage
