@@ -1,0 +1,16 @@
+kind,workload,arm,tickets,permits,tps_bench_s,tps_elapsed_s,cpu_us_per_op,p99_ms,p999_ms,nvme_bw_bench_mib_s,nvme_bw_elapsed_mib_s,nvme_qd_bench,kib_per_put,tps_delta_pct,cpu_delta_pct,p99_delta_pct,p999_delta_pct,wins_of_5
+cell_median,async_c32_w32_p4,base,32,4,87168.1,76669.5,55.44,0.88,2.228,761.2,675.0,1.92,8.93,,,,,
+cell_median,async_c32_w32_p4,m7a,32,4,86815.2,77381.4,55.75,0.867,2.188,760.1,679.3,1.91,8.96,,,,,
+paired_delta_m7a_vs_base,async_c32_w32_p4,m7a_vs_base,32,4,,,,,,,,,,-0.29,0.56,-1.52,-22.86,2
+cell_median,async_c64_w32_p4,base,32,4,88589.7,77742.4,59.4,1.286,1.979,774.5,680.0,1.98,8.95,,,,,
+cell_median,async_c64_w32_p4,m7a,32,4,89798.9,81096.4,55.43,1.253,1.845,785.3,708.9,1.9,8.96,,,,,
+paired_delta_m7a_vs_base,async_c64_w32_p4,m7a_vs_base,32,4,,,,,,,,,,0.29,-6.9,-0.63,9.22,3
+cell_median,async_c128_w32_p4,base,32,4,89464.6,80541.2,59.12,2.103,2.917,782.3,704.4,1.98,8.96,,,,,
+cell_median,async_c128_w32_p4,m7a,32,4,89067.1,79853.1,56.68,1.961,2.81,779.9,700.6,1.9,8.96,,,,,
+paired_delta_m7a_vs_base,async_c128_w32_p4,m7a_vs_base,32,4,,,,,,,,,,0.02,-4.15,-8.21,-9.36,3
+cell_median,async_c128_w128_p16,base,128,16,135871.6,116877.0,63.78,1.944,2.337,1132.6,974.0,4.32,8.54,,,,,
+cell_median,async_c128_w128_p16,m7a,128,16,132634.4,114416.5,64.99,2.04,2.418,1109.7,958.0,3.96,8.56,,,,,
+paired_delta_m7a_vs_base,async_c128_w128_p16,m7a_vs_base,128,16,,,,,,,,,,-2.38,1.9,5.4,7.52,0
+cell_median,point32_w32_p4,base,32,4,74773.7,69204.2,59.12,1.065,2.174,661.8,612.7,1.83,9.1,,,,,
+cell_median,point32_w32_p4,m7a,32,4,73016.4,66194.5,62.99,1.076,1.908,649.7,587.9,1.79,9.1,,,,,
+paired_delta_m7a_vs_base,point32_w32_p4,m7a_vs_base,32,4,,,,,,,,,,-1.38,6.55,1.0,-2.55,0
