@@ -328,6 +328,9 @@ type V8PointStage3Hook = Arc<dyn Fn(u64) + Send + Sync>;
 #[cfg(test)]
 type V8PointStage3ErrorHook = Arc<dyn Fn(u64) -> Option<String> + Send + Sync>;
 
+#[cfg(test)]
+type PendingExtentHook = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
+
 pub(crate) struct LsmMvccInner {
     instance_id: u64,
     pub(crate) write_lock: crate::wal::mutex_diagnostics::SequencerLock,
@@ -340,6 +343,8 @@ pub(crate) struct LsmMvccInner {
     /// then released before Stage 3 (encoding/DATA submission) and durability.
     v8_native_preparation: Arc<tokio::sync::Semaphore>,
     v8_native_preparation_permits: usize,
+    #[cfg(test)]
+    pub(crate) v8_direct_tokio_pending_extent_hook: Mutex<Option<PendingExtentHook>>,
     pub(crate) commit_lock: Mutex<()>,
     pub(crate) reader_lock: RwLock<()>,
     pub(crate) current_ts: AtomicU64,
@@ -856,6 +861,8 @@ impl LsmMvccInner {
                 v8_native_preparation_permits,
             )),
             v8_native_preparation_permits,
+            #[cfg(test)]
+            v8_direct_tokio_pending_extent_hook: Mutex::new(None),
             commit_lock: Mutex::new(()),
             reader_lock: RwLock::new(()),
             current_ts: AtomicU64::new(initial_ts),
@@ -2243,6 +2250,8 @@ impl LsmMvccInner {
             return Ok(None);
         }
         let (prefixed, batch) = Self::build_v8_point_batch(key, value);
+        #[cfg(feature = "bench")]
+        let prep_started = std::time::Instant::now();
         let mut prepared = self.prepare_v8_point_put(
             &batch,
             prefixed,
@@ -2253,6 +2262,11 @@ impl LsmMvccInner {
         prepared.point_scratch = prepared.point_scratch.with_async_credit(Some(credit));
         let lease =
             if let Some(reclaim) = memtable.prepare_native_point(&mut prepared.point_scratch)? {
+                #[cfg(feature = "bench")]
+                storage
+                    .write_profile
+                    .direct_tokio_slow_wal_io_dispatches
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (resources, lease) = storage
                     .blocking
                     .run_wal_io(move || (reclaim(), lease))
@@ -2264,22 +2278,57 @@ impl LsmMvccInner {
             } else {
                 lease
             };
+        #[cfg(feature = "bench")]
+        storage.write_profile.direct_tokio_prep_ns.fetch_add(
+            prep_started.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        #[cfg(feature = "bench")]
+        let seq_wait_started = std::time::Instant::now();
         let mut admitted = {
             let _write_lock_guard = self.write_lock.lock();
-            self.admit_v8_point_put_locked(
+            #[cfg(feature = "bench")]
+            let seq_hold_started = std::time::Instant::now();
+            #[cfg(feature = "bench")]
+            storage
+                .write_profile
+                .direct_tokio_sequencer_wait_ns
+                .fetch_add(
+                    seq_wait_started.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            let admitted = self.admit_v8_point_put_locked(
                 prepared,
                 memtable,
                 None,
                 #[cfg(feature = "bench")]
                 &mut None,
-            )?
+            )?;
+            #[cfg(feature = "bench")]
+            storage
+                .write_profile
+                .direct_tokio_sequencer_hold_ns
+                .fetch_add(
+                    seq_hold_started.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            admitted
         };
         on_admitted();
-        let lease = if let Some(work) = admitted
+        let pending_extent_work: Option<Box<dyn FnOnce() -> anyhow::Result<()> + Send>> = admitted
             .frame_job
             .as_ref()
             .and_then(|job| job.pending_extent())
-        {
+            .map(|work| Box::new(work) as Box<dyn FnOnce() -> anyhow::Result<()> + Send>);
+        #[cfg(test)]
+        let pending_extent_work =
+            pending_extent_work.or_else(|| self.v8_direct_tokio_pending_extent_hook.lock().take());
+        let lease = if let Some(work) = pending_extent_work {
+            #[cfg(feature = "bench")]
+            storage
+                .write_profile
+                .direct_tokio_slow_wal_io_dispatches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // From here until the worker returns, cancellation or I/O failure
             // must poison the assigned timestamp as well as the dropped job.
             admitted._unwind_guard.extent_pending = true;
@@ -2290,6 +2339,24 @@ impl LsmMvccInner {
         } else {
             lease
         };
+        #[cfg(feature = "bench")]
+        let submit_started = std::time::Instant::now();
+        #[cfg(feature = "bench")]
+        {
+            let now_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64);
+            let prev = storage
+                .write_profile
+                .direct_tokio_last_submit_epoch_ns
+                .swap(now_ns, std::sync::atomic::Ordering::Relaxed);
+            if prev > 0 && now_ns > prev {
+                storage
+                    .write_profile
+                    .direct_tokio_data_submit_gap_ns
+                    .fetch_add(now_ns - prev, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let published = self.finish_v8_point_put_submission(
             key,
             admitted,
@@ -2297,6 +2364,18 @@ impl LsmMvccInner {
             #[cfg(feature = "bench")]
             &mut None,
         )?;
+        #[cfg(feature = "bench")]
+        {
+            let o = std::sync::atomic::Ordering::Relaxed;
+            storage
+                .write_profile
+                .direct_tokio_point_count
+                .fetch_add(1, o);
+            storage
+                .write_profile
+                .direct_tokio_data_submit_ns
+                .fetch_add(submit_started.elapsed().as_nanos() as u64, o);
+        }
         Ok(Some((published, lease)))
     }
 

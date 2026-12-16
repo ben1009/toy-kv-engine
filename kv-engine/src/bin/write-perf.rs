@@ -3831,7 +3831,22 @@ fn wal_pipeline_record(
         wal_io_start,
         wal_io_end,
         wal_io_stable,
-        native_preparation_wait_ns: Some(profile.native_preparation_wait_ns),
+        native_preparation_wait_ns: {
+            if profile.direct_tokio_point_count > 0 {
+                let n = profile.direct_tokio_point_count as f64;
+                eprintln!(
+                    "direct_tokio_point: count={} prep_us={:.2} seq_wait_us={:.2} seq_hold_us={:.2} data_submit_us={:.2} submit_gap_us={:.2} slow_wal_io_dispatches={}",
+                    profile.direct_tokio_point_count,
+                    profile.direct_tokio_prep_ns as f64 / (1_000.0 * n),
+                    profile.direct_tokio_sequencer_wait_ns as f64 / (1_000.0 * n),
+                    profile.direct_tokio_sequencer_hold_ns as f64 / (1_000.0 * n),
+                    profile.direct_tokio_data_submit_ns as f64 / (1_000.0 * n),
+                    profile.direct_tokio_data_submit_gap_ns as f64 / (1_000.0 * n),
+                    profile.direct_tokio_slow_wal_io_dispatches,
+                );
+            }
+            Some(profile.native_preparation_wait_ns)
+        },
         native_preparation_wait_count: Some(profile.native_preparation_wait_count),
         async_point_blocking_batch_count: Some(profile.async_point_blocking_batch_count),
         async_point_blocking_point_count: Some(profile.async_point_blocking_point_count),

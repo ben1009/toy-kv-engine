@@ -1428,7 +1428,7 @@ mod tests {
         pause.reached.notified().await;
         assert_eq!(engine.get(b"cancelled").unwrap(), None);
         writer.abort();
-        assert!(writer.await.unwrap_err().is_cancelled());
+        assert!(matches!(writer.await, Err(e) if e.is_cancelled()));
         let close_engine = Arc::clone(&engine);
         let close = tokio::spawn(async move { close_engine.close_async().await });
         until(|| engine.inner.lifecycle.ensure_open().is_err()).await;
@@ -1463,7 +1463,7 @@ mod tests {
         let writer = tokio::spawn(async move { writer_engine.put_async(b"drop", b"value").await });
         pause.reached.notified().await;
         writer.abort();
-        assert!(writer.await.unwrap_err().is_cancelled());
+        assert!(matches!(writer.await, Err(e) if e.is_cancelled()));
         drop(engine);
         assert!(
             weak.upgrade().is_some(),
@@ -1626,7 +1626,7 @@ mod tests {
         });
         pause.reached.notified().await;
         writer.abort();
-        assert!(writer.await.unwrap_err().is_cancelled());
+        assert!(matches!(writer.await, Err(e) if e.is_cancelled()));
         assert!(engine.inner.state.load().memtable.is_empty());
         let error = engine.create_checkpoint_async(&target).await.unwrap_err();
         assert!(format!("{error:#}").contains("requires recovery"));
@@ -2560,7 +2560,7 @@ mod tests {
         assert_eq!(engine.get(b"v8-cancelled").unwrap(), None);
 
         writer.abort();
-        assert!(writer.await.unwrap_err().is_cancelled());
+        assert!(matches!(writer.await, Err(e) if e.is_cancelled()));
 
         let close_engine = Arc::clone(&engine);
         let close = tokio::spawn(async move { close_engine.close_async().await });
@@ -4719,6 +4719,122 @@ mod tests {
                 );
             }
         }
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v8_native_direct_tokio_point_cancel_during_pending_extent_poisons_and_closes_cleanly()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+        assert!(engine.v8_native_direct_tokio_point());
+        let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
+        let memtable = engine.inner.state.load().memtable.clone();
+        let permits = mvcc.v8_native_preparation_available_permits();
+        let bytes = crate::wal::v8::prepare::PreparedWalV8Batch::<()>::point_put_reserved_bytes(
+            b"extent-cancel-k".len(),
+            b"extent-cancel-v".len(),
+        )
+        .unwrap();
+        let credit = memtable
+            .acquire_v8_async_resource_credit(bytes)
+            .unwrap()
+            .await
+            .unwrap();
+
+        // Force `write_v8_point_direct_tokio` to suspend inside `run_wal_io`
+        // with `admitted._unwind_guard.extent_pending = true`, then abort it directly.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *mvcc.v8_direct_tokio_pending_extent_hook.lock() = Some(Box::new(move || {
+            started_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            Ok(())
+        }));
+
+        let writer_engine = Arc::clone(&engine);
+        let writer_mvcc = Arc::clone(&mvcc);
+        let writer_memtable = Arc::clone(&memtable);
+        let writer = tokio::spawn(async move {
+            writer_mvcc
+                .write_v8_point_direct_tokio(
+                    &writer_engine.inner,
+                    &writer_memtable,
+                    (b"extent-cancel-k", b"extent-cancel-v"),
+                    credit,
+                    || {},
+                )
+                .await
+        });
+        started_rx.await.unwrap();
+        assert_eq!(mvcc.in_flight_count_for_test(), 1);
+
+        // Cancel the admitted future while `extent_pending = true`.
+        writer.abort();
+        assert!(matches!(writer.await, Err(e) if e.is_cancelled()));
+
+        // Release the slow WAL I/O worker so close/shutdown can proceed.
+        release_tx.send(()).unwrap();
+
+        // MVCC/WAL must be poisoned, no prep permit leaked, and close_async
+        // must complete without hanging.
+        assert!(engine.put_async(b"after-poison", b"v").await.is_err());
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), permits);
+        let _ = tokio::time::timeout(Duration::from_secs(5), engine.close_async())
+            .await
+            .expect("close_async must not hang after post-admission extent cancellation");
+        drop(engine);
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db_path, options(), WalIoMode::Parallel).unwrap();
+        assert_eq!(reopened.get(b"extent-cancel-k").unwrap(), None);
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v8_native_direct_tokio_point_extent_io_error_poisons_and_closes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+        assert!(engine.v8_native_direct_tokio_point());
+        let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
+        let permits = mvcc.v8_native_preparation_available_permits();
+
+        *mvcc.v8_direct_tokio_pending_extent_hook.lock() = Some(Box::new(|| {
+            Err(anyhow::anyhow!("injected extent fallocate failure"))
+        }));
+
+        assert!(
+            engine
+                .put_async(b"extent-err-k", b"extent-err-v")
+                .await
+                .is_err()
+        );
+        assert!(engine.put_async(b"after-err", b"v").await.is_err());
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), permits);
+        let _ = tokio::time::timeout(Duration::from_secs(5), engine.close_async())
+            .await
+            .expect("close_async must not hang after extent I/O error");
+        drop(engine);
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db_path, options(), WalIoMode::Parallel).unwrap();
+        assert_eq!(reopened.get(b"extent-err-k").unwrap(), None);
         reopened.close_async().await.unwrap();
     }
 }

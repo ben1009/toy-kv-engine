@@ -10,6 +10,10 @@ use std::sync::Arc;
 #[cfg(feature = "bench")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
+
+use parking_lot::Mutex;
 
 /// Snapshot of bounded blocking executor occupancy for benchmark diagnostics.
 #[cfg(feature = "bench")]
@@ -24,6 +28,57 @@ pub struct BlockingExecutorStats {
 /// Default maximum number of concurrent blocking operations.
 pub(crate) const DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
 
+struct WalIoWorkerHandle {
+    tx: mpsc::Sender<Box<dyn FnOnce() + Send>>,
+    handle: thread::JoinHandle<()>,
+}
+
+/// Dedicated, lazily spawned OS worker thread for slow WAL I/O (`reclaim_tail`
+/// and pending extent `fallocate`). Isolated from Tokio's blocking thread pool
+/// so maintenance holding the general pool cannot starve lease-bound WAL I/O.
+struct WalIoWorker {
+    state: Mutex<Option<WalIoWorkerHandle>>,
+}
+
+impl WalIoWorker {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+        }
+    }
+
+    fn dispatch(&self, job: Box<dyn FnOnce() + Send>) {
+        let mut guard = self.state.lock();
+        if guard.is_none() {
+            let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            let handle = thread::Builder::new()
+                .name("wal-slow-io".to_string())
+                .spawn(move || {
+                    while let Ok(task) = rx.recv() {
+                        task();
+                    }
+                })
+                .expect("failed to spawn wal-slow-io worker thread");
+            *guard = Some(WalIoWorkerHandle { tx, handle });
+        }
+        guard
+            .as_ref()
+            .expect("wal-slow-io handle initialized")
+            .tx
+            .send(job)
+            .expect("wal-slow-io worker exited unexpectedly");
+    }
+}
+
+impl Drop for WalIoWorker {
+    fn drop(&mut self) {
+        if let Some(WalIoWorkerHandle { tx, handle }) = self.state.get_mut().take() {
+            drop(tx);
+            let _ = handle.join();
+        }
+    }
+}
+
 /// A bounded blocking executor that runs synchronous closures via
 /// [`tokio::task::spawn_blocking`], with concurrency limited by an atomic counter.
 ///
@@ -31,9 +86,11 @@ pub(crate) const DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
 /// wrap engine calls in their own `spawn_blocking`.
 #[derive(Clone)]
 pub(crate) struct BlockingExecutor {
-    // A maintenance job may occupy the last general slot while draining a
-    // lease. Lease-bound WAL work must be able to complete independently.
+    // A maintenance job may occupy the last general slot (or exhaust Tokio's
+    // blocking pool) while draining a lease. Lease-bound WAL work must be able
+    // to complete independently on its dedicated OS worker thread.
     wal_io: Arc<tokio::sync::Semaphore>,
+    wal_worker: Arc<WalIoWorker>,
     max_blocking: usize,
     active: Arc<AtomicUsize>,
     #[cfg(feature = "bench")]
@@ -58,6 +115,7 @@ impl BlockingExecutor {
     pub fn new(max_blocking: usize) -> Self {
         Self {
             wal_io: Arc::new(tokio::sync::Semaphore::new(1)),
+            wal_worker: Arc::new(WalIoWorker::new()),
             max_blocking,
             active: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "bench")]
@@ -119,6 +177,7 @@ impl BlockingExecutor {
 
     /// A single independently bounded slot for slow WAL I/O. Move the lease
     /// into the closure so cancelling its waiter cannot race file rotation.
+    /// Executes on a dedicated OS thread isolated from Tokio's blocking pool.
     pub(crate) async fn run_wal_io<F, R>(&self, f: F) -> R
     where
         F: FnOnce() -> R + Send + 'static,
@@ -130,12 +189,13 @@ impl BlockingExecutor {
             .acquire_owned()
             .await
             .expect("WAL slot never closes");
-        tokio::task::spawn_blocking(move || {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        self.wal_worker.dispatch(Box::new(move || {
             let _slot = slot;
-            f()
-        })
-        .await
-        .expect("WAL I/O task panicked")
+            let result = f();
+            let _ = done_tx.send(result);
+        }));
+        done_rx.await.expect("WAL I/O worker panicked")
     }
 
     /// Run a fallible synchronous closure on the blocking thread pool.
@@ -383,5 +443,34 @@ mod tests {
         assert_eq!(executor.wal_io.available_permits(), 0);
         finish.send(()).unwrap();
         executor.run_wal_io(|| ()).await;
+    }
+
+    #[test]
+    fn run_wal_io_completes_when_tokio_blocking_pool_is_exhausted() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let executor = BlockingExecutor::new(1);
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            started_rx.await.unwrap();
+
+            let result =
+                tokio::time::timeout(Duration::from_secs(2), executor.run_wal_io(|| 42usize))
+                    .await
+                    .expect("run_wal_io must not be starved when Tokio blocking pool is exhausted");
+            assert_eq!(result, 42);
+
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+        });
     }
 }
