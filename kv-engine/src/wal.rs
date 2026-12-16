@@ -2850,6 +2850,31 @@ impl Wal {
             .is_some_and(|writer| writer.supports_native_async_point_put())
     }
 
+    pub(crate) fn acquire_v8_async_resource_credit(
+        &self,
+        reserved_bytes: u64,
+    ) -> Option<v8::parallel::WalV8AsyncResourceCreditFuture> {
+        self.v8_parallel
+            .as_ref()
+            .filter(|writer| writer.supports_native_async_point_put())
+            .map(|writer| writer.acquire_async_resource_credit(reserved_bytes))
+    }
+
+    pub(crate) fn acquire_v8_resource_credit_blocking(
+        &self,
+        reserved_bytes: u64,
+    ) -> Result<Option<v8::parallel::WalV8AsyncResourceCredit>> {
+        if self.format_version != WAL_FORMAT_VERSION_V8 {
+            return Ok(None);
+        }
+        let Some(writer) = self.v8_parallel.as_ref() else {
+            return Ok(None);
+        };
+        writer
+            .acquire_resource_credit_blocking(reserved_bytes)
+            .map(Some)
+    }
+
     #[cfg(test)]
     pub(crate) fn v8_worker_durability_enabled(&self) -> bool {
         self.v8_parallel
@@ -3339,13 +3364,28 @@ impl Wal {
         limits: crate::pitr::WalV5Limits,
         write_class: v8::prepare::WalV8WriteClass,
     ) -> Result<v8::leader::WalV8PreparedBatch<'a>> {
+        self.preflight_v8_leader_batch_with_write_class_and_credit(batch, limits, write_class, None)
+    }
+
+    pub(crate) fn preflight_v8_leader_batch_with_write_class_and_credit<'a>(
+        &self,
+        batch: &'a crate::pitr::WalBatch,
+        limits: crate::pitr::WalV5Limits,
+        write_class: v8::prepare::WalV8WriteClass,
+        credit: Option<&mut v8::parallel::WalV8AsyncResourceCredit>,
+    ) -> Result<v8::leader::WalV8PreparedBatch<'a>> {
         ensure!(
             self.format_version == WAL_FORMAT_VERSION_V8,
             "v8 batch preflight selected for format {}",
             self.format_version
         );
         if let Some(writer) = &self.v8_parallel {
-            return writer.preflight_batch_with_write_class(batch, limits, write_class);
+            return writer.preflight_batch_with_write_class_and_credit(
+                batch,
+                limits,
+                write_class,
+                credit,
+            );
         }
 
         self.v8_leader
@@ -3372,7 +3412,7 @@ impl Wal {
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
-        self.admit_v8_prepared_parallel_batch_inner(prepared, commit_ts, recorded_at, None)
+        self.admit_v8_prepared_parallel_batch_inner(prepared, commit_ts, recorded_at, None, None)
     }
 
     #[allow(dead_code)]
@@ -3383,7 +3423,24 @@ impl Wal {
         recorded_at: crate::pitr::RecordedAt,
         guard: Option<&mut v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
-        self.admit_v8_prepared_parallel_batch_inner(prepared, commit_ts, recorded_at, guard)
+        self.admit_v8_prepared_parallel_batch_inner(prepared, commit_ts, recorded_at, None, guard)
+    }
+
+    pub(crate) fn admit_v8_prepared_parallel_batch_with_guard_and_credit<'a>(
+        &'a self,
+        prepared: v8::leader::WalV8PreparedBatch<'a>,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+        async_credit: Option<&mut v8::parallel::WalV8AsyncResourceCredit>,
+        guard: Option<&mut v8::leader::WriteExecutionGuard<'_>>,
+    ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
+        self.admit_v8_prepared_parallel_batch_inner(
+            prepared,
+            commit_ts,
+            recorded_at,
+            async_credit,
+            guard,
+        )
     }
 
     fn admit_v8_prepared_parallel_batch_inner<'a>(
@@ -3391,6 +3448,7 @@ impl Wal {
         prepared: v8::leader::WalV8PreparedBatch<'a>,
         commit_ts: u64,
         recorded_at: crate::pitr::RecordedAt,
+        async_credit: Option<&mut v8::parallel::WalV8AsyncResourceCredit>,
         guard: Option<&mut v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
         ensure!(
@@ -3406,8 +3464,13 @@ impl Wal {
             .v8_parallel
             .as_ref()
             .context("v8 WAL has no Parallel writer")?;
-        let job_result =
-            writer.admit_prepared_batch_with_guard(prepared, commit_ts, recorded_at, guard);
+        let job_result = writer.admit_prepared_batch_with_guard_and_credit(
+            prepared,
+            commit_ts,
+            recorded_at,
+            async_credit,
+            guard,
+        );
         let job = match job_result {
             Ok(job) => job,
             Err(error) => {
@@ -3475,6 +3538,19 @@ impl Wal {
         self.v8_parallel
             .as_ref()
             .map(|writer| writer.remaining_inflight_tickets())
+    }
+
+    pub(crate) fn v8_parallel_reserved_credit_tickets(&self) -> Option<usize> {
+        self.v8_parallel
+            .as_ref()
+            .map(|writer| writer.reserved_credit_tickets())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v8_parallel_async_credit_waiters_len_for_test(&self) -> Option<usize> {
+        self.v8_parallel
+            .as_ref()
+            .map(|writer| writer.async_credit_waiters_len_for_test())
     }
 
     #[cfg(test)]

@@ -20,7 +20,7 @@ use sha2::Digest;
 
 mod async_close;
 pub use async_close::{AsyncCloseError, AsyncCloseErrorKind};
-mod native_write;
+pub(crate) mod native_write;
 mod write_gate;
 
 use write_gate::{ActiveMemtableGate, ActiveMemtableWriteGuard};
@@ -11134,6 +11134,9 @@ impl KvEngine {
             let state = inner.state.load();
             state.memtable.uses_v7_wal() && state.memtable.uses_parallel_wal()
         };
+        let native_v8_range = has_range
+            && inner.uses_native_async_writes()
+            && inner.state.load().memtable.uses_v8_wal();
         if inner.uses_native_async_writes() && !has_range {
             let runtime = tokio::runtime::Handle::try_current()
                 .context("native async writes require an active Tokio runtime")?;
@@ -11214,6 +11217,30 @@ impl KvEngine {
             // A moved engine has no public weak owner to retain. Continue on
             // the blocking path so dropping this handle cannot wait on its own
             // runtime thread.
+        }
+        if native_v8_range
+            && let Some(owner) = inner.weak_engine.get().and_then(std::sync::Weak::upgrade)
+        {
+            let runtime = tokio::runtime::Handle::try_current()
+                .context("native async writes require an active Tokio runtime")?;
+            let mut ranges = Vec::with_capacity(batch.len());
+            for record in batch {
+                if let WriteBatchRecord::DelRange(start, end) = record {
+                    ranges.push((
+                        Bytes::copy_from_slice(start.as_ref()),
+                        Bytes::copy_from_slice(end.as_ref()),
+                    ));
+                }
+            }
+            let borrowed: Vec<(&[u8], &[u8])> = ranges
+                .iter()
+                .map(|(start, end)| (start.as_ref(), end.as_ref()))
+                .collect();
+            inner.validate_range_batch_entries(&borrowed)?;
+            return runtime
+                .spawn(async move { owner.inner.write_ranges_native_v8(ranges, guard).await })
+                .await
+                .context("native async V8 range commit task failed")?;
         }
         let owned: Vec<WriteBatchRecord<Vec<u8>>> = batch
             .iter()
@@ -17527,6 +17554,7 @@ impl LsmStorageInner {
     }
 
     /// Write a batch through MVCC (used by transaction commit).
+    #[allow(dead_code)]
     pub(crate) fn mvcc_write_batch(
         &self,
         entries: &[(bytes::Bytes, bytes::Bytes, crate::mvcc::BatchEntryKind)],
@@ -17535,6 +17563,204 @@ impl LsmStorageInner {
 
         self.mvcc_write_batch_with_native_preparation(entries, &mut preparation, false, false)?
             .into_result()
+    }
+
+    pub(crate) fn mvcc_write_batch_single_attempt_with_v8_credit(
+        &self,
+        entries: &[(bytes::Bytes, bytes::Bytes, crate::mvcc::BatchEntryKind)],
+        snapshot_memtable: &Arc<crate::mem_table::MemTable>,
+        mut credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+    ) -> native_write::NativeV8BatchAttempt {
+        let Some(mvcc) = self.mvcc.as_ref() else {
+            return native_write::NativeV8BatchAttempt::FatalErr(anyhow::anyhow!(
+                "mvcc_write_batch requires MVCC"
+            ));
+        };
+        let Some(lease) = self.active_memtable_lock.try_read_lease() else {
+            drop(credit);
+            return native_write::NativeV8BatchAttempt::ExclusivePending;
+        };
+        let memtable = self.state.load().memtable.clone();
+        if credit.is_some() && !Arc::ptr_eq(&memtable, snapshot_memtable) {
+            drop(credit);
+            drop(lease);
+            return native_write::NativeV8BatchAttempt::RetryCredit;
+        }
+        if memtable.supports_v8_native_async_point_put() && credit.is_none() {
+            drop(lease);
+            return native_write::NativeV8BatchAttempt::RetryCredit;
+        }
+
+        let mut execution_guard = match memtable
+            .try_acquire_v8_execution_guard(crate::wal::v8::prepare::WalV8WriteClass::Batch)
+        {
+            Ok(None) => None,
+            Ok(Some(crate::wal::v8::leader::WalV8ExecutionGuardAcquisition::Acquired(guard))) => {
+                Some(guard)
+            }
+            Ok(Some(crate::wal::v8::leader::WalV8ExecutionGuardAcquisition::MustWait(waiter))) => {
+                drop(credit);
+                drop(lease);
+                if let Err(error) = waiter.wait() {
+                    return native_write::NativeV8BatchAttempt::FatalErr(error);
+                }
+                return native_write::NativeV8BatchAttempt::RetryCredit;
+            }
+            Err(error) => {
+                drop(credit);
+                drop(lease);
+                return native_write::NativeV8BatchAttempt::FatalErr(error);
+            }
+        };
+
+        let attempt_result = (|| -> Result<()> {
+            let (commit_ts, data, ticket) = mvcc.write_batch_wal_only_with_v8_guard_and_credit(
+                entries,
+                &memtable,
+                Self::use_owned_batch_publish(entries.len()),
+                credit.take(),
+                execution_guard.as_mut(),
+            )?;
+            Self::commit_wal_ticket_or_poison_with_guard(
+                &memtable,
+                ticket,
+                self.mvcc.as_deref(),
+                commit_ts,
+                execution_guard.as_ref(),
+            )?;
+            if let Some(mut guard) = execution_guard {
+                guard.mark_durable()?;
+            }
+            #[cfg(test)]
+            self.pause_native_write_blocking(native_write::NativeWriteStage::Durable, commit_ts);
+            if !data.is_empty() {
+                Self::publish_deferred_batch_or_poison(&memtable, data, mvcc, commit_ts)?;
+            }
+            if commit_ts > 0 {
+                mvcc.publish_commit_ts(commit_ts)?;
+            }
+            Ok(())
+        })();
+        drop(lease);
+
+        match attempt_result {
+            Ok(()) => match self.try_freeze_memtable() {
+                Ok(()) => native_write::NativeV8BatchAttempt::Complete,
+                Err(error) => native_write::NativeV8BatchAttempt::CompleteWithFollowUpError(error),
+            },
+            Err(error) => {
+                if crate::wal::Wal::is_retryable_full_error(&error)
+                    || crate::wal::Wal::is_v7_capacity_retry_error(&error)
+                    || crate::wal::Wal::v7_source_spool_wait_generation(&error).is_some()
+                {
+                    native_write::NativeV8BatchAttempt::CapacityRetry(error, memtable)
+                } else {
+                    native_write::NativeV8BatchAttempt::FatalErr(error)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn mvcc_write_range_batch_single_attempt_with_v8_credit(
+        &self,
+        ranges: &[(Bytes, Bytes)],
+        snapshot_memtable: &Arc<crate::mem_table::MemTable>,
+        mut credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+    ) -> native_write::NativeV8BatchAttempt {
+        let Some(mvcc) = self.mvcc.as_ref() else {
+            return native_write::NativeV8BatchAttempt::FatalErr(anyhow::anyhow!(
+                "mvcc range write requires MVCC"
+            ));
+        };
+        let Some(lease) = self.active_memtable_lock.try_read_lease() else {
+            drop(credit);
+            return native_write::NativeV8BatchAttempt::ExclusivePending;
+        };
+        let memtable = self.state.load().memtable.clone();
+        if credit.is_some() && !Arc::ptr_eq(&memtable, snapshot_memtable) {
+            drop(credit);
+            drop(lease);
+            return native_write::NativeV8BatchAttempt::RetryCredit;
+        }
+        if memtable.supports_v8_native_async_point_put() && credit.is_none() {
+            drop(lease);
+            return native_write::NativeV8BatchAttempt::RetryCredit;
+        }
+
+        let mut execution_guard = match memtable
+            .try_acquire_v8_execution_guard(crate::wal::v8::prepare::WalV8WriteClass::Batch)
+        {
+            Ok(None) => None,
+            Ok(Some(crate::wal::v8::leader::WalV8ExecutionGuardAcquisition::Acquired(guard))) => {
+                Some(guard)
+            }
+            Ok(Some(crate::wal::v8::leader::WalV8ExecutionGuardAcquisition::MustWait(waiter))) => {
+                drop(credit);
+                drop(lease);
+                if let Err(error) = waiter.wait() {
+                    return native_write::NativeV8BatchAttempt::FatalErr(error);
+                }
+                return native_write::NativeV8BatchAttempt::RetryCredit;
+            }
+            Err(error) => {
+                drop(credit);
+                drop(lease);
+                return native_write::NativeV8BatchAttempt::FatalErr(error);
+            }
+        };
+
+        let attempt_result = (|| -> Result<()> {
+            let borrowed: Vec<(&[u8], &[u8])> = ranges
+                .iter()
+                .map(|(start, end)| (start.as_ref(), end.as_ref()))
+                .collect();
+            let (commit_ts, ticket) = mvcc.write_range_batch_wal_only_with_v8_guard_and_credit(
+                &borrowed,
+                &memtable,
+                credit.take(),
+                execution_guard.as_mut(),
+            )?;
+            Self::commit_wal_ticket_or_poison_with_guard(
+                &memtable,
+                ticket,
+                self.mvcc.as_deref(),
+                commit_ts,
+                execution_guard.as_ref(),
+            )?;
+            if let Some(mut guard) = execution_guard {
+                guard.mark_durable()?;
+            }
+            #[cfg(test)]
+            self.pause_native_write_blocking(native_write::NativeWriteStage::Durable, commit_ts);
+            if commit_ts > 0 {
+                Self::publish_range_tombstones_or_poison(
+                    &memtable,
+                    borrowed.into_iter(),
+                    commit_ts,
+                    mvcc,
+                )?;
+                mvcc.publish_commit_ts(commit_ts)?;
+            }
+            Ok(())
+        })();
+        drop(lease);
+
+        match attempt_result {
+            Ok(()) => match self.try_freeze_memtable() {
+                Ok(()) => native_write::NativeV8BatchAttempt::Complete,
+                Err(error) => native_write::NativeV8BatchAttempt::CompleteWithFollowUpError(error),
+            },
+            Err(error) => {
+                if crate::wal::Wal::is_retryable_full_error(&error)
+                    || crate::wal::Wal::is_v7_capacity_retry_error(&error)
+                    || crate::wal::Wal::v7_source_spool_wait_generation(&error).is_some()
+                {
+                    native_write::NativeV8BatchAttempt::CapacityRetry(error, memtable)
+                } else {
+                    native_write::NativeV8BatchAttempt::FatalErr(error)
+                }
+            }
+        }
     }
 
     /// Async v7 transactions acquire this permit before worker dispatch. Keep
