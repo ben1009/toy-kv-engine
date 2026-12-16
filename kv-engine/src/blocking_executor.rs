@@ -727,4 +727,41 @@ mod tests {
             assert_eq!(executor.wal_io.available_permits(), 1);
         }
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wal_io_worker_drop_detaches_without_blocking_during_active_io() {
+        let executor = BlockingExecutor::new(1);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+
+        let task = tokio::spawn(async move {
+            let _ = executor
+                .run_wal_io(move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                    let _ = finished_tx.send(());
+                })
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("wal-slow-io job did not start within timeout")
+            .unwrap();
+
+        let drop_started = std::time::Instant::now();
+        task.abort();
+        let _ = task.await;
+        assert!(
+            drop_started.elapsed() < Duration::from_millis(100),
+            "dropping WalIoWorker during active I/O must detach without blocking"
+        );
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+            .await
+            .expect("detached wal-slow-io job must complete after release")
+            .unwrap();
+    }
 }

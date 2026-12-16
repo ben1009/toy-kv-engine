@@ -4842,4 +4842,95 @@ mod tests {
         assert_eq!(reopened.get(b"extent-err-k").unwrap(), None);
         reopened.close_async().await.unwrap();
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v8_native_direct_tokio_point_drop_during_active_io_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+        assert!(engine.v8_native_direct_tokio_point());
+        engine
+            .put_async(b"active-io-seed-k", b"active-io-seed-v")
+            .await
+            .unwrap();
+
+        let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
+        let memtable = engine.inner.state.load().memtable.clone();
+        let bytes = crate::wal::v8::prepare::PreparedWalV8Batch::<()>::point_put_reserved_bytes(
+            b"active-io-k".len(),
+            b"active-io-v".len(),
+        )
+        .unwrap();
+        let credit = memtable
+            .acquire_v8_async_resource_credit(bytes)
+            .unwrap()
+            .await
+            .unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        *mvcc.v8_direct_tokio_pending_extent_hook.lock() = Some(Box::new(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            let _ = finished_tx.send(());
+            Ok(())
+        }));
+
+        let writer_engine = Arc::clone(&engine);
+        let writer_mvcc = Arc::clone(&mvcc);
+        let writer_memtable = Arc::clone(&memtable);
+        let writer = tokio::spawn(async move {
+            writer_mvcc
+                .write_v8_point_direct_tokio(
+                    &writer_engine.inner,
+                    &writer_memtable,
+                    (b"active-io-k", b"active-io-v"),
+                    credit,
+                    || {},
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("pending extent hook was not invoked within timeout")
+            .unwrap();
+
+        // Abort the admitted writer while the worker is still blocked in active I/O,
+        // then drop the engine without waiting for `release_tx` to verify `Drop` detaches.
+        writer.abort();
+        assert!(matches!(writer.await, Err(e) if e.is_cancelled()));
+
+        let close_started = std::time::Instant::now();
+        let _ = tokio::time::timeout(Duration::from_secs(5), engine.close_async())
+            .await
+            .expect("close_async must not hang when active I/O is cancelled");
+        drop(engine);
+        assert!(
+            close_started.elapsed() < Duration::from_secs(2),
+            "engine close + drop must not hang on active slow WAL I/O"
+        );
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+            .await
+            .expect("active WAL I/O job must finish cleanly after release")
+            .unwrap();
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db_path, options(), WalIoMode::Parallel).unwrap();
+        assert_eq!(
+            reopened.get(b"active-io-seed-k").unwrap(),
+            Some(Bytes::from_static(b"active-io-seed-v"))
+        );
+        assert_eq!(reopened.get(b"active-io-k").unwrap(), None);
+        reopened.close_async().await.unwrap();
+    }
 }
