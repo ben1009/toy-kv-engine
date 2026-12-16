@@ -1,0 +1,13 @@
+kind,tokio_threads,arm,tps_bench_s,tps_elapsed_s,cpu_us_per_op,cpu_cores_bench,cpu_cores_elapsed,p99_ms,p999_ms,nvme_bw_bench_mib_s,nvme_bw_elapsed_mib_s,nvme_qd_bench,tps_delta_pct,cpu_delta_pct,p99_delta_pct,p999_delta_pct,qd_delta_pct,wins_of_3
+cell_median,4,armB_default,133042.0,114696.2,62.66,8.34,7.15,1.935,2.74,1108.7,957.1,4.47,,,,,,
+cell_median,4,armC_async_adm,85184.9,77170.3,37.17,3.2,2.91,3.485,6.338,712.0,645.8,3.84,,,,,,
+paired_delta_C_vs_B,4,C_vs_B,,,,,,,,,,,-34.41,-40.45,75.48,59.46,-15.56,0
+cell_median,8,armB_default,130939.3,111093.5,76.55,9.87,8.46,2.104,3.328,1091.3,925.9,4.46,,,,,,
+cell_median,8,armC_async_adm,95442.7,83813.5,45.93,4.34,3.77,3.046,4.54,797.6,700.5,4.65,,,,,,
+paired_delta_C_vs_B,8,C_vs_B,,,,,,,,,,,-27.11,-39.21,47.35,54.38,3.19,0
+cell_median,12,armB_default,128215.1,110174.7,78.74,10.1,8.68,2.122,3.529,1070.1,919.6,4.57,,,,,,
+cell_median,12,armC_async_adm,89914.3,80850.6,54.53,4.9,4.41,3.352,4.154,755.4,679.3,4.34,,,,,,
+paired_delta_C_vs_B,12,C_vs_B,,,,,,,,,,,-30.19,-31.05,58.7,17.72,-2.84,0
+cell_median,16,armB_default,128710.7,110883.3,79.65,10.26,8.83,2.035,2.528,1072.2,924.0,4.21,,,,,,
+cell_median,16,armC_async_adm,87258.0,78152.7,58.9,5.16,4.6,3.297,4.928,734.8,658.3,4.19,,,,,,
+paired_delta_C_vs_B,16,C_vs_B,,,,,,,,,,,-32.09,-25.72,61.99,94.94,-1.79,0
