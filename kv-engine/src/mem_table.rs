@@ -213,6 +213,12 @@ pub struct WriteProfile {
     pub native_preparation_wait_ns: AtomicU64,
     /// Count of native preparation permit waits recorded.
     pub native_preparation_wait_count: AtomicU64,
+    pub native_point_completed: AtomicU64,
+    pub native_point_dispatches: AtomicU64,
+    pub native_point_rotation_retries: AtomicU64,
+    pub native_point_sequencer_ns: AtomicU64,
+    pub native_point_queued: AtomicU64,
+    pub native_point_preparations: AtomicU64,
     pub wal_v8_point_buf_prealloc_hit_count: AtomicU64,
     pub wal_v8_point_buf_prealloc_permit_exhausted_count: AtomicU64,
     pub wal_v8_point_buf_prealloc_ineligible_count: AtomicU64,
@@ -1785,6 +1791,12 @@ impl WriteProfile {
         self.wal_data_submit_dropped.store(0, o);
         self.batch_build_ns.store(0, o);
         self.native_preparation_wait_ns.store(0, o);
+        self.native_point_completed.store(0, o);
+        self.native_point_dispatches.store(0, o);
+        self.native_point_rotation_retries.store(0, o);
+        self.native_point_sequencer_ns.store(0, o);
+        self.native_point_queued.store(0, o);
+        self.native_point_preparations.store(0, o);
         self.native_preparation_wait_count.store(0, o);
         self.wal_v8_point_buf_prealloc_hit_count.store(0, o);
         self.wal_v8_point_buf_prealloc_permit_exhausted_count
@@ -1989,6 +2001,12 @@ impl WriteProfile {
         WriteProfileSnapshot {
             batch_build_ns: self.batch_build_ns.load(o),
             native_preparation_wait_ns: self.native_preparation_wait_ns.load(o),
+            native_point_completed: self.native_point_completed.load(o),
+            native_point_dispatches: self.native_point_dispatches.load(o),
+            native_point_rotation_retries: self.native_point_rotation_retries.load(o),
+            native_point_sequencer_ns: self.native_point_sequencer_ns.load(o),
+            native_point_queued: self.native_point_queued.load(o),
+            native_point_preparations: self.native_point_preparations.load(o),
             native_preparation_wait_count: self.native_preparation_wait_count.load(o),
             wal_v8_point_buf_prealloc_hit_count: self.wal_v8_point_buf_prealloc_hit_count.load(o),
             wal_v8_point_buf_prealloc_permit_exhausted_count: self
@@ -3689,6 +3707,12 @@ pub struct WriteProfileSnapshot {
     pub batch_build_ns: u64,
     pub native_preparation_wait_ns: u64,
     pub native_preparation_wait_count: u64,
+    pub native_point_completed: u64,
+    pub native_point_dispatches: u64,
+    pub native_point_rotation_retries: u64,
+    pub native_point_sequencer_ns: u64,
+    pub native_point_queued: u64,
+    pub native_point_preparations: u64,
     pub wal_v8_point_buf_prealloc_hit_count: u64,
     pub wal_v8_point_buf_prealloc_permit_exhausted_count: u64,
     pub wal_v8_point_buf_prealloc_ineligible_count: u64,
@@ -3827,6 +3851,24 @@ impl WriteProfileSnapshot {
     pub fn saturating_sub(self, before: Self) -> Self {
         Self {
             batch_build_ns: self.batch_build_ns.saturating_sub(before.batch_build_ns),
+            native_point_completed: self
+                .native_point_completed
+                .saturating_sub(before.native_point_completed),
+            native_point_dispatches: self
+                .native_point_dispatches
+                .saturating_sub(before.native_point_dispatches),
+            native_point_rotation_retries: self
+                .native_point_rotation_retries
+                .saturating_sub(before.native_point_rotation_retries),
+            native_point_sequencer_ns: self
+                .native_point_sequencer_ns
+                .saturating_sub(before.native_point_sequencer_ns),
+            native_point_queued: self
+                .native_point_queued
+                .saturating_sub(before.native_point_queued),
+            native_point_preparations: self
+                .native_point_preparations
+                .saturating_sub(before.native_point_preparations),
             native_preparation_wait_ns: self
                 .native_preparation_wait_ns
                 .saturating_sub(before.native_preparation_wait_ns),
@@ -6453,7 +6495,7 @@ impl MemTable {
             .and_then(|wal| wal.acquire_v8_async_resource_credit(reserved_bytes))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "async-admission"))]
     pub(crate) fn v8_worker_durability_enabled(&self) -> bool {
         self.wal
             .as_ref()

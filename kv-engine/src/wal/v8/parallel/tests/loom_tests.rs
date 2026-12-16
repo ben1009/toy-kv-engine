@@ -144,10 +144,9 @@ fn window(tickets: usize, bytes: u64) -> WalV8ParallelCoordinator {
         .unwrap()
 }
 
-// A busy native point attempt returns its credit and must join behind an
-// existing waiter on retry. Cancellation can race that second registration.
+// A notified head can cancel while a new credit request registers.
 #[test]
-fn retry_after_busy_sequencer() {
+fn register_during_notified_head_cancellation() {
     model(|| {
         let c = window(1, 8);
         let held = c.acquire_resource_credit_blocking(8).unwrap();

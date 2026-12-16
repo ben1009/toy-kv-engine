@@ -8,7 +8,6 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use anyhow::Context;
 use bytes::Bytes;
 
 use crossbeam_skiplist::SkipMap;
@@ -1818,26 +1817,16 @@ impl LsmMvccInner {
 
     fn admit_v8_point_put<'mvcc, 'mem>(
         &'mvcc self,
-        nonblocking: bool,
         prepared: PreparedV8PointPut<'mem>,
         memtable: &'mem MemTable,
         guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
         #[cfg(feature = "bench")] cpu_attribution: &mut Option<
             crate::mem_table::WalCpuAttributionSample<'_>,
         >,
-    ) -> Result<Option<AdmittedV8PointPut<'mvcc, 'mem>>, anyhow::Error> {
+    ) -> Result<AdmittedV8PointPut<'mvcc, 'mem>, anyhow::Error> {
         #[cfg(feature = "bench")]
         let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
-        // Only successful acquisition enters the ordered timestamp/ticket section.
-        // A busy native attempt drops the entire prepared scratch before retry.
-        let write_lock_guard = if nonblocking {
-            let Some(guard) = self.write_lock.try_lock() else {
-                return Ok(None);
-            };
-            guard
-        } else {
-            self.write_lock.lock()
-        };
+        let write_lock_guard = self.write_lock.lock();
         #[cfg(feature = "bench")]
         if let Some(sample) = cpu_attribution.as_mut() {
             let (wall_ns, cpu_ns) = phase_timer.finish();
@@ -1852,7 +1841,7 @@ impl LsmMvccInner {
             cpu_attribution,
         );
         drop(write_lock_guard);
-        result.map(Some)
+        result
     }
 
     fn admit_v8_point_put_locked<'mvcc, 'mem>(
@@ -2090,8 +2079,7 @@ impl LsmMvccInner {
             guard,
             None,
             on_admitted,
-        )?
-        .context("blocking V8 admission unexpectedly returned busy")
+        )
     }
 
     fn acquire_v8_credit_before_prepare(
@@ -2112,8 +2100,6 @@ impl LsmMvccInner {
         memtable.acquire_v8_resource_credit_blocking(reserved_bytes)
     }
 
-    /// Native callers supply a credit and receive None on sequencer contention.
-    /// Synchronous callers acquire credit here and wait for the sequencer.
     pub(crate) fn write_v8_parallel_wal_only_staged_with_credit(
         &self,
         user_key: &[u8],
@@ -2122,7 +2108,7 @@ impl LsmMvccInner {
         guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
         async_credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
         on_admitted: impl FnOnce(u64),
-    ) -> Result<Option<WalPublish>, anyhow::Error> {
+    ) -> Result<WalPublish, anyhow::Error> {
         #[cfg(feature = "bench")]
         let profile = memtable.write_profile();
         #[cfg(feature = "bench")]
@@ -2144,7 +2130,6 @@ impl LsmMvccInner {
             #[cfg(feature = "bench")]
             &mut cpu_attribution,
         )?;
-        let nonblocking = async_credit.is_some();
         let async_credit = match async_credit {
             Some(credit) => Some(credit),
             None => {
@@ -2157,17 +2142,13 @@ impl LsmMvccInner {
         };
         prepared.point_scratch = prepared.point_scratch.with_async_credit(async_credit);
         memtable.prepare_v8_point_admission_resources(&mut prepared.point_scratch)?;
-        let Some(admitted) = self.admit_v8_point_put(
-            nonblocking,
+        let admitted = self.admit_v8_point_put(
             prepared,
             memtable,
             guard,
             #[cfg(feature = "bench")]
             &mut cpu_attribution,
-        )?
-        else {
-            return Ok(None);
-        };
+        )?;
         on_admitted(admitted.commit_ts);
 
         self.finish_v8_point_put_submission(
@@ -2177,7 +2158,94 @@ impl LsmMvccInner {
             #[cfg(feature = "bench")]
             &mut cpu_attribution,
         )
-        .map(Some)
+    }
+
+    /// The future owns the batch. Its prepared stream borrows the batch across
+    /// the queue wait, never across a blocking executor boundary. Only a changed
+    /// memtable invalidates the scratch. There is no suspension after admission.
+    #[cfg(feature = "async-admission")]
+    pub(crate) async fn write_v8_point_ordered(
+        &self,
+        storage: &LsmStorageInner,
+        memtable: &Arc<MemTable>,
+        input: (&[u8], &[u8]),
+        credit: crate::wal::v8::parallel::WalV8AsyncResourceCredit,
+        on_admitted: impl FnOnce(),
+    ) -> anyhow::Result<Option<(WalPublish, crate::lsm_storage::write_gate::MemtableLease)>> {
+        let (key, value) = input;
+        let lease = storage.active_memtable_lock.read_async().await;
+        if !Arc::ptr_eq(memtable, &storage.state.load().memtable) {
+            return Ok(None);
+        }
+        let (prefixed, batch) = Self::build_v8_point_batch(key, value);
+        #[cfg(feature = "bench")]
+        storage
+            .write_profile
+            .native_point_preparations
+            .fetch_add(1, Ordering::Relaxed);
+        let mut prepared = self.prepare_v8_point_put(
+            &batch,
+            prefixed,
+            memtable,
+            #[cfg(feature = "bench")]
+            &mut None,
+        )?;
+        prepared.point_scratch = prepared.point_scratch.with_async_credit(Some(credit));
+        memtable.prepare_v8_point_admission_resources(&mut prepared.point_scratch)?;
+        #[cfg(feature = "bench")]
+        let started = std::time::Instant::now();
+        let (owner, lease) = if let Some(owner) = self.write_lock.try_lock() {
+            (owner, lease)
+        } else {
+            let parked = storage
+                .active_memtable_lock
+                .park_point(&lease, prepared.point_scratch.park_resources());
+            drop(lease);
+            #[cfg(feature = "bench")]
+            storage
+                .write_profile
+                .native_point_queued
+                .fetch_add(1, Ordering::Relaxed);
+            loop {
+                let owner = self.write_lock.lock_async().await;
+                if let Some(lease) = storage.active_memtable_lock.try_read_lease() {
+                    if !Arc::ptr_eq(memtable, &storage.state.load().memtable) {
+                        return Ok(None);
+                    }
+                    let Some(resources) = parked.resume(&lease) else {
+                        return Ok(None);
+                    };
+                    prepared.point_scratch.restore_resources(resources);
+                    break (owner, lease);
+                }
+                drop(owner);
+                // Maintenance owns the gate. Wait for its release without
+                // keeping the sequencer or a lease, then rejoin the FIFO.
+                drop(storage.active_memtable_lock.read_async().await);
+            }
+        };
+        #[cfg(feature = "bench")]
+        storage
+            .write_profile
+            .native_point_sequencer_ns
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let admitted = self.admit_v8_point_put_locked(
+            prepared,
+            memtable,
+            None,
+            #[cfg(feature = "bench")]
+            &mut None,
+        )?;
+        drop(owner);
+        on_admitted();
+        let published = self.finish_v8_point_put_submission(
+            key,
+            admitted,
+            memtable,
+            #[cfg(feature = "bench")]
+            &mut None,
+        )?;
+        Ok(Some((published, lease)))
     }
 
     fn write_v8_parallel_wal_only(

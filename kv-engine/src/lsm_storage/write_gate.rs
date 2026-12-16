@@ -15,6 +15,8 @@ pub(crate) struct ActiveMemtableGate {
     lock: RwLock<()>,
     leases: Arc<ReadLeases>,
     available: Notify,
+    #[cfg(feature = "async-admission")]
+    parked: Mutex<ParkedPoints>,
 }
 
 #[derive(Default)]
@@ -32,7 +34,73 @@ pub(crate) struct ActiveMemtableWriteGuard<'a> {
     gate: &'a ActiveMemtableGate,
 }
 
+// An unadmitted batch reservation pins the source image. Park it under
+// the same fence as the active memtable so sealing can revoke it without
+// waiting for the queued task to be scheduled.
+#[cfg(feature = "async-admission")]
+use crate::wal::v8::leader::WalV8AdmissionResources;
+
+#[cfg(feature = "async-admission")]
+#[derive(Default)]
+struct ParkedPoints {
+    next: u64,
+    entries: std::collections::BTreeMap<u64, WalV8AdmissionResources>,
+}
+
+#[cfg(feature = "async-admission")]
+pub(crate) struct ParkedPoint<'a> {
+    gate: &'a ActiveMemtableGate,
+    id: Option<u64>,
+}
+
+#[cfg(feature = "async-admission")]
+impl ParkedPoint<'_> {
+    pub(crate) fn resume(mut self, lease: &MemtableLease) -> Option<WalV8AdmissionResources> {
+        debug_assert!(Arc::ptr_eq(&self.gate.leases, &lease.leases));
+        self.gate.parked.lock().entries.remove(&self.id.take()?)
+    }
+}
+
+#[cfg(feature = "async-admission")]
+impl Drop for ParkedPoint<'_> {
+    fn drop(&mut self) {
+        // Finish releasing the source charge before a concurrent seal can
+        // observe an empty registry.
+        if let Some(id) = self.id {
+            let mut parked = self.gate.parked.lock();
+            drop(parked.entries.remove(&id));
+        }
+    }
+}
+
+#[cfg(feature = "async-admission")]
+impl ActiveMemtableWriteGuard<'_> {
+    pub(crate) fn revoke_parked_points(&self) {
+        self.gate.parked.lock().entries.clear();
+    }
+}
+
 impl ActiveMemtableGate {
+    #[cfg(feature = "async-admission")]
+    pub(crate) fn park_point(
+        &self,
+        lease: &MemtableLease,
+        resources: WalV8AdmissionResources,
+    ) -> ParkedPoint<'_> {
+        debug_assert!(Arc::ptr_eq(&self.leases, &lease.leases));
+        let mut parked = self.parked.lock();
+        let id = parked.next;
+        parked.next = parked
+            .next
+            .checked_add(1)
+            .expect("parked point id exhausted");
+        parked.entries.insert(id, resources);
+        ParkedPoint {
+            gate: self,
+            id: Some(id),
+        }
+    }
+
     pub(crate) fn read(&self) -> RwLockReadGuard<'_, ()> {
         self.lock.read()
     }

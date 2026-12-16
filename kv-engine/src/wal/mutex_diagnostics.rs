@@ -22,6 +22,10 @@ pub(crate) enum MutexLockKind {
     ExtentState,
     ExtentPreparation,
     MvccPublication,
+    #[cfg_attr(
+        all(feature = "async-admission", not(feature = "bench")),
+        allow(dead_code)
+    )]
     MvccSequencer,
     V8CoordinatorStateAdmission,
     V8FrontierAllocatorAdmission,
@@ -460,7 +464,12 @@ fn summarize_u64(values: &mut [u64]) -> (f64, Option<u64>, Option<u64>, Option<u
     )
 }
 
+#[cfg(feature = "async-admission")]
+mod admission;
+
 pub(crate) struct SequencerLock {
+    #[cfg(feature = "async-admission")]
+    gate: admission::Gate,
     #[cfg(feature = "bench")]
     trace_active: AtomicBool,
     #[cfg(feature = "bench")]
@@ -468,12 +477,20 @@ pub(crate) struct SequencerLock {
     #[cfg(feature = "bench")]
     mutex: Mutex<SequencerHandoffRecorder>,
     #[cfg(not(feature = "bench"))]
+    #[cfg(not(feature = "async-admission"))]
     mutex: Mutex<()>,
 }
 
 impl SequencerLock {
+    #[cfg(all(test, feature = "async-admission", target_os = "linux"))]
+    pub(crate) fn queued_for_test(&self) -> usize {
+        self.gate.queued()
+    }
+
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(feature = "async-admission")]
+            gate: admission::Gate::default(),
             #[cfg(feature = "bench")]
             trace_active: AtomicBool::new(false),
             #[cfg(feature = "bench")]
@@ -481,6 +498,7 @@ impl SequencerLock {
             #[cfg(feature = "bench")]
             mutex: Mutex::new(SequencerHandoffRecorder::default()),
             #[cfg(not(feature = "bench"))]
+            #[cfg(not(feature = "async-admission"))]
             mutex: Mutex::new(()),
         }
     }
@@ -658,11 +676,31 @@ impl SequencerLock {
 
     #[inline]
     pub(crate) fn lock(&self) -> SequencerLockGuard<'_> {
+        #[cfg(feature = "async-admission")]
+        let permit = self.gate.blocking();
+        self.enter(
+            #[cfg(feature = "async-admission")]
+            permit,
+        )
+    }
+
+    #[cfg(feature = "async-admission")]
+    pub(crate) async fn lock_async(&self) -> SequencerLockGuard<'_> {
+        self.enter(self.gate.enter().await)
+    }
+
+    #[inline]
+    fn enter<'a>(
+        &'a self,
+        #[cfg(feature = "async-admission")] permit: admission::Permit<'a>,
+    ) -> SequencerLockGuard<'a> {
         #[cfg(feature = "bench")]
         {
             if !self.trace_active.load(Ordering::Relaxed) {
                 let (timer, guard) = lock(&self.mutex, MutexLockKind::MvccSequencer);
                 return SequencerLockGuard {
+                    #[cfg(feature = "async-admission")]
+                    _permit: permit,
                     guard: Some(guard),
                     handoff: None,
                     lock: self,
@@ -676,6 +714,8 @@ impl SequencerLock {
             let waiters_on_acquire = self.pending_waiters.load(Ordering::Relaxed);
             let owner_cpu = current_cpu();
             SequencerLockGuard {
+                #[cfg(feature = "async-admission")]
+                _permit: permit,
                 guard: Some(guard),
                 handoff: Some(ActiveSequencerHandoff {
                     acquire_instant,
@@ -686,7 +726,14 @@ impl SequencerLock {
                 _timer: timer,
             }
         }
-        #[cfg(not(feature = "bench"))]
+        #[cfg(all(not(feature = "bench"), feature = "async-admission"))]
+        {
+            SequencerLockGuard {
+                _permit: permit,
+                _timer: MutexLockTimer::inactive(),
+            }
+        }
+        #[cfg(not(any(feature = "bench", feature = "async-admission")))]
         {
             let (timer, guard) = lock(&self.mutex, MutexLockKind::MvccSequencer);
             SequencerLockGuard {
@@ -698,11 +745,15 @@ impl SequencerLock {
 
     #[inline]
     pub(crate) fn try_lock(&self) -> Option<SequencerLockGuard<'_>> {
+        #[cfg(feature = "async-admission")]
+        let permit = self.gate.try_enter()?;
         #[cfg(feature = "bench")]
         {
             let guard = self.mutex.try_lock()?;
             if !self.trace_active.load(Ordering::Relaxed) {
                 return Some(SequencerLockGuard {
+                    #[cfg(feature = "async-admission")]
+                    _permit: permit,
                     guard: Some(guard),
                     handoff: None,
                     lock: self,
@@ -713,6 +764,8 @@ impl SequencerLock {
             let waiters_on_acquire = self.pending_waiters.load(Ordering::Relaxed);
             let owner_cpu = current_cpu();
             Some(SequencerLockGuard {
+                #[cfg(feature = "async-admission")]
+                _permit: permit,
                 guard: Some(guard),
                 handoff: Some(ActiveSequencerHandoff {
                     acquire_instant,
@@ -723,7 +776,11 @@ impl SequencerLock {
                 _timer: MutexLockTimer::inactive(),
             })
         }
-        #[cfg(not(feature = "bench"))]
+        #[cfg(all(not(feature = "bench"), feature = "async-admission"))]
+        {
+            Some(self.enter(permit))
+        }
+        #[cfg(not(any(feature = "bench", feature = "async-admission")))]
         {
             let guard = self.mutex.try_lock()?;
             Some(SequencerLockGuard {
@@ -749,8 +806,12 @@ pub(crate) struct SequencerLockGuard<'a> {
     #[cfg(feature = "bench")]
     lock: &'a SequencerLock,
     #[cfg(not(feature = "bench"))]
+    #[cfg(not(feature = "async-admission"))]
     _guard: MutexGuard<'a, ()>,
     _timer: MutexLockTimer,
+    // Drop after the diagnostic mutex.
+    #[cfg(feature = "async-admission")]
+    _permit: admission::Permit<'a>,
 }
 
 #[cfg(feature = "bench")]

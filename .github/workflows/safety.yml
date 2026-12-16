@@ -132,15 +132,19 @@ jobs:
           submodules: true
       - name: Install Rust from rust-toolchain
         uses: ./.github/actions/setup-rust
-      - name: Model V8 credit interleavings
+      - name: Model sequencer and V8 credit interleavings
         shell: bash
         env:
           RUSTFLAGS: "--cfg loom"
           LOOM_MAX_PREEMPTIONS: "2"
         run: |
-          cargo test --lib -p kv-engine loom_tests -- --format pretty | tee "$RUNNER_TEMP/loom.log"
+          cargo test --lib -p kv-engine --features async-admission loom_tests -- --format pretty | tee "$RUNNER_TEMP/loom.log"
           for model in packed_limits release_during_registration cancel_head_during_release \
-            terminal_races_reservation_and_registration retry_after_busy_sequencer
+            terminal_races_reservation_and_registration register_during_notified_head_cancellation
           do
             grep -Fx "test wal::v8::parallel::tests::loom_tests::$model ... ok" "$RUNNER_TEMP/loom.log"
+          done
+          for model in registration_races_unlock no_lost_wakeup cancellation_hands_off_fifo mixed_sync_async_handoff
+          do
+            grep -Fx "test wal::mutex_diagnostics::admission::loom_tests::$model ... ok" "$RUNNER_TEMP/loom.log"
           done

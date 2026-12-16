@@ -2875,7 +2875,7 @@ impl Wal {
             .map(Some)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "async-admission"))]
     pub(crate) fn v8_worker_durability_enabled(&self) -> bool {
         self.v8_parallel
             .as_ref()

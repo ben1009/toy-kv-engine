@@ -1584,6 +1584,8 @@ struct MeasurementResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     process_cpu_system_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    process_cpu_us_per_put: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     voluntary_ctx_switches: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     involuntary_ctx_switches: Option<u64>,
@@ -1778,6 +1780,20 @@ struct WalPipelineRecord {
     native_preparation_wait_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     native_preparation_wait_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_point_completed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_point_preparations_per_put: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_point_dispatches: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_point_rotation_retries: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_point_sequencer_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_point_queued: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_point_preparations: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     async_point_blocking_batch_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3829,6 +3845,17 @@ fn wal_pipeline_record(
         wal_io_stable,
         native_preparation_wait_ns: Some(profile.native_preparation_wait_ns),
         native_preparation_wait_count: Some(profile.native_preparation_wait_count),
+        native_point_completed: Some(profile.native_point_completed),
+        native_point_preparations_per_put: if profile.native_point_completed == 0 {
+            None
+        } else {
+            Some(profile.native_point_preparations as f64 / profile.native_point_completed as f64)
+        },
+        native_point_dispatches: Some(profile.native_point_dispatches),
+        native_point_rotation_retries: Some(profile.native_point_rotation_retries),
+        native_point_sequencer_ns: Some(profile.native_point_sequencer_ns),
+        native_point_queued: Some(profile.native_point_queued),
+        native_point_preparations: Some(profile.native_point_preparations),
         async_point_blocking_batch_count: Some(profile.async_point_blocking_batch_count),
         async_point_blocking_point_count: Some(profile.async_point_blocking_point_count),
         async_point_native_count: Some(profile.async_point_native_count),
@@ -12170,9 +12197,18 @@ fn make_measurement(
     measurement: impl Into<String>,
     options: &LsmStorageOptions,
     params: MeasurementParams,
-    result: MeasurementResult,
+    mut result: MeasurementResult,
     counters: MeasurementCounters,
 ) -> BenchMeasurement {
+    if let (Some(user), Some(system), Some(puts)) = (
+        result.process_cpu_user_ms,
+        result.process_cpu_system_ms,
+        result.ops,
+    ) && puts > 0
+        && params.wal_format_version.is_some()
+    {
+        result.process_cpu_us_per_put = Some((user + system) * 1000.0 / puts as f64);
+    }
     let measurement = measurement.into();
     let record = MeasurementRecord {
         schema: schema_for_suite(cfg.suite),

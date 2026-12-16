@@ -21,7 +21,7 @@ use sha2::Digest;
 mod async_close;
 pub use async_close::{AsyncCloseError, AsyncCloseErrorKind};
 pub(crate) mod native_write;
-mod write_gate;
+pub(crate) mod write_gate;
 
 use write_gate::{ActiveMemtableGate, ActiveMemtableWriteGuard};
 
@@ -7396,6 +7396,8 @@ impl KvEngine {
             Arc::ptr_eq(&self.inner.state.load().memtable, &active),
             "v8 sealing source changed before sealing"
         );
+        #[cfg(feature = "async-admission")]
+        active_memtable_guard.revoke_parked_points();
         let mut prepared = self
             .inner
             .prepare_v8_pitr_seal_for_active_wal(&state_lock, &active_memtable_guard)?;

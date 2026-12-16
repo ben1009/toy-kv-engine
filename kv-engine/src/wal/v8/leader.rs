@@ -187,6 +187,18 @@ impl<'a> WalV8PointAdmissionScratch<'a> {
         self.async_credit.is_some()
     }
 
+    #[cfg(feature = "async-admission")]
+    pub(crate) fn park_resources(&mut self) -> WalV8AdmissionResources {
+        self.prepared_resources
+            .take()
+            .expect("prepared native point")
+    }
+
+    #[cfg(feature = "async-admission")]
+    pub(crate) fn restore_resources(&mut self, resources: WalV8AdmissionResources) {
+        self.prepared_resources = Some(resources);
+    }
+
     pub(crate) fn has_prepared_resources(&self) -> bool {
         self.prepared_resources.is_some()
     }
