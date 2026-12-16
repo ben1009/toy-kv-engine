@@ -4348,25 +4348,31 @@ impl WalV8ExtentPreallocator {
         state: &mut WalV8ExtentPreallocationState,
         start: u64,
         end: u64,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         if !self.strategy.is_point_only() || start >= end {
-            return Ok(());
+            return Ok(end.max(start));
         }
 
+        let mut publish_end = start;
         let mut extent_start = self.extent_window_start(start)?;
         while extent_start < end {
-            state
+            let selected = state
                 .extent_policies
                 .insert_if_absent(extent_start, WalV8ExtentPolicy::FallocateOnly)?;
-            extent_start = extent_start
+            if selected != WalV8ExtentPolicy::FallocateOnly {
+                break;
+            }
+            let window_end = extent_start
                 .checked_add(self.window_bytes)
                 .context("V8 extent policy cursor overflows")?;
+            publish_end = window_end.min(end);
+            extent_start = window_end;
         }
 
         #[cfg(feature = "bench")]
         record_extent_policy_map_len(state);
 
-        Ok(())
+        Ok(publish_end)
     }
 
     fn set_extent_pending_event_driven(&self, enabled: bool) {
@@ -4553,7 +4559,6 @@ impl WalV8ExtentPreallocator {
             }
         }
 
-        let prepared_start = state.allocated_end;
         if let Some((reservation_id, charged_bytes)) = slack_reservation.take() {
             // Keep the charge reachable even if fallocate fails after
             // partially allocating the speculative suffix.
@@ -4565,52 +4570,85 @@ impl WalV8ExtentPreallocator {
                 pending_release_bytes: 0,
             });
         }
+        let allocated_start = state.allocated_end;
+        let mut preallocation_disabled = state.window_preallocation_disabled;
+        drop(state);
+
         #[cfg(feature = "bench")]
         let started_at = Instant::now();
         #[cfg(feature = "bench")]
         let mut fallocate_calls = 0_u64;
-        let prepared_end = fallocate_sliding_extent_with_fallback(
-            prepared_start,
-            required_end,
-            target_end,
-            &mut state.window_preallocation_disabled,
-            |start, end| {
-                #[cfg(feature = "bench")]
-                {
-                    fallocate_calls = fallocate_calls.saturating_add(1);
-                }
-                fallocate(start, end)
-            },
-        );
+        let prepared_end = if target_end > allocated_start {
+            fallocate_sliding_extent_with_fallback(
+                allocated_start,
+                required_end,
+                target_end,
+                &mut preallocation_disabled,
+                |start, end| {
+                    #[cfg(feature = "bench")]
+                    {
+                        fallocate_calls = fallocate_calls.saturating_add(1);
+                    }
+                    fallocate(start, end)
+                },
+            )
+        } else {
+            Ok(allocated_start)
+        };
+        #[cfg(feature = "bench")]
+        let elapsed_ns = u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        let mut state = self.state.lock();
+        state.window_preallocation_disabled = preallocation_disabled;
         #[cfg(feature = "bench")]
         {
             state.fallocate_calls = state.fallocate_calls.saturating_add(fallocate_calls);
-            let elapsed_ns = u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
             state.fallocate_elapsed_ns = state.fallocate_elapsed_ns.saturating_add(elapsed_ns);
             state.elapsed_ns = state.elapsed_ns.saturating_add(elapsed_ns);
         }
         let prepared_end = prepared_end?;
+        if let Some(failure) = &state.failure {
+            anyhow::bail!("V8 extent preparation failed: {failure}");
+        }
+        ensure!(
+            state.allocated_end == allocated_start,
+            "V8 sliding extent preparation lost its serialized allocation prefix"
+        );
         target_end = prepared_end;
-        let prepared_start = state.prepared_end;
-        self.claim_fallocate_only_windows(&mut state, prepared_start, target_end)?;
         #[cfg(feature = "bench")]
-        let allocated_bytes = target_end - prepared_start;
+        let allocated_bytes = target_end - allocated_start;
 
         state.allocated_end = target_end;
-        state.prepared_end = target_end;
-        self.prepared_end_atomic
-            .store(target_end, std::sync::atomic::Ordering::Release);
         #[cfg(feature = "bench")]
         {
             state.allocated_bytes = state.allocated_bytes.saturating_add(allocated_bytes);
+        }
+        let old_prepared_end = state.prepared_end;
+        let publish_end =
+            self.claim_fallocate_only_windows(&mut state, old_prepared_end, target_end)?;
+        let advanced = publish_end > old_prepared_end;
+        if advanced {
+            state.prepared_end = publish_end;
+            self.prepared_end_atomic
+                .store(publish_end, std::sync::atomic::Ordering::Release);
+        }
+        let should_wake = advanced
+            && self
+                .extent_pending_wake
+                .mark_prepared_end_advanced(publish_end);
+        if self.strategy.is_point_only() && state.prepared_end < required_end {
+            drop(state);
+            if should_wake {
+                self.extent_pending_wake.trigger_wake();
+            }
+            drop(_preparation);
+            drop(_preparation_timer);
+            return self.wait_for_prepared_through(required_end);
         }
         ensure!(
             state.prepared_end >= required_end,
             "V8 sliding extent preparation did not cover the requested write"
         );
-        let should_wake = self
-            .extent_pending_wake
-            .mark_prepared_end_advanced(target_end);
         drop(state);
         if should_wake {
             self.extent_pending_wake.trigger_wake();
@@ -45199,6 +45237,71 @@ mod tests {
         job.finish()?;
         writer.advance_frontier_through(ticket)?;
         drop(writer);
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_prepared_through_with_releases_state_lock_and_preserves_concurrent_lookahead_policy()
+    -> Result<()> {
+        const SEGMENT_LIMIT: u64 = 128 * 1024;
+        const WINDOW_BYTES: u64 = FRAME_LEN_U64 * 4;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("point-only-fallocate-lock.wal");
+        let fixture = point_only_extent_preallocator_fixture(&path, SEGMENT_LIMIT, WINDOW_BYTES)?;
+        let preallocator = &fixture.preallocator;
+
+        let required_end = fixture.required_end;
+        let window_end = fixture.window_end;
+        let second_window_start = window_end;
+        let second_window_end = second_window_start + WINDOW_BYTES;
+
+        // First prepare across the first window; during fallocate, state lock must be
+        // unlocked while preparation_lock remains held.
+        let mut saw_state_unlocked = false;
+        let mut saw_prep_locked = false;
+        preallocator.ensure_prepared_through_with(required_end, |_start, _end| {
+            saw_state_unlocked = preallocator.state.try_lock().is_some();
+            saw_prep_locked = preallocator.preparation_lock.try_lock().is_none();
+            Ok(())
+        })?;
+        assert!(
+            saw_state_unlocked,
+            "extent state lock must be dropped during fallocate"
+        );
+        assert!(
+            saw_prep_locked,
+            "preparation_lock must remain held during fallocate"
+        );
+        assert_eq!(preallocator.state.lock().prepared_end, window_end);
+        preallocator.consume_source_credit(fixture.start_offset, window_end)?;
+        preallocator.flush_pending_slack_releases()?;
+
+        // Next, advance into window 2 while a concurrent writer registers
+        // window 2 as Lookahead during `fallocate`: `register_extent_policy`
+        // must succeed without blocking, `allocated_end` advances to
+        // `second_window_end`, the `Lookahead` policy is preserved, and the
+        // background lookahead worker zero-fills window 2 to complete preparation.
+        let mut reg_result = None;
+        preallocator.ensure_prepared_through_with(window_end + FRAME_LEN_U64, |_, _| {
+            reg_result = Some(preallocator.register_extent_policy(
+                second_window_start,
+                second_window_end,
+                WalV8ExtentPolicy::Lookahead,
+            ));
+            Ok(())
+        })?;
+        assert!(
+            reg_result.transpose().is_ok(),
+            "register_extent_policy must succeed without blocking during fallocate"
+        );
+        let state = preallocator.state.lock();
+        assert_eq!(state.allocated_end, second_window_end);
+        assert_eq!(state.prepared_end, second_window_end);
+        assert_eq!(
+            state.extent_policies.get(second_window_start),
+            Some(WalV8ExtentPolicy::Lookahead)
+        );
         Ok(())
     }
 }
