@@ -17,6 +17,7 @@ pub mod pitr;
 pub mod profiling;
 pub mod range_tombstone;
 pub(crate) mod scan_trace;
+pub(crate) mod sync_primitives;
 pub mod table;
 pub mod vlog;
 pub mod wal;
