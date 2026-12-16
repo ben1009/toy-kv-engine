@@ -5285,14 +5285,8 @@ impl WalV8ExtentLookaheadWorker {
                         std::sync::atomic::Ordering::Release,
                     );
                 }
-                if let Some((reservation_id, charged_bytes)) = slack_reservation
-                    && allocated_end <= slack_start
-                {
-                    state_guard
-                        .slack
-                        .retain(|entry| entry.reservation_id != reservation_id);
-                    owner.release_extent_slack(reservation_id, charged_bytes)?;
-                }
+                // Retain any speculative slack charge until `reclaim_tail()` completes
+                // truncate + sync, because a failed `fallocate` may have partially allocated.
                 state_guard.allocated_end = allocated_end;
                 #[cfg(feature = "bench")]
                 {
