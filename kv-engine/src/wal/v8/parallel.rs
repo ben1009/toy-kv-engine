@@ -1921,8 +1921,16 @@ impl WalV8ParallelCoordinator {
             "v8 Parallel ticket window must be nonempty"
         );
         ensure!(
+            config.max_inflight_tickets <= MAX_PACKED_CREDIT_TICKETS,
+            "ticket window exceeds packed credit capacity"
+        );
+        ensure!(
             config.max_inflight_bytes > 0,
             "v8 Parallel byte window must be nonempty"
+        );
+        ensure!(
+            config.max_inflight_bytes <= MAX_PACKED_CREDIT_BYTES,
+            "byte window exceeds packed credit capacity"
         );
         ensure!(
             (DATA_START..=MAX_WAL_FILE_SIZE).contains(&config.max_file_size),
@@ -13732,5 +13740,30 @@ mod tests {
         };
         assert!(sync_p_err.to_string().contains("poisoned"));
         Ok(())
+    }
+
+    #[test]
+    fn coordinator_rejects_window_exceeding_packed_credit_capacity() {
+        let Err(ticket_err) =
+            coordinator_with_limits(MAX_PACKED_CREDIT_TICKETS + 1, 8192, MAX_WAL_FILE_SIZE)
+        else {
+            panic!("ticket window above MAX_PACKED_CREDIT_TICKETS must fail");
+        };
+        assert!(
+            ticket_err
+                .to_string()
+                .contains("ticket window exceeds packed credit capacity")
+        );
+
+        let Err(byte_err) =
+            coordinator_with_limits(4, MAX_PACKED_CREDIT_BYTES + 1, MAX_WAL_FILE_SIZE)
+        else {
+            panic!("byte window above MAX_PACKED_CREDIT_BYTES must fail");
+        };
+        assert!(
+            byte_err
+                .to_string()
+                .contains("byte window exceeds packed credit capacity")
+        );
     }
 }
