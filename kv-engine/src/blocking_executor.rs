@@ -37,7 +37,7 @@ struct WalIoTask {
 
 struct WalIoWorkerHandle {
     tx: mpsc::Sender<WalIoTask>,
-    handle: thread::JoinHandle<()>,
+    _handle: thread::JoinHandle<()>,
 }
 
 /// Dedicated, lazily spawned OS worker thread for slow WAL I/O (`reclaim_tail`
@@ -91,7 +91,10 @@ impl WalIoWorker {
                 .map_err(|err| {
                     anyhow::anyhow!("failed to spawn wal-slow-io worker thread: {err}")
                 })?;
-            *guard = Some(WalIoWorkerHandle { tx, handle });
+            *guard = Some(WalIoWorkerHandle {
+                tx,
+                _handle: handle,
+            });
         }
         let send_res = guard
             .as_ref()
@@ -109,10 +112,9 @@ impl WalIoWorker {
 
 impl Drop for WalIoWorker {
     fn drop(&mut self) {
-        if let Some(WalIoWorkerHandle { tx, handle }) = self.state.get_mut().take() {
-            drop(tx);
-            let _ = handle.join();
-        }
+        // Closing `tx` lets the worker exit after its queued job, while dropping
+        // `_handle` detaches the thread so `Drop` never blocks a Tokio worker.
+        drop(self.state.get_mut().take());
     }
 }
 
