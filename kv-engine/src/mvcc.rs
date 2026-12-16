@@ -2350,22 +2350,6 @@ impl LsmMvccInner {
         };
         #[cfg(feature = "bench")]
         let submit_started = std::time::Instant::now();
-        #[cfg(feature = "bench")]
-        {
-            let now_ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos() as u64);
-            let prev = storage
-                .write_profile
-                .direct_tokio_last_submit_epoch_ns
-                .swap(now_ns, std::sync::atomic::Ordering::Relaxed);
-            if prev > 0 && now_ns > prev {
-                storage
-                    .write_profile
-                    .direct_tokio_data_submit_gap_ns
-                    .fetch_add(now_ns - prev, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
         let published = self.finish_v8_point_put_submission(
             key,
             admitted,
@@ -2375,6 +2359,8 @@ impl LsmMvccInner {
         )?;
         #[cfg(feature = "bench")]
         {
+            static DIRECT_TOKIO_SUBMIT_EPOCH: std::sync::OnceLock<std::time::Instant> =
+                std::sync::OnceLock::new();
             let o = std::sync::atomic::Ordering::Relaxed;
             storage
                 .write_profile
@@ -2384,6 +2370,27 @@ impl LsmMvccInner {
                 .write_profile
                 .direct_tokio_data_submit_ns
                 .fetch_add(submit_started.elapsed().as_nanos() as u64, o);
+            let now_ns = (DIRECT_TOKIO_SUBMIT_EPOCH
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_nanos() as u64)
+                .saturating_add(1);
+            let last_slot = &storage.write_profile.direct_tokio_last_submit_epoch_ns;
+            let mut prev = last_slot.load(o);
+            while now_ns > prev {
+                match last_slot.compare_exchange_weak(prev, now_ns, o, o) {
+                    Ok(_) => {
+                        if prev > 0 {
+                            storage
+                                .write_profile
+                                .direct_tokio_data_submit_gap_ns
+                                .fetch_add(now_ns - prev, o);
+                        }
+                        break;
+                    }
+                    Err(observed) => prev = observed,
+                }
+            }
         }
         Ok(Some((published, lease)))
     }
