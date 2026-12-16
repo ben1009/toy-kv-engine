@@ -28,9 +28,11 @@ pub struct BlockingExecutorStats {
 /// Default maximum number of concurrent blocking operations.
 pub(crate) const DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
 
+type WalIoJob = Box<dyn FnOnce(&AtomicBool, WalIoSlotGuard) -> bool + Send>;
+
 struct WalIoTask {
     slot: WalIoSlotGuard,
-    job: Box<dyn FnOnce() -> bool + Send>,
+    job: WalIoJob,
 }
 
 struct WalIoWorkerHandle {
@@ -58,11 +60,7 @@ impl WalIoWorker {
         self.poisoned.load(Ordering::SeqCst)
     }
 
-    fn dispatch(
-        &self,
-        slot: WalIoSlotGuard,
-        job: Box<dyn FnOnce() -> bool + Send>,
-    ) -> anyhow::Result<()> {
+    fn dispatch(&self, slot: WalIoSlotGuard, job: WalIoJob) -> anyhow::Result<()> {
         if self.is_poisoned() {
             drop(slot);
             anyhow::bail!("wal-slow-io worker is poisoned");
@@ -79,15 +77,13 @@ impl WalIoWorker {
                 .name("wal-slow-io".to_string())
                 .spawn(move || {
                     while let Ok(WalIoTask { slot, job }) = rx.recv() {
-                        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                        let panicked =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                job(&poisoned, slot)
+                            }))
                             .unwrap_or(true);
                         if panicked {
                             poisoned.store(true, Ordering::SeqCst);
-                        }
-                        // Release the permit and wake waiters only after `poisoned`
-                        // has been published on panic.
-                        drop(slot);
-                        if panicked {
                             break;
                         }
                     }
@@ -264,22 +260,27 @@ impl BlockingExecutor {
             anyhow::bail!("wal-slow-io worker is poisoned");
         }
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let poisoned = Arc::clone(&self.wal_worker.poisoned);
         self.wal_worker.dispatch(
             slot,
-            Box::new(
-                move || match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Box::new(move |poisoned, slot| {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+                let panicked = outcome.is_err();
+                if panicked {
+                    poisoned.store(true, Ordering::SeqCst);
+                }
+                // Release the slot and wake waiters before delivering the result
+                // so callers immediately observe `available_permits() == 1`.
+                drop(slot);
+                match outcome {
                     Ok(result) => {
                         let _ = done_tx.send(result);
-                        false
                     }
                     Err(_) => {
-                        poisoned.store(true, Ordering::SeqCst);
                         drop(done_tx);
-                        true
                     }
-                },
-            ),
+                }
+                panicked
+            }),
         )?;
         done_rx
             .await
@@ -701,12 +702,26 @@ mod tests {
                 .run_wal_io_with_slot(slot, || -> usize { panic!("slot panic race") })
                 .await;
             assert!(res.is_err());
+            assert_eq!(executor.wal_io.available_permits(), 1);
             assert!(executor.wal_worker.is_poisoned());
             assert!(executor.try_acquire_wal_io_slot().is_err());
             tokio::time::timeout(Duration::from_secs(2), waiter)
                 .await
                 .expect("worker panic must release slot and wake waiter")
                 .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wal_io_run_releases_slot_before_returning_result() {
+        let executor = super::Arc::new(BlockingExecutor::new(1));
+        for iteration in 0..32usize {
+            let slot = executor.try_acquire_wal_io_slot().unwrap().unwrap();
+            let result = executor
+                .run_wal_io_with_slot(slot, move || iteration)
+                .await
+                .unwrap();
+            assert_eq!(result, iteration);
             assert_eq!(executor.wal_io.available_permits(), 1);
         }
     }
