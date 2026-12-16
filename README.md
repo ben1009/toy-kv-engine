@@ -458,41 +458,38 @@ requires both p95 and p99 to pass, and allows at most 5% regression per metric.
 
 ### RFCs
 
-- [001: Key-Value Separation](rfcs/001-key-value-separation.md)
-- [002: io_uring for Disk Writes](rfcs/002-io-uring-disk-writes.md)
-- [003: Thread-per-Core with compio](rfcs/003-thread-per-core-compio.md)
-- [004: Cache Backfill on Flush and Compaction](rfcs/004-cache-backfill.md)
-- [005: Multi-Version Concurrency Control](rfcs/005-mvcc.md)
-- [006: Prefix Search](rfcs/006-prefix-search.md)
-- [007: Prefix Bloom Filters](rfcs/007-prefix-bloom-filter.md)
-- [008: Block and Value Prefetching](rfcs/008-prefetching.md)
-- [009: Compaction Filters](rfcs/009-compaction-filter.md)
-- [010: Range Tombstones](rfcs/010-delete-range.md)
-- [011: db_bench-Style Benchmark Harness](rfcs/011-db-bench-harness.md)
-- [012: Parallel WAL with io_uring and O_DIRECT](rfcs/012-parallel-wal.md)
-- [013: Chaos Testing](rfcs/013-chaos-testing.md)
-- [014: Async Operations End-to-End](rfcs/014-async-operations.md)
-- [015: Parallel Scan](rfcs/015-parallel-scan.md)
-- [016: Native Time-To-Live (TTL) Support](rfcs/016-ttl.md)
-- [017: MVCC Garbage Collection](rfcs/017-mvcc-garbage-collection.md)
-- [018: Steady-State Benchmark Suite](rfcs/018-steady-state-benchmark-suite.md)
-- [019: Checkpoint and Backup API](rfcs/019-checkpoint-backup.md)
-- [020: Merge Operator](rfcs/020-merge-operator.md)
-- [021: Public Snapshot API](rfcs/021-public-snapshot-api.md)
-- [022: Incremental Backup and Restore](rfcs/022-incremental-backup.md)
-- [023: Point-in-Time Recovery](rfcs/023-point-in-time-recovery.md)
-- [024: Dedicated WAL I/O Pipeline](rfcs/024-dedicated-wal-pipeline.md)
-- [025: Parallel WAL with Embedded Frontiers and One Sync (implemented V7 compatibility format)](rfcs/025-parallel-wal-embedded-frontiers.md)
-- [026: Composable WAL Prefix Digests (implemented; default for new PITR WALs)](rfcs/026-composable-wal-prefix-digest.md)
-- [027: V8 Point Progress Ring](rfcs/027-v8-point-progress-ring.md)
-- [028: V8 Dedicated Durability Driver](rfcs/028-v8-dedicated-durability-driver.md)
-- [029: V8 Solo Direct DATA](rfcs/029-v8-solo-direct-data.md)
-- [030: Adaptive V8 DATA Backend](rfcs/030-v8-adaptive-data-backend.md)
-- [031: V8 Parallel Point Tail Latency Optimization (closed)](rfcs/031-v8-parallel-point-tail-latency.md)
-- [032: V8 Native Async WAL Pipeline (proposed)](rfcs/032-v8-native-async-wal-pipeline.md)
-- [033: V8 Unified Native Async I/O Engine](rfcs/033-v8-unified-native-async-io-engine.md)
-- [034: V8 Worker-Owned Durability State (closed)](rfcs/034-v8-worker-owned-durability-state.md)
-- [035: Native Async Durability Pipeline & Production Default (proposed)](rfcs/035-native-async-durability-pipeline-and-default.md)
+Design documents are grouped by subsystem. RFC numbers preserve the design
+history; the existence of an RFC does not imply that its proposal was adopted.
+
+**Current development focus: Native Async WAL**
+
+- [035: Native Async Durability Pipeline & Production Default](rfcs/035-native-async-durability-pipeline-and-default.md) — overarching
+  durability optimization and default-promotion plan; qualification remains open.
+- [039: MVCC Sequencer & WAL Admission Critical-Section Splitting](rfcs/039-mvcc-sequencer-and-admission-splitting.md) — current work on
+  producer parallelism, ordered admission, and write-path scalability. See the
+  [convergence roadmap](docs/wal/rfc-039-m5a-workerlocal-architecture-audit.md),
+  [M7a benchmark report](docs/wal/benchmarks/rfc-039-m7a-gcp-20261216/README.md),
+  and [Loom concurrency tests](docs/wal/rfc-039-loom.md).
+
+**Design index**
+
+| Subsystem | RFCs |
+| --- | --- |
+| LSM storage & caching | [001: Key-Value Separation](rfcs/001-key-value-separation.md) · [004: Cache Backfill](rfcs/004-cache-backfill.md) · [006: Prefix Search](rfcs/006-prefix-search.md) · [007: Prefix Bloom Filters](rfcs/007-prefix-bloom-filter.md) · [008: Prefetching](rfcs/008-prefetching.md) |
+| Deletion & compaction | [009: Compaction Filters](rfcs/009-compaction-filter.md) · [010: Range Tombstones](rfcs/010-delete-range.md) · [016: TTL](rfcs/016-ttl.md) · [020: Merge Operator](rfcs/020-merge-operator.md) |
+| MVCC & snapshots | [005: MVCC](rfcs/005-mvcc.md) · [017: MVCC Garbage Collection](rfcs/017-mvcc-garbage-collection.md) · [021: Public Snapshot API](rfcs/021-public-snapshot-api.md) |
+| Async & parallel execution | [003: Thread-per-Core with compio](rfcs/003-thread-per-core-compio.md) · [014: Async Operations](rfcs/014-async-operations.md) · [015: Parallel Scan](rfcs/015-parallel-scan.md) |
+| Backup & recovery | [019: Checkpoint and Backup API](rfcs/019-checkpoint-backup.md) · [022: Incremental Backup and Restore](rfcs/022-incremental-backup.md) · [023: Point-in-Time Recovery](rfcs/023-point-in-time-recovery.md) |
+| WAL foundations & formats | [002: io_uring Disk Writes](rfcs/002-io-uring-disk-writes.md) · [012: Parallel WAL](rfcs/012-parallel-wal.md) · [024: Dedicated WAL I/O Pipeline](rfcs/024-dedicated-wal-pipeline.md) · [025: Embedded Frontiers (V7)](rfcs/025-parallel-wal-embedded-frontiers.md) · [026: Composable Prefix Digests (V8)](rfcs/026-composable-wal-prefix-digest.md) |
+| V8 write-path optimizations | [027: Point Progress Ring](rfcs/027-v8-point-progress-ring.md) · [028: Dedicated Durability Driver](rfcs/028-v8-dedicated-durability-driver.md) · [029: Solo Direct DATA](rfcs/029-v8-solo-direct-data.md) · [030: Adaptive DATA Backend](rfcs/030-v8-adaptive-data-backend.md) · [031: Point Tail Latency (closed)](rfcs/031-v8-parallel-point-tail-latency.md) |
+| Native Async foundations | [032: Native Async WAL Pipeline](rfcs/032-v8-native-async-wal-pipeline.md) · [033: Unified Native Async I/O Engine](rfcs/033-v8-unified-native-async-io-engine.md) · [034: Worker-Owned Durability State (closed)](rfcs/034-v8-worker-owned-durability-state.md) |
+| Durability research | [036: Multi-In-Flight Durability (closed; not promoted)](rfcs/036-multi-inflight-v8-durability-protocol.md) · [037: Durability Primitives (closed)](rfcs/037-native-async-durability-primitives.md) · [038: RWF_DSYNC WAL (opt-in experiment; tuning closed)](rfcs/038-native-async-dsync-wal.md) |
+| Testing & benchmarking | [011: db_bench-Style Harness](rfcs/011-db-bench-harness.md) · [013: Chaos Testing](rfcs/013-chaos-testing.md) · [018: Steady-State Benchmark Suite](rfcs/018-steady-state-benchmark-suite.md) |
+
+V7 remains a supported PITR compatibility format; V8 is the default format for
+new PITR WALs. Native Async default promotion is a separate qualification goal.
+See the [complete RFC directory](rfcs/) and [WAL documentation index](docs/wal/README.md)
+for individual decisions, implementation notes, and benchmark evidence.
 
 ## License
 
