@@ -60,6 +60,7 @@ Native Async durability-pipeline optimization and default-promotion plan.
 
 ## Benchmark reports
 
+- [RFC 039 M7b.4 Non-Blocking Admission A/B/C Verification (75 formal + 2 diagnostic runs on GCP `c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-16)](wal/benchmarks/rfc-039-m7b4-gcp-20261216/README.md)
 - [RFC 039 M7a Async Resource Credit A/B Verification (50 runs on GCP `c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-16)](wal/benchmarks/rfc-039-m7a-gcp-20261216/README.md)
 - [RFC 039 M4b Matched-Config `V8 Segment` vs `V8 Native Async` Comparison (60 runs on GCP `c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-15)](wal/benchmarks/rfc-039-m4b-matched-gcp-20261215/README.md)
 - [RFC 039 M4a Matched-Hardware Three-Way Comparison (`V7` vs `V8 Segment` vs `V8 Native Async`, 180 runs on GCP `c4-standard-24-lssd`, 16 vCPUs pinned, 2026-12-15)](wal/benchmarks/rfc-039-m4a-3way-gcp-20261215/README.md)
