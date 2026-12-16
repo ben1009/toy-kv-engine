@@ -5243,7 +5243,7 @@ impl WalV8ExtentLookaheadWorker {
                 let allocated_end = if target_end > allocated_start {
                     fallocate_sliding_extent_with_fallback(
                         allocated_start,
-                        required_end,
+                        demand_end.min(target_end),
                         target_end,
                         &mut preallocation_disabled,
                         |start, end| {
@@ -45560,13 +45560,15 @@ mod tests {
         let installed = install_empty(&path, header())?;
         let window = 4 * FRAME_LEN_U64;
         let max_file_size = 64 * 1024;
-        let quota_limit = max_file_size + FIXED_IMAGE_TEST_BYTES + window + FRAME_LEN_U64;
-        let fixture = match open_extent_accounted_parallel_writer(
+        let quota_limit =
+            max_file_size + FIXED_IMAGE_TEST_BYTES + HEADER_LEN_U64 + FRAME_LEN_U64 + window;
+        let fixture = match open_extent_accounted_parallel_writer_with_lookahead(
             &path,
             &installed,
             max_file_size,
             quota_limit,
             window,
+            true,
         ) {
             Ok((_writer, owner, preallocator)) => (owner, preallocator),
             Err(error)
@@ -45578,10 +45580,20 @@ mod tests {
             Err(error) => return Err(error),
         };
         let (owner, preallocator) = fixture;
-        // Hold `max_file_size` of spool quota so only `window + FRAME_LEN_U64` remains
-        // above `FIXED_IMAGE_TEST_BYTES` (enough for the first window's slack, not two).
-        let _held_quota = owner.reserve_extent_slack(max_file_size)?;
-        let base_spool = FIXED_IMAGE_TEST_BYTES + max_file_size;
+        // Fill spool quota to the limit, then release exactly `window` (4 frames) so
+        // there is room for the first window's slack (3 frames) but not a second window.
+        let mut held_chunks = Vec::new();
+        while let Ok(id) = owner.reserve_extent_slack(FRAME_LEN_U64) {
+            held_chunks.push(id);
+        }
+        assert!(
+            held_chunks.len() >= 4,
+            "expected at least one window of quota"
+        );
+        for id in held_chunks.drain(..4) {
+            owner.release_extent_slack(id, FRAME_LEN_U64)?;
+        }
+        let base_spool = owner.image_owner().snapshot().source_spool_bytes;
         assert!(
             matches!(
                 preallocator.strategy,
@@ -45643,10 +45655,18 @@ mod tests {
             .load(std::sync::atomic::Ordering::Acquire)
             < next_end + window
         {
-            assert!(
-                Instant::now() < deadline,
-                "proactive lookahead did not prepare the second window"
-            );
+            if Instant::now() >= deadline {
+                let s = preallocator.state.lock();
+                panic!(
+                    "proactive lookahead did not prepare the second window: prepared={} allocated={} requested={} speculative={} pending={} failure={:?}",
+                    s.prepared_end,
+                    s.allocated_end,
+                    s.requested_end,
+                    s.speculative_requested_end,
+                    s.background_request_pending,
+                    s.failure,
+                );
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
         {
