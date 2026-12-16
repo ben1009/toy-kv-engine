@@ -72,6 +72,7 @@ enum NativeV8PointAttempt {
         lease: super::write_gate::MemtableLease,
         memtable: Arc<crate::mem_table::MemTable>,
     },
+    SequencerBusy,
     ExclusivePending,
     RetryableOrErr(anyhow::Error, Arc<crate::mem_table::MemTable>),
     FatalErr(anyhow::Error),
@@ -135,7 +136,7 @@ impl LsmStorageInner {
                     }
                     Err(error) => return Err(error),
                 },
-                None => None,
+                None => return Ok(false),
             };
             #[cfg(test)]
             self.pause_native_write(NativeWriteStage::PointCreditAcquired, 0)
@@ -170,7 +171,7 @@ impl LsmStorageInner {
                         drop(preparation);
                         return NativeV8PointAttempt::FallbackToLegacy;
                     }
-                    if credit.is_some() && !Arc::ptr_eq(&memtable, &snapshot_memtable) {
+                    if !Arc::ptr_eq(&memtable, &snapshot_memtable) {
                         drop(credit);
                         drop(lease);
                         drop(preparation);
@@ -194,7 +195,8 @@ impl LsmStorageInner {
                         },
                     );
                     let (commit_ts, encoded_key, prefixed, ticket) = match published {
-                        Ok(published) => published,
+                        Ok(Some(published)) => published,
+                        Ok(None) => return NativeV8PointAttempt::SequencerBusy,
                         Err(error) => {
                             if admitted {
                                 drop(lease);
@@ -240,6 +242,15 @@ impl LsmStorageInner {
                     lease,
                     memtable,
                 } => (commit, data, ticket, lease, memtable),
+                NativeV8PointAttempt::SequencerBusy => {
+                    // The pool slot, lease, scratch and credit have all been returned.
+                    // Revalidate the current memtable on the next iteration.
+                    #[cfg(test)]
+                    self.pause_native_write(NativeWriteStage::SequencerBusy, 0)
+                        .await;
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 NativeV8PointAttempt::ExclusivePending => {
                     #[cfg(test)]
                     self.v8_exclusive_pending_retries
@@ -1099,6 +1110,7 @@ impl LsmStorageInner {
 pub(crate) enum NativeWriteStage {
     BeforeWalAdmission,
     PointCreditAcquired,
+    SequencerBusy,
     BatchCreditAcquired,
     Admitted,
     Durable,
@@ -3496,6 +3508,49 @@ mod tests {
                 .memtable
                 .v8_parallel_reserved_credit_tickets(),
             Some(0)
+        );
+        engine.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v8_native_busy_sequencer_releases_resources_before_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(engine) = open_v8_pitr_engine(dir.path(), true).unwrap() else {
+            return;
+        };
+        let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
+        let memtable = engine.inner.state.load().memtable.clone();
+        let permits = mvcc.v8_native_preparation_available_permits();
+        let before = mvcc.latest_commit_ts();
+        let pause = NativeWritePause::new(NativeWriteStage::SequencerBusy);
+        *engine.inner.native_write_pause.lock() = Some(pause.clone());
+        let holder = mvcc.clone();
+        let (ready, locked) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let owner = tokio::task::spawn_blocking(move || {
+            let _guard = holder.write_lock.lock();
+            ready.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        locked.await.unwrap();
+        let e = engine.clone();
+        let writer = tokio::spawn(async move { e.put_async(b"retry", b"value").await });
+        tokio::time::timeout(Duration::from_secs(5), pause.reached.notified())
+            .await
+            .unwrap();
+        assert_eq!(mvcc.in_flight_count_for_test(), 0);
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), permits);
+        assert_eq!(memtable.v8_parallel_reserved_credit_tickets(), Some(0));
+        assert!(engine.inner.active_memtable_lock.try_write().is_some());
+        release.send(()).unwrap();
+        owner.await.unwrap();
+        pause.release.notify_one();
+        writer.await.unwrap().unwrap();
+        assert_eq!(mvcc.latest_commit_ts(), before + 1);
+        assert_eq!(
+            engine.get(b"retry").unwrap().as_deref(),
+            Some(b"value".as_slice())
         );
         engine.close_async().await.unwrap();
     }

@@ -138,5 +138,9 @@ jobs:
           RUSTFLAGS: "--cfg loom"
           LOOM_MAX_PREEMPTIONS: "2"
         run: |
-          cargo test --lib -p kv-engine loom_tests | tee "$RUNNER_TEMP/loom.log"
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/loom.log"
+          cargo test --lib -p kv-engine loom_tests -- --format pretty | tee "$RUNNER_TEMP/loom.log"
+          for model in packed_limits release_during_registration cancel_head_during_release \
+            terminal_races_reservation_and_registration retry_after_busy_sequencer
+          do
+            grep -Fx "test wal::v8::parallel::tests::loom_tests::$model ... ok" "$RUNNER_TEMP/loom.log"
+          done

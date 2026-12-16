@@ -30,3 +30,19 @@ fences represent that ordering. Review them whenever the production orderings
 change. To check sensitivity, temporarily skip notification immediately after
 releasing the credit in WalV8AsyncResourceCredit::drop. The registration test
 should fail with "lost wakeup". Restore notification before running the suite.
+
+## M7b.4 native point retries
+
+Native V8 point puts with async credit try the sequencer once after preparing
+the buffer and source reservation. On contention the worker returns the
+credit, scratch resources, lease and preparation permit before the async task
+yields and retries against a fresh memtable snapshot. This can repeat buffer
+preparation under sustained contention. The synchronous path still waits.
+Once a timestamp is reserved, the ordinary admission and failure paths apply.
+
+The native test `v8_native_busy_sequencer_releases_resources_before_retry`
+holds the production sequencer through the failed attempt and checks that the
+successful retry advances the timestamp once. The Loom test
+`retry_after_busy_sequencer` covers the credit handoff when an existing
+waiter cancels during reacquisition. It does not model the sequencer mutex.
+The Safety workflow checks each expected model name in the test output.

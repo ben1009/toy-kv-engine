@@ -8,6 +8,7 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+use anyhow::Context;
 use bytes::Bytes;
 
 use crossbeam_skiplist::SkipMap;
@@ -1817,16 +1818,26 @@ impl LsmMvccInner {
 
     fn admit_v8_point_put<'mvcc, 'mem>(
         &'mvcc self,
+        nonblocking: bool,
         prepared: PreparedV8PointPut<'mem>,
         memtable: &'mem MemTable,
         guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
         #[cfg(feature = "bench")] cpu_attribution: &mut Option<
             crate::mem_table::WalCpuAttributionSample<'_>,
         >,
-    ) -> Result<AdmittedV8PointPut<'mvcc, 'mem>, anyhow::Error> {
+    ) -> Result<Option<AdmittedV8PointPut<'mvcc, 'mem>>, anyhow::Error> {
         #[cfg(feature = "bench")]
         let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
-        let write_lock_guard = self.write_lock.lock();
+        // Only successful acquisition enters the ordered timestamp/ticket section.
+        // A busy native attempt drops the entire prepared scratch before retry.
+        let write_lock_guard = if nonblocking {
+            let Some(guard) = self.write_lock.try_lock() else {
+                return Ok(None);
+            };
+            guard
+        } else {
+            self.write_lock.lock()
+        };
         #[cfg(feature = "bench")]
         if let Some(sample) = cpu_attribution.as_mut() {
             let (wall_ns, cpu_ns) = phase_timer.finish();
@@ -1841,7 +1852,7 @@ impl LsmMvccInner {
             cpu_attribution,
         );
         drop(write_lock_guard);
-        result
+        result.map(Some)
     }
 
     fn admit_v8_point_put_locked<'mvcc, 'mem>(
@@ -2079,7 +2090,8 @@ impl LsmMvccInner {
             guard,
             None,
             on_admitted,
-        )
+        )?
+        .context("blocking V8 admission unexpectedly returned busy")
     }
 
     fn acquire_v8_credit_before_prepare(
@@ -2100,6 +2112,8 @@ impl LsmMvccInner {
         memtable.acquire_v8_resource_credit_blocking(reserved_bytes)
     }
 
+    /// Native callers supply a credit and receive None on sequencer contention.
+    /// Synchronous callers acquire credit here and wait for the sequencer.
     pub(crate) fn write_v8_parallel_wal_only_staged_with_credit(
         &self,
         user_key: &[u8],
@@ -2108,7 +2122,7 @@ impl LsmMvccInner {
         guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
         async_credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
         on_admitted: impl FnOnce(u64),
-    ) -> Result<WalPublish, anyhow::Error> {
+    ) -> Result<Option<WalPublish>, anyhow::Error> {
         #[cfg(feature = "bench")]
         let profile = memtable.write_profile();
         #[cfg(feature = "bench")]
@@ -2130,6 +2144,7 @@ impl LsmMvccInner {
             #[cfg(feature = "bench")]
             &mut cpu_attribution,
         )?;
+        let nonblocking = async_credit.is_some();
         let async_credit = match async_credit {
             Some(credit) => Some(credit),
             None => {
@@ -2142,13 +2157,17 @@ impl LsmMvccInner {
         };
         prepared.point_scratch = prepared.point_scratch.with_async_credit(async_credit);
         memtable.prepare_v8_point_admission_resources(&mut prepared.point_scratch)?;
-        let admitted = self.admit_v8_point_put(
+        let Some(admitted) = self.admit_v8_point_put(
+            nonblocking,
             prepared,
             memtable,
             guard,
             #[cfg(feature = "bench")]
             &mut cpu_attribution,
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         on_admitted(admitted.commit_ts);
 
         self.finish_v8_point_put_submission(
@@ -2158,6 +2177,7 @@ impl LsmMvccInner {
             #[cfg(feature = "bench")]
             &mut cpu_attribution,
         )
+        .map(Some)
     }
 
     fn write_v8_parallel_wal_only(

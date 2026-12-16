@@ -143,3 +143,32 @@ fn window(tickets: usize, bytes: u64) -> WalV8ParallelCoordinator {
         .join()
         .unwrap()
 }
+
+// A busy native point attempt returns its credit and must join behind an
+// existing waiter on retry. Cancellation can race that second registration.
+#[test]
+fn retry_after_busy_sequencer() {
+    model(|| {
+        let c = window(1, 8);
+        let held = c.acquire_resource_credit_blocking(8).unwrap();
+        let mut head = c.acquire_async_resource_credit(8);
+        let head_wake = Arc::new(Notification(AtomicBool::new(false)));
+        assert!(poll(&mut head, &head_wake).is_pending());
+        drop(held);
+        assert!(head_wake.0.load(Ordering::Acquire));
+        let mut retry = c.acquire_async_resource_credit(8);
+        let wake = Arc::new(Notification(AtomicBool::new(false)));
+        let cancelled = thread::spawn(move || drop(head));
+        let result = poll(&mut retry, &wake);
+        cancelled.join().unwrap();
+        let result = if result.is_pending() {
+            assert!(wake.0.load(Ordering::Acquire), "retry missed cancellation");
+            poll(&mut retry, &wake)
+        } else {
+            result
+        };
+        assert!(matches!(&result, Poll::Ready(Ok(_))));
+        drop(result);
+        idle(&c);
+    });
+}
