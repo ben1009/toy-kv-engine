@@ -4541,11 +4541,13 @@ impl WalV8ExtentPreallocator {
             drop(_preparation_timer);
             return self.wait_for_prepared_through(target_end);
         }
+        let allocated_start = state.allocated_end;
+        let slack_start = required_end.max(allocated_start);
         let mut slack_reservation = None;
-        if target_end > required_end
+        if target_end > slack_start
             && let Some(owner) = &self.reservation_owner
         {
-            let slack_bytes = target_end - required_end;
+            let slack_bytes = target_end - slack_start;
             let charged_bytes = round_up_extent_charge(slack_bytes, self.source_allocation_unit)?;
             match owner.reserve_extent_slack(charged_bytes) {
                 Ok(reservation_id) => slack_reservation = Some((reservation_id, charged_bytes)),
@@ -4553,7 +4555,7 @@ impl WalV8ExtentPreallocator {
                     // Ticket reservations already cover the exact DATA and
                     // worst-case FRONTIER prefix. If quota cannot cover the
                     // speculative suffix, allocate only that required prefix.
-                    target_end = required_end;
+                    target_end = slack_start;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -4563,14 +4565,13 @@ impl WalV8ExtentPreallocator {
             // Keep the charge reachable even if fallocate fails after
             // partially allocating the speculative suffix.
             state.slack.push(WalV8ExtentSlack {
-                start: required_end,
+                start: slack_start,
                 end: target_end,
                 reservation_id,
                 charged_bytes,
                 pending_release_bytes: 0,
             });
         }
-        let allocated_start = state.allocated_end;
         let mut preallocation_disabled = state.window_preallocation_disabled;
         drop(state);
 
@@ -5066,9 +5067,11 @@ impl WalV8ExtentLookaheadWorker {
                         required_end,
                     )?
                 };
+                let allocated_start = state_guard.allocated_end;
+                let slack_start = required_end.max(allocated_start);
                 let mut slack_reservation = None;
-                if target_end > required_end {
-                    let slack_bytes = target_end - required_end;
+                if target_end > slack_start {
+                    let slack_bytes = target_end - slack_start;
                     let charged_bytes =
                         round_up_extent_charge(slack_bytes, owner.source_allocation_unit())?;
                     match owner.reserve_extent_slack(charged_bytes) {
@@ -5076,7 +5079,7 @@ impl WalV8ExtentLookaheadWorker {
                             slack_reservation = Some((reservation_id, charged_bytes));
                         }
                         Err(WalV7ReservationError::SourceSpoolLimit { .. }) => {
-                            target_end = required_end;
+                            target_end = slack_start;
                         }
                         Err(error) => return Err(error.into()),
                     }
@@ -5084,14 +5087,13 @@ impl WalV8ExtentLookaheadWorker {
 
                 if let Some((reservation_id, charged_bytes)) = slack_reservation {
                     state_guard.slack.push(WalV8ExtentSlack {
-                        start: required_end,
+                        start: slack_start,
                         end: target_end,
                         reservation_id,
                         charged_bytes,
                         pending_release_bytes: 0,
                     });
                 }
-                let allocated_start = state_guard.allocated_end;
                 let mut preallocation_disabled = state_guard.window_preallocation_disabled;
                 drop(state_guard);
 
@@ -45276,14 +45278,20 @@ mod tests {
         assert_eq!(preallocator.state.lock().prepared_end, window_end);
         preallocator.consume_source_credit(fixture.start_offset, window_end)?;
         preallocator.flush_pending_slack_releases()?;
+        assert_eq!(
+            fixture.owner.image_owner().snapshot().source_spool_bytes,
+            FIXED_IMAGE_TEST_BYTES
+        );
 
         // Next, advance into window 2 while a concurrent writer registers
         // window 2 as Lookahead during `fallocate`: `register_extent_policy`
         // must succeed without blocking, `allocated_end` advances to
         // `second_window_end`, the `Lookahead` policy is preserved, and the
-        // background lookahead worker zero-fills window 2 to complete preparation.
+        // background lookahead worker zero-fills window 2 to complete preparation
+        // without double-charging extent slack.
         let mut reg_result = None;
-        preallocator.ensure_prepared_through_with(window_end + FRAME_LEN_U64, |_, _| {
+        let window2_required_end = window_end + FRAME_LEN_U64;
+        preallocator.ensure_prepared_through_with(window2_required_end, |_, _| {
             reg_result = Some(preallocator.register_extent_policy(
                 second_window_start,
                 second_window_end,
@@ -45295,12 +45303,24 @@ mod tests {
             reg_result.transpose().is_ok(),
             "register_extent_policy must succeed without blocking during fallocate"
         );
-        let state = preallocator.state.lock();
-        assert_eq!(state.allocated_end, second_window_end);
-        assert_eq!(state.prepared_end, second_window_end);
+        {
+            let state = preallocator.state.lock();
+            assert_eq!(state.allocated_end, second_window_end);
+            assert_eq!(state.prepared_end, second_window_end);
+            assert_eq!(
+                state.extent_policies.get(second_window_start),
+                Some(WalV8ExtentPolicy::Lookahead)
+            );
+        }
         assert_eq!(
-            state.extent_policies.get(second_window_start),
-            Some(WalV8ExtentPolicy::Lookahead)
+            fixture.owner.image_owner().snapshot().source_spool_bytes,
+            FIXED_IMAGE_TEST_BYTES + (second_window_end - window2_required_end)
+        );
+        preallocator.consume_source_credit(second_window_start, second_window_end)?;
+        preallocator.flush_pending_slack_releases()?;
+        assert_eq!(
+            fixture.owner.image_owner().snapshot().source_spool_bytes,
+            FIXED_IMAGE_TEST_BYTES
         );
         Ok(())
     }
