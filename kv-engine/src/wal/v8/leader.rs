@@ -4733,6 +4733,7 @@ impl WalV8ExtentPreallocator {
     #[inline]
     fn maybe_queue_proactive_lookahead(&self, end: u64) {
         if !self.strategy.uses_lookahead()
+            || self.strategy.is_point_only()
             || self
                 .failed_atomic
                 .load(std::sync::atomic::Ordering::Acquire)

@@ -15,6 +15,8 @@
    - `armE_tokio_4m_la` (`4096 KiB` window): `125,557.5 ops/s` (`-0.88%` paired, `2/5` wins, `el=108,848.0` / `+0.37%`), `36.33 µs CPU/put` (`-51.47%`), `1.894 ms P99` (`-6.60%`), `2.322 ms P99.9` (`-6.03%`).
 3. **Why `TOYKV_WAL_V8_NATIVE_DIRECT_TOKIO_POINT` stays opt-in**:
    - Proactive lookahead closed the blocking-vs-tokio gap at `Async C128` while halving CPU/put and cutting tail latency, and `1M–2M` (`1024–2048 KiB`) outperformed `4M` on P99/P99.9. However, both `armA_blocking_1m` (`129.6K`) and `armC/armD` (`125.9K–128.9K`) remained below `134K TPS` on this run, so default promotion waits on M7b.6 / further throughput headroom.
+4. **Why `armB_tokio_1m` recorded ~22% fewer physical NVMe bytes (`~646 MiB` vs `~828–832 MiB`)**:
+   - All five arms wrote identical logical WAL bytes (`390.62 MiB` across `100,000` 4 KiB frames in the `bench` diagnostic pass). On commit `3e3f6425`, `maybe_queue_proactive_lookahead()` fired even under `PointOnlyLookahead` (`EXTENT_LOOKAHEAD=0`), queuing `end + 1 MiB` before admission so the background preallocator's `insert_if_absent(..., WalV8ExtentPolicy::FallocateOnly)` stamped roughly half of future 1 MiB windows as `FallocateOnly` (skipping zero-initialization writes). In `armA_blocking_1m` (blocking path) and `armC/D/E` (`EXTENT_LOOKAHEAD=1`, unconditional `Lookahead`), 100% of extents were zero-initialized; `maybe_queue_proactive_lookahead()` has since been restricted to `!self.strategy.is_point_only()`.
 
 ---
 
