@@ -9,7 +9,7 @@ repository.workspace = true
 publish = false
 
 [package.metadata.cargo-machete]
-ignored = ["arc-swap", "crossbeam-epoch"]
+ignored = ["arc-swap", "crossbeam-epoch", "loom"]
 
 [[bin]]
 name = "chaos-child"
@@ -76,6 +76,12 @@ criterion = { version = "0.5", features = ["html_reports"] }
 scc = "3.8.6"
 static_assertions = "1"
 tempfile = "3"
+
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"

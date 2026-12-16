@@ -117,16 +117,26 @@ jobs:
   #       run:  cargo +${{ env.NIGHTLY }} miri test --lib
   #       env:
   #         MIRIFLAGS: "-Zmiri-disable-isolation"
-  # loom:
-  #   runs-on: ubuntu-latest
-  #   steps:
-  #     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-  #       with:
-  #         submodules: true
-  #     - name: Install stable
-  #       uses: dtolnay/rust-toolchain@stable
-  #     - name: cargo test --test loom
-  #       run: cargo test --release --test loom
-  #       env:
-  #         LOOM_MAX_PREEMPTIONS: 2
-  #         RUSTFLAGS: "--cfg loom"
+  loom:
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit # TODO: change to 'egress-policy: block' after couple of runs
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Install Rust from rust-toolchain
+        uses: ./.github/actions/setup-rust
+      - name: Model V8 credit interleavings
+        shell: bash
+        env:
+          RUSTFLAGS: "--cfg loom"
+          LOOM_MAX_PREEMPTIONS: "2"
+        run: |
+          cargo test --lib -p kv-engine loom_tests | tee "$RUNNER_TEMP/loom.log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/loom.log"

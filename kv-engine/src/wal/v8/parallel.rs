@@ -12,12 +12,13 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{self, Poll, Waker},
     time::{Duration, Instant},
 };
 
+use crate::sync_primitives as credit_sync;
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -177,15 +178,36 @@ impl WalV8WorkerCompletionHandle {
 /// publication or poison. Closing admission alone leaves uncovered waiters queued.
 struct DurabilityStateGuard<'a> {
     inner: &'a CoordinatorInner,
+    #[cfg(all(test, loom))]
+    credit_lock: Option<loom::sync::MutexGuard<'a, ()>>,
     state: Option<MutexGuard<'a, CoordinatorState>>,
     post_drop_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     lock_timer: Option<MutexLockTimer>,
 }
 
 impl<'a> DurabilityStateGuard<'a> {
+    // Mirror the parking_lot critical section so Loom can schedule contenders
+    // without blocking its scheduler inside a native mutex. Only the async
+    // credit paths and terminal transitions participate in these models.
+    #[inline]
+    fn lock_credit(inner: &'a CoordinatorInner) -> Self {
+        #[cfg(all(test, loom))]
+        let lock = inner.credit_lock.lock().unwrap();
+        let guard = Self::new(inner, inner.state.lock());
+        #[cfg(all(test, loom))]
+        let guard = {
+            let mut guard = guard;
+            guard.credit_lock = Some(lock);
+            guard
+        };
+        guard
+    }
+
     fn new(inner: &'a CoordinatorInner, state: MutexGuard<'a, CoordinatorState>) -> Self {
         Self {
             inner,
+            #[cfg(all(test, loom))]
+            credit_lock: None,
             state: Some(state),
             post_drop_wake: None,
             lock_timer: None,
@@ -198,6 +220,8 @@ impl<'a> DurabilityStateGuard<'a> {
     ) -> Self {
         Self {
             inner,
+            #[cfg(all(test, loom))]
+            credit_lock: None,
             state: Some(state),
             post_drop_wake: None,
             lock_timer: Some(lock_timer),
@@ -297,6 +321,8 @@ impl Drop for DurabilityStateGuard<'_> {
             }
         }
         drop(state);
+        #[cfg(all(test, loom))]
+        drop(self.credit_lock.take());
         drop(self.lock_timer.take());
         for waker in waking {
             waker.wake();
@@ -464,13 +490,15 @@ const COORDINATOR_FLAG_CLOSED: u8 = 1 << 1;
 type TicketHookForTest = Arc<dyn Fn(u64) + Send + Sync>;
 
 struct CoordinatorInner {
+    #[cfg(all(test, loom))]
+    credit_lock: loom::sync::Mutex<()>,
     state: Mutex<CoordinatorState>,
     /// Minimal allocator and FRONTIER reservation state (RFC 034 U4.2).
     /// Lock order: `frontier` -> `state` -> `allocator` (never reversed).
     allocator: Mutex<FrontierAllocatorState>,
     /// Monotonic lifecycle bits (`POISONED | CLOSED`) mirrored on transition so
     /// lock-free preflight and health checks avoid acquiring `state`.
-    lifecycle_flags: AtomicU8,
+    lifecycle_flags: credit_sync::AtomicU8,
     changed: Condvar,
     /// Preparation and admission changes cannot make a durability waiter
     /// useful. Subscribe frontier formation to DATA/prefix progress instead.
@@ -495,9 +523,9 @@ struct CoordinatorInner {
     /// Packed atomic resource credit counter:
     /// - upper 16 bits: `inflight_tickets + reserved_credit_tickets`
     /// - lower 48 bits: `reserved_bytes + reserved_preparation_bytes + reserved_credit_bytes`
-    credit_in_use: AtomicU64,
+    credit_in_use: credit_sync::AtomicU64,
     /// Number of sync and async waiters currently parked on credit capacity.
-    credit_waiters_pending: std::sync::atomic::AtomicUsize,
+    credit_waiters_pending: credit_sync::AtomicUsize,
     /// Avoid timestamping every DATA completion unless detailed sync
     /// diagnostics are enabled for this WAL.
     #[cfg(feature = "bench")]
@@ -2013,6 +2041,8 @@ impl WalV8ParallelCoordinator {
                     last_frontier_ticket_end: config.next_ticket,
                     poisoned: false,
                 }),
+                #[cfg(all(test, loom))]
+                credit_lock: loom::sync::Mutex::new(()),
                 state: Mutex::new(CoordinatorState {
                     protocol: SharedProtocolState {
                         durable_ticket_end: config.next_ticket,
@@ -2084,14 +2114,14 @@ impl WalV8ParallelCoordinator {
                 }),
                 changed: Condvar::new(),
                 durability_changed: Condvar::new(),
-                lifecycle_flags: AtomicU8::new(0),
+                lifecycle_flags: credit_sync::AtomicU8::new(0),
                 admitted_ticket_end: AtomicU64::new(config.next_ticket),
                 durable_ticket_end_atomic: AtomicU64::new(config.next_ticket),
                 segment_driver_wakes_pending: AtomicBool::new(false),
                 outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize::new(0),
                 inflight_tickets: std::sync::atomic::AtomicUsize::new(0),
-                credit_in_use: AtomicU64::new(0),
-                credit_waiters_pending: std::sync::atomic::AtomicUsize::new(0),
+                credit_in_use: credit_sync::AtomicU64::new(0),
+                credit_waiters_pending: credit_sync::AtomicUsize::new(0),
                 #[cfg(feature = "bench")]
                 data_completion_timestamps_enabled: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "bench")]
@@ -4287,7 +4317,7 @@ impl WalV8ParallelCoordinator {
 
     /// Stop new admissions and wake packer/durability waiters.
     pub(crate) fn close(&self) {
-        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
+        let mut state = DurabilityStateGuard::lock_credit(&self.inner);
 
         if !state.protocol.closed {
             state.protocol.closed = true;
@@ -4306,7 +4336,7 @@ impl WalV8ParallelCoordinator {
 
     /// Poison the admission window after an uncertain write, marker, or sync.
     pub(crate) fn poison(&self) {
-        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
+        let mut state = DurabilityStateGuard::lock_credit(&self.inner);
         poison_locked(&self.inner, &mut state);
     }
 
@@ -5798,6 +5828,8 @@ impl Drop for WalV8AsyncResourceCredit {
             return;
         }
         self.coordinator.inner.release_credit_atomic(1, self.bytes);
+        #[cfg(all(test, loom))]
+        credit_sync::model_sc_pair();
         if self
             .coordinator
             .inner
@@ -5805,10 +5837,7 @@ impl Drop for WalV8AsyncResourceCredit {
             .load(Ordering::SeqCst)
             > 0
         {
-            let mut state = DurabilityStateGuard::new(
-                &self.coordinator.inner,
-                self.coordinator.inner.state.lock(),
-            );
+            let mut state = DurabilityStateGuard::lock_credit(&self.coordinator.inner);
             signal_change(&self.coordinator.inner, &mut state);
         }
     }
@@ -5848,8 +5877,7 @@ impl std::future::Future for WalV8AsyncResourceCreditFuture {
             return std::task::Poll::Ready(Ok(credit));
         }
 
-        let mut state =
-            DurabilityStateGuard::new(&coordinator.inner, coordinator.inner.state.lock());
+        let mut state = DurabilityStateGuard::lock_credit(&coordinator.inner);
         if state.protocol.poisoned {
             if let Some(id) = this.waiter_id.take()
                 && state.protocol.async_credit_waiters.remove(&id).is_some()
@@ -5920,6 +5948,8 @@ impl std::future::Future for WalV8AsyncResourceCreditFuture {
                 .inner
                 .credit_waiters_pending
                 .fetch_add(1, Ordering::SeqCst);
+            #[cfg(all(test, loom))]
+            credit_sync::model_sc_pair();
             state.protocol.async_credit_waiters.insert(id, waiter);
             this.waiter_id = Some(id);
             let is_now_head = state
@@ -5956,10 +5986,7 @@ impl Drop for WalV8AsyncResourceCreditFuture {
         if !self.completed
             && let Some(id) = self.waiter_id.take()
         {
-            let mut state = DurabilityStateGuard::new(
-                &self.coordinator.inner,
-                self.coordinator.inner.state.lock(),
-            );
+            let mut state = DurabilityStateGuard::lock_credit(&self.coordinator.inner);
             if state.protocol.async_credit_waiters.remove(&id).is_some() {
                 self.coordinator
                     .inner
@@ -6706,7 +6733,7 @@ fn try_signal_progress_token(inner: &CoordinatorInner) -> Result<()> {
     }
 }
 
-struct CreditWaiterPendingGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+struct CreditWaiterPendingGuard<'a>(&'a credit_sync::AtomicUsize);
 
 impl Drop for CreditWaiterPendingGuard<'_> {
     fn drop(&mut self) {
@@ -6860,7 +6887,7 @@ impl CoordinatorInner {
         if self.lifecycle_flags.load(Ordering::SeqCst) != 0 {
             self.release_credit_atomic(1, bytes);
             if self.credit_waiters_pending.load(Ordering::SeqCst) > 0 {
-                let mut state = DurabilityStateGuard::new(self, self.state.lock());
+                let mut state = DurabilityStateGuard::lock_credit(self);
                 signal_change(self, &mut state);
             }
             return None;
@@ -7139,6 +7166,9 @@ mod tests {
             incarnation: [0x44; 16],
         }
     }
+
+    #[cfg(loom)]
+    mod loom_tests;
 
     fn coordinator_with_byte_limit(
         max_inflight_tickets: usize,
