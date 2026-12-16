@@ -2242,6 +2242,7 @@ impl LsmMvccInner {
         memtable: &Arc<MemTable>,
         input: (&[u8], &[u8]),
         credit: crate::wal::v8::parallel::WalV8AsyncResourceCredit,
+        admission: Option<&Arc<crate::lsm_storage::AdmissionGuard>>,
         on_admitted: impl FnOnce(),
     ) -> anyhow::Result<Option<(WalPublish, crate::lsm_storage::write_gate::MemtableLease)>> {
         let (key, value) = input;
@@ -2267,9 +2268,13 @@ impl LsmMvccInner {
                     .write_profile
                     .direct_tokio_reclaim_dispatches
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let io_admission = admission.map(Arc::clone);
                 let (resources, lease) = storage
                     .blocking
-                    .run_wal_io(move || (reclaim(), lease))
+                    .run_wal_io(move || {
+                        let _admission = io_admission;
+                        (reclaim(), lease)
+                    })
                     .await?;
                 let (resources, credit) = resources?;
                 prepared.point_scratch = prepared.point_scratch.with_async_credit(Some(credit));
@@ -2372,9 +2377,13 @@ impl LsmMvccInner {
                         .direct_tokio_extent_miss_dispatches
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let work = pending.into_work();
+                    let io_admission = admission.map(Arc::clone);
                     let (result, returned_lease) = storage
                         .blocking
-                        .run_wal_io_with_slot(slot, move || (work(), lease))
+                        .run_wal_io_with_slot(slot, move || {
+                            let _admission = io_admission;
+                            (work(), lease)
+                        })
                         .await?;
                     result?;
                     lease = returned_lease;
