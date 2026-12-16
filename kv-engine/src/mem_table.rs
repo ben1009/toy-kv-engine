@@ -5973,6 +5973,16 @@ impl MemTable {
         Ok((Some(ticket), Some(frame_job)))
     }
 
+    pub(crate) fn prepare_native_point(
+        &self,
+        scratch: &mut crate::wal::v8::leader::WalV8PointAdmissionScratch<'_>,
+    ) -> Result<Option<crate::wal::v8::leader::PointReclaim>> {
+        self.wal
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("PITR WAL is not configured"))?
+            .prepare_native_point(scratch)
+    }
+
     pub(crate) fn prepare_v8_point_admission_resources(
         &self,
         scratch: &mut crate::wal::v8::leader::WalV8PointAdmissionScratch<'_>,
@@ -6453,7 +6463,6 @@ impl MemTable {
             .and_then(|wal| wal.acquire_v8_async_resource_credit(reserved_bytes))
     }
 
-    #[cfg(test)]
     pub(crate) fn v8_worker_durability_enabled(&self) -> bool {
         self.wal
             .as_ref()

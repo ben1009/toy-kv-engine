@@ -2567,7 +2567,7 @@ impl WalV8ParallelCoordinator {
 
     /// Non-blocking variant of `frontier_ready_snapshot` for Worker-embedded
     /// durability scheduling (RFC 033 U2.2b): returns `None` if the coordinator
-    /// state lock is currently held (e.g. during `with_allocation_tail` disk
+    /// state lock is currently held (e.g. during `with_allocation_tail` metadata
     /// reclamation) so the Worker never blocks CQE reaping.
     #[allow(dead_code)]
     pub(crate) fn try_frontier_ready_snapshot(&self) -> Option<WalV8FrontierReadySnapshot> {
@@ -4766,7 +4766,7 @@ impl WalV8ParallelCoordinator {
     }
 
     /// Keep all admitted DATA and reserved FRONTIER ranges stable while
-    /// reclaiming a speculative physical suffix. The callback must not enter
+    /// invalidating speculative readiness. Never run file I/O here, enter
     /// the coordinator or acquire the submission lock.
     pub(crate) fn with_allocation_tail<T>(
         &self,

@@ -124,6 +124,66 @@ pub(crate) fn v8_native_preparation_permits_from_env() -> anyhow::Result<usize> 
     )
 }
 
+const WAL_V8_NATIVE_DIRECT_TOKIO_POINT_ENV: &str = "TOYKV_WAL_V8_NATIVE_DIRECT_TOKIO_POINT";
+
+#[cfg(test)]
+thread_local! {
+    static V8_NATIVE_DIRECT_TOKIO_POINT_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct V8NativeDirectTokioPointTestGuard {
+    previous: Option<bool>,
+}
+
+#[cfg(test)]
+impl V8NativeDirectTokioPointTestGuard {
+    pub(crate) fn set(enabled: bool) -> Self {
+        let previous =
+            V8_NATIVE_DIRECT_TOKIO_POINT_TEST_OVERRIDE.with(|cell| cell.replace(Some(enabled)));
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for V8NativeDirectTokioPointTestGuard {
+    fn drop(&mut self) {
+        V8_NATIVE_DIRECT_TOKIO_POINT_TEST_OVERRIDE.with(|cell| cell.set(self.previous));
+    }
+}
+
+fn parse_v8_native_direct_tokio_point(
+    value: Option<&std::ffi::OsStr>,
+    env_name: &str,
+) -> anyhow::Result<bool> {
+    let Some(raw) = value else {
+        return Ok(false);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("{env_name} must be valid UTF-8"))?;
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" => Ok(false),
+        "1" | "true" => Ok(true),
+        _ => anyhow::bail!("invalid {env_name}={text:?}; expected 0/1 or false/true"),
+    }
+}
+
+fn resolve_v8_native_direct_tokio_point(value: Option<&std::ffi::OsStr>) -> anyhow::Result<bool> {
+    #[cfg(test)]
+    if let Some(enabled) = V8_NATIVE_DIRECT_TOKIO_POINT_TEST_OVERRIDE.with(std::cell::Cell::get) {
+        return Ok(enabled);
+    }
+    parse_v8_native_direct_tokio_point(value, WAL_V8_NATIVE_DIRECT_TOKIO_POINT_ENV)
+}
+
+pub(crate) fn v8_native_direct_tokio_point_from_env() -> anyhow::Result<bool> {
+    resolve_v8_native_direct_tokio_point(
+        std::env::var_os(WAL_V8_NATIVE_DIRECT_TOKIO_POINT_ENV).as_deref(),
+    )
+}
+
 struct PreparedV8PointPut<'a> {
     prefixed: Vec<u8>,
     point_scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,
@@ -176,6 +236,7 @@ impl WalCpuPhaseTimer {
 /// admission. The synchronous append may already have written or synced its
 /// batch, so conservatively require recovery even if the panic preceded I/O.
 struct VersionedCommitUnwindGuard<'a> {
+    extent_pending: bool,
     mvcc: &'a LsmMvccInner,
     commit_ts: u64,
     enabled: bool,
@@ -183,6 +244,10 @@ struct VersionedCommitUnwindGuard<'a> {
 
 impl Drop for VersionedCommitUnwindGuard<'_> {
     fn drop(&mut self) {
+        if self.extent_pending {
+            self.mvcc.poison_commit_ts(self.commit_ts);
+            return;
+        }
         if self.enabled && std::thread::panicking() {
             self.mvcc.poison_commit_ts(self.commit_ts);
         }
@@ -1218,6 +1283,7 @@ impl LsmMvccInner {
         commit_ts: u64,
     ) -> VersionedCommitUnwindGuard<'_> {
         VersionedCommitUnwindGuard {
+            extent_pending: false,
             mvcc: self,
             commit_ts,
             enabled: memtable.uses_v7_wal() || memtable.uses_v8_wal(),
@@ -2158,6 +2224,80 @@ impl LsmMvccInner {
             #[cfg(feature = "bench")]
             &mut cpu_attribution,
         )
+    }
+
+    /// Execute a V8 Native Async point put directly on the Tokio task using the
+    /// original synchronous `Mutex` sequencer, offloading only slow tail
+    /// reclamation and pending extent preparation to `BlockingExecutor::run_wal_io`.
+    pub(crate) async fn write_v8_point_direct_tokio(
+        &self,
+        storage: &crate::lsm_storage::LsmStorageInner,
+        memtable: &Arc<MemTable>,
+        input: (&[u8], &[u8]),
+        credit: crate::wal::v8::parallel::WalV8AsyncResourceCredit,
+        on_admitted: impl FnOnce(),
+    ) -> anyhow::Result<Option<(WalPublish, crate::lsm_storage::write_gate::MemtableLease)>> {
+        let (key, value) = input;
+        let lease = storage.active_memtable_lock.read_async().await;
+        if !Arc::ptr_eq(memtable, &storage.state.load().memtable) {
+            return Ok(None);
+        }
+        let (prefixed, batch) = Self::build_v8_point_batch(key, value);
+        let mut prepared = self.prepare_v8_point_put(
+            &batch,
+            prefixed,
+            memtable,
+            #[cfg(feature = "bench")]
+            &mut None,
+        )?;
+        prepared.point_scratch = prepared.point_scratch.with_async_credit(Some(credit));
+        let lease =
+            if let Some(reclaim) = memtable.prepare_native_point(&mut prepared.point_scratch)? {
+                let (resources, lease) = storage
+                    .blocking
+                    .run_wal_io(move || (reclaim(), lease))
+                    .await;
+                let (resources, credit) = resources?;
+                prepared.point_scratch = prepared.point_scratch.with_async_credit(Some(credit));
+                prepared.point_scratch.restore_resources(resources);
+                lease
+            } else {
+                lease
+            };
+        let mut admitted = {
+            let _write_lock_guard = self.write_lock.lock();
+            self.admit_v8_point_put_locked(
+                prepared,
+                memtable,
+                None,
+                #[cfg(feature = "bench")]
+                &mut None,
+            )?
+        };
+        on_admitted();
+        let lease = if let Some(work) = admitted
+            .frame_job
+            .as_ref()
+            .and_then(|job| job.pending_extent())
+        {
+            // From here until the worker returns, cancellation or I/O failure
+            // must poison the assigned timestamp as well as the dropped job.
+            admitted._unwind_guard.extent_pending = true;
+            let (result, lease) = storage.blocking.run_wal_io(move || (work(), lease)).await;
+            result?;
+            admitted._unwind_guard.extent_pending = false;
+            lease
+        } else {
+            lease
+        };
+        let published = self.finish_v8_point_put_submission(
+            key,
+            admitted,
+            memtable,
+            #[cfg(feature = "bench")]
+            &mut None,
+        )?;
+        Ok(Some((published, lease)))
     }
 
     fn write_v8_parallel_wal_only(
@@ -4818,5 +4958,21 @@ mod v8_native_async_tests {
 
         let clamped = mvcc.next_pitr_recorded_at(std::time::UNIX_EPOCH).unwrap();
         assert_eq!(clamped, later);
+    }
+
+    #[test]
+    fn parse_v8_native_direct_tokio_point_accepts_default_booleans_and_rejects_invalid() {
+        use super::resolve_v8_native_direct_tokio_point;
+        assert!(!resolve_v8_native_direct_tokio_point(None).unwrap());
+        assert!(!resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new(""))).unwrap());
+        assert!(!resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("0"))).unwrap());
+        assert!(
+            !resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("false"))).unwrap()
+        );
+        assert!(resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("1"))).unwrap());
+        assert!(resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("true"))).unwrap());
+        assert!(resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("TRUE"))).unwrap());
+        assert!(resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("yes"))).is_err());
+        assert!(resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("2"))).is_err());
     }
 }

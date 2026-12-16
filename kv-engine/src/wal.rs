@@ -2875,7 +2875,6 @@ impl Wal {
             .map(Some)
     }
 
-    #[cfg(test)]
     pub(crate) fn v8_worker_durability_enabled(&self) -> bool {
         self.v8_parallel
             .as_ref()
@@ -3438,6 +3437,23 @@ impl Wal {
             None,
             guard,
         )
+    }
+
+    pub(crate) fn prepare_native_point(
+        &self,
+        scratch: &mut v8::leader::WalV8PointAdmissionScratch<'_>,
+    ) -> Result<Option<v8::leader::PointReclaim>> {
+        ensure!(
+            !self.poisoned.load(Ordering::Acquire),
+            "WAL is poisoned due to a previous I/O error"
+        );
+        let writer = self
+            .v8_parallel
+            .as_ref()
+            .context("v8 WAL has no Parallel writer")?;
+        writer
+            .prepare_native_point(scratch)
+            .inspect_err(|e| self.record_v8_parallel_error(writer, e))
     }
 
     pub(crate) fn prepare_v8_point_admission_resources(

@@ -187,6 +187,10 @@ impl<'a> WalV8PointAdmissionScratch<'a> {
         self.async_credit.is_some()
     }
 
+    pub(crate) fn restore_resources(&mut self, resources: WalV8AdmissionResources) {
+        self.prepared_resources = Some(resources);
+    }
+
     pub(crate) fn has_prepared_resources(&self) -> bool {
         self.prepared_resources.is_some()
     }
@@ -368,7 +372,53 @@ pub(crate) struct WalV8ParallelOwner {
     driver_thread: Option<thread::ThreadId>,
 }
 
+pub(crate) type PointReclaim =
+    Box<dyn FnOnce() -> Result<(WalV8AdmissionResources, WalV8AsyncResourceCredit)> + Send>;
+
 impl WalV8ParallelOwner {
+    // The initial ledger reservation only updates accounting. Reclamation
+    // can truncate and sync the WAL, so transfer that work to the executor.
+    pub(crate) fn prepare_native_point(
+        &self,
+        scratch: &mut WalV8PointAdmissionScratch<'_>,
+    ) -> Result<Option<PointReclaim>> {
+        ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+        let logical = u64::try_from(scratch.prepared.logical_batch_bytes())?;
+        let size = scratch.prepared.frame_buffer_bytes();
+        let frame = u64::try_from(size)?;
+        let reservation = self
+            .reservation_owner
+            .as_ref()
+            .map(|owner| owner.reserve_batch(logical, frame))
+            .transpose();
+        let buffer = scratch.preallocated_buffer.take();
+        if let Err(error) = &reservation
+            && matches!(
+                error.downcast_ref::<WalV7ReservationError>(),
+                Some(WalV7ReservationError::SourceSpoolLimit { .. })
+            )
+            && self.io.extent_preallocator.is_some()
+        {
+            let writer = self.writer.clone();
+            let credit = scratch
+                .async_credit
+                .take()
+                .context("missing native point credit")?;
+            return Ok(Some(Box::new(move || {
+                let resources = writer
+                    .reserve_and_allocate_batch_resources(logical, frame, size, buffer, false)?;
+                Ok((resources, credit))
+            })));
+        }
+        scratch.restore_resources(self.allocate_batch_resources(
+            reservation?,
+            size,
+            buffer,
+            false,
+        )?);
+        Ok(None)
+    }
+
     pub(crate) fn open(writer: WalV8ParallelWriter) -> Result<Self> {
         let segment_owned = writer.requested_segment_driver_enabled;
 
@@ -3788,6 +3838,8 @@ struct WalV8ExtentPreallocator {
     #[cfg(test)]
     before_wait_detached_release_hook: WalV8LookaheadWorkerHook,
     #[cfg(test)]
+    before_reclaim_sync: WalV8LookaheadWorkerHook,
+    #[cfg(test)]
     before_try_check_hook: WalV8LookaheadWorkerHook,
 }
 
@@ -4082,6 +4134,8 @@ impl WalV8ExtentPreallocator {
             #[cfg(test)]
             before_wait_detached_release_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
+            before_reclaim_sync: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
             before_try_check_hook: Arc::new(Mutex::new(None)),
         })
     }
@@ -4284,25 +4338,31 @@ impl WalV8ExtentPreallocator {
         state: &mut WalV8ExtentPreallocationState,
         start: u64,
         end: u64,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         if !self.strategy.is_point_only() || start >= end {
-            return Ok(());
+            return Ok(end.max(start));
         }
 
+        let mut publish_end = start;
         let mut extent_start = self.extent_window_start(start)?;
         while extent_start < end {
-            state
+            let selected = state
                 .extent_policies
                 .insert_if_absent(extent_start, WalV8ExtentPolicy::FallocateOnly)?;
-            extent_start = extent_start
+            if selected != WalV8ExtentPolicy::FallocateOnly {
+                break;
+            }
+            let window_end = extent_start
                 .checked_add(self.window_bytes)
                 .context("V8 extent policy cursor overflows")?;
+            publish_end = window_end.min(end);
+            extent_start = window_end;
         }
 
         #[cfg(feature = "bench")]
         record_extent_policy_map_len(state);
 
-        Ok(())
+        Ok(publish_end)
     }
 
     fn set_extent_pending_event_driven(&self, enabled: bool) {
@@ -4437,13 +4497,9 @@ impl WalV8ExtentPreallocator {
             required_end <= self.max_file_size,
             "V8 sliding extent preparation exceeds the WAL segment limit"
         );
-        let (_preparation_timer, _preparation) = self
-            .strategy
-            .uses_lookahead()
-            .then(|| {
-                mutex_diagnostics::lock(&self.preparation_lock, MutexLockKind::ExtentPreparation)
-            })
-            .unzip();
+        // Serialize even exact foreground preparation with suffix reclamation.
+        let (_preparation_timer, _preparation) =
+            mutex_diagnostics::lock(&self.preparation_lock, MutexLockKind::ExtentPreparation);
         let mut state = self.state.lock();
         if let Some(failure) = &state.failure {
             anyhow::bail!("V8 extent preparation failed: {failure}");
@@ -4475,11 +4531,13 @@ impl WalV8ExtentPreallocator {
             drop(_preparation_timer);
             return self.wait_for_prepared_through(target_end);
         }
+        let allocated_start = state.allocated_end;
+        let slack_start = required_end.max(allocated_start);
         let mut slack_reservation = None;
-        if target_end > required_end
+        if target_end > slack_start
             && let Some(owner) = &self.reservation_owner
         {
-            let slack_bytes = target_end - required_end;
+            let slack_bytes = target_end - slack_start;
             let charged_bytes = round_up_extent_charge(slack_bytes, self.source_allocation_unit)?;
             match owner.reserve_extent_slack(charged_bytes) {
                 Ok(reservation_id) => slack_reservation = Some((reservation_id, charged_bytes)),
@@ -4487,70 +4545,101 @@ impl WalV8ExtentPreallocator {
                     // Ticket reservations already cover the exact DATA and
                     // worst-case FRONTIER prefix. If quota cannot cover the
                     // speculative suffix, allocate only that required prefix.
-                    target_end = required_end;
+                    target_end = slack_start;
                 }
                 Err(error) => return Err(error.into()),
             }
         }
 
-        let prepared_start = state.allocated_end;
         if let Some((reservation_id, charged_bytes)) = slack_reservation.take() {
             // Keep the charge reachable even if fallocate fails after
             // partially allocating the speculative suffix.
             state.slack.push(WalV8ExtentSlack {
-                start: required_end,
+                start: slack_start,
                 end: target_end,
                 reservation_id,
                 charged_bytes,
                 pending_release_bytes: 0,
             });
         }
+        let mut preallocation_disabled = state.window_preallocation_disabled;
+        drop(state);
+
         #[cfg(feature = "bench")]
         let started_at = Instant::now();
         #[cfg(feature = "bench")]
         let mut fallocate_calls = 0_u64;
-        let prepared_end = fallocate_sliding_extent_with_fallback(
-            prepared_start,
-            required_end,
-            target_end,
-            &mut state.window_preallocation_disabled,
-            |start, end| {
-                #[cfg(feature = "bench")]
-                {
-                    fallocate_calls = fallocate_calls.saturating_add(1);
-                }
-                fallocate(start, end)
-            },
-        );
+        let prepared_end = if target_end > allocated_start {
+            fallocate_sliding_extent_with_fallback(
+                allocated_start,
+                required_end,
+                target_end,
+                &mut preallocation_disabled,
+                |start, end| {
+                    #[cfg(feature = "bench")]
+                    {
+                        fallocate_calls = fallocate_calls.saturating_add(1);
+                    }
+                    fallocate(start, end)
+                },
+            )
+        } else {
+            Ok(allocated_start)
+        };
+        #[cfg(feature = "bench")]
+        let elapsed_ns = u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        let mut state = self.state.lock();
+        state.window_preallocation_disabled = preallocation_disabled;
         #[cfg(feature = "bench")]
         {
             state.fallocate_calls = state.fallocate_calls.saturating_add(fallocate_calls);
-            let elapsed_ns = u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
             state.fallocate_elapsed_ns = state.fallocate_elapsed_ns.saturating_add(elapsed_ns);
             state.elapsed_ns = state.elapsed_ns.saturating_add(elapsed_ns);
         }
         let prepared_end = prepared_end?;
+        if let Some(failure) = &state.failure {
+            anyhow::bail!("V8 extent preparation failed: {failure}");
+        }
+        ensure!(
+            state.allocated_end == allocated_start,
+            "V8 sliding extent preparation lost its serialized allocation prefix"
+        );
         target_end = prepared_end;
-        let prepared_start = state.prepared_end;
-        self.claim_fallocate_only_windows(&mut state, prepared_start, target_end)?;
         #[cfg(feature = "bench")]
-        let allocated_bytes = target_end - prepared_start;
+        let allocated_bytes = target_end - allocated_start;
 
         state.allocated_end = target_end;
-        state.prepared_end = target_end;
-        self.prepared_end_atomic
-            .store(target_end, std::sync::atomic::Ordering::Release);
         #[cfg(feature = "bench")]
         {
             state.allocated_bytes = state.allocated_bytes.saturating_add(allocated_bytes);
+        }
+        let old_prepared_end = state.prepared_end;
+        let publish_end =
+            self.claim_fallocate_only_windows(&mut state, old_prepared_end, target_end)?;
+        let advanced = publish_end > old_prepared_end;
+        if advanced {
+            state.prepared_end = publish_end;
+            self.prepared_end_atomic
+                .store(publish_end, std::sync::atomic::Ordering::Release);
+        }
+        let should_wake = advanced
+            && self
+                .extent_pending_wake
+                .mark_prepared_end_advanced(publish_end);
+        if self.strategy.is_point_only() && state.prepared_end < required_end {
+            drop(state);
+            if should_wake {
+                self.extent_pending_wake.trigger_wake();
+            }
+            drop(_preparation);
+            drop(_preparation_timer);
+            return self.wait_for_prepared_through(required_end);
         }
         ensure!(
             state.prepared_end >= required_end,
             "V8 sliding extent preparation did not cover the requested write"
         );
-        let should_wake = self
-            .extent_pending_wake
-            .mark_prepared_end_advanced(target_end);
         drop(state);
         if should_wake {
             self.extent_pending_wake.trigger_wake();
@@ -4773,31 +4862,35 @@ impl WalV8ExtentPreallocator {
         Ok(flushed_any || waited_for_detached)
     }
 
-    /// Discard unused physical space before retrying quota admission. The
-    /// caller must exclude new coordinate assignments until this returns and
-    /// include every admitted DATA and reserved FRONTIER in `allocated_tail`.
-    fn discard_speculative_tail(&self, allocated_tail: u64) -> Result<()> {
+    // Serialize with both foreground and background preparation before taking
+    // coordinator locks. Freeze physical readiness, not logical assignment.
+    fn reclaim_tail(&self, coordinator: &WalV8ParallelCoordinator) -> Result<()> {
+        let _exclusive = self.preparation_lock.lock();
+        let frozen = coordinator.with_allocation_tail(|tail| self.freeze_suffix(tail))?;
+        self.discard_frozen_suffix(frozen)
+    }
+
+    #[cfg(test)]
+    fn discard_speculative_tail(&self, tail: u64) -> Result<()> {
+        let _exclusive = self.preparation_lock.lock();
+        self.discard_frozen_suffix(self.freeze_suffix(tail)?)
+    }
+
+    fn freeze_suffix(&self, allocated_tail: u64) -> Result<Option<u64>> {
         ensure!(
             (self.start_offset..=self.max_file_size).contains(&allocated_tail)
                 && allocated_tail.is_multiple_of(FRAME_LEN_U64),
             "invalid v8 extent reclamation tail"
         );
-        let Some(owner) = &self.reservation_owner else {
-            return Ok(());
-        };
-        let (_preparation_timer, _preparation) = self
-            .strategy
-            .uses_lookahead()
-            .then(|| {
-                mutex_diagnostics::lock(&self.preparation_lock, MutexLockKind::ExtentPreparation)
-            })
-            .unzip();
+        if self.reservation_owner.is_none() {
+            return Ok(None);
+        }
         let mut state = self.state.lock();
         state.window_preallocation_disabled = true;
         self.last_lookahead_extent_start
             .store(u64::MAX, std::sync::atomic::Ordering::Release);
         if state.slack.iter().all(|window| window.charged_bytes == 0) {
-            return Ok(());
+            return Ok(None);
         }
 
         // Keep this conservative even if truncation or sync fails after
@@ -4810,12 +4903,35 @@ impl WalV8ExtentPreallocator {
         state.allocated_end = state.allocated_end.min(allocated_tail);
         state.requested_end = state.requested_end.min(allocated_tail);
         state.extent_policies.truncate_before(allocated_tail);
+        Ok(Some(allocated_tail))
+    }
+
+    // All previously assigned DATA and FRONTIER ranges end at or below the
+    // snapshot. New assignments observe the lowered watermark via the allocator
+    // lock. They may enqueue lookahead requests but cannot prepare the suffix
+    // until the exclusive preparation guard is released. Preserve those requests.
+    fn discard_frozen_suffix(&self, frozen: Option<u64>) -> Result<()> {
+        let Some(allocated_tail) = frozen else {
+            return Ok(());
+        };
+        let owner = self.reservation_owner.as_ref().expect("charged extent");
         self.data_file
             .set_len(allocated_tail)
             .context("truncate speculative v8 WAL extent tail")?;
+        #[cfg(test)]
+        if let Some(hook) = self.before_reclaim_sync.lock().take() {
+            hook();
+        }
         self.data_file
             .sync_data()
             .context("sync reclaimed v8 WAL extent tail")?;
+        let mut state = self.state.lock();
+        ensure!(
+            state.prepared_end <= allocated_tail && state.allocated_end <= allocated_tail,
+            "v8 extent advanced during suffix reclamation"
+        );
+        // Transfers below the snapshot can proceed during sync. Only release
+        // the charges still present after those transfers.
         for window in &mut state.slack {
             owner.release_extent_slack(window.reservation_id, window.charged_bytes)?;
             window.charged_bytes = 0;
@@ -4941,9 +5057,11 @@ impl WalV8ExtentLookaheadWorker {
                         required_end,
                     )?
                 };
+                let allocated_start = state_guard.allocated_end;
+                let slack_start = required_end.max(allocated_start);
                 let mut slack_reservation = None;
-                if target_end > required_end {
-                    let slack_bytes = target_end - required_end;
+                if target_end > slack_start {
+                    let slack_bytes = target_end - slack_start;
                     let charged_bytes =
                         round_up_extent_charge(slack_bytes, owner.source_allocation_unit())?;
                     match owner.reserve_extent_slack(charged_bytes) {
@@ -4951,7 +5069,7 @@ impl WalV8ExtentLookaheadWorker {
                             slack_reservation = Some((reservation_id, charged_bytes));
                         }
                         Err(WalV7ReservationError::SourceSpoolLimit { .. }) => {
-                            target_end = required_end;
+                            target_end = slack_start;
                         }
                         Err(error) => return Err(error.into()),
                     }
@@ -4959,14 +5077,13 @@ impl WalV8ExtentLookaheadWorker {
 
                 if let Some((reservation_id, charged_bytes)) = slack_reservation {
                     state_guard.slack.push(WalV8ExtentSlack {
-                        start: required_end,
+                        start: slack_start,
                         end: target_end,
                         reservation_id,
                         charged_bytes,
                         pending_release_bytes: 0,
                     });
                 }
-                let allocated_start = state_guard.allocated_end;
                 let mut preallocation_disabled = state_guard.window_preallocation_disabled;
                 drop(state_guard);
 
@@ -14605,6 +14722,37 @@ pub(crate) struct WalV8ProducerCpuPhases {
 }
 
 impl WalV8FrameJob<'_> {
+    /// Assigned offsets are protected against speculative tail truncation.
+    /// A ready extent stays ready through DATA submission.
+    pub(crate) fn pending_extent(
+        &self,
+    ) -> Option<impl FnOnce() -> Result<()> + Send + 'static + use<>> {
+        let io = &self.writer.io;
+        let end = self
+            .assignment
+            .first_data_offset
+            .saturating_add(self.expected_frame_bytes as u64);
+        let ready = io
+            .extent_preallocator
+            .as_ref()
+            .is_none_or(|p| p.is_prepared_fast(end));
+        #[cfg(feature = "bench")]
+        let ready = ready
+            && io.extent_preparation.as_ref().is_none_or(|p| {
+                p.state
+                    .try_lock()
+                    .is_some_and(|s| s.failure.is_none() && end <= s.prepared_end)
+            });
+        if ready {
+            return None;
+        }
+        let io = io.clone();
+        Some(move || {
+            io.request_extent_preparation_through(end)?;
+            io.ensure_extent_prepared_through(end)
+        })
+    }
+
     pub(crate) fn assignment(&self) -> WalV8BatchAssignment {
         self.assignment
     }
@@ -17178,8 +17326,7 @@ impl WalV8ParallelWriter {
                     ) => {}
                 Err(retry_error) => return Err(retry_error),
             }
-            self.coordinator
-                .with_allocation_tail(|tail| preallocator.discard_speculative_tail(tail))?;
+            preallocator.reclaim_tail(&self.coordinator)?;
 
             return owner.reserve_batch(logical_bytes, frame_bytes).map(Some);
         }
@@ -17246,7 +17393,16 @@ impl WalV8ParallelWriter {
         let reservation = self.reserve_batch_resources(logical_bytes, frame_bytes);
         #[cfg(feature = "bench")]
         reserve_timer.finish();
-        let reservation = reservation?;
+        self.allocate_batch_resources(reservation?, buffer_bytes, preallocated_buffer, in_lock)
+    }
+
+    fn allocate_batch_resources(
+        &self,
+        reservation: Option<WalV7OwnedBatchReservation>,
+        buffer_bytes: usize,
+        preallocated_buffer: Option<WalV8PointBufferPreallocation>,
+        in_lock: bool,
+    ) -> Result<WalV8AdmissionResources> {
         #[cfg(feature = "bench")]
         let used_preallocated = preallocated_buffer.is_some();
         #[cfg(feature = "bench")]
@@ -37719,9 +37875,7 @@ mod tests {
         // `self.submission.lock()` and parks in `submission.pending`.
         j1.finish()?;
         if let Some(preallocator) = &owner.io.extent_preallocator {
-            owner
-                .coordinator
-                .with_allocation_tail(|tail| preallocator.discard_speculative_tail(tail))?;
+            preallocator.reclaim_tail(&owner.coordinator)?;
             assert!(
                 preallocator.prepared_end_atomic.load(Ordering::Acquire) >= t1_end,
                 "tail discard shrunk prepared extent below already-admitted T1"
@@ -44896,6 +45050,111 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn cancelled_spool_reclaim_keeps_credit_and_unlocks_coordinator() -> Result<()> {
+        use crate::blocking_executor::BlockingExecutor;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cancel-reclaim.wal");
+        let installed = install_empty(&path, header())?;
+        let limit = 64 * 1024;
+        let window = 4 * FRAME_LEN_U64;
+        let (writer, quota, extent) = match open_extent_accounted_parallel_writer(
+            &path,
+            &installed,
+            limit,
+            limit + FIXED_IMAGE_TEST_BYTES + window + FRAME_LEN_U64,
+            window,
+        ) {
+            Ok(v) => v,
+            Err(e) if is_io_uring_unavailable_error(&e) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let owner = WalV8ParallelOwner::open(writer)?;
+        let end = installed.image_len + FRAME_LEN_U64;
+        // An independently prepared writer can be assigned while sync is paused.
+        let other = batch(20);
+        let mut waiting = WalV8PointAdmissionScratch::new(owner.preflight_batch_with_write_class(
+            &other,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?);
+        owner.prepare_point_admission_resources(&mut waiting)?;
+        let charged = quota.image_owner().snapshot().source_spool_bytes;
+        extent.ensure_prepared_through(end)?;
+        let input = batch(10);
+        let prepared = owner.preflight_batch_with_write_class(
+            &input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?;
+        let bytes = (prepared.logical_batch_bytes() + prepared.frame_buffer_bytes()) as u64;
+        let credit = owner.coordinator.acquire_resource_credit_blocking(bytes)?;
+        let mut scratch = WalV8PointAdmissionScratch::new(prepared).with_async_credit(Some(credit));
+        owner
+            .point_buffer_preallocation_test_override
+            .store(true, Ordering::Relaxed);
+        assert!(owner.try_preallocate_point_buffer(&mut scratch));
+        let reclaim = owner
+            .prepare_native_point(&mut scratch)?
+            .context("expected pressure")?;
+        drop(scratch);
+
+        let (paused, ready) = tokio::sync::oneshot::channel();
+        let paused = Mutex::new(Some(paused));
+        let (resume, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        *extent.before_reclaim_sync.lock() = Some(Arc::new(move || {
+            paused.lock().take().unwrap().send(()).unwrap();
+            wait.lock().recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        let pool = Arc::new(BlockingExecutor::new(1));
+        let worker = pool.clone();
+        let task = tokio::spawn(async move { worker.run_wal_io(reclaim).await });
+        ready.await?;
+        task.abort();
+        assert!(matches!(task.await, Err(e) if e.is_cancelled()));
+        // The file has been truncated but sync has not returned. Both coordinator
+        // locks and extent metadata must remain available and quota must stay charged.
+        owner.coordinator.with_allocation_tail(|tail| {
+            assert_eq!(tail, installed.image_len);
+            assert_eq!(extent.state.try_lock().unwrap().prepared_end, tail);
+            Ok(())
+        })?;
+        assert!(!extent.is_prepared_fast(end));
+        assert!(extent.preparation_lock.try_lock().is_none());
+        assert_eq!(owner.coordinator.reserved_credit_tickets(), 1);
+        assert_eq!(
+            owner
+                .point_buffer_preallocations_in_flight
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert!(quota.image_owner().snapshot().source_spool_bytes > charged);
+        let job = owner.admit_prepared_point_batch(waiting, other.commit_ts, other.recorded_at)?;
+        assert_eq!(job.assignment().first_data_offset, installed.image_len);
+        assert!(job.pending_extent().is_some());
+        resume.send(())?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while owner.coordinator.reserved_credit_tickets() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(
+            owner
+                .point_buffer_preallocations_in_flight
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(quota.image_owner().snapshot().source_spool_bytes, charged);
+        job.finish()?;
+        owner.sync()?;
+        assert!(extent.is_prepared_fast(end));
+        assert!(std::fs::metadata(&path)?.len() >= end);
+        owner.close_segment_driver()?;
+        Ok(())
+    }
+
     #[test]
     fn prelock_prepare_point_resources_handles_source_spool_limit_and_admits() -> Result<()> {
         const SEGMENT_LIMIT: u64 = 64 * 1024;
@@ -44960,6 +45219,89 @@ mod tests {
         job.finish()?;
         writer.advance_frontier_through(ticket)?;
         drop(writer);
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_prepared_through_with_releases_state_lock_and_preserves_concurrent_lookahead_policy()
+    -> Result<()> {
+        const SEGMENT_LIMIT: u64 = 128 * 1024;
+        const WINDOW_BYTES: u64 = FRAME_LEN_U64 * 4;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("point-only-fallocate-lock.wal");
+        let fixture = point_only_extent_preallocator_fixture(&path, SEGMENT_LIMIT, WINDOW_BYTES)?;
+        let preallocator = &fixture.preallocator;
+
+        let required_end = fixture.required_end;
+        let window_end = fixture.window_end;
+        let second_window_start = window_end;
+        let second_window_end = second_window_start + WINDOW_BYTES;
+
+        // First prepare across the first window; during fallocate, state lock must be
+        // unlocked while preparation_lock remains held.
+        let mut saw_state_unlocked = false;
+        let mut saw_prep_locked = false;
+        preallocator.ensure_prepared_through_with(required_end, |_start, _end| {
+            saw_state_unlocked = preallocator.state.try_lock().is_some();
+            saw_prep_locked = preallocator.preparation_lock.try_lock().is_none();
+            Ok(())
+        })?;
+        assert!(
+            saw_state_unlocked,
+            "extent state lock must be dropped during fallocate"
+        );
+        assert!(
+            saw_prep_locked,
+            "preparation_lock must remain held during fallocate"
+        );
+        assert_eq!(preallocator.state.lock().prepared_end, window_end);
+        preallocator.consume_source_credit(fixture.start_offset, window_end)?;
+        preallocator.flush_pending_slack_releases()?;
+        assert_eq!(
+            fixture.owner.image_owner().snapshot().source_spool_bytes,
+            FIXED_IMAGE_TEST_BYTES
+        );
+
+        // Next, advance into window 2 while a concurrent writer registers
+        // window 2 as Lookahead during `fallocate`: `register_extent_policy`
+        // must succeed without blocking, `allocated_end` advances to
+        // `second_window_end`, the `Lookahead` policy is preserved, and the
+        // background lookahead worker zero-fills window 2 to complete preparation
+        // without double-charging extent slack.
+        let mut reg_result = None;
+        let window2_required_end = window_end + FRAME_LEN_U64;
+        preallocator.ensure_prepared_through_with(window2_required_end, |_, _| {
+            reg_result = Some(preallocator.register_extent_policy(
+                second_window_start,
+                second_window_end,
+                WalV8ExtentPolicy::Lookahead,
+            ));
+            Ok(())
+        })?;
+        assert!(
+            reg_result.transpose().is_ok(),
+            "register_extent_policy must succeed without blocking during fallocate"
+        );
+        {
+            let state = preallocator.state.lock();
+            assert_eq!(state.allocated_end, second_window_end);
+            assert_eq!(state.prepared_end, second_window_end);
+            assert_eq!(
+                state.extent_policies.get(second_window_start),
+                Some(WalV8ExtentPolicy::Lookahead)
+            );
+        }
+        assert_eq!(
+            fixture.owner.image_owner().snapshot().source_spool_bytes,
+            FIXED_IMAGE_TEST_BYTES + (second_window_end - window2_required_end)
+        );
+        preallocator.consume_source_credit(second_window_start, second_window_end)?;
+        preallocator.flush_pending_slack_releases()?;
+        assert_eq!(
+            fixture.owner.image_owner().snapshot().source_spool_bytes,
+            FIXED_IMAGE_TEST_BYTES
+        );
         Ok(())
     }
 }
