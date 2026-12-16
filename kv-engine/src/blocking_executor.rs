@@ -124,6 +124,19 @@ pub(crate) struct BlockingExecutor {
     active_sum: Arc<AtomicU64>,
 }
 
+/// RAII guard that releases the WAL I/O semaphore permit BEFORE notifying waiters.
+pub(crate) struct WalIoSlotGuard {
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    released: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for WalIoSlotGuard {
+    fn drop(&mut self) {
+        drop(self.slot.take());
+        self.released.notify_waiters();
+    }
+}
+
 /// RAII guard that decrements the active count on drop.
 struct DecrementOnDrop(Arc<AtomicUsize>);
 
@@ -199,13 +212,19 @@ impl BlockingExecutor {
         .expect("blocking task panicked")
     }
 
-    pub(crate) fn try_acquire_wal_io_slot(
-        &self,
-    ) -> anyhow::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+    pub(crate) fn try_acquire_wal_io_slot(&self) -> anyhow::Result<Option<WalIoSlotGuard>> {
         if self.wal_worker.is_poisoned() {
             anyhow::bail!("wal-slow-io worker is poisoned");
         }
-        Ok(self.wal_io.clone().try_acquire_owned().ok())
+        Ok(self
+            .wal_io
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .map(|slot| WalIoSlotGuard {
+                slot: Some(slot),
+                released: Arc::clone(&self.wal_io_released),
+            }))
     }
 
     pub(crate) fn wal_io_released_notified(&self) -> tokio::sync::futures::OwnedNotified {
@@ -214,7 +233,7 @@ impl BlockingExecutor {
 
     pub(crate) async fn run_wal_io_with_slot<F, R>(
         &self,
-        slot: tokio::sync::OwnedSemaphorePermit,
+        slot: WalIoSlotGuard,
         f: F,
     ) -> anyhow::Result<R>
     where
@@ -223,32 +242,14 @@ impl BlockingExecutor {
     {
         if self.wal_worker.is_poisoned() {
             drop(slot);
-            self.wal_io_released.notify_waiters();
             anyhow::bail!("wal-slow-io worker is poisoned");
         }
-        let released = Arc::clone(&self.wal_io_released);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let dispatch_res = self.wal_worker.dispatch(Box::new(move || {
-            struct ReleaseGuard {
-                _slot: tokio::sync::OwnedSemaphorePermit,
-                released: Arc<tokio::sync::Notify>,
-            }
-            impl Drop for ReleaseGuard {
-                fn drop(&mut self) {
-                    self.released.notify_waiters();
-                }
-            }
-            let _guard = ReleaseGuard {
-                _slot: slot,
-                released,
-            };
+        self.wal_worker.dispatch(Box::new(move || {
+            let _slot = slot;
             let result = f();
             let _ = done_tx.send(result);
-        }));
-        if let Err(err) = dispatch_res {
-            self.wal_io_released.notify_waiters();
-            return Err(err);
-        }
+        }))?;
         done_rx
             .await
             .map_err(|_| anyhow::anyhow!("wal-slow-io worker panicked"))
@@ -271,7 +272,14 @@ impl BlockingExecutor {
             .acquire_owned()
             .await
             .map_err(|_| anyhow::anyhow!("WAL I/O semaphore closed"))?;
-        self.run_wal_io_with_slot(slot, f).await
+        self.run_wal_io_with_slot(
+            WalIoSlotGuard {
+                slot: Some(slot),
+                released: Arc::clone(&self.wal_io_released),
+            },
+            f,
+        )
+        .await
     }
 
     /// Run a fallible synchronous closure on the blocking thread pool.
@@ -598,5 +606,50 @@ mod tests {
             .expect("coalesced waiter must wake when slot is released")
             .unwrap();
         assert!(executor.try_acquire_wal_io_slot().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn wal_io_slot_guard_releases_permit_before_waking_waiters() {
+        let executor = super::Arc::new(BlockingExecutor::new(1));
+        let slot = executor.try_acquire_wal_io_slot().unwrap().unwrap();
+        let notified = executor.wal_io_released_notified();
+        let waiter_exec = super::Arc::clone(&executor);
+        let waiter = tokio::spawn(async move {
+            notified.await;
+            // Must succeed immediately on the very first wake because
+            // WalIoSlotGuard::drop releases the permit before notify_waiters().
+            assert!(
+                waiter_exec.try_acquire_wal_io_slot().unwrap().is_some(),
+                "woken waiter must observe the released permit immediately"
+            );
+        });
+        tokio::task::yield_now().await;
+        drop(slot);
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("early slot drop must wake coalesced waiters")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wal_io_slot_waiter_wakes_and_observes_poison_on_worker_panic() {
+        let executor = super::Arc::new(BlockingExecutor::new(1));
+        let slot = executor.try_acquire_wal_io_slot().unwrap().unwrap();
+        let notified = executor.wal_io_released_notified();
+        let waiter_exec = super::Arc::clone(&executor);
+        let waiter = tokio::spawn(async move {
+            notified.await;
+            assert!(waiter_exec.try_acquire_wal_io_slot().is_err());
+        });
+        tokio::task::yield_now().await;
+        let res = executor
+            .run_wal_io_with_slot(slot, || -> usize { panic!("slot panic") })
+            .await;
+        assert!(res.is_err());
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("worker panic must release slot and wake waiter")
+            .unwrap();
+        assert_eq!(executor.wal_io.available_permits(), 1);
     }
 }

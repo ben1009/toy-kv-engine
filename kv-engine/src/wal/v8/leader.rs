@@ -101,6 +101,7 @@ const MAX_POINT_BUFFER_PREALLOCATIONS: usize = 16;
 const DATA_GROUP_JOIN_BUDGET: Duration = Duration::from_micros(10);
 const WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES: u64 = 1 << 20;
 const WAL_V8_EXTENT_LOOKAHEAD_ENV: &str = "TOYKV_WAL_V8_EXTENT_LOOKAHEAD";
+const WAL_V8_EXTENT_WINDOW_KIB_ENV: &str = "TOYKV_WAL_V8_EXTENT_WINDOW_KIB";
 
 #[cfg(feature = "bench")]
 fn data_completion_to_frontier_start_ns(
@@ -1187,6 +1188,33 @@ fn wal_v8_extent_lookahead_from_environment() -> Result<bool> {
     wal_v8_extent_lookahead_from_value(std::env::var_os(WAL_V8_EXTENT_LOOKAHEAD_ENV).as_deref())
 }
 
+fn wal_v8_extent_window_bytes_from_value(value: Option<&OsStr>) -> Result<u64> {
+    let Some(value) = value else {
+        return Ok(WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES);
+    };
+    let text = value.to_str().ok_or_else(|| {
+        anyhow::anyhow!(
+            "{WAL_V8_EXTENT_WINDOW_KIB_ENV} is not valid UTF-8; expected `1024`, `2048`, or `4096`"
+        )
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES);
+    }
+    match trimmed {
+        "1024" => Ok(1024 * 1024),
+        "2048" => Ok(2048 * 1024),
+        "4096" => Ok(4096 * 1024),
+        other => anyhow::bail!(
+            "invalid {WAL_V8_EXTENT_WINDOW_KIB_ENV}={other:?}; expected `1024`, `2048`, or `4096`"
+        ),
+    }
+}
+
+fn wal_v8_extent_window_bytes_from_environment() -> Result<u64> {
+    wal_v8_extent_window_bytes_from_value(std::env::var_os(WAL_V8_EXTENT_WINDOW_KIB_ENV).as_deref())
+}
+
 /// V8 WAL configuration profile.
 /// Production defaults to [`WalV8Profile::Candidate`] (`Cursor`, Direct
 /// completion, Direct FRONTIER with Buffered fallback, Point-only 1 MiB
@@ -1904,6 +1932,7 @@ pub(crate) struct WalV8RequestedConfig {
     pub(crate) direct_completion_enabled: bool,
     pub(crate) frontier_mode: WalV8FrontierWriteMode,
     pub(crate) extent_lookahead: bool,
+    pub(crate) extent_window_bytes: u64,
     pub(crate) point_buffer_preallocation_enabled: bool,
     pub(crate) coalesce_policy: WalV8CoalesceTargetPolicy,
     pub(crate) data_backend: WalV8DataBackendKind,
@@ -1978,6 +2007,7 @@ impl WalV8RequestedConfig {
             direct_completion_enabled: false,
             frontier_mode: WalV8FrontierWriteMode::default(),
             extent_lookahead: false,
+            extent_window_bytes: WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES,
             point_buffer_preallocation_enabled: false,
             coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
             data_backend: WalV8DataBackendKind::Worker,
@@ -2025,6 +2055,7 @@ impl WalV8RequestedConfig {
             direct_completion_enabled: true,
             frontier_mode: WalV8FrontierWriteMode::Direct,
             extent_lookahead: false,
+            extent_window_bytes: WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES,
             point_buffer_preallocation_enabled: true,
             coalesce_policy: WalV8CoalesceTargetPolicy::PointOnly(8),
             ..Self::legacy()
@@ -2116,6 +2147,7 @@ impl WalV8RequestedConfig {
             base.frontier_mode
         };
         let extent_lookahead = wal_v8_extent_lookahead_from_environment()?;
+        let extent_window_bytes = wal_v8_extent_window_bytes_from_environment()?;
 
         #[cfg(feature = "bench")]
         let point_buffer_preallocation_enabled =
@@ -2207,6 +2239,7 @@ impl WalV8RequestedConfig {
             direct_completion_enabled,
             frontier_mode,
             extent_lookahead,
+            extent_window_bytes,
             point_buffer_preallocation_enabled,
             coalesce_policy,
             data_backend,
@@ -2537,7 +2570,7 @@ impl WalV8EffectiveConfig {
                     } else {
                         WalV8ExtentPreparationPolicy::FallocateOnly
                     };
-                    Ok((policy, WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES))
+                    Ok((policy, requested.extent_window_bytes))
                 } else {
                     Ok((WalV8ExtentPreparationPolicy::Disabled, 0))
                 }
@@ -3825,6 +3858,7 @@ struct WalV8ExtentPreallocator {
     strategy: WalV8ExtentPreparationStrategy,
     state: Arc<ExtentStateLock>,
     prepared_end_atomic: Arc<std::sync::atomic::AtomicU64>,
+    requested_end_atomic: Arc<std::sync::atomic::AtomicU64>,
     failed_atomic: Arc<std::sync::atomic::AtomicBool>,
     last_lookahead_extent_start: Arc<std::sync::atomic::AtomicU64>,
     in_flight_detached_slack_releases: std::sync::atomic::AtomicUsize,
@@ -4036,6 +4070,7 @@ impl WalV8ExtentPreallocator {
             Arc::clone(&extent_pending_wake),
         ));
         let prepared_end_atomic = Arc::new(std::sync::atomic::AtomicU64::new(start_offset));
+        let requested_end_atomic = Arc::new(std::sync::atomic::AtomicU64::new(start_offset));
         let failed_atomic = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let last_lookahead_extent_start = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let prepared = Arc::new(ExtentPreparedSignal::new());
@@ -4121,6 +4156,7 @@ impl WalV8ExtentPreallocator {
             strategy,
             state,
             prepared_end_atomic,
+            requested_end_atomic,
             failed_atomic,
             last_lookahead_extent_start,
             in_flight_detached_slack_releases: std::sync::atomic::AtomicUsize::new(0),
@@ -4688,8 +4724,36 @@ impl WalV8ExtentPreallocator {
             state.background_request_pending = true;
         }
         state.requested_end = required_end;
+        self.requested_end_atomic
+            .fetch_max(required_end, std::sync::atomic::Ordering::Release);
 
         Ok(())
+    }
+
+    #[inline]
+    fn maybe_queue_proactive_lookahead(&self, end: u64) {
+        if !self.strategy.uses_lookahead()
+            || self
+                .failed_atomic
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let lookahead_target = end
+            .saturating_add(self.window_bytes)
+            .min(self.max_file_size);
+        if lookahead_target
+            <= self
+                .prepared_end_atomic
+                .load(std::sync::atomic::Ordering::Acquire)
+            || lookahead_target
+                <= self
+                    .requested_end_atomic
+                    .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let _ = self.queue_background_preparation(lookahead_target);
     }
 
     fn wait_for_prepared_through(&self, required_end: u64) -> Result<()> {
@@ -4908,6 +4972,8 @@ impl WalV8ExtentPreallocator {
             .store(state.prepared_end, std::sync::atomic::Ordering::Release);
         state.allocated_end = state.allocated_end.min(allocated_tail);
         state.requested_end = state.requested_end.min(allocated_tail);
+        self.requested_end_atomic
+            .store(state.requested_end, std::sync::atomic::Ordering::Release);
         state.extent_policies.truncate_before(allocated_tail);
         Ok(Some(allocated_tail))
     }
@@ -14792,6 +14858,9 @@ impl WalV8FrameJob<'_> {
             .as_ref()
             .is_none_or(|p| p.is_prepared_fast(end));
         if ready {
+            if let Some(p) = &io.extent_preallocator {
+                p.maybe_queue_proactive_lookahead(end);
+            }
             return None;
         }
         Some(PendingExtent(PendingExtentInner::Real {
@@ -21933,6 +22002,32 @@ mod tests {
         );
         assert!(production_progress_mode_from_value(Some(OsStr::new("1"))).is_err());
         assert!(production_progress_mode_from_value(Some(OsStr::new("ring"))).is_err());
+    }
+
+    #[test]
+    fn wal_v8_extent_window_bytes_parses_supported_kib_values_and_rejects_invalid() {
+        assert_eq!(
+            wal_v8_extent_window_bytes_from_value(None).unwrap(),
+            WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES
+        );
+        assert_eq!(
+            wal_v8_extent_window_bytes_from_value(Some(OsStr::new(""))).unwrap(),
+            WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES
+        );
+        assert_eq!(
+            wal_v8_extent_window_bytes_from_value(Some(OsStr::new("1024"))).unwrap(),
+            1024 * 1024
+        );
+        assert_eq!(
+            wal_v8_extent_window_bytes_from_value(Some(OsStr::new("2048"))).unwrap(),
+            2048 * 1024
+        );
+        assert_eq!(
+            wal_v8_extent_window_bytes_from_value(Some(OsStr::new("4096"))).unwrap(),
+            4096 * 1024
+        );
+        assert!(wal_v8_extent_window_bytes_from_value(Some(OsStr::new("512"))).is_err());
+        assert!(wal_v8_extent_window_bytes_from_value(Some(OsStr::new("invalid"))).is_err());
     }
 
     #[cfg(all(not(feature = "bench"), unix))]

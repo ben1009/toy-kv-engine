@@ -2334,6 +2334,8 @@ impl LsmMvccInner {
             .and_then(|job| job.pending_extent());
         let mut lease = lease;
         if let Some(pending) = pending_extent {
+            #[cfg(feature = "bench")]
+            let extent_wait_started = std::time::Instant::now();
             // From here until preparation completes or the worker returns,
             // cancellation or I/O failure must poison the assigned timestamp.
             admitted._unwind_guard.extent_pending = true;
@@ -2395,6 +2397,11 @@ impl LsmMvccInner {
                 }
             }
             admitted._unwind_guard.extent_pending = false;
+            #[cfg(feature = "bench")]
+            storage.write_profile.direct_tokio_extent_wait_ns.fetch_add(
+                extent_wait_started.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
         #[cfg(feature = "bench")]
         let submit_started = std::time::Instant::now();
