@@ -2231,7 +2231,9 @@ impl LsmMvccInner {
                         move || (reclaim(), lease),
                     )
                     .await;
-                prepared.point_scratch.restore_resources(resources?);
+                let (resources, credit) = resources?;
+                prepared.point_scratch = prepared.point_scratch.with_async_credit(Some(credit));
+                prepared.point_scratch.restore_resources(resources);
                 lease
             } else {
                 lease

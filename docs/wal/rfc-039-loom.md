@@ -70,6 +70,24 @@ maintenance may hold while draining leases. The closure owns the lease
 through I/O even if the task is cancelled. Cancellation during extent
 preparation poisons the assigned commit. Short coordinator locks remain.
 
+Under source-spool pressure the worker takes ownership of the preallocated
+buffer and its resource credit together. On success it returns the reserved
+resources and credit to the point. Dropping the awaiting task leaves both
+with the worker through reclamation.
+
+Reclamation serializes with physical extent preparation. While holding the
+coordinator and allocator locks it lowers the prepared watermark to at most
+the current allocation tail, protecting all assigned DATA and FRONTIER
+ranges. It then drops those locks and the extent metadata lock before
+truncating and syncing. A new assignment may proceed during sync. Its
+suffix cannot become ready until preparation resumes. After sync the
+worker checks the watermark and releases only remaining slack charges.
+A failed truncate or sync retains the charge.
+
+The ordinary test `cancelled_spool_reclaim_keeps_credit_and_unlocks_coordinator`
+pauses between truncate and sync, cancels the waiting task, admits a second
+point and checks that the second write can finish after reclamation.
+
 ### Promotion criteria
 
 Run paired, counterbalanced Release builds on the same GCP host against
