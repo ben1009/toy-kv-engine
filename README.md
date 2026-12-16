@@ -9,15 +9,181 @@
 [![Test](https://github.com/ben1009/toy-kv-engine/actions/workflows/test.yml/badge.svg)](https://github.com/ben1009/toy-kv-engine/actions/workflows/test.yml)
 [![codecov](https://codecov.io/gh/ben1009/toy-kv-engine/graph/badge.svg)](https://codecov.io/gh/ben1009/toy-kv-engine)
 
-`toy-kv-engine` is a small Rust LSM-tree key-value engine built for learning and
-experimentation. The codebase is intentionally readable, but it also exercises
-many production storage-system ideas: WAL durability, MVCC, compaction,
-value-log separation, cache admission, TTL, range tombstones, async APIs, and
-parallel scan. It also includes a checkpoint/backup API for taking consistent,
-reopenable snapshots of live databases.
+**A Rust LSM-tree storage engine exploring concurrent execution, crash-consistent
+durability, and database performance engineering.**
 
-It is not a production database. It is a compact place to study how these pieces
-fit together and to benchmark tradeoffs against engines such as Fjall.
+ToyKV is a research and engineering project for designing, implementing, and
+empirically evaluating storage-system architectures. It combines a functional
+embedded KV engine with detailed RFCs, reproducible benchmark campaigns, and
+correctness tests. It is not a production-ready database.
+
+Current research focuses on separating parallel write preparation and
+out-of-order I/O execution from ordered admission, durability, and MVCC
+publication.
+
+[Architecture](#architecture) · [Performance](#performance-notes) ·
+[Correctness](#correctness--verification) · [Quick Start](#quick-start) ·
+[RFCs](#rfcs)
+
+## Technical Highlights
+
+| Area | Capabilities |
+| --- | --- |
+| Storage | LSM tree, immutable memtables, SSTables, Bloom filters, pluggable compaction, lock-free read snapshots via ArcSwap |
+| Transactions | MVCC snapshot isolation, optional serializable OCC, watermark-based GC |
+| Durability | Parallel WAL, ticket-based group commit, V7/V8 embedded DATA/FRONTIER records, V8 BLAKE3 prefix digests, PITR |
+| Large values | WiscKey-style value separation, per-file liveness indexes, weighted value cache |
+| Reads | Point/batch reads, range and prefix scans, async snapshot and parallel scan APIs |
+| Lifecycle | Reopenable checkpoints, incremental backup, retention, verification, restore and recovery |
+| Correctness | Unit/integration tests, crash/failpoint chaos tests, Loom credit models, optional compaction setsum accounting |
+
+## Architecture
+
+### Storage engine
+
+```mermaid
+flowchart TD
+    API["Sync and async KV APIs"] --> WRITE["Write / transaction path"]
+    API --> READ["Read / snapshot / parallel scan"]
+    WRITE --> MVCC["MVCC sequencing and publication"]
+    MVCC --> WAL["WAL admission and durability"]
+    WAL --> MEM["Active / immutable memtables"]
+    MEM --> FLUSH["Flush / compaction"]
+    FLUSH --> SST["SSTables and manifest"]
+    FLUSH --> VLOG["Value-log storage"]
+    READ --> MEM
+    READ --> CACHE["Block / value caches"]
+    CACHE --> SST
+    CACHE --> VLOG
+    SST --> BACKUP["Checkpoint / incremental backup"]
+    VLOG --> BACKUP
+    WAL --> PITR["Archived WAL / PITR"]
+```
+
+Logical subsystem relationships; the arrows are not a complete call graph.
+Async APIs use an engine-owned blocking executor where needed. Native async
+durability and publication waits are available on supported write paths;
+rotation, maintenance, and other blocking work are not implied to be fully async.
+
+### Native Async WAL — target architecture
+
+The design separates execution ownership from ordering. Producers prepare
+resources concurrently; a sequencer orders admission; a worker-local event loop
+handles I/O and durability progress; the coordinator publishes durable progress
+before ordered MVCC publication. The following is a **target** logical pipeline
+(RFCs 035 and 039), not a claim that every hot-path stage is already non-blocking.
+
+```mermaid
+flowchart TD
+    P1["Async producer"] --> PREP["Parallel preparation / resource credit"]
+    P2["Async producer"] --> PREP
+    P3["Async producer"] --> PREP
+    PREP --> SEQ["Ordered admission: commit TS, ticket, offset"]
+    SEQ --> ENCODE["Parallel DATA frame encoding"]
+    ENCODE --> IO["WorkerLocal: io_uring DATA I/O"]
+    IO --> PREFIX["Completed contiguous prefix / digest folding"]
+    PREFIX --> GROUP["Group selection / FRONTIER write / WAL sync"]
+    GROUP --> PUB["Coordinator: durable publication / retirement"]
+    PUB --> VIS["Ordered MVCC publication"]
+```
+
+- **Parallel execution:** move resource allocation and frame construction out of
+  the ordered critical section; overlap independent DATA I/O.
+- **Single execution owner:** WorkerLocal tracks DATA completions, digest folding,
+  eligible prefixes and durability progress on the I/O worker.
+- **Ordered effects:** advance only a validated contiguous durability prefix;
+  preserve crash-recovery semantics and ordered MVCC visibility.
+- **Bounded resources:** tickets, byte credit and preparation permits apply
+  backpressure; retirement releases resources according to the protocol.
+
+See the [WorkerLocal ownership and convergence plan](docs/wal/rfc-039-m5a-workerlocal-architecture-audit.md)
+for the detailed ownership map and the [WAL documentation](docs/wal/README.md)
+for format and recovery contracts.
+
+### Current implementation status
+
+| Layer | Current behavior / status |
+| --- | --- |
+| Ordinary WAL | V4, Parallel I/O by default |
+| New PITR WAL | V8, Parallel I/O by default; V7 remains a compatibility format |
+| V8 durability mode | Caller is the configuration default; Segment is an explicit reference/fallback mode |
+| Native Async / WorkerLocal | Available as an opt-in in non-bench release builds via `TOYKV_WAL_V8_DURABILITY_MODE=native_async`; default promotion remains open |
+| Producer preparation | Resource reservation and buffer allocation moved outside the sequencer; uncontended resource credit has an atomic fast path |
+| Direct Tokio producer | Under development in RFC 039 M7c; not the current default |
+| Non-blocking ordered admission | Experimental bounded-bypass implementation closed unmerged; redesign remains open |
+
+The format, I/O backend and durability execution mode are separate choices.
+V8 Parallel normally uses `O_DIRECT`, with buffered-worker fallback when the
+filesystem rejects direct I/O. Legacy format compatibility is documented in the
+[V8 adoption note](docs/wal/rfc-026-v8-default-20261103.md).
+
+## Performance Notes
+
+### Selected write-path results
+
+RFC 039 M4b (2026-12-15) isolated the effect of architecture from the combined
+in-flight ticket-window and preparation-permit configuration in 60 formal runs.
+At matched W128/P16:
+
+| Async client tasks | Segment ops/s | Native Async ops/s |
+| ---: | ---: | ---: |
+| 32 | 88,746 | 81,412 |
+| 64 | 119,107 | 112,167 |
+| 128 | 138,374 | 135,340 |
+
+At C128, Native Async reduced CPU/put by 5.05% and P99 by 5.65%, while
+throughput was 2.19% lower (paired medians). Most of the earlier throughput
+gain came from raising the window and permit limits, not from an unconditional
+architecture win.
+
+Configuration: GCP c4-standard-24-lssd, 16 pinned vCPUs, four Local SSDs in
+RAID-0, ext4, four Tokio workers, 1 KiB values, V8 PITR WAL enabled, compaction
+disabled, 100,000 point operations per run, five repetitions per cell.
+Throughput is measured over the benchmark interval, not full process elapsed
+time. These are short WAL-focused experiments, not sustained database
+throughput or cross-engine comparisons.
+[Full M4b report and CSV artifacts](docs/wal/benchmarks/rfc-039-m4b-matched-gcp-20261215/README.md).
+
+### Performance engineering findings
+
+| Experiment | Finding |
+| --- | --- |
+| [RFC 035 U6d](docs/wal/benchmarks/rfc-035-u6d-gcp-20261214/README.md) | 110 runs: Native Async reduced CPU/put across all 11 workload medians, but the full default-promotion gate was not met. |
+| [RFC 039 M1a/M0](rfcs/039-mvcc-sequencer-and-admission-splitting.md) | Nested instrumentation inflated the original sequencer CPU estimate; outer-only sampling revised it from about 12 to 4.24 us. |
+| [RFC 039 M4b](docs/wal/benchmarks/rfc-039-m4b-matched-gcp-20261215/README.md) | Matched controls separated configuration gains from architecture gains. |
+| [RFC 039 M7a](docs/wal/benchmarks/rfc-039-m7a-gcp-20261216/README.md) | 50 runs: async resource credit reduced CPU/put under constrained backpressure but added overhead on unconstrained and synchronous paths. |
+| [RFC 039 M7b.5](docs/wal/benchmarks/rfc-039-m7b5-exp3-gcp-20261216/README.md) | 20-run factorial experiment: the experimental Atomic Gate path lost about 25% throughput; direct Tokio execution with a mutex reduced CPU/put by 49.13% and P99 by 13.24%, at a 5.31% throughput cost. |
+
+The last row describes an experimental branch with VM-only patches, not a
+shipped improvement. Negative results are retained as design evidence.
+See the [M7b closeout and revised roadmap](rfcs/039-mvcc-sequencer-and-admission-splitting.md)
+and [benchmark index](docs/README.md).
+
+### Embedded engine comparisons
+
+Historical July 2026 comparisons with Fjall, RocksDB, Redb, and SurrealKV use
+roughly matched embedded adapter settings. Results are workload-specific;
+consult the reports for parity, caveats, and raw artifacts:
+
+- [ToyKV vs Fjall](docs/benchmarks/bench-report-crud-bench-fjall.md)
+- [ToyKV vs RocksDB and other engines](docs/benchmarks/bench-report-crud-bench-rocksdb.md)
+- [Parallel WAL benchmark outcomes](docs/wal/benchmarks/rfc-024-parallel-wal-benchmark.md)
+
+## Correctness & Verification
+
+| Technique | Scope |
+| --- | --- |
+| Unit and integration tests | Functional behavior, transactions, storage and recovery paths |
+| Process-level chaos / failpoints | Crash windows, recovery and cross-process persistence |
+| [Loom](docs/wal/rfc-039-loom.md) | Bounded credit accounting, cancellation, release/registration races, terminal transitions; not disk I/O or arbitrary concurrency |
+| Sanitizer qualification | Memory/resource defects on exercised paths |
+| Compaction setsum | Optional accounting check for dropped, duplicated or rewritten point entries |
+| Performance gates | Throughput and tail-latency regressions |
+| [ReFlex / Verus investigation](https://github.com/ben1009/toy-kv-engine/issues/755) | Planned refinement proof for the WAL durability protocol; no proof is claimed yet |
+
+The goal is to combine protocol invariants, concrete implementation tests,
+failure injection, and reproducible performance evidence. Passing one class
+of checks does not establish full system correctness.
 
 ## Quick Start
 
@@ -43,6 +209,27 @@ cargo run --bin kv-engine-cli -- --path /tmp/lsm.db --compaction leveled
 
 The CLI supports basic manual operations such as `fill`, `get`, `del`, `scan`,
 `dump`, `flush`, `full_compaction`, `checkpoint <target_dir>`, and `quit`.
+
+## API Surface
+
+Primary entry points live in `kv-engine/src/lsm_storage.rs`. For example,
+given an open engine `db`:
+
+```rust
+db.put(b"user:1", b"alice")?;
+let snapshot = db.snapshot()?;
+db.put(b"user:1", b"alice-v2")?;
+assert_eq!(snapshot.get(b"user:1")?, Some(bytes::Bytes::from("alice")));
+
+// Release snapshots and derived cursors before closing.
+drop(snapshot);
+db.close()?;
+```
+
+Async APIs include `put_async`, `write_batch_async`, and snapshot-bound
+parallel scans via `prefix_scan_parallel_async`. See
+[RFC 021](rfcs/021-public-snapshot-api.md) and
+[RFC 015](rfcs/015-parallel-scan.md).
 
 ## What It Implements
 
@@ -115,176 +302,22 @@ The CLI supports basic manual operations such as `fill`, `get`, `del`, `scan`,
   write_batch, sync, scan, prefix_scan, flush, compaction, and transactions.
 - Engine-owned `BlockingExecutor` for cancellation-safe async wrappers around
   the synchronous engine.
-- Native async durability and MVCC publication waits for non-serializable point
-  writes with the default parallel v4 WAL; see the
-  [integration report](docs/wal/rfc-024-native-async-integration-20261005.md) and
-  the [one-put and batch64 matrix](docs/wal/benchmarks/rfc-024-native-async-vs-leader-20261005.md).
-  The [latest batch64 rerun](docs/wal/benchmarks/rfc-024-native-batch64-leader-rerun-20261006.md)
-  records the retained backend's eight- and sixteen-writer results. The full
-  RFC performance gate remains unqualified.
+- Native async durability and MVCC publication waits on supported write paths;
+  see the current implementation status above and [RFC 035](rfcs/035-native-async-durability-pipeline-and-default.md).
 - Chunk-first parallel async scan with shard planning, concurrent worker drain,
   `try_next_chunk`, `try_next_batch`, and execution stats.
 
-## API Surface
-
-Primary entry points live in `kv-engine/src/lsm_storage.rs`.
-
-```rust
-use kv_engine::lsm_storage::{KvEngine, LsmStorageOptions};
-
-let db = KvEngine::open(path, LsmStorageOptions::default_for_test())?;
-
-db.put(b"user:1", b"alice")?;
-let value = db.get(b"user:1")?;
-
-let mut iter = db.prefix_scan(b"user:")?;
-while iter.is_valid() {
-    println!("{:?} = {:?}", iter.key(), iter.value());
-    iter.next()?;
-}
-
-db.close()?;
-```
-
-Use `snapshot()` for a read-only MVCC view shared across point reads and scans.
-The snapshot pins visible versions until every clone and derived cursor is
-dropped, so release it before closing the engine:
-
-```rust
-let snapshot = db.snapshot()?;
-db.put(b"user:1", b"alice-v2")?;
-assert_eq!(snapshot.get(b"user:1")?, Some(bytes::Bytes::from("alice")));
-
-let mut scan = snapshot.prefix_scan(b"user:")?;
-// Consume or drop `scan` and `snapshot` before `db.close()`.
-drop(scan);
-drop(snapshot);
-
-let stats = db.snapshot_stats();
-println!("{} snapshots; oldest pin: {:?}", stats.active_snapshots, stats.oldest_pinned_read_ts);
-```
-
-Async snapshot callers can use the same pinned view, including parallel scans:
-
-```rust
-use kv_engine::lsm_storage::{KvEngine, ParallelScanOptions};
-
-let db = KvEngine::open_async(path, options).await?;
-db.put_async(b"user:1", b"alice").await?;
-let snapshot = db.snapshot()?;
-
-let mut scan = snapshot
-    .prefix_scan_parallel_async(b"user:", ParallelScanOptions::default())
-    .await?;
-while let Some(chunk) = scan.try_next_chunk().await? {
-    for (key, value) in chunk.into_rows() {
-        println!("{key:?} = {value:?}");
-    }
-}
-
-drop(scan);
-drop(snapshot);
-db.close_async().await?;
-```
-
-## Architecture
-
-The diagram shows the blocking-wrapper path. Default parallel v4 point writes
-use owned async commit tasks and await durability and publication directly;
-rotation and maintenance continue on the blocking executor.
-
-```text
-                        ┌─────────────────────────────┐
-                        │       Public API Surface    │
-                        │ sync:  open/get/put/scan    │
-                        │ async: *_async + parallel   │
-                        └──────────────┬──────────────┘
-                                       │
-                        ┌──────────────▼──────────────┐
-                        │      BlockingExecutor       │
-                        │   engine-owned sync->async  │
-                        └──────────────┬──────────────┘
-                                       │
-        ┌──────────────────────────────┼──────────────────────────────┐
-        │                              │                              │
-┌───────▼────────┐            ┌────────▼────────┐            ┌────────▼────────┐
-│   Write Path   │            │    Read Path    │            │  Parallel Scan  │
-│                │            │                 │            │                 │
-│ put ──► WAL ───┼──────┐     │ get ──► active  ├──────┐     │ plan_shards()   │
-│   │   io_uring │      │     │   │      │      │      │     │   │             │
-│   │ + O_DIRECT │      │     │   │   imm mems  │      │     │   ▼             │
-│   ▼            │      │     │   │      │      │      │     │ ┌──┐ ┌──┐ ┌──┐  │
-│ MemTable       │      │     │   │    concat   │      │     │ │W0│ │W1│ │W2│  │
-│   │            │      │     │   ▼      │      │      │     │ └──┘ └──┘ └──┘  │
-│   ▼            │      │     │ Bloom   Block   │      │     │   │    │    │    │
-│ Immutable      │      │     │ Filter  Cache   │      │     │   ▼    ▼    ▼    │
-│ MemTables      │      │     │   │      │      │      │     │ concurrent drain │
-│   │            │      │     │   │   TinyUFO   │      │     │  try_next_chunk  │
-│   ▼            │      │     │   │ + admission │      │     └──────────────────┘
-│ Flush ──► SST ─┼──────┼────►│   ▼      ▼      │
-│   │      │     │      │     │ vLog   SSTables │
-│   │      └────►│ vLog │◄────┘ value sep       │
-│   ▼            │      │
-│ Compact ───────┼──────┘
-│   │            │
-│   └──── state update ──────────────────────────────────────┐
-└───┼─────────────────────────────────────────────────────────┘
-    │
-    ▼
-┌──────────────────────────────────────────────────────┐
-│                    LSM Storage                       │
-│                                                      │
-│  ┌──────────┐  ┌──────────┐  ┌────────────────────┐ │
-│  │ MemTable │  │ L0 SSTs  │  │ L1+ Levels         │ │
-│  │ active   │  │ overlap  │  │ non-overlap        │ │
-│  └──────────┘  └──────────┘  └────────────────────┘ │
-│  ┌────────────┐ ┌──────────┐  ┌──────────────────┐ │
-│  │ Immutable  │ │ Manifest │  │ vLog + .vidx     │ │
-│  │ MemTables  │ │          │  │ value cache      │ │
-│  └────────────┘ └──────────┘  └──────────────────┘ │
-│                                                      │
-│  ┌────────────────────────────────────────────────┐  │
-│  │ MVCC Layer                                     │  │
-│  │ snapshot isolation · OCC transactions          │  │
-│  │ watermark GC · range tombstones · TTL          │  │
-│  └────────────────────────────────────────────────┘  │
-└──────────────────────────────────────────────────────┘
-```
-
 ## Repository Map
 
-- `kv-engine/src/lsm_storage.rs` - core engine API, state management, reads,
-  writes, scans, async wrappers, and parallel scan.
-- `kv-engine/src/lsm_storage/` - native async point commits, shared shutdown,
-  and memtable leases that protect pending publication during freeze,
-  checkpoint, and GC.
-- `kv-engine/src/wal.rs` - WAL, group commit, and `io_uring` durable writes.
-- `kv-engine/src/wal/` - format registry, shared I/O worker, V4 pipeline,
-  V7 embedded frontiers, and V8 composable prefix digests and recovery.
-- `kv-engine/src/mem_table.rs` - lock-free skip-list memtable.
-- `kv-engine/src/block.rs`, `kv-engine/src/table.rs` - SST block and table
-  formats.
-- `kv-engine/src/compact.rs`, `kv-engine/src/compact/` - compaction
-  orchestration and policies.
-- `kv-engine/src/mvcc.rs`, `kv-engine/src/mvcc/txn.rs` - timestamps,
-  watermarks, snapshots, and transactions.
-- `kv-engine/src/checkpoint.rs` - checkpoint/backup creation, file pinning,
-  target locking, and atomic publication helpers.
-- `kv-engine/src/pitr/` - PITR archive, manifest, timeline, and restore modules;
-  see [RFC 023](rfcs/023-point-in-time-recovery.md).
-- `kv-engine/src/vlog/` - value-log writer, reader, GC, and `.vidx` index.
-- `kv-engine/src/cache.rs` - block cache and admission policy.
-- `kv-engine/src/bin/` - CLI, write benchmark, async scan benchmark,
-  compaction simulator, and chaos child process.
-- `kv-engine/src/tests/` - in-crate coverage for storage, MVCC, compaction,
-  checkpointing, and vLog behavior.
-- `kv-engine/integration_tests/` - process-level chaos and cross-process
-  persistence tests, declared as explicit Cargo targets.
-- `kv-engine/benches/` - Criterion benchmarks for vLog, WAL, memtable, and
-  range deletion paths.
-- `rfcs/` - design notes for major features.
-- [docs/](docs/README.md) - documentation index, benchmark reports, and
-  implementation notes grouped by topic.
+| Path | Purpose |
+| --- | --- |
+| `kv-engine/src/lsm_storage.rs`, `lsm_storage/` | Engine API, state and native async write integration |
+| `kv-engine/src/wal.rs`, `wal/` | WAL formats, I/O worker, durability protocols, recovery |
+| `kv-engine/src/mvcc.rs`, `mvcc/` | Timestamps, transactions, snapshots and watermarks |
+| `kv-engine/src/compact/`, `vlog/`, `cache.rs` | Compaction, value separation and caching |
+| `kv-engine/src/checkpoint.rs`, `pitr/` | Checkpoint and point-in-time recovery |
+| `kv-engine/src/bin/`, `benches/`, `integration_tests/` | CLI, benchmarks and integration tests |
+| [docs/](docs/README.md), [rfcs/](rfcs/) | Design history, reports and implementation notes |
 
 ## Testing And Benchmarks
 
@@ -368,93 +401,19 @@ TOYKV_COMPACTION_SETSUM=1 cargo test --locked --package kv-engine \
 TOYKV_COMPACTION_SETSUM=1 cargo nextest run --workspace --all-features --lib
 ```
 
-## Performance Notes
-
-The [parallel WAL overview](docs/wal/benchmarks/rfc-024-parallel-wal-benchmark.md) records
-the current default, retained optimizations, and failed qualification controls.
-Its V4 Leader comparisons distinguish the October 5 one-put matrix from
-the October 6 batch64 rerun. V8 was selected as the PITR default by maintainer
-decision and now defaults to Candidate Target8 per the
-[RFC 028 closeout](docs/wal/rfc-028-v8-candidate-target8-default-20261126.md). The
-[V7/V8 calibration report](docs/wal/benchmarks/rfc-026-v8-calibrated-states-20261103.md)
-records the storage-state limits of the earlier comparison. The
-[RFC 030 B9 qualification](docs/wal/benchmarks/rfc-030-v8-b9-final-qualification.md)
-kept V8 Worker as the default DATA backend and Adaptive as an explicit option in builds with the `bench` feature.
-Medium-concurrency Point P99 remains a known gap after the
-[RFC 031 closeout](rfcs/031-v8-parallel-point-tail-latency.md).
-[RFC 034](rfcs/034-v8-worker-owned-durability-state.md) closed with `V8 Segment`
-retained as the interim production default and `V8 Native Async Short` retained
-as a `bench`-only experimental mode, while
-[RFC 035](rfcs/035-native-async-durability-pipeline-and-default.md) tracks Native
-Async durability-pipeline optimization and production default promotion.
-
-The current benchmark reports compare ToyKV with Fjall, RocksDB, Redb, and
-SurrealKV through `crud-bench` using roughly matched embedded adapter settings.
-In the latest 2026-07-13 durable Fjall comparison, ToyKV wins 16 of 17 full-run rows; a focused
-`batch_read_100` rerun puts ToyKV ahead by about 13.5% after seeding the batch
-workload correctly.
-
-The latest 2026-07-23 embedded sync comparison for PR #194 shows ToyKV winning
-11 of 12 skip-scan rows across ToyKV, Fjall, RocksDB, Redb, and SurrealKV.
-ToyKV is roughly tied with RocksDB on point create/update/delete and leads every
-large durable batch write row; `batch_delete_1000` is 5.45x faster than
-SurrealKV, 16.69x faster than Fjall, and 19.10x faster than RocksDB in that
-run. Focused scan reruns still put ToyKV ahead on all five no-index scan watch
-rows, including the repeated `select(*) limit(100)` row from PR #173 where
-ToyKV leads RocksDB by 28.3%.
-
-See [ToyKV vs Fjall Benchmark Report](docs/benchmarks/bench-report-crud-bench-fjall.md)
-for the full numbers, caveats, and artifact names. See
-[ToyKV vs RocksDB Benchmark Report](docs/benchmarks/bench-report-crud-bench-rocksdb.md) for
-the RocksDB comparison numbers, parity notes, gates, and next target.
-
-When evaluating a write-path performance patch, run the
+For cross-engine write-path regression checks, use the
 [`crud-bench`](https://github.com/ben1009/crud-bench) `perf-gate` checker
-against the previous and current CSV artifacts:
-
-```bash
-cd "$CRUD_BENCH_CHECKOUT"
-cargo run --release --bin perf-gate -- \
-  --baseline-sync previous-toykv-sync.csv \
-  --current-sync current-toykv-sync.csv \
-  --baseline-nosync previous-toykv-nosync.csv \
-  --current-nosync current-toykv-nosync.csv \
-  --fjall-sync current-fjall-sync.csv
-```
-
-Add `--baseline-latency-sync` and `--current-latency-sync` with single-client
-sync CSVs to gate p95/p99 latency. The latency gate uses the same default rows,
-requires both p95 and p99 to pass, and allows at most 5% regression per metric.
+with comparable baseline/current sync and nosync CSVs. Optional single-client
+latency CSVs gate both P95 and P99 at a maximum 5% regression per metric.
+See the [benchmark reports](docs/README.md) for configuration and artifacts.
 
 ## Docs And RFCs
 
-### Reports
-
-- [ToyKV vs Fjall Benchmark Report](docs/benchmarks/bench-report-crud-bench-fjall.md)
-- [ToyKV vs RocksDB Benchmark Report](docs/benchmarks/bench-report-crud-bench-rocksdb.md)
-- [Incremental Backup Benchmarks](docs/backup/backup-benchmarks.md)
-- [vLog Benchmark Report](docs/benchmarks/bench-report-vlog.md)
-- [DeleteRange Benchmark Report](docs/benchmarks/bench-report-deleterange.md)
-- [PITR Performance Baseline](docs/pitr/pitr-performance.md)
-- [Parallel WAL Benchmark Outcomes](docs/wal/benchmarks/rfc-024-parallel-wal-benchmark.md)
-- [Native Async Versus Leader: One Put and Batch64](docs/wal/benchmarks/rfc-024-native-async-vs-leader-20261005.md)
-- [Latest Native Batch64 Versus Leader Rerun](docs/wal/benchmarks/rfc-024-native-batch64-leader-rerun-20261006.md)
-- [io_uring Benchmark Notes](docs/benchmarks/io-uring-bench.md)
-- [Performance Profiling Report](docs/benchmarks/perf-profile.md)
-- [Async Scan Findings](docs/async/async-scan-findings.md)
-- [Parallel Scan Findings](docs/async/parallel-scan-findings.md)
-- [Async Phase 3 Measurement Plan](docs/async/async-phase3-measurement.md)
-
-### Implementation Records
-
-- [RFC 022 Incremental Backup Implementation Plan](docs/backup/rfc-022-incremental-backup-plan.md)
-- [RFC 023 PITR Implementation Plan](docs/pitr/rfc-023-pitr-implementation-plan.md)
-- [RFC 024 Parallel WAL Implementation Plan](docs/wal/rfc-024-parallel-wal-implementation-plan.md)
-- [RFC 025 Embedded-Frontier WAL Implementation Plan](docs/wal/rfc-025-parallel-wal-embedded-frontiers-implementation-plan.md)
-- [RFC 026 Composable Prefix Digest Implementation Plan](docs/wal/rfc-026-implementation-plan.md)
-- [RFC 028 V8 Candidate Target8 Default Promotion](docs/wal/rfc-028-v8-candidate-target8-default-20261126.md)
-- [V8 PITR WAL Default Adoption](docs/wal/rfc-026-v8-default-20261103.md)
-- [Parallel v4 WAL Default Adoption](docs/wal/rfc-024-parallel-wal-default-20261005.md)
+Start with the [documentation index](docs/README.md), the
+[WAL index](docs/wal/README.md), and the
+[Native Async convergence plan](docs/wal/rfc-039-m5a-workerlocal-architecture-audit.md)
+for current work. Historical implementation plans and detailed reports remain
+in their subsystem directories.
 
 ### RFCs
 
@@ -469,6 +428,7 @@ history; the existence of an RFC does not imply that its proposal was adopted.
   producer parallelism, ordered admission, and write-path scalability. See the
   [convergence roadmap](docs/wal/rfc-039-m5a-workerlocal-architecture-audit.md),
   [M7a benchmark report](docs/wal/benchmarks/rfc-039-m7a-gcp-20261216/README.md),
+  [M7b.5 factorial experiment](docs/wal/benchmarks/rfc-039-m7b5-exp3-gcp-20261216/README.md),
   and [Loom concurrency tests](docs/wal/rfc-039-loom.md).
 
 **Design index**
