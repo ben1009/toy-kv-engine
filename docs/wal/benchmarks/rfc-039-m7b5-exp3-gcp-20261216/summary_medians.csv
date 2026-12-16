@@ -1,0 +1,10 @@
+kind,arm,sequencer,executor,tps_bench_s,tps_elapsed_s,cpu_us_per_op,cpu_cores_bench,cpu_cores_elapsed,p99_ms,p999_ms,nvme_bw_bench_mib_s,nvme_bw_elapsed_mib_s,nvme_qd_bench,nvme_avg_write_lat_ms,nvme_writes_per_op,kib_per_put,tps_delta_pct,cpu_delta_pct,p99_delta_pct,p999_delta_pct,qd_delta_pct,wins_of_5
+cell_median,armA_mutex_blocking,mutex,blocking,134443.7,110378.1,73.06,9.79,8.0,1.991,3.409,1116.1,919.5,4.56,0.054,0.631,8.53,,,,,,
+cell_median,armB_atomic_blocking,atomic,blocking,101857.2,89748.5,78.96,8.07,7.07,2.755,7.12,858.4,756.9,4.89,0.06,0.795,8.62,,,,,,
+cell_median,armC_mutex_tokio,mutex,tokio,125174.4,103940.9,36.89,4.61,3.83,1.728,2.189,1043.6,865.7,3.12,0.053,0.481,8.53,,,,,,
+cell_median,armD_atomic_tokio,atomic,tokio,95466.8,85204.5,45.95,4.37,3.89,3.024,6.032,799.8,713.8,4.42,0.059,0.785,8.58,,,,,,
+paired_delta_B_vs_A,B_vs_A,,,,,,,,,,,,,,,,-24.59,8.68,40.4,108.83,10.84,0
+paired_delta_C_vs_A,C_vs_A,,,,,,,,,,,,,,,,-5.31,-49.13,-13.24,-35.38,-31.15,0
+paired_delta_D_vs_A,D_vs_A,,,,,,,,,,,,,,,,-28.99,-37.11,52.67,81.42,-1.1,0
+paired_delta_D_vs_B,D_vs_B,,,,,,,,,,,,,,,,-5.84,-42.29,8.48,-20.01,-9.73,0
+paired_delta_D_vs_C,D_vs_C,,,,,,,,,,,,,,,,-24.66,23.9,71.87,163.5,41.52,0
