@@ -1608,12 +1608,14 @@ impl WalV8ParallelCoordinator {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn remaining_inflight_tickets(&self) -> usize {
         self.inner
             .max_inflight_tickets
             .saturating_sub(self.inner.occupied_ticket_slots.load(Ordering::Acquire))
     }
 
+    #[cfg(test)]
     pub(crate) fn reserved_credit_tickets(&self) -> usize {
         self.inner
             .reserved_credit_tickets_atomic

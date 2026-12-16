@@ -3534,12 +3534,14 @@ impl Wal {
             .map(|writer| writer.max_inflight_tickets())
     }
 
+    #[cfg(test)]
     pub(crate) fn v8_parallel_remaining_inflight_tickets(&self) -> Option<usize> {
         self.v8_parallel
             .as_ref()
             .map(|writer| writer.remaining_inflight_tickets())
     }
 
+    #[cfg(test)]
     pub(crate) fn v8_parallel_reserved_credit_tickets(&self) -> Option<usize> {
         self.v8_parallel
             .as_ref()

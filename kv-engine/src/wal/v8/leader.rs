@@ -16485,10 +16485,12 @@ impl WalV8ParallelWriter {
         self.effective_config.data_backend
     }
 
+    #[cfg(test)]
     pub(crate) fn remaining_inflight_tickets(&self) -> usize {
         self.coordinator.remaining_inflight_tickets()
     }
 
+    #[cfg(test)]
     pub(crate) fn reserved_credit_tickets(&self) -> usize {
         self.coordinator.reserved_credit_tickets()
     }
