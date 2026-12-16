@@ -3458,12 +3458,7 @@ mod tests {
         .unwrap() else {
             return;
         };
-        engine
-            .inner
-            .mvcc
-            .as_ref()
-            .unwrap()
-            .set_v8_batch_admission_max_for_test(4);
+        engine.inner.mvcc.as_ref().unwrap();
 
         let mut tasks = Vec::new();
         for w in 0..6u32 {
@@ -3491,7 +3486,7 @@ mod tests {
             }
         })
         .await
-        .expect("FlatCombiner + ticket window 2 must not deadlock");
+        .expect("mixed async/sync with ticket window 2 must not deadlock");
         sync_handle.join().unwrap();
         assert_eq!(
             engine
