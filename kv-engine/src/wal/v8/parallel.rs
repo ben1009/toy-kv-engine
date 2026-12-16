@@ -277,7 +277,8 @@ impl Drop for DurabilityStateGuard<'_> {
                 }
                 waking.extend(drained.into_values().map(|waiter| waiter.waker));
             } else {
-                let (tickets_in_use, bytes_in_use) = self.inner.credit_in_use();
+                let (tickets_in_use, bytes_in_use) =
+                    unpack_credit(self.inner.credit_in_use.load(Ordering::SeqCst));
                 let free_tickets = self
                     .inner
                     .max_inflight_tickets
@@ -4284,7 +4285,7 @@ impl WalV8ParallelCoordinator {
             state.protocol.closed = true;
             self.inner
                 .lifecycle_flags
-                .fetch_or(COORDINATOR_FLAG_CLOSED, Ordering::Release);
+                .fetch_or(COORDINATOR_FLAG_CLOSED, Ordering::SeqCst);
             signal_change(&self.inner, &mut state);
             signal_durability_progress(&self.inner, &mut state);
             if state.protocol.segment_driver_wakes.is_none() {
@@ -4696,7 +4697,8 @@ impl WalV8ParallelCoordinator {
 
     pub(crate) fn is_quiescent_for_demotion(&self) -> bool {
         let state = self.inner.state.lock();
-        let (tickets_in_use, bytes_in_use) = self.inner.credit_in_use();
+        let (tickets_in_use, bytes_in_use) =
+            unpack_credit(self.inner.credit_in_use.load(Ordering::SeqCst));
         let quiescent = state.protocol.inflight_tickets() == 0
             && tickets_in_use == 0
             && bytes_in_use == 0
@@ -5656,7 +5658,10 @@ impl WalV8ParallelCoordinator {
         state.protocol.last_recorded_at = Some(recorded_at);
         state.resources.reserved_bytes = new_reserved_bytes;
         if let Some(credit) = credit {
-            let excess = credit.bytes.saturating_sub(reserved_bytes);
+            let excess = credit
+                .bytes
+                .checked_sub(reserved_bytes)
+                .expect("v8 async resource credit must cover admitted batch bytes");
             if excess > 0 {
                 self.inner.release_credit_atomic(0, excess);
             }
@@ -6765,7 +6770,7 @@ impl CoordinatorInner {
             return true;
         }
         let max_bytes = self.max_inflight_bytes.min(MAX_PACKED_CREDIT_BYTES);
-        let mut current = self.credit_in_use.load(Ordering::Acquire);
+        let mut current = self.credit_in_use.load(Ordering::SeqCst);
         loop {
             let (tickets, current_bytes) = unpack_credit(current);
             let Some(next_bytes) = current_bytes.checked_add(bytes) else {
@@ -6778,8 +6783,8 @@ impl CoordinatorInner {
             match self.credit_in_use.compare_exchange_weak(
                 current,
                 next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             ) {
                 Ok(_) => return true,
                 Err(observed) => current = observed,
@@ -6789,7 +6794,7 @@ impl CoordinatorInner {
 
     fn try_reserve_credit_atomic(&self, bytes: u64) -> std::result::Result<(), (usize, u64)> {
         let max_bytes = self.max_inflight_bytes.min(MAX_PACKED_CREDIT_BYTES);
-        let mut current = self.credit_in_use.load(Ordering::Acquire);
+        let mut current = self.credit_in_use.load(Ordering::SeqCst);
         loop {
             let (tickets, current_bytes) = unpack_credit(current);
             if tickets >= self.max_inflight_tickets {
@@ -6805,8 +6810,8 @@ impl CoordinatorInner {
             match self.credit_in_use.compare_exchange_weak(
                 current,
                 next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             ) {
                 Ok(_) => return Ok(()),
                 Err(observed) => current = observed,
@@ -6830,6 +6835,9 @@ impl CoordinatorInner {
         coordinator: &WalV8ParallelCoordinator,
         bytes: u64,
     ) -> Option<WalV8AsyncResourceCredit> {
+        // Soft FIFO: checking `credit_waiters_pending` before the CAS routes any
+        // arrival behind an already-parked waiter onto the slow path without
+        // forcing post-CAS rollbacks under concurrent enqueue races.
         if bytes > self.max_inflight_bytes
             || self.lifecycle_flags.load(Ordering::Acquire) != 0
             || self.credit_waiters_pending.load(Ordering::Acquire) != 0
@@ -6839,7 +6847,9 @@ impl CoordinatorInner {
         if self.try_reserve_credit_atomic(bytes).is_err() {
             return None;
         }
-        if self.lifecycle_flags.load(Ordering::Acquire) != 0 {
+        // SeqCst load pairs with SeqCst `lifecycle_flags.fetch_or` on close/poison
+        // and SeqCst `credit_in_use` CAS above so no reservation slips past close.
+        if self.lifecycle_flags.load(Ordering::SeqCst) != 0 {
             self.release_credit_atomic(1, bytes);
             if self.credit_waiters_pending.load(Ordering::SeqCst) > 0 {
                 let mut state = DurabilityStateGuard::new(self, self.state.lock());
@@ -7088,7 +7098,7 @@ fn poison_locked(inner: &CoordinatorInner, state: &mut DurabilityStateGuard<'_>)
         state.protocol.poisoned = true;
         inner
             .lifecycle_flags
-            .fetch_or(COORDINATOR_FLAG_POISONED, Ordering::Release);
+            .fetch_or(COORDINATOR_FLAG_POISONED, Ordering::SeqCst);
         if let Some(ring) = &inner.progress_ring {
             ring.poisoned.store(true, Ordering::Release);
         }

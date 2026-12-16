@@ -1094,17 +1094,21 @@ impl LsmMvccInner {
     }
 
     fn recorded_at_to_fast_ns(recorded_at: crate::pitr::RecordedAt) -> Option<u64> {
-        if recorded_at.secs == 0 && recorded_at.nanos == 0 {
-            return None;
-        }
         let secs = u64::try_from(recorded_at.secs).ok()?;
         let ns = secs
             .checked_mul(1_000_000_000)?
             .checked_add(u64::from(recorded_at.nanos))?;
-        (ns < u64::MAX).then_some(ns)
+        // Encode as `ns + 1` so `0` remains uninitialized, `1` represents
+        // `UNIX_EPOCH` (`0 ns`) on the fast path, and `u64::MAX` remains the
+        // mutex fallback sentinel.
+        let encoded = ns.checked_add(1)?;
+        (encoded < u64::MAX).then_some(encoded)
     }
 
-    fn fast_ns_to_recorded_at(ns: u64) -> crate::pitr::RecordedAt {
+    fn fast_ns_to_recorded_at(encoded: u64) -> crate::pitr::RecordedAt {
+        let ns = encoded
+            .checked_sub(1)
+            .expect("encoded fast ns must be non-zero");
         crate::pitr::RecordedAt {
             secs: i64::try_from(ns / 1_000_000_000).expect("fast ns secs fit in i64"),
             nanos: (ns % 1_000_000_000) as u32,
@@ -4781,5 +4785,38 @@ mod v8_native_async_tests {
             )
             .unwrap();
         assert_eq!(after.secs, 20_000_000_000);
+    }
+
+    #[test]
+    fn unix_epoch_recorded_at_keeps_lockfree_fast_path() {
+        let mvcc = LsmMvccInner::try_new(0).unwrap();
+        let epoch = crate::pitr::RecordedAt { secs: 0, nanos: 0 };
+        mvcc.seed_pitr_recorded_at(Some(epoch));
+        assert_ne!(
+            mvcc.recorded_at_high_water_ns
+                .load(std::sync::atomic::Ordering::Acquire),
+            u64::MAX
+        );
+        let got_epoch = mvcc.next_pitr_recorded_at(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(got_epoch, epoch);
+        assert_ne!(
+            mvcc.recorded_at_high_water_ns
+                .load(std::sync::atomic::Ordering::Acquire),
+            u64::MAX
+        );
+
+        let later = mvcc
+            .next_pitr_recorded_at(std::time::UNIX_EPOCH + std::time::Duration::from_secs(42))
+            .unwrap();
+        assert_eq!(later.secs, 42);
+        assert_eq!(later.nanos, 0);
+        assert_ne!(
+            mvcc.recorded_at_high_water_ns
+                .load(std::sync::atomic::Ordering::Acquire),
+            u64::MAX
+        );
+
+        let clamped = mvcc.next_pitr_recorded_at(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(clamped, later);
     }
 }
