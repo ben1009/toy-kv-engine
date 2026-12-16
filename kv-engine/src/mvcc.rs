@@ -2732,17 +2732,21 @@ impl LsmMvccInner {
         )
     }
 
-    fn acquire_v8_credit_for_prepared_batch(
+    fn acquire_v8_credit_before_prepare(
         memtable: &MemTable,
-        prepared: &crate::wal::v8::leader::WalV8PreparedBatch<'_>,
+        batch: &crate::pitr::WalBatch,
         existing_credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
     ) -> Result<Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>, anyhow::Error> {
         if existing_credit.is_some() {
             return Ok(existing_credit);
         }
-        let reserved_bytes = u64::try_from(prepared.logical_batch_bytes())?
-            .checked_add(u64::try_from(prepared.frame_buffer_bytes())?)
-            .ok_or_else(|| anyhow::anyhow!("v8 admitted buffer reservation overflows"))?;
+        if !memtable.uses_v8_wal() || !memtable.uses_parallel_wal() {
+            return Ok(None);
+        }
+        let reserved_bytes =
+            crate::wal::v8::prepare::PreparedWalV8Batch::<()>::wal_batch_upper_bound_reserved_bytes(
+                batch,
+            )?;
         memtable.acquire_v8_resource_credit_blocking(reserved_bytes)
     }
 
@@ -2959,6 +2963,12 @@ impl LsmMvccInner {
                 key: user_key.to_vec(),
             }],
         });
+        let mut v8_credit = v8_batch
+            .as_ref()
+            .filter(|_| memtable.uses_parallel_wal())
+            .map(|batch| Self::acquire_v8_credit_before_prepare(memtable, batch, None))
+            .transpose()?
+            .flatten();
         let prepared_v8 = v8_batch
             .as_ref()
             .filter(|_| memtable.uses_parallel_wal())
@@ -2970,11 +2980,6 @@ impl LsmMvccInner {
                 )
             })
             .transpose()?;
-        let mut v8_credit = prepared_v8
-            .as_ref()
-            .map(|prepared| Self::acquire_v8_credit_for_prepared_batch(memtable, prepared, None))
-            .transpose()?
-            .flatten();
         let _write_lock_guard = self.write_lock.lock();
         let commit_ts = self.reserve_commit_ts()?;
         let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
@@ -3076,6 +3081,12 @@ impl LsmMvccInner {
                 value: prefixed.clone(),
             }],
         });
+        let mut v8_credit = v8_batch
+            .as_ref()
+            .filter(|_| memtable.uses_parallel_wal())
+            .map(|batch| Self::acquire_v8_credit_before_prepare(memtable, batch, None))
+            .transpose()?
+            .flatten();
         let prepared_v8 = v8_batch
             .as_ref()
             .filter(|_| memtable.uses_parallel_wal())
@@ -3087,11 +3098,6 @@ impl LsmMvccInner {
                 )
             })
             .transpose()?;
-        let mut v8_credit = prepared_v8
-            .as_ref()
-            .map(|prepared| Self::acquire_v8_credit_for_prepared_batch(memtable, prepared, None))
-            .transpose()?
-            .flatten();
         let _write_lock_guard = self.write_lock.lock();
         let commit_ts = self.reserve_commit_ts()?;
         let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
@@ -3186,7 +3192,7 @@ impl LsmMvccInner {
         &self,
         entries: &[(&[u8], &[u8])],
         memtable: &MemTable,
-        mut v8_credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+        v8_credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
         execution_guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> Result<(u64, Option<u64>), anyhow::Error> {
         if entries.is_empty() {
@@ -3213,6 +3219,12 @@ impl LsmMvccInner {
         } else {
             None
         };
+        let mut v8_credit = v8_batch
+            .as_ref()
+            .filter(|_| memtable.uses_parallel_wal())
+            .map(|batch| Self::acquire_v8_credit_before_prepare(memtable, batch, v8_credit))
+            .transpose()?
+            .flatten();
         let prepared_v8 = v8_batch
             .as_ref()
             .filter(|_| memtable.uses_parallel_wal())
@@ -3224,13 +3236,6 @@ impl LsmMvccInner {
                 )
             })
             .transpose()?;
-        let mut v8_credit = prepared_v8
-            .as_ref()
-            .map(|prepared| {
-                Self::acquire_v8_credit_for_prepared_batch(memtable, prepared, v8_credit)
-            })
-            .transpose()?
-            .flatten();
         let _write_lock_guard = self.write_lock.lock();
         let commit_ts = self.reserve_commit_ts()?;
         let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
@@ -3553,7 +3558,7 @@ impl LsmMvccInner {
         prepare_v7_before_lock: bool,
         prepared: Option<crate::wal::EncodedWalBuffer>,
         write_guard: Option<crate::wal::mutex_diagnostics::SequencerLockGuard<'_>>,
-        mut v8_credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+        v8_credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
         execution_guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
     ) -> anyhow::Result<(u64, DeferredBatchPublish, Option<u64>)> {
         if entries.is_empty() {
@@ -3606,6 +3611,15 @@ impl LsmMvccInner {
             }
             _ => None,
         };
+        let mut v8_credit = match (
+            prepare_v8 && write_guard.is_none(),
+            preparation_batch.as_ref(),
+        ) {
+            (true, Some(batch)) => {
+                Self::acquire_v8_credit_before_prepare(memtable, batch, v8_credit)?
+            }
+            _ => v8_credit,
+        };
         let prepared_v8 = match (prepare_v8, preparation_batch.as_ref()) {
             (true, Some(batch)) => Some(memtable.prepare_v8_pitr_wal_batch_with_credit(
                 batch,
@@ -3613,18 +3627,6 @@ impl LsmMvccInner {
                 v8_credit.as_mut(),
             )?),
             _ => None,
-        };
-
-        let mut v8_credit = if write_guard.is_none() {
-            prepared_v8
-                .as_ref()
-                .map(|prepared| {
-                    Self::acquire_v8_credit_for_prepared_batch(memtable, prepared, v8_credit)
-                })
-                .transpose()?
-                .flatten()
-        } else {
-            v8_credit
         };
 
         let _write_lock_guard = write_guard.unwrap_or_else(|| self.write_lock.lock());
@@ -3834,16 +3836,23 @@ impl LsmMvccInner {
                 .map(|key| crate::pitr::WalEntry::PointDelete { key: key.to_vec() })
                 .collect(),
         });
+        let mut v8_credit = v8_batch
+            .as_ref()
+            .filter(|_| memtable.uses_parallel_wal())
+            .map(|batch| Self::acquire_v8_credit_before_prepare(memtable, batch, None))
+            .transpose()?
+            .flatten();
         let prepared_v8 = v8_batch
             .as_ref()
             .filter(|_| memtable.uses_parallel_wal())
-            .map(|batch| memtable.prepare_v8_pitr_wal_batch(batch, crate::pitr::LIVE_WAL_V5_LIMITS))
+            .map(|batch| {
+                memtable.prepare_v8_pitr_wal_batch_with_credit(
+                    batch,
+                    crate::pitr::LIVE_WAL_V5_LIMITS,
+                    v8_credit.as_mut(),
+                )
+            })
             .transpose()?;
-        let mut v8_credit = prepared_v8
-            .as_ref()
-            .map(|prepared| Self::acquire_v8_credit_for_prepared_batch(memtable, prepared, None))
-            .transpose()?
-            .flatten();
         let _write_lock_guard = self.write_lock.lock();
         let commit_ts = self.reserve_commit_ts()?;
         let _unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);

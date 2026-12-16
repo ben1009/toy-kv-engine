@@ -11232,6 +11232,11 @@ impl KvEngine {
                     ));
                 }
             }
+            let borrowed: Vec<(&[u8], &[u8])> = ranges
+                .iter()
+                .map(|(start, end)| (start.as_ref(), end.as_ref()))
+                .collect();
+            inner.validate_range_batch_entries(&borrowed)?;
             return runtime
                 .spawn(async move { owner.inner.write_ranges_native_v8(ranges, guard).await })
                 .await

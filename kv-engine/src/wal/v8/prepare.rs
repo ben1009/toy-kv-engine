@@ -235,6 +235,64 @@ impl<'a, R> PreparedWalV8Batch<'a, R> {
             .context("v8 range batch reserved bytes overflow")
     }
 
+    pub(crate) fn wal_batch_upper_bound_reserved_bytes(batch: &WalBatch) -> Result<u64> {
+        let mut entry_stream_len = 0_usize;
+        let mut point_count = 0_usize;
+        for entry in &batch.entries {
+            let entry_len = match entry {
+                crate::pitr::WalEntry::Put { key, value } => {
+                    point_count = point_count
+                        .checked_add(1)
+                        .context("v8 batch point count overflows")?;
+                    6_usize
+                        .checked_add(8)
+                        .and_then(|len| len.checked_add(key.len()))
+                        .and_then(|len| len.checked_add(value.len()))
+                }
+                crate::pitr::WalEntry::PointDelete { key } => {
+                    point_count = point_count
+                        .checked_add(1)
+                        .context("v8 batch point count overflows")?;
+                    6_usize
+                        .checked_add(4)
+                        .and_then(|len| len.checked_add(key.len()))
+                }
+                crate::pitr::WalEntry::RangeDelete { start, end } => 6_usize
+                    .checked_add(8)
+                    .and_then(|len| len.checked_add(start.len()))
+                    .and_then(|len| len.checked_add(end.len())),
+            }
+            .context("v8 wal batch entry length overflows")?;
+            entry_stream_len = entry_stream_len
+                .checked_add(entry_len)
+                .context("v8 wal batch stream length overflows")?;
+        }
+        let logical_batch_bytes = codec::WAL_V8_LOGICAL_BATCH_HEADER_LEN
+            .checked_add(entry_stream_len)
+            .context("v8 wal logical batch length overflows")?;
+        let logical_batch_bytes_u64 = u64::try_from(logical_batch_bytes)
+            .context("v8 wal logical batch length exceeds u64")?;
+        let fragment_count = codec::data_fragment_count(logical_batch_bytes_u64)
+            .context("v8 wal logical batch length is outside wire bounds")?;
+        let frame_buffer_bytes = u64::from(fragment_count)
+            .checked_mul(u64::try_from(codec::WAL_V8_FRAME_LEN)?)
+            .context("v8 wal DATA frame buffer length overflows")?;
+        let preparation_bytes = if point_count <= 1 {
+            0_u64
+        } else {
+            u64::try_from(
+                point_count
+                    .checked_mul(std::mem::size_of::<(&[u8], usize)>())
+                    .context("v8 canonical point index size overflows")?,
+            )
+            .context("v8 canonical point index size exceeds u64")?
+        };
+        logical_batch_bytes_u64
+            .checked_add(frame_buffer_bytes)
+            .and_then(|bytes| bytes.checked_add(preparation_bytes))
+            .context("v8 wal batch reserved bytes overflow")
+    }
+
     /// Reserve the canonicalization index before allocating it. This only
     /// canonicalizes operations and computes encoded sizes; it does not
     /// serialize or hash payload bytes.

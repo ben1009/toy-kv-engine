@@ -13148,4 +13148,206 @@ mod tests {
         assert!(coord3.is_quiescent_for_demotion());
         Ok(())
     }
+
+    #[test]
+    fn async_resource_credit_two_sync_batches_competing_for_minimal_byte_window_no_deadlock()
+    -> Result<()> {
+        struct CreditPublisher<'a> {
+            coord: &'a WalV8ParallelCoordinator,
+            credit: parking_lot::Mutex<Option<&'a mut WalV8AsyncResourceCredit>>,
+        }
+        impl WalV8AdmissionPublisher for CreditPublisher<'_> {
+            type Guard = WalV8ParallelAdmissionGuard;
+
+            fn admit_and_publish(
+                &self,
+                plan: WalV8AdmissionPlan,
+            ) -> Result<(WalV8BatchAssignment, Self::Guard)> {
+                self.admit_and_publish_with(plan, |_| Ok(()))
+            }
+
+            fn admit_and_publish_with<F>(
+                &self,
+                plan: WalV8AdmissionPlan,
+                register: F,
+            ) -> Result<(WalV8BatchAssignment, Self::Guard)>
+            where
+                F: FnOnce(WalV8BatchAssignment) -> Result<()>,
+            {
+                let credit = self.credit.lock().take();
+                self.coord
+                    .admit_and_publish_with_credit(plan, credit, register)
+            }
+        }
+
+        let coord = Arc::new(coordinator_with_limits(4, 64 * 1024, MAX_WAL_FILE_SIZE)?);
+        let b = batch(1);
+        let prepared_sample =
+            PreparedWalV8Batch::preflight(&b, crate::pitr::LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let admit_bytes = u64::try_from(
+            prepared_sample.logical_batch_bytes() + prepared_sample.frame_buffer_bytes(),
+        )?;
+        assert!(admit_bytes <= 56 * 1024);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let admit_lock = Arc::new(parking_lot::Mutex::new(()));
+        let next_ts = Arc::new(AtomicU64::new(1));
+        let frontier_lock = Arc::new(parking_lot::Mutex::new(()));
+        let mut handles = Vec::new();
+        for _ in 0..2usize {
+            let coord = Arc::clone(&coord);
+            let barrier = Arc::clone(&barrier);
+            let admit_lock = Arc::clone(&admit_lock);
+            let next_ts = Arc::clone(&next_ts);
+            let frontier_lock = Arc::clone(&frontier_lock);
+            handles.push(std::thread::spawn(move || -> Result<()> {
+                barrier.wait();
+                let mut credit = coord.acquire_resource_credit_blocking(64 * 1024)?;
+                let prep = coord.reserve_preparation_with_credit(8 * 1024, Some(&mut credit))?;
+                let mut enc = {
+                    let _admit_guard = admit_lock.lock();
+                    let ts = next_ts.fetch_add(1, Ordering::Relaxed);
+                    let b = batch(ts);
+                    let p =
+                        PreparedWalV8Batch::preflight(&b, crate::pitr::LIVE_WAL_V5_LIMITS, |_| {
+                            Ok(prep)
+                        })?;
+                    let publisher = CreditPublisher {
+                        coord: &coord,
+                        credit: parking_lot::Mutex::new(Some(&mut credit)),
+                    };
+                    let admitted = p.admit(&publisher)?;
+                    drop(_admit_guard);
+                    admitted.encode()?
+                };
+                mark_producer_ready(&mut enc, &coord, true)?;
+                let _frontier_guard = frontier_lock.lock();
+                let res = coord.reserve_frontier(enc.assignment().segment_ticket + 1)?;
+                coord.publish_durable_frontier(res)?;
+                enc.disarm_after_durable();
+                Ok(())
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap()?;
+        }
+        assert!(coord.is_quiescent_for_demotion());
+        Ok(())
+    }
+
+    #[test]
+    fn async_resource_credit_blocking_oversized_total_demand_fails_immediately() -> Result<()> {
+        let coord = coordinator_with_limits(4, 64 * 1024, MAX_WAL_FILE_SIZE)?;
+        let err = match coord.acquire_resource_credit_blocking(64 * 1024 + 1) {
+            Ok(_) => panic!("oversized total demand must fail immediately"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("v8 Parallel batch exceeds the configured byte window"),
+            "unexpected error: {err:#}"
+        );
+        assert!(coord.is_quiescent_for_demotion());
+        Ok(())
+    }
+
+    #[test]
+    fn async_resource_credit_full_lifecycle_accounting_credit_prep_admit_encode_retire()
+    -> Result<()> {
+        struct CreditPublisher<'a> {
+            coord: &'a WalV8ParallelCoordinator,
+            credit: parking_lot::Mutex<Option<&'a mut WalV8AsyncResourceCredit>>,
+        }
+        impl WalV8AdmissionPublisher for CreditPublisher<'_> {
+            type Guard = WalV8ParallelAdmissionGuard;
+
+            fn admit_and_publish(
+                &self,
+                plan: WalV8AdmissionPlan,
+            ) -> Result<(WalV8BatchAssignment, Self::Guard)> {
+                self.admit_and_publish_with(plan, |_| Ok(()))
+            }
+
+            fn admit_and_publish_with<F>(
+                &self,
+                plan: WalV8AdmissionPlan,
+                register: F,
+            ) -> Result<(WalV8BatchAssignment, Self::Guard)>
+            where
+                F: FnOnce(WalV8BatchAssignment) -> Result<()>,
+            {
+                let credit = self.credit.lock().take();
+                self.coord
+                    .admit_and_publish_with_credit(plan, credit, register)
+            }
+        }
+
+        let coord = coordinator_with_limits(4, 64 * 1024, MAX_WAL_FILE_SIZE)?;
+        let b = batch(1);
+        let p_sample =
+            PreparedWalV8Batch::preflight(&b, crate::pitr::LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let admit_bytes =
+            u64::try_from(p_sample.logical_batch_bytes() + p_sample.frame_buffer_bytes())?;
+        let prep_bytes = 1024_u64;
+
+        // 1. Acquire complete credit (admit + prep).
+        let mut credit = coord.acquire_resource_credit_blocking(admit_bytes + prep_bytes)?;
+        {
+            let state = coord.inner.state.lock();
+            assert_eq!(
+                state.resources.reserved_credit_bytes,
+                admit_bytes + prep_bytes
+            );
+            assert_eq!(state.resources.reserved_preparation_bytes, 0);
+            assert_eq!(state.resources.reserved_bytes, 0);
+        }
+
+        // 2. Prepare: transfer prep_bytes from credit into reserved_preparation_bytes.
+        let p = PreparedWalV8Batch::preflight(&b, crate::pitr::LIVE_WAL_V5_LIMITS, |_| {
+            coord.reserve_preparation_with_credit(prep_bytes, Some(&mut credit))
+        })?;
+        {
+            let state = coord.inner.state.lock();
+            assert_eq!(state.resources.reserved_credit_bytes, admit_bytes);
+            assert_eq!(state.resources.reserved_preparation_bytes, prep_bytes);
+            assert_eq!(state.resources.reserved_bytes, 0);
+        }
+
+        // 3. Admit: transfer remaining credit into reserved_bytes while prep stays charged.
+        let publisher = CreditPublisher {
+            coord: &coord,
+            credit: parking_lot::Mutex::new(Some(&mut credit)),
+        };
+        let admitted = p.admit(&publisher)?;
+        {
+            let state = coord.inner.state.lock();
+            assert_eq!(state.resources.reserved_credit_bytes, 0);
+            assert_eq!(state.resources.reserved_preparation_bytes, prep_bytes);
+            assert_eq!(state.resources.reserved_bytes, admit_bytes);
+        }
+
+        // 4. Encode completes: encode() drops the preparation reservation.
+        let mut enc = admitted.encode()?;
+        {
+            let state = coord.inner.state.lock();
+            assert_eq!(state.resources.reserved_credit_bytes, 0);
+            assert_eq!(state.resources.reserved_preparation_bytes, 0);
+            assert_eq!(state.resources.reserved_bytes, admit_bytes);
+        }
+
+        // 5. Durable retirement: all reserved bytes return to zero.
+        mark_producer_ready(&mut enc, &coord, true)?;
+        let res = coord.reserve_frontier(1)?;
+        coord.publish_durable_frontier(res)?;
+        enc.disarm_after_durable();
+        {
+            let state = coord.inner.state.lock();
+            assert_eq!(state.resources.reserved_credit_bytes, 0);
+            assert_eq!(state.resources.reserved_preparation_bytes, 0);
+            assert_eq!(state.resources.reserved_bytes, 0);
+        }
+        assert!(coord.is_quiescent_for_demotion());
+        Ok(())
+    }
 }

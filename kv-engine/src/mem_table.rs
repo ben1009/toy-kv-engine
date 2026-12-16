@@ -5985,18 +5985,6 @@ impl MemTable {
         )
     }
 
-    pub(crate) fn prepare_v8_pitr_wal_batch<'a>(
-        &self,
-        batch: &'a crate::pitr::WalBatch,
-        limits: crate::pitr::WalV5Limits,
-    ) -> Result<crate::wal::v8::leader::WalV8PreparedBatch<'a>> {
-        self.prepare_v8_pitr_wal_batch_with_write_class(
-            batch,
-            limits,
-            crate::wal::v8::prepare::WalV8WriteClass::Batch,
-        )
-    }
-
     pub(crate) fn prepare_v8_pitr_wal_batch_with_write_class<'a>(
         &self,
         batch: &'a crate::pitr::WalBatch,

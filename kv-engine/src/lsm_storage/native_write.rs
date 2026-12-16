@@ -4297,4 +4297,129 @@ mod tests {
             engine.close_async().await.unwrap();
         });
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_native_async_range_delete_rejected_when_vlog_enabled() {
+        use crate::{
+            tests::harness::is_io_uring_unavailable_error,
+            wal::v8::leader::with_v8_native_async_for_test,
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let database = dir.path().join("db");
+            let repository = dir.path().join("repository");
+            let engine = with_v8_native_async_for_test(|| {
+                let mut opts = options();
+                opts.value_separation = Some(crate::vlog::ValueSeparationOptions {
+                    enabled: true,
+                    min_value_size: 64,
+                    ..Default::default()
+                });
+                let engine =
+                    match KvEngine::open_with_wal_io_mode(&database, opts, WalIoMode::Parallel) {
+                        Ok(engine) => engine,
+                        Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                engine.enable_pitr(crate::pitr::api::PitrOptions {
+                    repository,
+                    config: crate::pitr::api::PersistedPitrConfig {
+                        archive_interval: Duration::from_secs(60),
+                        max_segment_bytes: 16 * 1024 * 1024,
+                        max_unarchived_bytes: 64 * 1024 * 1024,
+                        max_source_spool_bytes: 128 * 1024 * 1024,
+                    },
+                    runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })
+            .unwrap();
+            let Some(engine) = engine else {
+                return;
+            };
+
+            let memtable = engine.inner.state.load().memtable.clone();
+            let err = engine.delete_range_async(b"a", b"z").await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("delete_range is not supported when value-log (vlog) is enabled"),
+                "unexpected error: {err:#}"
+            );
+            assert_eq!(memtable.v8_parallel_reserved_credit_tickets(), Some(0));
+            engine.close_async().await.unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_native_async_range_delete_invalid_ranges_match_sync_behavior() {
+        use crate::{
+            tests::harness::is_io_uring_unavailable_error,
+            wal::v8::leader::with_v8_native_async_for_test,
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let database = dir.path().join("db");
+            let repository = dir.path().join("repository");
+            let engine = with_v8_native_async_for_test(|| {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(crate::pitr::api::PitrOptions {
+                    repository,
+                    config: crate::pitr::api::PersistedPitrConfig {
+                        archive_interval: Duration::from_secs(60),
+                        max_segment_bytes: 16 * 1024 * 1024,
+                        max_unarchived_bytes: 64 * 1024 * 1024,
+                        max_source_spool_bytes: 128 * 1024 * 1024,
+                    },
+                    runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            })
+            .unwrap();
+            let Some(engine) = engine else {
+                return;
+            };
+
+            let memtable = engine.inner.state.load().memtable.clone();
+            let oversized = vec![b'k'; 65536];
+            let cases: Vec<(&[u8], &[u8], &str)> = vec![
+                (b"z", b"a", "invalid range"),
+                (b"m", b"m", "invalid range"),
+                (oversized.as_slice(), b"z", "key"),
+            ];
+            for (start, end, expected_substr) in cases {
+                let sync_err = engine.delete_range(start, end).unwrap_err();
+                let async_err = engine.delete_range_async(start, end).await.unwrap_err();
+                assert!(
+                    sync_err.to_string().contains(expected_substr),
+                    "sync err={sync_err:#}"
+                );
+                assert!(
+                    async_err.to_string().contains(expected_substr),
+                    "async err={async_err:#}"
+                );
+            }
+            assert_eq!(memtable.v8_parallel_reserved_credit_tickets(), Some(0));
+            engine.close_async().await.unwrap();
+        });
+    }
 }
