@@ -674,6 +674,14 @@ impl SequencerLock {
         }
     }
 
+    #[cfg(feature = "bench")]
+    fn waiter_count(&self) -> usize {
+        #[cfg(feature = "async-admission")]
+        return self.gate.queued();
+        #[cfg(not(feature = "async-admission"))]
+        self.pending_waiters.load(Ordering::Relaxed)
+    }
+
     #[inline]
     pub(crate) fn lock(&self) -> SequencerLockGuard<'_> {
         #[cfg(feature = "async-admission")]
@@ -711,7 +719,7 @@ impl SequencerLock {
             let (timer, guard) = lock(&self.mutex, MutexLockKind::MvccSequencer);
             let acquire_instant = Instant::now();
             self.pending_waiters.fetch_sub(1, Ordering::Relaxed);
-            let waiters_on_acquire = self.pending_waiters.load(Ordering::Relaxed);
+            let waiters_on_acquire = self.waiter_count();
             let owner_cpu = current_cpu();
             SequencerLockGuard {
                 #[cfg(feature = "async-admission")]
@@ -761,7 +769,7 @@ impl SequencerLock {
                 });
             }
             let acquire_instant = Instant::now();
-            let waiters_on_acquire = self.pending_waiters.load(Ordering::Relaxed);
+            let waiters_on_acquire = self.waiter_count();
             let owner_cpu = current_cpu();
             Some(SequencerLockGuard {
                 #[cfg(feature = "async-admission")]
@@ -821,7 +829,7 @@ impl Drop for SequencerLockGuard<'_> {
             && recorder.configured_cap > 0
         {
             let record_start = Instant::now();
-            let waiters_on_release = self.lock.pending_waiters.load(Ordering::Relaxed);
+            let waiters_on_release = self.lock.waiter_count();
             recorder.total_acquisitions_seen = recorder.total_acquisitions_seen.saturating_add(1);
             let seq = recorder.total_acquisitions_seen;
             let handoff_gap_ns = recorder.last_unlock_instant.map(|last_unlock| {

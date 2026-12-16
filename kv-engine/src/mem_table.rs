@@ -6015,6 +6015,17 @@ impl MemTable {
         Ok((Some(ticket), Some(frame_job)))
     }
 
+    #[cfg(feature = "async-admission")]
+    pub(crate) fn prepare_native_point(
+        &self,
+        scratch: &mut crate::wal::v8::leader::WalV8PointAdmissionScratch<'_>,
+    ) -> Result<Option<crate::wal::v8::leader::PointReclaim>> {
+        self.wal
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("PITR WAL is not configured"))?
+            .prepare_native_point(scratch)
+    }
+
     pub(crate) fn prepare_v8_point_admission_resources(
         &self,
         scratch: &mut crate::wal::v8::leader::WalV8PointAdmissionScratch<'_>,

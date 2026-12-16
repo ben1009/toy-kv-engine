@@ -34,18 +34,21 @@ should fail with "lost wakeup". Restore notification before running the suite.
 ## M7b.4 ordered admission experiment
 
 Default builds retain the blocking sequencer from `5b942fb4` (#748).
-The `async-admission` Cargo feature enables a shared FIFO for synchronous
+The `async-admission` Cargo feature enables a shared sequencer for synchronous
 and asynchronous writers. Native Async V8 point puts use the asynchronous
 entry point with WorkerLocal durability. Segment and batch writes keep
 their existing submission paths. All writers use the same ownership gate
 in the experimental build.
 
-The fast path takes ownership immediately when the queue is empty. On
-contention a writer registers under the same lock that releases ownership.
-Unlock selects the head but leaves it queued until it accepts the handoff
-or cancels. Cancellation of a selected head wakes its successor. Wakers
-run outside the queue lock. The sequencer Loom tests exercise registration,
-wake delivery, cancellation, and mixed synchronous/asynchronous handoff.
+An acquire CAS and release RMW handle uncontended ownership without
+locking the queue. A waiter sets the queued bit while observing ownership
+in one atomic operation under the queue lock. Unlock wakes the head outside
+the lock. Up to two running writers may pass each head while it is waiting
+to run. After that, only the head can acquire until it accepts or cancels.
+This bounds overtaking, assuming the runtime eventually polls a woken task.
+A head that loses ownership rearms its wake. Cancellation advances the queue.
+Loom checks mutual exclusion, registration, wake delivery, cancellation,
+bounded bypass and mixed synchronous/asynchronous handoff.
 
 The native task owns the batch across suspension. The prepared stream borrows
 that batch. Credit and the preparation permit bound retained memory. While
@@ -60,9 +63,12 @@ or a revoked reservation requires fresh credit and preparation.
 
 After ordered admission the writer releases the sequencer and preparation
 permit before encoding and DATA submission. No await separates timestamp
-reservation from installing the admitted commit guard. This experiment runs
-producer work on the async task. Synchronous extent preparation and nested
-coordinator locks remain potential sources of runtime latency.
+reservation from installing the admitted commit guard. Ready extents and successful spool reservations
+stay inline. Spool reclamation and pending extent preparation share one
+additional blocking slot per executor, independent of general slots that
+maintenance may hold while draining leases. The closure owns the lease
+through I/O even if the task is cancelled. Cancellation during extent
+preparation poisons the assigned commit. Short coordinator locks remain.
 
 ### Promotion criteria
 
@@ -82,6 +88,14 @@ dispersion. Repeat inconclusive pairs. Keep diagnostic runs separate.
 - Use the `bench` diagnostic build to inspect `native_point_preparations_per_put`,
   `native_point_queued`, `native_point_sequencer_ns`, `native_point_rotation_retries`,
   `native_point_dispatches`, and the executor acquisition and WAL depth metrics.
+
+For diagnostic comparisons build this revision with and without
+`async-admission`. The original baseline lacks the new counters. Count
+preparation attempts after batch construction and time sequencer acquisition
+through usable ownership, including parking and lease reacquisition. Queue
+entries apply only to the experimental path. General executor occupancy
+excludes the dedicated WAL slot. Point dispatches count either type of slot
+after acquisition. Use the original baseline for qualification.
 
 No performance qualification has been recorded. Keep the default mutex if
 the experiment does not beat the baseline and revisit admission with M7c.

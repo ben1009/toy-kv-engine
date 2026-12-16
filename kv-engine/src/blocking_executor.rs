@@ -31,6 +31,10 @@ pub(crate) const DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
 /// wrap engine calls in their own `spawn_blocking`.
 #[derive(Clone)]
 pub(crate) struct BlockingExecutor {
+    // A maintenance job may occupy the last general slot while draining a
+    // lease. Lease-bound WAL work must be able to complete independently.
+    #[cfg(feature = "async-admission")]
+    wal_io: Arc<tokio::sync::Semaphore>,
     max_blocking: usize,
     active: Arc<AtomicUsize>,
     #[cfg(feature = "bench")]
@@ -54,6 +58,8 @@ impl BlockingExecutor {
     /// Create a new executor with the given maximum concurrent blocking tasks.
     pub fn new(max_blocking: usize) -> Self {
         Self {
+            #[cfg(feature = "async-admission")]
+            wal_io: Arc::new(tokio::sync::Semaphore::new(1)),
             max_blocking,
             active: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "bench")]
@@ -111,6 +117,34 @@ impl BlockingExecutor {
         })
         .await
         .expect("blocking task panicked")
+    }
+
+    /// A single independently bounded slot for slow WAL I/O. Move the lease
+    /// into the closure so cancelling its waiter cannot race file rotation.
+    #[cfg(feature = "async-admission")]
+    pub(crate) async fn run_wal_io<F, R>(
+        &self,
+        #[cfg(feature = "bench")] dispatches: &AtomicU64,
+        f: F,
+    ) -> R
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let slot = self
+            .wal_io
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("WAL slot never closes");
+        #[cfg(feature = "bench")]
+        dispatches.fetch_add(1, Ordering::Relaxed);
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            f()
+        })
+        .await
+        .expect("WAL I/O task panicked")
     }
 
     /// Run a fallible synchronous closure on the blocking thread pool.
@@ -336,4 +370,38 @@ mod tests {
             .unwrap();
         assert_eq!(executor.available_permits(), 2);
     }
+}
+
+#[cfg(all(test, feature = "async-admission"))]
+#[tokio::test]
+async fn cancelled_wal_waiter_keeps_slot_until_io_finishes() {
+    let executor = Arc::new(BlockingExecutor::new(1));
+    let _held = executor.hold_all_slots_for_test();
+    let worker = executor.clone();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (finish, wait) = std::sync::mpsc::channel();
+    let task = tokio::spawn(async move {
+        worker
+            .run_wal_io(
+                #[cfg(feature = "bench")]
+                &AtomicU64::new(0),
+                move || {
+                    started.send(()).unwrap();
+                    wait.recv().unwrap();
+                },
+            )
+            .await;
+    });
+    ready.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(executor.wal_io.available_permits(), 0);
+    finish.send(()).unwrap();
+    executor
+        .run_wal_io(
+            #[cfg(feature = "bench")]
+            &AtomicU64::new(0),
+            || (),
+        )
+        .await;
 }

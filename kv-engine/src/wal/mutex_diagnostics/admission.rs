@@ -1,4 +1,4 @@
-//! FIFO ownership shared by async and synchronous writers. The queue lock only
+//! Bounded bypass for ownership shared by async and synchronous writers. The queue lock only
 //! protects registration and handoff. No caller code or wake runs under it.
 use std::{
     collections::VecDeque,
@@ -15,38 +15,79 @@ use parking_lot::{Mutex, MutexGuard};
 #[cfg(not(all(test, loom)))]
 use std::sync as signal;
 
+use crate::sync_primitives::AtomicU8;
+use std::sync::atomic::Ordering;
+
+const HELD: u8 = 1;
+const QUEUED: u8 = 2;
+// A running writer can fill a scheduling gap, but after two such grants
+// the head owns the next turn until it accepts or cancels.
+const MAX_BYPASSES: u8 = 2;
+
 #[derive(Default)]
 struct State {
-    held: bool,
+    bypasses: u8,
+    notified: bool,
     next: u64,
     queue: VecDeque<(u64, Arc<Waker>)>,
 }
 
 #[derive(Default)]
-pub(super) struct Gate(Mutex<State>);
+pub(super) struct Gate {
+    flags: AtomicU8,
+    waiters: Mutex<State>,
+}
+
+impl State {
+    fn notify_head(&mut self) -> Option<Arc<Waker>> {
+        if self.notified {
+            return None;
+        }
+        let wake = self.queue.front()?.1.clone();
+        self.notified = true;
+        Some(wake)
+    }
+
+    fn advance(&mut self) {
+        self.bypasses = 0;
+        self.notified = false;
+    }
+}
 
 pub(super) struct Permit<'a>(&'a Gate);
 
 impl Gate {
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(any(feature = "bench", all(test, target_os = "linux")))]
     pub(super) fn queued(&self) -> usize {
         self.state().queue.len()
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         #[cfg(all(test, loom))]
-        return self.0.lock().unwrap();
+        return self.waiters.lock().unwrap();
         #[cfg(not(all(test, loom)))]
-        self.0.lock()
+        self.waiters.lock()
     }
 
     pub(super) fn try_enter(&self) -> Option<Permit<'_>> {
-        let mut s = self.state();
-        if s.held || !s.queue.is_empty() {
-            return None;
+        match self
+            .flags
+            .compare_exchange(0, HELD, Ordering::Acquire, Ordering::Relaxed)
+        {
+            Ok(_) => Some(Permit(self)),
+            Err(QUEUED) => {
+                let mut s = self.state();
+                if s.bypasses == MAX_BYPASSES {
+                    return None;
+                }
+                self.flags
+                    .compare_exchange(QUEUED, HELD | QUEUED, Ordering::Acquire, Ordering::Relaxed)
+                    .ok()?;
+                s.bypasses += 1;
+                Some(Permit(self))
+            }
+            Err(_) => None,
         }
-        s.held = true;
-        Some(Permit(self))
     }
 
     pub(super) async fn enter(&self) -> Permit<'_> {
@@ -74,11 +115,7 @@ impl Gate {
             if let Poll::Ready(p) = Pin::new(&mut wait).poll(&mut Context::from_waker(&waker)) {
                 return p;
             }
-            let mut ready = signal.ready.lock().unwrap();
-            while !*ready {
-                ready = signal.changed.wait(ready).unwrap();
-            }
-            *ready = false;
+            signal.wait();
         }
     }
 }
@@ -87,6 +124,16 @@ impl Gate {
 struct Signal {
     ready: signal::Mutex<bool>,
     changed: signal::Condvar,
+}
+
+impl Signal {
+    fn wait(&self) {
+        let mut ready = self.ready.lock().unwrap();
+        while !*ready {
+            ready = self.changed.wait(ready).unwrap();
+        }
+        *ready = false;
+    }
 }
 
 impl Wake for Signal {
@@ -112,15 +159,40 @@ impl<'a> Future for Wait<'a> {
         let this = self.get_mut();
         let wake = Arc::new(cx.waker().clone());
         let mut s = this.gate.state();
-        // Recheck under the registration lock, including releases between
-        // the optimistic attempt and the first poll.
-        if !s.held && s.queue.front().map(|w| w.0) == this.id {
-            s.held = true;
-            let old = s.queue.pop_front();
-            this.id = None;
+        // Register and observe ownership in one RMW. A racing release
+        // either observes QUEUED and takes the queue lock, or has already
+        // made ownership available to this poll.
+        let old = this.gate.flags.fetch_or(QUEUED, Ordering::Acquire);
+        let head = s.queue.front().map(|w| w.0) == this.id;
+        if old & HELD == 0 && (head || s.bypasses < MAX_BYPASSES) {
+            // QUEUED excludes fast CAS until we publish the new owner.
+            let removed = this.id.take().map(|id| {
+                let i = s
+                    .queue
+                    .iter()
+                    .position(|w| w.0 == id)
+                    .expect("registered writer");
+                s.queue.remove(i).unwrap()
+            });
+            if head {
+                s.advance();
+            } else {
+                s.bypasses += 1;
+            }
+            let flags = if s.queue.is_empty() {
+                HELD
+            } else {
+                HELD | QUEUED
+            };
+            this.gate.flags.store(flags, Ordering::Relaxed);
             drop(s);
-            drop(old);
+            drop(removed);
             return Poll::Ready(Permit(this.gate));
+        }
+        // A selected writer may lose the race to a running writer. Arm
+        // its next wake before dropping the queue lock.
+        if head {
+            s.notified = false;
         }
         if let Some(id) = this.id {
             let entry = s
@@ -151,8 +223,14 @@ impl Drop for Wait<'_> {
             .position(|w| w.0 == id)
             .expect("registered writer");
         let removed = s.queue.remove(index);
-        let next = if index == 0 && !s.held {
-            s.queue.front().map(|w| w.1.clone())
+        if index == 0 {
+            s.advance();
+        }
+        let next = if s.queue.is_empty() {
+            self.gate.flags.fetch_and(!QUEUED, Ordering::Relaxed);
+            None
+        } else if index == 0 && self.gate.flags.load(Ordering::Acquire) & HELD == 0 {
+            s.notify_head()
         } else {
             None
         };
@@ -166,11 +244,17 @@ impl Drop for Wait<'_> {
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
+        // Publish the critical section before scheduling anyone. Keep
+        // QUEUED set so all barging decisions share the same bypass budget.
+        if self.0.flags.fetch_and(!HELD, Ordering::Release) & QUEUED == 0 {
+            return;
+        }
         let mut s = self.0.state();
-        s.held = false;
-        // Leave the selected waiter at the front until it polls or cancels.
-        // New arrivals cannot steal an outstanding handoff.
-        let next = s.queue.front().map(|w| w.1.clone());
+        let next = if self.0.flags.load(Ordering::Acquire) & HELD == 0 {
+            s.notify_head()
+        } else {
+            None
+        };
         drop(s);
         if let Some(w) = next {
             w.wake_by_ref();
@@ -202,12 +286,59 @@ mod loom_tests {
     }
 
     #[test]
+    fn bounded_bypass_and_rearm() {
+        model(|| {
+            let gate = Gate::default();
+            let owner = gate.try_enter().unwrap();
+            let mut head = Box::pin(gate.enter());
+            let (n, w) = notice();
+            let mut cx = Context::from_waker(&w);
+            assert!(head.as_mut().poll(&mut cx).is_pending());
+            drop(owner);
+            for _ in 0..MAX_BYPASSES {
+                assert!(n.0.swap(false, Ordering::AcqRel));
+                let running = gate.try_enter().expect("unused scheduling gap");
+                assert!(head.as_mut().poll(&mut cx).is_pending());
+                drop(running);
+            }
+            assert!(gate.try_enter().is_none());
+            assert!(n.0.load(Ordering::Acquire));
+            let Poll::Ready(p) = head.as_mut().poll(&mut cx) else {
+                panic!("starved head")
+            };
+            assert!(gate.try_enter().is_none());
+            drop(p);
+            assert!(gate.try_enter().is_some());
+        });
+    }
+
+    #[test]
+    fn concurrent_ownership() {
+        model(|| {
+            let gate = Shared::new(Gate::default());
+            let active = Shared::new(AtomicBool::new(false));
+            let write = |gate: Shared<Gate>, active: Shared<AtomicBool>| {
+                let _p = gate.blocking();
+                assert!(!active.swap(true, Ordering::SeqCst));
+                thread::yield_now();
+                assert!(active.swap(false, Ordering::SeqCst));
+            };
+            let g = gate.clone();
+            let a = active.clone();
+            let other = thread::spawn(move || write(g, a));
+            write(gate, active);
+            other.join().unwrap();
+        });
+    }
+
+    #[test]
     fn mixed_sync_async_handoff() {
         model(|| {
             let gate = Shared::new(Gate::default());
             let owner = gate.try_enter().unwrap();
             let mut head = Box::pin(gate.enter());
-            let (n, w) = notice();
+            let n = Arc::new(Signal::default());
+            let w = Waker::from(n.clone());
             let mut cx = Context::from_waker(&w);
             assert!(head.as_mut().poll(&mut cx).is_pending());
             let other = gate.clone();
@@ -216,12 +347,16 @@ mod loom_tests {
                 assert!(other.try_enter().is_none());
             });
             drop(owner);
-            assert!(n.0.load(Ordering::Acquire));
-            let Poll::Ready(p) = head.as_mut().poll(&mut cx) else {
-                panic!("sync writer bypassed the head")
-            };
-            assert!(gate.try_enter().is_none());
-            drop(p);
+            // An arriving sync writer may already own the gate. Drive
+            // the head only on an actual notification, like an executor.
+            loop {
+                n.wait();
+                if let Poll::Ready(p) = head.as_mut().poll(&mut cx) {
+                    assert!(gate.try_enter().is_none());
+                    drop(p);
+                    break;
+                }
+            }
             sync.join().unwrap();
             assert!(gate.try_enter().is_some());
         });
@@ -268,7 +403,6 @@ mod loom_tests {
             owner.join().unwrap();
             if result.is_pending() {
                 assert!(n.0.load(Ordering::Acquire));
-                assert!(gate.try_enter().is_none());
                 assert!(f.as_mut().poll(&mut cx).is_ready());
             }
         });
@@ -301,7 +435,6 @@ mod loom_tests {
             drop(head);
             owner.join().unwrap();
             assert!(n.0.load(Ordering::Acquire));
-            assert!(gate.try_enter().is_none());
             let Poll::Ready(p) = second.as_mut().poll(&mut cx) else {
                 panic!("lost handoff")
             };

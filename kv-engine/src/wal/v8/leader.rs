@@ -380,7 +380,48 @@ pub(crate) struct WalV8ParallelOwner {
     driver_thread: Option<thread::ThreadId>,
 }
 
+#[cfg(feature = "async-admission")]
+pub(crate) type PointReclaim = Box<dyn FnOnce() -> Result<WalV8AdmissionResources> + Send>;
+
 impl WalV8ParallelOwner {
+    // The initial ledger reservation only updates accounting. Reclamation
+    // can truncate and sync the WAL, so transfer that work to the executor.
+    #[cfg(feature = "async-admission")]
+    pub(crate) fn prepare_native_point(
+        &self,
+        scratch: &mut WalV8PointAdmissionScratch<'_>,
+    ) -> Result<Option<PointReclaim>> {
+        ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+        let logical = u64::try_from(scratch.prepared.logical_batch_bytes())?;
+        let size = scratch.prepared.frame_buffer_bytes();
+        let frame = u64::try_from(size)?;
+        let reservation = self
+            .reservation_owner
+            .as_ref()
+            .map(|owner| owner.reserve_batch(logical, frame))
+            .transpose();
+        let buffer = scratch.preallocated_buffer.take();
+        if let Err(error) = &reservation
+            && matches!(
+                error.downcast_ref::<WalV7ReservationError>(),
+                Some(WalV7ReservationError::SourceSpoolLimit { .. })
+            )
+            && self.io.extent_preallocator.is_some()
+        {
+            let writer = self.writer.clone();
+            return Ok(Some(Box::new(move || {
+                writer.reserve_and_allocate_batch_resources(logical, frame, size, buffer, false)
+            })));
+        }
+        scratch.restore_resources(self.allocate_batch_resources(
+            reservation?,
+            size,
+            buffer,
+            false,
+        )?);
+        Ok(None)
+    }
+
     pub(crate) fn open(writer: WalV8ParallelWriter) -> Result<Self> {
         let segment_owned = writer.requested_segment_driver_enabled;
 
@@ -14617,6 +14658,38 @@ pub(crate) struct WalV8ProducerCpuPhases {
 }
 
 impl WalV8FrameJob<'_> {
+    /// Assigned offsets are protected against speculative tail truncation.
+    /// A ready extent stays ready through DATA submission.
+    #[cfg(feature = "async-admission")]
+    pub(crate) fn pending_extent(
+        &self,
+    ) -> Option<impl FnOnce() -> Result<()> + Send + 'static + use<>> {
+        let io = &self.writer.io;
+        let end = self
+            .assignment
+            .first_data_offset
+            .saturating_add(self.expected_frame_bytes as u64);
+        let ready = io
+            .extent_preallocator
+            .as_ref()
+            .is_none_or(|p| p.is_prepared_fast(end));
+        #[cfg(feature = "bench")]
+        let ready = ready
+            && io.extent_preparation.as_ref().is_none_or(|p| {
+                p.state
+                    .try_lock()
+                    .is_some_and(|s| s.failure.is_none() && end <= s.prepared_end)
+            });
+        if ready {
+            return None;
+        }
+        let io = io.clone();
+        Some(move || {
+            io.request_extent_preparation_through(end)?;
+            io.ensure_extent_prepared_through(end)
+        })
+    }
+
     pub(crate) fn assignment(&self) -> WalV8BatchAssignment {
         self.assignment
     }
@@ -17258,7 +17331,16 @@ impl WalV8ParallelWriter {
         let reservation = self.reserve_batch_resources(logical_bytes, frame_bytes);
         #[cfg(feature = "bench")]
         reserve_timer.finish();
-        let reservation = reservation?;
+        self.allocate_batch_resources(reservation?, buffer_bytes, preallocated_buffer, in_lock)
+    }
+
+    fn allocate_batch_resources(
+        &self,
+        reservation: Option<WalV7OwnedBatchReservation>,
+        buffer_bytes: usize,
+        preallocated_buffer: Option<WalV8PointBufferPreallocation>,
+        in_lock: bool,
+    ) -> Result<WalV8AdmissionResources> {
         #[cfg(feature = "bench")]
         let used_preallocated = preallocated_buffer.is_some();
         #[cfg(feature = "bench")]

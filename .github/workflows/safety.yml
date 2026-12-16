@@ -144,7 +144,8 @@ jobs:
           do
             grep -Fx "test wal::v8::parallel::tests::loom_tests::$model ... ok" "$RUNNER_TEMP/loom.log"
           done
-          for model in registration_races_unlock no_lost_wakeup cancellation_hands_off_fifo mixed_sync_async_handoff
+          for model in registration_races_unlock no_lost_wakeup cancellation_hands_off_fifo mixed_sync_async_handoff \
+            bounded_bypass_and_rearm concurrent_ownership
           do
             grep -Fx "test wal::mutex_diagnostics::admission::loom_tests::$model ... ok" "$RUNNER_TEMP/loom.log"
           done

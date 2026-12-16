@@ -3854,7 +3854,8 @@ fn wal_pipeline_record(
         native_point_dispatches: Some(profile.native_point_dispatches),
         native_point_rotation_retries: Some(profile.native_point_rotation_retries),
         native_point_sequencer_ns: Some(profile.native_point_sequencer_ns),
-        native_point_queued: Some(profile.native_point_queued),
+        native_point_queued: cfg!(feature = "async-admission")
+            .then_some(profile.native_point_queued),
         native_point_preparations: Some(profile.native_point_preparations),
         async_point_blocking_batch_count: Some(profile.async_point_blocking_batch_count),
         async_point_blocking_point_count: Some(profile.async_point_blocking_point_count),

@@ -187,10 +187,6 @@ impl LsmStorageInner {
                     }
                 }
                 _ => {
-                    #[cfg(feature = "bench")]
-                    self.write_profile
-                        .native_point_dispatches
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let inner = Arc::clone(self);
                     let append_mvcc = Arc::clone(mvcc);
                     let append_admission = Arc::clone(admission);
@@ -198,6 +194,11 @@ impl LsmStorageInner {
                     let append_value = value.clone();
                     self.blocking
                         .run(move || {
+                            #[cfg(feature = "bench")]
+                            inner
+                                .write_profile
+                                .native_point_dispatches
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let _admission = append_admission;
                             // Acquire the memtable read lease without blocking a pool slot
                             // behind an exclusive freeze/rotation so max_blocking == 1
@@ -218,17 +219,17 @@ impl LsmStorageInner {
                                 return NativeV8PointAttempt::FallbackToLegacy;
                             }
                             if !Arc::ptr_eq(&memtable, &snapshot_memtable) {
+                                #[cfg(feature = "bench")]
+                                inner
+                                    .write_profile
+                                    .native_point_rotation_retries
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 drop(credit);
                                 drop(lease);
                                 drop(preparation);
                                 return NativeV8PointAttempt::ExclusivePending;
                             }
 
-                            #[cfg(feature = "bench")]
-                            inner
-                                .write_profile
-                                .native_point_preparations
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let mut preparation = Some(preparation);
                             let mut admitted = false;
                             let published = append_mvcc

@@ -176,6 +176,8 @@ impl WalCpuPhaseTimer {
 /// admission. The synchronous append may already have written or synced its
 /// batch, so conservatively require recovery even if the panic preceded I/O.
 struct VersionedCommitUnwindGuard<'a> {
+    #[cfg(feature = "async-admission")]
+    extent_pending: bool,
     mvcc: &'a LsmMvccInner,
     commit_ts: u64,
     enabled: bool,
@@ -183,6 +185,11 @@ struct VersionedCommitUnwindGuard<'a> {
 
 impl Drop for VersionedCommitUnwindGuard<'_> {
     fn drop(&mut self) {
+        #[cfg(feature = "async-admission")]
+        if self.extent_pending {
+            self.mvcc.poison_commit_ts(self.commit_ts);
+            return;
+        }
         if self.enabled && std::thread::panicking() {
             self.mvcc.poison_commit_ts(self.commit_ts);
         }
@@ -1218,6 +1225,8 @@ impl LsmMvccInner {
         commit_ts: u64,
     ) -> VersionedCommitUnwindGuard<'_> {
         VersionedCommitUnwindGuard {
+            #[cfg(feature = "async-admission")]
+            extent_pending: false,
             mvcc: self,
             commit_ts,
             enabled: memtable.uses_v7_wal() || memtable.uses_v8_wal(),
@@ -1817,6 +1826,7 @@ impl LsmMvccInner {
 
     fn admit_v8_point_put<'mvcc, 'mem>(
         &'mvcc self,
+        #[cfg(feature = "bench")] native: bool,
         prepared: PreparedV8PointPut<'mem>,
         memtable: &'mem MemTable,
         guard: Option<&mut crate::wal::v8::leader::WriteExecutionGuard<'_>>,
@@ -1826,7 +1836,17 @@ impl LsmMvccInner {
     ) -> Result<AdmittedV8PointPut<'mvcc, 'mem>, anyhow::Error> {
         #[cfg(feature = "bench")]
         let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
+        #[cfg(feature = "bench")]
+        let started = native.then(std::time::Instant::now);
         let write_lock_guard = self.write_lock.lock();
+        #[cfg(feature = "bench")]
+        if let Some(started) = started {
+            let ns = started.elapsed().as_nanos() as u64;
+            memtable
+                .write_profile()
+                .native_point_sequencer_ns
+                .fetch_add(ns, Ordering::Relaxed);
+        }
         #[cfg(feature = "bench")]
         if let Some(sample) = cpu_attribution.as_mut() {
             let (wall_ns, cpu_ns) = phase_timer.finish();
@@ -2123,6 +2143,14 @@ impl LsmMvccInner {
             sample.observation.input_build_cpu_ns = cpu_ns;
         }
 
+        #[cfg(feature = "bench")]
+        let native = async_credit.is_some();
+        #[cfg(feature = "bench")]
+        if native {
+            profile
+                .native_point_preparations
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let mut prepared = self.prepare_v8_point_put(
             &batch,
             prefixed,
@@ -2143,6 +2171,8 @@ impl LsmMvccInner {
         prepared.point_scratch = prepared.point_scratch.with_async_credit(async_credit);
         memtable.prepare_v8_point_admission_resources(&mut prepared.point_scratch)?;
         let admitted = self.admit_v8_point_put(
+            #[cfg(feature = "bench")]
+            native,
             prepared,
             memtable,
             guard,
@@ -2162,7 +2192,7 @@ impl LsmMvccInner {
 
     /// The future owns the batch. Its prepared stream borrows the batch across
     /// the queue wait, never across a blocking executor boundary. Only a changed
-    /// memtable invalidates the scratch. There is no suspension after admission.
+    /// memtable or revoked reservation invalidates the scratch.
     #[cfg(feature = "async-admission")]
     pub(crate) async fn write_v8_point_ordered(
         &self,
@@ -2191,53 +2221,92 @@ impl LsmMvccInner {
             &mut None,
         )?;
         prepared.point_scratch = prepared.point_scratch.with_async_credit(Some(credit));
-        memtable.prepare_v8_point_admission_resources(&mut prepared.point_scratch)?;
+        let lease =
+            if let Some(reclaim) = memtable.prepare_native_point(&mut prepared.point_scratch)? {
+                let (resources, lease) = storage
+                    .blocking
+                    .run_wal_io(
+                        #[cfg(feature = "bench")]
+                        &storage.write_profile.native_point_dispatches,
+                        move || (reclaim(), lease),
+                    )
+                    .await;
+                prepared.point_scratch.restore_resources(resources?);
+                lease
+            } else {
+                lease
+            };
         #[cfg(feature = "bench")]
         let started = std::time::Instant::now();
-        let (owner, lease) = if let Some(owner) = self.write_lock.try_lock() {
-            (owner, lease)
-        } else {
-            let parked = storage
-                .active_memtable_lock
-                .park_point(&lease, prepared.point_scratch.park_resources());
-            drop(lease);
+        let (mut admitted, lease) = {
+            let (owner, lease) = if let Some(owner) = self.write_lock.try_lock() {
+                (owner, lease)
+            } else {
+                let parked = storage
+                    .active_memtable_lock
+                    .park_point(&lease, prepared.point_scratch.park_resources());
+                drop(lease);
+                #[cfg(feature = "bench")]
+                storage
+                    .write_profile
+                    .native_point_queued
+                    .fetch_add(1, Ordering::Relaxed);
+                loop {
+                    let owner = self.write_lock.lock_async().await;
+                    if let Some(lease) = storage.active_memtable_lock.try_read_lease() {
+                        if !Arc::ptr_eq(memtable, &storage.state.load().memtable) {
+                            return Ok(None);
+                        }
+                        let Some(resources) = parked.resume(&lease) else {
+                            return Ok(None);
+                        };
+                        prepared.point_scratch.restore_resources(resources);
+                        break (owner, lease);
+                    }
+                    drop(owner);
+                    // Maintenance owns the gate. Wait for its release without
+                    // keeping the sequencer or a lease, then rejoin the queue.
+                    drop(storage.active_memtable_lock.read_async().await);
+                }
+            };
             #[cfg(feature = "bench")]
             storage
                 .write_profile
-                .native_point_queued
-                .fetch_add(1, Ordering::Relaxed);
-            loop {
-                let owner = self.write_lock.lock_async().await;
-                if let Some(lease) = storage.active_memtable_lock.try_read_lease() {
-                    if !Arc::ptr_eq(memtable, &storage.state.load().memtable) {
-                        return Ok(None);
-                    }
-                    let Some(resources) = parked.resume(&lease) else {
-                        return Ok(None);
-                    };
-                    prepared.point_scratch.restore_resources(resources);
-                    break (owner, lease);
-                }
-                drop(owner);
-                // Maintenance owns the gate. Wait for its release without
-                // keeping the sequencer or a lease, then rejoin the FIFO.
-                drop(storage.active_memtable_lock.read_async().await);
-            }
+                .native_point_sequencer_ns
+                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let admitted = self.admit_v8_point_put_locked(
+                prepared,
+                memtable,
+                None,
+                #[cfg(feature = "bench")]
+                &mut None,
+            )?;
+            drop(owner);
+            (admitted, lease)
         };
-        #[cfg(feature = "bench")]
-        storage
-            .write_profile
-            .native_point_sequencer_ns
-            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        let admitted = self.admit_v8_point_put_locked(
-            prepared,
-            memtable,
-            None,
-            #[cfg(feature = "bench")]
-            &mut None,
-        )?;
-        drop(owner);
         on_admitted();
+        let lease = if let Some(work) = admitted
+            .frame_job
+            .as_ref()
+            .and_then(|job| job.pending_extent())
+        {
+            // From here until the worker returns, cancellation or I/O failure
+            // must poison the assigned timestamp as well as the dropped job.
+            admitted._unwind_guard.extent_pending = true;
+            let (result, lease) = storage
+                .blocking
+                .run_wal_io(
+                    #[cfg(feature = "bench")]
+                    &storage.write_profile.native_point_dispatches,
+                    move || (work(), lease),
+                )
+                .await;
+            result?;
+            admitted._unwind_guard.extent_pending = false;
+            lease
+        } else {
+            lease
+        };
         let published = self.finish_v8_point_put_submission(
             key,
             admitted,
