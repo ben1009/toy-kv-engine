@@ -1127,10 +1127,10 @@ impl LsmMvccInner {
                 return Ok(Self::fast_ns_to_recorded_at(prev.max(ns)));
             }
         }
+        let mut high_water = self.recorded_at_high_water.lock();
         let prev_ns = self
             .recorded_at_high_water_ns
             .swap(u64::MAX, Ordering::AcqRel);
-        let mut high_water = self.recorded_at_high_water.lock();
         if prev_ns != 0 && prev_ns != u64::MAX {
             let prev_recorded = Self::fast_ns_to_recorded_at(prev_ns);
             *high_water = Some(high_water.map_or(prev_recorded, |p| p.max(prev_recorded)));
@@ -1155,10 +1155,10 @@ impl LsmMvccInner {
                 return;
             }
         }
+        let mut high_water = self.recorded_at_high_water.lock();
         let prev_ns = self
             .recorded_at_high_water_ns
             .swap(u64::MAX, Ordering::AcqRel);
-        let mut high_water = self.recorded_at_high_water.lock();
         if prev_ns != 0 && prev_ns != u64::MAX {
             let prev_recorded = Self::fast_ns_to_recorded_at(prev_ns);
             *high_water = Some(high_water.map_or(prev_recorded, |p| p.max(prev_recorded)));
@@ -4721,5 +4721,65 @@ mod v8_native_async_tests {
             drop(held);
             assert_eq!(mvcc.v8_native_preparation_available_permits(), 16);
         });
+    }
+
+    #[test]
+    fn concurrent_next_pitr_recorded_at_is_monotonic_across_fallback_transition() {
+        let mvcc = std::sync::Arc::new(LsmMvccInner::try_new(0).unwrap());
+        let pre_transition_ts =
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let seeded = mvcc.next_pitr_recorded_at(pre_transition_ts).unwrap();
+        assert_eq!(seeded.secs, 1_800_000_000);
+
+        // Overflow timestamp (> u64::MAX ns, ~584.9 years after UNIX_EPOCH) forces
+        // the Atomic -> Mutex transition.
+        let overflow_ts = std::time::UNIX_EPOCH + std::time::Duration::from_secs(20_000_000_000);
+        let start = std::sync::Arc::new(std::sync::Barrier::new(5));
+
+        let mut handles = Vec::new();
+        for tid in 0..4u64 {
+            let mvcc = std::sync::Arc::clone(&mvcc);
+            let start = std::sync::Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                let mut prev = crate::pitr::RecordedAt { secs: 0, nanos: 0 };
+                for iter in 0..200u64 {
+                    let ts = std::time::UNIX_EPOCH
+                        + std::time::Duration::from_secs(1_700_000_000 + tid * 1000 + iter);
+                    let got = mvcc.next_pitr_recorded_at(ts).unwrap();
+                    assert!(
+                        got >= seeded,
+                        "observed regression below initial high-water mark: {got:?} < {seeded:?}"
+                    );
+                    assert!(
+                        got >= prev,
+                        "observed per-thread monotonicity regression: {got:?} < {prev:?}"
+                    );
+                    prev = got;
+                }
+            }));
+        }
+
+        {
+            let mvcc = std::sync::Arc::clone(&mvcc);
+            let start = std::sync::Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                std::thread::yield_now();
+                let high = mvcc.next_pitr_recorded_at(overflow_ts).unwrap();
+                assert_eq!(high.secs, 20_000_000_000);
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let after = mvcc
+            .next_pitr_recorded_at(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            )
+            .unwrap();
+        assert_eq!(after.secs, 20_000_000_000);
     }
 }

@@ -277,14 +277,12 @@ impl Drop for DurabilityStateGuard<'_> {
                 }
                 waking.extend(drained.into_values().map(|waiter| waiter.waker));
             } else {
+                let (tickets_in_use, bytes_in_use) = self.inner.credit_in_use();
                 let free_tickets = self
                     .inner
                     .max_inflight_tickets
-                    .saturating_sub(self.inner.credit_tickets_in_use.load(Ordering::Acquire));
-                let free_bytes = self
-                    .inner
-                    .max_inflight_bytes
-                    .saturating_sub(self.inner.credit_bytes_in_use.load(Ordering::Acquire));
+                    .saturating_sub(tickets_in_use);
+                let free_bytes = self.inner.max_inflight_bytes.saturating_sub(bytes_in_use);
                 // Wake only the FIFO head waiter when it fits to prevent
                 // non-head waiters from waking early and re-polling.
                 if let Some((_, head)) = state.protocol.async_credit_waiters.iter_mut().next()
@@ -493,11 +491,10 @@ struct CoordinatorInner {
     outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize,
     /// Mirrors `state.protocol.inflight_tickets()` (`next_ticket - durable_ticket_end`).
     inflight_tickets: std::sync::atomic::AtomicUsize,
-    /// Authoritative atomic count of `inflight_tickets + reserved_credit_tickets`.
-    credit_tickets_in_use: std::sync::atomic::AtomicUsize,
-    /// Authoritative atomic count of `reserved_bytes + reserved_preparation_bytes +
-    /// reserved_credit_bytes`.
-    credit_bytes_in_use: AtomicU64,
+    /// Packed atomic resource credit counter:
+    /// - upper 16 bits: `inflight_tickets + reserved_credit_tickets`
+    /// - lower 48 bits: `reserved_bytes + reserved_preparation_bytes + reserved_credit_bytes`
+    credit_in_use: AtomicU64,
     /// Number of sync and async waiters currently parked on credit capacity.
     credit_waiters_pending: std::sync::atomic::AtomicUsize,
     /// Avoid timestamping every DATA completion unless detailed sync
@@ -1609,15 +1606,14 @@ impl WalV8ParallelCoordinator {
     pub(crate) fn remaining_inflight_tickets(&self) -> usize {
         self.inner
             .max_inflight_tickets
-            .saturating_sub(self.inner.credit_tickets_in_use.load(Ordering::Acquire))
+            .saturating_sub(self.inner.credit_tickets_in_use())
     }
 
     #[cfg(test)]
     pub(crate) fn reserved_credit_tickets(&self) -> usize {
         let state = self.inner.state.lock();
         self.inner
-            .credit_tickets_in_use
-            .load(Ordering::Acquire)
+            .credit_tickets_in_use()
             .saturating_sub(state.protocol.inflight_tickets())
     }
 
@@ -2085,8 +2081,7 @@ impl WalV8ParallelCoordinator {
                 segment_driver_wakes_pending: AtomicBool::new(false),
                 outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize::new(0),
                 inflight_tickets: std::sync::atomic::AtomicUsize::new(0),
-                credit_tickets_in_use: std::sync::atomic::AtomicUsize::new(0),
-                credit_bytes_in_use: AtomicU64::new(0),
+                credit_in_use: AtomicU64::new(0),
                 credit_waiters_pending: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(feature = "bench")]
                 data_completion_timestamps_enabled: std::sync::atomic::AtomicBool::new(false),
@@ -4701,9 +4696,10 @@ impl WalV8ParallelCoordinator {
 
     pub(crate) fn is_quiescent_for_demotion(&self) -> bool {
         let state = self.inner.state.lock();
+        let (tickets_in_use, bytes_in_use) = self.inner.credit_in_use();
         let quiescent = state.protocol.inflight_tickets() == 0
-            && self.inner.credit_tickets_in_use.load(Ordering::Acquire) == 0
-            && self.inner.credit_bytes_in_use.load(Ordering::Acquire) == 0
+            && tickets_in_use == 0
+            && bytes_in_use == 0
             && !state.protocol.durability_driver_active
             && state.protocol.durability_driver_waiters == 0
             && !state.protocol.closed
@@ -5354,15 +5350,18 @@ impl WalV8ParallelCoordinator {
             if state.protocol.closed {
                 return Err(anyhow::Error::new(WalV8CoordinatorClosedError));
             }
-            if self.inner.try_reserve_credit_atomic(bytes) {
-                return Ok(WalV8AsyncResourceCredit {
-                    coordinator: self.clone(),
-                    bytes,
-                    consumed: false,
-                });
-            }
-            if self.inner.credit_tickets_in_use.load(Ordering::Acquire) == 0 {
-                anyhow::bail!("v8 Parallel buffer reservation is full");
+            match self.inner.try_reserve_credit_atomic(bytes) {
+                Ok(()) => {
+                    return Ok(WalV8AsyncResourceCredit {
+                        coordinator: self.clone(),
+                        bytes,
+                        consumed: false,
+                    });
+                }
+                Err((0, _)) => {
+                    anyhow::bail!("v8 Parallel buffer reservation is full");
+                }
+                Err(_) => {}
             }
             self.inner.notify_worker_retry_if_interested();
             let condvar_started = state.pause_for_condvar();
@@ -5418,7 +5417,7 @@ impl WalV8ParallelCoordinator {
             ),
         );
         let mut uncredited_reservation = if credit.is_none() {
-            let mut acquired = self.inner.try_reserve_credit_atomic(reserved_bytes);
+            let mut acquired = self.inner.try_reserve_credit_atomic(reserved_bytes).is_ok();
             if !acquired {
                 self.inner
                     .credit_waiters_pending
@@ -5426,13 +5425,15 @@ impl WalV8ParallelCoordinator {
                 let _waiter_guard = CreditWaiterPendingGuard(&self.inner.credit_waiters_pending);
                 #[cfg(feature = "bench")]
                 let mut entered_full_wait = false;
-                while !self.inner.try_reserve_credit_atomic(reserved_bytes) {
+                while let Err((observed_tickets, _)) =
+                    self.inner.try_reserve_credit_atomic(reserved_bytes)
+                {
                     ensure!(
                         !state.protocol.poisoned,
                         "v8 Parallel coordinator is poisoned"
                     );
                     ensure!(!state.protocol.closed, "v8 Parallel coordinator is closed");
-                    if self.inner.credit_tickets_in_use.load(Ordering::Acquire) == 0 {
+                    if observed_tickets == 0 {
                         anyhow::bail!("v8 Parallel buffer reservation is full");
                     }
                     // Ticket capacity is a backpressure boundary, not a failed write.
@@ -5870,7 +5871,12 @@ impl std::future::Future for WalV8AsyncResourceCreditFuture {
                 .first_key_value()
                 .is_some_and(|(id, _)| Some(*id) == this.waiter_id);
 
-        if is_fifo_head && coordinator.inner.try_reserve_credit_atomic(this.bytes) {
+        if is_fifo_head
+            && coordinator
+                .inner
+                .try_reserve_credit_atomic(this.bytes)
+                .is_ok()
+        {
             if let Some(id) = this.waiter_id.take()
                 && state.protocol.async_credit_waiters.remove(&id).is_some()
             {
@@ -5908,7 +5914,12 @@ impl std::future::Future for WalV8AsyncResourceCreditFuture {
                 .async_credit_waiters
                 .first_key_value()
                 .is_some_and(|(first_id, _)| *first_id == id);
-            if is_now_head && coordinator.inner.try_reserve_credit_atomic(this.bytes) {
+            if is_now_head
+                && coordinator
+                    .inner
+                    .try_reserve_credit_atomic(this.bytes)
+                    .is_ok()
+            {
                 state.protocol.async_credit_waiters.remove(&id);
                 coordinator
                     .inner
@@ -6709,20 +6720,62 @@ impl Drop for CreditReservationGuard<'_> {
     }
 }
 
+const CREDIT_TICKET_SHIFT: u32 = 48;
+const MAX_PACKED_CREDIT_BYTES: u64 = (1u64 << CREDIT_TICKET_SHIFT) - 1;
+const MAX_PACKED_CREDIT_TICKETS: usize = u16::MAX as usize;
+
+#[inline]
+fn pack_credit(tickets: usize, bytes: u64) -> u64 {
+    debug_assert!(
+        tickets <= MAX_PACKED_CREDIT_TICKETS,
+        "packed credit tickets overflow u16: {tickets}"
+    );
+    debug_assert!(
+        bytes <= MAX_PACKED_CREDIT_BYTES,
+        "packed credit bytes overflow 48 bits: {bytes}"
+    );
+    ((tickets as u64) << CREDIT_TICKET_SHIFT) | bytes
+}
+
+#[inline]
+fn unpack_credit(packed: u64) -> (usize, u64) {
+    let tickets = (packed >> CREDIT_TICKET_SHIFT) as usize;
+    let bytes = packed & MAX_PACKED_CREDIT_BYTES;
+    (tickets, bytes)
+}
+
 impl CoordinatorInner {
+    #[inline]
+    fn credit_in_use(&self) -> (usize, u64) {
+        unpack_credit(self.credit_in_use.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn credit_tickets_in_use(&self) -> usize {
+        self.credit_in_use().0
+    }
+
+    #[inline]
+    fn credit_bytes_in_use(&self) -> u64 {
+        self.credit_in_use().1
+    }
+
     fn try_reserve_bytes_atomic(&self, bytes: u64) -> bool {
         if bytes == 0 {
             return true;
         }
-        let mut current = self.credit_bytes_in_use.load(Ordering::Acquire);
+        let max_bytes = self.max_inflight_bytes.min(MAX_PACKED_CREDIT_BYTES);
+        let mut current = self.credit_in_use.load(Ordering::Acquire);
         loop {
-            let Some(next) = current.checked_add(bytes) else {
+            let (tickets, current_bytes) = unpack_credit(current);
+            let Some(next_bytes) = current_bytes.checked_add(bytes) else {
                 return false;
             };
-            if next > self.max_inflight_bytes {
+            if next_bytes > max_bytes {
                 return false;
             }
-            match self.credit_bytes_in_use.compare_exchange_weak(
+            let next = pack_credit(tickets, next_bytes);
+            match self.credit_in_use.compare_exchange_weak(
                 current,
                 next,
                 Ordering::AcqRel,
@@ -6734,40 +6787,42 @@ impl CoordinatorInner {
         }
     }
 
-    fn try_reserve_credit_atomic(&self, bytes: u64) -> bool {
-        let mut current = self.credit_tickets_in_use.load(Ordering::Acquire);
+    fn try_reserve_credit_atomic(&self, bytes: u64) -> std::result::Result<(), (usize, u64)> {
+        let max_bytes = self.max_inflight_bytes.min(MAX_PACKED_CREDIT_BYTES);
+        let mut current = self.credit_in_use.load(Ordering::Acquire);
         loop {
-            if current >= self.max_inflight_tickets {
-                return false;
+            let (tickets, current_bytes) = unpack_credit(current);
+            if tickets >= self.max_inflight_tickets {
+                return Err((tickets, current_bytes));
             }
-            match self.credit_tickets_in_use.compare_exchange_weak(
+            let Some(next_bytes) = current_bytes.checked_add(bytes) else {
+                return Err((tickets, current_bytes));
+            };
+            if next_bytes > max_bytes {
+                return Err((tickets, current_bytes));
+            }
+            let next = pack_credit(tickets + 1, next_bytes);
+            match self.credit_in_use.compare_exchange_weak(
                 current,
-                current + 1,
+                next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break,
+                Ok(_) => return Ok(()),
                 Err(observed) => current = observed,
             }
         }
-        if !self.try_reserve_bytes_atomic(bytes) {
-            self.credit_tickets_in_use.fetch_sub(1, Ordering::SeqCst);
-            return false;
-        }
-        true
     }
 
     fn release_credit_atomic(&self, tickets: usize, bytes: u64) {
-        if tickets > 0 {
-            let prev = self
-                .credit_tickets_in_use
-                .fetch_sub(tickets, Ordering::SeqCst);
-            debug_assert!(prev >= tickets, "credit_tickets_in_use underflow");
+        if tickets == 0 && bytes == 0 {
+            return;
         }
-        if bytes > 0 {
-            let prev = self.credit_bytes_in_use.fetch_sub(bytes, Ordering::SeqCst);
-            debug_assert!(prev >= bytes, "credit_bytes_in_use underflow");
-        }
+        let delta = pack_credit(tickets, bytes);
+        let prev = self.credit_in_use.fetch_sub(delta, Ordering::SeqCst);
+        let (prev_tickets, prev_bytes) = unpack_credit(prev);
+        debug_assert!(prev_tickets >= tickets, "credit_tickets_in_use underflow");
+        debug_assert!(prev_bytes >= bytes, "credit_bytes_in_use underflow");
     }
 
     fn try_acquire_credit_uncontended(
@@ -6781,7 +6836,7 @@ impl CoordinatorInner {
         {
             return None;
         }
-        if !self.try_reserve_credit_atomic(bytes) {
+        if self.try_reserve_credit_atomic(bytes).is_err() {
             return None;
         }
         if self.lifecycle_flags.load(Ordering::Acquire) != 0 {
@@ -12854,10 +12909,7 @@ mod tests {
         };
         assert_eq!(credit.bytes(), reserved_bytes);
         assert_eq!(coord.reserved_credit_tickets(), 1);
-        assert_eq!(
-            coord.inner.credit_bytes_in_use.load(Ordering::Acquire),
-            reserved_bytes
-        );
+        assert_eq!(coord.inner.credit_bytes_in_use(), reserved_bytes);
 
         let plan = WalV8AdmissionPlan {
             commit_ts: b.commit_ts,
@@ -12877,10 +12929,7 @@ mod tests {
             assert_eq!(state.protocol.inflight_tickets(), 1);
         }
         assert_eq!(coord.reserved_credit_tickets(), 0);
-        assert_eq!(
-            coord.inner.credit_bytes_in_use.load(Ordering::Acquire),
-            reserved_bytes
-        );
+        assert_eq!(coord.inner.credit_bytes_in_use(), reserved_bytes);
         // Reusing an already-consumed credit must be rejected.
         let Err(reuse_err) =
             coord.admit_and_publish_with_credit(plan, Some(&mut credit), |_| Ok(()))
@@ -13189,19 +13238,13 @@ mod tests {
         let mut credit = coord.acquire_resource_credit_blocking(3500)?;
         let prep = coord.reserve_preparation_with_credit(1024, Some(&mut credit))?;
         assert_eq!(credit.bytes, 2476);
-        assert_eq!(
-            coord.inner.credit_bytes_in_use.load(Ordering::Acquire),
-            3500
-        );
+        assert_eq!(coord.inner.credit_bytes_in_use(), 3500);
         {
             let state = coord.inner.state.lock();
             assert_eq!(state.resources.reserved_preparation_bytes, 1024);
         }
         drop(prep);
-        assert_eq!(
-            coord.inner.credit_bytes_in_use.load(Ordering::Acquire),
-            2476
-        );
+        assert_eq!(coord.inner.credit_bytes_in_use(), 2476);
         {
             let state = coord.inner.state.lock();
             assert_eq!(state.resources.reserved_preparation_bytes, 0);
@@ -13215,10 +13258,7 @@ mod tests {
         let credit_b = coord2.acquire_resource_credit_blocking(37024)?;
         let prep_a = coord2.reserve_preparation_with_credit(48, Some(&mut credit_a))?;
         assert_eq!(credit_a.bytes, 28464);
-        assert_eq!(
-            coord2.inner.credit_bytes_in_use.load(Ordering::Acquire),
-            28512 + 37024
-        );
+        assert_eq!(coord2.inner.credit_bytes_in_use(), 28512 + 37024);
         {
             let state = coord2.inner.state.lock();
             assert_eq!(state.resources.reserved_preparation_bytes, 48);
@@ -13393,10 +13433,7 @@ mod tests {
 
         // 1. Acquire complete credit (admit + prep).
         let mut credit = coord.acquire_resource_credit_blocking(admit_bytes + prep_bytes)?;
-        assert_eq!(
-            coord.inner.credit_bytes_in_use.load(Ordering::Acquire),
-            admit_bytes + prep_bytes
-        );
+        assert_eq!(coord.inner.credit_bytes_in_use(), admit_bytes + prep_bytes);
         {
             let state = coord.inner.state.lock();
             assert_eq!(state.resources.reserved_preparation_bytes, 0);
@@ -13407,10 +13444,7 @@ mod tests {
         let p = PreparedWalV8Batch::preflight(&b, crate::pitr::LIVE_WAL_V5_LIMITS, |_| {
             coord.reserve_preparation_with_credit(prep_bytes, Some(&mut credit))
         })?;
-        assert_eq!(
-            coord.inner.credit_bytes_in_use.load(Ordering::Acquire),
-            admit_bytes + prep_bytes
-        );
+        assert_eq!(coord.inner.credit_bytes_in_use(), admit_bytes + prep_bytes);
         {
             let state = coord.inner.state.lock();
             assert_eq!(state.resources.reserved_preparation_bytes, prep_bytes);
@@ -13423,10 +13457,7 @@ mod tests {
             credit: parking_lot::Mutex::new(Some(&mut credit)),
         };
         let admitted = p.admit(&publisher)?;
-        assert_eq!(
-            coord.inner.credit_bytes_in_use.load(Ordering::Acquire),
-            admit_bytes + prep_bytes
-        );
+        assert_eq!(coord.inner.credit_bytes_in_use(), admit_bytes + prep_bytes);
         {
             let state = coord.inner.state.lock();
             assert_eq!(state.resources.reserved_preparation_bytes, prep_bytes);
@@ -13435,10 +13466,7 @@ mod tests {
 
         // 4. Encode completes: encode() drops the preparation reservation.
         let mut enc = admitted.encode()?;
-        assert_eq!(
-            coord.inner.credit_bytes_in_use.load(Ordering::Acquire),
-            admit_bytes
-        );
+        assert_eq!(coord.inner.credit_bytes_in_use(), admit_bytes);
         {
             let state = coord.inner.state.lock();
             assert_eq!(state.resources.reserved_preparation_bytes, 0);
@@ -13450,8 +13478,8 @@ mod tests {
         let res = coord.reserve_frontier(1)?;
         coord.publish_durable_frontier(res)?;
         enc.disarm_after_durable();
-        assert_eq!(coord.inner.credit_bytes_in_use.load(Ordering::Acquire), 0);
-        assert_eq!(coord.inner.credit_tickets_in_use.load(Ordering::Acquire), 0);
+        assert_eq!(coord.inner.credit_bytes_in_use(), 0);
+        assert_eq!(coord.inner.credit_tickets_in_use(), 0);
         {
             let state = coord.inner.state.lock();
             assert_eq!(state.resources.reserved_preparation_bytes, 0);
@@ -13466,19 +13494,16 @@ mod tests {
         let coord = coordinator_with_limits(4, 16 * 1024, MAX_WAL_FILE_SIZE)?;
         let c1 = coord.acquire_resource_credit_blocking(4096)?;
         let c2 = coord.acquire_resource_credit_blocking(4096)?;
-        assert_eq!(coord.inner.credit_tickets_in_use.load(Ordering::Acquire), 2);
-        assert_eq!(
-            coord.inner.credit_bytes_in_use.load(Ordering::Acquire),
-            8192
-        );
+        assert_eq!(coord.inner.credit_tickets_in_use(), 2);
+        assert_eq!(coord.inner.credit_bytes_in_use(), 8192);
         assert_eq!(
             coord.inner.credit_waiters_pending.load(Ordering::Acquire),
             0
         );
         drop(c1);
         drop(c2);
-        assert_eq!(coord.inner.credit_tickets_in_use.load(Ordering::Acquire), 0);
-        assert_eq!(coord.inner.credit_bytes_in_use.load(Ordering::Acquire), 0);
+        assert_eq!(coord.inner.credit_tickets_in_use(), 0);
+        assert_eq!(coord.inner.credit_bytes_in_use(), 0);
         assert!(coord.is_quiescent_for_demotion());
         Ok(())
     }
@@ -13536,8 +13561,166 @@ mod tests {
             0
         );
         drop(held2);
-        assert_eq!(coord.inner.credit_tickets_in_use.load(Ordering::Acquire), 0);
-        assert_eq!(coord.inner.credit_bytes_in_use.load(Ordering::Acquire), 0);
+        assert_eq!(coord.inner.credit_tickets_in_use(), 0);
+        assert_eq!(coord.inner.credit_bytes_in_use(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_byte_size_credit_contention_no_lost_wakeup() -> Result<()> {
+        // Window allows 4 tickets and 8192 bytes.
+        // Holding 6000 bytes leaves 2192 bytes free: a 4096-byte waiter must not
+        // transiently reserve a ticket and drop it without waking a 1024-byte waiter,
+        // and once the 6000-byte holder drops, the 4096-byte waiter must wake and succeed.
+        let coord = coordinator_with_limits(4, 8192, MAX_WAL_FILE_SIZE)?;
+        let large_held = coord.acquire_resource_credit_blocking(6000)?;
+        let coord_clone = coord.clone();
+        let small_thread = std::thread::spawn(move || -> Result<()> {
+            for _ in 0..16 {
+                let credit = coord_clone.acquire_resource_credit_blocking(1024)?;
+                std::thread::yield_now();
+                drop(credit);
+            }
+            Ok(())
+        });
+        let coord_large = coord.clone();
+        let large_waiter =
+            std::thread::spawn(move || coord_large.acquire_resource_credit_blocking(4096));
+
+        std::thread::sleep(Duration::from_millis(5));
+        drop(large_held);
+
+        let acquired_large = large_waiter.join().expect("large waiter panicked")?;
+        drop(acquired_large);
+        small_thread.join().expect("small waiter panicked")?;
+
+        assert_eq!(coord.inner.credit_tickets_in_use(), 0);
+        assert_eq!(coord.inner.credit_bytes_in_use(), 0);
+        assert!(coord.is_quiescent_for_demotion());
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_sync_and_async_credit_waiters_stress() -> Result<()> {
+        let coord = coordinator_with_limits(2, 8192, MAX_WAL_FILE_SIZE)?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+
+        let mut sync_handles = Vec::new();
+        for tid in 0..4 {
+            let coord_sync = coord.clone();
+            sync_handles.push(std::thread::spawn(move || -> Result<()> {
+                let bytes = if tid % 2 == 0 { 2048 } else { 4096 };
+                for _ in 0..25 {
+                    let credit = coord_sync.acquire_resource_credit_blocking(bytes)?;
+                    std::thread::yield_now();
+                    drop(credit);
+                }
+                Ok(())
+            }));
+        }
+
+        rt.block_on(async {
+            let mut async_handles = Vec::new();
+            for tid in 0..4 {
+                let coord_async = coord.clone();
+                async_handles.push(tokio::spawn(async move {
+                    let bytes = if tid % 2 == 0 { 2048 } else { 4096 };
+                    for _ in 0..25 {
+                        let credit = coord_async
+                            .acquire_async_resource_credit(bytes)
+                            .await
+                            .unwrap();
+                        tokio::task::yield_now().await;
+                        drop(credit);
+                    }
+                }));
+            }
+            for handle in async_handles {
+                handle.await.unwrap();
+            }
+        });
+
+        for handle in sync_handles {
+            handle.join().expect("sync credit thread panicked")?;
+        }
+
+        assert_eq!(coord.inner.credit_tickets_in_use(), 0);
+        assert_eq!(coord.inner.credit_bytes_in_use(), 0);
+        assert_eq!(
+            coord.inner.credit_waiters_pending.load(Ordering::Acquire),
+            0
+        );
+        assert!(coord.is_quiescent_for_demotion());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_credit_waiters_wake_on_close_and_poison() -> Result<()> {
+        // Case 1: close() wakes both sync and async waiters.
+        let coord = coordinator_with_limits(1, 8192, MAX_WAL_FILE_SIZE)?;
+        let held = coord.acquire_resource_credit_blocking(4096)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        let coord_sync = coord.clone();
+        let sync_handle =
+            std::thread::spawn(move || coord_sync.acquire_resource_credit_blocking(4096));
+
+        let coord_async = coord.clone();
+        rt.block_on(async move {
+            let async_task =
+                tokio::spawn(async move { coord_async.acquire_async_resource_credit(4096).await });
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+            coord.close();
+            drop(held);
+            let Err(err) = async_task.await.unwrap() else {
+                panic!("closed coordinator must fail async credit waiter");
+            };
+            assert!(err.downcast_ref::<WalV8CoordinatorClosedError>().is_some());
+            assert_eq!(coord.inner.credit_tickets_in_use(), 0);
+            assert_eq!(coord.inner.credit_bytes_in_use(), 0);
+        });
+        let Err(sync_err) = sync_handle.join().expect("sync close waiter panicked") else {
+            panic!("closed coordinator must fail sync credit waiter");
+        };
+        assert!(
+            sync_err
+                .downcast_ref::<WalV8CoordinatorClosedError>()
+                .is_some()
+        );
+
+        // Case 2: poison() wakes both sync and async waiters.
+        let coord_p = coordinator_with_limits(1, 8192, MAX_WAL_FILE_SIZE)?;
+        let held_p = coord_p.acquire_resource_credit_blocking(4096)?;
+        let coord_p_sync = coord_p.clone();
+        let sync_p_handle =
+            std::thread::spawn(move || coord_p_sync.acquire_resource_credit_blocking(4096));
+        let coord_p_async = coord_p.clone();
+        rt.block_on(async move {
+            let async_task =
+                tokio::spawn(
+                    async move { coord_p_async.acquire_async_resource_credit(4096).await },
+                );
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+            coord_p.poison();
+            drop(held_p);
+            let Err(err) = async_task.await.unwrap() else {
+                panic!("poisoned coordinator must fail async credit waiter");
+            };
+            assert!(err.to_string().contains("poisoned"));
+            assert_eq!(coord_p.inner.credit_tickets_in_use(), 0);
+            assert_eq!(coord_p.inner.credit_bytes_in_use(), 0);
+        });
+        let Err(sync_p_err) = sync_p_handle.join().expect("sync poison waiter panicked") else {
+            panic!("poisoned coordinator must fail sync credit waiter");
+        };
+        assert!(sync_p_err.to_string().contains("poisoned"));
         Ok(())
     }
 }
