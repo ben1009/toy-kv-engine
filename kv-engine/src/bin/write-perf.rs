@@ -3835,13 +3835,13 @@ fn wal_pipeline_record(
             if profile.direct_tokio_point_count > 0 {
                 let n = profile.direct_tokio_point_count as f64;
                 eprintln!(
-                    "direct_tokio_point: count={} prep_us={:.2} seq_wait_us={:.2} seq_hold_us={:.2} data_submit_us={:.2} submit_gap_us={:.2} slow_wal_io_dispatches={}",
+                    "direct_tokio_point: count={} prep_us={:.2} seq_wait_us={:.2} seq_hold_us={:.2} data_submit_us={:.2} producer_submit_completion_gap_us={:.2} slow_wal_io_dispatches={}",
                     profile.direct_tokio_point_count,
                     profile.direct_tokio_prep_ns as f64 / (1_000.0 * n),
                     profile.direct_tokio_sequencer_wait_ns as f64 / (1_000.0 * n),
                     profile.direct_tokio_sequencer_hold_ns as f64 / (1_000.0 * n),
                     profile.direct_tokio_data_submit_ns as f64 / (1_000.0 * n),
-                    profile.direct_tokio_data_submit_gap_ns as f64 / (1_000.0 * n),
+                    profile.direct_tokio_producer_submit_completion_gap_ns as f64 / (1_000.0 * n),
                     profile.direct_tokio_slow_wal_io_dispatches,
                 );
             }

@@ -2270,7 +2270,7 @@ impl LsmMvccInner {
                 let (resources, lease) = storage
                     .blocking
                     .run_wal_io(move || (reclaim(), lease))
-                    .await;
+                    .await?;
                 let (resources, credit) = resources?;
                 prepared.point_scratch = prepared.point_scratch.with_async_credit(Some(credit));
                 prepared.point_scratch.restore_resources(resources);
@@ -2341,7 +2341,7 @@ impl LsmMvccInner {
             // From here until the worker returns, cancellation or I/O failure
             // must poison the assigned timestamp as well as the dropped job.
             admitted._unwind_guard.extent_pending = true;
-            let (result, lease) = storage.blocking.run_wal_io(move || (work(), lease)).await;
+            let (result, lease) = storage.blocking.run_wal_io(move || (work(), lease)).await?;
             result?;
             admitted._unwind_guard.extent_pending = false;
             lease
@@ -2383,7 +2383,7 @@ impl LsmMvccInner {
                         if prev > 0 {
                             storage
                                 .write_profile
-                                .direct_tokio_data_submit_gap_ns
+                                .direct_tokio_producer_submit_completion_gap_ns
                                 .fetch_add(now_ns - prev, o);
                         }
                         break;

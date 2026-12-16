@@ -38,35 +38,57 @@ struct WalIoWorkerHandle {
 /// so maintenance holding the general pool cannot starve lease-bound WAL I/O.
 struct WalIoWorker {
     state: Mutex<Option<WalIoWorkerHandle>>,
+    poisoned: Arc<AtomicBool>,
 }
 
 impl WalIoWorker {
     fn new() -> Self {
         Self {
             state: Mutex::new(None),
+            poisoned: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn dispatch(&self, job: Box<dyn FnOnce() + Send>) {
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::SeqCst)
+    }
+
+    fn dispatch(&self, job: Box<dyn FnOnce() + Send>) -> anyhow::Result<()> {
+        if self.is_poisoned() {
+            anyhow::bail!("wal-slow-io worker is poisoned");
+        }
         let mut guard = self.state.lock();
+        if self.is_poisoned() {
+            anyhow::bail!("wal-slow-io worker is poisoned");
+        }
         if guard.is_none() {
             let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            let poisoned = Arc::clone(&self.poisoned);
             let handle = thread::Builder::new()
                 .name("wal-slow-io".to_string())
                 .spawn(move || {
                     while let Ok(task) = rx.recv() {
-                        task();
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).is_err() {
+                            poisoned.store(true, Ordering::SeqCst);
+                            break;
+                        }
                     }
                 })
-                .expect("failed to spawn wal-slow-io worker thread");
+                .map_err(|err| {
+                    anyhow::anyhow!("failed to spawn wal-slow-io worker thread: {err}")
+                })?;
             *guard = Some(WalIoWorkerHandle { tx, handle });
         }
-        guard
+        let send_res = guard
             .as_ref()
-            .expect("wal-slow-io handle initialized")
+            .ok_or_else(|| anyhow::anyhow!("wal-slow-io worker handle missing"))?
             .tx
-            .send(job)
-            .expect("wal-slow-io worker exited unexpectedly");
+            .send(job);
+        if send_res.is_err() {
+            self.poisoned.store(true, Ordering::SeqCst);
+            anyhow::bail!("wal-slow-io worker exited unexpectedly");
+        }
+        Ok(())
     }
 }
 
@@ -178,24 +200,32 @@ impl BlockingExecutor {
     /// A single independently bounded slot for slow WAL I/O. Move the lease
     /// into the closure so cancelling its waiter cannot race file rotation.
     /// Executes on a dedicated OS thread isolated from Tokio's blocking pool.
-    pub(crate) async fn run_wal_io<F, R>(&self, f: F) -> R
+    pub(crate) async fn run_wal_io<F, R>(&self, f: F) -> anyhow::Result<R>
     where
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
+        if self.wal_worker.is_poisoned() {
+            anyhow::bail!("wal-slow-io worker is poisoned");
+        }
         let slot = self
             .wal_io
             .clone()
             .acquire_owned()
             .await
-            .expect("WAL slot never closes");
+            .map_err(|_| anyhow::anyhow!("WAL I/O semaphore closed"))?;
+        if self.wal_worker.is_poisoned() {
+            anyhow::bail!("wal-slow-io worker is poisoned");
+        }
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         self.wal_worker.dispatch(Box::new(move || {
             let _slot = slot;
             let result = f();
             let _ = done_tx.send(result);
-        }));
-        done_rx.await.expect("WAL I/O worker panicked")
+        }))?;
+        done_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("wal-slow-io worker panicked"))
     }
 
     /// Run a fallible synchronous closure on the blocking thread pool.
@@ -430,7 +460,7 @@ mod tests {
         let (started, ready) = tokio::sync::oneshot::channel();
         let (finish, wait) = std::sync::mpsc::channel();
         let task = tokio::spawn(async move {
-            worker
+            let _ = worker
                 .run_wal_io(move || {
                     started.send(()).unwrap();
                     wait.recv().unwrap();
@@ -442,7 +472,7 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(executor.wal_io.available_permits(), 0);
         finish.send(()).unwrap();
-        executor.run_wal_io(|| ()).await;
+        executor.run_wal_io(|| ()).await.unwrap();
     }
 
     #[test]
@@ -466,11 +496,27 @@ mod tests {
             let result =
                 tokio::time::timeout(Duration::from_secs(2), executor.run_wal_io(|| 42usize))
                     .await
-                    .expect("run_wal_io must not be starved when Tokio blocking pool is exhausted");
+                    .expect("run_wal_io must not be starved when Tokio blocking pool is exhausted")
+                    .unwrap();
             assert_eq!(result, 42);
 
             release_tx.send(()).unwrap();
             blocker.await.unwrap();
         });
+    }
+
+    #[tokio::test]
+    async fn wal_io_worker_panic_poisons_worker_and_rejects_subsequent_jobs_cleanly() {
+        let executor = BlockingExecutor::new(1);
+        let first = executor
+            .run_wal_io(|| -> usize { panic!("injected wal-slow-io panic") })
+            .await;
+        assert!(first.is_err());
+        assert!(executor.wal_worker.is_poisoned());
+        assert_eq!(executor.wal_io.available_permits(), 1);
+
+        let second = executor.run_wal_io(|| 7usize).await;
+        assert!(second.is_err());
+        assert_eq!(executor.wal_io.available_permits(), 1);
     }
 }
