@@ -188,6 +188,22 @@ impl<'a> WalV8PointAdmissionScratch<'a> {
         self.async_credit.is_some()
     }
 
+    pub(crate) fn take_async_credit(&mut self) -> Option<WalV8AsyncResourceCredit> {
+        self.async_credit.take()
+    }
+
+    pub(crate) fn async_credit_mut(&mut self) -> Option<&mut WalV8AsyncResourceCredit> {
+        self.async_credit.as_mut()
+    }
+
+    pub(crate) fn admission_plan(
+        &self,
+        commit_ts: u64,
+        recorded_at: crate::pitr::RecordedAt,
+    ) -> Result<super::prepare::WalV8AdmissionPlan> {
+        self.prepared.admission_plan(commit_ts, recorded_at)
+    }
+
     pub(crate) fn restore_resources(&mut self, resources: WalV8AdmissionResources) {
         self.prepared_resources = Some(resources);
     }
@@ -17491,6 +17507,90 @@ impl WalV8ParallelWriter {
         guard: Option<&mut WriteExecutionGuard<'_>>,
     ) -> Result<WalV8FrameJob<'a>> {
         self.admit_prepared_point_batch_inner(scratch, commit_ts, recorded_at, guard)
+    }
+
+    pub(crate) fn admit_point_batch_assignments(
+        &self,
+        items: &mut [super::parallel::WalV8PointBatchAdmissionItem<'_>],
+    ) -> Result<
+        Vec<
+            Result<(
+                super::prepare::WalV8BatchAssignment,
+                super::parallel::WalV8ParallelAdmissionGuard,
+            )>,
+        >,
+    > {
+        ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+        let preallocator = self
+            .io
+            .extent_preallocator
+            .as_deref()
+            .filter(|preallocator| preallocator.strategy.is_point_only());
+        self.coordinator
+            .admit_point_batch_with_credits(items, |start, end| {
+                if let Some(preallocator) = preallocator
+                    && start < end
+                {
+                    let window_bytes = preallocator.window_bytes;
+                    let mut cursor = preallocator.extent_window_start(start)?;
+                    while cursor < end {
+                        let next = cursor
+                            .checked_add(window_bytes)
+                            .context("V8 extent policy cursor overflows")?;
+                        preallocator.register_extent_policy(
+                            cursor,
+                            next.min(end),
+                            WalV8ExtentPolicy::Lookahead,
+                        )?;
+                        cursor = next;
+                    }
+                }
+                Ok(())
+            })
+    }
+
+    pub(crate) fn finish_preassigned_point_batch<'a>(
+        &'a self,
+        scratch: WalV8PointAdmissionScratch<'a>,
+        assignment: super::prepare::WalV8BatchAssignment,
+        admission_guard: super::parallel::WalV8ParallelAdmissionGuard,
+    ) -> Result<WalV8FrameJob<'a>> {
+        ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+        let execution_mode = self.validate_admission_guard(scratch.prepared.write_class(), None)?;
+        let WalV8PointAdmissionScratch {
+            prepared,
+            preallocated_buffer,
+            async_credit: _,
+            prepared_resources,
+        } = scratch;
+        let mut resources = match prepared_resources {
+            Some(resources) => resources,
+            None => {
+                let logical_bytes = u64::try_from(prepared.logical_batch_bytes())?;
+                let frame_bytes = u64::try_from(prepared.frame_buffer_bytes())?;
+                self.reserve_and_allocate_batch_resources(
+                    logical_bytes,
+                    frame_bytes,
+                    prepared.frame_buffer_bytes(),
+                    preallocated_buffer,
+                    true,
+                )?
+            }
+        };
+        let expected_frame_bytes = prepared.frame_buffer_bytes();
+        let admitted = prepared.admit_with_preassigned(assignment, admission_guard)?;
+        if let Some(reservation) = resources.reservation.as_mut() {
+            reservation.mark_admitted();
+        }
+        Ok(WalV8FrameJob {
+            admitted: Some(admitted),
+            assignment,
+            expected_frame_bytes,
+            execution_mode,
+            writer: self,
+            data_buffer: Some(resources.data_buffer),
+            reservation: resources.reservation.take(),
+        })
     }
 
     fn admit_prepared_point_batch_inner<'a>(

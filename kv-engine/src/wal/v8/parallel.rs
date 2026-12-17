@@ -5761,6 +5761,304 @@ impl WalV8ParallelCoordinator {
             },
         ))
     }
+
+    pub(crate) fn admit_point_batch_with_credits<F>(
+        &self,
+        items: &mut [WalV8PointBatchAdmissionItem<'_>],
+        register_range: F,
+    ) -> Result<Vec<Result<(WalV8BatchAssignment, WalV8ParallelAdmissionGuard)>>>
+    where
+        F: FnOnce(u64, u64) -> Result<()>,
+    {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut item_reserved_bytes = Vec::with_capacity(items.len());
+        let mut item_data_bytes = Vec::with_capacity(items.len());
+        for item in items.iter() {
+            validate_plan(item.plan)?;
+            let data_bytes = u64::try_from(item.plan.frame_buffer_bytes)?;
+            let reserved_bytes = u64::try_from(item.plan.logical_batch_bytes)?
+                .checked_add(data_bytes)
+                .context("v8 admitted buffer reservation overflows")?;
+            ensure!(
+                reserved_bytes <= self.inner.max_inflight_bytes,
+                "v8 Parallel batch exceeds the configured byte window"
+            );
+            ensure!(
+                item.credit.matches_coordinator(self),
+                "v8 async resource credit belongs to another coordinator"
+            );
+            ensure!(
+                !item.credit.consumed,
+                "v8 async resource credit was already consumed"
+            );
+            ensure!(
+                item.credit.bytes >= reserved_bytes,
+                "v8 async resource credit is smaller than the admitted batch"
+            );
+            item_reserved_bytes.push(reserved_bytes);
+            item_data_bytes.push(data_bytes);
+        }
+
+        let mut state = DurabilityStateGuard::new_with_timer(
+            &self.inner,
+            mutex_diagnostics::lock(
+                &self.inner.state,
+                MutexLockKind::V8CoordinatorStateAdmission,
+            ),
+        );
+        ensure!(
+            !state.protocol.poisoned,
+            "v8 Parallel coordinator is poisoned"
+        );
+        ensure!(!state.protocol.closed, "v8 Parallel coordinator is closed");
+
+        let mut prev_ts = state.protocol.last_commit_ts;
+        let mut running_recorded_at = state.protocol.last_recorded_at;
+        let mut item_recorded_at = Vec::with_capacity(items.len());
+        for item in items.iter() {
+            ensure!(
+                item.plan.commit_ts > prev_ts,
+                "v8 Parallel commit timestamp does not advance"
+            );
+            prev_ts = item.plan.commit_ts;
+            let rec = running_recorded_at.map_or(item.plan.recorded_at, |previous| {
+                previous.max(item.plan.recorded_at)
+            });
+            running_recorded_at = Some(rec);
+            item_recorded_at.push(rec);
+        }
+
+        let mut admitted_count = 0usize;
+        let mut assignments = Vec::with_capacity(items.len());
+        let (base_ticket, next_ticket, base_data_offset, data_end) = {
+            let mut alloc = AllocatorStateGuard::new_with_timer(
+                &self.inner,
+                mutex_diagnostics::lock(
+                    &self.inner.allocator,
+                    MutexLockKind::V8FrontierAllocatorAdmission,
+                ),
+            );
+            ensure!(!alloc.poisoned, "v8 Parallel coordinator is poisoned");
+
+            let base_ticket = alloc.next_ticket;
+            let base_data_offset = alloc.next_data_offset;
+            let pending_frontiers = u64::try_from(alloc.pending_frontiers.len())?;
+            let mut running_offset = base_data_offset;
+            let mut first_capacity_err = None;
+
+            for (idx, (item, &data_bytes)) in items.iter().zip(item_data_bytes.iter()).enumerate() {
+                let ticket = base_ticket
+                    .checked_add(u64::try_from(idx)?)
+                    .context("v8 Parallel ticket cursor overflows")?;
+                let next_ticket = ticket
+                    .checked_add(1)
+                    .context("v8 Parallel ticket cursor overflows")?;
+                let data_end = running_offset
+                    .checked_add(data_bytes)
+                    .context("v8 Parallel DATA allocation end overflows")?;
+                let reserved_frontier_bytes = next_ticket
+                    .checked_sub(alloc.durable_ticket_end)
+                    .and_then(|tickets| tickets.checked_sub(pending_frontiers))
+                    .and_then(|tickets| tickets.checked_mul(FRAME_LEN_U64))
+                    .context("v8 Parallel FRONTIER reservation overflows")?;
+                if !data_end
+                    .checked_add(reserved_frontier_bytes)
+                    .is_some_and(|end| end <= self.inner.max_file_size)
+                {
+                    if idx == 0 {
+                        let fresh_end = u64::try_from(WAL_V8_HEADER_LEN)
+                            .ok()
+                            .and_then(|header| header.checked_add(FRAME_LEN_U64))
+                            .and_then(|data_start| data_start.checked_add(data_bytes))
+                            .and_then(|end| end.checked_add(FRAME_LEN_U64));
+                        let error = if fresh_end.is_some_and(|end| end <= self.inner.max_file_size)
+                        {
+                            WalV8LeaderCapacityError::RotationRequired
+                        } else {
+                            WalV8LeaderCapacityError::BatchTooLarge
+                        };
+                        first_capacity_err = Some(error);
+                    }
+                    break;
+                }
+                assignments.push(WalV8BatchAssignment {
+                    segment_ticket: ticket,
+                    commit_ts: item.plan.commit_ts,
+                    recorded_at: item_recorded_at[idx],
+                    first_data_offset: running_offset,
+                    segment_incarnation: self.inner.segment_incarnation,
+                    physical_header_digest: self.inner.physical_header_digest,
+                    initial_prefix_digest: self.inner.initial_prefix_digest,
+                });
+                running_offset = data_end;
+                admitted_count = idx + 1;
+            }
+
+            if admitted_count == 0 {
+                let err = first_capacity_err.unwrap_or(WalV8LeaderCapacityError::RotationRequired);
+                let mut outcomes = Vec::with_capacity(items.len());
+                outcomes.push(Err(anyhow::Error::new(err)));
+                for _ in 1..items.len() {
+                    outcomes.push(Err(anyhow::Error::new(
+                        WalV8LeaderCapacityError::RotationRequired,
+                    )));
+                }
+                return Ok(outcomes);
+            }
+
+            if !self.progress_cursor_enabled()
+                && let Some(progress_ring) = &self.inner.progress_ring
+            {
+                for assignment in &assignments {
+                    if let Err(error) = progress_ring.ensure_free(assignment.segment_ticket) {
+                        alloc.poisoned = true;
+                        drop(alloc);
+                        poison_locked(&self.inner, &mut state);
+                        return Err(error).context("check v8 progress ring admission slot");
+                    }
+                }
+            }
+
+            register_range(base_data_offset, running_offset)?;
+
+            let next_ticket = base_ticket + u64::try_from(admitted_count)?;
+            alloc.next_ticket = next_ticket;
+            alloc.next_data_offset = running_offset;
+            (base_ticket, next_ticket, base_data_offset, running_offset)
+        };
+        let _ = (base_ticket, base_data_offset, data_end);
+
+        let mut total_reserved_bytes = 0u64;
+        let mut total_excess_bytes = 0u64;
+        let mut batch_ticket_count = 0usize;
+        for (idx, (item, &assignment)) in items
+            .iter_mut()
+            .take(admitted_count)
+            .zip(assignments.iter())
+            .enumerate()
+        {
+            let reserved_bytes = item_reserved_bytes[idx];
+            total_reserved_bytes = total_reserved_bytes
+                .checked_add(reserved_bytes)
+                .context("v8 Parallel reservation accounting overflows")?;
+            if let Some(progress_ring) = &self.inner.progress_ring
+                && let Err(error) = progress_ring.initialize(assignment, &item.plan, reserved_bytes)
+            {
+                poison_locked(&self.inner, &mut state);
+                return Err(error).context("initialize v8 progress ring admission slot");
+            }
+            if item.plan.write_class == WalV8WriteClass::Batch {
+                batch_ticket_count += 1;
+            }
+            if self.legacy_driver_state_enabled() {
+                state.legacy.tickets.push_back(TicketState {
+                    assignment,
+                    plan: item.plan,
+                    reserved_bytes,
+                    frames_ready: false,
+                    digest_ready: None,
+                    prefix_digest_after: None,
+                    data_complete: false,
+                    #[cfg(feature = "bench")]
+                    data_write_started_at: None,
+                    #[cfg(feature = "bench")]
+                    data_completed_at: None,
+                    #[cfg(feature = "bench")]
+                    digest_hol_started_at: None,
+                    #[cfg(feature = "bench")]
+                    data_completion_hol_started_at: None,
+                });
+            }
+            let excess = item
+                .credit
+                .bytes
+                .checked_sub(reserved_bytes)
+                .expect("v8 async resource credit must cover admitted batch bytes");
+            total_excess_bytes = total_excess_bytes.saturating_add(excess);
+            item.credit.consumed = true;
+        }
+
+        let new_reserved_bytes = state
+            .resources
+            .reserved_bytes
+            .checked_add(total_reserved_bytes)
+            .context("v8 Parallel reservation accounting overflows")?;
+        state.protocol.next_ticket = next_ticket;
+        state.protocol.last_commit_ts = assignments[admitted_count - 1].commit_ts;
+        state.protocol.last_recorded_at = Some(assignments[admitted_count - 1].recorded_at);
+        state.resources.reserved_bytes = new_reserved_bytes;
+        if total_excess_bytes > 0 {
+            self.inner.release_credit_atomic(0, total_excess_bytes);
+        }
+        let current_inflight = state.protocol.inflight_tickets();
+        debug_assert!(current_inflight <= self.inner.max_inflight_tickets);
+        self.inner
+            .inflight_tickets
+            .store(current_inflight, Ordering::Release);
+        #[cfg(feature = "bench")]
+        {
+            self.inner
+                .max_inflight_tickets_observed
+                .fetch_max(current_inflight, Ordering::Relaxed);
+            if let Some(profile) = self.inner.profile.load().as_ref() {
+                let current_u64 = current_inflight as u64;
+                profile
+                    .wal_v8_inflight_tickets_max
+                    .fetch_max(current_u64, Ordering::Relaxed);
+                profile
+                    .wal_v8_inflight_tickets_event_sampled_occupancy_sum
+                    .fetch_add(current_u64, Ordering::Relaxed);
+                profile
+                    .wal_v8_inflight_tickets_event_sampled_occupancy_samples
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if batch_ticket_count > 0 {
+            state.resources.outstanding_batch_tickets += batch_ticket_count;
+            self.inner
+                .outstanding_batch_tickets_atomic
+                .fetch_add(batch_ticket_count, Ordering::Release);
+        }
+        self.inner
+            .admitted_ticket_end
+            .store(next_ticket, Ordering::Release);
+        #[cfg(feature = "bench")]
+        if let Some(profile) = self.inner.profile.load().as_ref() {
+            for assignment in &assignments {
+                profile.record_commit_order_ticket_admitted(
+                    assignment.commit_ts,
+                    assignment.segment_ticket,
+                );
+            }
+        }
+        signal_change(&self.inner, &mut state);
+
+        let mut outcomes = Vec::with_capacity(items.len());
+        for assignment in assignments {
+            outcomes.push(Ok((
+                assignment,
+                WalV8ParallelAdmissionGuard {
+                    coordinator: self.clone(),
+                    ticket: assignment.segment_ticket,
+                    armed: true,
+                },
+            )));
+        }
+        for _ in admitted_count..items.len() {
+            outcomes.push(Err(anyhow::Error::new(
+                WalV8LeaderCapacityError::RotationRequired,
+            )));
+        }
+        Ok(outcomes)
+    }
+}
+
+pub(crate) struct WalV8PointBatchAdmissionItem<'a> {
+    pub(crate) plan: WalV8AdmissionPlan,
+    pub(crate) credit: &'a mut WalV8AsyncResourceCredit,
 }
 
 /// Guard that poisons the complete Active writer if an admitted producer is
@@ -12986,6 +13284,165 @@ mod tests {
         };
         assert!(reuse_err.to_string().contains("already consumed"));
         guard.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn admit_point_batch_with_credits_partial_rotation_splits_prefix_and_retries_suffix()
+    -> Result<()> {
+        let b0 = batch(1);
+        let prepared0 =
+            PreparedWalV8Batch::preflight(&b0, crate::pitr::LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let data_bytes = u64::try_from(prepared0.frame_buffer_bytes())?;
+        let reserved_bytes =
+            u64::try_from(prepared0.logical_batch_bytes() + prepared0.frame_buffer_bytes())?;
+        // Fit exactly 3 items (plus their 3 frontier frame reservations) in coord1.
+        let max_file_size = DATA_START + 3 * (data_bytes + FRAME_LEN_U64);
+        let coord1 = coordinator_with_limits(8, 128 * 1024, max_file_size)?;
+
+        let probe = AsyncWakeProbe::new(&coord1);
+        let waker = Arc::clone(&probe).into();
+        let mut credits = Vec::with_capacity(6);
+        for _ in 0..6 {
+            let mut fut = coord1.acquire_async_resource_credit(reserved_bytes);
+            let Poll::Ready(Ok(credit)) =
+                Pin::new(&mut fut).poll(&mut task::Context::from_waker(&waker))
+            else {
+                panic!("expected immediate async resource credit");
+            };
+            credits.push(credit);
+        }
+
+        let mut items: Vec<_> = credits
+            .iter_mut()
+            .enumerate()
+            .map(|(idx, credit)| {
+                let commit_ts = u64::try_from(idx + 1).unwrap();
+                let plan = WalV8AdmissionPlan {
+                    commit_ts,
+                    recorded_at: crate::pitr::RecordedAt {
+                        secs: 10,
+                        nanos: u32::try_from(idx).unwrap(),
+                    },
+                    write_class: WalV8WriteClass::Point,
+                    logical_batch_bytes: prepared0.logical_batch_bytes(),
+                    #[cfg(feature = "bench")]
+                    operation_count: 1,
+                    fragment_count: prepared0.fragment_count(),
+                    frame_buffer_bytes: prepared0.frame_buffer_bytes(),
+                };
+                WalV8PointBatchAdmissionItem { plan, credit }
+            })
+            .collect();
+
+        let mut outcomes = coord1.admit_point_batch_with_credits(&mut items, |_, _| Ok(()))?;
+        assert_eq!(outcomes.len(), 6);
+        for outcome in outcomes.iter().skip(3) {
+            let err = outcome
+                .as_ref()
+                .err()
+                .expect("suffix item must return RotationRequired");
+            assert_eq!(
+                err.downcast_ref::<WalV8LeaderCapacityError>(),
+                Some(&WalV8LeaderCapacityError::RotationRequired)
+            );
+        }
+        drop(items);
+        assert!(credits[..3].iter().all(|c| c.consumed));
+        assert!(credits[3..].iter().all(|c| !c.consumed));
+        drop(credits);
+        assert_eq!(coord1.reserved_credit_tickets(), 0);
+        assert_eq!(coord1.inner.credit_bytes_in_use(), 3 * reserved_bytes);
+
+        let mut encoded_prefix = Vec::with_capacity(3);
+        for (idx, outcome) in outcomes.drain(..3).enumerate() {
+            let (assignment, guard) = outcome.expect("prefix item must admit");
+            assert_eq!(assignment.segment_ticket, u64::try_from(idx)?);
+            assert_eq!(
+                assignment.first_data_offset,
+                DATA_START + u64::try_from(idx)? * data_bytes
+            );
+            let b = batch(u64::try_from(idx + 1)?);
+            let prepared =
+                PreparedWalV8Batch::preflight(&b, crate::pitr::LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+            let mut enc = prepared
+                .admit_with_preassigned(assignment, guard)?
+                .encode()?;
+            mark_producer_ready(&mut enc, &coord1, true)?;
+            encoded_prefix.push(enc);
+        }
+        let res1 = coord1.reserve_frontier(3)?;
+        coord1.publish_durable_frontier(res1)?;
+        for mut enc in encoded_prefix {
+            enc.disarm_after_durable();
+        }
+        assert!(!coord1.is_poisoned());
+        assert_eq!(coord1.durable_ticket_end(), 3);
+        assert_eq!(coord1.inner.credit_bytes_in_use(), 0);
+        assert_eq!(coord1.inner.credit_tickets_in_use(), 0);
+
+        // Retry the 3 suffix items against a rotated coordinator with sufficient capacity.
+        let coord2 = coordinator_with_limits(8, 128 * 1024, MAX_WAL_FILE_SIZE)?;
+        let probe2 = AsyncWakeProbe::new(&coord2);
+        let waker2 = Arc::clone(&probe2).into();
+        let mut retry_credits = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let mut fut = coord2.acquire_async_resource_credit(reserved_bytes);
+            let Poll::Ready(Ok(credit)) =
+                Pin::new(&mut fut).poll(&mut task::Context::from_waker(&waker2))
+            else {
+                panic!("expected immediate async resource credit on rotated coordinator");
+            };
+            retry_credits.push(credit);
+        }
+        let mut retry_items: Vec<_> = retry_credits
+            .iter_mut()
+            .enumerate()
+            .map(|(idx, credit)| {
+                let commit_ts = u64::try_from(idx + 4).unwrap();
+                let plan = WalV8AdmissionPlan {
+                    commit_ts,
+                    recorded_at: crate::pitr::RecordedAt {
+                        secs: 10,
+                        nanos: u32::try_from(idx + 3).unwrap(),
+                    },
+                    write_class: WalV8WriteClass::Point,
+                    logical_batch_bytes: prepared0.logical_batch_bytes(),
+                    #[cfg(feature = "bench")]
+                    operation_count: 1,
+                    fragment_count: prepared0.fragment_count(),
+                    frame_buffer_bytes: prepared0.frame_buffer_bytes(),
+                };
+                WalV8PointBatchAdmissionItem { plan, credit }
+            })
+            .collect();
+        let retry_outcomes =
+            coord2.admit_point_batch_with_credits(&mut retry_items, |_, _| Ok(()))?;
+        assert_eq!(retry_outcomes.len(), 3);
+        drop(retry_items);
+        drop(retry_credits);
+        let mut encoded_suffix = Vec::with_capacity(3);
+        for (idx, outcome) in retry_outcomes.into_iter().enumerate() {
+            let (assignment, guard) = outcome.expect("rotated suffix item must admit");
+            assert_eq!(assignment.segment_ticket, u64::try_from(idx)?);
+            let b = batch(u64::try_from(idx + 4)?);
+            let prepared =
+                PreparedWalV8Batch::preflight(&b, crate::pitr::LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+            let mut enc = prepared
+                .admit_with_preassigned(assignment, guard)?
+                .encode()?;
+            mark_producer_ready(&mut enc, &coord2, true)?;
+            encoded_suffix.push(enc);
+        }
+        let res2 = coord2.reserve_frontier(3)?;
+        coord2.publish_durable_frontier(res2)?;
+        for mut enc in encoded_suffix {
+            enc.disarm_after_durable();
+        }
+        assert!(!coord2.is_poisoned());
+        assert_eq!(coord2.durable_ticket_end(), 3);
+        assert_eq!(coord2.inner.credit_bytes_in_use(), 0);
+        assert_eq!(coord2.inner.credit_tickets_in_use(), 0);
         Ok(())
     }
 

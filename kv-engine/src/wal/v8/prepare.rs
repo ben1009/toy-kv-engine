@@ -381,6 +381,56 @@ impl<'a, R> PreparedWalV8Batch<'a, R> {
         self.admit_with_metadata(commit_ts, recorded_at, publisher)
     }
 
+    pub(crate) fn admission_plan(
+        &self,
+        commit_ts: u64,
+        recorded_at: RecordedAt,
+    ) -> Result<WalV8AdmissionPlan> {
+        ensure!(commit_ts > 0, "v8 admission commit timestamp is zero");
+        ensure!(
+            recorded_at.nanos < 1_000_000_000,
+            "v8 admission recorded-at timestamp is invalid"
+        );
+        Ok(WalV8AdmissionPlan {
+            commit_ts,
+            recorded_at,
+            write_class: self.write_class,
+            logical_batch_bytes: self.logical_batch_bytes,
+            #[cfg(feature = "bench")]
+            operation_count: self.operation_count,
+            fragment_count: self.fragment_count,
+            frame_buffer_bytes: self.frame_buffer_bytes,
+        })
+    }
+
+    pub(crate) fn admit_with_preassigned<G>(
+        self,
+        assignment: WalV8BatchAssignment,
+        admission_guard: G,
+    ) -> Result<AdmittedWalV8Batch<'a, G, R>>
+    where
+        G: WalV8AdmissionGuard,
+    {
+        let plan = self.admission_plan(assignment.commit_ts, assignment.recorded_at)?;
+        validate_assignment(assignment, plan)?;
+        ensure!(
+            admission_guard.segment_ticket() == assignment.segment_ticket,
+            "v8 admission guard ticket does not match its published assignment"
+        );
+
+        Ok(AdmittedWalV8Batch {
+            canonical: self.canonical,
+            limits: self.limits,
+            logical_batch_bytes: self.logical_batch_bytes,
+            assignment,
+            write_class: self.write_class,
+            fragment_count: self.fragment_count,
+            frame_buffer_bytes: self.frame_buffer_bytes,
+            admission_guard,
+            preparation_reservation: self.preparation_reservation,
+        })
+    }
+
     /// Complete admission with MVCC metadata allocated by the sequencer.
     /// Parallel callers can preflight canonical operation sizes before taking
     /// that sequencer, then publish the actual ticket and timestamp before

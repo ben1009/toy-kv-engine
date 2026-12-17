@@ -3695,6 +3695,76 @@ impl Wal {
         self.admit_v8_prepared_parallel_point_batch_inner(scratch, commit_ts, recorded_at, None)
     }
 
+    pub(crate) fn admit_v8_point_batch_assignments(
+        &self,
+        items: &mut [v8::parallel::WalV8PointBatchAdmissionItem<'_>],
+    ) -> Result<
+        Vec<
+            Result<(
+                v8::prepare::WalV8BatchAssignment,
+                v8::parallel::WalV8ParallelAdmissionGuard,
+            )>,
+        >,
+    > {
+        ensure!(
+            self.format_version == WAL_FORMAT_VERSION_V8,
+            "v8 batch admission selected for format {}",
+            self.format_version
+        );
+        ensure!(
+            !self.poisoned.load(Ordering::Acquire),
+            "WAL is poisoned due to a previous I/O error"
+        );
+        let writer = self
+            .v8_parallel
+            .as_ref()
+            .context("v8 WAL has no Parallel writer")?;
+        match writer.admit_point_batch_assignments(items) {
+            Ok(outcomes) => {
+                for outcome in &outcomes {
+                    if let Err(error) = outcome {
+                        self.record_v8_parallel_error(writer, error);
+                    }
+                }
+                Ok(outcomes)
+            }
+            Err(error) => {
+                self.record_v8_parallel_error(writer, &error);
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn finish_v8_preassigned_point_batch<'a>(
+        &'a self,
+        scratch: v8::leader::WalV8PointAdmissionScratch<'a>,
+        assignment: v8::prepare::WalV8BatchAssignment,
+        admission_guard: v8::parallel::WalV8ParallelAdmissionGuard,
+    ) -> Result<(u64, v8::leader::WalV8FrameJob<'a>)> {
+        ensure!(
+            self.format_version == WAL_FORMAT_VERSION_V8,
+            "v8 batch admission selected for format {}",
+            self.format_version
+        );
+        ensure!(
+            !self.poisoned.load(Ordering::Acquire),
+            "WAL is poisoned due to a previous I/O error"
+        );
+        let writer = self
+            .v8_parallel
+            .as_ref()
+            .context("v8 WAL has no Parallel writer")?;
+        let job = match writer.finish_preassigned_point_batch(scratch, assignment, admission_guard)
+        {
+            Ok(job) => job,
+            Err(error) => {
+                self.record_v8_parallel_error(writer, &error);
+                return Err(error);
+            }
+        };
+        self.finish_v8_parallel_admission(writer, job)
+    }
+
     pub(crate) fn admit_v8_prepared_parallel_point_batch_with_guard<'a>(
         &'a self,
         scratch: v8::leader::WalV8PointAdmissionScratch<'a>,

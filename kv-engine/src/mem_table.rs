@@ -217,6 +217,12 @@ pub struct WriteProfile {
     pub direct_tokio_prep_ns: AtomicU64,
     pub direct_tokio_sequencer_wait_ns: AtomicU64,
     pub direct_tokio_sequencer_hold_ns: AtomicU64,
+    pub direct_tokio_sequencer_batch_count: AtomicU64,
+    pub direct_tokio_sequencer_batch_items_total: AtomicU64,
+    pub direct_tokio_sequencer_batch_size_max: AtomicU64,
+    pub direct_tokio_sequencer_singleton_batch_count: AtomicU64,
+    pub direct_tokio_sequencer_queue_wait_ns: AtomicU64,
+    pub direct_tokio_sequencer_leader_handoff_count: AtomicU64,
     pub direct_tokio_data_submit_ns: AtomicU64,
     pub direct_tokio_reclaim_dispatches: AtomicU64,
     pub direct_tokio_extent_miss_dispatches: AtomicU64,
@@ -1801,6 +1807,13 @@ impl WriteProfile {
         self.direct_tokio_prep_ns.store(0, o);
         self.direct_tokio_sequencer_wait_ns.store(0, o);
         self.direct_tokio_sequencer_hold_ns.store(0, o);
+        self.direct_tokio_sequencer_batch_count.store(0, o);
+        self.direct_tokio_sequencer_batch_items_total.store(0, o);
+        self.direct_tokio_sequencer_batch_size_max.store(0, o);
+        self.direct_tokio_sequencer_singleton_batch_count
+            .store(0, o);
+        self.direct_tokio_sequencer_queue_wait_ns.store(0, o);
+        self.direct_tokio_sequencer_leader_handoff_count.store(0, o);
         self.direct_tokio_data_submit_ns.store(0, o);
         self.direct_tokio_reclaim_dispatches.store(0, o);
         self.direct_tokio_extent_miss_dispatches.store(0, o);
@@ -2017,6 +2030,20 @@ impl WriteProfile {
             direct_tokio_prep_ns: self.direct_tokio_prep_ns.load(o),
             direct_tokio_sequencer_wait_ns: self.direct_tokio_sequencer_wait_ns.load(o),
             direct_tokio_sequencer_hold_ns: self.direct_tokio_sequencer_hold_ns.load(o),
+            direct_tokio_sequencer_batch_count: self.direct_tokio_sequencer_batch_count.load(o),
+            direct_tokio_sequencer_batch_items_total: self
+                .direct_tokio_sequencer_batch_items_total
+                .load(o),
+            direct_tokio_sequencer_batch_size_max: self
+                .direct_tokio_sequencer_batch_size_max
+                .load(o),
+            direct_tokio_sequencer_singleton_batch_count: self
+                .direct_tokio_sequencer_singleton_batch_count
+                .load(o),
+            direct_tokio_sequencer_queue_wait_ns: self.direct_tokio_sequencer_queue_wait_ns.load(o),
+            direct_tokio_sequencer_leader_handoff_count: self
+                .direct_tokio_sequencer_leader_handoff_count
+                .load(o),
             direct_tokio_data_submit_ns: self.direct_tokio_data_submit_ns.load(o),
             direct_tokio_reclaim_dispatches: self.direct_tokio_reclaim_dispatches.load(o),
             direct_tokio_extent_miss_dispatches: self.direct_tokio_extent_miss_dispatches.load(o),
@@ -3728,6 +3755,12 @@ pub struct WriteProfileSnapshot {
     pub direct_tokio_prep_ns: u64,
     pub direct_tokio_sequencer_wait_ns: u64,
     pub direct_tokio_sequencer_hold_ns: u64,
+    pub direct_tokio_sequencer_batch_count: u64,
+    pub direct_tokio_sequencer_batch_items_total: u64,
+    pub direct_tokio_sequencer_batch_size_max: u64,
+    pub direct_tokio_sequencer_singleton_batch_count: u64,
+    pub direct_tokio_sequencer_queue_wait_ns: u64,
+    pub direct_tokio_sequencer_leader_handoff_count: u64,
     pub direct_tokio_data_submit_ns: u64,
     pub direct_tokio_reclaim_dispatches: u64,
     pub direct_tokio_extent_miss_dispatches: u64,
@@ -3890,6 +3923,22 @@ impl WriteProfileSnapshot {
             direct_tokio_sequencer_hold_ns: self
                 .direct_tokio_sequencer_hold_ns
                 .saturating_sub(before.direct_tokio_sequencer_hold_ns),
+            direct_tokio_sequencer_batch_count: self
+                .direct_tokio_sequencer_batch_count
+                .saturating_sub(before.direct_tokio_sequencer_batch_count),
+            direct_tokio_sequencer_batch_items_total: self
+                .direct_tokio_sequencer_batch_items_total
+                .saturating_sub(before.direct_tokio_sequencer_batch_items_total),
+            direct_tokio_sequencer_batch_size_max: self.direct_tokio_sequencer_batch_size_max,
+            direct_tokio_sequencer_singleton_batch_count: self
+                .direct_tokio_sequencer_singleton_batch_count
+                .saturating_sub(before.direct_tokio_sequencer_singleton_batch_count),
+            direct_tokio_sequencer_queue_wait_ns: self
+                .direct_tokio_sequencer_queue_wait_ns
+                .saturating_sub(before.direct_tokio_sequencer_queue_wait_ns),
+            direct_tokio_sequencer_leader_handoff_count: self
+                .direct_tokio_sequencer_leader_handoff_count
+                .saturating_sub(before.direct_tokio_sequencer_leader_handoff_count),
             direct_tokio_data_submit_ns: self
                 .direct_tokio_data_submit_ns
                 .saturating_sub(before.direct_tokio_data_submit_ns),
@@ -6128,6 +6177,53 @@ impl MemTable {
             return Ok(None);
         };
         wal.acquire_v8_resource_credit_blocking(reserved_bytes)
+    }
+
+    pub(crate) fn admit_v8_point_batch_assignments(
+        &self,
+        items: &mut [crate::wal::v8::parallel::WalV8PointBatchAdmissionItem<'_>],
+    ) -> Result<
+        Vec<
+            Result<(
+                crate::wal::v8::prepare::WalV8BatchAssignment,
+                crate::wal::v8::parallel::WalV8ParallelAdmissionGuard,
+            )>,
+        >,
+    > {
+        let wal = self
+            .wal
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("PITR WAL is not configured"))?;
+        anyhow::ensure!(
+            wal.is_v8() && wal.is_parallel(),
+            "prepared v8 batch requires a Parallel v8 WAL"
+        );
+        wal.admit_v8_point_batch_assignments(items)
+    }
+
+    pub(crate) fn finish_preassigned_v8_point_pitr_wal_batch<'a>(
+        &'a self,
+        scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,
+        assignment: crate::wal::v8::prepare::WalV8BatchAssignment,
+        admission_guard: crate::wal::v8::parallel::WalV8ParallelAdmissionGuard,
+    ) -> Result<(
+        Option<u64>,
+        Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
+    )> {
+        let wal = self
+            .wal
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("PITR WAL is not configured"))?;
+        anyhow::ensure!(
+            wal.is_v8() && wal.is_parallel(),
+            "prepared v8 batch requires a Parallel v8 WAL"
+        );
+        let (ticket, frame_job) =
+            wal.finish_v8_preassigned_point_batch(scratch, assignment, admission_guard)?;
+        self.last_ticket
+            .fetch_max(ticket + 1, std::sync::atomic::Ordering::Release);
+
+        Ok((Some(ticket), Some(frame_job)))
     }
 
     pub(crate) fn admit_prepared_v8_point_pitr_wal_batch_only_with_guard<'a>(
