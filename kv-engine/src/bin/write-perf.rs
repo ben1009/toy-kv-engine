@@ -576,6 +576,7 @@ struct WalRunInfo {
     v8_data_backend: Option<&'static str>,
     v8_max_inflight_tickets: Option<usize>,
     v8_native_prep_permits: Option<usize>,
+    v8_native_direct_tokio_point: Option<bool>,
 }
 
 impl WalRunInfo {
@@ -586,6 +587,7 @@ impl WalRunInfo {
             v8_data_backend: None,
             v8_max_inflight_tickets: None,
             v8_native_prep_permits: None,
+            v8_native_direct_tokio_point: None,
         }
     }
 
@@ -1487,6 +1489,8 @@ struct MeasurementParams {
     v8_max_inflight_tickets: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     v8_native_prep_permits: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    v8_native_direct_tokio_point: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wal_runtime_counters_available: Option<bool>,
     settle_timeout_secs: Option<u64>,
@@ -3827,7 +3831,25 @@ fn wal_pipeline_record(
         wal_io_start,
         wal_io_end,
         wal_io_stable,
-        native_preparation_wait_ns: Some(profile.native_preparation_wait_ns),
+        native_preparation_wait_ns: {
+            if profile.direct_tokio_point_count > 0 {
+                let n = profile.direct_tokio_point_count as f64;
+                eprintln!(
+                    "direct_tokio_point: count={} prep_us={:.2} seq_wait_us={:.2} seq_hold_us={:.2} data_submit_us={:.2} producer_submit_completion_gap_us={:.2} reclaim_dispatches={} extent_miss_dispatches={} extent_coalesced_waits={} extent_wait_us={:.2}",
+                    profile.direct_tokio_point_count,
+                    profile.direct_tokio_prep_ns as f64 / (1_000.0 * n),
+                    profile.direct_tokio_sequencer_wait_ns as f64 / (1_000.0 * n),
+                    profile.direct_tokio_sequencer_hold_ns as f64 / (1_000.0 * n),
+                    profile.direct_tokio_data_submit_ns as f64 / (1_000.0 * n),
+                    profile.direct_tokio_producer_submit_completion_gap_ns as f64 / (1_000.0 * n),
+                    profile.direct_tokio_reclaim_dispatches,
+                    profile.direct_tokio_extent_miss_dispatches,
+                    profile.direct_tokio_extent_coalesced_waits,
+                    profile.direct_tokio_extent_wait_ns as f64 / (1_000.0 * n),
+                );
+            }
+            Some(profile.native_preparation_wait_ns)
+        },
         native_preparation_wait_count: Some(profile.native_preparation_wait_count),
         async_point_blocking_batch_count: Some(profile.async_point_blocking_batch_count),
         async_point_blocking_point_count: Some(profile.async_point_blocking_point_count),
@@ -6765,6 +6787,7 @@ fn pitr_wal_run_info(
     v8_data_backend: Option<&'static str>,
     v8_max_inflight_tickets: Option<usize>,
     v8_native_prep_permits: Option<usize>,
+    v8_native_direct_tokio_point: Option<bool>,
 ) -> Result<WalRunInfo> {
     let format_version = status
         .active_wal_format_version
@@ -6782,6 +6805,7 @@ fn pitr_wal_run_info(
         v8_data_backend,
         v8_max_inflight_tickets,
         v8_native_prep_permits,
+        v8_native_direct_tokio_point,
     })
 }
 
@@ -6857,6 +6881,7 @@ fn enable_pitr_for_workload(
         engine.active_v8_data_backend(),
         engine.v8_max_inflight_tickets(),
         engine.v8_native_preparation_permits(),
+        Some(engine.v8_native_direct_tokio_point()),
     )?;
     ensure!(
         actual.format_version == expected_version,
@@ -7238,6 +7263,7 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             v8_data_backend: wal_run_info.v8_data_backend,
             v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
             v8_native_prep_permits: wal_run_info.v8_native_prep_permits,
+            v8_native_direct_tokio_point: wal_run_info.v8_native_direct_tokio_point,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -7466,6 +7492,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             v8_data_backend: wal_run_info.v8_data_backend,
             v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
             v8_native_prep_permits: wal_run_info.v8_native_prep_permits,
+            v8_native_direct_tokio_point: wal_run_info.v8_native_direct_tokio_point,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -7727,6 +7754,7 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
             v8_data_backend: wal_run_info.v8_data_backend,
             v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
             v8_native_prep_permits: wal_run_info.v8_native_prep_permits,
+            v8_native_direct_tokio_point: wal_run_info.v8_native_direct_tokio_point,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -8064,6 +8092,7 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
             v8_data_backend: wal_run_info.v8_data_backend,
             v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
             v8_native_prep_permits: wal_run_info.v8_native_prep_permits,
+            v8_native_direct_tokio_point: wal_run_info.v8_native_direct_tokio_point,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -13086,6 +13115,7 @@ mod tests {
             v8_data_backend: None,
             v8_max_inflight_tickets: None,
             v8_native_prep_permits: None,
+            v8_native_direct_tokio_point: None,
         };
         assert_eq!(
             effective_wal_v8_durability_sample_every(None, Some(128), v8_parallel, true),
@@ -13111,6 +13141,7 @@ mod tests {
                     v8_data_backend: None,
                     v8_max_inflight_tickets: None,
                     v8_native_prep_permits: None,
+                    v8_native_direct_tokio_point: None,
                 },
                 false,
             ),
@@ -13518,6 +13549,7 @@ mod tests {
                 v8_data_backend: None,
                 v8_max_inflight_tickets: None,
                 v8_native_prep_permits: None,
+                v8_native_direct_tokio_point: None,
             }
             .runtime_counters_available(),
             cfg!(feature = "bench")

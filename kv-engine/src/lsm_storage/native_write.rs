@@ -143,91 +143,143 @@ impl LsmStorageInner {
 
             #[cfg(feature = "bench")]
             let started = std::time::Instant::now();
-            let inner = Arc::clone(self);
-            let append_mvcc = Arc::clone(mvcc);
-            let append_admission = Arc::clone(admission);
-            let append_key = key.clone();
-            let append_value = value.clone();
-            let attempt = self
-                .blocking
-                .run(move || {
-                    let _admission = append_admission;
-                    // Acquire the memtable read lease without blocking a pool slot
-                    // behind an exclusive freeze/rotation so max_blocking == 1
-                    // cannot deadlock against maintenance.
-                    let Some(lease) = inner.active_memtable_lock.try_read_lease() else {
-                        drop(credit);
-                        drop(preparation);
-                        return NativeV8PointAttempt::ExclusivePending;
-                    };
-                    let memtable = inner.state.load().memtable.clone();
-                    if !memtable.uses_v8_wal()
-                        || !memtable.uses_parallel_wal()
-                        || !memtable.supports_v8_native_async_point_put()
-                    {
-                        drop(credit);
-                        drop(lease);
-                        drop(preparation);
-                        return NativeV8PointAttempt::FallbackToLegacy;
-                    }
-                    if credit.is_some() && !Arc::ptr_eq(&memtable, &snapshot_memtable) {
-                        drop(credit);
-                        drop(lease);
-                        drop(preparation);
-                        return NativeV8PointAttempt::ExclusivePending;
-                    }
-
-                    let mut preparation = Some(preparation);
-                    let mut admitted = false;
-                    let published = append_mvcc.write_v8_parallel_wal_only_staged_with_credit(
-                        &append_key,
-                        &append_value,
-                        &memtable,
-                        None,
+            let attempt = if self.v8_native_direct_tokio_point
+                && snapshot_memtable.v8_worker_durability_enabled()
+                && let Some(credit) = credit
+            {
+                let mut preparation = Some(preparation);
+                let mut admitted = false;
+                let result = mvcc
+                    .write_v8_point_direct_tokio(
+                        self,
+                        &snapshot_memtable,
+                        (&key, &value),
                         credit,
-                        |_commit_ts| {
+                        admission,
+                        || {
                             admitted = true;
-                            // Release the V8 preparation permit immediately
-                            // after ordered admission (Stage 2), before Stage 3
-                            // encoding and io_uring DATA submission.
                             drop(preparation.take());
                         },
-                    );
-                    let (commit_ts, encoded_key, prefixed, ticket) = match published {
-                        Ok(published) => published,
-                        Err(error) => {
-                            if admitted {
-                                drop(lease);
-                                return NativeV8PointAttempt::FatalErr(error);
-                            }
+                    )
+                    .await;
+                match result {
+                    Ok(Some(((timestamp, encoded_key, prefixed, ticket), lease))) => {
+                        let commit = AdmittedCommit {
+                            mvcc: Arc::clone(mvcc),
+                            timestamp,
+                            finished: false,
+                        };
+                        let data = LsmMvccInner::build_deferred_point_publish(
+                            encoded_key,
+                            prefixed,
+                            shared_publish_bytes,
+                        );
+                        NativeV8PointAttempt::Admitted {
+                            commit,
+                            data,
+                            ticket,
+                            lease,
+                            memtable: snapshot_memtable,
+                        }
+                    }
+                    Ok(None) => {
+                        drop(preparation.take());
+                        let lease = self.active_memtable_lock.read_async().await;
+                        drop(lease);
+                        continue;
+                    }
+                    Err(error) if admitted => NativeV8PointAttempt::FatalErr(error),
+                    Err(error) => {
+                        drop(preparation.take());
+                        NativeV8PointAttempt::RetryableOrErr(error, snapshot_memtable)
+                    }
+                }
+            } else {
+                let inner = Arc::clone(self);
+                let append_mvcc = Arc::clone(mvcc);
+                let append_admission = Arc::clone(admission);
+                let append_key = key.clone();
+                let append_value = value.clone();
+                self.blocking
+                    .run(move || {
+                        let _admission = append_admission;
+                        // Acquire the memtable read lease without blocking a pool slot
+                        // behind an exclusive freeze/rotation so max_blocking == 1
+                        // cannot deadlock against maintenance.
+                        let Some(lease) = inner.active_memtable_lock.try_read_lease() else {
+                            drop(credit);
+                            drop(preparation);
+                            return NativeV8PointAttempt::ExclusivePending;
+                        };
+                        let memtable = inner.state.load().memtable.clone();
+                        if !memtable.uses_v8_wal()
+                            || !memtable.uses_parallel_wal()
+                            || !memtable.supports_v8_native_async_point_put()
+                        {
+                            drop(credit);
                             drop(lease);
                             drop(preparation);
-                            return NativeV8PointAttempt::RetryableOrErr(error, memtable);
+                            return NativeV8PointAttempt::FallbackToLegacy;
                         }
-                    };
-                    // Construct AdmittedCommit only after staged WAL submission
-                    // returns Ok; Stage 3 Err paths already retired the
-                    // reservation via record_wal_append_failure.
-                    let commit = AdmittedCommit {
-                        mvcc: Arc::clone(&append_mvcc),
-                        timestamp: commit_ts,
-                        finished: false,
-                    };
-                    let data = LsmMvccInner::build_deferred_point_publish(
-                        encoded_key,
-                        prefixed,
-                        shared_publish_bytes,
-                    );
+                        if credit.is_some() && !Arc::ptr_eq(&memtable, &snapshot_memtable) {
+                            drop(credit);
+                            drop(lease);
+                            drop(preparation);
+                            return NativeV8PointAttempt::ExclusivePending;
+                        }
 
-                    NativeV8PointAttempt::Admitted {
-                        commit,
-                        data,
-                        ticket,
-                        lease,
-                        memtable,
-                    }
-                })
-                .await;
+                        let mut preparation = Some(preparation);
+                        let mut admitted = false;
+                        let published = append_mvcc.write_v8_parallel_wal_only_staged_with_credit(
+                            &append_key,
+                            &append_value,
+                            &memtable,
+                            None,
+                            credit,
+                            |_commit_ts| {
+                                admitted = true;
+                                // Release the V8 preparation permit immediately
+                                // after ordered admission (Stage 2), before Stage 3
+                                // encoding and io_uring DATA submission.
+                                drop(preparation.take());
+                            },
+                        );
+                        let (commit_ts, encoded_key, prefixed, ticket) = match published {
+                            Ok(published) => published,
+                            Err(error) => {
+                                if admitted {
+                                    drop(lease);
+                                    return NativeV8PointAttempt::FatalErr(error);
+                                }
+                                drop(lease);
+                                drop(preparation);
+                                return NativeV8PointAttempt::RetryableOrErr(error, memtable);
+                            }
+                        };
+                        // Construct AdmittedCommit only after staged WAL submission
+                        // returns Ok; Stage 3 Err paths already retired the
+                        // reservation via record_wal_append_failure.
+                        let commit = AdmittedCommit {
+                            mvcc: Arc::clone(&append_mvcc),
+                            timestamp: commit_ts,
+                            finished: false,
+                        };
+                        let data = LsmMvccInner::build_deferred_point_publish(
+                            encoded_key,
+                            prefixed,
+                            shared_publish_bytes,
+                        );
+
+                        NativeV8PointAttempt::Admitted {
+                            commit,
+                            data,
+                            ticket,
+                            lease,
+                            memtable,
+                        }
+                    })
+                    .await
+            };
             #[cfg(feature = "bench")]
             self.write_profile
                 .record_mvcc_wal_only_ns(started.elapsed().as_nanos() as u64);
@@ -1377,7 +1429,7 @@ mod tests {
         pause.reached.notified().await;
         assert_eq!(engine.get(b"cancelled").unwrap(), None);
         writer.abort();
-        assert!(writer.await.unwrap_err().is_cancelled());
+        assert!(matches!(writer.await, Err(e) if e.is_cancelled()));
         let close_engine = Arc::clone(&engine);
         let close = tokio::spawn(async move { close_engine.close_async().await });
         until(|| engine.inner.lifecycle.ensure_open().is_err()).await;
@@ -1412,7 +1464,7 @@ mod tests {
         let writer = tokio::spawn(async move { writer_engine.put_async(b"drop", b"value").await });
         pause.reached.notified().await;
         writer.abort();
-        assert!(writer.await.unwrap_err().is_cancelled());
+        assert!(matches!(writer.await, Err(e) if e.is_cancelled()));
         drop(engine);
         assert!(
             weak.upgrade().is_some(),
@@ -1575,7 +1627,7 @@ mod tests {
         });
         pause.reached.notified().await;
         writer.abort();
-        assert!(writer.await.unwrap_err().is_cancelled());
+        assert!(matches!(writer.await, Err(e) if e.is_cancelled()));
         assert!(engine.inner.state.load().memtable.is_empty());
         let error = engine.create_checkpoint_async(&target).await.unwrap_err();
         assert!(format!("{error:#}").contains("requires recovery"));
@@ -2509,7 +2561,7 @@ mod tests {
         assert_eq!(engine.get(b"v8-cancelled").unwrap(), None);
 
         writer.abort();
-        assert!(writer.await.unwrap_err().is_cancelled());
+        assert!(matches!(writer.await, Err(e) if e.is_cancelled()));
 
         let close_engine = Arc::clone(&engine);
         let close = tokio::spawn(async move { close_engine.close_async().await });
@@ -4474,5 +4526,510 @@ mod tests {
             assert_eq!(memtable.v8_parallel_remaining_inflight_tickets(), Some(2));
             engine.close_async().await.unwrap();
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn v8_native_direct_tokio_point_runtime_liveness_with_blocked_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+        assert!(engine.v8_native_direct_tokio_point());
+        // Seed one put so initial WAL extent preparation is complete before
+        // saturating all general blocking pool slots.
+        engine.put_async(b"seed", b"seed-val").await.unwrap();
+
+        let _held_slots = engine.inner.blocking.hold_all_slots_for_test();
+        let timer = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        });
+
+        let mut writers = Vec::new();
+        for t in 0..8usize {
+            let e = Arc::clone(&engine);
+            writers.push(tokio::spawn(async move {
+                for i in 0..16usize {
+                    let k = format!("m7c-live-{t}-{i}");
+                    let v = format!("val-{t}-{i}");
+                    put_async_through_transient_pitr_barrier(&e, k.as_bytes(), v.as_bytes())
+                        .await
+                        .unwrap();
+                }
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            timer.await.unwrap();
+            for w in writers {
+                w.await.unwrap();
+            }
+        })
+        .await
+        .expect("direct Tokio point puts and timer must make progress with general pool held");
+
+        drop(_held_slots);
+        for t in 0..8usize {
+            for i in 0..16usize {
+                let k = format!("m7c-live-{t}-{i}");
+                let v = format!("val-{t}-{i}");
+                assert_eq!(
+                    engine.get(k.as_bytes()).unwrap().as_deref(),
+                    Some(v.as_bytes())
+                );
+            }
+        }
+        let memtable = engine.inner.state.load().memtable.clone();
+        assert_eq!(memtable.v8_parallel_reserved_credit_tickets(), Some(0));
+        assert_eq!(
+            engine
+                .inner
+                .mvcc
+                .as_ref()
+                .unwrap()
+                .in_flight_count_for_test(),
+            0
+        );
+        engine.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v8_native_direct_tokio_point_cancellation_releases_credit_and_recovers() {
+        use std::future::Future;
+
+        let dir = tempfile::tempdir().unwrap();
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+        assert!(engine.v8_native_direct_tokio_point());
+        let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
+        let memtable = engine.inner.state.load().memtable.clone();
+        let before = mvcc.latest_commit_ts();
+        let permits = mvcc.v8_native_preparation_available_permits();
+        let bytes = crate::wal::v8::prepare::PreparedWalV8Batch::<()>::point_put_reserved_bytes(
+            b"cancel-k".len(),
+            b"cancel-v".len(),
+        )
+        .unwrap();
+        let credit = memtable
+            .acquire_v8_async_resource_credit(bytes)
+            .unwrap()
+            .await
+            .unwrap();
+        {
+            let _lease_hold = engine.inner.active_memtable_lock.write();
+            let admission = Arc::new(engine.inner.lifecycle.admit_write().unwrap());
+            let mut fut = Box::pin(mvcc.write_v8_point_direct_tokio(
+                &engine.inner,
+                &memtable,
+                (b"cancel-k", b"cancel-v"),
+                credit,
+                &admission,
+                || panic!("unexpected admission while memtable gate is held"),
+            ));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            drop(fut);
+        }
+        assert_eq!(memtable.v8_parallel_reserved_credit_tickets(), Some(0));
+        assert_eq!(mvcc.in_flight_count_for_test(), 0);
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), permits);
+        engine.put_async(b"after-cancel", b"ok").await.unwrap();
+        assert_eq!(mvcc.latest_commit_ts(), before + 1);
+        assert_eq!(
+            engine.get(b"after-cancel").unwrap().as_deref(),
+            Some(b"ok".as_slice())
+        );
+        engine.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v8_native_direct_tokio_point_rotation_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+        assert!(engine.v8_native_direct_tokio_point());
+        engine.put_async(b"seed", b"seed-val").await.unwrap();
+
+        let mut writers = Vec::new();
+        for t in 0..4usize {
+            let e = Arc::clone(&engine);
+            writers.push(tokio::spawn(async move {
+                for i in 0..25usize {
+                    let k = format!("m7c-rot-{t}-{i}");
+                    let v = format!("rot-val-{t}-{i}");
+                    put_async_through_transient_pitr_barrier(&e, k.as_bytes(), v.as_bytes())
+                        .await
+                        .unwrap();
+                }
+            }));
+        }
+
+        let rot_engine = Arc::clone(&engine);
+        let rotation = tokio::task::spawn_blocking(move || {
+            for _ in 0..3 {
+                let id = rot_engine
+                    .pitr_manifest_state
+                    .lock()
+                    .active_segment_id
+                    .unwrap();
+                rot_engine.run_pitr_maintenance(id)?;
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            rotation.await.unwrap().unwrap();
+            for w in writers {
+                w.await.unwrap();
+            }
+        })
+        .await
+        .expect("concurrent direct Tokio puts and PITR rotations must complete");
+
+        engine.close_async().await.unwrap();
+        drop(engine);
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db_path, options(), WalIoMode::Parallel).unwrap();
+        assert_eq!(
+            reopened.get(b"seed").unwrap().as_deref(),
+            Some(b"seed-val".as_slice())
+        );
+        for t in 0..4usize {
+            for i in 0..25usize {
+                let k = format!("m7c-rot-{t}-{i}");
+                let v = format!("rot-val-{t}-{i}");
+                assert_eq!(
+                    reopened.get(k.as_bytes()).unwrap().as_deref(),
+                    Some(v.as_bytes())
+                );
+            }
+        }
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v8_native_direct_tokio_point_cancel_during_pending_extent_poisons_and_closes_cleanly()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+        assert!(engine.v8_native_direct_tokio_point());
+        let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
+        let memtable = engine.inner.state.load().memtable.clone();
+        let permits = mvcc.v8_native_preparation_available_permits();
+        let bytes = crate::wal::v8::prepare::PreparedWalV8Batch::<()>::point_put_reserved_bytes(
+            b"extent-cancel-k".len(),
+            b"extent-cancel-v".len(),
+        )
+        .unwrap();
+        let credit = memtable
+            .acquire_v8_async_resource_credit(bytes)
+            .unwrap()
+            .await
+            .unwrap();
+
+        // Force `write_v8_point_direct_tokio` to suspend inside `run_wal_io`
+        // with `admitted._unwind_guard.extent_pending = true`, then abort it directly.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *mvcc.v8_direct_tokio_pending_extent_hook.lock() = Some(Box::new(move || {
+            started_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            Ok(())
+        }));
+
+        let writer_engine = Arc::clone(&engine);
+        let writer_mvcc = Arc::clone(&mvcc);
+        let writer_memtable = Arc::clone(&memtable);
+        let admission = Arc::new(engine.inner.lifecycle.admit_write().unwrap());
+        let writer = tokio::spawn(async move {
+            writer_mvcc
+                .write_v8_point_direct_tokio(
+                    &writer_engine.inner,
+                    &writer_memtable,
+                    (b"extent-cancel-k", b"extent-cancel-v"),
+                    credit,
+                    &admission,
+                    || {},
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("pending extent hook was not invoked within timeout")
+            .unwrap();
+        assert!(mvcc.v8_direct_tokio_pending_extent_hook.lock().is_none());
+        assert_eq!(mvcc.in_flight_count_for_test(), 1);
+
+        // Cancel the admitted future while `extent_pending = true`.
+        writer.abort();
+        assert!(matches!(writer.await, Err(e) if e.is_cancelled()));
+
+        // Release the slow WAL I/O worker so close/shutdown can proceed.
+        release_tx.send(()).unwrap();
+
+        // MVCC/WAL must be poisoned, no prep permit leaked, and close_async
+        // must complete without hanging.
+        assert!(engine.put_async(b"after-poison", b"v").await.is_err());
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), permits);
+        let _ = tokio::time::timeout(Duration::from_secs(5), engine.close_async())
+            .await
+            .expect("close_async must not hang after post-admission extent cancellation");
+        drop(engine);
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db_path, options(), WalIoMode::Parallel).unwrap();
+        assert_eq!(reopened.get(b"extent-cancel-k").unwrap(), None);
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v8_native_direct_tokio_point_extent_io_error_poisons_and_closes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+        assert!(engine.v8_native_direct_tokio_point());
+        let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
+        let permits = mvcc.v8_native_preparation_available_permits();
+
+        *mvcc.v8_direct_tokio_pending_extent_hook.lock() = Some(Box::new(|| {
+            Err(anyhow::anyhow!("injected extent fallocate failure"))
+        }));
+
+        assert!(
+            engine
+                .put_async(b"extent-err-k", b"extent-err-v")
+                .await
+                .is_err()
+        );
+        assert!(mvcc.v8_direct_tokio_pending_extent_hook.lock().is_none());
+        assert!(engine.put_async(b"after-err", b"v").await.is_err());
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), permits);
+        let _ = tokio::time::timeout(Duration::from_secs(5), engine.close_async())
+            .await
+            .expect("close_async must not hang after extent I/O error");
+        drop(engine);
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db_path, options(), WalIoMode::Parallel).unwrap();
+        assert_eq!(reopened.get(b"extent-err-k").unwrap(), None);
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v8_native_direct_tokio_point_drop_during_active_io_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+        assert!(engine.v8_native_direct_tokio_point());
+        engine
+            .put_async(b"active-io-seed-k", b"active-io-seed-v")
+            .await
+            .unwrap();
+
+        let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        *mvcc.v8_direct_tokio_pending_extent_hook.lock() = Some(Box::new(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            let _ = finished_tx.send(());
+            Ok(())
+        }));
+
+        // Drive the public `put_async` API so normal lifecycle `AdmissionGuard` is held.
+        let writer_engine = Arc::clone(&engine);
+        let writer = tokio::spawn(async move {
+            writer_engine
+                .put_async(b"active-io-k", b"active-io-v")
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("pending extent hook was not invoked within timeout")
+            .unwrap();
+
+        // Abort the caller future while `wal-slow-io` still holds the lifecycle admission
+        // and is executing active extent I/O.
+        writer.abort();
+        assert!(matches!(writer.await, Err(e) if e.is_cancelled()));
+
+        // `close_async` must wait asynchronously for the active WAL I/O job to finish
+        // before completing shutdown and releasing `wal_v7_open_lock`.
+        let close_engine = Arc::clone(&engine);
+        let close_task = tokio::spawn(async move { close_engine.close_async().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !close_task.is_finished(),
+            "close_async must wait for active slow WAL I/O before completing"
+        );
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+            .await
+            .expect("active WAL I/O job must finish cleanly after release")
+            .unwrap();
+
+        let close_res = tokio::time::timeout(Duration::from_secs(5), close_task)
+            .await
+            .expect("close_async must complete once active WAL I/O finishes")
+            .unwrap();
+        close_res.unwrap();
+        drop(engine);
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db_path, options(), WalIoMode::Parallel).unwrap();
+        assert_eq!(
+            reopened.get(b"active-io-seed-k").unwrap(),
+            Some(Bytes::from_static(b"active-io-seed-v"))
+        );
+        // `put_async` detaches its owned commit task on caller abort, so `close_async`
+        // waits for the active I/O and commit to finish cleanly before shutting down.
+        assert_eq!(
+            reopened.get(b"active-io-k").unwrap(),
+            Some(Bytes::from_static(b"active-io-v"))
+        );
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v8_native_direct_tokio_point_worker_retains_admission_when_inner_task_aborts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+        assert!(engine.v8_native_direct_tokio_point());
+        engine
+            .put_async(b"inner-abort-seed-k", b"inner-abort-seed-v")
+            .await
+            .unwrap();
+
+        let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
+        let memtable = engine.inner.state.load().memtable.clone();
+        let bytes = crate::wal::v8::prepare::PreparedWalV8Batch::<()>::point_put_reserved_bytes(
+            b"inner-abort-k".len(),
+            b"inner-abort-v".len(),
+        )
+        .unwrap();
+        let credit = memtable
+            .acquire_v8_async_resource_credit(bytes)
+            .unwrap()
+            .await
+            .unwrap();
+        let admission = Arc::new(engine.inner.lifecycle.admit_write().unwrap());
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        *mvcc.v8_direct_tokio_pending_extent_hook.lock() = Some(Box::new(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            let _ = finished_tx.send(());
+            Ok(())
+        }));
+
+        // Move the sole `Arc<AdmissionGuard>` into the inner task so aborting it drops
+        // the task's copy, leaving only the `wal-slow-io` worker holding `AdmissionGuard`.
+        let writer_engine = Arc::clone(&engine);
+        let writer_mvcc = Arc::clone(&mvcc);
+        let writer_memtable = Arc::clone(&memtable);
+        let writer = tokio::spawn(async move {
+            writer_mvcc
+                .write_v8_point_direct_tokio(
+                    &writer_engine.inner,
+                    &writer_memtable,
+                    (b"inner-abort-k", b"inner-abort-v"),
+                    credit,
+                    &admission,
+                    || {},
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("pending extent hook was not invoked within timeout")
+            .unwrap();
+
+        writer.abort();
+        assert!(matches!(writer.await, Err(e) if e.is_cancelled()));
+
+        let close_engine = Arc::clone(&engine);
+        let close_task = tokio::spawn(async move { close_engine.close_async().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !close_task.is_finished(),
+            "close_async must wait while wal-slow-io worker retains AdmissionGuard"
+        );
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+            .await
+            .expect("active WAL I/O job must finish cleanly after release")
+            .unwrap();
+
+        let close_res = tokio::time::timeout(Duration::from_secs(5), close_task)
+            .await
+            .expect("close_async must complete once wal-slow-io drops AdmissionGuard")
+            .unwrap();
+        assert!(
+            close_res.is_err(),
+            "aborting inner task post-admission must poison WAL and surface close error, got {close_res:?}"
+        );
+        drop(engine);
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db_path, options(), WalIoMode::Parallel).unwrap();
+        assert_eq!(
+            reopened.get(b"inner-abort-seed-k").unwrap(),
+            Some(Bytes::from_static(b"inner-abort-seed-v"))
+        );
+        assert_eq!(reopened.get(b"inner-abort-k").unwrap(), None);
+        reopened.close_async().await.unwrap();
     }
 }

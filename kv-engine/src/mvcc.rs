@@ -124,6 +124,66 @@ pub(crate) fn v8_native_preparation_permits_from_env() -> anyhow::Result<usize> 
     )
 }
 
+const WAL_V8_NATIVE_DIRECT_TOKIO_POINT_ENV: &str = "TOYKV_WAL_V8_NATIVE_DIRECT_TOKIO_POINT";
+
+#[cfg(test)]
+thread_local! {
+    static V8_NATIVE_DIRECT_TOKIO_POINT_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct V8NativeDirectTokioPointTestGuard {
+    previous: Option<bool>,
+}
+
+#[cfg(test)]
+impl V8NativeDirectTokioPointTestGuard {
+    pub(crate) fn set(enabled: bool) -> Self {
+        let previous =
+            V8_NATIVE_DIRECT_TOKIO_POINT_TEST_OVERRIDE.with(|cell| cell.replace(Some(enabled)));
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for V8NativeDirectTokioPointTestGuard {
+    fn drop(&mut self) {
+        V8_NATIVE_DIRECT_TOKIO_POINT_TEST_OVERRIDE.with(|cell| cell.set(self.previous));
+    }
+}
+
+fn parse_v8_native_direct_tokio_point(
+    value: Option<&std::ffi::OsStr>,
+    env_name: &str,
+) -> anyhow::Result<bool> {
+    let Some(raw) = value else {
+        return Ok(false);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("{env_name} must be valid UTF-8"))?;
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" => Ok(false),
+        "1" | "true" => Ok(true),
+        _ => anyhow::bail!("invalid {env_name}={text:?}; expected 0/1 or false/true"),
+    }
+}
+
+fn resolve_v8_native_direct_tokio_point(value: Option<&std::ffi::OsStr>) -> anyhow::Result<bool> {
+    #[cfg(test)]
+    if let Some(enabled) = V8_NATIVE_DIRECT_TOKIO_POINT_TEST_OVERRIDE.with(std::cell::Cell::get) {
+        return Ok(enabled);
+    }
+    parse_v8_native_direct_tokio_point(value, WAL_V8_NATIVE_DIRECT_TOKIO_POINT_ENV)
+}
+
+pub(crate) fn v8_native_direct_tokio_point_from_env() -> anyhow::Result<bool> {
+    resolve_v8_native_direct_tokio_point(
+        std::env::var_os(WAL_V8_NATIVE_DIRECT_TOKIO_POINT_ENV).as_deref(),
+    )
+}
+
 struct PreparedV8PointPut<'a> {
     prefixed: Vec<u8>,
     point_scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,
@@ -176,6 +236,7 @@ impl WalCpuPhaseTimer {
 /// admission. The synchronous append may already have written or synced its
 /// batch, so conservatively require recovery even if the panic preceded I/O.
 struct VersionedCommitUnwindGuard<'a> {
+    extent_pending: bool,
     mvcc: &'a LsmMvccInner,
     commit_ts: u64,
     enabled: bool,
@@ -183,6 +244,10 @@ struct VersionedCommitUnwindGuard<'a> {
 
 impl Drop for VersionedCommitUnwindGuard<'_> {
     fn drop(&mut self) {
+        if self.extent_pending {
+            self.mvcc.poison_commit_ts(self.commit_ts);
+            return;
+        }
         if self.enabled && std::thread::panicking() {
             self.mvcc.poison_commit_ts(self.commit_ts);
         }
@@ -263,6 +328,9 @@ type V8PointStage3Hook = Arc<dyn Fn(u64) + Send + Sync>;
 #[cfg(test)]
 type V8PointStage3ErrorHook = Arc<dyn Fn(u64) -> Option<String> + Send + Sync>;
 
+#[cfg(test)]
+type PendingExtentHook = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
+
 pub(crate) struct LsmMvccInner {
     instance_id: u64,
     pub(crate) write_lock: crate::wal::mutex_diagnostics::SequencerLock,
@@ -275,6 +343,8 @@ pub(crate) struct LsmMvccInner {
     /// then released before Stage 3 (encoding/DATA submission) and durability.
     v8_native_preparation: Arc<tokio::sync::Semaphore>,
     v8_native_preparation_permits: usize,
+    #[cfg(test)]
+    pub(crate) v8_direct_tokio_pending_extent_hook: Mutex<Option<PendingExtentHook>>,
     pub(crate) commit_lock: Mutex<()>,
     pub(crate) reader_lock: RwLock<()>,
     pub(crate) current_ts: AtomicU64,
@@ -791,6 +861,8 @@ impl LsmMvccInner {
                 v8_native_preparation_permits,
             )),
             v8_native_preparation_permits,
+            #[cfg(test)]
+            v8_direct_tokio_pending_extent_hook: Mutex::new(None),
             commit_lock: Mutex::new(()),
             reader_lock: RwLock::new(()),
             current_ts: AtomicU64::new(initial_ts),
@@ -1218,6 +1290,7 @@ impl LsmMvccInner {
         commit_ts: u64,
     ) -> VersionedCommitUnwindGuard<'_> {
         VersionedCommitUnwindGuard {
+            extent_pending: false,
             mvcc: self,
             commit_ts,
             enabled: memtable.uses_v7_wal() || memtable.uses_v8_wal(),
@@ -2158,6 +2231,232 @@ impl LsmMvccInner {
             #[cfg(feature = "bench")]
             &mut cpu_attribution,
         )
+    }
+
+    /// Execute a V8 Native Async point put directly on the Tokio task using the
+    /// original synchronous `Mutex` sequencer, offloading only slow tail
+    /// reclamation and pending extent preparation to `BlockingExecutor::run_wal_io`.
+    pub(crate) async fn write_v8_point_direct_tokio(
+        &self,
+        storage: &crate::lsm_storage::LsmStorageInner,
+        memtable: &Arc<MemTable>,
+        input: (&[u8], &[u8]),
+        credit: crate::wal::v8::parallel::WalV8AsyncResourceCredit,
+        admission: &Arc<crate::lsm_storage::AdmissionGuard>,
+        on_admitted: impl FnOnce(),
+    ) -> anyhow::Result<Option<(WalPublish, crate::lsm_storage::write_gate::MemtableLease)>> {
+        let (key, value) = input;
+        let lease = storage.active_memtable_lock.read_async().await;
+        if !Arc::ptr_eq(memtable, &storage.state.load().memtable) {
+            return Ok(None);
+        }
+        let (prefixed, batch) = Self::build_v8_point_batch(key, value);
+        #[cfg(feature = "bench")]
+        let prep_started = std::time::Instant::now();
+        let mut prepared = self.prepare_v8_point_put(
+            &batch,
+            prefixed,
+            memtable,
+            #[cfg(feature = "bench")]
+            &mut None,
+        )?;
+        prepared.point_scratch = prepared.point_scratch.with_async_credit(Some(credit));
+        let lease =
+            if let Some(reclaim) = memtable.prepare_native_point(&mut prepared.point_scratch)? {
+                #[cfg(feature = "bench")]
+                storage
+                    .write_profile
+                    .direct_tokio_reclaim_dispatches
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let io_admission = Arc::clone(admission);
+                let (resources, lease) = storage
+                    .blocking
+                    .run_wal_io(move || {
+                        let _admission = io_admission;
+                        (reclaim(), lease)
+                    })
+                    .await?;
+                let (resources, credit) = resources?;
+                prepared.point_scratch = prepared.point_scratch.with_async_credit(Some(credit));
+                prepared.point_scratch.restore_resources(resources);
+                lease
+            } else {
+                lease
+            };
+        #[cfg(feature = "bench")]
+        storage.write_profile.direct_tokio_prep_ns.fetch_add(
+            prep_started.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        #[cfg(feature = "bench")]
+        let seq_wait_started = std::time::Instant::now();
+        let mut admitted = {
+            let _write_lock_guard = self.write_lock.lock();
+            #[cfg(feature = "bench")]
+            let seq_hold_started = std::time::Instant::now();
+            #[cfg(feature = "bench")]
+            storage
+                .write_profile
+                .direct_tokio_sequencer_wait_ns
+                .fetch_add(
+                    seq_wait_started.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            let admitted = self.admit_v8_point_put_locked(
+                prepared,
+                memtable,
+                None,
+                #[cfg(feature = "bench")]
+                &mut None,
+            )?;
+            #[cfg(feature = "bench")]
+            storage
+                .write_profile
+                .direct_tokio_sequencer_hold_ns
+                .fetch_add(
+                    seq_hold_started.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            admitted
+        };
+        on_admitted();
+        #[cfg(test)]
+        let pending_extent = self
+            .v8_direct_tokio_pending_extent_hook
+            .lock()
+            .take()
+            .map(crate::wal::v8::leader::PendingExtent::from_hook)
+            .or_else(|| {
+                admitted
+                    .frame_job
+                    .as_ref()
+                    .and_then(|job| job.pending_extent())
+            });
+        #[cfg(not(test))]
+        let pending_extent = admitted
+            .frame_job
+            .as_ref()
+            .and_then(|job| job.pending_extent());
+        let mut lease = lease;
+        if let Some(pending) = pending_extent {
+            #[cfg(feature = "bench")]
+            let extent_wait_started = std::time::Instant::now();
+            // From here until preparation completes or the worker returns,
+            // cancellation or I/O failure must poison the assigned timestamp.
+            admitted._unwind_guard.extent_pending = true;
+            #[cfg(feature = "bench")]
+            let mut coalesced = false;
+            loop {
+                if pending.is_ready() {
+                    #[cfg(feature = "bench")]
+                    if coalesced {
+                        storage
+                            .write_profile
+                            .direct_tokio_extent_coalesced_waits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    break;
+                }
+                let extent_notified = pending.notified_owned();
+                let slot_notified = storage.blocking.wal_io_released_notified();
+                if let Some(slot) = storage.blocking.try_acquire_wal_io_slot()? {
+                    if pending.is_ready() {
+                        drop(slot);
+                        #[cfg(feature = "bench")]
+                        if coalesced {
+                            storage
+                                .write_profile
+                                .direct_tokio_extent_coalesced_waits
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                    #[cfg(feature = "bench")]
+                    storage
+                        .write_profile
+                        .direct_tokio_extent_miss_dispatches
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let work = pending.into_work();
+                    let io_admission = Arc::clone(admission);
+                    let (result, returned_lease) = storage
+                        .blocking
+                        .run_wal_io_with_slot(slot, move || {
+                            let _admission = io_admission;
+                            (work(), lease)
+                        })
+                        .await?;
+                    result?;
+                    lease = returned_lease;
+                    break;
+                }
+                #[cfg(feature = "bench")]
+                {
+                    coalesced = true;
+                }
+                match extent_notified {
+                    Some(extent_notified) => {
+                        tokio::select! {
+                            _ = extent_notified => {}
+                            _ = slot_notified => {}
+                        }
+                    }
+                    None => {
+                        slot_notified.await;
+                    }
+                }
+            }
+            admitted._unwind_guard.extent_pending = false;
+            #[cfg(feature = "bench")]
+            storage.write_profile.direct_tokio_extent_wait_ns.fetch_add(
+                extent_wait_started.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        #[cfg(feature = "bench")]
+        let submit_started = std::time::Instant::now();
+        let published = self.finish_v8_point_put_submission(
+            key,
+            admitted,
+            memtable,
+            #[cfg(feature = "bench")]
+            &mut None,
+        )?;
+        #[cfg(feature = "bench")]
+        {
+            static DIRECT_TOKIO_SUBMIT_EPOCH: std::sync::OnceLock<std::time::Instant> =
+                std::sync::OnceLock::new();
+            let o = std::sync::atomic::Ordering::Relaxed;
+            storage
+                .write_profile
+                .direct_tokio_point_count
+                .fetch_add(1, o);
+            storage
+                .write_profile
+                .direct_tokio_data_submit_ns
+                .fetch_add(submit_started.elapsed().as_nanos() as u64, o);
+            let now_ns = (DIRECT_TOKIO_SUBMIT_EPOCH
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_nanos() as u64)
+                .saturating_add(1);
+            let last_slot = &storage.write_profile.direct_tokio_last_submit_epoch_ns;
+            let mut prev = last_slot.load(o);
+            while now_ns > prev {
+                match last_slot.compare_exchange_weak(prev, now_ns, o, o) {
+                    Ok(_) => {
+                        if prev > 0 {
+                            storage
+                                .write_profile
+                                .direct_tokio_producer_submit_completion_gap_ns
+                                .fetch_add(now_ns - prev, o);
+                        }
+                        break;
+                    }
+                    Err(observed) => prev = observed,
+                }
+            }
+        }
+        Ok(Some((published, lease)))
     }
 
     fn write_v8_parallel_wal_only(
@@ -4818,5 +5117,21 @@ mod v8_native_async_tests {
 
         let clamped = mvcc.next_pitr_recorded_at(std::time::UNIX_EPOCH).unwrap();
         assert_eq!(clamped, later);
+    }
+
+    #[test]
+    fn parse_v8_native_direct_tokio_point_accepts_default_booleans_and_rejects_invalid() {
+        use super::resolve_v8_native_direct_tokio_point;
+        assert!(!resolve_v8_native_direct_tokio_point(None).unwrap());
+        assert!(!resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new(""))).unwrap());
+        assert!(!resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("0"))).unwrap());
+        assert!(
+            !resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("false"))).unwrap()
+        );
+        assert!(resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("1"))).unwrap());
+        assert!(resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("true"))).unwrap());
+        assert!(resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("TRUE"))).unwrap());
+        assert!(resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("yes"))).is_err());
+        assert!(resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("2"))).is_err());
     }
 }

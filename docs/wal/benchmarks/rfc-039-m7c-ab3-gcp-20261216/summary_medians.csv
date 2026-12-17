@@ -1,0 +1,10 @@
+kind,workload,arm,direct_tokio,tps_bench_s,tps_elapsed_s,cpu_us_per_op,cpu_cores_bench,cpu_cores_elapsed,p99_ms,p999_ms,nvme_bw_bench_mib_s,nvme_bw_elapsed_mib_s,nvme_qd_bench,nvme_avg_write_lat_ms,nvme_writes_per_op,kib_per_write,tps_delta_pct,cpu_delta_pct,p99_delta_pct,p999_delta_pct,qd_delta_pct,wins_of_5
+cell_median,async_c128,armA_blocking_1m,False,129573.0,108985.0,74.76,9.66,8.2,2.042,3.885,1077.6,906.4,4.81,0.057,0.642,13.32,,,,,,
+cell_median,async_c128,armB_tokio_1m,True,122911.4,106466.6,36.94,4.55,3.95,1.803,2.438,793.1,688.0,3.94,0.062,0.524,12.75,,,,,,
+cell_median,async_c128,armC_tokio_1m_la,True,125899.7,108671.3,36.45,4.68,4.03,1.738,2.201,1068.5,919.2,3.85,0.063,0.47,18.07,,,,,,
+cell_median,async_c128,armD_tokio_2m_la,True,128917.5,111258.2,36.63,4.72,4.08,1.809,2.227,1070.7,923.3,3.54,0.06,0.453,18.73,,,,,,
+cell_median,async_c128,armE_tokio_4m_la,True,125557.5,108848.0,36.33,4.67,4.01,1.894,2.322,1038.2,900.0,3.59,0.063,0.441,19.27,,,,,,
+paired_delta_armB_tokio_1m_vs_A,async_c128,armB_tokio_1m_vs_A,,,,,,,,,,,,,,,-2.32,-50.64,-16.07,-27.09,-19.37,1
+paired_delta_armC_tokio_1m_la_vs_A,async_c128,armC_tokio_1m_la_vs_A,,,,,,,,,,,,,,,0.37,-51.31,-14.71,-17.26,-22.58,3
+paired_delta_armD_tokio_2m_la_vs_A,async_c128,armD_tokio_2m_la_vs_A,,,,,,,,,,,,,,,-0.16,-50.8,-13.19,-37.0,-25.37,2
+paired_delta_armE_tokio_4m_la_vs_A,async_c128,armE_tokio_4m_la_vs_A,,,,,,,,,,,,,,,-0.88,-51.47,-6.6,-6.03,-25.42,2

@@ -1,0 +1,16 @@
+kind,workload,arm,direct_tokio,tps_bench_s,tps_elapsed_s,cpu_us_per_op,cpu_cores_bench,cpu_cores_elapsed,p99_ms,p999_ms,nvme_bw_bench_mib_s,nvme_bw_elapsed_mib_s,nvme_qd_bench,nvme_avg_write_lat_ms,nvme_writes_per_op,kib_per_write,tps_delta_pct,cpu_delta_pct,p99_delta_pct,p999_delta_pct,qd_delta_pct,wins_of_5
+cell_median,async_c16,armA_mutex_blocking,False,54391.4,50811.4,53.55,2.95,2.76,0.777,1.81,498.2,465.3,1.32,0.031,0.795,11.76,,,,,,
+cell_median,async_c16,armB_mutex_tokio,True,57861.2,53710.4,33.22,1.92,1.78,0.756,1.148,525.3,488.6,1.4,0.028,0.848,11.0,,,,,,
+paired_delta_B_vs_A,async_c16,B_vs_A,,,,,,,,,,,,,,,6.5,-37.38,-1.38,-37.56,5.58,5
+cell_median,async_c32,armA_mutex_blocking,False,85123.2,76466.1,65.03,5.56,4.92,0.866,1.697,743.3,668.4,1.84,0.031,0.703,12.73,,,,,,
+cell_median,async_c32,armB_mutex_tokio,True,88363.9,79143.5,33.38,2.97,2.67,0.881,1.405,776.2,690.2,2.06,0.035,0.666,13.41,,,,,,
+paired_delta_B_vs_A,async_c32,B_vs_A,,,,,,,,,,,,,,,4.31,-48.34,0.37,-33.97,12.47,5
+cell_median,async_c64,armA_mutex_blocking,False,114505.0,99714.2,72.43,8.31,7.19,1.145,1.534,971.4,845.5,2.85,0.04,0.626,13.96,,,,,,
+cell_median,async_c64,armB_mutex_tokio,True,115945.9,100281.4,37.01,4.3,3.74,1.107,1.508,981.8,849.0,3.17,0.046,0.602,14.41,,,,,,
+paired_delta_B_vs_A,async_c64,B_vs_A,,,,,,,,,,,,,,,0.98,-48.91,-3.97,-10.92,11.18,4
+cell_median,async_c128,armA_mutex_blocking,False,133179.9,109073.9,74.98,10.05,8.26,2.004,3.257,1105.9,907.0,4.59,0.054,0.638,13.34,,,,,,
+cell_median,async_c128,armB_mutex_tokio,True,127207.5,108098.1,39.05,4.97,4.18,1.745,2.156,1053.5,893.9,4.66,0.062,0.587,14.44,,,,,,
+paired_delta_B_vs_A,async_c128,B_vs_A,,,,,,,,,,,,,,,-4.35,-47.89,-12.92,-25.52,0.94,1
+cell_median,point32,armA_mutex_blocking,False,75468.3,68854.5,60.19,4.53,4.12,1.0,1.42,667.4,610.7,1.81,0.032,0.752,12.02,,,,,,
+cell_median,point32,armB_mutex_tokio,True,75107.4,69033.4,60.4,4.54,4.19,0.985,1.375,664.4,608.7,1.82,0.032,0.753,12.04,,,,,,
+paired_delta_B_vs_A,point32,B_vs_A,,,,,,,,,,,,,,,-0.76,0.07,-0.11,0.26,-1.1,2

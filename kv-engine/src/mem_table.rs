@@ -213,6 +213,17 @@ pub struct WriteProfile {
     pub native_preparation_wait_ns: AtomicU64,
     /// Count of native preparation permit waits recorded.
     pub native_preparation_wait_count: AtomicU64,
+    pub direct_tokio_point_count: AtomicU64,
+    pub direct_tokio_prep_ns: AtomicU64,
+    pub direct_tokio_sequencer_wait_ns: AtomicU64,
+    pub direct_tokio_sequencer_hold_ns: AtomicU64,
+    pub direct_tokio_data_submit_ns: AtomicU64,
+    pub direct_tokio_reclaim_dispatches: AtomicU64,
+    pub direct_tokio_extent_miss_dispatches: AtomicU64,
+    pub direct_tokio_extent_coalesced_waits: AtomicU64,
+    pub direct_tokio_extent_wait_ns: AtomicU64,
+    pub direct_tokio_producer_submit_completion_gap_ns: AtomicU64,
+    pub direct_tokio_last_submit_epoch_ns: AtomicU64,
     pub wal_v8_point_buf_prealloc_hit_count: AtomicU64,
     pub wal_v8_point_buf_prealloc_permit_exhausted_count: AtomicU64,
     pub wal_v8_point_buf_prealloc_ineligible_count: AtomicU64,
@@ -1786,6 +1797,18 @@ impl WriteProfile {
         self.batch_build_ns.store(0, o);
         self.native_preparation_wait_ns.store(0, o);
         self.native_preparation_wait_count.store(0, o);
+        self.direct_tokio_point_count.store(0, o);
+        self.direct_tokio_prep_ns.store(0, o);
+        self.direct_tokio_sequencer_wait_ns.store(0, o);
+        self.direct_tokio_sequencer_hold_ns.store(0, o);
+        self.direct_tokio_data_submit_ns.store(0, o);
+        self.direct_tokio_reclaim_dispatches.store(0, o);
+        self.direct_tokio_extent_miss_dispatches.store(0, o);
+        self.direct_tokio_extent_coalesced_waits.store(0, o);
+        self.direct_tokio_extent_wait_ns.store(0, o);
+        self.direct_tokio_producer_submit_completion_gap_ns
+            .store(0, o);
+        self.direct_tokio_last_submit_epoch_ns.store(0, o);
         self.wal_v8_point_buf_prealloc_hit_count.store(0, o);
         self.wal_v8_point_buf_prealloc_permit_exhausted_count
             .store(0, o);
@@ -1990,6 +2013,18 @@ impl WriteProfile {
             batch_build_ns: self.batch_build_ns.load(o),
             native_preparation_wait_ns: self.native_preparation_wait_ns.load(o),
             native_preparation_wait_count: self.native_preparation_wait_count.load(o),
+            direct_tokio_point_count: self.direct_tokio_point_count.load(o),
+            direct_tokio_prep_ns: self.direct_tokio_prep_ns.load(o),
+            direct_tokio_sequencer_wait_ns: self.direct_tokio_sequencer_wait_ns.load(o),
+            direct_tokio_sequencer_hold_ns: self.direct_tokio_sequencer_hold_ns.load(o),
+            direct_tokio_data_submit_ns: self.direct_tokio_data_submit_ns.load(o),
+            direct_tokio_reclaim_dispatches: self.direct_tokio_reclaim_dispatches.load(o),
+            direct_tokio_extent_miss_dispatches: self.direct_tokio_extent_miss_dispatches.load(o),
+            direct_tokio_extent_coalesced_waits: self.direct_tokio_extent_coalesced_waits.load(o),
+            direct_tokio_extent_wait_ns: self.direct_tokio_extent_wait_ns.load(o),
+            direct_tokio_producer_submit_completion_gap_ns: self
+                .direct_tokio_producer_submit_completion_gap_ns
+                .load(o),
             wal_v8_point_buf_prealloc_hit_count: self.wal_v8_point_buf_prealloc_hit_count.load(o),
             wal_v8_point_buf_prealloc_permit_exhausted_count: self
                 .wal_v8_point_buf_prealloc_permit_exhausted_count
@@ -3689,6 +3724,16 @@ pub struct WriteProfileSnapshot {
     pub batch_build_ns: u64,
     pub native_preparation_wait_ns: u64,
     pub native_preparation_wait_count: u64,
+    pub direct_tokio_point_count: u64,
+    pub direct_tokio_prep_ns: u64,
+    pub direct_tokio_sequencer_wait_ns: u64,
+    pub direct_tokio_sequencer_hold_ns: u64,
+    pub direct_tokio_data_submit_ns: u64,
+    pub direct_tokio_reclaim_dispatches: u64,
+    pub direct_tokio_extent_miss_dispatches: u64,
+    pub direct_tokio_extent_coalesced_waits: u64,
+    pub direct_tokio_extent_wait_ns: u64,
+    pub direct_tokio_producer_submit_completion_gap_ns: u64,
     pub wal_v8_point_buf_prealloc_hit_count: u64,
     pub wal_v8_point_buf_prealloc_permit_exhausted_count: u64,
     pub wal_v8_point_buf_prealloc_ineligible_count: u64,
@@ -3833,6 +3878,36 @@ impl WriteProfileSnapshot {
             native_preparation_wait_count: self
                 .native_preparation_wait_count
                 .saturating_sub(before.native_preparation_wait_count),
+            direct_tokio_point_count: self
+                .direct_tokio_point_count
+                .saturating_sub(before.direct_tokio_point_count),
+            direct_tokio_prep_ns: self
+                .direct_tokio_prep_ns
+                .saturating_sub(before.direct_tokio_prep_ns),
+            direct_tokio_sequencer_wait_ns: self
+                .direct_tokio_sequencer_wait_ns
+                .saturating_sub(before.direct_tokio_sequencer_wait_ns),
+            direct_tokio_sequencer_hold_ns: self
+                .direct_tokio_sequencer_hold_ns
+                .saturating_sub(before.direct_tokio_sequencer_hold_ns),
+            direct_tokio_data_submit_ns: self
+                .direct_tokio_data_submit_ns
+                .saturating_sub(before.direct_tokio_data_submit_ns),
+            direct_tokio_reclaim_dispatches: self
+                .direct_tokio_reclaim_dispatches
+                .saturating_sub(before.direct_tokio_reclaim_dispatches),
+            direct_tokio_extent_miss_dispatches: self
+                .direct_tokio_extent_miss_dispatches
+                .saturating_sub(before.direct_tokio_extent_miss_dispatches),
+            direct_tokio_extent_coalesced_waits: self
+                .direct_tokio_extent_coalesced_waits
+                .saturating_sub(before.direct_tokio_extent_coalesced_waits),
+            direct_tokio_extent_wait_ns: self
+                .direct_tokio_extent_wait_ns
+                .saturating_sub(before.direct_tokio_extent_wait_ns),
+            direct_tokio_producer_submit_completion_gap_ns: self
+                .direct_tokio_producer_submit_completion_gap_ns
+                .saturating_sub(before.direct_tokio_producer_submit_completion_gap_ns),
             wal_v8_point_buf_prealloc_hit_count: self
                 .wal_v8_point_buf_prealloc_hit_count
                 .saturating_sub(before.wal_v8_point_buf_prealloc_hit_count),
@@ -5973,6 +6048,16 @@ impl MemTable {
         Ok((Some(ticket), Some(frame_job)))
     }
 
+    pub(crate) fn prepare_native_point(
+        &self,
+        scratch: &mut crate::wal::v8::leader::WalV8PointAdmissionScratch<'_>,
+    ) -> Result<Option<crate::wal::v8::leader::PointReclaim>> {
+        self.wal
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("PITR WAL is not configured"))?
+            .prepare_native_point(scratch)
+    }
+
     pub(crate) fn prepare_v8_point_admission_resources(
         &self,
         scratch: &mut crate::wal::v8::leader::WalV8PointAdmissionScratch<'_>,
@@ -6453,7 +6538,6 @@ impl MemTable {
             .and_then(|wal| wal.acquire_v8_async_resource_credit(reserved_bytes))
     }
 
-    #[cfg(test)]
     pub(crate) fn v8_worker_durability_enabled(&self) -> bool {
         self.wal
             .as_ref()
