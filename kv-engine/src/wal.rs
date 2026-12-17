@@ -2697,6 +2697,18 @@ impl Wal {
             });
         }
 
+        if let Some(error) = error.downcast_ref::<v8::leader::WalV8LeaderCapacityError>() {
+            return Some(match error {
+                v8::leader::WalV8LeaderCapacityError::RotationRequired => {
+                    WalV7CapacityFailure::SegmentRotation
+                }
+                v8::leader::WalV8LeaderCapacityError::BatchTooLarge => {
+                    WalV7CapacityFailure::BatchTooLarge
+                }
+                v8::leader::WalV8LeaderCapacityError::GroupExceedsAdmissionWindow => return None,
+            });
+        }
+
         let error = error.downcast_ref::<v7::admission::WalV7ReservationError>()?;
 
         Some(match error {
@@ -3720,7 +3732,14 @@ impl Wal {
             .as_ref()
             .context("v8 WAL has no Parallel writer")?;
         match writer.admit_point_batch_assignments(items) {
-            Ok(outcomes) => Ok(outcomes),
+            Ok(outcomes) => {
+                for outcome in &outcomes {
+                    if let Err(error) = outcome {
+                        self.record_v8_parallel_error(writer, error);
+                    }
+                }
+                Ok(outcomes)
+            }
             Err(error) => {
                 self.record_v8_parallel_error(writer, &error);
                 Err(error)

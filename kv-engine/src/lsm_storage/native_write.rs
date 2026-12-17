@@ -5034,7 +5034,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn v8_native_direct_tokio_point_batch_sequencer_64_tasks_and_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("db");
@@ -5064,7 +5064,16 @@ mod tests {
         for handle in handles {
             handle.await.unwrap();
         }
-        engine.close_async().await.unwrap();
+        let mvcc = engine.inner.mvcc.as_ref().unwrap();
+        assert!(
+            mvcc.v8_direct_tokio_sequencer_max_batch_size() > 1,
+            "multi-thread 64-task run must coalesce > 1 item per sequencer batch, got {}",
+            mvcc.v8_direct_tokio_sequencer_max_batch_size()
+        );
+        tokio::time::timeout(Duration::from_secs(5), engine.close_async())
+            .await
+            .expect("close_async timed out")
+            .unwrap();
         drop(engine);
 
         let reopened =
@@ -5158,7 +5167,10 @@ mod tests {
             .put_async(b"post-cancel-k", b"post-cancel-v")
             .await
             .unwrap();
-        engine.close_async().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), engine.close_async())
+            .await
+            .expect("close_async after pre-drain cancel timed out")
+            .unwrap();
         drop(engine);
 
         let reopened =
@@ -5176,8 +5188,142 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn v8_native_direct_tokio_point_batch_sequencer_partial_rotation_recovers() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v8_native_direct_tokio_point_batch_sequencer_leader_handoff_cancel_unblocks_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            let _batch_seq = crate::mvcc::V8NativeBatchSequencerTestGuard::set(true, 1);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+        let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
+        let memtable = engine.inner.state.load().memtable.clone();
+        let bytes = crate::wal::v8::prepare::PreparedWalV8Batch::<()>::point_put_reserved_bytes(
+            b"handoff-cancel-k".len(),
+            b"handoff-cancel-v".len(),
+        )
+        .unwrap();
+        let credit = memtable
+            .acquire_v8_async_resource_credit(bytes)
+            .unwrap()
+            .await
+            .unwrap();
+        let admission = Arc::new(engine.inner.lifecycle.admit_write().unwrap());
+
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+        mvcc.set_v8_direct_tokio_before_follower_await(gate_rx);
+
+        // Hold `write_lock` while Leader A is active, enqueue Follower B (paused before
+        // `reply_rx.await`) and Follower C. With `max_batch == 1`, A hands `BecomeLeader`
+        // to B upon finishing; aborting B drops `BecomeLeader { leader_guard }` unconsumed,
+        // which must automatically hand off leadership to C without leaving `active = true`.
+        let leader_engine = Arc::clone(&engine);
+        let write_guard = mvcc.write_lock.lock();
+        let leader_a = tokio::spawn(async move {
+            leader_engine
+                .put_async(b"handoff-a-k", b"handoff-a-v")
+                .await
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !mvcc.v8_direct_tokio_sequencer_state().0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "leader A did not become active"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        let b_engine = Arc::clone(&engine);
+        let b_mvcc = Arc::clone(&mvcc);
+        let b_memtable = Arc::clone(&memtable);
+        let follower_b = tokio::spawn(async move {
+            b_mvcc
+                .write_v8_point_direct_tokio(
+                    &b_engine.inner,
+                    &b_memtable,
+                    (b"handoff-cancel-k", b"handoff-cancel-v"),
+                    credit,
+                    &admission,
+                    || {},
+                )
+                .await
+        });
+        let b_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while mvcc.v8_direct_tokio_sequencer_state().1 != 1 {
+            assert!(
+                std::time::Instant::now() < b_deadline,
+                "follower B did not enqueue"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        let c_engine = Arc::clone(&engine);
+        let follower_c =
+            tokio::spawn(async move { c_engine.put_async(b"handoff-c-k", b"handoff-c-v").await });
+        let c_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while mvcc.v8_direct_tokio_sequencer_state().1 != 2 {
+            assert!(
+                std::time::Instant::now() < c_deadline,
+                "follower C did not enqueue"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // Release `write_lock`: A finishes and sends `BecomeLeader` to B (which is paused
+        // on `gate_rx`), then A's drop returns. Abort B before releasing `gate_rx` so
+        // `BecomeLeader { leader_guard }` drops unconsumed inside B's `reply_rx`.
+        drop(write_guard);
+        leader_a.await.unwrap().unwrap();
+        follower_b.abort();
+        assert!(matches!(follower_b.await, Err(e) if e.is_cancelled()));
+        drop(gate_tx);
+
+        tokio::time::timeout(Duration::from_secs(5), follower_c)
+            .await
+            .expect("follower C hung after leader handoff cancellation")
+            .unwrap()
+            .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.put_async(b"handoff-after-k", b"handoff-after-v"),
+        )
+        .await
+        .expect("subsequent write hung after leader handoff cancellation")
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), engine.close_async())
+            .await
+            .expect("close_async timed out after leader handoff cancellation")
+            .unwrap();
+        drop(engine);
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db_path, options(), WalIoMode::Parallel).unwrap();
+        assert_eq!(
+            reopened.get(b"handoff-a-k").unwrap(),
+            Some(Bytes::from_static(b"handoff-a-v"))
+        );
+        assert_eq!(reopened.get(b"handoff-cancel-k").unwrap(), None);
+        assert_eq!(
+            reopened.get(b"handoff-c-k").unwrap(),
+            Some(Bytes::from_static(b"handoff-c-v"))
+        );
+        assert_eq!(
+            reopened.get(b"handoff-after-k").unwrap(),
+            Some(Bytes::from_static(b"handoff-after-v"))
+        );
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v8_native_direct_tokio_point_batch_sequencer_assigned_follower_cancel_poisons_and_closes()
+     {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("db");
         let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
@@ -5188,36 +5334,276 @@ mod tests {
         .unwrap() else {
             return;
         };
+        let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
+        let memtable = engine.inner.state.load().memtable.clone();
+        let bytes = crate::wal::v8::prepare::PreparedWalV8Batch::<()>::point_put_reserved_bytes(
+            b"assigned-cancel-k".len(),
+            b"assigned-cancel-v".len(),
+        )
+        .unwrap();
+        let credit = memtable
+            .acquire_v8_async_resource_credit(bytes)
+            .unwrap()
+            .await
+            .unwrap();
+        let admission = Arc::new(engine.inner.lifecycle.admit_write().unwrap());
 
-        // Write enough 16 KiB-ish values across concurrent tasks to cross multiple
-        // memtable/WAL segment rotations under batched sequencing.
-        let mut handles = Vec::with_capacity(16);
-        let value = vec![b'x'; 8192];
-        for task_id in 0..16usize {
-            let e = Arc::clone(&engine);
-            let v = value.clone();
-            handles.push(tokio::spawn(async move {
-                for op in 0..16usize {
-                    let key = format!("rot-{task_id:02}-{op:02}");
-                    e.put_async(key.as_bytes(), &v).await.unwrap();
-                }
-            }));
+        let leader_engine = Arc::clone(&engine);
+        let write_guard = mvcc.write_lock.lock();
+        let leader_a = tokio::spawn(async move {
+            leader_engine
+                .put_async(b"assigned-leader-a-k", b"assigned-leader-a-v")
+                .await
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !mvcc.v8_direct_tokio_sequencer_state().0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "leader A did not become active"
+            );
+            tokio::task::yield_now().await;
         }
-        for handle in handles {
-            handle.await.unwrap();
+
+        let b_engine = Arc::clone(&engine);
+        let leader_b = tokio::spawn(async move {
+            b_engine
+                .put_async(b"assigned-leader-b-k", b"assigned-leader-b-v")
+                .await
+        });
+        let b_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while mvcc.v8_direct_tokio_sequencer_state().1 != 1 {
+            assert!(
+                std::time::Instant::now() < b_deadline,
+                "leader B did not enqueue"
+            );
+            tokio::task::yield_now().await;
         }
-        engine.close_async().await.unwrap();
+
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+        mvcc.set_v8_direct_tokio_before_follower_await(gate_rx);
+
+        let c_engine = Arc::clone(&engine);
+        let c_mvcc = Arc::clone(&mvcc);
+        let c_memtable = Arc::clone(&memtable);
+        let follower = tokio::spawn(async move {
+            c_mvcc
+                .write_v8_point_direct_tokio(
+                    &c_engine.inner,
+                    &c_memtable,
+                    (b"assigned-cancel-k", b"assigned-cancel-v"),
+                    credit,
+                    &admission,
+                    || {},
+                )
+                .await
+        });
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while mvcc.v8_direct_tokio_sequencer_state().1 != 2 {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "follower C did not enqueue"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // Release `write_lock`: Leader A finishes (`batch_len = 1`) and hands leadership
+        // to B; B drains Follower C, assigns `commit_ts` + WAL ticket, and sends
+        // `Admitted(Ok(pre))` while C is paused before `reply_rx.await`.
+        drop(write_guard);
+        leader_a.await.unwrap().unwrap();
+        leader_b.await.unwrap().unwrap();
+
+        // Abort Follower C before it consumes `PreassignedV8PointAdmission`.
+        // Both WAL and MVCC RAII guards must drop cleanly so `close_async` finishes.
+        follower.abort();
+        assert!(matches!(follower.await, Err(e) if e.is_cancelled()));
+        drop(gate_tx);
+
+        let close_res = tokio::time::timeout(Duration::from_secs(5), engine.close_async())
+            .await
+            .expect("close_async hung in stop_commit_admission after assigned follower cancel");
+        assert!(
+            close_res.is_err(),
+            "post-assignment follower cancellation must poison WAL and surface close error, got {close_res:?}"
+        );
         drop(engine);
 
         let reopened =
             KvEngine::open_with_wal_io_mode(&db_path, options(), WalIoMode::Parallel).unwrap();
-        for task_id in 0..16usize {
-            for op in 0..16usize {
-                let key = format!("rot-{task_id:02}-{op:02}");
-                assert_eq!(
-                    reopened.get(key.as_bytes()).unwrap().map(|b| b.len()),
-                    Some(8192)
-                );
+        assert_eq!(
+            reopened.get(b"assigned-leader-a-k").unwrap(),
+            Some(Bytes::from_static(b"assigned-leader-a-v"))
+        );
+        assert_eq!(
+            reopened.get(b"assigned-leader-b-k").unwrap(),
+            Some(Bytes::from_static(b"assigned-leader-b-v"))
+        );
+        assert_eq!(reopened.get(b"assigned-cancel-k").unwrap(), None);
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v8_native_direct_tokio_point_batch_sequencer_recorded_at_failure_retires_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            let _batch_seq = crate::mvcc::V8NativeBatchSequencerTestGuard::set(true, 16);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+        let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
+
+        let write_guard = mvcc.write_lock.lock();
+        let mut handles = Vec::with_capacity(4);
+        let leader_engine = Arc::clone(&engine);
+        handles.push(tokio::spawn(async move {
+            leader_engine.put_async(b"rec-fail-0", b"val").await
+        }));
+        let active_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !mvcc.v8_direct_tokio_sequencer_state().0 {
+            assert!(
+                std::time::Instant::now() < active_deadline,
+                "leader did not become active"
+            );
+            tokio::task::yield_now().await;
+        }
+        // Let the leader finish draining (0 waiters) and park on `write_lock`
+        // before spawning the 3 followers (4 preparation permits total).
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        for idx in 1..4usize {
+            let e = Arc::clone(&engine);
+            handles.push(tokio::spawn(async move {
+                let k = format!("rec-fail-{idx}");
+                e.put_async(k.as_bytes(), b"val").await
+            }));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while mvcc.v8_direct_tokio_sequencer_state().1 != 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "3 waiters did not queue"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // Fail both the initial single-item leader and the next drained batch of 3.
+        mvcc.set_fail_next_pitr_recorded_at(2);
+        drop(write_guard);
+
+        for handle in handles {
+            assert!(handle.await.unwrap().is_err());
+        }
+        assert_eq!(mvcc.v8_direct_tokio_sequencer_max_batch_size(), 3);
+        assert_eq!(
+            mvcc.in_flight_count_for_test(),
+            0,
+            "recorded_at failure in batch sequencer must retire each commit_ts exactly once"
+        );
+
+        engine.put_async(b"rec-ok-k", b"rec-ok-v").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), engine.close_async())
+            .await
+            .expect("close_async timed out")
+            .unwrap();
+        drop(engine);
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db_path, options(), WalIoMode::Parallel).unwrap();
+        assert_eq!(
+            reopened.get(b"rec-ok-k").unwrap(),
+            Some(Bytes::from_static(b"rec-ok-v"))
+        );
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v8_native_direct_tokio_point_batch_sequencer_partial_rotation_recovers() {
+        let v8_rot_err =
+            anyhow::Error::new(crate::wal::v8::leader::WalV8LeaderCapacityError::RotationRequired);
+        assert!(crate::wal::Wal::is_v7_capacity_retry_error(&v8_rot_err));
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            let _batch_seq = crate::mvcc::V8NativeBatchSequencerTestGuard::set(true, 16);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+        engine.put_async(b"seed", b"seed-val").await.unwrap();
+        let initial_memtable = engine.inner.state.load().memtable.id();
+
+        let mut writers = Vec::new();
+        for t in 0..8usize {
+            let e = Arc::clone(&engine);
+            writers.push(tokio::spawn(async move {
+                for i in 0..25usize {
+                    let k = format!("m7b6-rot-{t}-{i}");
+                    let v = format!("rot-val-{t}-{i}");
+                    put_async_through_transient_pitr_barrier(&e, k.as_bytes(), v.as_bytes())
+                        .await
+                        .unwrap();
+                }
+            }));
+        }
+
+        let rot_engine = Arc::clone(&engine);
+        let rotation = tokio::task::spawn_blocking(move || {
+            for _ in 0..3 {
+                let id = rot_engine
+                    .pitr_manifest_state
+                    .lock()
+                    .active_segment_id
+                    .unwrap();
+                rot_engine.run_pitr_maintenance(id)?;
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            rotation.await.unwrap().unwrap();
+            for w in writers {
+                w.await.unwrap();
+            }
+        })
+        .await
+        .expect("batched rotation test timed out");
+
+        assert_ne!(
+            engine.inner.state.load().memtable.id(),
+            initial_memtable,
+            "rotation must advance active memtable"
+        );
+        let mvcc = engine.inner.mvcc.as_ref().unwrap();
+        assert!(
+            mvcc.v8_direct_tokio_sequencer_max_batch_size() > 1,
+            "expected batched sequencing during concurrent rotation"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), engine.close_async())
+            .await
+            .expect("close_async timed out")
+            .unwrap();
+        drop(engine);
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db_path, options(), WalIoMode::Parallel).unwrap();
+        assert_eq!(
+            reopened.get(b"seed").unwrap(),
+            Some(Bytes::from_static(b"seed-val"))
+        );
+        for t in 0..8usize {
+            for i in 0..25usize {
+                let k = format!("m7b6-rot-{t}-{i}");
+                let v = format!("rot-val-{t}-{i}");
+                assert_eq!(reopened.get(k.as_bytes()).unwrap(), Some(Bytes::from(v)));
             }
         }
         reopened.close_async().await.unwrap();

@@ -217,6 +217,12 @@ pub struct WriteProfile {
     pub direct_tokio_prep_ns: AtomicU64,
     pub direct_tokio_sequencer_wait_ns: AtomicU64,
     pub direct_tokio_sequencer_hold_ns: AtomicU64,
+    pub direct_tokio_sequencer_batch_count: AtomicU64,
+    pub direct_tokio_sequencer_batch_items_total: AtomicU64,
+    pub direct_tokio_sequencer_batch_size_max: AtomicU64,
+    pub direct_tokio_sequencer_singleton_batch_count: AtomicU64,
+    pub direct_tokio_sequencer_queue_wait_ns: AtomicU64,
+    pub direct_tokio_sequencer_leader_handoff_count: AtomicU64,
     pub direct_tokio_data_submit_ns: AtomicU64,
     pub direct_tokio_reclaim_dispatches: AtomicU64,
     pub direct_tokio_extent_miss_dispatches: AtomicU64,
@@ -1801,6 +1807,13 @@ impl WriteProfile {
         self.direct_tokio_prep_ns.store(0, o);
         self.direct_tokio_sequencer_wait_ns.store(0, o);
         self.direct_tokio_sequencer_hold_ns.store(0, o);
+        self.direct_tokio_sequencer_batch_count.store(0, o);
+        self.direct_tokio_sequencer_batch_items_total.store(0, o);
+        self.direct_tokio_sequencer_batch_size_max.store(0, o);
+        self.direct_tokio_sequencer_singleton_batch_count
+            .store(0, o);
+        self.direct_tokio_sequencer_queue_wait_ns.store(0, o);
+        self.direct_tokio_sequencer_leader_handoff_count.store(0, o);
         self.direct_tokio_data_submit_ns.store(0, o);
         self.direct_tokio_reclaim_dispatches.store(0, o);
         self.direct_tokio_extent_miss_dispatches.store(0, o);
@@ -2017,6 +2030,20 @@ impl WriteProfile {
             direct_tokio_prep_ns: self.direct_tokio_prep_ns.load(o),
             direct_tokio_sequencer_wait_ns: self.direct_tokio_sequencer_wait_ns.load(o),
             direct_tokio_sequencer_hold_ns: self.direct_tokio_sequencer_hold_ns.load(o),
+            direct_tokio_sequencer_batch_count: self.direct_tokio_sequencer_batch_count.load(o),
+            direct_tokio_sequencer_batch_items_total: self
+                .direct_tokio_sequencer_batch_items_total
+                .load(o),
+            direct_tokio_sequencer_batch_size_max: self
+                .direct_tokio_sequencer_batch_size_max
+                .load(o),
+            direct_tokio_sequencer_singleton_batch_count: self
+                .direct_tokio_sequencer_singleton_batch_count
+                .load(o),
+            direct_tokio_sequencer_queue_wait_ns: self.direct_tokio_sequencer_queue_wait_ns.load(o),
+            direct_tokio_sequencer_leader_handoff_count: self
+                .direct_tokio_sequencer_leader_handoff_count
+                .load(o),
             direct_tokio_data_submit_ns: self.direct_tokio_data_submit_ns.load(o),
             direct_tokio_reclaim_dispatches: self.direct_tokio_reclaim_dispatches.load(o),
             direct_tokio_extent_miss_dispatches: self.direct_tokio_extent_miss_dispatches.load(o),
@@ -3728,6 +3755,12 @@ pub struct WriteProfileSnapshot {
     pub direct_tokio_prep_ns: u64,
     pub direct_tokio_sequencer_wait_ns: u64,
     pub direct_tokio_sequencer_hold_ns: u64,
+    pub direct_tokio_sequencer_batch_count: u64,
+    pub direct_tokio_sequencer_batch_items_total: u64,
+    pub direct_tokio_sequencer_batch_size_max: u64,
+    pub direct_tokio_sequencer_singleton_batch_count: u64,
+    pub direct_tokio_sequencer_queue_wait_ns: u64,
+    pub direct_tokio_sequencer_leader_handoff_count: u64,
     pub direct_tokio_data_submit_ns: u64,
     pub direct_tokio_reclaim_dispatches: u64,
     pub direct_tokio_extent_miss_dispatches: u64,
@@ -3890,6 +3923,22 @@ impl WriteProfileSnapshot {
             direct_tokio_sequencer_hold_ns: self
                 .direct_tokio_sequencer_hold_ns
                 .saturating_sub(before.direct_tokio_sequencer_hold_ns),
+            direct_tokio_sequencer_batch_count: self
+                .direct_tokio_sequencer_batch_count
+                .saturating_sub(before.direct_tokio_sequencer_batch_count),
+            direct_tokio_sequencer_batch_items_total: self
+                .direct_tokio_sequencer_batch_items_total
+                .saturating_sub(before.direct_tokio_sequencer_batch_items_total),
+            direct_tokio_sequencer_batch_size_max: self.direct_tokio_sequencer_batch_size_max,
+            direct_tokio_sequencer_singleton_batch_count: self
+                .direct_tokio_sequencer_singleton_batch_count
+                .saturating_sub(before.direct_tokio_sequencer_singleton_batch_count),
+            direct_tokio_sequencer_queue_wait_ns: self
+                .direct_tokio_sequencer_queue_wait_ns
+                .saturating_sub(before.direct_tokio_sequencer_queue_wait_ns),
+            direct_tokio_sequencer_leader_handoff_count: self
+                .direct_tokio_sequencer_leader_handoff_count
+                .saturating_sub(before.direct_tokio_sequencer_leader_handoff_count),
             direct_tokio_data_submit_ns: self
                 .direct_tokio_data_submit_ns
                 .saturating_sub(before.direct_tokio_data_submit_ns),

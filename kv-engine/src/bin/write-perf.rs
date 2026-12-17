@@ -3855,6 +3855,22 @@ fn wal_pipeline_record(
                     profile.direct_tokio_extent_coalesced_waits,
                     profile.direct_tokio_extent_wait_ns as f64 / (1_000.0 * n),
                 );
+                if profile.direct_tokio_sequencer_batch_count > 0 {
+                    let batches = profile.direct_tokio_sequencer_batch_count as f64;
+                    let batch_size_avg =
+                        profile.direct_tokio_sequencer_batch_items_total as f64 / batches;
+                    let singleton_ratio =
+                        profile.direct_tokio_sequencer_singleton_batch_count as f64 / batches;
+                    eprintln!(
+                        "direct_tokio_batch_sequencer: batches={} batch_size_avg={:.2} batch_size_max={} singleton_ratio={:.3} queue_wait_us={:.2} leader_handoffs={}",
+                        profile.direct_tokio_sequencer_batch_count,
+                        batch_size_avg,
+                        profile.direct_tokio_sequencer_batch_size_max,
+                        singleton_ratio,
+                        profile.direct_tokio_sequencer_queue_wait_ns as f64 / (1_000.0 * n),
+                        profile.direct_tokio_sequencer_leader_handoff_count,
+                    );
+                }
             }
             Some(profile.native_preparation_wait_ns)
         },
