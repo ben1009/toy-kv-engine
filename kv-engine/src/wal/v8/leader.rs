@@ -342,6 +342,8 @@ pub(crate) struct WalV8ParallelWriter {
     after_publish_before_frontier_update_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
     on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    test_data_writev_sqe_count: Arc<AtomicU64>,
     #[cfg(all(feature = "bench", test))]
     worker_sync_fdatasync_fail_once: Arc<AtomicBool>,
     #[cfg(all(feature = "bench", test))]
@@ -1583,11 +1585,17 @@ fn worker_max_inflight_fsyncs_from_value(value: Option<&std::ffi::OsStr>) -> Res
     Ok(parsed)
 }
 
-#[cfg(feature = "bench")]
-const WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV: &str = "TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS";
+const WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV: &str = "TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS";
+const LEGACY_WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV: &str = "TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS";
 
-#[cfg(feature = "bench")]
-fn data_writev_max_iovecs_from_value(value: Option<&std::ffi::OsStr>) -> Result<usize> {
+fn data_writev_max_iovecs_from_values(
+    value: Option<&std::ffi::OsStr>,
+    legacy_value: Option<&std::ffi::OsStr>,
+) -> Result<usize> {
+    anyhow::ensure!(
+        legacy_value.is_none(),
+        "{LEGACY_WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV} has been renamed to {WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV}; update your environment variable"
+    );
     let Some(raw) = value else {
         return Ok(1);
     };
@@ -1606,10 +1614,15 @@ fn data_writev_max_iovecs_from_value(value: Option<&std::ffi::OsStr>) -> Result<
     Ok(parsed)
 }
 
-#[cfg(feature = "bench")]
+#[cfg(test)]
+fn data_writev_max_iovecs_from_value(value: Option<&std::ffi::OsStr>) -> Result<usize> {
+    data_writev_max_iovecs_from_values(value, None)
+}
+
 fn data_writev_max_iovecs_from_environment() -> Result<usize> {
-    data_writev_max_iovecs_from_value(
+    data_writev_max_iovecs_from_values(
         std::env::var_os(WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV).as_deref(),
+        std::env::var_os(LEGACY_WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV).as_deref(),
     )
 }
 
@@ -1965,7 +1978,6 @@ pub(crate) struct WalV8RequestedConfig {
     extent_policy_scan_diagnostics_enabled: bool,
     #[cfg(feature = "bench")]
     data_submit_ready_order: bool,
-    #[cfg(feature = "bench")]
     data_writev_max_iovecs: usize,
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
@@ -2040,7 +2052,6 @@ impl WalV8RequestedConfig {
             extent_policy_scan_diagnostics_enabled: true,
             #[cfg(feature = "bench")]
             data_submit_ready_order: false,
-            #[cfg(feature = "bench")]
             data_writev_max_iovecs: 1,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: false,
@@ -2221,7 +2232,6 @@ impl WalV8RequestedConfig {
             extent_policy_scan_diagnostics_enabled_from_env()?;
         #[cfg(feature = "bench")]
         let data_submit_ready_order = benchmark_submits_any_ready_ticket()?;
-        #[cfg(feature = "bench")]
         let data_writev_max_iovecs = data_writev_max_iovecs_from_environment()?;
         #[cfg(feature = "bench")]
         let point_direct_frame_enabled = point_direct_frame_from_environment()?;
@@ -2272,7 +2282,6 @@ impl WalV8RequestedConfig {
             extent_policy_scan_diagnostics_enabled,
             #[cfg(feature = "bench")]
             data_submit_ready_order,
-            #[cfg(feature = "bench")]
             data_writev_max_iovecs,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled,
@@ -2477,7 +2486,6 @@ pub(crate) struct WalV8EffectiveConfig {
     extent_policy_scan_diagnostics_enabled: bool,
     #[cfg(feature = "bench")]
     data_submit_ready_order: bool,
-    #[cfg(feature = "bench")]
     data_writev_max_iovecs: usize,
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
@@ -2686,7 +2694,6 @@ impl WalV8EffectiveConfig {
                 .extent_policy_scan_diagnostics_enabled,
             #[cfg(feature = "bench")]
             data_submit_ready_order: requested.data_submit_ready_order,
-            #[cfg(feature = "bench")]
             data_writev_max_iovecs: requested.data_writev_max_iovecs,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: requested.point_direct_frame_enabled,
@@ -13134,11 +13141,12 @@ struct WalV8WorkerDurabilityHandler {
     #[cfg(test)]
     on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
+    test_data_writev_sqe_count: Arc<AtomicU64>,
+    #[cfg(test)]
     data_completion_deferred_count: usize,
     #[cfg(test)]
     shadow_local: Option<super::worker_durability::WorkerLocalDurabilityState>,
     dsync_mode: bool,
-    #[cfg(feature = "bench")]
     data_writev_max_iovecs: usize,
     #[cfg(feature = "bench")]
     durability_counters: Arc<WorkerDurabilityCounters>,
@@ -13206,11 +13214,12 @@ impl WalV8WorkerDurabilityHandler {
             #[cfg(test)]
             on_data_completion_deferred_hook: config.on_data_completion_deferred_hook,
             #[cfg(test)]
+            test_data_writev_sqe_count: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
             data_completion_deferred_count: 0,
             #[cfg(test)]
             shadow_local,
             dsync_mode: false,
-            #[cfg(feature = "bench")]
             data_writev_max_iovecs: 1,
             #[cfg(feature = "bench")]
             durability_counters: Arc::new(WorkerDurabilityCounters::default()),
@@ -13246,6 +13255,12 @@ impl WalV8WorkerDurabilityHandler {
     #[cfg(test)]
     fn with_before_off_lock_resource_retire_hook(mut self, hook: Arc<WalV8DriverTestHook>) -> Self {
         self.before_off_lock_resource_retire_hook = hook;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_test_data_writev_sqe_count(mut self, count: Arc<AtomicU64>) -> Self {
+        self.test_data_writev_sqe_count = count;
         self
     }
 
@@ -14093,9 +14108,16 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         }
     }
 
-    #[cfg(feature = "bench")]
     fn data_writev_max_iovecs(&self) -> usize {
         self.data_writev_max_iovecs
+    }
+
+    #[cfg(test)]
+    fn record_test_data_writev_sqe(&mut self, buffers: usize) {
+        if buffers > 1 {
+            self.test_data_writev_sqe_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     #[cfg(feature = "bench")]
@@ -15815,17 +15837,17 @@ impl WalV8LeaderWriter {
                     == WalV8WorkerDurabilityStateMode::Coordinator,
                 "worker_local durability state requires worker durability"
             );
+            ensure!(
+                requested.data_writev_max_iovecs == 1,
+                "{WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV}={} requires worker durability",
+                requested.data_writev_max_iovecs
+            );
             #[cfg(feature = "bench")]
             {
                 ensure!(
                     requested.worker_fsync_mode == WalV8WorkerFsyncMode::IoUring,
                     "TOYKV_BENCH_V8_WORKER_FSYNC_MODE={} requires worker durability",
                     requested.worker_fsync_mode.as_str()
-                );
-                ensure!(
-                    requested.data_writev_max_iovecs == 1,
-                    "TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS={} requires worker durability",
-                    requested.data_writev_max_iovecs
                 );
             }
         }
@@ -16012,6 +16034,8 @@ impl WalV8LeaderWriter {
             Arc::new(Mutex::new(None));
         #[cfg(test)]
         let on_data_completion_deferred_hook: Arc<WalV8DriverTestHook> = Arc::new(Mutex::new(None));
+        #[cfg(test)]
+        let test_data_writev_sqe_count = Arc::new(AtomicU64::new(0));
         #[cfg(all(feature = "bench", test))]
         let worker_sync_fdatasync_fail_once = Arc::new(AtomicBool::new(false));
         #[cfg(all(feature = "bench", test))]
@@ -16058,7 +16082,6 @@ impl WalV8LeaderWriter {
                 #[cfg(feature = "bench")]
                 let worker_dsync_mode =
                     requested.worker_fsync_mode == WalV8WorkerFsyncMode::RwfDsync;
-                #[cfg(feature = "bench")]
                 let worker_data_writev_max_iovecs = effective_config.data_writev_max_iovecs;
                 #[cfg(feature = "bench")]
                 let sync_fdatasync_file =
@@ -16084,6 +16107,8 @@ impl WalV8LeaderWriter {
                     Arc::clone(&before_off_lock_resource_retire_hook);
                 #[cfg(test)]
                 let on_deferred_hook_for_handler = Arc::clone(&on_data_completion_deferred_hook);
+                #[cfg(test)]
+                let test_writev_sqe_count_for_handler = Arc::clone(&test_data_writev_sqe_count);
                 #[cfg(all(feature = "bench", test))]
                 let sync_fdatasync_fail_once_for_handler =
                     Arc::clone(&worker_sync_fdatasync_fail_once);
@@ -16118,9 +16143,11 @@ impl WalV8LeaderWriter {
                                 on_data_completion_deferred_hook: on_deferred_hook_for_handler,
                             });
                         #[cfg(test)]
-                        let handler = handler.with_before_off_lock_resource_retire_hook(
-                            before_off_lock_retire_hook_for_handler,
-                        );
+                        let handler = handler
+                            .with_before_off_lock_resource_retire_hook(
+                                before_off_lock_retire_hook_for_handler,
+                            )
+                            .with_test_data_writev_sqe_count(test_writev_sqe_count_for_handler);
                         #[cfg(feature = "bench")]
                         let handler = handler
                             .with_durability_window(worker_durability_window)
@@ -16135,10 +16162,7 @@ impl WalV8LeaderWriter {
                             .with_sync_fdatasync_calls(sync_fdatasync_calls_for_handler);
                         let mut handler = Box::new(handler);
                         handler.set_worker_durability_state_mode(worker_durability_state_mode);
-                        #[cfg(feature = "bench")]
-                        {
-                            handler.data_writev_max_iovecs = worker_data_writev_max_iovecs.max(1);
-                        }
+                        handler.data_writev_max_iovecs = worker_data_writev_max_iovecs.max(1);
                         handler
                     },
                 ))
@@ -16190,6 +16214,8 @@ impl WalV8LeaderWriter {
             after_publish_before_frontier_update_hook,
             #[cfg(test)]
             on_data_completion_deferred_hook,
+            #[cfg(test)]
+            test_data_writev_sqe_count,
             #[cfg(all(feature = "bench", test))]
             worker_sync_fdatasync_fail_once,
             #[cfg(all(feature = "bench", test))]
@@ -16950,6 +16976,11 @@ impl WalV8ParallelWriter {
     #[cfg(test)]
     pub(crate) fn adaptive_parallel_generation_for_test(&self) -> Option<u64> {
         self.io.data_backend.adaptive_parallel_generation_for_test()
+    }
+
+    #[cfg(test)]
+    fn test_data_writev_sqe_count(&self) -> u64 {
+        self.test_data_writev_sqe_count.load(Ordering::Relaxed)
     }
 
     #[cfg(feature = "bench")]
@@ -44245,7 +44276,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "bench")]
     #[test]
     fn rfc038_m2d_data_writev_max_iovecs_parser_validates_bounds() -> Result<()> {
         use std::ffi::OsStr;
@@ -44269,6 +44299,18 @@ mod tests {
         assert!(super::data_writev_max_iovecs_from_value(Some(OsStr::new("bad"))).is_err());
         let non_utf8 = OsStr::from_bytes(&[0xff, 0xfe]);
         assert!(super::data_writev_max_iovecs_from_value(Some(non_utf8)).is_err());
+        let legacy_err =
+            super::data_writev_max_iovecs_from_values(None, Some(OsStr::new("8"))).unwrap_err();
+        assert!(
+            legacy_err
+                .to_string()
+                .contains("TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS has been renamed to TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS"),
+            "unexpected legacy error: {legacy_err:#}"
+        );
+        assert!(
+            super::data_writev_max_iovecs_from_values(Some(OsStr::new("8")), Some(OsStr::new("1")))
+                .is_err()
+        );
         Ok(())
     }
 
@@ -44397,7 +44439,87 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "bench")]
+    #[test]
+    fn rfc039_v8_native_async_data_writev_e2e_write_and_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rfc039_native_async_writev_e2e.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let mut requested = WalV8RequestedConfig::candidate();
+        requested.worker_durability_enabled = true;
+        requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
+        requested.worker_coalesce_mode = WalV8WorkerCoalesceMode::Short;
+        requested.data_writev_max_iovecs = 8;
+
+        let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
+            Ok(owner) => Arc::new(owner),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping rfc039 native async writev e2e test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        const TOTAL: usize = 8;
+        let batches: Vec<_> = (1..=TOTAL as u64).map(batch).collect();
+        let mut jobs = Vec::with_capacity(TOTAL);
+        let mut tickets = Vec::with_capacity(TOTAL);
+        for (idx, b) in batches.iter().enumerate() {
+            let seq = (idx + 1) as u64;
+            let p = owner.preflight_batch_with_write_class(
+                b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let j = owner.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p),
+                seq,
+                b.recorded_at,
+            )?;
+            tickets.push(j.assignment().segment_ticket);
+            jobs.push(j);
+        }
+
+        // Finish tickets 1..8 first so they queue behind ticket 0, then finish
+        // ticket 0 to deterministically drain a multi-frame WriteGroup and trigger
+        // worker writev coalescing in non-bench builds.
+        for j in jobs.drain(1..) {
+            j.finish()?;
+        }
+        if let Some(head_job) = jobs.pop() {
+            head_job.finish()?;
+        }
+        drop(jobs);
+        drop(batches);
+
+        for ticket in tickets {
+            owner.wait_durable(ticket)?;
+        }
+
+        owner.close_segment_driver()?;
+        assert!(
+            owner.test_data_writev_sqe_count() > 0,
+            "expected at least one coalesced writev SQE in non-bench native async build"
+        );
+        assert_eq!(owner.coordinator.durable_ticket_end(), TOTAL as u64);
+        let durable_frontier = owner.frontier.lock().frontier;
+        drop(owner);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(recovered.active_boundary.ticket_end, TOTAL as u64);
+        assert_eq!(replayed_batches(&path, &recovered)?.len(), TOTAL);
+        Ok(())
+    }
+
     #[test]
     fn rfc038_m2d_data_writev_requires_worker_durability() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -44424,7 +44546,7 @@ mod tests {
         };
         assert!(
             err.to_string()
-                .contains("TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS=4 requires worker durability"),
+                .contains("TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS=4 requires worker durability"),
             "unexpected error: {err:#}"
         );
         Ok(())
