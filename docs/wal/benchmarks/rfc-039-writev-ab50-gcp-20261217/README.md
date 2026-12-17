@@ -2,7 +2,7 @@
 
 ## Verdict & Key Findings
 
-**In 50 unprofiled non-`bench` Release runs on commit `70cf69fb` (5 workloads × 2 arms × 5 counterbalanced reps on `c4-standard-24-lssd` pinned to 16 vCPUs via `taskset -c 0-15` on 4× Local SSD RAID-0, zero VM-only patches), enabling `TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS=8` on `Direct Tokio Mutex` lifted `async_c128` throughput from `125,072.5 -> 158,408.9 ops/s` (`+24.87%` paired, `5/5` wins; `elapsed_s` `106,595.6 -> 132,332.6`, `+20.65%`), well above the `>= 134K TPS` promotion target. All five concurrency tiers (`C1–C128`) showed positive paired throughput (`21/25` wins overall) with zero regression at `point_c1` (`+1.96%`, `4/5` wins, `-1.61%` CPU/put).**
+**In 50 unprofiled non-`bench` Release runs on commit `70cf69fb` (5 workloads × 2 arms × 5 counterbalanced reps on `c4-standard-24-lssd` pinned to 16 vCPUs via `taskset -c 0-15` on 4× Local SSD RAID-0, zero VM-only patches), enabling `TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS=8` on `Direct Tokio Mutex` lifted `async_c128` throughput from `125,072.5 -> 158,408.9 ops/s` (`+24.87%` paired, `5/5` wins; `elapsed_s` `106,595.6 -> 132,332.6`, `+20.65%`), well above the `>= 134K TPS` promotion target. All five concurrency tiers (`C1–C128`) showed positive paired throughput (`21/25` wins overall) with `point_c1` showing `+1.96%` TPS (`4/5` wins) and `-1.61%` CPU/put. However, `async_c128` P99.9 regressed in `4/5` paired reps (`+30.16%`, `+24.47%`, `+24.04%`, `+14.18%`, `-17.79%`; median `2.519 -> 3.135 ms`, `+24.04%`), and this 50-run matrix covered `Direct Tokio Point` only.**
 
 1. **Formal 5-workload comparison (`armB_wv8` vs `armA_wv1`, non-`bench` Release)**:
    - `point_c1`: `5,713.0 -> 5,936.2 ops/s` (`+1.96%` paired, `4/5` wins, `el +2.07%`), `86.44 -> 85.33 µs` CPU/put (`-1.61%`), `0.689 -> 0.721 ms` P99 (`-0.51%` paired), `1.181 -> 1.154 ms` P99.9 (`-2.16%`).
@@ -10,8 +10,9 @@
    - `point_c16`: `58,423.9 -> 59,880.7 ops/s` (`+2.49%` paired, `4/5` wins, `el +0.47%`), `33.37 -> 33.05 µs` CPU/put (`-0.85%`), `85,383 -> 72,401` NVMe writes (`-15.20%`, `KiB/write` `11.10 -> 13.09`, `+17.98%`).
    - `point_c32`: `89,663.8 -> 93,705.1 ops/s` (`+5.29%` paired, `5/5` wins, `el +4.82%`), `33.93 -> 33.70 µs` CPU/put (`-1.12%`), `1.785 -> 1.377 ms` P99.9 (`-30.87%`), `66,068 -> 54,627` NVMe writes (`-17.59%`, `KiB/write` `13.66 -> 16.46`, `+20.92%`).
    - `async_c128`: `125,072.5 -> 158,408.9 ops/s` (`+24.87%` paired, `5/5` wins, `el +20.65%`), `37.00 -> 35.78 µs` CPU/put (`-1.90%`), `1.830 -> 1.623 ms` P99 (`-7.54%`), `2.519 -> 3.135 ms` P99.9 (`+24.04%`), `45,811 -> 31,844` NVMe writes (`-31.66%`), `18.58 -> 26.79 KiB/write` (`+46.80%`), `3.12 -> 1.86` `QD_bn` (`-40.11%`).
-2. **Promotion readiness**:
-   - `TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS=8` delivers clean, reproducible gains across all concurrency tiers in unprofiled non-`bench` Release builds, justifying promoting its default to `8` when `worker_durability_enabled` is `true` (while keeping `1` when `worker_durability_enabled` is `false`), followed by evaluating `P=16/32/64`.
+2. **Tail latency & promotion guardrails**:
+   - `async_c128` P99.9 regressed in `4/5` paired reps (`+30.16%`, `+24.47%`, `+24.04%`, `+14.18%`, `-17.79%`; median `2.519 -> 3.135 ms`, `+24.04%`), while `point_c32` P99.9 improved `-30.87%` (`1.785 -> 1.377 ms`).
+   - Because this 50-run matrix covered `Direct Tokio Point` only, default promotion of `TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS=8` (restricted to `worker_durability_enabled && IoUring` fsync, keeping `RWF_DSYNC` at `1`) requires a minimal guardrail pass across `Blocking Pool`, `Batch16`, `Batch64`, `Mixed`, and a longer `async_c128` run to verify P99.9 behavior before evaluating `P=16/32/64`.
 
 ---
 
