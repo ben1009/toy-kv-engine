@@ -1,0 +1,16 @@
+kind,workload,arm,batch_sequencer,tps_bench_s,tps_elapsed_s,cpu_us_per_op,cpu_cores_bench,cpu_cores_elapsed,p99_ms,p999_ms,nvme_bw_bench_mib_s,nvme_bw_elapsed_mib_s,nvme_qd_bench,nvme_avg_write_lat_ms,nvme_writes_per_op,kib_per_write,tps_delta_pct,tps_elapsed_delta_pct,cpu_delta_pct,p99_delta_pct,p999_delta_pct,qd_delta_pct,wins_of_5
+cell_median,point_c1,armA_direct_mutex,False,5163.5,5123.0,85.36,0.44,0.44,0.892,1.328,83.7,83.0,0.49,0.045,2.123,7.8,,,,,,,
+cell_median,point_c1,armB_batch_seq16,True,5370.7,5326.7,84.95,0.46,0.45,0.895,1.292,87.4,86.7,0.48,0.043,2.123,7.81,,,,,,,
+cell_median,point_c8,armA_direct_mutex,False,30791.4,29407.5,38.19,1.17,1.12,1.121,1.637,308.2,295.4,1.35,0.039,1.118,9.15,,,,,,,
+cell_median,point_c8,armB_batch_seq16,True,31254.5,29966.4,39.26,1.24,1.18,1.055,1.646,315.5,302.5,1.33,0.037,1.15,8.94,,,,,,,
+cell_median,point_c16,armA_direct_mutex,False,52938.3,48801.2,33.08,1.75,1.61,1.093,1.36,489.7,451.4,1.61,0.035,0.859,11.03,,,,,,,
+cell_median,point_c16,armB_batch_seq16,True,54763.1,50998.7,34.54,1.9,1.77,1.0,1.867,508.2,473.3,1.69,0.033,0.921,10.32,,,,,,,
+cell_median,point_c32,armA_direct_mutex,False,86392.5,77922.6,33.69,2.91,2.62,1.045,1.622,758.9,684.5,2.03,0.035,0.67,13.42,,,,,,,
+cell_median,point_c32,armB_batch_seq16,True,79727.6,71275.7,35.99,2.87,2.55,1.191,1.978,700.1,626.8,2.71,0.042,0.813,11.08,,,,,,,
+cell_median,async_c128,armA_direct_mutex,False,125263.6,107932.3,36.88,4.65,4.01,1.866,2.621,1039.8,896.1,3.43,0.059,0.46,18.48,,,,,,,
+cell_median,async_c128,armB_batch_seq16,True,129353.3,111516.3,38.8,5.05,4.33,1.768,2.863,1076.3,929.0,7.53,0.067,0.863,9.88,,,,,,,
+paired_delta_armB_batch_seq16_vs_A,point_c1,armB_batch_seq16_vs_A,,,,,,,,,,,,,,,2.61,2.59,0.67,3.62,-2.62,-3.84,5
+paired_delta_armB_batch_seq16_vs_A,point_c8,armB_batch_seq16_vs_A,,,,,,,,,,,,,,,2.05,0.9,3.32,-5.84,3.23,0.29,4
+paired_delta_armB_batch_seq16_vs_A,point_c16,armB_batch_seq16_vs_A,,,,,,,,,,,,,,,3.23,4.45,4.64,-9.14,41.38,5.03,3
+paired_delta_armB_batch_seq16_vs_A,point_c32,armB_batch_seq16_vs_A,,,,,,,,,,,,,,,-5.99,-6.53,6.83,17.25,24.94,31.26,1
+paired_delta_armB_batch_seq16_vs_A,async_c128,armB_batch_seq16_vs_A,,,,,,,,,,,,,,,2.09,-0.23,5.07,-5.33,9.22,120.62,5
