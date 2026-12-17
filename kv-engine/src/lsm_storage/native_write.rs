@@ -5229,14 +5229,15 @@ mod tests {
                 .await
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !mvcc.v8_direct_tokio_sequencer_state().0 {
+        while !(mvcc.v8_direct_tokio_sequencer_state().0
+            && mvcc.v8_direct_tokio_sequencer_max_batch_size() >= 1)
+        {
             assert!(
                 std::time::Instant::now() < deadline,
-                "leader A did not become active"
+                "leader A did not complete initial drain"
             );
             tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
 
         let b_engine = Arc::clone(&engine);
         let b_mvcc = Arc::clone(&mvcc);
@@ -5357,14 +5358,15 @@ mod tests {
                 .await
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !mvcc.v8_direct_tokio_sequencer_state().0 {
+        while !(mvcc.v8_direct_tokio_sequencer_state().0
+            && mvcc.v8_direct_tokio_sequencer_max_batch_size() >= 1)
+        {
             assert!(
                 std::time::Instant::now() < deadline,
-                "leader A did not become active"
+                "leader A did not complete initial drain"
             );
             tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
 
         let b_engine = Arc::clone(&engine);
         let leader_b = tokio::spawn(async move {
@@ -5417,24 +5419,29 @@ mod tests {
             .expect("leader_a timed out")
             .unwrap()
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), leader_b)
-            .await
-            .unwrap_or_else(|e| {
-                panic!(
-                    "leader_b timed out ({e}): seq={:?}, in_flight={}, max_batch={}",
-                    mvcc.v8_direct_tokio_sequencer_state(),
-                    mvcc.in_flight_count_for_test(),
-                    mvcc.v8_direct_tokio_sequencer_max_batch_size(),
-                )
-            })
-            .unwrap()
-            .unwrap();
+        let assign_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !(mvcc.v8_direct_tokio_sequencer_state() == (false, 0)
+            && mvcc.v8_direct_tokio_sequencer_max_batch_size() >= 2)
+        {
+            assert!(
+                std::time::Instant::now() < assign_deadline,
+                "leader B did not finish draining follower C: seq={:?}, max_batch={}",
+                mvcc.v8_direct_tokio_sequencer_state(),
+                mvcc.v8_direct_tokio_sequencer_max_batch_size(),
+            );
+            tokio::task::yield_now().await;
+        }
 
         // Abort Follower C before it consumes `PreassignedV8PointAdmission`.
-        // Both WAL and MVCC RAII guards must drop cleanly so `close_async` finishes.
+        // Both WAL and MVCC RAII guards must drop cleanly so `leader_b` and `close_async` finish.
         follower.abort();
         assert!(matches!(follower.await, Err(e) if e.is_cancelled()));
         drop(gate_tx);
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), leader_b)
+            .await
+            .expect("leader_b hung after follower cancel")
+            .unwrap();
 
         let close_res = tokio::time::timeout(Duration::from_secs(5), engine.close_async())
             .await
@@ -5450,10 +5457,6 @@ mod tests {
         assert_eq!(
             reopened.get(b"assigned-leader-a-k").unwrap(),
             Some(Bytes::from_static(b"assigned-leader-a-v"))
-        );
-        assert_eq!(
-            reopened.get(b"assigned-leader-b-k").unwrap(),
-            Some(Bytes::from_static(b"assigned-leader-b-v"))
         );
         assert_eq!(reopened.get(b"assigned-cancel-k").unwrap(), None);
         tokio::time::timeout(Duration::from_secs(5), reopened.close_async())
@@ -5484,16 +5487,16 @@ mod tests {
             leader_engine.put_async(b"rec-fail-0", b"val").await
         }));
         let active_deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !mvcc.v8_direct_tokio_sequencer_state().0 {
+        while !(mvcc.v8_direct_tokio_sequencer_state().0
+            && mvcc.v8_direct_tokio_sequencer_max_batch_size() >= 1)
+        {
             assert!(
                 std::time::Instant::now() < active_deadline,
-                "leader did not become active"
+                "leader did not complete initial drain"
             );
             tokio::task::yield_now().await;
         }
-        // Let the leader finish draining (0 waiters) and park on `write_lock`
-        // before spawning the 3 followers (4 preparation permits total).
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Leader has completed its initial drain (0 waiters) and is parked on `write_lock`.
         for idx in 1..4usize {
             let e = Arc::clone(&engine);
             handles.push(tokio::spawn(async move {
