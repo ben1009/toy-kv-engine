@@ -2695,13 +2695,18 @@ impl WalV8EffectiveConfig {
                 .extent_policy_scan_diagnostics_enabled,
             #[cfg(feature = "bench")]
             data_submit_ready_order: requested.data_submit_ready_order,
-            data_writev_max_iovecs: requested.data_writev_max_iovecs.unwrap_or(
-                if requested.worker_durability_enabled {
+            data_writev_max_iovecs: requested.data_writev_max_iovecs.unwrap_or_else(|| {
+                #[cfg(feature = "bench")]
+                let io_uring_worker_fsync =
+                    requested.worker_fsync_mode == WalV8WorkerFsyncMode::IoUring;
+                #[cfg(not(feature = "bench"))]
+                let io_uring_worker_fsync = true;
+                if requested.worker_durability_enabled && io_uring_worker_fsync {
                     DEFAULT_WAL_V8_DATA_WRITEV_MAX_IOVECS
                 } else {
                     1
-                },
-            ),
+                }
+            }),
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: requested.point_direct_frame_enabled,
             worker_coalesce_mode: requested.worker_coalesce_mode,
@@ -44584,6 +44589,33 @@ mod tests {
         let effective_without_worker =
             super::WalV8EffectiveConfig::resolve(&without_worker, &worker_file, false)?;
         assert_eq!(effective_without_worker.data_writev_max_iovecs, 1);
+
+        #[cfg(feature = "bench")]
+        {
+            let mut dsync_default = WalV8RequestedConfig::candidate();
+            dsync_default.worker_durability_enabled = true;
+            dsync_default.worker_fsync_mode = super::WalV8WorkerFsyncMode::RwfDsync;
+            dsync_default.data_writev_max_iovecs = None;
+            let effective_dsync =
+                super::WalV8EffectiveConfig::resolve(&dsync_default, &worker_file, false)?;
+            assert_eq!(effective_dsync.data_writev_max_iovecs, 1);
+
+            let mut dsync_explicit = WalV8RequestedConfig::candidate();
+            dsync_explicit.worker_durability_enabled = true;
+            dsync_explicit.worker_fsync_mode = super::WalV8WorkerFsyncMode::RwfDsync;
+            dsync_explicit.data_writev_max_iovecs = Some(8);
+            let effective_dsync_explicit =
+                super::WalV8EffectiveConfig::resolve(&dsync_explicit, &worker_file, false)?;
+            assert_eq!(effective_dsync_explicit.data_writev_max_iovecs, 8);
+
+            let mut fdatasync_default = WalV8RequestedConfig::candidate();
+            fdatasync_default.worker_durability_enabled = true;
+            fdatasync_default.worker_fsync_mode = super::WalV8WorkerFsyncMode::SyncFdatasync;
+            fdatasync_default.data_writev_max_iovecs = None;
+            let effective_fdatasync =
+                super::WalV8EffectiveConfig::resolve(&fdatasync_default, &worker_file, false)?;
+            assert_eq!(effective_fdatasync.data_writev_max_iovecs, 1);
+        }
         Ok(())
     }
 
