@@ -1342,6 +1342,9 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
         let _ = buffers;
     }
 
+    #[cfg(test)]
+    fn record_test_data_writev_sqe(&mut self, _buffers: usize) {}
+
     #[cfg(feature = "bench")]
     fn on_data_cqe_completed(&mut self, succeeded: bool) {
         let _ = succeeded;
@@ -4493,6 +4496,14 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
             core.stage_sqes_into(available, &mut staged_sqes)
                 .map_err(|error| anyhow!("invalid WAL worker scheduling state: {error:?}"))?;
             for staged in staged_sqes.drain(..) {
+                #[cfg(test)]
+                if let StagedSqe::Data(ref submission) = staged
+                    && submission.iovecs_ptr.is_some()
+                    && submission.iovecs_len > 1
+                    && let Some(handler) = durability_handler.as_deref_mut()
+                {
+                    handler.record_test_data_writev_sqe(submission.iovecs_len as usize);
+                }
                 let (tag, sqe) = build_staged_sqe(staged, async_write_min_bytes, durability_mode)?;
                 // SAFETY: `core` owns the DirectBuf and retains it until its CQE is
                 // consumed. The ring is private to this worker thread and has no
