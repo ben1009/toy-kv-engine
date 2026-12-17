@@ -5998,6 +5998,24 @@ impl WalV8ParallelCoordinator {
         self.inner
             .inflight_tickets
             .store(current_inflight, Ordering::Release);
+        #[cfg(feature = "bench")]
+        {
+            self.inner
+                .max_inflight_tickets_observed
+                .fetch_max(current_inflight, Ordering::Relaxed);
+            if let Some(profile) = self.inner.profile.load().as_ref() {
+                let current_u64 = current_inflight as u64;
+                profile
+                    .wal_v8_inflight_tickets_max
+                    .fetch_max(current_u64, Ordering::Relaxed);
+                profile
+                    .wal_v8_inflight_tickets_event_sampled_occupancy_sum
+                    .fetch_add(current_u64, Ordering::Relaxed);
+                profile
+                    .wal_v8_inflight_tickets_event_sampled_occupancy_samples
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if batch_ticket_count > 0 {
             state.resources.outstanding_batch_tickets += batch_ticket_count;
             self.inner
@@ -6007,6 +6025,15 @@ impl WalV8ParallelCoordinator {
         self.inner
             .admitted_ticket_end
             .store(next_ticket, Ordering::Release);
+        #[cfg(feature = "bench")]
+        if let Some(profile) = self.inner.profile.load().as_ref() {
+            for assignment in &assignments {
+                profile.record_commit_order_ticket_admitted(
+                    assignment.commit_ts,
+                    assignment.segment_ticket,
+                );
+            }
+        }
         signal_change(&self.inner, &mut state);
 
         let mut outcomes = Vec::with_capacity(items.len());
@@ -13257,6 +13284,129 @@ mod tests {
         };
         assert!(reuse_err.to_string().contains("already consumed"));
         guard.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn admit_point_batch_with_credits_partial_rotation_splits_prefix_and_retries_suffix()
+    -> Result<()> {
+        let b0 = batch(1);
+        let prepared0 =
+            PreparedWalV8Batch::preflight(&b0, crate::pitr::LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let data_bytes = u64::try_from(prepared0.frame_buffer_bytes())?;
+        let reserved_bytes =
+            u64::try_from(prepared0.logical_batch_bytes() + prepared0.frame_buffer_bytes())?;
+        // Fit exactly 3 items (plus their 3 frontier frame reservations) in coord1.
+        let max_file_size = DATA_START + 3 * (data_bytes + FRAME_LEN_U64);
+        let coord1 = coordinator_with_limits(8, 128 * 1024, max_file_size)?;
+
+        let probe = AsyncWakeProbe::new(&coord1);
+        let waker = Arc::clone(&probe).into();
+        let mut credits = Vec::with_capacity(6);
+        for _ in 0..6 {
+            let mut fut = coord1.acquire_async_resource_credit(reserved_bytes);
+            let Poll::Ready(Ok(credit)) =
+                Pin::new(&mut fut).poll(&mut task::Context::from_waker(&waker))
+            else {
+                panic!("expected immediate async resource credit");
+            };
+            credits.push(credit);
+        }
+
+        let mut items: Vec<_> = credits
+            .iter_mut()
+            .enumerate()
+            .map(|(idx, credit)| {
+                let commit_ts = u64::try_from(idx + 1).unwrap();
+                let plan = WalV8AdmissionPlan {
+                    commit_ts,
+                    recorded_at: crate::pitr::RecordedAt {
+                        secs: 10,
+                        nanos: u32::try_from(idx).unwrap(),
+                    },
+                    write_class: WalV8WriteClass::Point,
+                    logical_batch_bytes: prepared0.logical_batch_bytes(),
+                    #[cfg(feature = "bench")]
+                    operation_count: 1,
+                    fragment_count: prepared0.fragment_count(),
+                    frame_buffer_bytes: prepared0.frame_buffer_bytes(),
+                };
+                WalV8PointBatchAdmissionItem { plan, credit }
+            })
+            .collect();
+
+        let mut outcomes = coord1.admit_point_batch_with_credits(&mut items, |_, _| Ok(()))?;
+        assert_eq!(outcomes.len(), 6);
+        for (idx, outcome) in outcomes.iter_mut().enumerate().take(3) {
+            let (assignment, guard) = outcome.as_mut().expect("prefix item must admit");
+            assert_eq!(assignment.segment_ticket, u64::try_from(idx)?);
+            assert_eq!(
+                assignment.first_data_offset,
+                DATA_START + u64::try_from(idx)? * data_bytes
+            );
+            guard.disarm_after_durable();
+        }
+        for outcome in outcomes.iter().skip(3) {
+            let err = outcome
+                .as_ref()
+                .err()
+                .expect("suffix item must return RotationRequired");
+            assert_eq!(
+                err.downcast_ref::<WalV8LeaderCapacityError>(),
+                Some(&WalV8LeaderCapacityError::RotationRequired)
+            );
+            assert!(crate::wal::Wal::is_v7_capacity_retry_error(err));
+        }
+        drop(items);
+        assert!(credits[..3].iter().all(|c| c.consumed));
+        assert!(credits[3..].iter().all(|c| !c.consumed));
+        drop(credits);
+        assert_eq!(coord1.reserved_credit_tickets(), 0);
+        assert_eq!(coord1.inner.credit_bytes_in_use(), 3 * reserved_bytes);
+
+        // Retry the 3 suffix items against a rotated coordinator with sufficient capacity.
+        let coord2 = coordinator_with_limits(8, 128 * 1024, MAX_WAL_FILE_SIZE)?;
+        let probe2 = AsyncWakeProbe::new(&coord2);
+        let waker2 = Arc::clone(&probe2).into();
+        let mut retry_credits = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let mut fut = coord2.acquire_async_resource_credit(reserved_bytes);
+            let Poll::Ready(Ok(credit)) =
+                Pin::new(&mut fut).poll(&mut task::Context::from_waker(&waker2))
+            else {
+                panic!("expected immediate async resource credit on rotated coordinator");
+            };
+            retry_credits.push(credit);
+        }
+        let mut retry_items: Vec<_> = retry_credits
+            .iter_mut()
+            .enumerate()
+            .map(|(idx, credit)| {
+                let commit_ts = u64::try_from(idx + 4).unwrap();
+                let plan = WalV8AdmissionPlan {
+                    commit_ts,
+                    recorded_at: crate::pitr::RecordedAt {
+                        secs: 10,
+                        nanos: u32::try_from(idx + 3).unwrap(),
+                    },
+                    write_class: WalV8WriteClass::Point,
+                    logical_batch_bytes: prepared0.logical_batch_bytes(),
+                    #[cfg(feature = "bench")]
+                    operation_count: 1,
+                    fragment_count: prepared0.fragment_count(),
+                    frame_buffer_bytes: prepared0.frame_buffer_bytes(),
+                };
+                WalV8PointBatchAdmissionItem { plan, credit }
+            })
+            .collect();
+        let mut retry_outcomes =
+            coord2.admit_point_batch_with_credits(&mut retry_items, |_, _| Ok(()))?;
+        assert_eq!(retry_outcomes.len(), 3);
+        for (idx, outcome) in retry_outcomes.iter_mut().enumerate() {
+            let (assignment, guard) = outcome.as_mut().expect("rotated suffix item must admit");
+            assert_eq!(assignment.segment_ticket, u64::try_from(idx)?);
+            guard.disarm_after_durable();
+        }
         Ok(())
     }
 

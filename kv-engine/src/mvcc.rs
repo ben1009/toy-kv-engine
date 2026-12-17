@@ -2681,27 +2681,6 @@ impl LsmMvccInner {
             .max_batch_size
             .fetch_max(batch_len, Ordering::SeqCst);
         #[cfg(feature = "bench")]
-        {
-            storage
-                .write_profile
-                .direct_tokio_sequencer_batch_count
-                .fetch_add(1, Ordering::Relaxed);
-            storage
-                .write_profile
-                .direct_tokio_sequencer_batch_items_total
-                .fetch_add(batch_len as u64, Ordering::Relaxed);
-            storage
-                .write_profile
-                .direct_tokio_sequencer_batch_size_max
-                .fetch_max(batch_len as u64, Ordering::Relaxed);
-            if batch_len == 1 {
-                storage
-                    .write_profile
-                    .direct_tokio_sequencer_singleton_batch_count
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        #[cfg(feature = "bench")]
         let seq_wait_started = std::time::Instant::now();
         let (base_ts, recorded_at, outcomes) = {
             let _write_lock_guard = self.write_lock.lock();
@@ -2821,7 +2800,7 @@ impl LsmMvccInner {
             Ok(outcomes) => outcomes,
             Err(err) => {
                 for offset in 0..batch_len {
-                    self.retire_commit_ts(base_ts + u64::try_from(offset)?);
+                    self.record_wal_append_failure(memtable, base_ts + u64::try_from(offset)?);
                 }
                 for mut waiter in drained {
                     let credit = waiter.credit.take();
@@ -2835,6 +2814,31 @@ impl LsmMvccInner {
                 return Err(err);
             }
         };
+
+        #[cfg(feature = "bench")]
+        {
+            let admitted_count = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+            if admitted_count > 0 {
+                storage
+                    .write_profile
+                    .direct_tokio_sequencer_batch_count
+                    .fetch_add(1, Ordering::Relaxed);
+                storage
+                    .write_profile
+                    .direct_tokio_sequencer_batch_items_total
+                    .fetch_add(admitted_count as u64, Ordering::Relaxed);
+                storage
+                    .write_profile
+                    .direct_tokio_sequencer_batch_size_max
+                    .fetch_max(admitted_count as u64, Ordering::Relaxed);
+                if admitted_count == 1 {
+                    storage
+                        .write_profile
+                        .direct_tokio_sequencer_singleton_batch_count
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
 
         let mvcc_arc = storage
             .mvcc
@@ -2869,7 +2873,7 @@ impl LsmMvccInner {
                     }
                 }
                 Err(err) => {
-                    self.retire_commit_ts(commit_ts);
+                    self.record_wal_append_failure(memtable, commit_ts);
                     let credit = waiter.credit.take();
                     let _ = waiter
                         .reply_tx
@@ -2902,7 +2906,7 @@ impl LsmMvccInner {
                 })
             }
             Err(err) => {
-                self.retire_commit_ts(base_ts);
+                self.record_wal_append_failure(memtable, base_ts);
                 Err(err)
             }
         }
