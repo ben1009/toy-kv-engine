@@ -2,7 +2,7 @@
 
 ## Verdict & Key Findings
 
-**In 50 unprofiled non-`bench` Release runs on commit `56fe305c` (5 workloads × 2 arms × 5 counterbalanced reps on `c4-standard-24-lssd` pinned to 16 vCPUs via `taskset -c 0-15` on 4× Local SSD RAID-0, zero VM-only patches), enabling the M7b.6 opt-in batched point sequencer (`TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER=1`, `TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER_MAX=16`) amortized sequencer lock time as designed (`async_c128` `seq_hold_us` `-63%`: `1.57 -> 0.58 µs`; `seq_wait_us`: `4.37 -> 0.04 µs` in the separate `bench` pass), but `oneshot` queue and leader-handoff overhead offset those savings (`point_c32` `-5.99%` TPS / `+6.83%` CPU; `async_c128` `+2.09%` TPS / `+5.07%` CPU, still below the `>= 134K TPS` promotion target). `TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER` therefore remains `false` by default.**
+**In 50 unprofiled non-`bench` Release runs on commit `56fe305c` (5 workloads × 2 arms × 5 counterbalanced reps on `c4-standard-24-lssd` pinned to 16 vCPUs via `taskset -c 0-15` on 4× Local SSD RAID-0, zero VM-only patches), enabling the M7b.6 opt-in batched point sequencer (`TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER=1`, `TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER_MAX=16`) amortized sequencer lock time as designed (`async_c128` `seq_hold_us` `-63%`: `1.57 -> 0.58 µs`; `seq_wait_us`: `4.37 -> 0.04 µs` in the separate `bench` pass), but did not translate into clear end-to-end throughput gains (`point_c32` `-5.99%` TPS / `+6.83%` CPU; `async_c128` `+2.09%` `bench_s` TPS / `-0.23%` `elapsed_s` TPS / `+5.07%` CPU, still below the `>= 134K TPS` promotion target). The overhead/regression stems from two distinct factors whose exact individual contribution shares cannot yet be isolated from this dataset: (1) `oneshot`, leader handoff, and Tokio task scheduling overhead, and (2) shifted DATA submission arrival order and degraded lower-layer I/O merging efficiency (`nvme_writes_completed` `45,438 -> 86,912`, `KiB/write` `18.48 -> 9.88 KiB`, `QD` `3.43 -> 7.53` at `async_c128`; `fallback_out_of_order_count` `14,074 -> 55,398`). `TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER` therefore remains `false` by default.**
 
 1. **Formal 5-workload comparison (`armB_batch_seq16` vs `armA_direct_mutex`, non-`bench` Release)**:
    - `point_c1`: `5,163.5 -> 5,370.7 ops/s` (`+2.61%` paired, `5/5` wins), `85.36 -> 84.95 µs` CPU/put (`+0.67%` paired), `0.892 -> 0.895 ms` P99 (`+3.62%` paired).
@@ -14,7 +14,10 @@
    - Under `point_c32`, `seq_wait_us` dropped `3.08 -> 0.08 µs` and `seq_hold_us` dropped `1.38 -> 0.83 µs`, while `batch_size_avg=1.83` (`singleton_ratio=0.736`) incurred `queue_wait_us=12.68` and `17,993` leader handoffs across `54,711` batches.
    - Under `async_c128`, `seq_wait_us` dropped `4.37 -> 0.04 µs` and `seq_hold_us` dropped `1.57 -> 0.58 µs`, while `batch_size_avg=3.76` (`singleton_ratio=0.581`) incurred `queue_wait_us=35.88` and `11,879` leader handoffs across `26,580` batches.
 3. **Why `TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER` stays opt-in**:
-   - The batched sequencer achieves its structural goal of collapsing serialized Mutex wait/hold time, but per-request `oneshot` reply channels and cross-task leader handoffs add more CPU/put (`+3.32%` to `+6.83%` across `c8–c128`) than the Mutex fast path saves, leaving `point_c32` slower and `async_c128` below `134K TPS`.
+   - The batched sequencer achieves its structural goal of collapsing serialized Mutex wait/hold time, but two factors offset the savings (`+3.32%` to `+6.83%` CPU/put across `c8–c128`, leaving `point_c32` slower and `async_c128` below `134K TPS`):
+     1. **`oneshot`, leader handoff, and Tokio task scheduling overhead** across batched replies.
+     2. **DATA submission arrival-order shift and reduced lower-layer I/O merging efficiency**: under `async_c128`, `nvme_writes_completed` rose `45,438 -> 86,912` (`writes/op` `0.460 -> 0.863`), `KiB/write` shrank `18.48 -> 9.88 KiB`, and `nvme_qd_bench` doubled (`3.43 -> 7.53`) at nearly identical total bytes written (`~830 -> ~833 MiB`). The relative contribution share of (1) vs (2) cannot yet be isolated from this dataset.
+   - Note also that at `~121K TPS` diagnostic throughput, `seq_hold_us = 1.57 µs` represents only `~19%` sequencer lock utilization, so the global sequencer lock may not be the immediate throughput ceiling.
    - Before any future default promotion, V8 also requires async `RotationRequired` wait and bounded retry (tracked in Issue #758).
 
 ---
@@ -87,6 +90,24 @@ Artifacts in this directory:
 | `diag_async_c128_armA_direct_mutex_bench` | 121,345.2 | 40.77 | 2.010 | 4.37 | 1.57 | — | — | — | — |
 | `diag_async_c128_armB_batch_seq16_bench` | 119,509.4 | 41.80 | 2.108 | 0.04 | 0.58 | 3.76 | 0.581 | 35.88 | 11,879 |
 
+### `wal_pipeline` DATA Submission & I/O Coalescing Counters (`diag_point_c32` & `diag_async_c128`)
+
+Both arms run with `v8_data_submit_order=ticket_prefix` and `coalesce_ready_target=8` (`v8_data_group_size_9_16_count=0`, `17_plus=0`).
+
+| Metric | `diag_point_c32` (`armA` / `armB`) | `diag_async_c128` (`armA` / `armB`) |
+| :--- | :---: | :---: |
+| `worker_data_sqes_submitted` | `100,000 / 100,000` | `100,000 / 100,000` |
+| `worker_data_writev_max_iovecs` | `1 / 1` | `1 / 1` |
+| `worker_fsync_sqe_count` (`commit_groups`) | `8,092 / 8,312` | `3,029 / 3,161` |
+| `ordered_single_frame_submit_count` | `84,787 / 52,743` | `77,649 / 19,476` |
+| `fallback_out_of_order_count` | `9,193 / 30,274` | `14,074 / 55,398` |
+| `fallback_pending_nonempty_count` | `6,020 / 16,983` | `8,277 / 25,126` |
+| `v8_data_group_size_1` | `85,105 / 56,821` | `78,309 / 27,928` |
+| `v8_data_group_size_2 / 3_4 / 5_8` | `3,937 / 1,358 / 434` vs `6,656 / 4,327 / 2,417` | `4,687 / 2,093 / 897` vs `6,818 / 5,703 / 5,851` |
+| `worker_eventfd_notifications` | `90,807 / 69,726` | `85,926 / 44,602` |
+| `worker_eventfd_writes` | `14,093 / 16,144` | `4,940 / 6,699` |
+| `nvme_writes_completed` | `67,120 / 82,011` | `45,438 / 86,912` |
+
 ### Verbatim `stderr` Counter Lines
 
 - `diag_point_c1_armA_direct_mutex_bench`:
@@ -119,6 +140,7 @@ Artifacts in this directory:
 
 ## Follow-up / Next Steps
 
-- Keep `TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER` opt-in (`false` by default) from PR #757.
-- Track V8 `RotationRequired` async rotation wait and bounded retry in Issue #758 before any default promotion.
-- Investigate lower-overhead atomic range reservation / non-blocking ordered admission without per-request `oneshot` handoff overhead.
+- Keep `TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER` opt-in (`false` by default) from PR #757, and track V8 `RotationRequired` async rotation wait and bounded retry in Issue #758 before any default promotion.
+- **P0**: Audit DATA request submission order, SQE batching, `writev` coalescing (`worker_data_writev_max_iovecs=1`), Worker wakeup (`worker_eventfd_writes`), and lower-layer I/O merging behavior.
+- **P1**: After the P0 audit, evaluate increasing Native Preparation Permits (`P=16 -> 32, 64`) to test pipeline supply headroom.
+- **P2**: Only if needed after P0/P1, evaluate lower-overhead sequencing without per-request `oneshot` and leader handoff.
