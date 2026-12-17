@@ -1583,10 +1583,8 @@ fn worker_max_inflight_fsyncs_from_value(value: Option<&std::ffi::OsStr>) -> Res
     Ok(parsed)
 }
 
-#[cfg(feature = "bench")]
-const WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV: &str = "TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS";
+const WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV: &str = "TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS";
 
-#[cfg(feature = "bench")]
 fn data_writev_max_iovecs_from_value(value: Option<&std::ffi::OsStr>) -> Result<usize> {
     let Some(raw) = value else {
         return Ok(1);
@@ -1606,7 +1604,6 @@ fn data_writev_max_iovecs_from_value(value: Option<&std::ffi::OsStr>) -> Result<
     Ok(parsed)
 }
 
-#[cfg(feature = "bench")]
 fn data_writev_max_iovecs_from_environment() -> Result<usize> {
     data_writev_max_iovecs_from_value(
         std::env::var_os(WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV).as_deref(),
@@ -1965,7 +1962,6 @@ pub(crate) struct WalV8RequestedConfig {
     extent_policy_scan_diagnostics_enabled: bool,
     #[cfg(feature = "bench")]
     data_submit_ready_order: bool,
-    #[cfg(feature = "bench")]
     data_writev_max_iovecs: usize,
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
@@ -2040,7 +2036,6 @@ impl WalV8RequestedConfig {
             extent_policy_scan_diagnostics_enabled: true,
             #[cfg(feature = "bench")]
             data_submit_ready_order: false,
-            #[cfg(feature = "bench")]
             data_writev_max_iovecs: 1,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: false,
@@ -2221,7 +2216,6 @@ impl WalV8RequestedConfig {
             extent_policy_scan_diagnostics_enabled_from_env()?;
         #[cfg(feature = "bench")]
         let data_submit_ready_order = benchmark_submits_any_ready_ticket()?;
-        #[cfg(feature = "bench")]
         let data_writev_max_iovecs = data_writev_max_iovecs_from_environment()?;
         #[cfg(feature = "bench")]
         let point_direct_frame_enabled = point_direct_frame_from_environment()?;
@@ -2272,7 +2266,6 @@ impl WalV8RequestedConfig {
             extent_policy_scan_diagnostics_enabled,
             #[cfg(feature = "bench")]
             data_submit_ready_order,
-            #[cfg(feature = "bench")]
             data_writev_max_iovecs,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled,
@@ -2477,7 +2470,6 @@ pub(crate) struct WalV8EffectiveConfig {
     extent_policy_scan_diagnostics_enabled: bool,
     #[cfg(feature = "bench")]
     data_submit_ready_order: bool,
-    #[cfg(feature = "bench")]
     data_writev_max_iovecs: usize,
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
@@ -2686,7 +2678,6 @@ impl WalV8EffectiveConfig {
                 .extent_policy_scan_diagnostics_enabled,
             #[cfg(feature = "bench")]
             data_submit_ready_order: requested.data_submit_ready_order,
-            #[cfg(feature = "bench")]
             data_writev_max_iovecs: requested.data_writev_max_iovecs,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: requested.point_direct_frame_enabled,
@@ -13138,7 +13129,6 @@ struct WalV8WorkerDurabilityHandler {
     #[cfg(test)]
     shadow_local: Option<super::worker_durability::WorkerLocalDurabilityState>,
     dsync_mode: bool,
-    #[cfg(feature = "bench")]
     data_writev_max_iovecs: usize,
     #[cfg(feature = "bench")]
     durability_counters: Arc<WorkerDurabilityCounters>,
@@ -13210,7 +13200,6 @@ impl WalV8WorkerDurabilityHandler {
             #[cfg(test)]
             shadow_local,
             dsync_mode: false,
-            #[cfg(feature = "bench")]
             data_writev_max_iovecs: 1,
             #[cfg(feature = "bench")]
             durability_counters: Arc::new(WorkerDurabilityCounters::default()),
@@ -14093,7 +14082,6 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         }
     }
 
-    #[cfg(feature = "bench")]
     fn data_writev_max_iovecs(&self) -> usize {
         self.data_writev_max_iovecs
     }
@@ -15815,17 +15803,17 @@ impl WalV8LeaderWriter {
                     == WalV8WorkerDurabilityStateMode::Coordinator,
                 "worker_local durability state requires worker durability"
             );
+            ensure!(
+                requested.data_writev_max_iovecs == 1,
+                "{WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV}={} requires worker durability",
+                requested.data_writev_max_iovecs
+            );
             #[cfg(feature = "bench")]
             {
                 ensure!(
                     requested.worker_fsync_mode == WalV8WorkerFsyncMode::IoUring,
                     "TOYKV_BENCH_V8_WORKER_FSYNC_MODE={} requires worker durability",
                     requested.worker_fsync_mode.as_str()
-                );
-                ensure!(
-                    requested.data_writev_max_iovecs == 1,
-                    "TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS={} requires worker durability",
-                    requested.data_writev_max_iovecs
                 );
             }
         }
@@ -16058,7 +16046,6 @@ impl WalV8LeaderWriter {
                 #[cfg(feature = "bench")]
                 let worker_dsync_mode =
                     requested.worker_fsync_mode == WalV8WorkerFsyncMode::RwfDsync;
-                #[cfg(feature = "bench")]
                 let worker_data_writev_max_iovecs = effective_config.data_writev_max_iovecs;
                 #[cfg(feature = "bench")]
                 let sync_fdatasync_file =
@@ -16135,10 +16122,7 @@ impl WalV8LeaderWriter {
                             .with_sync_fdatasync_calls(sync_fdatasync_calls_for_handler);
                         let mut handler = Box::new(handler);
                         handler.set_worker_durability_state_mode(worker_durability_state_mode);
-                        #[cfg(feature = "bench")]
-                        {
-                            handler.data_writev_max_iovecs = worker_data_writev_max_iovecs.max(1);
-                        }
+                        handler.data_writev_max_iovecs = worker_data_writev_max_iovecs.max(1);
                         handler
                     },
                 ))
@@ -44245,7 +44229,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "bench")]
     #[test]
     fn rfc038_m2d_data_writev_max_iovecs_parser_validates_bounds() -> Result<()> {
         use std::ffi::OsStr;
@@ -44424,7 +44407,7 @@ mod tests {
         };
         assert!(
             err.to_string()
-                .contains("TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS=4 requires worker durability"),
+                .contains("TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS=4 requires worker durability"),
             "unexpected error: {err:#}"
         );
         Ok(())

@@ -1333,7 +1333,6 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
         WalSqeDurabilityMode::BufferedFsync
     }
 
-    #[cfg(feature = "bench")]
     fn data_writev_max_iovecs(&self) -> usize {
         1
     }
@@ -4320,7 +4319,6 @@ fn run_worker<B: WorkerBuffer>(
     let mut core = WorkerCore::<B>::with_limits(allow_out_of_order_groups, slots.limit());
     if let Some(handler) = durability_handler.as_deref() {
         core.set_max_active_durability_ops(handler.max_active_durability_ops());
-        #[cfg(feature = "bench")]
         core.set_data_writev_max_iovecs(handler.data_writev_max_iovecs());
     }
     let mut group_permits = HashMap::<GroupId, GroupPermit>::new();
