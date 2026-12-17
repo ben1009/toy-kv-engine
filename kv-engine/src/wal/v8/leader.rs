@@ -1587,17 +1587,18 @@ fn worker_max_inflight_fsyncs_from_value(value: Option<&std::ffi::OsStr>) -> Res
 
 const WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV: &str = "TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS";
 const LEGACY_WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV: &str = "TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS";
+const DEFAULT_WAL_V8_DATA_WRITEV_MAX_IOVECS: usize = 8;
 
 fn data_writev_max_iovecs_from_values(
     value: Option<&std::ffi::OsStr>,
     legacy_value: Option<&std::ffi::OsStr>,
-) -> Result<usize> {
+) -> Result<Option<usize>> {
     anyhow::ensure!(
         legacy_value.is_none(),
         "{LEGACY_WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV} has been renamed to {WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV}; update your environment variable"
     );
     let Some(raw) = value else {
-        return Ok(1);
+        return Ok(None);
     };
     let text = raw.to_str().ok_or_else(|| {
         anyhow::anyhow!("{WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV} must be valid UTF-8")
@@ -1611,15 +1612,15 @@ fn data_writev_max_iovecs_from_values(
         (1..=16).contains(&parsed),
         "invalid {WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV}={parsed}; expected integer in 1..=16"
     );
-    Ok(parsed)
+    Ok(Some(parsed))
 }
 
 #[cfg(test)]
-fn data_writev_max_iovecs_from_value(value: Option<&std::ffi::OsStr>) -> Result<usize> {
+fn data_writev_max_iovecs_from_value(value: Option<&std::ffi::OsStr>) -> Result<Option<usize>> {
     data_writev_max_iovecs_from_values(value, None)
 }
 
-fn data_writev_max_iovecs_from_environment() -> Result<usize> {
+fn data_writev_max_iovecs_from_environment() -> Result<Option<usize>> {
     data_writev_max_iovecs_from_values(
         std::env::var_os(WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV).as_deref(),
         std::env::var_os(LEGACY_WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV).as_deref(),
@@ -1978,7 +1979,7 @@ pub(crate) struct WalV8RequestedConfig {
     extent_policy_scan_diagnostics_enabled: bool,
     #[cfg(feature = "bench")]
     data_submit_ready_order: bool,
-    data_writev_max_iovecs: usize,
+    data_writev_max_iovecs: Option<usize>,
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
     worker_coalesce_mode: WalV8WorkerCoalesceMode,
@@ -2052,7 +2053,7 @@ impl WalV8RequestedConfig {
             extent_policy_scan_diagnostics_enabled: true,
             #[cfg(feature = "bench")]
             data_submit_ready_order: false,
-            data_writev_max_iovecs: 1,
+            data_writev_max_iovecs: None,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: false,
             worker_coalesce_mode: WalV8WorkerCoalesceMode::Dynamic,
@@ -2694,7 +2695,13 @@ impl WalV8EffectiveConfig {
                 .extent_policy_scan_diagnostics_enabled,
             #[cfg(feature = "bench")]
             data_submit_ready_order: requested.data_submit_ready_order,
-            data_writev_max_iovecs: requested.data_writev_max_iovecs,
+            data_writev_max_iovecs: requested.data_writev_max_iovecs.unwrap_or(
+                if requested.worker_durability_enabled {
+                    DEFAULT_WAL_V8_DATA_WRITEV_MAX_IOVECS
+                } else {
+                    1
+                },
+            ),
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: requested.point_direct_frame_enabled,
             worker_coalesce_mode: requested.worker_coalesce_mode,
@@ -15837,11 +15844,12 @@ impl WalV8LeaderWriter {
                     == WalV8WorkerDurabilityStateMode::Coordinator,
                 "worker_local durability state requires worker durability"
             );
-            ensure!(
-                requested.data_writev_max_iovecs == 1,
-                "{WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV}={} requires worker durability",
-                requested.data_writev_max_iovecs
-            );
+            if let Some(requested_iovecs) = requested.data_writev_max_iovecs {
+                ensure!(
+                    requested_iovecs == 1,
+                    "{WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV}={requested_iovecs} requires worker durability"
+                );
+            }
             #[cfg(feature = "bench")]
             {
                 ensure!(
@@ -44281,18 +44289,18 @@ mod tests {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
-        assert_eq!(super::data_writev_max_iovecs_from_value(None)?, 1);
+        assert_eq!(super::data_writev_max_iovecs_from_value(None)?, None);
         assert_eq!(
             super::data_writev_max_iovecs_from_value(Some(OsStr::new("1")))?,
-            1
+            Some(1)
         );
         assert_eq!(
             super::data_writev_max_iovecs_from_value(Some(OsStr::new("8")))?,
-            8
+            Some(8)
         );
         assert_eq!(
             super::data_writev_max_iovecs_from_value(Some(OsStr::new("16")))?,
-            16
+            Some(16)
         );
         assert!(super::data_writev_max_iovecs_from_value(Some(OsStr::new("0"))).is_err());
         assert!(super::data_writev_max_iovecs_from_value(Some(OsStr::new("17"))).is_err());
@@ -44328,7 +44336,7 @@ mod tests {
         requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
         requested.worker_fsync_mode = WalV8WorkerFsyncMode::RwfDsync;
         requested.data_submit_ready_order = true;
-        requested.data_writev_max_iovecs = 8;
+        requested.data_writev_max_iovecs = Some(8);
 
         let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
             Ok(owner) => Arc::new(owner),
@@ -44450,7 +44458,7 @@ mod tests {
         requested.worker_durability_enabled = true;
         requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
         requested.worker_coalesce_mode = WalV8WorkerCoalesceMode::Short;
-        requested.data_writev_max_iovecs = 8;
+        requested.data_writev_max_iovecs = None;
 
         let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
             Ok(owner) => Arc::new(owner),
@@ -44529,7 +44537,7 @@ mod tests {
 
         let mut requested = WalV8RequestedConfig::candidate();
         requested.worker_durability_enabled = false;
-        requested.data_writev_max_iovecs = 4;
+        requested.data_writev_max_iovecs = Some(4);
 
         let worker_file = OpenOptions::new()
             .read(true)
@@ -44549,6 +44557,33 @@ mod tests {
                 .contains("TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS=4 requires worker durability"),
             "unexpected error: {err:#}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rfc039_v8_data_writev_defaults_to_8_only_when_worker_durability_enabled() -> Result<()> {
+        let worker_file = tempfile::tempfile()?;
+
+        let mut with_worker = WalV8RequestedConfig::candidate();
+        with_worker.worker_durability_enabled = true;
+        with_worker.data_writev_max_iovecs = None;
+        let effective_with_worker =
+            super::WalV8EffectiveConfig::resolve(&with_worker, &worker_file, false)?;
+        assert_eq!(effective_with_worker.data_writev_max_iovecs, 8);
+
+        let mut explicit_one = WalV8RequestedConfig::candidate();
+        explicit_one.worker_durability_enabled = true;
+        explicit_one.data_writev_max_iovecs = Some(1);
+        let effective_one =
+            super::WalV8EffectiveConfig::resolve(&explicit_one, &worker_file, false)?;
+        assert_eq!(effective_one.data_writev_max_iovecs, 1);
+
+        let mut without_worker = WalV8RequestedConfig::candidate();
+        without_worker.worker_durability_enabled = false;
+        without_worker.data_writev_max_iovecs = None;
+        let effective_without_worker =
+            super::WalV8EffectiveConfig::resolve(&without_worker, &worker_file, false)?;
+        assert_eq!(effective_without_worker.data_writev_max_iovecs, 1);
         Ok(())
     }
 
