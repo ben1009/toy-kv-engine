@@ -25,8 +25,8 @@
 ## Test Setup & Provenance
 
 - **Commit**: `56fe305c36fefd421941333b7568a0aa3b2efc3e` (PR #757, zero VM-only patches)
-- **Workload**: `wal_async_point`, `--tokio-threads 8`, `W=128`, `P=16`, `--pitr-format v8 --wal --pitr --wal-io-mode parallel --value-size 1024 --compaction none --num 100000 --latency-sample-every 10 --output json`
-- **Common env**: `TOYKV_WAL_V8_DURABILITY_MODE=native_async`, `TOYKV_WAL_V8_BATCH_ADMISSION_MAX=1`, `TOYKV_WAL_V8_NATIVE_DIRECT_TOKIO_POINT=1`, `TOYKV_WAL_V8_EXTENT_LOOKAHEAD=1`, `TOYKV_WAL_V8_EXTENT_WINDOW_KIB=1024`
+- **Workload**: `wal_async_point`, `--path /mnt/test-ssd/work/db`, `--tokio-threads 8`, `W=128`, `P=16`, `--pitr-format v8 --wal --pitr --wal-io-mode parallel --value-size 1024 --compaction none --num 100000 --latency-sample-every 10 --output json`
+- **Common env**: `TOYKV_WAL_V8_DURABILITY_MODE=native_async`, `TOYKV_WAL_V8_BATCH_ADMISSION_MAX=1`, `TOYKV_WAL_V8_NATIVE_DIRECT_TOKIO_POINT=1`, `TOYKV_WAL_V8_EXTENT_LOOKAHEAD=1`, `TOYKV_WAL_V8_EXTENT_WINDOW_KIB=1024`, `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=128`, `TOYKV_WAL_V8_NATIVE_PREP_PERMITS=16`
 - **Workloads**: `point_c1` (`--threads 1`), `point_c8` (`--threads 8`), `point_c16` (`--threads 16`), `point_c32` (`--threads 32`), `async_c128` (`--threads 128`), 5 counterbalanced reps per arm (`50` formal runs)
 - **Arms (same binary, switched via env)**:
   - `armA_direct_mutex`: `TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER=0`, `TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER_MAX=16`
