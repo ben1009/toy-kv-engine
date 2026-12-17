@@ -13346,7 +13346,6 @@ mod tests {
                 err.downcast_ref::<WalV8LeaderCapacityError>(),
                 Some(&WalV8LeaderCapacityError::RotationRequired)
             );
-            assert!(crate::wal::Wal::is_v7_capacity_retry_error(err));
         }
         drop(items);
         assert!(credits[..3].iter().all(|c| c.consumed));

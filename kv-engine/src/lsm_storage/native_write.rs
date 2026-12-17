@@ -5236,6 +5236,7 @@ mod tests {
             );
             tokio::task::yield_now().await;
         }
+        tokio::time::sleep(Duration::from_millis(10)).await;
 
         let b_engine = Arc::clone(&engine);
         let b_mvcc = Arc::clone(&mvcc);
@@ -5363,6 +5364,7 @@ mod tests {
             );
             tokio::task::yield_now().await;
         }
+        tokio::time::sleep(Duration::from_millis(10)).await;
 
         let b_engine = Arc::clone(&engine);
         let leader_b = tokio::spawn(async move {
@@ -5410,8 +5412,23 @@ mod tests {
         // to B; B drains Follower C, assigns `commit_ts` + WAL ticket, and sends
         // `Admitted(Ok(pre))` while C is paused before `reply_rx.await`.
         drop(write_guard);
-        leader_a.await.unwrap().unwrap();
-        leader_b.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), leader_a)
+            .await
+            .expect("leader_a timed out")
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), leader_b)
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "leader_b timed out ({e}): seq={:?}, in_flight={}, max_batch={}",
+                    mvcc.v8_direct_tokio_sequencer_state(),
+                    mvcc.in_flight_count_for_test(),
+                    mvcc.v8_direct_tokio_sequencer_max_batch_size(),
+                )
+            })
+            .unwrap()
+            .unwrap();
 
         // Abort Follower C before it consumes `PreassignedV8PointAdmission`.
         // Both WAL and MVCC RAII guards must drop cleanly so `close_async` finishes.
@@ -5439,7 +5456,10 @@ mod tests {
             Some(Bytes::from_static(b"assigned-leader-b-v"))
         );
         assert_eq!(reopened.get(b"assigned-cancel-k").unwrap(), None);
-        reopened.close_async().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reopened.close_async())
+            .await
+            .expect("reopened.close_async timed out")
+            .unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -5523,10 +5543,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn v8_native_direct_tokio_point_batch_sequencer_partial_rotation_recovers() {
-        let v8_rot_err =
-            anyhow::Error::new(crate::wal::v8::leader::WalV8LeaderCapacityError::RotationRequired);
-        assert!(crate::wal::Wal::is_v7_capacity_retry_error(&v8_rot_err));
-
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("db");
         let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {

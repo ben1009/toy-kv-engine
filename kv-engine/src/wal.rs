@@ -2697,18 +2697,6 @@ impl Wal {
             });
         }
 
-        if let Some(error) = error.downcast_ref::<v8::leader::WalV8LeaderCapacityError>() {
-            return Some(match error {
-                v8::leader::WalV8LeaderCapacityError::RotationRequired => {
-                    WalV7CapacityFailure::SegmentRotation
-                }
-                v8::leader::WalV8LeaderCapacityError::BatchTooLarge => {
-                    WalV7CapacityFailure::BatchTooLarge
-                }
-                v8::leader::WalV8LeaderCapacityError::GroupExceedsAdmissionWindow => return None,
-            });
-        }
-
         let error = error.downcast_ref::<v7::admission::WalV7ReservationError>()?;
 
         Some(match error {
