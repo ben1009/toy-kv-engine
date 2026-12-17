@@ -11,7 +11,7 @@
    - Because `writev_max_iovecs=1` was hardcoded in non-`bench` builds, even multi-frame `WriteGroup`s (`2–8` frames) were unpacked into individual 4 KiB `Write` SQEs. Enabling `writev=8` collapses those contiguous frames into single `Writev` SQEs at Layer 2 before reaching the kernel block layer.
 2. **`worker_critical_path` confirms the worker-idling hypothesis (`B0` vs `A0`, `async_c128`)**:
    - Comparing `B0` (`BatchSeq16, wv=1`) against `A0` (`Direct Mutex, wv=1`), `worker_ppoll_wait` total duration rose `+47.2%` (`179.62 -> 264.48 ms`), `ppoll_wake_command_count` (blocked `ppoll` woken by `eventfd`) rose `+26.4%` (`4,789 -> 6,051`, tracking `worker_eventfd_writes`: `5,335 -> 6,749`), and `ppoll_wake_immediate_command_count` (commands already ready before `ppoll`) fell `-34.0%` (`3,858 -> 2,547`).
-   - This confirms that `BatchSeq16`'s ~3.5× higher `fallback_out_of_order_count` (`15,921 -> 54,846`) caused the I/O worker to drain idle and block in `ppoll` more frequently.
+   - This confirms that the I/O worker waited in `ppoll` more frequently under `BatchSeq16`, and this co-occurs with `BatchSeq16`'s `~3.5×` higher `fallback_out_of_order_count` (`15,921 -> 54,846`), though a direct causal link between the two has not yet been isolated.
 3. **Why `TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS` should be exposed for non-`bench` A/B qualification**:
    - `Direct Mutex + Direct Tokio + writev=8` (`A1`) achieved `145.2K` diagnostic TPS without `BatchSeq16`'s `94.1–98.9 µs/op` `native_preparation_wait` or `oneshot` handoff overhead. Exposing `TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS` (default `1`) outside `#[cfg(feature = "bench")]` allows formal non-`bench` Release qualification of `wv=1` vs `wv=8`.
 
