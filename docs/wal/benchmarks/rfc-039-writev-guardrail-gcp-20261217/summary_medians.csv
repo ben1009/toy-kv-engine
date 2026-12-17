@@ -1,0 +1,16 @@
+kind,workload,arm,writev_max_iovecs,tps_bench_s,tps_elapsed_s,cpu_us_per_op,cpu_cores_bench,cpu_cores_elapsed,p99_ms,p999_ms,nvme_bw_bench_mib_s,nvme_bw_elapsed_mib_s,nvme_qd_bench,nvme_avg_write_lat_ms,nvme_writes_per_op,nvme_writes_completed,kib_per_write,tps_delta_pct,tps_elapsed_delta_pct,cpu_delta_pct,p99_delta_pct,p999_delta_pct,qd_delta_pct,nvme_writes_delta_pct,kib_per_write_delta_pct,wins_of_3
+cell_median,blocking_c128,armA_wv1,1,129669.4,105914.1,76.59,9.92,8.15,2.02,3.467,1078.8,880.8,4.58,0.056,0.626,62645,13.59,,,,,,,,,
+cell_median,blocking_c128,armB_default8,8,143132.1,119504.6,74.12,10.85,9.11,1.95,3.079,1198.2,1000.4,1.5,0.032,0.324,32433,26.35,,,,,,,,,
+cell_median,batch16_t16,armA_wv1,1,470869.4,365769.8,6.68,3.15,2.44,1.183,3.208,1224.4,948.6,1.38,0.049,0.06,19091,44.61,,,,,,,,,
+cell_median,batch16_t16,armB_default8,8,471205.5,374691.2,6.51,3.07,2.44,1.371,2.091,1225.3,973.8,1.13,0.048,0.05,16067,53.03,,,,,,,,,
+cell_median,batch64_t16,armA_wv1,1,625701.2,456017.8,5.06,3.15,2.31,3.642,3.824,1339.7,975.6,2.06,0.103,0.032,10235,68.55,,,,,,,,,
+cell_median,batch64_t16,armB_default8,8,626933.9,458160.5,4.86,3.03,2.23,2.914,3.185,1341.1,980.2,1.99,0.109,0.029,9328,75.16,,,,,,,,,
+cell_median,mixed_t16,armA_wv1,1,191187.9,156152.0,13.0,2.5,2.03,1.216,2.223,715.2,583.4,1.4,0.039,0.185,18536,20.64,,,,,,,,,
+cell_median,mixed_t16,armB_default8,8,195175.4,150728.0,13.04,2.55,2.0,1.264,2.35,730.5,564.2,1.04,0.036,0.147,14728,25.97,,,,,,,,,
+cell_median,async_c128_long,armA_wv1,1,124799.4,109269.2,37.66,4.75,4.12,1.806,2.287,1036.9,907.9,3.21,0.056,0.452,58817,18.76,,,,,,,,,
+cell_median,async_c128_long,armB_default8,8,157484.2,130121.5,36.48,5.69,4.67,1.643,2.514,1313.1,1082.6,1.71,0.036,0.309,40144,27.65,,,,,,,,,
+paired_delta_armB_default8_vs_A,blocking_c128,armB_default8_vs_A,,,,,,,,,,,,,,,,10.46,11.11,-2.38,-4.05,-10.75,-67.31,-48.23,93.91,3
+paired_delta_armB_default8_vs_A,batch16_t16,armB_default8_vs_A,,,,,,,,,,,,,,,,2.75,1.32,-2.59,25.72,-34.81,-18.11,-15.84,18.75,2
+paired_delta_armB_default8_vs_A,batch64_t16,armB_default8_vs_A,,,,,,,,,,,,,,,,-0.28,0.45,-3.51,-21.89,-23.71,-3.58,-8.87,9.65,1
+paired_delta_armB_default8_vs_A,mixed_t16,armB_default8_vs_A,,,,,,,,,,,,,,,,2.09,2.19,0.97,0.48,-11.15,-25.61,-20.03,24.84,3
+paired_delta_armB_default8_vs_A,async_c128_long,armB_default8_vs_A,,,,,,,,,,,,,,,,26.14,21.43,-4.6,-8.37,1.67,-44.02,-31.68,46.89,3
