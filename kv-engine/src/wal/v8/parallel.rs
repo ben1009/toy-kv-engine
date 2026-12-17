@@ -13337,15 +13337,6 @@ mod tests {
 
         let mut outcomes = coord1.admit_point_batch_with_credits(&mut items, |_, _| Ok(()))?;
         assert_eq!(outcomes.len(), 6);
-        for (idx, outcome) in outcomes.iter_mut().enumerate().take(3) {
-            let (assignment, guard) = outcome.as_mut().expect("prefix item must admit");
-            assert_eq!(assignment.segment_ticket, u64::try_from(idx)?);
-            assert_eq!(
-                assignment.first_data_offset,
-                DATA_START + u64::try_from(idx)? * data_bytes
-            );
-            guard.disarm_after_durable();
-        }
         for outcome in outcomes.iter().skip(3) {
             let err = outcome
                 .as_ref()
@@ -13363,6 +13354,33 @@ mod tests {
         drop(credits);
         assert_eq!(coord1.reserved_credit_tickets(), 0);
         assert_eq!(coord1.inner.credit_bytes_in_use(), 3 * reserved_bytes);
+
+        let mut encoded_prefix = Vec::with_capacity(3);
+        for (idx, outcome) in outcomes.drain(..3).enumerate() {
+            let (assignment, guard) = outcome.expect("prefix item must admit");
+            assert_eq!(assignment.segment_ticket, u64::try_from(idx)?);
+            assert_eq!(
+                assignment.first_data_offset,
+                DATA_START + u64::try_from(idx)? * data_bytes
+            );
+            let b = batch(u64::try_from(idx + 1)?);
+            let prepared =
+                PreparedWalV8Batch::preflight(&b, crate::pitr::LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+            let mut enc = prepared
+                .admit_with_preassigned(assignment, guard)?
+                .encode()?;
+            mark_producer_ready(&mut enc, &coord1, true)?;
+            encoded_prefix.push(enc);
+        }
+        let res1 = coord1.reserve_frontier(3)?;
+        coord1.publish_durable_frontier(res1)?;
+        for mut enc in encoded_prefix {
+            enc.disarm_after_durable();
+        }
+        assert!(!coord1.is_poisoned());
+        assert_eq!(coord1.durable_ticket_end(), 3);
+        assert_eq!(coord1.inner.credit_bytes_in_use(), 0);
+        assert_eq!(coord1.inner.credit_tickets_in_use(), 0);
 
         // Retry the 3 suffix items against a rotated coordinator with sufficient capacity.
         let coord2 = coordinator_with_limits(8, 128 * 1024, MAX_WAL_FILE_SIZE)?;
@@ -13399,14 +13417,33 @@ mod tests {
                 WalV8PointBatchAdmissionItem { plan, credit }
             })
             .collect();
-        let mut retry_outcomes =
+        let retry_outcomes =
             coord2.admit_point_batch_with_credits(&mut retry_items, |_, _| Ok(()))?;
         assert_eq!(retry_outcomes.len(), 3);
-        for (idx, outcome) in retry_outcomes.iter_mut().enumerate() {
-            let (assignment, guard) = outcome.as_mut().expect("rotated suffix item must admit");
+        drop(retry_items);
+        drop(retry_credits);
+        let mut encoded_suffix = Vec::with_capacity(3);
+        for (idx, outcome) in retry_outcomes.into_iter().enumerate() {
+            let (assignment, guard) = outcome.expect("rotated suffix item must admit");
             assert_eq!(assignment.segment_ticket, u64::try_from(idx)?);
-            guard.disarm_after_durable();
+            let b = batch(u64::try_from(idx + 4)?);
+            let prepared =
+                PreparedWalV8Batch::preflight(&b, crate::pitr::LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+            let mut enc = prepared
+                .admit_with_preassigned(assignment, guard)?
+                .encode()?;
+            mark_producer_ready(&mut enc, &coord2, true)?;
+            encoded_suffix.push(enc);
         }
+        let res2 = coord2.reserve_frontier(3)?;
+        coord2.publish_durable_frontier(res2)?;
+        for mut enc in encoded_suffix {
+            enc.disarm_after_durable();
+        }
+        assert!(!coord2.is_poisoned());
+        assert_eq!(coord2.durable_ticket_end(), 3);
+        assert_eq!(coord2.inner.credit_bytes_in_use(), 0);
+        assert_eq!(coord2.inner.credit_tickets_in_use(), 0);
         Ok(())
     }
 

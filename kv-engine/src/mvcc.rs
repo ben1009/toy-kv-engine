@@ -2711,6 +2711,12 @@ impl LsmMvccInner {
                     return Err(err);
                 }
             };
+            #[cfg(feature = "bench")]
+            for offset in 0..batch_len {
+                memtable
+                    .write_profile()
+                    .record_commit_order_timestamp_reserved(base_ts + offset as u64);
+            }
             let recorded_at = match self.next_pitr_recorded_at(std::time::SystemTime::now()) {
                 Ok(recorded_at) => recorded_at,
                 Err(err) => {
