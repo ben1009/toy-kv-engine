@@ -1,0 +1,13 @@
+kind,workload,arm,batch_sequencer,writev_max_iovecs,tps_bench_s,tps_elapsed_s,cpu_us_per_op,p99_ms,p999_ms,worker_data_sqes_submitted,nvme_writes_completed,kib_per_write,nvme_qd_bench,fallback_out_of_order_count,worker_eventfd_notifications,worker_eventfd_writes,native_preparation_wait_us_per_op,ppoll_wait_count,ppoll_wait_ms,ppoll_wake_command_count,ppoll_wake_immediate_command_count,sqe_submit_calls,sqe_submit_ms,tps_delta_pct,tps_elapsed_delta_pct,cpu_delta_pct,p99_delta_pct,sqe_delta_pct,nvme_writes_delta_pct
+cell_median,point_c32,armA0_mutex_wv1,False,1,71498.2,64076.3,38.59,1.247,2.05,100000,67507,13.34,2.5,8600,91400,15293,0.23,35162,675.78,14073,10056,46906,236.79,,,,,,
+cell_median,point_c32,armA1_mutex_wv8,False,8,83043.2,75351.5,38.88,1.05,1.437,41451,56169,16.09,1.76,9566,90434,15486,0.22,33623,530.38,13807,8791,47894,171.68,,,,,,
+cell_median,point_c32,armB0_batch16_wv1,True,1,76998.0,70142.1,40.37,1.058,3.362,100000,82554,10.99,2.89,29186,70814,16944,0.61,34224,598.1,15185,7471,47468,235.79,,,,,,
+cell_median,point_c32,armB1_batch16_wv8,True,8,79493.3,70572.0,39.9,1.051,2.157,43408,57699,15.63,1.77,29763,70237,17820,0.6,35784,589.98,16037,7961,49393,178.01,,,,,,
+cell_median,async_c128,armA0_mutex_wv1,False,1,119477.5,103196.6,42.2,1.99,3.129,100000,48642,17.74,4.08,15921,84079,5335,0.24,11913,179.62,4789,3858,19209,220.04,,,,,,
+cell_median,async_c128,armA1_mutex_wv8,False,8,145241.6,118521.3,41.67,1.815,2.824,28720,35320,24.24,2.34,16820,83180,5969,0.25,14304,163.81,5399,5456,23817,115.42,,,,,,
+cell_median,async_c128,armB0_batch16_wv1,True,1,119163.9,103443.5,42.41,1.955,2.855,100000,86884,9.88,7.92,54846,45154,6749,94.08,13553,264.49,6051,2547,19137,201.66,,,,,,
+cell_median,async_c128,armB1_batch16_wv8,True,8,143907.7,122761.2,41.08,1.773,2.489,28488,34231,24.92,2.05,55682,44318,7205,98.92,15151,228.64,6597,3030,21304,114.43,,,,,,
+paired_delta_A1_vs_A0,point_c32,armA1_mutex_wv8_vs_armA0_mutex_wv1,,,,,,,,,,,,,,,,,,,,,,16.59,18.79,0.75,-15.84,-58.55,-16.56
+paired_delta_B1_vs_B0,point_c32,armB1_batch16_wv8_vs_armB0_batch16_wv1,,,,,,,,,,,,,,,,,,,,,,4.58,4.63,-0.85,-9.1,-56.59,-29.93
+paired_delta_A1_vs_A0,async_c128,armA1_mutex_wv8_vs_armA0_mutex_wv1,,,,,,,,,,,,,,,,,,,,,,20.22,14.85,-1.69,-12.33,-71.28,-28.88
+paired_delta_B1_vs_B0,async_c128,armB1_batch16_wv8_vs_armB0_batch16_wv1,,,,,,,,,,,,,,,,,,,,,,20.76,18.67,-4.38,-14.94,-71.51,-60.41
