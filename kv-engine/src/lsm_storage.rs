@@ -692,6 +692,8 @@ struct RecoveryPlan {
     wal_v8_requested_config: Option<crate::wal::v8::leader::WalV8RequestedConfig>,
     v8_native_prep_permits: usize,
     v8_native_direct_tokio_point: bool,
+    v8_native_batch_sequencer: bool,
+    v8_native_batch_sequencer_max: usize,
     compaction_controller: CompactionController,
     pitr_state: crate::pitr::manifest::PitrState,
     /// The newest segment the database has on disk, measured at recovery.
@@ -1916,6 +1918,8 @@ pub(crate) struct LsmStorageInner {
     wal_io_mode: crate::wal::WalIoMode,
     wal_v8_requested_config: Mutex<Option<crate::wal::v8::leader::WalV8RequestedConfig>>,
     pub(crate) v8_native_direct_tokio_point: bool,
+    pub(crate) v8_native_batch_sequencer: bool,
+    pub(crate) v8_native_batch_sequencer_max: usize,
     pub(crate) compaction_controller: CompactionController,
     pub(crate) pitr_state: Mutex<crate::pitr::manifest::PitrState>,
     pub(crate) pitr_next_segment_id: AtomicU64,
@@ -10283,6 +10287,16 @@ impl KvEngine {
         self.inner.v8_native_direct_tokio_point
     }
 
+    #[doc(hidden)]
+    pub fn v8_native_batch_sequencer(&self) -> bool {
+        self.inner.v8_native_batch_sequencer
+    }
+
+    #[doc(hidden)]
+    pub fn v8_native_batch_sequencer_max(&self) -> usize {
+        self.inner.v8_native_batch_sequencer_max
+    }
+
     #[cfg(feature = "bench")]
     #[doc(hidden)]
     pub fn benchmark_adaptive_solo_state(&self) -> Option<(bool, bool)> {
@@ -13700,6 +13714,8 @@ impl LsmStorageInner {
         options.prefix_bloom.validate()?;
         let v8_native_prep_permits = crate::mvcc::v8_native_preparation_permits_from_env()?;
         let v8_native_direct_tokio_point = crate::mvcc::v8_native_direct_tokio_point_from_env()?;
+        let v8_native_batch_sequencer = crate::mvcc::v8_native_batch_sequencer_from_env()?;
+        let v8_native_batch_sequencer_max = crate::mvcc::v8_native_batch_sequencer_max_from_env()?;
         let mut wal_v8_requested_config = None;
         let vlog_enabled = options
             .value_separation
@@ -15296,6 +15312,8 @@ impl LsmStorageInner {
             wal_v8_requested_config,
             v8_native_prep_permits,
             v8_native_direct_tokio_point,
+            v8_native_batch_sequencer,
+            v8_native_batch_sequencer_max,
             compaction_controller,
             pitr_state,
             recovered_pitr_segment_id,
@@ -15684,6 +15702,8 @@ impl LsmStorageInner {
             wal_io_mode: plan.wal_io_mode,
             wal_v8_requested_config: Mutex::new(plan.wal_v8_requested_config),
             v8_native_direct_tokio_point: plan.v8_native_direct_tokio_point,
+            v8_native_batch_sequencer: plan.v8_native_batch_sequencer,
+            v8_native_batch_sequencer_max: plan.v8_native_batch_sequencer_max,
             mvcc: Some(Arc::new(LsmMvccInner::new_with_v8_native_prep_permits(
                 plan.max_commit_ts,
                 plan.v8_native_prep_permits,

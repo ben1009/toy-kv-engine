@@ -3,7 +3,7 @@ pub mod txn;
 mod watermark;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     sync::Arc,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
@@ -125,11 +125,38 @@ pub(crate) fn v8_native_preparation_permits_from_env() -> anyhow::Result<usize> 
 }
 
 const WAL_V8_NATIVE_DIRECT_TOKIO_POINT_ENV: &str = "TOYKV_WAL_V8_NATIVE_DIRECT_TOKIO_POINT";
+const WAL_V8_NATIVE_BATCH_SEQUENCER_ENV: &str = "TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER";
+const WAL_V8_NATIVE_BATCH_SEQUENCER_MAX_ENV: &str = "TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER_MAX";
+pub(crate) const DEFAULT_V8_NATIVE_BATCH_SEQUENCER_MAX: usize = 16;
+const MAX_V8_NATIVE_BATCH_SEQUENCER_MAX: usize = 64;
 
 #[cfg(test)]
 thread_local! {
     static V8_NATIVE_DIRECT_TOKIO_POINT_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    static V8_NATIVE_BATCH_SEQUENCER_TEST_OVERRIDE: std::cell::Cell<Option<(bool, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct V8NativeBatchSequencerTestGuard {
+    previous: Option<(bool, usize)>,
+}
+
+#[cfg(test)]
+impl V8NativeBatchSequencerTestGuard {
+    pub(crate) fn set(enabled: bool, max_batch: usize) -> Self {
+        let previous = V8_NATIVE_BATCH_SEQUENCER_TEST_OVERRIDE
+            .with(|cell| cell.replace(Some((enabled, max_batch))));
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for V8NativeBatchSequencerTestGuard {
+    fn drop(&mut self) {
+        V8_NATIVE_BATCH_SEQUENCER_TEST_OVERRIDE.with(|cell| cell.set(self.previous));
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +208,56 @@ fn resolve_v8_native_direct_tokio_point(value: Option<&std::ffi::OsStr>) -> anyh
 pub(crate) fn v8_native_direct_tokio_point_from_env() -> anyhow::Result<bool> {
     resolve_v8_native_direct_tokio_point(
         std::env::var_os(WAL_V8_NATIVE_DIRECT_TOKIO_POINT_ENV).as_deref(),
+    )
+}
+
+fn resolve_v8_native_batch_sequencer(value: Option<&std::ffi::OsStr>) -> anyhow::Result<bool> {
+    #[cfg(test)]
+    if let Some((enabled, _)) = V8_NATIVE_BATCH_SEQUENCER_TEST_OVERRIDE.with(std::cell::Cell::get) {
+        return Ok(enabled);
+    }
+    parse_v8_native_direct_tokio_point(value, WAL_V8_NATIVE_BATCH_SEQUENCER_ENV)
+}
+
+pub(crate) fn v8_native_batch_sequencer_from_env() -> anyhow::Result<bool> {
+    resolve_v8_native_batch_sequencer(
+        std::env::var_os(WAL_V8_NATIVE_BATCH_SEQUENCER_ENV).as_deref(),
+    )
+}
+
+fn resolve_v8_native_batch_sequencer_max(value: Option<&std::ffi::OsStr>) -> anyhow::Result<usize> {
+    #[cfg(test)]
+    if let Some((_, max_batch)) = V8_NATIVE_BATCH_SEQUENCER_TEST_OVERRIDE.with(std::cell::Cell::get)
+    {
+        anyhow::ensure!(
+            (1..=MAX_V8_NATIVE_BATCH_SEQUENCER_MAX).contains(&max_batch),
+            "invalid test batch sequencer max={max_batch}"
+        );
+        return Ok(max_batch);
+    }
+    let Some(raw) = value else {
+        return Ok(DEFAULT_V8_NATIVE_BATCH_SEQUENCER_MAX);
+    };
+    let text = raw.to_str().ok_or_else(|| {
+        anyhow::anyhow!("{WAL_V8_NATIVE_BATCH_SEQUENCER_MAX_ENV} must be valid UTF-8")
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_V8_NATIVE_BATCH_SEQUENCER_MAX);
+    }
+    let parsed: usize = trimmed.parse().map_err(|err| {
+        anyhow::anyhow!("invalid {WAL_V8_NATIVE_BATCH_SEQUENCER_MAX_ENV}={trimmed:?}: {err}")
+    })?;
+    anyhow::ensure!(
+        (1..=MAX_V8_NATIVE_BATCH_SEQUENCER_MAX).contains(&parsed),
+        "{WAL_V8_NATIVE_BATCH_SEQUENCER_MAX_ENV}={parsed} must be in 1..={MAX_V8_NATIVE_BATCH_SEQUENCER_MAX}"
+    );
+    Ok(parsed)
+}
+
+pub(crate) fn v8_native_batch_sequencer_max_from_env() -> anyhow::Result<usize> {
+    resolve_v8_native_batch_sequencer_max(
+        std::env::var_os(WAL_V8_NATIVE_BATCH_SEQUENCER_MAX_ENV).as_deref(),
     )
 }
 
@@ -331,6 +408,78 @@ type V8PointStage3ErrorHook = Arc<dyn Fn(u64) -> Option<String> + Send + Sync>;
 #[cfg(test)]
 type PendingExtentHook = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
 
+struct PreassignedV8PointAdmission {
+    commit_ts: u64,
+    assignment: crate::wal::v8::prepare::WalV8BatchAssignment,
+    guard: crate::wal::v8::parallel::WalV8ParallelAdmissionGuard,
+}
+
+enum DirectTokioSequencerReply {
+    Admitted(
+        Result<
+            PreassignedV8PointAdmission,
+            (
+                anyhow::Error,
+                Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+            ),
+        >,
+    ),
+    BecomeLeader {
+        credit: crate::wal::v8::parallel::WalV8AsyncResourceCredit,
+    },
+}
+
+struct DirectTokioSequencerWaiter {
+    memtable: Arc<MemTable>,
+    logical_batch_bytes: usize,
+    #[cfg(feature = "bench")]
+    operation_count: u32,
+    fragment_count: u32,
+    frame_buffer_bytes: usize,
+    credit: Option<crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+    reply_tx: tokio::sync::oneshot::Sender<DirectTokioSequencerReply>,
+}
+
+#[derive(Default)]
+struct DirectTokioSequencerQueue {
+    active: bool,
+    waiters: VecDeque<DirectTokioSequencerWaiter>,
+}
+
+#[derive(Default)]
+struct DirectTokioPointSequencer {
+    queue: Mutex<DirectTokioSequencerQueue>,
+}
+
+struct DirectTokioSequencerLeaderGuard<'a> {
+    sequencer: &'a DirectTokioPointSequencer,
+    active: bool,
+}
+
+impl Drop for DirectTokioSequencerLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut q = self.sequencer.queue.lock();
+        while let Some(mut next) = q.waiters.pop_front() {
+            if next.reply_tx.is_closed() {
+                continue;
+            }
+            if let Some(credit) = next.credit.take()
+                && next
+                    .reply_tx
+                    .send(DirectTokioSequencerReply::BecomeLeader { credit })
+                    .is_ok()
+            {
+                q.active = true;
+                return;
+            }
+        }
+        q.active = false;
+    }
+}
+
 pub(crate) struct LsmMvccInner {
     instance_id: u64,
     pub(crate) write_lock: crate::wal::mutex_diagnostics::SequencerLock,
@@ -343,6 +492,7 @@ pub(crate) struct LsmMvccInner {
     /// then released before Stage 3 (encoding/DATA submission) and durability.
     v8_native_preparation: Arc<tokio::sync::Semaphore>,
     v8_native_preparation_permits: usize,
+    v8_direct_tokio_sequencer: DirectTokioPointSequencer,
     #[cfg(test)]
     pub(crate) v8_direct_tokio_pending_extent_hook: Mutex<Option<PendingExtentHook>>,
     pub(crate) commit_lock: Mutex<()>,
@@ -861,6 +1011,7 @@ impl LsmMvccInner {
                 v8_native_preparation_permits,
             )),
             v8_native_preparation_permits,
+            v8_direct_tokio_sequencer: DirectTokioPointSequencer::default(),
             #[cfg(test)]
             v8_direct_tokio_pending_extent_hook: Mutex::new(None),
             commit_lock: Mutex::new(()),
@@ -973,6 +1124,42 @@ impl LsmMvccInner {
         }
 
         Ok(next)
+    }
+
+    pub(crate) fn reserve_commit_ts_batch(&self, count: usize) -> anyhow::Result<u64> {
+        let count_u64 = u64::try_from(count)?;
+        if count_u64 == 0 {
+            return Ok(0);
+        }
+        if count_u64 == 1 {
+            return self.reserve_commit_ts();
+        }
+        if self.commit_gate.load(Ordering::SeqCst) {
+            return Err(self.commit_gate_error());
+        }
+        let base = loop {
+            let current = self.next_commit_ts.load(Ordering::SeqCst);
+            if current == 0 || current == u64::MAX || current.checked_add(count_u64).is_none() {
+                self.next_commit_ts.store(u64::MAX, Ordering::SeqCst);
+                anyhow::bail!("commit timestamp exhausted");
+            }
+            let next = current + count_u64;
+            if self
+                .next_commit_ts
+                .compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                break current;
+            }
+        };
+        self.in_flight.fetch_add(count_u64, Ordering::SeqCst);
+        if self.commit_gate.load(Ordering::SeqCst) {
+            for offset in 0..count_u64 {
+                self.retire_commit_ts(base + offset);
+            }
+            return Err(self.commit_gate_error());
+        }
+        Ok(base)
     }
 
     /// Republish the frontier where waiters can read it without the lock.
@@ -2121,6 +2308,12 @@ impl LsmMvccInner {
         Ok((commit_ts, encoded_key, prefixed, ticket))
     }
 
+    #[cfg(test)]
+    pub(crate) fn v8_direct_tokio_sequencer_state(&self) -> (bool, usize) {
+        let q = self.v8_direct_tokio_sequencer.queue.lock();
+        (q.active, q.waiters.len())
+    }
+
     pub(crate) fn build_deferred_point_publish(
         encoded_key: Vec<u8>,
         prefixed: Vec<u8>,
@@ -2233,6 +2426,295 @@ impl LsmMvccInner {
         )
     }
 
+    async fn admit_v8_point_put_batched<'mvcc, 'mem>(
+        &'mvcc self,
+        #[cfg_attr(not(feature = "bench"), allow(unused_variables))]
+        storage: &crate::lsm_storage::LsmStorageInner,
+        mut prepared: PreparedV8PointPut<'mem>,
+        memtable: &'mem Arc<MemTable>,
+        max_batch: usize,
+    ) -> anyhow::Result<AdmittedV8PointPut<'mvcc, 'mem>> {
+        let reply_rx = {
+            let mut q = self.v8_direct_tokio_sequencer.queue.lock();
+            if !q.active {
+                q.active = true;
+                None
+            } else {
+                let credit = prepared.point_scratch.take_async_credit();
+                let plan = prepared
+                    .point_scratch
+                    .admission_plan(1, crate::pitr::RecordedAt { secs: 0, nanos: 0 })?;
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                q.waiters.push_back(DirectTokioSequencerWaiter {
+                    memtable: Arc::clone(memtable),
+                    logical_batch_bytes: plan.logical_batch_bytes,
+                    #[cfg(feature = "bench")]
+                    operation_count: plan.operation_count,
+                    fragment_count: plan.fragment_count,
+                    frame_buffer_bytes: plan.frame_buffer_bytes,
+                    credit,
+                    reply_tx,
+                });
+                Some(reply_rx)
+            }
+        };
+
+        if let Some(reply_rx) = reply_rx {
+            match reply_rx.await {
+                Ok(DirectTokioSequencerReply::Admitted(Ok(pre))) => {
+                    let unwind_guard = self.guard_versioned_commit_unwind(memtable, pre.commit_ts);
+                    let (ticket, frame_job) = memtable.finish_preassigned_v8_point_pitr_wal_batch(
+                        prepared.point_scratch,
+                        pre.assignment,
+                        pre.guard,
+                    )?;
+                    return Ok(AdmittedV8PointPut {
+                        commit_ts: pre.commit_ts,
+                        prefixed: prepared.prefixed,
+                        ticket,
+                        frame_job,
+                        _unwind_guard: unwind_guard,
+                    });
+                }
+                Ok(DirectTokioSequencerReply::Admitted(Err((err, returned_credit)))) => {
+                    prepared.point_scratch =
+                        prepared.point_scratch.with_async_credit(returned_credit);
+                    return Err(err);
+                }
+                Ok(DirectTokioSequencerReply::BecomeLeader { credit }) => {
+                    prepared.point_scratch = prepared.point_scratch.with_async_credit(Some(credit));
+                }
+                Err(_) => {
+                    anyhow::bail!("direct tokio point sequencer closed unexpectedly");
+                }
+            }
+        }
+
+        self.run_direct_tokio_point_sequencer_leader(storage, prepared, memtable, max_batch)
+    }
+
+    fn run_direct_tokio_point_sequencer_leader<'mvcc, 'mem>(
+        &'mvcc self,
+        #[cfg_attr(not(feature = "bench"), allow(unused_variables))]
+        storage: &crate::lsm_storage::LsmStorageInner,
+        mut prepared: PreparedV8PointPut<'mem>,
+        memtable: &'mem Arc<MemTable>,
+        max_batch: usize,
+    ) -> anyhow::Result<AdmittedV8PointPut<'mvcc, 'mem>> {
+        let _leader_guard = DirectTokioSequencerLeaderGuard {
+            sequencer: &self.v8_direct_tokio_sequencer,
+            active: true,
+        };
+
+        let mut drained = Vec::new();
+        if max_batch > 1 {
+            let mut q = self.v8_direct_tokio_sequencer.queue.lock();
+            while drained.len() + 1 < max_batch {
+                let Some(front) = q.waiters.front() else {
+                    break;
+                };
+                if front.reply_tx.is_closed() {
+                    let _ = q.waiters.pop_front();
+                    continue;
+                }
+                if !Arc::ptr_eq(&front.memtable, memtable) {
+                    break;
+                }
+                if let Some(waiter) = q.waiters.pop_front() {
+                    drained.push(waiter);
+                }
+            }
+        }
+
+        let batch_len = 1 + drained.len();
+        #[cfg(feature = "bench")]
+        let seq_wait_started = std::time::Instant::now();
+        let (base_ts, recorded_at, outcomes) = {
+            let _write_lock_guard = self.write_lock.lock();
+            #[cfg(feature = "bench")]
+            let seq_hold_started = std::time::Instant::now();
+            #[cfg(feature = "bench")]
+            storage
+                .write_profile
+                .direct_tokio_sequencer_wait_ns
+                .fetch_add(
+                    seq_wait_started.elapsed().as_nanos() as u64,
+                    Ordering::Relaxed,
+                );
+
+            let base_ts = match self.reserve_commit_ts_batch(batch_len) {
+                Ok(base_ts) => base_ts,
+                Err(err) => {
+                    drop(_write_lock_guard);
+                    for mut waiter in drained {
+                        let credit = waiter.credit.take();
+                        let _ = waiter
+                            .reply_tx
+                            .send(DirectTokioSequencerReply::Admitted(Err((
+                                anyhow::anyhow!("{err}"),
+                                credit,
+                            ))));
+                    }
+                    return Err(err);
+                }
+            };
+            let last_ts = base_ts + u64::try_from(batch_len - 1)?;
+            let recorded_at = match self.pitr_recorded_at_for_commit(last_ts) {
+                Ok(recorded_at) => recorded_at,
+                Err(err) => {
+                    for offset in 0..batch_len {
+                        self.retire_commit_ts(base_ts + u64::try_from(offset)?);
+                    }
+                    drop(_write_lock_guard);
+                    for mut waiter in drained {
+                        let credit = waiter.credit.take();
+                        let _ = waiter
+                            .reply_tx
+                            .send(DirectTokioSequencerReply::Admitted(Err((
+                                anyhow::anyhow!("{err}"),
+                                credit,
+                            ))));
+                    }
+                    return Err(err);
+                }
+            };
+
+            let leader_plan = match prepared.point_scratch.admission_plan(base_ts, recorded_at) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    for offset in 0..batch_len {
+                        self.retire_commit_ts(base_ts + u64::try_from(offset)?);
+                    }
+                    drop(_write_lock_guard);
+                    for mut waiter in drained {
+                        let credit = waiter.credit.take();
+                        let _ = waiter
+                            .reply_tx
+                            .send(DirectTokioSequencerReply::Admitted(Err((
+                                anyhow::anyhow!("{err}"),
+                                credit,
+                            ))));
+                    }
+                    return Err(err);
+                }
+            };
+
+            let mut leader_credit = prepared.point_scratch.take_async_credit();
+            let mut items = Vec::with_capacity(batch_len);
+            items.push(crate::wal::v8::parallel::WalV8PointBatchAdmissionItem {
+                plan: leader_plan,
+                credit: leader_credit
+                    .as_mut()
+                    .expect("direct tokio point write requires pre-acquired credit"),
+            });
+            for (idx, waiter) in drained.iter_mut().enumerate() {
+                let commit_ts = base_ts + u64::try_from(idx + 1)?;
+                let plan = crate::wal::v8::prepare::WalV8AdmissionPlan {
+                    commit_ts,
+                    recorded_at,
+                    write_class: crate::wal::v8::prepare::WalV8WriteClass::Point,
+                    logical_batch_bytes: waiter.logical_batch_bytes,
+                    #[cfg(feature = "bench")]
+                    operation_count: waiter.operation_count,
+                    fragment_count: waiter.fragment_count,
+                    frame_buffer_bytes: waiter.frame_buffer_bytes,
+                };
+                items.push(crate::wal::v8::parallel::WalV8PointBatchAdmissionItem {
+                    plan,
+                    credit: waiter
+                        .credit
+                        .as_mut()
+                        .expect("queued direct tokio point waiter requires credit"),
+                });
+            }
+
+            let outcomes = memtable.admit_v8_point_batch_assignments(&mut items);
+            #[cfg(feature = "bench")]
+            storage
+                .write_profile
+                .direct_tokio_sequencer_hold_ns
+                .fetch_add(
+                    seq_hold_started.elapsed().as_nanos() as u64,
+                    Ordering::Relaxed,
+                );
+            drop(items);
+            prepared.point_scratch = prepared.point_scratch.with_async_credit(leader_credit);
+
+            (base_ts, recorded_at, outcomes)
+        };
+        let _ = recorded_at;
+
+        let mut outcomes = match outcomes {
+            Ok(outcomes) => outcomes,
+            Err(err) => {
+                for offset in 0..batch_len {
+                    self.retire_commit_ts(base_ts + u64::try_from(offset)?);
+                }
+                for mut waiter in drained {
+                    let credit = waiter.credit.take();
+                    let _ = waiter
+                        .reply_tx
+                        .send(DirectTokioSequencerReply::Admitted(Err((
+                            anyhow::anyhow!("{err}"),
+                            credit,
+                        ))));
+                }
+                return Err(err);
+            }
+        };
+
+        let mut iter = outcomes.drain(..);
+        let leader_outcome = iter
+            .next()
+            .expect("batch admission outcomes must include leader");
+        for (idx, (mut waiter, outcome)) in drained.into_iter().zip(iter).enumerate() {
+            let commit_ts = base_ts + u64::try_from(idx + 1)?;
+            match outcome {
+                Ok((assignment, guard)) => {
+                    if let Err(DirectTokioSequencerReply::Admitted(Ok(pre))) = waiter.reply_tx.send(
+                        DirectTokioSequencerReply::Admitted(Ok(PreassignedV8PointAdmission {
+                            commit_ts,
+                            assignment,
+                            guard,
+                        })),
+                    ) {
+                        self.record_wal_append_failure(memtable, pre.commit_ts);
+                        drop(pre.guard);
+                    }
+                }
+                Err(err) => {
+                    self.retire_commit_ts(commit_ts);
+                    let credit = waiter.credit.take();
+                    let _ = waiter
+                        .reply_tx
+                        .send(DirectTokioSequencerReply::Admitted(Err((err, credit))));
+                }
+            }
+        }
+
+        match leader_outcome {
+            Ok((assignment, guard)) => {
+                let unwind_guard = self.guard_versioned_commit_unwind(memtable, base_ts);
+                let (ticket, frame_job) = memtable.finish_preassigned_v8_point_pitr_wal_batch(
+                    prepared.point_scratch,
+                    assignment,
+                    guard,
+                )?;
+                Ok(AdmittedV8PointPut {
+                    commit_ts: base_ts,
+                    prefixed: prepared.prefixed,
+                    ticket,
+                    frame_job,
+                    _unwind_guard: unwind_guard,
+                })
+            }
+            Err(err) => {
+                self.retire_commit_ts(base_ts);
+                Err(err)
+            }
+        }
+    }
+
     /// Execute a V8 Native Async point put directly on the Tokio task using the
     /// original synchronous `Mutex` sequencer, offloading only slow tail
     /// reclamation and pending extent preparation to `BlockingExecutor::run_wal_io`.
@@ -2288,9 +2770,17 @@ impl LsmMvccInner {
             prep_started.elapsed().as_nanos() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        #[cfg(feature = "bench")]
-        let seq_wait_started = std::time::Instant::now();
-        let mut admitted = {
+        let mut admitted = if storage.v8_native_batch_sequencer {
+            self.admit_v8_point_put_batched(
+                storage,
+                prepared,
+                memtable,
+                storage.v8_native_batch_sequencer_max,
+            )
+            .await?
+        } else {
+            #[cfg(feature = "bench")]
+            let seq_wait_started = std::time::Instant::now();
             let _write_lock_guard = self.write_lock.lock();
             #[cfg(feature = "bench")]
             let seq_hold_started = std::time::Instant::now();
@@ -5133,5 +5623,55 @@ mod v8_native_async_tests {
         assert!(resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("TRUE"))).unwrap());
         assert!(resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("yes"))).is_err());
         assert!(resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("2"))).is_err());
+    }
+
+    #[test]
+    fn parse_v8_native_batch_sequencer_and_max_validate_inputs() {
+        use super::{
+            DEFAULT_V8_NATIVE_BATCH_SEQUENCER_MAX, resolve_v8_native_batch_sequencer,
+            resolve_v8_native_batch_sequencer_max,
+        };
+        assert!(!resolve_v8_native_batch_sequencer(None).unwrap());
+        assert!(!resolve_v8_native_batch_sequencer(Some(std::ffi::OsStr::new("0"))).unwrap());
+        assert!(resolve_v8_native_batch_sequencer(Some(std::ffi::OsStr::new("1"))).unwrap());
+        assert!(resolve_v8_native_batch_sequencer(Some(std::ffi::OsStr::new("true"))).unwrap());
+        assert!(resolve_v8_native_batch_sequencer(Some(std::ffi::OsStr::new("invalid"))).is_err());
+
+        assert_eq!(
+            resolve_v8_native_batch_sequencer_max(None).unwrap(),
+            DEFAULT_V8_NATIVE_BATCH_SEQUENCER_MAX
+        );
+        assert_eq!(
+            resolve_v8_native_batch_sequencer_max(Some(std::ffi::OsStr::new(""))).unwrap(),
+            DEFAULT_V8_NATIVE_BATCH_SEQUENCER_MAX
+        );
+        assert_eq!(
+            resolve_v8_native_batch_sequencer_max(Some(std::ffi::OsStr::new("1"))).unwrap(),
+            1
+        );
+        assert_eq!(
+            resolve_v8_native_batch_sequencer_max(Some(std::ffi::OsStr::new("64"))).unwrap(),
+            64
+        );
+        assert!(resolve_v8_native_batch_sequencer_max(Some(std::ffi::OsStr::new("0"))).is_err());
+        assert!(resolve_v8_native_batch_sequencer_max(Some(std::ffi::OsStr::new("65"))).is_err());
+        assert!(resolve_v8_native_batch_sequencer_max(Some(std::ffi::OsStr::new("abc"))).is_err());
+    }
+
+    #[test]
+    fn reserve_commit_ts_batch_advances_monotonically_and_rejects_exhaustion() {
+        let mvcc = super::LsmMvccInner::new(10);
+        let base = mvcc.reserve_commit_ts_batch(4).unwrap();
+        assert_eq!(base, 11);
+        assert_eq!(mvcc.reserve_commit_ts().unwrap(), 15);
+        for ts in 11..=15 {
+            mvcc.retire_commit_ts(ts);
+        }
+        assert_eq!(mvcc.in_flight.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        mvcc.next_commit_ts
+            .store(u64::MAX - 2, std::sync::atomic::Ordering::SeqCst);
+        assert!(mvcc.reserve_commit_ts_batch(4).is_err());
+        assert_eq!(mvcc.in_flight.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

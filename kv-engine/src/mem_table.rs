@@ -6130,6 +6130,53 @@ impl MemTable {
         wal.acquire_v8_resource_credit_blocking(reserved_bytes)
     }
 
+    pub(crate) fn admit_v8_point_batch_assignments(
+        &self,
+        items: &mut [crate::wal::v8::parallel::WalV8PointBatchAdmissionItem<'_>],
+    ) -> Result<
+        Vec<
+            Result<(
+                crate::wal::v8::prepare::WalV8BatchAssignment,
+                crate::wal::v8::parallel::WalV8ParallelAdmissionGuard,
+            )>,
+        >,
+    > {
+        let wal = self
+            .wal
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("PITR WAL is not configured"))?;
+        anyhow::ensure!(
+            wal.is_v8() && wal.is_parallel(),
+            "prepared v8 batch requires a Parallel v8 WAL"
+        );
+        wal.admit_v8_point_batch_assignments(items)
+    }
+
+    pub(crate) fn finish_preassigned_v8_point_pitr_wal_batch<'a>(
+        &'a self,
+        scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,
+        assignment: crate::wal::v8::prepare::WalV8BatchAssignment,
+        admission_guard: crate::wal::v8::parallel::WalV8ParallelAdmissionGuard,
+    ) -> Result<(
+        Option<u64>,
+        Option<crate::wal::v8::leader::WalV8FrameJob<'a>>,
+    )> {
+        let wal = self
+            .wal
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("PITR WAL is not configured"))?;
+        anyhow::ensure!(
+            wal.is_v8() && wal.is_parallel(),
+            "prepared v8 batch requires a Parallel v8 WAL"
+        );
+        let (ticket, frame_job) =
+            wal.finish_v8_preassigned_point_batch(scratch, assignment, admission_guard)?;
+        self.last_ticket
+            .fetch_max(ticket + 1, std::sync::atomic::Ordering::Release);
+
+        Ok((Some(ticket), Some(frame_job)))
+    }
+
     pub(crate) fn admit_prepared_v8_point_pitr_wal_batch_only_with_guard<'a>(
         &'a self,
         scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,

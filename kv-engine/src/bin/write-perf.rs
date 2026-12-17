@@ -577,6 +577,8 @@ struct WalRunInfo {
     v8_max_inflight_tickets: Option<usize>,
     v8_native_prep_permits: Option<usize>,
     v8_native_direct_tokio_point: Option<bool>,
+    v8_native_batch_sequencer: Option<bool>,
+    v8_native_batch_sequencer_max: Option<usize>,
 }
 
 impl WalRunInfo {
@@ -588,6 +590,8 @@ impl WalRunInfo {
             v8_max_inflight_tickets: None,
             v8_native_prep_permits: None,
             v8_native_direct_tokio_point: None,
+            v8_native_batch_sequencer: None,
+            v8_native_batch_sequencer_max: None,
         }
     }
 
@@ -1491,6 +1495,10 @@ struct MeasurementParams {
     v8_native_prep_permits: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     v8_native_direct_tokio_point: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    v8_native_batch_sequencer: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    v8_native_batch_sequencer_max: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wal_runtime_counters_available: Option<bool>,
     settle_timeout_secs: Option<u64>,
@@ -6788,6 +6796,8 @@ fn pitr_wal_run_info(
     v8_max_inflight_tickets: Option<usize>,
     v8_native_prep_permits: Option<usize>,
     v8_native_direct_tokio_point: Option<bool>,
+    v8_native_batch_sequencer: Option<bool>,
+    v8_native_batch_sequencer_max: Option<usize>,
 ) -> Result<WalRunInfo> {
     let format_version = status
         .active_wal_format_version
@@ -6806,6 +6816,8 @@ fn pitr_wal_run_info(
         v8_max_inflight_tickets,
         v8_native_prep_permits,
         v8_native_direct_tokio_point,
+        v8_native_batch_sequencer,
+        v8_native_batch_sequencer_max,
     })
 }
 
@@ -6882,6 +6894,8 @@ fn enable_pitr_for_workload(
         engine.v8_max_inflight_tickets(),
         engine.v8_native_preparation_permits(),
         Some(engine.v8_native_direct_tokio_point()),
+        Some(engine.v8_native_batch_sequencer()),
+        Some(engine.v8_native_batch_sequencer_max()),
     )?;
     ensure!(
         actual.format_version == expected_version,
@@ -7264,6 +7278,8 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
             v8_native_prep_permits: wal_run_info.v8_native_prep_permits,
             v8_native_direct_tokio_point: wal_run_info.v8_native_direct_tokio_point,
+            v8_native_batch_sequencer: wal_run_info.v8_native_batch_sequencer,
+            v8_native_batch_sequencer_max: wal_run_info.v8_native_batch_sequencer_max,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -7493,6 +7509,8 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
             v8_native_prep_permits: wal_run_info.v8_native_prep_permits,
             v8_native_direct_tokio_point: wal_run_info.v8_native_direct_tokio_point,
+            v8_native_batch_sequencer: wal_run_info.v8_native_batch_sequencer,
+            v8_native_batch_sequencer_max: wal_run_info.v8_native_batch_sequencer_max,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -7755,6 +7773,8 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
             v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
             v8_native_prep_permits: wal_run_info.v8_native_prep_permits,
             v8_native_direct_tokio_point: wal_run_info.v8_native_direct_tokio_point,
+            v8_native_batch_sequencer: wal_run_info.v8_native_batch_sequencer,
+            v8_native_batch_sequencer_max: wal_run_info.v8_native_batch_sequencer_max,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -8093,6 +8113,8 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
             v8_max_inflight_tickets: wal_run_info.v8_max_inflight_tickets,
             v8_native_prep_permits: wal_run_info.v8_native_prep_permits,
             v8_native_direct_tokio_point: wal_run_info.v8_native_direct_tokio_point,
+            v8_native_batch_sequencer: wal_run_info.v8_native_batch_sequencer,
+            v8_native_batch_sequencer_max: wal_run_info.v8_native_batch_sequencer_max,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -13116,6 +13138,8 @@ mod tests {
             v8_max_inflight_tickets: None,
             v8_native_prep_permits: None,
             v8_native_direct_tokio_point: None,
+            v8_native_batch_sequencer: None,
+            v8_native_batch_sequencer_max: None,
         };
         assert_eq!(
             effective_wal_v8_durability_sample_every(None, Some(128), v8_parallel, true),
@@ -13142,6 +13166,8 @@ mod tests {
                     v8_max_inflight_tickets: None,
                     v8_native_prep_permits: None,
                     v8_native_direct_tokio_point: None,
+                    v8_native_batch_sequencer: None,
+                    v8_native_batch_sequencer_max: None,
                 },
                 false,
             ),
@@ -13550,6 +13576,8 @@ mod tests {
                 v8_max_inflight_tickets: None,
                 v8_native_prep_permits: None,
                 v8_native_direct_tokio_point: None,
+                v8_native_batch_sequencer: None,
+                v8_native_batch_sequencer_max: None,
             }
             .runtime_counters_available(),
             cfg!(feature = "bench")

@@ -5032,4 +5032,194 @@ mod tests {
         assert_eq!(reopened.get(b"inner-abort-k").unwrap(), None);
         reopened.close_async().await.unwrap();
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v8_native_direct_tokio_point_batch_sequencer_64_tasks_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            let _batch_seq = crate::mvcc::V8NativeBatchSequencerTestGuard::set(true, 16);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+        assert!(engine.v8_native_direct_tokio_point());
+        assert!(engine.v8_native_batch_sequencer());
+        assert_eq!(engine.v8_native_batch_sequencer_max(), 16);
+
+        let mut handles = Vec::with_capacity(64);
+        for task_id in 0..64usize {
+            let e = Arc::clone(&engine);
+            handles.push(tokio::spawn(async move {
+                for op in 0..8usize {
+                    let key = format!("batch-seq-{task_id:02}-{op:02}");
+                    let val = format!("val-{task_id:02}-{op:02}");
+                    e.put_async(key.as_bytes(), val.as_bytes()).await.unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        engine.close_async().await.unwrap();
+        drop(engine);
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db_path, options(), WalIoMode::Parallel).unwrap();
+        for task_id in 0..64usize {
+            for op in 0..8usize {
+                let key = format!("batch-seq-{task_id:02}-{op:02}");
+                let val = format!("val-{task_id:02}-{op:02}");
+                assert_eq!(
+                    reopened.get(key.as_bytes()).unwrap(),
+                    Some(Bytes::from(val))
+                );
+            }
+        }
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v8_native_direct_tokio_point_batch_sequencer_pre_drain_cancel_releases_credit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            let _batch_seq = crate::mvcc::V8NativeBatchSequencerTestGuard::set(true, 16);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+        let mvcc = engine.inner.mvcc.as_ref().unwrap().clone();
+        let memtable = engine.inner.state.load().memtable.clone();
+        let bytes = crate::wal::v8::prepare::PreparedWalV8Batch::<()>::point_put_reserved_bytes(
+            b"pre-drain-k".len(),
+            b"pre-drain-v".len(),
+        )
+        .unwrap();
+        let credit = memtable
+            .acquire_v8_async_resource_credit(bytes)
+            .unwrap()
+            .await
+            .unwrap();
+        let admission = Arc::new(engine.inner.lifecycle.admit_write().unwrap());
+
+        // Hold `write_lock` while a leader task is active, enqueue a follower, then abort
+        // the follower before `write_lock` is released so it cancels pre-drain without poison.
+        let leader_engine = Arc::clone(&engine);
+        let write_guard = mvcc.write_lock.lock();
+        let leader =
+            tokio::spawn(async move { leader_engine.put_async(b"leader-k", b"leader-v").await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !mvcc.v8_direct_tokio_sequencer_state().0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "leader did not become active in sequencer"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        let follower_engine = Arc::clone(&engine);
+        let follower_mvcc = Arc::clone(&mvcc);
+        let follower_memtable = Arc::clone(&memtable);
+        let follower = tokio::spawn(async move {
+            follower_mvcc
+                .write_v8_point_direct_tokio(
+                    &follower_engine.inner,
+                    &follower_memtable,
+                    (b"pre-drain-k", b"pre-drain-v"),
+                    credit,
+                    &admission,
+                    || {},
+                )
+                .await
+        });
+        let waiter_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while mvcc.v8_direct_tokio_sequencer_state().1 != 1 {
+            assert!(
+                std::time::Instant::now() < waiter_deadline,
+                "follower did not enqueue in sequencer"
+            );
+            tokio::task::yield_now().await;
+        }
+        follower.abort();
+        assert!(matches!(follower.await, Err(e) if e.is_cancelled()));
+        drop(write_guard);
+
+        leader.await.unwrap().unwrap();
+
+        // Engine must remain unpoisoned and subsequent writes must succeed.
+        engine
+            .put_async(b"post-cancel-k", b"post-cancel-v")
+            .await
+            .unwrap();
+        engine.close_async().await.unwrap();
+        drop(engine);
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db_path, options(), WalIoMode::Parallel).unwrap();
+        assert_eq!(
+            reopened.get(b"leader-k").unwrap(),
+            Some(Bytes::from_static(b"leader-v"))
+        );
+        assert_eq!(reopened.get(b"pre-drain-k").unwrap(), None);
+        assert_eq!(
+            reopened.get(b"post-cancel-k").unwrap(),
+            Some(Bytes::from_static(b"post-cancel-v"))
+        );
+        reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn v8_native_direct_tokio_point_batch_sequencer_partial_rotation_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let Some(engine) = crate::wal::v8::leader::with_v8_native_async_for_test(|| {
+            let _direct = crate::mvcc::V8NativeDirectTokioPointTestGuard::set(true);
+            let _batch_seq = crate::mvcc::V8NativeBatchSequencerTestGuard::set(true, 16);
+            open_v8_pitr_engine(dir.path(), false)
+        })
+        .unwrap() else {
+            return;
+        };
+
+        // Write enough 16 KiB-ish values across concurrent tasks to cross multiple
+        // memtable/WAL segment rotations under batched sequencing.
+        let mut handles = Vec::with_capacity(16);
+        let value = vec![b'x'; 8192];
+        for task_id in 0..16usize {
+            let e = Arc::clone(&engine);
+            let v = value.clone();
+            handles.push(tokio::spawn(async move {
+                for op in 0..16usize {
+                    let key = format!("rot-{task_id:02}-{op:02}");
+                    e.put_async(key.as_bytes(), &v).await.unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        engine.close_async().await.unwrap();
+        drop(engine);
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db_path, options(), WalIoMode::Parallel).unwrap();
+        for task_id in 0..16usize {
+            for op in 0..16usize {
+                let key = format!("rot-{task_id:02}-{op:02}");
+                assert_eq!(
+                    reopened.get(key.as_bytes()).unwrap().map(|b| b.len()),
+                    Some(8192)
+                );
+            }
+        }
+        reopened.close_async().await.unwrap();
+    }
 }
