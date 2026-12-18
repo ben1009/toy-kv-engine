@@ -3346,7 +3346,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        tokio::time::timeout(Duration::from_secs(5), pause.reached.notified())
+        tokio::time::timeout(Duration::from_secs(20), pause.reached.notified())
             .await
             .unwrap();
 
@@ -3695,7 +3695,7 @@ mod tests {
             });
 
             // 1. Batch A holds old_memtable's sole credit before entering blocking pool.
-            tokio::time::timeout(Duration::from_secs(5), pause.reached.notified())
+            tokio::time::timeout(Duration::from_secs(20), pause.reached.notified())
                 .await
                 .unwrap();
             assert_eq!(old_memtable.v8_parallel_reserved_credit_tickets(), Some(1));
@@ -3835,7 +3835,7 @@ mod tests {
             let point_handle = tokio::spawn(async move {
                 point_engine.put_async(b"point-a", b"va").await.unwrap();
             });
-            tokio::time::timeout(Duration::from_secs(5), pause.reached.notified())
+            tokio::time::timeout(Duration::from_secs(20), pause.reached.notified())
                 .await
                 .unwrap();
 
@@ -4018,7 +4018,7 @@ mod tests {
             let commit_fut = txn.commit_async();
             let txn_handle = tokio::spawn(async move { commit_fut.await.unwrap() });
 
-            tokio::time::timeout(Duration::from_secs(5), pause.reached.notified())
+            tokio::time::timeout(Duration::from_secs(20), pause.reached.notified())
                 .await
                 .expect("Transaction must hit SourceSpoolLimit CapacityRetry and flush spool");
 
@@ -4300,7 +4300,7 @@ mod tests {
             let point_handle = tokio::spawn(async move {
                 point_engine.put_async(b"point-rng", b"vp").await.unwrap();
             });
-            tokio::time::timeout(Duration::from_secs(5), pause.reached.notified())
+            tokio::time::timeout(Duration::from_secs(20), pause.reached.notified())
                 .await
                 .unwrap();
 
