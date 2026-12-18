@@ -32,6 +32,9 @@
 
 ## 2. Formal 30-Run Results (3-Rep Medians & Paired Deltas)
 
+- Paired deltas (`B / A`) are medians of the 3 per-rep paired percentage changes `(B_i - A_i) / A_i`, not ratios of arm medians.
+- `QD_bn = nvme_write_ticks_ms / (bench_s * 1000.0)` (cumulative NVMe write ticks from `/proc/diskstats` normalized by the `bench_s` measurement window).
+
 | Workload | Metric | `full_lookahead` | `point_only_lookahead` | Paired Delta (`B / A`) |
 | :--- | :--- | ---: | ---: | ---: |
 | **point_c1** | TPS (`bench_s` / `el_s`) | 10,568.47 / 10,443.37 | 8,930.16 / 8,841.85 | **-2.41%** / -2.45% |
@@ -70,8 +73,8 @@
 ## 3. Findings & Measurement Limits
 
 1. **Pure Batch (`batch64_t16`)**: `PointOnlyLookahead` skips zero-init (`initialized_bytes = 0` in `sanity_batch_ponly`) and captures the full Batch improvement: `+43.39%` bench TPS (`+24.08%` elapsed), `-35.19%` P99, and `-48.35%` `B/put`.
-2. **Pure Point (`C1`, `C32`, `C128`)**: Throughput is near parity (`C1` `-2.41%`, `C32` `-3.53%`, `C128` `+1.28%`), **but tail latency regresses at low/medium concurrency** (`C1` P99 `+58.88%` / P99.9 `+63.67%`, `C32` P99 `+33.14%`), and `C128` `QD_bn` increases `+31.89%`.
-3. **Mixed (`mixed_t16_b2`)**: Total bench TPS drops `-7.42%` (point `-10.88%`, batch `-5.62%`), consistent with mixed groups falling back to uninitialized extents when batch entries are present.
+2. **Pure Point (`C1`, `C32`, `C128`)**: `point_c128` (`+1.28%` bench TPS) is near parity with `+31.89%` higher `QD_bn`, while `point_c32` drops `-3.53%` (`+33.14%` P99). `point_c1` shows high run-to-run variance across the 3 paired reps (`+0.61%`, `-2.41%`, `-17.52%`), with a sharp tail-rep drop alongside large P99 (`+58.88%`) and P99.9 (`+63.67%`) regressions.
+3. **Mixed (`mixed_t16_b2`)**: Total bench TPS drops `-7.42%` (point `-10.88%`, batch `-5.62%`). By inspection of `register_extent_policy`, policy selection is per 1 MiB extent on first touch (or speculative background preparation), rather than per request or per group: once a 1 MiB extent is tagged `FallocateOnly`, subsequent point writes in that extent write to uninitialized space. This is a hypothesis from code inspection pending actual extent-policy hit counters.
 4. **Measurement limits**: `point_c128` and `batch64_t16` bench windows are short (~0.25–0.67 s), and only `ext4` was tested (no XFS comparison).
 
 ## 4. Archived Files
