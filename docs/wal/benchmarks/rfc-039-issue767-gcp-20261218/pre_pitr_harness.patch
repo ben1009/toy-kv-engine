@@ -1,0 +1,169 @@
+diff --git a/kv-engine/src/bin/write-perf.rs b/kv-engine/src/bin/write-perf.rs
+index 9f8f03224c40b0be47c19ddd02e39e0d30e172d8..84250ac1ae5098457d60d0f1d5af71a1f401bb7f 100644
+--- a/kv-engine/src/bin/write-perf.rs
++++ b/kv-engine/src/bin/write-perf.rs
+@@ -941,6 +941,8 @@ struct LatencyRecord {
+     p50_ms: Option<f64>,
+     p95_ms: Option<f64>,
+     p99_ms: Option<f64>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    p999_ms: Option<f64>,
+     max_ms: Option<f64>,
+ }
+ 
+@@ -2994,6 +2996,7 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+     let value = vec![b'x'; cfg.value_size];
+     let num_keys = cfg.num;
+     let writer_threads = cfg.threads;
++    let sample_every = cfg.latency_sample_every;
+     let baseline = collect_counters(&engine)?;
+     let per_thread = num_keys / writer_threads;
+     let remainder = num_keys % writer_threads;
+@@ -3005,16 +3008,25 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+         handles.push(std::thread::spawn(move || {
+             let thread_ops = per_thread + usize::from(t < remainder);
+             let start_idx = t * per_thread + remainder.min(t);
++            let mut samples = Vec::new();
+             for i in 0..thread_ops {
++                let do_sample = sample_every.is_some_and(|n| n > 0 && i % n == 0);
++                let t0 = do_sample.then(Instant::now);
+                 eng.put(format!("key{:08}", start_idx + i).as_bytes(), &val)
+                     .expect("put failed");
++                if let Some(t0) = t0 {
++                    samples.push(t0.elapsed().as_nanos() as u64);
++                }
+             }
++            samples
+         }));
+     }
++    let mut all_samples = Vec::new();
+     for handle in handles {
+-        handle
++        let s = handle
+             .join()
+             .map_err(|_| anyhow!("writer thread panicked"))?;
++        all_samples.extend(s);
+     }
+     let elapsed = start.elapsed();
+     if cfg.profile {
+@@ -3025,7 +3037,7 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+     engine.close()?;
+     finalize_path(cfg, &path)?;
+ 
+-    Ok(vec![make_measurement(
++    let mut m = make_measurement(
+         cfg,
+         workload,
+         "concurrent",
+@@ -3035,6 +3047,7 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             value_size: Some(cfg.value_size),
+             threads: Some(writer_threads),
+             seed: Some(cfg.seed),
++            latency_sample_every: sample_every,
+             ..MeasurementParams::default()
+         },
+         MeasurementResult {
+@@ -3044,7 +3057,11 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             ..MeasurementResult::default()
+         },
+         counters,
+-    )])
++    );
++    if let Some(every) = sample_every {
++        m.record.latency = Some(latency_record(every, num_keys as u64, &all_samples));
++    }
++    Ok(vec![m])
+ }
+ 
+ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+@@ -3055,6 +3072,7 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
+     let value = vec![b'x'; cfg.value_size];
+     let num_keys = cfg.num;
+     let writer_threads = cfg.threads;
++    let sample_every = cfg.latency_sample_every;
+     let baseline = collect_counters(&engine)?;
+     let per_thread = num_keys / writer_threads;
+     let remainder = num_keys % writer_threads;
+@@ -3067,6 +3085,8 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
+         handles.push(std::thread::spawn(move || {
+             let thread_ops = per_thread + usize::from(t < remainder);
+             let start_idx = t * per_thread + remainder.min(t);
++            let mut samples = Vec::new();
++            let mut batches = 0usize;
+             let mut next = 0usize;
+             while next < thread_ops {
+                 let current_batch = (thread_ops - next).min(batch_size);
+@@ -3078,15 +3098,26 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
+                     .iter()
+                     .map(|key| WriteBatchRecord::Put(key.as_slice(), val.as_slice()))
+                     .collect();
++                let do_sample = sample_every.is_some_and(|n| n > 0 && batches % n == 0);
++                let t0 = do_sample.then(Instant::now);
+                 eng.write_batch(&batch).expect("write_batch failed");
++                if let Some(t0) = t0 {
++                    samples.push(t0.elapsed().as_nanos() as u64);
++                }
+                 next += current_batch;
++                batches += 1;
+             }
++            (samples, batches as u64)
+         }));
+     }
++    let mut all_samples = Vec::new();
++    let mut total_batches = 0u64;
+     for handle in handles {
+-        handle
++        let (s, b) = handle
+             .join()
+             .map_err(|_| anyhow!("writer thread panicked"))?;
++        all_samples.extend(s);
++        total_batches += b;
+     }
+     let elapsed = start.elapsed();
+     if cfg.profile {
+@@ -3097,7 +3128,7 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
+     engine.close()?;
+     finalize_path(cfg, &path)?;
+ 
+-    Ok(vec![make_measurement(
++    let mut m = make_measurement(
+         cfg,
+         workload,
+         format!("concurrent_batch_{batch_size}"),
+@@ -3108,6 +3139,7 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
+             batch_size: Some(batch_size),
+             threads: Some(writer_threads),
+             seed: Some(cfg.seed),
++            latency_sample_every: sample_every,
+             ..MeasurementParams::default()
+         },
+         MeasurementResult {
+@@ -3117,7 +3149,11 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
+             ..MeasurementResult::default()
+         },
+         counters,
+-    )])
++    );
++    if let Some(every) = sample_every {
++        m.record.latency = Some(latency_record(every, total_batches, &all_samples));
++    }
++    Ok(vec![m])
+ }
+ 
+ fn run_wal_batch_delete_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+@@ -4460,6 +4496,7 @@ fn latency_record(
+             p50_ms: None,
+             p95_ms: None,
+             p99_ms: None,
++            p999_ms: None,
+             max_ms: None,
+         };
+     }
+@@ -4476,6 +4513,7 @@ fn latency_record(
+         p50_ms: Some(percentile_latency_ms(&sorted, 0.50)),
+         p95_ms: Some(percentile_latency_ms(&sorted, 0.95)),
+         p99_ms: Some(percentile_latency_ms(&sorted, 0.99)),
++        p999_ms: Some(percentile_latency_ms(&sorted, 0.999)),
+         max_ms: sorted.last().map(|sample| *sample as f64 / 1_000_000.0),
+     }
+ }
