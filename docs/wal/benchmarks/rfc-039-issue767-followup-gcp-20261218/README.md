@@ -7,7 +7,7 @@
 1. **Part A — Matched-Memtable (`512 MiB`) V8 vs RocksDB `v11.14.0` (70 formal non-`bench` runs, 0 flushes verified on both engines)**:
    - Raising RocksDB's `write_buffer_size` from `256 MiB` to `512 MiB` eliminated its `Batch16`/`Batch64` memtable flushes (`flush_count=0` across all 35 RocksDB runs; `sst_cnt=0` across all 35 V8 runs), lifting RocksDB `Batch16`/`Batch64` from `232.3K`/`216.9K` (in #768) to `253.9K`/`249.7K ops/s` (`366.5 MiB` written vs `635 MiB`, `QD_bn` `0.47–0.49`).
    - Even with zero flushes on both engines, **V8 `512 MiB` still beats RocksDB `512 MiB` by `+39.61%` (`C8`), `+39.08%` (`C16`), `+34.72%` (`C32`), `+5.42%` (`C128`), `+71.39%` (`Batch16`), and `+147.61%` (`Batch64`)** (`5/5` wins on `C8–C128` and `Batch16`/`Batch64`), and achieves lower `Batch64` tail latency (`2.997 / 3.912 ms` vs `5.880 / 6.280 ms` on `5,008` exact samples at `sample_every=1`).
-   - RocksDB retains the lead at `C1` (`+6.74%` over V8), `CPU/put` across all workloads (`29.67` vs `37.32 µs` at `C128`), Point `P99.9` (`1.703` vs `2.917 ms` at `C128`), `C128` full-process `elapsed_s` (`144,272.6` vs `129,055.0 ops/s`), and physical bytes written (`1,364` vs `8,741 B/put` at `C128`).
+   - RocksDB retains the lead at `C1` (`+6.74%` over V8), `CPU/put` across all workloads (`29.67` vs `37.32 µs` at `C128`), Point `P99.9` (`1.703` vs `2.917 ms` at `C128`), `C128` full-process `elapsed_s` (`144,272.6` vs `129,055.0 ops/s`, `-8.93%` paired median for V8), and physical bytes written (`1,364` vs `8,741 B/put` at `C128`).
 
 2. **Part B — Physical Write-Amplification Attribution (16 `--features bench` diagnostic runs)**:
    - Both `v8_1m` (`1 MiB` SST target) and `v8_512m` (`512 MiB` SST target) had **`sst=0` (0 SST flushes)** on `point_c128`, confirming memtable flushing contributed **0 B** to V8's `~8,757–8,786 B/put` at `C128`.
@@ -15,10 +15,11 @@
      - **4 KiB V8 WAL DATA frame padding**: `commit_bytes = 409,600,000 B` (**`4,096 B/put`**, `3.96×` logical KV).
      - **Frontier frames**: `11.7–12.9 MB` (`2,857–3,150` syncs, **`117–129 B/put`**).
      - **On-disk files total** (`pitr` + `wal` + `manifest`, `sst=0`): `423.7–424.7 MB` (**`4,237–4,247 B/put`**).
-     - **Block-layer residual (`nvme_write_bytes - on_disk_total_bytes`)**: **`+451.0 to +455.0 MB` (`+4,510 to +4,550 B/put`)** — an observed **`2.06×–2.08×`** multiplier over `on_disk_total_bytes` across every V8 workload (`C1`, `C8`, `C32`, `C128`, `Batch16`, `Batch64`). This consistent block-layer excess is consistent with `ext4` journaling/extent-conversion overhead under `fallocate` + `fdatasync`, and will be isolated separately (e.g., `data=writeback` / `XFS` / pre-zeroed).
+     - **User-space Extent Zero Initialization (`sliding_extent_preparation.initialized_bytes`)**: **`422.6–423.6 MB` (`4,226–4,236 B/put`)** across `3,224–3,232` chunks of `128 KiB` zero-writes (`write_all_at`) executed before writing DATA/Frontier frames. **Almost the entire `~2×` physical write amplification comes from this explicit zero-initialization pass**, not `ext4` journaling.
+     - **True filesystem/block-layer residual (`nvme_write_bytes - on_disk_total_bytes - initialized_bytes`)**: only **`+27.3 to +32.4 MB` (`3.12%–3.69%` of NVMe writes)** at `point_c128`, and **`2.01%–4.04%`** across all 14 V8 diagnostic runs.
 
 3. **Part C — 1 / 2 / 4 Local SSD Hardware Scaling (60 formal non-`bench` runs on `v8_512m`)**:
-   - **`4ssd` vs `1ssd` scaled linearly at high concurrency**: **`3.999×` (`+299.9%`)** on `point_c128` (`36,652.1 -> 146,578.0 ops/s`; SSD BW `338.1 -> 1,221.1 MiB/s`) and **`4.343×` (`+334.3%`)** on `batch64_t16` (`142,235.3 -> 617,752.3 ops/s`; SSD BW `340.8 -> 1,323.7 MiB/s`), proving V8's WAL pipeline scales with storage hardware bandwidth rather than hitting an internal software ceiling.
+   - **`4ssd` vs `1ssd` scaled near-linearly across 1 → 4 SSDs**: **`3.999×` (`+299.9%`)** on `point_c128` (`36,652.1 -> 146,578.0 ops/s`; SSD BW `338.1 -> 1,221.1 MiB/s`) and **`4.343×` (`+334.3%`)** on `batch64_t16` (`142,235.3 -> 617,752.3 ops/s`; SSD BW `340.8 -> 1,323.7 MiB/s`). This confirms V8's WAL pipeline scales up to 4 Local SSDs on this host, though it does **not** prove the absence of software bottlenecks beyond 4 SSDs or on faster NVMe devices.
    - **Confounds on `2ssd` and `1ssd`**: `2ssd` was freshly formatted with default `mkfs.ext4` (`lazy_itable_init=1`), so background `ext4_lazyinit` ran concurrently during `2ssd` runs and inflated `point_c128` NVMe writes from `833.1 MiB` (`4ssd`) to `1,505.5 MiB` (and `batch64_t16` rep 0–3 to `1,200–1,233 MiB` before dropping to `880.7 MiB` in rep 4), capping `2ssd` TPS at `1.26×` (`46,069.4 ops/s`) even while raw `2ssd` NVMe bandwidth doubled to `695.4–713.1 MiB/s`. `1ssd` also showed a smaller fresh-`mkfs` elevation (`921.7 MiB` on `point_c128`, `766.7 MiB` on `batch64_t16`).
 
 ---
@@ -28,7 +29,7 @@
 - **ToyKV**: `109529f5716f749ab38142bf01d8a3e5d690d7d1` (`rustc 1.102.0-nightly (75a3786af 2026-11-30)`), zero engine patches. Parts A & C used `--release --no-default-features --bin write-perf` (`wal_runtime_counters_available: false`); Part B used `--release --features bench --bin write-perf` (`wal_runtime_counters_available: true`; diagnostic TPS must not be compared to formal scores).
 - **RocksDB**: Upstream `facebook/rocksdb` tag `v11.14.0` (`3f56cbf410d680da46af16e6f19ab10da52be2f5`), `g++ 13.3.0 -O3 -std=c++20`, `--write-buffer-size-mib 512`, `OnFlushCompleted` `EventListener` (see [`rocksdb_effective_options_512m.txt`](rocksdb_effective_options_512m.txt)).
 - **V8 Env**: `TOYKV_WAL_V8_DURABILITY_MODE=native_async`, `TOYKV_WAL_V8_BATCH_ADMISSION_MAX=1`, `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=128`, `TOYKV_WAL_V8_NATIVE_PREP_PERMITS=16`, `TOYKV_WAL_V8_NATIVE_DIRECT_TOKIO_POINT=1`, `TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER=0`, `TOYKV_WAL_V8_EXTENT_LOOKAHEAD=1`, `TOYKV_WAL_V8_EXTENT_WINDOW_KIB=1024`, `TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS` unset (default `8`).
-- **Host & Archive**: GCP `c4-standard-24-lssd` (`us-east1-b`, `taskset -c 0-15`), `146/146` completed (`summary.json`: `complete: true`, `remote-exit.json`: `failed: false`, `runs_started: 146`), archive SHA-256 `dfa164d3a5cf4dc900254a252ff33bd83c4dcfac9c750f57efb89ae656f54ac7`.
+- **Host, Timing Parity & Archive**: GCP `c4-standard-24-lssd` (`us-east1-b`, `taskset -c 0-15`), `146/146` completed (`summary.json`: `complete: true`, `remote-exit.json`: `failed: false`, `runs_started: 146`), archive SHA-256 `dfa164d3a5cf4dc900254a252ff33bd83c4dcfac9c750f57efb89ae656f54ac7`. Note on timing boundaries: `rocksdb_bench_v2.cpp` starts its `bench_s` timer after a thread barrier (excluding `pthread_create` overhead), whereas ToyKV `write-perf` starts `Instant::now()` before spawning writer threads/tasks (thread/task creation overhead is small relative to `bench_s` and is captured inside `elapsed_s` for both).
 - **Cloud cleanup**: All 5 temporary Terraform-managed GCP resources were destroyed and verified absent (`[]` across `instances`, `disks`, `firewall-rules`, `networks`, and `networks subnets`).
 
 Artifacts in this directory:
@@ -67,24 +68,24 @@ Artifacts in this directory:
 
 ## Part B: Physical Write-Amplification Attribution (16 Diagnostic Runs)
 
-| Run ID | Ops | Logical KV (MB) | `commit_bytes` (MB) | `frontier_bytes` (MB) | Syncs | `on_disk` SST (MB) | `on_disk` Total (MB) | NVMe Writes (MB) | B/put (NVMe) | Residual (`NVMe - disk`) | `NVMe / disk` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `partB_point_c1_v8_1m_rep0` | 100,000 | 103.5 | 409.6 | 409.6 | 100,000 | 0.0 | 820.3 | 1,690.9 | 16,909 | +870.6 MB | 2.061× |
-| `partB_point_c8_v8_1m_rep0` | 100,000 | 103.5 | 409.6 | 96.6 | 23,577 | 0.0 | 508.6 | 1,058.9 | 10,589 | +550.3 MB | 2.082× |
-| `partB_point_c32_v8_1m_rep0` | 100,000 | 103.5 | 409.6 | 33.2 | 8,107 | 0.0 | 445.7 | 926.0 | 9,260 | +480.3 MB | 2.078× |
-| `partB_point_c128_v8_1m_rep0` | 100,000 | 103.5 | 409.6 | 12.1 | 2,953 | 0.0 | 424.7 | 875.7 | 8,757 | +451.0 MB | 2.062× |
-| `partB_point_c128_v8_1m_rep1` | 100,000 | 103.5 | 409.6 | 12.9 | 3,150 | 0.0 | 424.7 | 876.3 | 8,763 | +451.6 MB | 2.063× |
-| `partB_batch16_t16_v8_1m_rep0` | 320,000 | 331.2 | 409.6 | 11.3 | 2,747 | 0.0 | 422.6 | 872.8 | 2,728 | +450.2 MB | 2.065× |
-| `partB_batch64_t16_v8_1m_rep0` | 320,000 | 331.2 | 348.2 | 2.9 | 719 | 0.0 | 352.4 | 718.0 | 2,244 | +365.7 MB | 2.038× |
-| `partB_point_c1_v8_512m_rep0` | 100,000 | 103.5 | 409.6 | 409.6 | 100,000 | 0.0 | 820.3 | 1,691.5 | 16,915 | +871.2 MB | 2.062× |
-| `partB_point_c8_v8_512m_rep0` | 100,000 | 103.5 | 409.6 | 96.0 | 23,428 | 0.0 | 508.6 | 1,052.2 | 10,522 | +543.6 MB | 2.069× |
-| `partB_point_c32_v8_512m_rep0` | 100,000 | 103.5 | 409.6 | 33.0 | 8,055 | 0.0 | 445.7 | 922.1 | 9,221 | +476.4 MB | 2.069× |
-| `partB_point_c128_v8_512m_rep0` | 100,000 | 103.5 | 409.6 | 11.7 | 2,857 | 0.0 | 423.7 | 878.6 | 8,786 | +455.0 MB | 2.074× |
-| `partB_point_c128_v8_512m_rep1` | 100,000 | 103.5 | 409.6 | 12.7 | 3,097 | 0.0 | 424.7 | 876.5 | 8,765 | +451.8 MB | 2.064× |
-| `partB_batch16_t16_v8_512m_rep0` | 320,000 | 331.2 | 409.6 | 11.3 | 2,768 | 0.0 | 422.6 | 874.8 | 2,734 | +452.2 MB | 2.070× |
-| `partB_batch64_t16_v8_512m_rep0` | 320,000 | 331.2 | 348.2 | 3.0 | 730 | 0.0 | 352.4 | 718.3 | 2,245 | +366.0 MB | 2.039× |
-| `partB_point_c128_v4_1m_rep0` | 100,000 | 103.5 | 409.6 | 0.0 | 7,126 | 107.5 | 108.6 | 1,131.1 | 11,311 | +1,022.4 MB | 10.413× |
-| `partB_batch64_t16_v4_1m_rep0` | 320,000 | 331.2 | 348.2 | 0.0 | 1,144 | 344.0 | 345.1 | 948.6 | 2,965 | +603.5 MB | 2.749× |
+| Run ID | Ops | Logical KV (MB) | `commit_bytes` (MB) | `frontier_bytes` (MB) | `on_disk` Total (MB) | `initialized_bytes` (MB) | NVMe Writes (MB) | B/put (NVMe) | True Residual (`NVMe - disk - init`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `partB_point_c1_v8_1m_rep0` | 100,000 | 103.5 | 409.6 | 409.6 | 820.3 | 819.2 | 1690.9 | 16,909 | +51.4 MB (3.04%) |
+| `partB_point_c8_v8_1m_rep0` | 100,000 | 103.5 | 409.6 | 96.6 | 508.6 | 507.5 | 1058.9 | 10,589 | +42.8 MB (4.04%) |
+| `partB_point_c32_v8_1m_rep0` | 100,000 | 103.5 | 409.6 | 33.2 | 445.7 | 444.6 | 926.0 | 9,260 | +35.7 MB (3.85%) |
+| `partB_point_c128_v8_1m_rep0` | 100,000 | 103.5 | 409.6 | 12.1 | 424.7 | 423.6 | 875.7 | 8,757 | +27.3 MB (3.12%) |
+| `partB_point_c128_v8_1m_rep1` | 100,000 | 103.5 | 409.6 | 12.9 | 424.7 | 423.6 | 876.3 | 8,763 | +27.9 MB (3.19%) |
+| `partB_batch16_t16_v8_1m_rep0` | 320,000 | 331.2 | 409.6 | 11.3 | 422.6 | 421.5 | 872.8 | 2,728 | +28.7 MB (3.29%) |
+| `partB_batch64_t16_v8_1m_rep0` | 320,000 | 331.2 | 348.2 | 2.9 | 352.4 | 351.3 | 718.0 | 2,244 | +14.4 MB (2.01%) |
+| `partB_point_c1_v8_512m_rep0` | 100,000 | 103.5 | 409.6 | 409.6 | 820.3 | 819.2 | 1691.5 | 16,915 | +52.0 MB (3.07%) |
+| `partB_point_c8_v8_512m_rep0` | 100,000 | 103.5 | 409.6 | 96.0 | 508.6 | 507.5 | 1052.2 | 10,522 | +36.1 MB (3.43%) |
+| `partB_point_c32_v8_512m_rep0` | 100,000 | 103.5 | 409.6 | 33.0 | 445.7 | 444.6 | 922.1 | 9,221 | +31.8 MB (3.45%) |
+| `partB_point_c128_v8_512m_rep0` | 100,000 | 103.5 | 409.6 | 11.7 | 423.7 | 422.6 | 878.6 | 8,786 | +32.4 MB (3.69%) |
+| `partB_point_c128_v8_512m_rep1` | 100,000 | 103.5 | 409.6 | 12.7 | 424.7 | 423.6 | 876.5 | 8,765 | +28.2 MB (3.21%) |
+| `partB_batch16_t16_v8_512m_rep0` | 320,000 | 331.2 | 409.6 | 11.3 | 422.6 | 421.5 | 874.8 | 2,734 | +30.7 MB (3.5%) |
+| `partB_batch64_t16_v8_512m_rep0` | 320,000 | 331.2 | 348.2 | 3.0 | 352.4 | 351.3 | 718.3 | 2,245 | +14.7 MB (2.04%) |
+| `partB_point_c128_v4_1m_rep0` | 100,000 | 103.5 | 409.6 | 0.0 | 108.6 | 0.0 | 1131.1 | 11,311 | +1022.4 MB (90.4%) |
+| `partB_batch64_t16_v4_1m_rep0` | 320,000 | 331.2 | 348.2 | 0.0 | 345.1 | 0.0 | 948.6 | 2,965 | +603.5 MB (63.62%) |
 
 *(All byte columns in Part B use decimal SI MB `10^6 B` so `logical_kv`, `commit_bytes`, `on_disk`, and `nvme_write_bytes` add up directly.)*
 
@@ -103,4 +104,6 @@ Artifacts in this directory:
 
 ## Next Steps
 
-- Begin **#763**: focus first on physical write-amplification reduction (4 KiB WAL DATA frame packing / sub-4 KiB coalescing and `ext4` `2.06×` block-layer amplification under `fallocate` + `fdatasync`), alongside Worker CPU Affinity and the remaining #763 items.
+1. **Z3 high-performance SSD baseline**: Run the frozen `main` V8 engine configuration against RocksDB `v11.14.0` on a Z3 Local SSD host to separate hardware-tier gains from software optimization gains.
+2. **#763 qualification**: Evaluate existing #763 optimizations (Worker CPU Affinity, prepare parallelism, hot-path allocations, ready-scan elimination).
+3. **Extent Zero Initialization A/B**: Isolate and test removing/deferring `initialized_bytes` zero-writes (`write_all_at`) to verify whether halving physical write amplification converts into higher throughput.
