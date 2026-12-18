@@ -906,6 +906,7 @@ pub enum WalExtentPreparationMode {
     Fallocate,
     Initialize,
     SlidingFallocate,
+    SlidingLookaheadFallocate,
     SlidingInitialize,
     SlidingLookahead,
     SlidingPointLookahead,
