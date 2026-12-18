@@ -101,6 +101,7 @@ const MAX_POINT_BUFFER_PREALLOCATIONS: usize = 16;
 const DATA_GROUP_JOIN_BUDGET: Duration = Duration::from_micros(10);
 const WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES: u64 = 1 << 20;
 const WAL_V8_EXTENT_LOOKAHEAD_ENV: &str = "TOYKV_WAL_V8_EXTENT_LOOKAHEAD";
+const WAL_V8_EXTENT_FALLOCATE_ONLY_ENV: &str = "TOYKV_WAL_V8_EXTENT_FALLOCATE_ONLY";
 const WAL_V8_EXTENT_WINDOW_KIB_ENV: &str = "TOYKV_WAL_V8_EXTENT_WINDOW_KIB";
 
 #[cfg(feature = "bench")]
@@ -1186,24 +1187,48 @@ impl WalExtentPreparationMode {
     }
 }
 
-fn wal_v8_extent_lookahead_from_value(value: Option<&OsStr>) -> Result<bool> {
+fn wal_v8_bool_env_from_value(env_name: &str, value: Option<&OsStr>) -> Result<bool> {
     match value {
         None => Ok(false),
         Some(value) => match value.to_str() {
             Some("0" | "false") => Ok(false),
             Some("1" | "true") => Ok(true),
-            Some(value) => anyhow::bail!(
-                "invalid {WAL_V8_EXTENT_LOOKAHEAD_ENV} {value:?}; expected `0`, `1`, `false`, or `true`"
-            ),
+            Some(value) => {
+                anyhow::bail!("invalid {env_name} {value:?}; expected `0`, `1`, `false`, or `true`")
+            }
             None => anyhow::bail!(
-                "{WAL_V8_EXTENT_LOOKAHEAD_ENV} is not valid UTF-8; expected `0`, `1`, `false`, or `true`"
+                "{env_name} is not valid UTF-8; expected `0`, `1`, `false`, or `true`"
             ),
         },
     }
 }
 
-fn wal_v8_extent_lookahead_from_environment() -> Result<bool> {
-    wal_v8_extent_lookahead_from_value(std::env::var_os(WAL_V8_EXTENT_LOOKAHEAD_ENV).as_deref())
+fn wal_v8_extent_lookahead_from_value(value: Option<&OsStr>) -> Result<bool> {
+    wal_v8_bool_env_from_value(WAL_V8_EXTENT_LOOKAHEAD_ENV, value)
+}
+
+fn wal_v8_extent_fallocate_only_from_value(value: Option<&OsStr>) -> Result<bool> {
+    wal_v8_bool_env_from_value(WAL_V8_EXTENT_FALLOCATE_ONLY_ENV, value)
+}
+
+fn wal_v8_extent_flags_from_values(
+    lookahead: Option<&OsStr>,
+    fallocate_only: Option<&OsStr>,
+) -> Result<(bool, bool)> {
+    let lookahead = wal_v8_extent_lookahead_from_value(lookahead)?;
+    let fallocate_only = wal_v8_extent_fallocate_only_from_value(fallocate_only)?;
+    ensure!(
+        !(lookahead && fallocate_only),
+        "{WAL_V8_EXTENT_LOOKAHEAD_ENV} and {WAL_V8_EXTENT_FALLOCATE_ONLY_ENV} cannot both be enabled"
+    );
+    Ok((lookahead, fallocate_only))
+}
+
+fn wal_v8_extent_flags_from_environment() -> Result<(bool, bool)> {
+    wal_v8_extent_flags_from_values(
+        std::env::var_os(WAL_V8_EXTENT_LOOKAHEAD_ENV).as_deref(),
+        std::env::var_os(WAL_V8_EXTENT_FALLOCATE_ONLY_ENV).as_deref(),
+    )
 }
 
 fn wal_v8_extent_window_bytes_from_value(value: Option<&OsStr>) -> Result<u64> {
@@ -1367,6 +1392,7 @@ pub(crate) enum WalV8ExtentPreparationPolicy {
     Disabled,
     FallocateOnly,
     Lookahead,
+    LookaheadFallocateOnly,
     PointOnlyLookahead,
     #[cfg(feature = "bench")]
     SlidingInitialize,
@@ -1962,6 +1988,7 @@ pub(crate) struct WalV8RequestedConfig {
     pub(crate) direct_completion_enabled: bool,
     pub(crate) frontier_mode: WalV8FrontierWriteMode,
     pub(crate) extent_lookahead: bool,
+    pub(crate) extent_fallocate_only: bool,
     pub(crate) extent_window_bytes: u64,
     pub(crate) point_buffer_preallocation_enabled: bool,
     pub(crate) coalesce_policy: WalV8CoalesceTargetPolicy,
@@ -2036,6 +2063,7 @@ impl WalV8RequestedConfig {
             direct_completion_enabled: false,
             frontier_mode: WalV8FrontierWriteMode::default(),
             extent_lookahead: false,
+            extent_fallocate_only: false,
             extent_window_bytes: WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES,
             point_buffer_preallocation_enabled: false,
             coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
@@ -2083,6 +2111,7 @@ impl WalV8RequestedConfig {
             direct_completion_enabled: true,
             frontier_mode: WalV8FrontierWriteMode::Direct,
             extent_lookahead: false,
+            extent_fallocate_only: false,
             extent_window_bytes: WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES,
             point_buffer_preallocation_enabled: true,
             coalesce_policy: WalV8CoalesceTargetPolicy::PointOnly(8),
@@ -2174,7 +2203,7 @@ impl WalV8RequestedConfig {
         } else {
             base.frontier_mode
         };
-        let extent_lookahead = wal_v8_extent_lookahead_from_environment()?;
+        let (extent_lookahead, extent_fallocate_only) = wal_v8_extent_flags_from_environment()?;
         let extent_window_bytes = wal_v8_extent_window_bytes_from_environment()?;
 
         #[cfg(feature = "bench")]
@@ -2225,7 +2254,14 @@ impl WalV8RequestedConfig {
         #[cfg(feature = "bench")]
         let progress_counters_enabled = progress_counters_enabled_from_environment(progress_mode)?;
         #[cfg(feature = "bench")]
-        let extent_preparation = bench_extent_override_from_environment()?;
+        let extent_preparation = {
+            let override_prep = bench_extent_override_from_environment()?;
+            ensure!(
+                !(override_prep.is_some() && extent_fallocate_only),
+                "{WAL_V8_EXTENT_PREPARATION_ENV} and {WAL_V8_EXTENT_FALLOCATE_ONLY_ENV} cannot both be set"
+            );
+            override_prep
+        };
         #[cfg(feature = "bench")]
         let extent_policy_storage = extent_policy_storage_kind_from_env()?;
         #[cfg(feature = "bench")]
@@ -2266,6 +2302,7 @@ impl WalV8RequestedConfig {
             direct_completion_enabled,
             frontier_mode,
             extent_lookahead,
+            extent_fallocate_only,
             extent_window_bytes,
             point_buffer_preallocation_enabled,
             coalesce_policy,
@@ -2584,11 +2621,18 @@ impl WalV8EffectiveConfig {
             let resolve_production_extent = || -> Result<(WalV8ExtentPreparationPolicy, u64)> {
                 let eligible = has_reservation_owner && ext_family_filesystem && o_direct_worker;
                 ensure!(
-                    !requested.extent_lookahead || eligible,
-                    "{WAL_V8_EXTENT_LOOKAHEAD_ENV} requires an ext4 WAL, an O_DIRECT DATA worker, and a quota owner"
+                    !(requested.extent_lookahead || requested.extent_fallocate_only) || eligible,
+                    "{} requires an ext4 WAL, an O_DIRECT DATA worker, and a quota owner",
+                    if requested.extent_fallocate_only {
+                        WAL_V8_EXTENT_FALLOCATE_ONLY_ENV
+                    } else {
+                        WAL_V8_EXTENT_LOOKAHEAD_ENV
+                    }
                 );
                 if eligible {
-                    let policy = if requested.extent_lookahead {
+                    let policy = if requested.extent_fallocate_only {
+                        WalV8ExtentPreparationPolicy::LookaheadFallocateOnly
+                    } else if requested.extent_lookahead {
                         WalV8ExtentPreparationPolicy::Lookahead
                     } else if requested.profile == WalV8Profile::Candidate {
                         WalV8ExtentPreparationPolicy::PointOnlyLookahead
@@ -2609,6 +2653,9 @@ impl WalV8EffectiveConfig {
                 let policy = match strategy {
                     WalV8ExtentPreparationStrategy::FallocateOnly => {
                         WalV8ExtentPreparationPolicy::FallocateOnly
+                    }
+                    WalV8ExtentPreparationStrategy::LookaheadFallocateOnly => {
+                        WalV8ExtentPreparationPolicy::LookaheadFallocateOnly
                     }
                     WalV8ExtentPreparationStrategy::Lookahead => {
                         WalV8ExtentPreparationPolicy::Lookahead
@@ -2658,6 +2705,7 @@ impl WalV8EffectiveConfig {
                     None => {
                         if requested.profile == WalV8Profile::Candidate
                             || requested.extent_lookahead
+                            || requested.extent_fallocate_only
                         {
                             resolve_production_extent()?
                         } else {
@@ -3472,6 +3520,7 @@ enum WalV8ExtentPolicy {
 enum WalV8ExtentPreparationStrategy {
     FallocateOnly,
     Lookahead,
+    LookaheadFallocateOnly,
     PointOnlyLookahead,
 }
 
@@ -3482,6 +3531,10 @@ impl WalV8ExtentPreparationStrategy {
 
     const fn is_point_only(self) -> bool {
         matches!(self, Self::PointOnlyLookahead)
+    }
+
+    const fn zero_initialize(self) -> bool {
+        !matches!(self, Self::FallocateOnly | Self::LookaheadFallocateOnly)
     }
 }
 
@@ -4016,6 +4069,7 @@ impl WalV8ExtentPreallocator {
     ) -> Result<Self> {
         let lookahead = strategy.uses_lookahead();
         let point_only_lookahead = strategy.is_point_only();
+        let zero_initialize = strategy.zero_initialize();
         #[cfg(not(feature = "bench"))]
         let _extent_policy_scan_diagnostics_enabled = extent_policy_scan_diagnostics_enabled;
         ensure!(
@@ -4158,6 +4212,7 @@ impl WalV8ExtentPreallocator {
                             max_file_size,
                             window_bytes,
                             point_only_lookahead,
+                            zero_initialize,
                             #[cfg(test)]
                             worker_hook,
                         }
@@ -5115,6 +5170,8 @@ impl WalV8ExtentPreallocator {
         WalV8SlidingExtentPreparationDiagnostics {
             mode: if self.strategy.is_point_only() {
                 WalExtentPreparationMode::SlidingPointLookahead
+            } else if !self.strategy.zero_initialize() {
+                WalExtentPreparationMode::SlidingFallocate
             } else if self.strategy.uses_lookahead() {
                 WalExtentPreparationMode::SlidingLookahead
             } else {
@@ -5169,6 +5226,7 @@ struct WalV8ExtentLookaheadWorker {
     max_file_size: u64,
     window_bytes: u64,
     point_only_lookahead: bool,
+    zero_initialize: bool,
     #[cfg(test)]
     worker_hook: WalV8LookaheadWorkerHook,
 }
@@ -5189,13 +5247,14 @@ impl WalV8ExtentLookaheadWorker {
             max_file_size,
             window_bytes,
             point_only_lookahead,
+            zero_initialize,
             #[cfg(test)]
             worker_hook,
         } = self;
         let chunk_bytes = WAL_V8_EXTENT_PREPARATION_CHUNK_BYTES as u64;
         #[cfg(feature = "bench")]
         let mut worker_cpu_checkpoint = digest::thread_cpu_time_ns();
-        let mut zeros = DirectBuf::new(chunk_bytes as usize);
+        let mut zeros = zero_initialize.then(|| DirectBuf::new(chunk_bytes as usize));
         while requests.recv().is_ok() {
             let (_preparation_timer, _preparation) =
                 mutex_diagnostics::lock(&preparation_lock, MutexLockKind::ExtentPreparation);
@@ -5352,7 +5411,9 @@ impl WalV8ExtentLookaheadWorker {
                         .checked_add(window_bytes)
                         .context("V8 extent lookahead window end overflows")?
                         .min(allocated_end);
-                    let extent_policy = if point_only_lookahead {
+                    let extent_policy = if !zero_initialize {
+                        WalV8ExtentPolicy::FallocateOnly
+                    } else if point_only_lookahead {
                         let policy = state_guard
                             .extent_policies
                             .insert_if_absent(extent_start, WalV8ExtentPolicy::FallocateOnly)?;
@@ -5400,6 +5461,9 @@ impl WalV8ExtentLookaheadWorker {
                         initialized_start,
                         initialized_end,
                         || {
+                            let zeros = zeros
+                                .as_mut()
+                                .expect("zero-init buffer required when zero_initialize is true");
                             zeros.zero_range(0, chunk_len);
                             data_file
                                 .write_all_at(
@@ -15822,6 +15886,7 @@ impl WalV8LeaderWriter {
             let extent_policy_ok = match effective_config.extent_policy {
                 WalV8ExtentPreparationPolicy::Disabled => true,
                 WalV8ExtentPreparationPolicy::Lookahead
+                | WalV8ExtentPreparationPolicy::LookaheadFallocateOnly
                 | WalV8ExtentPreparationPolicy::PointOnlyLookahead => {
                     #[cfg(feature = "bench")]
                     {
@@ -15921,6 +15986,7 @@ impl WalV8LeaderWriter {
                 WalV8ExtentPreparationPolicy::Disabled => (None, None),
                 WalV8ExtentPreparationPolicy::FallocateOnly
                 | WalV8ExtentPreparationPolicy::Lookahead
+                | WalV8ExtentPreparationPolicy::LookaheadFallocateOnly
                 | WalV8ExtentPreparationPolicy::PointOnlyLookahead => {
                     let strategy = match effective_config.extent_policy {
                         WalV8ExtentPreparationPolicy::FallocateOnly => {
@@ -15928,6 +15994,9 @@ impl WalV8LeaderWriter {
                         }
                         WalV8ExtentPreparationPolicy::Lookahead => {
                             WalV8ExtentPreparationStrategy::Lookahead
+                        }
+                        WalV8ExtentPreparationPolicy::LookaheadFallocateOnly => {
+                            WalV8ExtentPreparationStrategy::LookaheadFallocateOnly
                         }
                         WalV8ExtentPreparationPolicy::PointOnlyLookahead => {
                             WalV8ExtentPreparationStrategy::PointOnlyLookahead
@@ -46129,6 +46198,241 @@ mod tests {
             required_next
         );
         drop(owner);
+        Ok(())
+    }
+
+    #[test]
+    fn extent_fallocate_only_env_parsing_and_conflict() -> Result<()> {
+        assert!(!wal_v8_extent_fallocate_only_from_value(None)?);
+        assert!(!wal_v8_extent_fallocate_only_from_value(Some(OsStr::new(
+            "0"
+        )))?);
+        assert!(!wal_v8_extent_fallocate_only_from_value(Some(OsStr::new(
+            "false"
+        )))?);
+        assert!(wal_v8_extent_fallocate_only_from_value(Some(OsStr::new(
+            "1"
+        )))?);
+        assert!(wal_v8_extent_fallocate_only_from_value(Some(OsStr::new(
+            "true"
+        )))?);
+        assert!(wal_v8_extent_fallocate_only_from_value(Some(OsStr::new("yes"))).is_err());
+
+        assert_eq!(
+            wal_v8_extent_flags_from_values(None, Some(OsStr::new("1")))?,
+            (false, true)
+        );
+        assert_eq!(
+            wal_v8_extent_flags_from_values(Some(OsStr::new("1")), Some(OsStr::new("0")))?,
+            (true, false)
+        );
+        assert!(
+            wal_v8_extent_flags_from_values(Some(OsStr::new("1")), Some(OsStr::new("1"))).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extent_fallocate_only_resolves_for_candidate_and_rejects_ineligible() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fallocate-only-resolve.wal");
+        let buffered_file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+
+        let requested = WalV8RequestedConfig {
+            extent_fallocate_only: true,
+            ..WalV8RequestedConfig::candidate()
+        };
+        assert!(WalV8EffectiveConfig::resolve(&requested, &buffered_file, false).is_err());
+
+        if let Ok(direct_file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+        {
+            assert!(WalV8EffectiveConfig::resolve(&requested, &direct_file, false).is_err());
+            let default_candidate = WalV8RequestedConfig::candidate();
+            let default_effective =
+                WalV8EffectiveConfig::resolve(&default_candidate, &direct_file, true)?;
+            if default_effective.ext_family_filesystem {
+                let effective = WalV8EffectiveConfig::resolve(&requested, &direct_file, true)?;
+                assert_eq!(
+                    effective.extent_policy,
+                    WalV8ExtentPreparationPolicy::LookaheadFallocateOnly
+                );
+                assert_eq!(effective.extent_window_bytes, requested.extent_window_bytes);
+                assert_eq!(
+                    default_effective.extent_policy,
+                    WalV8ExtentPreparationPolicy::PointOnlyLookahead
+                );
+            } else {
+                assert!(WalV8EffectiveConfig::resolve(&requested, &direct_file, true).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lookahead_fallocate_only_preallocator_skips_zero_init_and_accounts_quota() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("lookahead-fallocate-only.wal");
+        let window_bytes = WAL_V8_EXTENT_PREPARATION_CHUNK_BYTES as u64 * 2;
+        let max_file_size = 4 * 1024 * 1024;
+        let installed = install_empty(&path, header())?;
+        let start_offset = installed.image_len;
+        let required_end = start_offset + FRAME_LEN_U64;
+        let window_end = start_offset + window_bytes;
+        let slack_bytes = window_end - required_end;
+        let max_source_spool_bytes = max_file_size + FIXED_IMAGE_TEST_BYTES + slack_bytes;
+        let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let (writer, owner) = open_accounted_writer(
+            &path,
+            &installed,
+            max_file_size,
+            max_source_spool_bytes,
+            FRAME_LEN_U64,
+            sync_file,
+        )?;
+        drop(writer);
+
+        let data_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)?;
+        let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let preallocator = WalV8ExtentPreallocator::new_with_strategy(
+            data_file,
+            &sync_file,
+            start_offset,
+            max_file_size,
+            window_bytes,
+            Some(Arc::clone(&owner)),
+            WalV8ExtentPreparationStrategy::LookaheadFallocateOnly,
+        )?;
+
+        assert!(preallocator.strategy.uses_lookahead());
+        assert!(!preallocator.strategy.zero_initialize());
+        preallocator.ensure_prepared_through(required_end)?;
+        {
+            let state = preallocator.state.lock();
+            assert!(state.prepared_end >= window_end);
+            assert_eq!(state.initialized_bytes, 0);
+        }
+        assert_eq!(
+            owner.image_owner().snapshot().source_spool_bytes,
+            FIXED_IMAGE_TEST_BYTES + slack_bytes
+        );
+
+        preallocator.consume_source_credit(start_offset, window_end)?;
+        preallocator.flush_pending_slack_releases()?;
+        assert_eq!(
+            owner.image_owner().snapshot().source_spool_bytes,
+            FIXED_IMAGE_TEST_BYTES
+        );
+        drop(owner);
+        Ok(())
+    }
+
+    #[test]
+    fn lookahead_fallocate_only_write_and_recovery() -> Result<()> {
+        struct OverrideReset;
+        impl Drop for OverrideReset {
+            fn drop(&mut self) {
+                WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(None));
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            target_sst_size: 64 * 1024 * 1024,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let mut requested = WalV8RequestedConfig::native_async();
+        requested.extent_fallocate_only = true;
+        WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(Some(requested)));
+        let _reset = OverrideReset;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let engine = match crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if is_io_uring_unavailable_error(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: Duration::from_secs(60),
+                max_segment_bytes: 16 * 1024 * 1024,
+                max_unarchived_bytes: 64 * 1024 * 1024,
+                max_source_spool_bytes: 128 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        }) {
+            let msg = format!("{error:#}");
+            if is_io_uring_unavailable_error(&error)
+                || msg.contains("requires an ext4 WAL, an O_DIRECT DATA worker, and a quota owner")
+            {
+                return Ok(());
+            }
+            return Err(error);
+        }
+
+        const N: usize = 32;
+        let payload = vec![b'z'; 1024];
+        rt.block_on(async {
+            for i in 0..N {
+                engine
+                    .put_async(format!("falloc-k-{i:03}").as_bytes(), &payload)
+                    .await?;
+            }
+            #[cfg(feature = "bench")]
+            {
+                let diag = engine
+                    .inner
+                    .state
+                    .load()
+                    .memtable
+                    .benchmark_wal_io_diagnostics()
+                    .context("expected V8 diagnostics")?;
+                if let Some(sliding) = diag.sliding_extent_preparation {
+                    assert_eq!(sliding.initialized_bytes, 0);
+                    assert_eq!(sliding.mode, WalExtentPreparationMode::SlidingFallocate);
+                }
+            }
+            engine.close_async().await
+        })?;
+
+        drop(engine);
+        let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+            &db,
+            opts,
+            crate::wal::WalIoMode::Parallel,
+        )?;
+        for i in 0..N {
+            assert_eq!(
+                reopened
+                    .get(format!("falloc-k-{i:03}").as_bytes())?
+                    .as_deref(),
+                Some(payload.as_slice())
+            );
+        }
+        reopened.close()?;
         Ok(())
     }
 }
