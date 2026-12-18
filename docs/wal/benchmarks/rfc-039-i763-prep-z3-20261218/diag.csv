@@ -1,0 +1,7 @@
+run_id,workload,arm,ops,bench_s,tps_bench,prep_wait_ns_per_put,commit_groups,kv_per_group,sync_count,cycle_us,fdatasync_us_per_sync,frontier_us_per_sync,v8_inflight_tickets_max,worker_data_writev_sqe_count,worker_fsync_sqe_count,fallback_out_of_order_count,v8_ticket_window_full_wait_count,v8_ticket_window_full_wait_ns
+diag_point_c128_p16,point_c128,p16,100000,0.654620,152760.36,225.12,3231,30.95,3231,202.61,77.48,72.02,128,16201,3231,6245,0,0
+diag_point_c128_p32,point_c128,p32,100000,0.676206,147883.87,217.31,3321,30.11,3321,203.62,77.86,72.12,128,16049,3321,7105,0,0
+diag_point_c128_p64,point_c128,p64,100000,0.657354,152124.96,209.61,3382,29.57,3382,194.37,73.35,69.52,128,16178,3382,6116,0,0
+diag_point_c32_p16,point_c32,p16,100000,0.924572,108158.20,208.26,8364,11.96,8364,110.54,37.86,39.58,32,21369,8364,5013,0,0
+diag_point_c32_p32,point_c32,p32,100000,0.946560,105645.74,220.78,8308,12.04,8308,113.93,40.64,40.28,32,21018,8308,5472,0,0
+diag_point_c32_p64,point_c32,p64,100000,0.911349,109727.42,228.77,8357,11.97,8357,109.05,38.88,39.34,32,21438,8357,5020,0,0
