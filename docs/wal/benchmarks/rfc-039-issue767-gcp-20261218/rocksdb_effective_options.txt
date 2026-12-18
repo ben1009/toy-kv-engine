@@ -1,0 +1,12 @@
+rocksdb_version=11.14.0
+create_if_missing=1
+disable_auto_compactions=1
+compression=kNoCompression
+write_buffer_size=268435456
+max_write_buffer_number=4
+use_fsync=0
+allow_concurrent_memtable_write=1
+enable_write_thread_adaptive_yield=1
+enable_pipelined_write=0
+write_options.disableWAL=0
+write_options.sync=1
