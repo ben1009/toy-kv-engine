@@ -46503,6 +46503,20 @@ mod tests {
             Ok(Some(engine))
         };
 
+        fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+            std::fs::create_dir_all(dst)?;
+            for entry in std::fs::read_dir(src)? {
+                let entry = entry?;
+                let target = dst.join(entry.file_name());
+                if entry.file_type()?.is_dir() {
+                    copy_dir_all(&entry.path(), &target)?;
+                } else {
+                    std::fs::copy(entry.path(), target)?;
+                }
+            }
+            Ok(())
+        }
+
         let _reset = OverrideReset;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -46512,6 +46526,7 @@ mod tests {
         {
             let dir = tempfile::tempdir()?;
             let db = dir.path().join("db");
+            let crash_db = dir.path().join("crash_db");
             let repo = dir.path().join("repo");
             let opts = crate::lsm_storage::LsmStorageOptions {
                 enable_wal: true,
@@ -46523,10 +46538,12 @@ mod tests {
             else {
                 return Ok(());
             };
+            copy_dir_all(&db, &crash_db)?;
+            rt.block_on(engine.close_async())?;
             drop(engine);
             WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(None));
             let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
-                &db,
+                &crash_db,
                 opts,
                 crate::wal::WalIoMode::Parallel,
             )?;
@@ -46538,6 +46555,7 @@ mod tests {
         {
             let dir = tempfile::tempdir()?;
             let db = dir.path().join("db");
+            let crash_db = dir.path().join("crash_db");
             let repo = dir.path().join("repo");
             let opts = crate::lsm_storage::LsmStorageOptions {
                 enable_wal: true,
@@ -46576,10 +46594,12 @@ mod tests {
                 }
                 Ok::<_, anyhow::Error>(())
             })?;
+            copy_dir_all(&db, &crash_db)?;
+            rt.block_on(engine.close_async())?;
             drop(engine);
             WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(None));
             let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
-                &db,
+                &crash_db,
                 opts,
                 crate::wal::WalIoMode::Parallel,
             )?;
@@ -46598,6 +46618,7 @@ mod tests {
         {
             let dir = tempfile::tempdir()?;
             let db = dir.path().join("db");
+            let crash_db = dir.path().join("crash_db");
             let repo = dir.path().join("repo");
             let opts = crate::lsm_storage::LsmStorageOptions {
                 enable_wal: true,
@@ -46648,10 +46669,12 @@ mod tests {
                 &engine.inner.state.load().memtable,
                 &initial_memtable
             ));
+            copy_dir_all(&db, &crash_db)?;
+            rt.block_on(engine.close_async())?;
             drop(engine);
             WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(None));
             let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
-                &db,
+                &crash_db,
                 opts,
                 crate::wal::WalIoMode::Parallel,
             )?;
