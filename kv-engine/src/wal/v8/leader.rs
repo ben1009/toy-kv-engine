@@ -1153,6 +1153,7 @@ impl WalExtentPreparationMode {
             Some("fallocate") => Self::Fallocate,
             Some("initialize") => Self::Initialize,
             Some("sliding-fallocate") => Self::SlidingFallocate,
+            Some("sliding-lookahead-fallocate") => Self::SlidingLookaheadFallocate,
             Some("sliding-initialize") => Self::SlidingInitialize,
             Some("sliding-lookahead") => Self::SlidingLookahead,
             Some("sliding-point-lookahead") => Self::SlidingPointLookahead,
@@ -1180,6 +1181,7 @@ impl WalExtentPreparationMode {
         matches!(
             self,
             Self::SlidingFallocate
+                | Self::SlidingLookaheadFallocate
                 | Self::SlidingInitialize
                 | Self::SlidingLookahead
                 | Self::SlidingPointLookahead
@@ -2689,6 +2691,13 @@ impl WalV8EffectiveConfig {
                             }
                             WalExtentPreparationMode::SlidingFallocate => {
                                 WalV8ExtentPreparationPolicy::FallocateOnly
+                            }
+                            WalExtentPreparationMode::SlidingLookaheadFallocate => {
+                                ensure!(
+                                    has_reservation_owner,
+                                    "sliding lookahead fallocate benchmark requires PITR quota accounting"
+                                );
+                                WalV8ExtentPreparationPolicy::LookaheadFallocateOnly
                             }
                             WalExtentPreparationMode::SlidingInitialize => {
                                 WalV8ExtentPreparationPolicy::SlidingInitialize
@@ -5170,8 +5179,11 @@ impl WalV8ExtentPreallocator {
         WalV8SlidingExtentPreparationDiagnostics {
             mode: if self.strategy.is_point_only() {
                 WalExtentPreparationMode::SlidingPointLookahead
-            } else if !self.strategy.zero_initialize() {
-                WalExtentPreparationMode::SlidingFallocate
+            } else if matches!(
+                self.strategy,
+                WalV8ExtentPreparationStrategy::LookaheadFallocateOnly
+            ) {
+                WalExtentPreparationMode::SlidingLookaheadFallocate
             } else if self.strategy.uses_lookahead() {
                 WalExtentPreparationMode::SlidingLookahead
             } else {
@@ -46410,10 +46422,14 @@ mod tests {
                     .memtable
                     .benchmark_wal_io_diagnostics()
                     .context("expected V8 diagnostics")?;
-                if let Some(sliding) = diag.sliding_extent_preparation {
-                    assert_eq!(sliding.initialized_bytes, 0);
-                    assert_eq!(sliding.mode, WalExtentPreparationMode::SlidingFallocate);
-                }
+                let sliding = diag
+                    .sliding_extent_preparation
+                    .expect("expected sliding_extent_preparation diagnostics");
+                assert_eq!(sliding.initialized_bytes, 0);
+                assert_eq!(
+                    sliding.mode,
+                    WalExtentPreparationMode::SlidingLookaheadFallocate
+                );
             }
             engine.close_async().await
         })?;
@@ -46433,6 +46449,222 @@ mod tests {
             );
         }
         reopened.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn lookahead_fallocate_only_unclean_crash_recovery() -> Result<()> {
+        struct OverrideReset;
+        impl Drop for OverrideReset {
+            fn drop(&mut self) {
+                WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(None));
+            }
+        }
+
+        let open_with_falloc = |db: &Path,
+                                repo: &Path,
+                                opts: &crate::lsm_storage::LsmStorageOptions,
+                                window_bytes: u64,
+                                max_segment_bytes: u64|
+         -> Result<Option<Arc<crate::lsm_storage::KvEngine>>> {
+            let mut requested = WalV8RequestedConfig::native_async();
+            requested.extent_fallocate_only = true;
+            requested.extent_window_bytes = window_bytes;
+            WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(Some(requested)));
+            let engine = match crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                db,
+                opts.clone(),
+                crate::wal::WalIoMode::Parallel,
+            ) {
+                Ok(engine) => engine,
+                Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if let Err(error) = engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo.to_path_buf(),
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: Duration::from_secs(3600),
+                    max_segment_bytes,
+                    max_unarchived_bytes: 64 * 1024 * 1024,
+                    max_source_spool_bytes: 128 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            }) {
+                let msg = format!("{error:#}");
+                if is_io_uring_unavailable_error(&error)
+                    || msg.contains(
+                        "requires an ext4 WAL, an O_DIRECT DATA worker, and a quota owner",
+                    )
+                {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+            Ok(Some(engine))
+        };
+
+        let _reset = OverrideReset;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        // Subcase A: fallocated / opened with 0 DATA written, dropped without close_async().
+        {
+            let dir = tempfile::tempdir()?;
+            let db = dir.path().join("db");
+            let repo = dir.path().join("repo");
+            let opts = crate::lsm_storage::LsmStorageOptions {
+                enable_wal: true,
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                target_sst_size: 64 * 1024 * 1024,
+                ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+            };
+            let Some(engine) = open_with_falloc(&db, &repo, &opts, 256 * 1024, 16 * 1024 * 1024)?
+            else {
+                return Ok(());
+            };
+            drop(engine);
+            WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(None));
+            let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts,
+                crate::wal::WalIoMode::Parallel,
+            )?;
+            assert!(reopened.get(b"missing-k")?.is_none());
+            reopened.close()?;
+        }
+
+        // Subcase B: durable DATA + unwritten fallocated tail, dropped without close_async().
+        {
+            let dir = tempfile::tempdir()?;
+            let db = dir.path().join("db");
+            let repo = dir.path().join("repo");
+            let opts = crate::lsm_storage::LsmStorageOptions {
+                enable_wal: true,
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                target_sst_size: 64 * 1024 * 1024,
+                ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+            };
+            let Some(engine) = open_with_falloc(&db, &repo, &opts, 512 * 1024, 16 * 1024 * 1024)?
+            else {
+                return Ok(());
+            };
+            let payload = vec![b'u'; 1024];
+            rt.block_on(async {
+                for i in 0..16usize {
+                    engine
+                        .put_async(format!("crash-b-{i:03}").as_bytes(), &payload)
+                        .await?;
+                }
+                #[cfg(feature = "bench")]
+                {
+                    let diag = engine
+                        .inner
+                        .state
+                        .load()
+                        .memtable
+                        .benchmark_wal_io_diagnostics()
+                        .context("expected V8 diagnostics")?;
+                    let sliding = diag
+                        .sliding_extent_preparation
+                        .expect("expected sliding_extent_preparation diagnostics");
+                    assert_eq!(sliding.initialized_bytes, 0);
+                    assert_eq!(
+                        sliding.mode,
+                        WalExtentPreparationMode::SlidingLookaheadFallocate
+                    );
+                }
+                Ok::<_, anyhow::Error>(())
+            })?;
+            drop(engine);
+            WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(None));
+            let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts,
+                crate::wal::WalIoMode::Parallel,
+            )?;
+            for i in 0..16usize {
+                assert_eq!(
+                    reopened
+                        .get(format!("crash-b-{i:03}").as_bytes())?
+                        .as_deref(),
+                    Some(payload.as_slice())
+                );
+            }
+            reopened.close()?;
+        }
+
+        // Subcase C: cross-extent + cross-rotation crash recovery without close_async().
+        {
+            let dir = tempfile::tempdir()?;
+            let db = dir.path().join("db");
+            let repo = dir.path().join("repo");
+            let opts = crate::lsm_storage::LsmStorageOptions {
+                enable_wal: true,
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                target_sst_size: 64 * 1024 * 1024,
+                ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+            };
+            let Some(engine) = open_with_falloc(&db, &repo, &opts, 256 * 1024, 512 * 1024)? else {
+                return Ok(());
+            };
+            let big_val = vec![b'r'; 16 * 1024];
+            let initial_memtable = engine.inner.state.load().memtable.clone();
+            let mut committed = Vec::new();
+            rt.block_on(async {
+                for i in 0..48usize {
+                    let key = format!("crash-c-{i:03}").into_bytes();
+                    match engine.put_async(&key, &big_val).await {
+                        Ok(()) => committed.push(key),
+                        Err(err)
+                            if format!("{err:#}").contains("v8 WAL segment rotation required") =>
+                        {
+                            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                            while Arc::ptr_eq(
+                                &engine.inner.state.load().memtable,
+                                &initial_memtable,
+                            ) {
+                                assert!(
+                                    tokio::time::Instant::now() < deadline,
+                                    "timed out waiting for PITR rotation"
+                                );
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            engine.put_async(&key, &big_val).await?;
+                            committed.push(key);
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                for j in 0..4usize {
+                    let key = format!("crash-c-post-{j:03}").into_bytes();
+                    engine.put_async(&key, &big_val).await?;
+                    committed.push(key);
+                }
+                Ok::<_, anyhow::Error>(())
+            })?;
+            assert!(!Arc::ptr_eq(
+                &engine.inner.state.load().memtable,
+                &initial_memtable
+            ));
+            drop(engine);
+            WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|cell| cell.set(None));
+            let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts,
+                crate::wal::WalIoMode::Parallel,
+            )?;
+            for key in &committed {
+                assert_eq!(
+                    reopened.get(key)?.as_deref(),
+                    Some(big_val.as_slice()),
+                    "missing key after cross-rotation crash recovery"
+                );
+            }
+            reopened.close()?;
+        }
+
         Ok(())
     }
 }

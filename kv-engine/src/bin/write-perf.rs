@@ -3211,6 +3211,9 @@ impl From<WalExtentPreparationDiagnostics> for WalExtentPreparationRecord {
                 WalExtentPreparationMode::Fallocate => "fallocate",
                 WalExtentPreparationMode::Initialize => "initialize",
                 WalExtentPreparationMode::SlidingFallocate => "sliding-fallocate",
+                WalExtentPreparationMode::SlidingLookaheadFallocate => {
+                    "sliding-lookahead-fallocate"
+                }
                 WalExtentPreparationMode::SlidingInitialize => "sliding-initialize",
                 WalExtentPreparationMode::SlidingLookahead => "sliding-lookahead",
                 WalExtentPreparationMode::SlidingPointLookahead => "sliding-point-lookahead",
@@ -3232,6 +3235,9 @@ impl From<WalV8SlidingExtentPreparationDiagnostics> for WalV8SlidingExtentPrepar
                 WalExtentPreparationMode::Fallocate => "fallocate",
                 WalExtentPreparationMode::Initialize => "initialize",
                 WalExtentPreparationMode::SlidingFallocate => "sliding-fallocate",
+                WalExtentPreparationMode::SlidingLookaheadFallocate => {
+                    "sliding-lookahead-fallocate"
+                }
                 WalExtentPreparationMode::SlidingInitialize => "sliding-initialize",
                 WalExtentPreparationMode::SlidingLookahead => "sliding-lookahead",
                 WalExtentPreparationMode::SlidingPointLookahead => "sliding-point-lookahead",
