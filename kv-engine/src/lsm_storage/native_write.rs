@@ -3943,7 +3943,7 @@ mod tests {
                     engine.enable_pitr(crate::pitr::api::PitrOptions {
                         repository,
                         config: crate::pitr::api::PersistedPitrConfig {
-                            archive_interval: Duration::from_millis(50),
+                            archive_interval: Duration::from_secs(3600),
                             max_segment_bytes: 256 * 1024,
                             max_unarchived_bytes: 2 * 1024 * 1024,
                             max_source_spool_bytes: 2 * 1024 * 1024,
@@ -3959,14 +3959,26 @@ mod tests {
             };
             let seed_val = vec![b's'; 32 * 1024];
             let prev_memtable = engine.inner.state.load().memtable.clone();
-            for entry_idx in 0..6usize {
-                put_async_through_transient_pitr_barrier(
+            for entry_idx in 0..8usize {
+                if !Arc::ptr_eq(&engine.inner.state.load().memtable, &prev_memtable) {
+                    break;
+                }
+                match put_async_through_transient_pitr_barrier(
                     &engine,
                     format!("seed-spool-0-{entry_idx}").as_bytes(),
                     &seed_val,
                 )
                 .await
-                .unwrap();
+                {
+                    Ok(()) => {}
+                    Err(error)
+                        if format!("{error:#}")
+                            .contains("v8 WAL segment rotation required before retrying batch") =>
+                    {
+                        break;
+                    }
+                    Err(error) => panic!("unexpected seed put error: {error:#}"),
+                }
             }
             tokio::time::timeout(
                 Duration::from_secs(5),
@@ -4002,9 +4014,25 @@ mod tests {
                     .logical_wal_bytes
                     - crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64;
             let mut spool_holds = Vec::new();
-            while let Ok(hold) = active_owner.reserve_batch(chunk_bytes, chunk_frame_bytes) {
-                spool_holds.push(hold);
+            loop {
+                match active_owner.reserve_batch(chunk_bytes, chunk_frame_bytes) {
+                    Ok(hold) => spool_holds.push(hold),
+                    Err(error) => {
+                        assert!(
+                            matches!(
+                                error.downcast_ref::<crate::wal::v7::admission::WalV7ReservationError>(),
+                                Some(crate::wal::v7::admission::WalV7ReservationError::SourceSpoolLimit { .. })
+                            ),
+                            "expected SourceSpoolLimit while filling spool, got {error:#}"
+                        );
+                        break;
+                    }
+                }
             }
+            assert!(
+                !spool_holds.is_empty(),
+                "expected at least one source-spool reservation before hitting limit"
+            );
 
             let pause = NativeWritePause::new(NativeWriteStage::CapacityRetry);
             *engine.inner.native_write_pause.lock() = Some(Arc::clone(&pause));
@@ -4016,11 +4044,16 @@ mod tests {
                     .unwrap();
             }
             let commit_fut = txn.commit_async();
-            let txn_handle = tokio::spawn(async move { commit_fut.await.unwrap() });
+            let mut txn_handle = tokio::spawn(commit_fut);
 
-            tokio::time::timeout(Duration::from_secs(20), pause.reached.notified())
-                .await
-                .expect("Transaction must hit SourceSpoolLimit CapacityRetry and flush spool");
+            tokio::select! {
+                reached = tokio::time::timeout(Duration::from_secs(20), pause.reached.notified()) => {
+                    reached.expect("Transaction must hit SourceSpoolLimit CapacityRetry and flush spool");
+                }
+                early = &mut txn_handle => {
+                    panic!("Transaction finished before hitting SourceSpoolLimit CapacityRetry: {early:?}");
+                }
+            }
 
             let retry_memtable = engine.inner.state.load().memtable.clone();
 
@@ -4060,6 +4093,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), txn_handle)
                 .await
                 .expect("Transaction must complete after credit release")
+                .unwrap()
                 .unwrap();
 
             drop(spool_holds);
