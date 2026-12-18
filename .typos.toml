@@ -26,4 +26,6 @@ extend-exclude = [
     "docs/wal/benchmarks/artifacts/rfc-026-v8-flush-fua-20261103-*.perf.gz",
     "docs/wal/benchmarks/artifacts/rfc-026-v8-passive-regimes-20261103-*.gz",
     "docs/wal/benchmarks/artifacts/rfc-026-v8-wal-extents-20261103-*.gz",
+    # Verbatim archived benchmark runner (thr_str identifier).
+    "docs/wal/benchmarks/rfc-039-issue767-gcp-20261218/run_issue767.py",
 ]

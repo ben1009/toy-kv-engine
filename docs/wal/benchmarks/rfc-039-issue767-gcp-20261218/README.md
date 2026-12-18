@@ -2,17 +2,17 @@
 
 ## Verdict & Key Findings
 
-**In 140 unprofiled non-`bench` Release runs on a single `c4-standard-24-lssd` host (7 workloads × 4 arms × 5 counterbalanced reps pinned to 16 vCPUs via `taskset -c 0-15` on 4× Local SSD RAID-0), current V8 PITR Parallel (`armC_v8`, `writev=8` default) outperforms both Pre-PITR (`armA_pre_pitr`) and upstream RocksDB `v11.14.0` (`armD_rocksdb`) across `C8–C128` Point and `Batch16`/`Batch64` throughput, while V4 (`armB_v4`) leads at `C1`/`C8` before collapsing under higher concurrency and RocksDB retains the lead in `C1` TPS, `CPU/put`, Point `P99.9`, and `C128` full-process `elapsed_s`.**
+**In 140 unprofiled non-`bench` Release runs on a single `c4-standard-24-lssd` host (7 workloads × 4 arms × 5 counterbalanced reps pinned to 16 vCPUs via `taskset -c 0-15` on 4× Local SSD RAID-0), current V8 PITR Parallel (`armC_v8`, `writev=8` default) outperforms both Pre-PITR (`armA_pre_pitr`) and upstream RocksDB `v11.14.0` (`armD_rocksdb`) across `C8–C128` Point and `Batch16`/`Batch64` throughput, while V4 (`armB_v4`) leads all four arms at `C1`/`C8` before collapsing under higher concurrency and RocksDB leads V8 in `C1` TPS (`5,841.2` vs `5,642.0 ops/s`), `CPU/put`, Point `P99.9`, and `C128` full-process `elapsed_s`.**
 
 1. **Five distinct comparison questions**:
    - **Ordinary evolution (`B / A`, Current V4 vs Pre-PITR)**: V4 improved low-concurrency Point (`+34.7%` at `C1`, `+86.1%` at `C8`, `+35.0%` at `C16`) via V4 group-commit parallelism, then regressed sharply at `C32` (`-7.9%`), `C128` (`-40.3%`, `59,077.0` vs `98,909.1 ops/s`), `Batch16` (`-65.5%`), and `Batch64` (`-73.3%`) with elevated tail latency (`13.902 ms` P99 / `22.937 ms` P99.9 at `C128`).
    - **Net change since Pre-PITR (`C / A`, Current V8 PITR vs Pre-PITR)**: V8 PITR trailed slightly at `C1` (`-2.3%`, `5,642.0` vs `5,807.9 ops/s`) and beat Pre-PITR everywhere else: `+71.3%` at `C8`, `+69.6%` at `C16`, `+57.2%` at `C32`, `+57.3%` at `C128` (`154,949.2` vs `98,909.1 ops/s`), `+33.2%` at `Batch16`, and `+1.6%` at `Batch64` (`elapsed_s` `436,726.7` vs `194,525.9 ops/s` because Pre-PITR ran `drain_flush` before close).
    - **Current PITR cost/benefit (`C / B`, Current V8 PITR vs Current V4)**: V8 PITR cost `-27.4%` at `C1` and `-8.1%` at `C8`, then pulled ahead by `+25.0%` (`C16`), `+66.7%` (`C32`), `+163.4%` (`C128`), `+279.1%` (`Batch16`), and `+279.5%` (`Batch64`), cutting `C128` P99 from `13.902 -> 1.709 ms` and `Batch64` P99 from `31.228 -> 3.911 ms`.
-   - **External competitiveness (`C / D`, Current V8 PITR vs RocksDB `v11.14.0`)**: V8 PITR trailed slightly at `C1` (`-4.9%`, `5,642.0` vs `5,841.2 ops/s`) and beat RocksDB on `bench_s` TPS across `C8` (`+45.9%`), `C16` (`+48.1%`), `C32` (`+38.7%`), `C128` (`+5.6%`, `154,949.2` vs `147,328.9 ops/s`), `Batch16` (`+86.5%`, `436,430.3` vs `232,283.0 ops/s`), and `Batch64` (`+182.3%`, `615,883.8` vs `216,872.8 ops/s`). However, RocksDB achieved lower `CPU/put` across all workloads (`29.08` vs `37.19 µs` at `C128`), lower Point `P99.9` (`1.367` vs `2.726 ms` at `C128`), higher `C128` `elapsed_s` (`143,416.1` vs `127,139.4 ops/s`), and wrote `5.9×` fewer physical bytes at `C128` (`1,490` vs `8,766 B/put`).
-   - **Ordinary WAL vs RocksDB (`B / D`, Current V4 vs RocksDB `v11.14.0`)**: V4 beat RocksDB at `C1` (`+33.3%`), `C8` (`+55.4%`), and `C16` (`+19.1%`), and lost at `C32` (`-16.8%`), `C128` (`-60.0%`), `Batch16` (`-50.7%`), and `Batch64` (`-25.6%`).
+   - **External competitiveness (`C / D`, Current V8 PITR vs RocksDB `v11.14.0`)**: V8 PITR trailed slightly at `C1` (`-5.0%`, `5,642.0` vs `5,841.2 ops/s`) and beat RocksDB on `bench_s` TPS across `C8` (`+45.9%`), `C16` (`+48.1%`), `C32` (`+38.7%`), `C128` (`+5.6%`, `154,949.2` vs `147,328.9 ops/s`), `Batch16` (`+86.5%`, `436,430.3` vs `232,283.0 ops/s`), and `Batch64` (`+182.3%`, `615,883.8` vs `216,872.8 ops/s`). However, RocksDB achieved lower `CPU/put` across all workloads (`29.08` vs `37.19 µs` at `C128`), lower Point `P99.9` (`1.367` vs `2.726 ms` at `C128`), higher `C128` `elapsed_s` (`143,416.1` vs `127,139.4 ops/s`), and wrote `5.9×` fewer physical bytes at `C128` (`1,490` vs `8,766 B/put`).
+   - **Ordinary WAL vs RocksDB (`B / D`, Current V4 vs RocksDB `v11.14.0`)**: V4 beat RocksDB at `C1` (`+33.3%`), `C8` (`+55.4%`), and `C16` (`+19.1%`), and lost at `C32` (`-16.8%`), `C128` (`-60.0%`), `Batch16` (`-50.8%`), and `Batch64` (`-25.6%`).
 
-2. **SSD bandwidth saturation note**:
-   - At `C128` and `Batch64`, `armC_v8` sustained `1,293.9` and `1,319.4 MiB/s` of NVMe writes (`armA_pre_pitr` reached `1,338.3 MiB/s` on `Batch64`). Whether V8 scales linearly with device count/bandwidth or hits a software ceiling will be tested in the 1 / 2 / 4 Local SSD scaling follow-up.
+2. **SSD bandwidth note**:
+   - At `point_c128`, `armC_v8` reached `1,293.9 MiB/s` normalized over `bench_s` versus `1,063.2 MiB/s` over full-process `elapsed_s`; at `batch64_t16`, it reached `1,319.4 MiB/s` over `bench_s` versus `937.7 MiB/s` over `elapsed_s` (`armA_pre_pitr` reached `1,338.3 MiB/s` over `bench_s` on `batch64_t16`). Because full-process rates remain lower than `bench_s` rates, these short runs do **not** prove sustained SSD saturation; 1 / 2 / 4 Local SSD hardware scaling will test bandwidth scalability directly.
 
 ---
 
@@ -28,17 +28,21 @@
 - **Host & diskstats boundary**: GCP `c4-standard-24-lssd` (24 vCPUs, Intel Xeon 6985P-C @ 2.30 GHz, Ubuntu 24.04 / kernel `7.0.0-1021-gcp`, 4× 375 GiB Local SSDs in RAID-0 `md127`, `ext4` at `/mnt/test-ssd`, `us-east1-b`), pinned via `taskset -c 0-15` (16 vCPUs). `/proc/diskstats` sums only the 4 NVMe RAID-0 member devices (`nvme0n1`–`nvme3n1`), excluding `md127` and boot disk `nvme4n1`; `QD_bn = (nvme_time_in_queue_ms / 1000.0) / bench_s`.
 - **Parity & caveats**:
   - **Execution model**: Arms A, B, and D use OS writer threads on all workloads; Arm C uses 8 Tokio workers for Point (`wal_async_point`) and 16 OS threads for Batch (`wal_batch_concurrent`).
-  - **Memtable sizing**: RocksDB uses `write_buffer_size=256 MiB` (`max_write_buffer_number=4`), avoiding memtable flushes during the short scored runs; ToyKV uses its default `target_sst_size=1 MiB, memtable_limit=2`.
-  - **Protocol parity**: RocksDB `WAL sync=1` does not implement ToyKV's PITR protocol (4 KiB frame alignment, archive/frontier metadata, MVCC timestamps), which explains V8's higher physical write amplification (`8,766` vs `1,490 B/put` at `C128`). For historical CRUD-oriented context only (different harness/host/RocksDB `11.0.0`), see [`bench-report-crud-bench-rocksdb.md`](../../benchmarks/bench-report-crud-bench-rocksdb.md).
+  - **Memtable sizing & Batch flush asymmetry**: RocksDB uses `write_buffer_size=256 MiB` (`max_write_buffer_number=4`), whereas ToyKV uses its default `target_sst_size=1 MiB, memtable_limit=2`. On `Batch16`/`Batch64`, the workload writes `312.5 MiB` of value bytes (`320,000 × 1024 B`, exceeding RocksDB's `256 MiB` buffer), and RocksDB's NVMe write volume rose from `142.1 MiB` (`point_c128`) to `~635 MiB` (`batch16_t16`/`batch64_t16`), consistent with memtable flushing. Because `rocksdb_bench.cpp` did not record flush counters, exact flush counts cannot be verified from these artifacts, and the `5.9×` `C128` write-amplification gap cannot be attributed solely to PITR.
+  - **Protocol parity**: RocksDB `WAL sync=1` does not implement ToyKV's PITR protocol (4 KiB frame alignment, archive/frontier metadata, MVCC timestamps), which contributes to V8's higher physical write amplification (`8,766` vs `1,490 B/put` at `C128`). For historical CRUD-oriented context only (different harness/host/RocksDB `11.0.0`), see [`bench-report-crud-bench-rocksdb.md`](../../../benchmarks/bench-report-crud-bench-rocksdb.md).
   - **CPU accounting**: `CPU/put` in the tables uses `os.wait4` process CPU consistently across all 4 arms (including Arm A, whose `write-perf` lacked `getrusage` fields); in-process `getrusage` values for B/C/D are also preserved in `runs.csv`.
-  - **Short run windows & RocksDB Batch QD**: Individual `100K`–`320K` runs complete in `~0.5–18 s` (`bench_s`); sustained compaction-enabled and PITR-archiving runs remain a separate follow-up. On `Batch16`/`Batch64`, RocksDB queued large concurrent WAL write bursts (`nvme_write_ticks_ms` ~168 s over ~1.4 s, yielding `QD_bn` `123.21` / `114.14` and `7.95` / `24.13 ms` P99).
+  - **Short run windows, Batch64 sample count & RocksDB Batch QD**: Individual `100K`–`320K` runs complete in `~0.5–18 s` (`bench_s`); sustained compaction-enabled and PITR-archiving runs remain a separate follow-up. On `batch64_t16`, `--latency-sample-every 10` over `~5,000` batches yields only **`512` latency samples** per run across all 4 arms, so `batch64_t16` `P99.9` is effectively `max_ms` and is not statistically reliable. On `Batch16`/`Batch64`, RocksDB queued large concurrent WAL write bursts (`nvme_write_ticks_ms` ~168 s over ~1.4 s, yielding `QD_bn` `123.21` / `114.14` and `7.95` / `24.13 ms` P99).
 - **Archive & cloud cleanup**: `140/140` completed (`summary.json`: `complete: true`, `remote-exit.json`: `failed: false`, `runs_started: 140`, `wal_runtime_counters_available: false` on all B/C runs), archive SHA-256 `a805aee0033d240946092a9501a375ae73899272ef7894ee5d9e99d9c9e690e3`. All 5 temporary Terraform-managed GCP resources were destroyed and verified absent (`[]`).
 
 Artifacts in this directory:
 - [`runs.csv`](runs.csv) — all 140 formal non-`bench` run records and `/proc/diskstats` metrics
 - [`summary_medians.csv`](summary_medians.csv) — 28 workload×arm 5-rep medians plus 35 paired ratio rows
 - [`rocksdb_effective_options.txt`](rocksdb_effective_options.txt) — effective RocksDB `11.14.0` DB/Write options dump
-- [`pre_pitr_harness.patch`](pre_pitr_harness.patch) — harness-only latency patch applied to `2f556ccb` `write-perf.rs`
+- [`pre_pitr_harness.patch`](pre_pitr_harness.patch) — immutable harness-only latency patch applied to `2f556ccb` `write-perf.rs`
+- [`rocksdb_bench.cpp`](rocksdb_bench.cpp) — standalone C++20 RocksDB `v11.14.0` benchmark driver (archived verbatim as executed)
+- [`patch_pre_pitr.py`](patch_pre_pitr.py) — script that generated `pre_pitr_harness.patch` (archived verbatim as executed)
+- [`run_issue767.py`](run_issue767.py) — 140-run GCP orchestrator script (archived verbatim as executed)
+- [`generate_report.py`](generate_report.py) — CSV/summary generator (archived verbatim as executed; references the original local `RESULTS_DIR`/`OUT_DIR` paths)
 
 ---
 
@@ -46,13 +50,13 @@ Artifacts in this directory:
 
 | Workload | `B / A` (V4 vs Pre-PITR) | `C / A` (V8 vs Pre-PITR) | `C / B` (V8 vs V4) | `C / D` (V8 vs RocksDB) | `B / D` (V4 vs RocksDB) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `point_c1` | 1.347× (+34.71%) | 0.977× (-2.28%) | 0.726× (-27.44%) | 0.951× (-4.94%) | 1.333× (+33.30%) |
-| `point_c8` | 1.861× (+86.09%) | 1.713× (+71.30%) | 0.919× (-8.05%) | 1.459× (+45.93%) | 1.554× (+55.37%) |
-| `point_c16` | 1.350× (+35.03%) | 1.696× (+69.59%) | 1.250× (+24.99%) | 1.481× (+48.07%) | 1.191× (+19.12%) |
-| `point_c32` | 0.921× (-7.92%) | 1.572× (+57.24%) | 1.667× (+66.71%) | 1.387× (+38.68%) | 0.832× (-16.77%) |
-| `point_c128` | 0.597× (-40.32%) | **1.573× (+57.25%)** | **2.634× (+163.36%)** | **1.056× (+5.63%)** | 0.400× (-59.98%) |
-| `batch16_t16` | 0.345× (-65.46%) | **1.332× (+33.17%)** | **3.791× (+279.08%)** | **1.865× (+86.50%)** | 0.493× (-50.74%) |
-| `batch64_t16` | 0.267× (-73.26%) | **1.016× (+1.61%)** | **3.795× (+279.48%)** | **2.823× (+182.34%)** | 0.744× (-25.56%) |
+| `point_c1` | 1.347× (+34.71%) | 0.977× (-2.25%) | 0.726× (-27.44%) | 0.951× (-4.95%) | 1.333× (+33.30%) |
+| `point_c8` | 1.861× (+86.13%) | 1.713× (+71.26%) | 0.919× (-8.12%) | 1.459× (+45.89%) | 1.554× (+55.36%) |
+| `point_c16` | 1.350× (+35.04%) | 1.696× (+69.58%) | 1.250× (+24.96%) | 1.481× (+48.11%) | 1.191× (+19.14%) |
+| `point_c32` | 0.921× (-7.87%) | 1.572× (+57.25%) | 1.667× (+66.73%) | 1.387× (+38.70%) | 0.832× (-16.81%) |
+| `point_c128` | 0.597× (-40.33%) | **1.573× (+57.35%)** | **2.634× (+163.45%)** | **1.056× (+5.64%)** | 0.400× (-59.98%) |
+| `batch16_t16` | 0.345× (-65.53%) | **1.332× (+33.22%)** | **3.791× (+279.14%)** | **1.865× (+86.54%)** | 0.493× (-50.75%) |
+| `batch64_t16` | 0.267× (-73.29%) | **1.016× (+1.61%)** | **3.795× (+279.45%)** | **2.823× (+182.26%)** | 0.744× (-25.61%) |
 
 ---
 
@@ -93,5 +97,6 @@ Artifacts in this directory:
 
 ## Follow-up / Next Steps
 
-- **P1**: Run 1 / 2 / 4 Local SSD hardware-scaling validation on `armC_v8` to determine whether throughput scales with device bandwidth or hits a software ceiling.
-- **P2**: Continue Issue #763 (Worker CPU Affinity, prepare parallelism, hot-path allocations, ready-scan elimination, and physical write amplification reduction) and sustained compaction-enabled / PITR-archiving comparisons.
+- **Priority 1 — Physical write-amplification breakdown**: Attribute V8's `8,766 B/put` at `point_c128` across WAL DATA payload, 4 KiB frame alignment, Frontier frames, SST flush, and filesystem overhead.
+- **Priority 2 — 1 / 2 / 4 Local SSD hardware scaling**: Validate whether V8 throughput scales with device bandwidth or hits a software ceiling.
+- **Priority 3 — Matched-memtable RocksDB comparison**: Align memtable budgets (`write_buffer_size` / flush behavior) and run sustained compaction-enabled / PITR-archiving comparisons.
