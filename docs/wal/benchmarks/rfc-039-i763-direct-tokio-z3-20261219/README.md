@@ -9,12 +9,12 @@
 - **`point_c128`**: `146,713.21` vs `141,627.11` ops/s (`+3.59%` paired, `3/3` wins; `elapsed_s` `123,043.69` vs `119,324.50`, `+3.12%`), **`-50.45%` CPU/put** (`34.65` vs `69.61 µs`), **`-23.37%` P99** (`1.380` vs `1.790 ms`), **`-38.08%` P99.9** (`1.510` vs `2.440 ms`).
 - **`point_c32`**: `112,891.44` vs `97,382.81` ops/s (**`+15.43%` paired**, `3/3` wins), **`-41.53%` CPU/put** (`33.06` vs `57.13 µs`), **`-21.19%` P99** (`0.510` vs `0.650 ms`).
 - **`point_c16`**: `80,893.49` vs `72,976.25` ops/s (**`+10.86%` paired**, `3/3` wins), **`-32.39%` CPU/put** (`33.85` vs `50.10 µs`), **`-17.82%` P99** (`0.430` vs `0.520 ms`).
-- **`point_c1` (20K ops single-writer guardrail)**: Formal 3-rep medians showed `9,320.78` vs `9,927.09` ops/s (`-6.11%` paired, `1/3` wins), `-10.32%` CPU/put (`65.50` vs `73.74 µs`), `+4.37%` P99 (`0.190` vs `0.180 ms`), and `-20.83%` P99.9 (`0.220` vs `0.280 ms`). In the separate `bench` diagnostic pass (`diag_point_c1`), `direct_tokio` ran `10,272.80` vs `9,061.30` ops/s (`+13.37%`), indicating `~2s` single-writer `ext4` fsync runs have noticeable run-to-run jitter; `point_c1` remains a watchpoint if promoting `TOYKV_WAL_V8_NATIVE_DIRECT_TOKIO_POINT` to default.
+- **`point_c1` (20K ops single-writer guardrail)**: Inconclusive due to high run-to-run variance on short `~2s` `ext4` fsync runs. The 3 formal paired TPS deltas were `-6.11%`, `-14.93%`, and `+19.47%` (medians `9,320.78` vs `9,927.09` ops/s, `1/3` wins; CPU/put `-10.32%`, P99 `+4.37%`, P99.9 `-20.83%`). Although the single `bench` diagnostic run (`diag_point_c1`) measured `10,272.80` vs `9,061.30` ops/s (`+13.37%`), a single diagnostic run cannot prove non-regression; longer-window `point_c1` plus `Batch`/`Mixed` guardrails are required before default promotion.
 
 ## 2. Test Setup, Verification & Cleanup
 
 - **Source commit**: `ddf1b8daed6193118e8f7e267fbbda6ef5c817a2` (`main`, zero VM-only patches).
-- **Archive SHA-256**: `6bab29d89f61810bb240ac40e48726164de39de41a0fe4a8288831a3fc833f1d` (`24/24` formal + `8/8` diagnostic, `failed_runs: 0`, `sst_count: 0` across all runs).
+- **Archive SHA-256**: `6bab29d89f61810bb240ac40e48726164de39de41a0fe4a8288831a3fc833f1d` (`24/24` formal + `8/8` diagnostic, `failed_runs: 0`, `sst_count: 0` across all runs). All 24/24 formal `result.json` records were verified to report `params.v8_native_direct_tokio_point == (arm == "direct_tokio")` (`0` mismatches). `run_direct_tokio.py` was also updated post-archive to verify `host-metadata.json["cur_commit"] == CUR_COMMIT` before reusing staged binaries and to assert `params.v8_native_direct_tokio_point` in `run_one()`.
 - **Machine & Storage**: `z3-highmem-16-highlssd` (`us-east1-b`, 16 vCPU Intel Xeon Platinum 8481C Sapphire Rapids, 128 GiB RAM, `taskset -c 0-15`, 8 Tokio threads, `1ssd` `/dev/nvme1n1` formatted `ext4` with `lazy_itable_init=0,lazy_journal_init=0`, `ext4lazyinit` verified absent).
 - **Shared V8 Baseline**:
   - `TOYKV_WAL_V8_DURABILITY_MODE=native_async`
@@ -70,16 +70,16 @@ The 8 runs below used `write-perf-diag` (`--features bench`, `wal_runtime_counte
 - `cycle_us = bench_s * 1e6 / sync_count` is the derived mean inter-commit interval across the benchmark window, not a directly measured single-group lifecycle duration; `fdatasync/sync` and `frontier/sync` are recorded stage latencies per sync, not raw SSD device service times.
 - `avg_inflight = v8_inflight_tickets_event_sampled_occupancy_sum / v8_inflight_tickets_event_sampled_occupancy_samples` is the event-sampled mean inflight ticket occupancy (recorded once on each ticket admission and once on each durable frontier publication, so `samples = ops + sync_count`), not a time-weighted mean.
 
-| Run | TPS | `sync_wait` /put | `groups` (`KV/grp`) | `syncs` (`cycle_us`) | `fdatasync` /sync | `frontier` /sync | `avg_inflight` / `max` | `writev_sqes` | `win_full` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
-| `diag_point_c1_blocking` | 9,061.3 | 75.0 µs | 20,000 (`1.00`) | 20,000 (`110.4 µs`) | 13.6 µs | 25.0 µs | `0.50` / 1 | 0 | 0 |
-| `diag_point_c1_direct_tokio` | 10,272.8 | 81.3 µs | 20,000 (`1.00`) | 20,000 (`97.3 µs`) | 13.8 µs | 24.2 µs | `0.50` / 1 | 0 | 0 |
-| `diag_point_c16_blocking` | 68,995.1 | 180.0 µs | 13,835 (`7.23`) | 13,835 (`104.8 µs`) | 30.0 µs | 37.0 µs | `11.31` / 16 | 25,221 | 0 |
-| `diag_point_c16_direct_tokio` | 75,702.0 | 176.4 µs | 14,560 (`6.87`) | 14,560 (`90.7 µs`) | 29.2 µs | 34.2 µs | `11.16` / 16 | 25,541 | 0 |
-| `diag_point_c32_blocking` | 92,131.9 | 263.3 µs | 8,218 (`12.17`) | 8,218 (`132.1 µs`) | 42.3 µs | 46.4 µs | `21.87` / 32 | 22,526 | 0 |
-| `diag_point_c32_direct_tokio` | 107,097.1 | 240.1 µs | 8,371 (`11.95`) | 8,371 (`111.5 µs`) | 39.7 µs | 39.9 µs | `21.68` / 32 | 21,387 | 0 |
-| `diag_point_c128_blocking` | 137,298.2 | 546.7 µs | 3,057 (`32.71`) | 3,057 (`238.3 µs`) | 85.3 µs | 73.4 µs | `69.84` / 128 | 18,262 | 0 |
-| `diag_point_c128_direct_tokio` | 151,341.0 | 586.6 µs | 3,140 (`31.85`) | 3,140 (`210.4 µs`) | 80.6 µs | 76.0 µs | `69.01` / 128 | 16,089 | 0 |
+| Run | TPS | `sync_wait` /put | `groups` (`KV/grp`) | `syncs` (`cycle_us`) | `fdatasync` /sync | `frontier` /sync | `avg_inflight` / `max` | `writev_sqes` | `ooo` | `win_full` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |
+| `diag_point_c1_blocking` | 9,061.3 | 75.0 µs | 20,000 (`1.00`) | 20,000 (`110.4 µs`) | 13.6 µs | 25.0 µs | `0.50` / 1 | 0 | 0 | 0 |
+| `diag_point_c1_direct_tokio` | 10,272.8 | 81.3 µs | 20,000 (`1.00`) | 20,000 (`97.3 µs`) | 13.8 µs | 24.2 µs | `0.50` / 1 | 0 | 0 | 0 |
+| `diag_point_c16_blocking` | 68,995.1 | 180.0 µs | 13,835 (`7.23`) | 13,835 (`104.8 µs`) | 30.0 µs | 37.0 µs | `11.31` / 16 | 25,221 | 5,384 | 0 |
+| `diag_point_c16_direct_tokio` | 75,702.0 | 176.4 µs | 14,560 (`6.87`) | 14,560 (`90.7 µs`) | 29.2 µs | 34.2 µs | `11.16` / 16 | 25,541 | 3,300 | 0 |
+| `diag_point_c32_blocking` | 92,131.9 | 263.3 µs | 8,218 (`12.17`) | 8,218 (`132.1 µs`) | 42.3 µs | 46.4 µs | `21.87` / 32 | 22,526 | 9,727 | 0 |
+| `diag_point_c32_direct_tokio` | 107,097.1 | 240.1 µs | 8,371 (`11.95`) | 8,371 (`111.5 µs`) | 39.7 µs | 39.9 µs | `21.68` / 32 | 21,387 | 5,260 | 0 |
+| `diag_point_c128_blocking` | 137,298.2 | 546.7 µs | 3,057 (`32.71`) | 3,057 (`238.3 µs`) | 85.3 µs | 73.4 µs | `69.84` / 128 | 18,262 | 28,180 | 0 |
+| `diag_point_c128_direct_tokio` | 151,341.0 | 586.6 µs | 3,140 (`31.85`) | 3,140 (`210.4 µs`) | 80.6 µs | 76.0 µs | `69.01` / 128 | 16,089 | 6,385 | 0 |
 
 ## 5. Archived Files
 

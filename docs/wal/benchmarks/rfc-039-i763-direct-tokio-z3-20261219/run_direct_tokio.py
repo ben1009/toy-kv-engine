@@ -150,11 +150,17 @@ def setup_and_build() -> dict:
         and (BIN_DIR / "write-perf-diag").exists()
         and (FINAL_RESULTS / "host-metadata.json").exists()
     ):
-        print("[build] Reusing staged binaries and host-metadata.json.", flush=True)
-        invalidate_previous_status()
-        SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.copy2("/home/tester/run_direct_tokio.py", SCRIPTS_DIR / "run_direct_tokio.py")
-        return json.loads((FINAL_RESULTS / "host-metadata.json").read_text(encoding="utf-8"))
+        existing_meta = json.loads((FINAL_RESULTS / "host-metadata.json").read_text(encoding="utf-8"))
+        if existing_meta.get("cur_commit") == CUR_COMMIT:
+            print(f"[build] Reusing staged binaries and host-metadata.json for {CUR_COMMIT}.", flush=True)
+            invalidate_previous_status()
+            SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.copy2("/home/tester/run_direct_tokio.py", SCRIPTS_DIR / "run_direct_tokio.py")
+            return existing_meta
+        print(
+            f"[build] Staged commit {existing_meta.get('cur_commit')} != {CUR_COMMIT}; rebuilding.",
+            flush=True,
+        )
 
     BUILD_ROOT.mkdir(parents=True, exist_ok=True)
     STAGE_ROOT.mkdir(parents=True, exist_ok=True)
@@ -296,6 +302,7 @@ def run_one(run_id: str, w: dict, arm: str, rep: int, devs: set[str], bin_path: 
     res = parsed[0] if isinstance(parsed, list) else parsed
     assert int(res["result"]["ops"]) == int(w["num"]), f"{run_id}: ops mismatch"
     assert res["params"]["wal_runtime_counters_available"] is expect_bench, f"{run_id}: bench flag mismatch"
+    assert res["params"]["v8_native_direct_tokio_point"] is (arm == "direct_tokio"), f"{run_id}: direct_tokio flag mismatch"
 
     on_disk = inspect_on_disk_files()
     assert on_disk["counts_by_category"]["sst"] == 0, f"{run_id}: unexpected sst_cnt={on_disk['counts_by_category']['sst']}"
