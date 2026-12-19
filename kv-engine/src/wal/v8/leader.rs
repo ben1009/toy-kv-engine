@@ -46632,15 +46632,37 @@ mod tests {
             let big_val = vec![b'r'; 16 * 1024];
             let initial_memtable = engine.inner.state.load().memtable.clone();
             let mut committed = Vec::new();
+            let is_transient_pitr_rotation_err = |err: &anyhow::Error| {
+                let msg = format!("{err:#}");
+                msg.contains("commit admission is stopped at a PITR barrier")
+                    || msg.contains("v8 WAL segment rotation required before retrying batch")
+            };
+            async fn retry_put(
+                engine: &crate::lsm_storage::KvEngine,
+                key: &[u8],
+                big_val: &[u8],
+                deadline: tokio::time::Instant,
+                is_transient: impl Fn(&anyhow::Error) -> bool,
+            ) -> Result<()> {
+                loop {
+                    match engine.put_async(key, big_val).await {
+                        Ok(()) => return Ok(()),
+                        Err(err)
+                            if is_transient(&err) && tokio::time::Instant::now() < deadline =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
             rt.block_on(async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                 for i in 0..48usize {
                     let key = format!("crash-c-{i:03}").into_bytes();
                     match engine.put_async(&key, &big_val).await {
                         Ok(()) => committed.push(key),
-                        Err(err)
-                            if format!("{err:#}").contains("v8 WAL segment rotation required") =>
-                        {
-                            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                        Err(err) if is_transient_pitr_rotation_err(&err) => {
                             while Arc::ptr_eq(
                                 &engine.inner.state.load().memtable,
                                 &initial_memtable,
@@ -46651,7 +46673,14 @@ mod tests {
                                 );
                                 tokio::time::sleep(Duration::from_millis(10)).await;
                             }
-                            engine.put_async(&key, &big_val).await?;
+                            retry_put(
+                                &engine,
+                                &key,
+                                &big_val,
+                                deadline,
+                                is_transient_pitr_rotation_err,
+                            )
+                            .await?;
                             committed.push(key);
                             break;
                         }
@@ -46660,7 +46689,14 @@ mod tests {
                 }
                 for j in 0..4usize {
                     let key = format!("crash-c-post-{j:03}").into_bytes();
-                    engine.put_async(&key, &big_val).await?;
+                    retry_put(
+                        &engine,
+                        &key,
+                        &big_val,
+                        deadline,
+                        is_transient_pitr_rotation_err,
+                    )
+                    .await?;
                     committed.push(key);
                 }
                 Ok::<_, anyhow::Error>(())
