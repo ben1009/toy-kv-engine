@@ -52,7 +52,13 @@
 +p.write_text(src[:start] + tail + src[end:], encoding="utf-8")
 --- a/run_fairness_ab.py
 +++ b/run_fairness_ab.py
-@@ -12,12 +12,12 @@
+@@ -1,4 +1,5 @@
+ #!/usr/bin/env python3
+ import csv
++import tarfile
+ import hashlib
+ import json
+@@ -12,12 +13,12 @@
  from pathlib import Path
 
 -WORK_ROOT = Path("/mnt/test-ssd/work")
@@ -69,21 +75,21 @@
 +ARCHIVE_PATH = Path("/home/tester/rfc039-i763-fix-b-fairness-z3-v2-results.tar.gz")
  DB_DIR = WORK_ROOT / "db"
 
-@@ -47,5 +47,5 @@
+@@ -47,5 +48,5 @@
          "target_sst_size": 536870912,
          "memtable_limit": 4,
 -        "sample_every": 10,
 +        "sample_every": 1,
          "reps": 10,
      },
-@@ -62,5 +62,5 @@
+@@ -62,5 +63,5 @@
          "target_sst_size": 536870912,
          "memtable_limit": 4,
 -        "sample_every": 10,
 +        "sample_every": 1,
          "reps": 10,
      },
-@@ -173,61 +173,21 @@
+@@ -173,61 +174,21 @@
 
 
 -def invalidate_previous_status():
@@ -161,7 +167,7 @@
 +    WORK_ROOT.mkdir()
 
      run_cmd(["sudo", "apt-get", "update", "-qq"])
-@@ -239,6 +199,5 @@
+@@ -239,6 +200,5 @@
 
      repo_dir = BUILD_ROOT / "repo"
 -    if not repo_dir.exists():
@@ -169,13 +175,13 @@
 +    run_cmd(["git", "clone", "https://github.com/ben1009/toy-kv-engine.git", str(repo_dir)])
 
      arm_bins = {}
-@@ -284,5 +243,4 @@
+@@ -284,5 +244,4 @@
      (FINAL_RESULTS / "host-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
      shutil.rmtree(BUILD_ROOT)
 -    switch_to_1ssd(mount_src, devs)
      return meta
 
-@@ -412,4 +370,9 @@
+@@ -412,4 +371,9 @@
          assert async_cls is not None and blocking_cls is not None, f"{run_id}: missing FAIRNESS_CLASS lines\n{stderr_txt}"
          assert len(blocking_workers) == cell["blocking_writers"], f"{run_id}: blocking worker count mismatch"
 +        completed = async_cls["puts"] + blocking_cls["puts"]
@@ -185,38 +191,74 @@
 +            raise ValueError(f"{run_id}: exceeded operation limit")
          meta["fairness"] = {
              "async": async_cls,
-@@ -434,5 +397,5 @@
+@@ -434,5 +398,5 @@
      cpu_ms = float(r["process_cpu_user_ms"]) + float(r["process_cpu_system_ms"])
      nvme_write_mib = float(diskstats["nvme_write_mib"])
 -    ssd_bw_bench_mibs = (nvme_write_mib / bench_s) if bench_s > 0 else 0.0
 +    ssd_bw_process_mibs = nvme_write_mib / elapsed_s
 
      fair = meta.get("fairness")
-@@ -474,5 +437,5 @@
+@@ -443,5 +407,7 @@
+         a_tps_pw = (a["puts"] / dur_s / a["workers"]) if (dur_s > 0 and a["workers"] > 0) else 0.0
+         b_tps_pw = (b["puts"] / dur_s / b["workers"]) if (dur_s > 0 and b["workers"] > 0) else 0.0
+-        fairness_ratio = (b_tps_pw / a_tps_pw) if a_tps_pw > 0 else 0.0
++        if a_tps_pw <= 0 or b_tps_pw <= 0:
++            raise ValueError(f"{run_id}: no progress in one or both writer classes")
++        fairness_ratio = b_tps_pw / a_tps_pw
+         b_p99_us = b["p99_ns"] / 1000.0
+         b_p999_us = b["p999_ns"] / 1000.0
+@@ -474,5 +440,5 @@
          "elapsed_s": elapsed_s,
          "tps_elapsed": tps_elapsed,
 -        "ssd_bw_bench_mibs": ssd_bw_bench_mibs,
 +        "ssd_bw_process_mibs": ssd_bw_process_mibs,
          "p50_us": float(lat["p50_ms"]) * 1000.0,
          "p99_us": float(lat["p99_ms"]) * 1000.0,
-@@ -544,5 +507,5 @@
+@@ -544,5 +510,5 @@
                      print(
                          f"[formal] {run_id}: tps={row['tps']:.1f} p99={row['p99_us']:.0f}us"
 -                        f" p999={row['p999_us']:.0f}us bw={row['ssd_bw_bench_mibs']:.1f}MiB/s{extra}",
 +                        f" p999={row['p999_us']:.0f}us bw={row['ssd_bw_process_mibs']:.1f}MiB/s{extra}",
                          flush=True,
                      )
-@@ -570,5 +533,5 @@
+@@ -570,5 +536,5 @@
                          "p999_us_max": max([r["p999_us"] for r in crows]),
                          "cpu_per_put_us_mean": statistics.mean([r["cpu_per_put_us"] for r in crows]),
 -                        "ssd_bw_bench_mibs_mean": statistics.mean([r["ssd_bw_bench_mibs"] for r in crows]),
 +                        "ssd_bw_process_mibs_mean": statistics.mean([r["ssd_bw_process_mibs"] for r in crows]),
                      }
                      if crows[0]["fairness_ratio"] != "":
-@@ -604,4 +567,6 @@
-         (FINAL_RESULTS / "remote-exit.json").write_text(json.dumps(exit_marker, indent=2), encoding="utf-8")
-
+@@ -602,9 +568,29 @@
+             "status": "ok" if (not errors and completed_runs == planned_runs) else "failed",
+         }
+-        (FINAL_RESULTS / "remote-exit.json").write_text(json.dumps(exit_marker, indent=2), encoding="utf-8")
+-
+-    run_cmd(["tar", "-czf", str(ARCHIVE_PATH), "-C", str(FINAL_RESULTS), "."])
+-    digest = sha256_file(ARCHIVE_PATH)
+-    ARCHIVE_PATH.with_suffix(".gz.sha256").write_text(f"{digest}  {ARCHIVE_PATH.name}\n", encoding="utf-8")
++        if exit_marker["failed"]:
++            (FINAL_RESULTS / "remote-exit.json").write_text(json.dumps(exit_marker))
++
 +    if exit_marker["failed"]:
-+        raise RuntimeError("incomplete capture")
-     run_cmd(["tar", "-czf", str(ARCHIVE_PATH), "-C", str(FINAL_RESULTS), "."])
-     digest = sha256_file(ARCHIVE_PATH)
++        raise RuntimeError(f"incomplete capture: {errors}")
++    publish(exit_marker)
++
++
++def publish(exit_marker):
++    # Keep the success marker private until both artifacts have been written.
++    with tempfile.TemporaryDirectory(dir=STAGE_ROOT) as tmp:
++        marker = Path(tmp) / "remote-exit.json"
++        marker.write_text(json.dumps(exit_marker, indent=2))
++        archive = Path(tmp) / ARCHIVE_PATH.name
++        checksum = archive.with_suffix(".gz.sha256")
++        with tarfile.open(archive, "x:gz") as output:
++            for path in FINAL_RESULTS.iterdir():
++                output.add(path, arcname=path.name)
++            output.add(marker, arcname=marker.name)
++        digest = sha256_file(archive)
++        checksum.write_text(f"{digest}  {archive.name}\n")
++        # Hard links refuse to overwrite concurrent or stale captures.
++        os.link(archive, ARCHIVE_PATH)
++        os.link(checksum, ARCHIVE_PATH.with_suffix(".gz.sha256"))
++        os.link(marker, FINAL_RESULTS / marker.name)
+     print(f"[done] Archive ready: {ARCHIVE_PATH} sha256={digest}", flush=True)

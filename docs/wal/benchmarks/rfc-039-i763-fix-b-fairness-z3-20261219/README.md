@@ -73,7 +73,9 @@ On a fresh dedicated host with the same single SSD already mounted at
 The patched runner skips disk formatting, builds both binaries from scratch,
 requires fresh v2 paths, and rejects stale archives and checksum files.
 It uses completed counts, samples every put in both fairness classes and
-reports process bandwidth. This changes sampling overhead. Compare new
+reports process bandwidth. A zero-progress class fails the run. The success
+marker is published only after the archive and digest. Sampling overhead
+changes with this patch. Compare new
 arms together and retain the archived runs as a separate series.
 
 ## Reproduction and Artifacts
