@@ -319,6 +319,24 @@ pub struct WriteProfile {
     pub wal_v8_ticket_window_full_wait_requests: AtomicU64,
     pub wal_v8_ticket_window_full_wait_count: AtomicU64,
     pub wal_v8_ticket_window_full_wait_ns: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_grant_batches: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_grants: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_grant_batch_max: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_unclaimed_sum: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_unclaimed_max: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_grant_to_poll_ns: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_grant_polls: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_tickets_sampled_sum: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_inflight_histogram: [AtomicU64; 11],
     pub wal_v8_inflight_tickets_max: AtomicU64,
     pub wal_v8_inflight_tickets_event_sampled_occupancy_sum: AtomicU64,
     pub wal_v8_inflight_tickets_event_sampled_occupancy_samples: AtomicU64,
@@ -1507,6 +1525,17 @@ impl WriteProfile {
     /// Hard limit for opt-in commit-order trace records retained by a benchmark run.
     pub const MAX_COMMIT_ORDER_TRACE_RECORDS: u64 = 16_384;
 
+    /// Sample at the same admission and retirement events as the inflight sum.
+    /// Histogram buckets cover 0, 1, 2–3, 4–7, …, 256–511 and 512+ tickets.
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_v8_credit_occupancy(&self, credits: usize, admitted: usize) {
+        use std::sync::atomic::Ordering;
+        let bucket = (usize::BITS - admitted.leading_zeros()).min(10) as usize;
+        self.wal_v8_inflight_histogram[bucket].fetch_add(1, Ordering::Relaxed);
+        self.wal_v8_credit_tickets_sampled_sum
+            .fetch_add(credits as u64, Ordering::Relaxed);
+    }
+
     #[cfg(feature = "bench")]
     pub(crate) fn validate_v8_progress_ring_compatibility(&self) -> Result<()> {
         anyhow::ensure!(
@@ -1889,6 +1918,26 @@ impl WriteProfile {
         self.wal_v8_ticket_window_full_wait_requests.store(0, o);
         self.wal_v8_ticket_window_full_wait_count.store(0, o);
         self.wal_v8_ticket_window_full_wait_ns.store(0, o);
+        #[cfg(feature = "bench")]
+        self.wal_v8_credit_grant_batches.store(0, o);
+        #[cfg(feature = "bench")]
+        self.wal_v8_credit_grants.store(0, o);
+        #[cfg(feature = "bench")]
+        self.wal_v8_credit_grant_batch_max.store(0, o);
+        #[cfg(feature = "bench")]
+        self.wal_v8_credit_unclaimed_sum.store(0, o);
+        #[cfg(feature = "bench")]
+        self.wal_v8_credit_unclaimed_max.store(0, o);
+        #[cfg(feature = "bench")]
+        self.wal_v8_credit_grant_to_poll_ns.store(0, o);
+        #[cfg(feature = "bench")]
+        self.wal_v8_credit_grant_polls.store(0, o);
+        #[cfg(feature = "bench")]
+        self.wal_v8_credit_tickets_sampled_sum.store(0, o);
+        #[cfg(feature = "bench")]
+        for bin in &self.wal_v8_inflight_histogram {
+            bin.store(0, o);
+        }
         self.wal_v8_inflight_tickets_max.store(0, o);
         self.wal_v8_inflight_tickets_event_sampled_occupancy_sum
             .store(0, o);
@@ -2144,6 +2193,26 @@ impl WriteProfile {
                 .load(o),
             wal_v8_ticket_window_full_wait_count: self.wal_v8_ticket_window_full_wait_count.load(o),
             wal_v8_ticket_window_full_wait_ns: self.wal_v8_ticket_window_full_wait_ns.load(o),
+            #[cfg(feature = "bench")]
+            wal_v8_credit_grant_batches: self.wal_v8_credit_grant_batches.load(o),
+            #[cfg(feature = "bench")]
+            wal_v8_credit_grants: self.wal_v8_credit_grants.load(o),
+            #[cfg(feature = "bench")]
+            wal_v8_credit_grant_batch_max: self.wal_v8_credit_grant_batch_max.load(o),
+            #[cfg(feature = "bench")]
+            wal_v8_credit_unclaimed_sum: self.wal_v8_credit_unclaimed_sum.load(o),
+            #[cfg(feature = "bench")]
+            wal_v8_credit_unclaimed_max: self.wal_v8_credit_unclaimed_max.load(o),
+            #[cfg(feature = "bench")]
+            wal_v8_credit_grant_to_poll_ns: self.wal_v8_credit_grant_to_poll_ns.load(o),
+            #[cfg(feature = "bench")]
+            wal_v8_credit_grant_polls: self.wal_v8_credit_grant_polls.load(o),
+            #[cfg(feature = "bench")]
+            wal_v8_credit_tickets_sampled_sum: self.wal_v8_credit_tickets_sampled_sum.load(o),
+            #[cfg(feature = "bench")]
+            wal_v8_inflight_histogram: std::array::from_fn(|i| {
+                self.wal_v8_inflight_histogram[i].load(o)
+            }),
             wal_v8_inflight_tickets_max: self.wal_v8_inflight_tickets_max.load(o),
             wal_v8_inflight_tickets_event_sampled_occupancy_sum: self
                 .wal_v8_inflight_tickets_event_sampled_occupancy_sum
@@ -3839,6 +3908,24 @@ pub struct WriteProfileSnapshot {
     pub wal_v8_ticket_window_full_wait_requests: u64,
     pub wal_v8_ticket_window_full_wait_count: u64,
     pub wal_v8_ticket_window_full_wait_ns: u64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_grant_batches: u64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_grants: u64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_grant_batch_max: u64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_unclaimed_sum: u64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_unclaimed_max: u64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_grant_to_poll_ns: u64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_grant_polls: u64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_credit_tickets_sampled_sum: u64,
+    #[cfg(feature = "bench")]
+    pub wal_v8_inflight_histogram: [u64; 11],
     pub wal_v8_inflight_tickets_max: u64,
     pub wal_v8_inflight_tickets_event_sampled_occupancy_sum: u64,
     pub wal_v8_inflight_tickets_event_sampled_occupancy_samples: u64,
@@ -4119,6 +4206,39 @@ impl WriteProfileSnapshot {
             wal_v8_ticket_window_full_wait_ns: self
                 .wal_v8_ticket_window_full_wait_ns
                 .saturating_sub(before.wal_v8_ticket_window_full_wait_ns),
+            #[cfg(feature = "bench")]
+            wal_v8_credit_grant_batches: self
+                .wal_v8_credit_grant_batches
+                .saturating_sub(before.wal_v8_credit_grant_batches),
+            #[cfg(feature = "bench")]
+            wal_v8_credit_grants: self
+                .wal_v8_credit_grants
+                .saturating_sub(before.wal_v8_credit_grants),
+            #[cfg(feature = "bench")]
+            wal_v8_credit_grant_batch_max: self.wal_v8_credit_grant_batch_max,
+            #[cfg(feature = "bench")]
+            wal_v8_credit_unclaimed_sum: self
+                .wal_v8_credit_unclaimed_sum
+                .saturating_sub(before.wal_v8_credit_unclaimed_sum),
+            #[cfg(feature = "bench")]
+            wal_v8_credit_unclaimed_max: self.wal_v8_credit_unclaimed_max,
+            #[cfg(feature = "bench")]
+            wal_v8_credit_grant_to_poll_ns: self
+                .wal_v8_credit_grant_to_poll_ns
+                .saturating_sub(before.wal_v8_credit_grant_to_poll_ns),
+            #[cfg(feature = "bench")]
+            wal_v8_credit_grant_polls: self
+                .wal_v8_credit_grant_polls
+                .saturating_sub(before.wal_v8_credit_grant_polls),
+            #[cfg(feature = "bench")]
+            wal_v8_credit_tickets_sampled_sum: self
+                .wal_v8_credit_tickets_sampled_sum
+                .saturating_sub(before.wal_v8_credit_tickets_sampled_sum),
+            #[cfg(feature = "bench")]
+            wal_v8_inflight_histogram: std::array::from_fn(|i| {
+                self.wal_v8_inflight_histogram[i]
+                    .saturating_sub(before.wal_v8_inflight_histogram[i])
+            }),
             wal_v8_inflight_tickets_max: self.wal_v8_inflight_tickets_max,
             wal_v8_inflight_tickets_event_sampled_occupancy_sum: self
                 .wal_v8_inflight_tickets_event_sampled_occupancy_sum

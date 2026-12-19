@@ -1,0 +1,39 @@
+diff --git a/kv-engine/src/bin/write-perf.rs b/kv-engine/src/bin/write-perf.rs
+index b828a9b54d2fb1079bd979e9df64dd8f11eba6ba..557c3a9d9cd95f69e6adc75c00fac8704ea3747f 100644
+--- a/kv-engine/src/bin/write-perf.rs
++++ b/kv-engine/src/bin/write-perf.rs
+@@ -7457,6 +7457,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+     let start = Instant::now();
+     let latency_samples = runtime.block_on(async {
+         let mut tasks = tokio::task::JoinSet::new();
++        let mixed = std::env::var_os("FIX_B_MIXED").is_some();
+         for t in 0..concurrency {
+             let eng = Arc::clone(&engine);
+             let val = value.clone();
+@@ -7464,6 +7465,26 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             let base = t * per_task + t.min(remainder);
+             let sample_every = cfg.latency_sample_every;
+             let retry_pitr_barrier = cfg.pitr;
++            if mixed && t >= concurrency - 2 {
++                tasks.spawn_blocking(move || {
++                    let mut samples = Vec::new();
++                    let mut worst = 0;
++                    let mut first = 0;
++                    for i in 0..count {
++                        let key_id = base + i;
++                        let key = format!("k_{key_id:010}");
++                        let began = Instant::now();
++                        with_pitr_admission_retry(retry_pitr_barrier, || eng.put(key.as_bytes(), &val))?;
++                        let elapsed = began.elapsed().as_nanos() as u64;
++                        if i==0 { first = start.elapsed().as_micros(); }
++                        worst = worst.max(elapsed);
++                        if sample_every.is_some_and(|every| key_id.is_multiple_of(every)) { samples.push(elapsed); }
++                    }
++                    eprintln!("BLOCKING {t} {count} {first} {} {worst}", start.elapsed().as_micros());
++                    Ok::<_,anyhow::Error>(samples)
++                });
++                continue;
++            }
+             tasks.spawn(async move {
+                 let mut samples = Vec::new();
+                 for i in 0..count {
