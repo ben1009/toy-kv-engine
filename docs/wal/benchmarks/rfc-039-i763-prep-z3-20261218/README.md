@@ -43,19 +43,22 @@
 
 The 6 runs below used `write-perf-diag` (`--features bench`, `wal_runtime_counters_available == true`, `sliding-lookahead` with `initialized_bytes > 0`); they are diagnostic counter runs and not formal unprofiled scores.
 
-| Run | TPS | `prep_wait` /put | `groups` (`KV/grp`) | `syncs` (`cycle_us`) | `fdatasync` /sync | `frontier` /sync | `max_inflight` | `writev_sqes` | `ooo` | `win_full` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `diag_point_c32_p16` | 108,158.2 | 208.3 ns | 8,364 (`11.96`) | 8,364 (`110.5 µs`) | 37.9 µs | 39.6 µs | 32 | 21,369 | 5,013 | 0 |
-| `diag_point_c32_p32` | 105,645.7 | 220.8 ns | 8,308 (`12.04`) | 8,308 (`113.9 µs`) | 40.6 µs | 40.3 µs | 32 | 21,018 | 5,472 | 0 |
-| `diag_point_c32_p64` | 109,727.4 | 228.8 ns | 8,357 (`11.97`) | 8,357 (`109.1 µs`) | 38.9 µs | 39.3 µs | 32 | 21,438 | 5,020 | 0 |
-| `diag_point_c128_p16` | 152,760.4 | 225.1 ns | 3,231 (`30.95`) | 3,231 (`202.6 µs`) | 77.5 µs | 72.0 µs | 128 | 16,201 | 6,245 | 0 |
-| `diag_point_c128_p32` | 147,883.9 | 217.3 ns | 3,321 (`30.11`) | 3,321 (`203.6 µs`) | 77.9 µs | 72.1 µs | 128 | 16,049 | 7,105 | 0 |
-| `diag_point_c128_p64` | 152,125.0 | 209.6 ns | 3,382 (`29.57`) | 3,382 (`194.4 µs`) | 73.4 µs | 69.5 µs | 128 | 16,178 | 6,116 | 0 |
+- `cycle_us = bench_s * 1e6 / sync_count` is the derived mean inter-commit interval across the benchmark window, not a directly measured single-group lifecycle duration; `fdatasync/sync` and `frontier/sync` are recorded stage latencies per sync, not raw SSD device service times.
+- `avg_inflight = v8_inflight_tickets_event_sampled_occupancy_sum / v8_inflight_tickets_event_sampled_occupancy_samples` is the event-sampled mean inflight ticket occupancy (recorded once on each ticket admission and once on each durable frontier publication, so `samples = ops + sync_count`), not a time-weighted mean.
+
+| Run | TPS | `prep_wait` /put | `sync_wait` /put | `groups` (`KV/grp`) | `syncs` (`cycle_us`) | `fdatasync` /sync | `frontier` /sync | `avg_inflight` / `max_inflight` | `writev_sqes` | `ooo` | `win_full` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `diag_point_c32_p16` | 108,158.2 | 208.3 ns | 238.5 µs | 8,364 (`11.96`) | 8,364 (`110.5 µs`) | 37.9 µs | 39.6 µs | `21.86` / 32 | 21,369 | 5,013 | 0 |
+| `diag_point_c32_p32` | 105,645.7 | 220.8 ns | 243.7 µs | 8,308 (`12.04`) | 8,308 (`113.9 µs`) | 40.6 µs | 40.3 µs | `21.56` / 32 | 21,018 | 5,472 | 0 |
+| `diag_point_c32_p64` | 109,727.4 | 228.8 ns | 235.4 µs | 8,357 (`11.97`) | 8,357 (`109.1 µs`) | 38.9 µs | 39.3 µs | `21.79` / 32 | 21,438 | 5,020 | 0 |
+| `diag_point_c128_p16` | 152,760.4 | 225.1 ns | 572.6 µs | 3,231 (`30.95`) | 3,231 (`202.6 µs`) | 77.5 µs | 72.0 µs | `67.92` / 128 | 16,201 | 6,245 | 0 |
+| `diag_point_c128_p32` | 147,883.9 | 217.3 ns | 586.4 µs | 3,321 (`30.11`) | 3,321 (`203.6 µs`) | 77.9 µs | 72.1 µs | `67.77` / 128 | 16,049 | 7,105 | 0 |
+| `diag_point_c128_p64` | 152,125.0 | 209.6 ns | 568.0 µs | 3,382 (`29.57`) | 3,382 (`194.4 µs`) | 73.4 µs | 69.5 µs | `67.18` / 128 | 16,178 | 6,116 | 0 |
 
 ## 4. Conclusions & Measurement Limits
 
 1. **Increasing `Prepare Permits` beyond 16 gives no throughput gain**: `point_c32` (`-0.11%` / `-0.23%`) and `point_c128` (`-0.87%` / `-0.85%`) are flat across `16 / 32 / 64`, and `native_preparation_wait_ns/put` is already negligible (`~208–229 ns/put`). Keep `Prepare Permits = 16`.
-2. **Where `point_c128` cycle time goes**: Each durability cycle averages `~202.6 µs` for `30.95` KV (`p16`), with `fdatasync` (`77.5 µs`) + `frontier_write` (`72.0 µs`) accounting for `149.5 µs` (~74% of the cycle). `v8_inflight_tickets_max` reaches `128` with `v8_ticket_window_full_wait_count == 0`.
+2. **Where `point_c128` cycle time goes**: The derived mean inter-commit interval (`bench_s / sync_count`) is `~202.6 µs` for `30.95` KV (`p16`). Recorded stage latencies for `fdatasync` (`77.5 µs`) + `frontier_write` (`72.0 µs`) total `149.5 µs` (~73.8% of the derived interval). Event-sampled mean ticket occupancy is `67.92 / 128` at `p16` (`v8_inflight_tickets_max == 128`, `v8_ticket_window_full_wait_count == 0`), and `wal_sync_wait` averages `572.6 µs/put` at `p16`.
 3. **Measurement limits**: `bench_s` windows are short (~0.66–0.88 s), and only `ext4` was tested.
 
 ## 5. Archived Files
