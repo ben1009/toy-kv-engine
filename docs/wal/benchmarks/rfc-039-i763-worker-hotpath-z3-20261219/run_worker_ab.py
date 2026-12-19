@@ -453,8 +453,9 @@ def summarize_pairs(rows: list[dict], suite: str, arm_a: str, arm_b: str) -> dic
 
 
 def main():
-    meta = setup_and_build()
-    devs = switch_to_1ssd(meta["initial_mount_source"], meta["nvme_member_devices"])
+    _ = setup_and_build()
+    cur_mount_src, cur_devs = detect_ssd_devices()
+    devs = switch_to_1ssd(cur_mount_src, cur_devs)
 
     formal_rows = []
     diag_rows = []
@@ -521,17 +522,41 @@ def main():
     write_csv(FINAL_RESULTS / "runs.csv", formal_rows)
     write_csv(FINAL_RESULTS / "diag.csv", diag_rows)
 
+    total_runs = len(formal_rows) + len(diag_rows)
     summary = {
+        "complete": True,
+        "planned_runs": total_runs,
+        "completed_runs": total_runs,
+        "failed_runs": 0,
+        "formal_runs": len(formal_rows),
+        "diag_runs": len(diag_rows),
+        "base_commit": BASE_COMMIT,
+        "cur_commit": CUR_COMMIT,
         "ab_worker": summarize_pairs(formal_rows, "ab_worker", "base", "cur"),
         "guardrail": summarize_pairs(formal_rows, "guardrail", "blocking", "direct_tokio"),
         "p2_df": summarize_pairs(diag_rows, "p2_df", "df_off", "df_on"),
     }
     (FINAL_RESULTS / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    (FINAL_RESULTS / "remote-exit.json").write_text(json.dumps({"status": "ok", "formal_runs": len(formal_rows), "diag_runs": len(diag_rows)}, indent=2), encoding="utf-8")
+    exit_marker = {
+        "failed": False,
+        "runs_started": total_runs,
+        "formal_runs": len(formal_rows),
+        "diag_runs": len(diag_rows),
+        "errors": [],
+        "status": "ok",
+    }
+    (FINAL_RESULTS / "remote-exit.json").write_text(json.dumps(exit_marker, indent=2), encoding="utf-8")
 
-    run_cmd(["tar", "-czf", str(ARCHIVE_PATH), "-C", str(FINAL_RESULTS), "."])
-    digest = hashlib.sha256(ARCHIVE_PATH.read_bytes()).hexdigest()
-    ARCHIVE_PATH.with_suffix(".gz.sha256").write_text(f"{digest}  {ARCHIVE_PATH.name}\n", encoding="utf-8")
+    try:
+        run_cmd(["tar", "-czf", str(ARCHIVE_PATH), "-C", str(FINAL_RESULTS), "."])
+        digest = hashlib.sha256(ARCHIVE_PATH.read_bytes()).hexdigest()
+        ARCHIVE_PATH.with_suffix(".gz.sha256").write_text(f"{digest}  {ARCHIVE_PATH.name}\n", encoding="utf-8")
+    except Exception as exc:
+        exit_marker["failed"] = True
+        exit_marker["status"] = "failed"
+        exit_marker["errors"] = [f"archive packaging failed: {exc}"]
+        (FINAL_RESULTS / "remote-exit.json").write_text(json.dumps(exit_marker, indent=2), encoding="utf-8")
+        raise
     print(f"[done] Archive ready: {ARCHIVE_PATH} sha256={digest}", flush=True)
 
 

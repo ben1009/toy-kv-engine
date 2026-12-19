@@ -6,19 +6,22 @@
 - **Toolchain**: `rustc 1.102.0-nightly (75a3786af 2026-11-30)` (`nightly-2026-12-01`)
 - **Baseline commit**: `1b6bf48e9e465196bbf3e737b47e47bde66f53f9` (before PR #782)
 - **Candidate commit**: `98933131fa1102ef0fb9ea5f81edbcf52a30acf2` (with PR #782 merged)
-- **Archive SHA-256**: `1f3ec49801732e6b18c606b1ff1fba9e879b9d5246af415350fc13dcfb45a2f8`
+- **Archive & Cleanup Verification**:
+  - Downloaded archive `rfc039-i763-worker-hotpath-z3-results.tar.gz` verified with `sha256sum -c` (`1f3ec49801732e6b18c606b1ff1fba9e879b9d5246af415350fc13dcfb45a2f8`).
+  - Temporary GCP VM and all 5 Terraform-managed resources (`instances`, `disks`, `firewall-rules`, `networks`, `subnets`) destroyed immediately after archive verification; all 5 `gcloud compute ... list` queries returned `[]`.
 - **Common V8 Settings**: `TOYKV_WAL_V8_DURABILITY_MODE=native_async`, `TOYKV_WAL_V8_BATCH_ADMISSION_MAX=1`, `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=128`, `TOYKV_WAL_V8_NATIVE_PREP_PERMITS=16`, `TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER=0`, `TOYKV_WAL_V8_EXTENT_LOOKAHEAD=1`, `TOYKV_WAL_V8_EXTENT_WINDOW_KIB=1024`, `writev=8` (default).
+- **Aggregation Note**: All summary metrics in the tables below are **3-rep arithmetic means** (not medians). `Elapsed TPS` is `ops / elapsed_s` (process wall time including DB open/close); `SSD BW` is `nvme_write_mib / bench_s`; `B/put` is `nvme_write_bytes / ops`.
 
 ---
 
 ## 1. Suite 1: PR #782 Worker Hotpath A/B (`1b6bf48e` vs `98933131`, `Direct Tokio = 1`, `write-perf-prod`, 3 counterbalanced reps)
 
-| Workload | `1b6bf48e` TPS | `98933131` TPS | TPS Delta | Wins | CPU/put Delta | P99 Delta | P99.9 Delta |
-| :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: |
-| `point_c1_long` (100K) | 9,116 | 9,683 | **+6.22%** | 3/3 | -4.58% (66.01 -> 62.99 µs) | -8.03% (0.214 -> 0.197 ms) | -5.57% (0.272 -> 0.257 ms) |
-| `point_c32` (100K) | 113,738 | 118,469 | **+4.16%** | 3/3 | -1.14% (33.54 -> 33.16 µs) | -3.48% (0.505 -> 0.488 ms) | +8.65% (0.835 -> 0.907 ms) |
-| `point_c128` (100K) | 148,446 | **186,663** | **+25.75%** | 3/3 | -4.86% (34.74 -> 33.05 µs) | **-13.51%** (1.362 -> 1.178 ms) | **-64.64%** (4.044 -> 1.430 ms) |
-| `batch64_t16` (320K) | 890,499 | 894,978 | +0.50% | 1/3 | -0.11% (4.96 -> 4.96 µs) | -3.10% (1.683 -> 1.631 ms) | -2.13% (1.742 -> 1.704 ms) |
+| Workload | `1b6bf48e` TPS | `98933131` TPS | TPS Delta | Wins | Elapsed TPS (`base` -> `cur`) | SSD BW (`base` -> `cur`, MiB/s) | B/put (`base` -> `cur`) | CPU/put Delta | P99 Delta | P99.9 Delta |
+| :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `point_c1_long` (100K) | 9,116 | 9,683 | **+6.22%** | 3/3 | 9,012 -> 9,569 | 147.4 -> 157.1 | 16,953 -> 17,008 | -4.58% (66.01 -> 62.99 µs) | -8.03% (0.214 -> 0.197 ms) | -5.57% (0.272 -> 0.257 ms) |
+| `point_c32` (100K) | 113,738 | 118,469 | **+4.16%** | 3/3 | 98,855 -> 102,372 | 1,006.7 -> 1,049.0 | 9,281 -> 9,285 | -1.14% (33.54 -> 33.16 µs) | -3.48% (0.505 -> 0.488 ms) | +8.65% (0.835 -> 0.907 ms) |
+| `point_c128` (100K) | 148,446 | **186,663** | **+25.75%** | 3/3 | 123,658 -> 149,309 | 1,240.7 -> 1,554.7 | 8,764 -> 8,733 | -4.86% (34.74 -> 33.05 µs) | **-13.51%** (1.362 -> 1.178 ms) | **-64.64%** (4.044 -> 1.430 ms) |
+| `batch64_t16` (320K) | 890,499 | 894,978 | +0.50% | 1/3 | 591,435 -> 582,490 | 1,900.3 -> 1,912.2 | 2,238 -> 2,240 | -0.11% (4.96 -> 4.96 µs) | -3.10% (1.683 -> 1.631 ms) | -2.13% (1.742 -> 1.704 ms) |
 
 ### Diagnostic Pass (`write-perf-diag`, `Direct Tokio = 1`, 1 rep each)
 
@@ -37,15 +40,15 @@
 
 ## 2. Suite 2: Stage 1 Direct Tokio Default Guardrail (`98933131`, `Blocking Pool = 0` vs `Direct Tokio = 1`, `write-perf-prod`, 3 counterbalanced reps)
 
-| Workload | `Blocking Pool` TPS | `Direct Tokio` TPS | TPS Delta | Wins | CPU/put Delta | P99 Delta | P99.9 Delta |
-| :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: |
-| `point_c1_long` (100K) | 8,793 | **9,818** | **+11.66%** | 3/3 | **-22.85%** (79.82 -> 61.58 µs) | **-16.15%** | **-36.47%** |
-| `batch16_t16` (320K) | 570,410 | **579,468** | **+1.59%** | 3/3 | -1.30% (6.83 -> 6.74 µs) | -0.85% | **-65.65%** |
-| `batch64_t16` (320K) | 880,122 | **905,848** | **+2.92%** | 2/3 | -3.13% (5.03 -> 4.87 µs) | **-45.29%** | **-51.23%** |
-| `mixed_t16` (100K) | 254,559 | 253,526 | -0.41% | 1/3 | +0.87% (12.12 -> 12.22 µs) | **-5.88%** | **-4.60%** |
+| Workload | `Blocking Pool` TPS | `Direct Tokio` TPS | TPS Delta | Wins | Elapsed TPS (`0` -> `1`) | SSD BW (`0` -> `1`, MiB/s) | B/put (`0` -> `1`) | CPU/put Delta | P99 Delta | P99.9 Delta |
+| :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `point_c1_long` (100K) | 8,793 | **9,818** | **+11.66%** | 3/3 | 8,708 -> 9,706 | 141.7 -> 159.4 | 16,902 -> 17,020 | **-22.85%** (79.82 -> 61.58 µs) | **-16.15%** | **-36.47%** |
+| `batch16_t16` (320K) | 570,410 | **579,468** | **+1.59%** | 3/3 | 438,854 -> 445,180 | 1,473.0 -> 1,496.7 | 2,708 -> 2,708 | -1.30% (6.83 -> 6.74 µs) | -0.85% | **-65.65%** |
+| `batch64_t16` (320K) | 880,122 | **905,848** | **+2.92%** | 2/3 | 579,419 -> 599,443 | 1,878.0 -> 1,932.3 | 2,237 -> 2,237 | -3.13% (5.03 -> 4.87 µs) | **-45.29%** | **-51.23%** |
+| `mixed_t16` (100K) | 254,559 | 253,526 | -0.41% | 1/3 | 197,962 -> 197,144 | 966.9 -> 963.5 | 3,983 -> 3,985 | +0.87% (12.12 -> 12.22 µs) | **-5.88%** | **-4.60%** |
 
 - `point_c1_long` (100K ops, ~10s window) resolves the short-window variance observed in PR #781 (`3/3` wins, `+11.66%` TPS, `-22.85%` CPU/put).
-- All batch and mixed guardrails pass with zero throughput regression and lower tail latency.
+- `batch16_t16` and `batch64_t16` both improve in TPS and tail latency; `mixed_t16` is essentially flat (`-0.41%` TPS, within run-to-run noise) while improving P99/P99.9 by `4.6%–5.9%`.
 
 ---
 

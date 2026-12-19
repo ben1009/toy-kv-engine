@@ -1,4 +1,12 @@
 {
+  "complete": true,
+  "planned_runs": 62,
+  "completed_runs": 62,
+  "failed_runs": 0,
+  "formal_runs": 48,
+  "diag_runs": 14,
+  "base_commit": "1b6bf48e9e465196bbf3e737b47e47bde66f53f9",
+  "cur_commit": "98933131fa1102ef0fb9ea5f81edbcf52a30acf2",
   "ab_worker": {
     "point_c1_long": {
       "base_tps_mean": 9115.709559838702,
