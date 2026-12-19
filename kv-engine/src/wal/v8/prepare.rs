@@ -45,6 +45,7 @@ pub(crate) struct WalV8AdmissionPlan {
     pub(crate) operation_count: u32,
     pub(crate) fragment_count: u32,
     pub(crate) frame_buffer_bytes: usize,
+    pub(crate) holds_preparation_bytes: bool,
 }
 
 /// Runtime-owned failure guard for an admitted ticket.
@@ -400,6 +401,7 @@ impl<'a, R> PreparedWalV8Batch<'a, R> {
             operation_count: self.operation_count,
             fragment_count: self.fragment_count,
             frame_buffer_bytes: self.frame_buffer_bytes,
+            holds_preparation_bytes: self.preparation_buffer_bytes > 0,
         })
     }
 
@@ -458,6 +460,7 @@ impl<'a, R> PreparedWalV8Batch<'a, R> {
             operation_count: self.operation_count,
             fragment_count: self.fragment_count,
             frame_buffer_bytes: self.frame_buffer_bytes,
+            holds_preparation_bytes: self.preparation_buffer_bytes > 0,
         };
         let (assignment, admission_guard) = publisher.admit_and_publish(plan)?;
         validate_assignment(assignment, plan)?;
@@ -1151,6 +1154,7 @@ mod tests {
         };
         #[cfg(feature = "bench")]
         let operation_count = prepared.operation_count;
+        let holds_preparation_bytes = prepared.preparation_buffer_bytes > 0;
         publisher.assignment.commit_ts = commit_ts;
         publisher.assignment.recorded_at = recorded_at;
 
@@ -1169,6 +1173,7 @@ mod tests {
                 operation_count,
                 fragment_count: encoded.fragment_count,
                 frame_buffer_bytes: encoded.frame_buffer_bytes,
+                holds_preparation_bytes,
             }]
         );
 
@@ -1543,6 +1548,7 @@ mod tests {
             operation_count: prepared.operation_count,
             fragment_count: prepared.fragment_count(),
             frame_buffer_bytes: prepared.frame_buffer_bytes(),
+            holds_preparation_bytes: preparation_bytes > 0,
         };
         let admitted = prepared.admit(&publisher)?;
         assert_eq!(publisher.group_window(), vec![3]);

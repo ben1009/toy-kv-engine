@@ -5505,7 +5505,7 @@ impl WalV8ParallelCoordinator {
                 &mut state.protocol,
                 reserved_bytes,
                 &mut waiter,
-                true,
+                plan.holds_preparation_bytes,
             )? {
                 // Ticket capacity is a backpressure boundary, not a failed write.
                 // The durability worker frees slots and signals this condition
@@ -7150,7 +7150,7 @@ impl CoordinatorInner {
         protocol: &mut SharedProtocolState,
         bytes: u64,
         waiter: &mut Option<u64>,
-        prepared_admission: bool,
+        holds_preparation_bytes: bool,
     ) -> Result<bool> {
         ensure!(!protocol.poisoned, "v8 Parallel coordinator is poisoned");
         if protocol.closed {
@@ -7181,13 +7181,14 @@ impl CoordinatorInner {
             .first_key_value()
             .is_some_and(|(&head, _)| head == id)
             && self.try_reserve_credit_atomic(bytes).is_ok();
-        // Preflight credit can wait behind a larger head. An uncredited
-        // admission already holds preparation bytes and cannot wait for a
+        // Preflight credit and zero-preparation-byte admissions can wait behind a
+        // larger head. Only an uncredited admission that already holds
+        // preparation bytes must fail fast so it cannot self-deadlock behind a
         // head that needs those bytes to advance.
         let free = self.max_inflight_bytes.saturating_sub(used);
         let stalled = tickets == 0
             && (bytes > free
-                || (prepared_admission
+                || (holds_preparation_bytes
                     && protocol
                         .credit_waiters
                         .first_key_value()
@@ -7995,6 +7996,7 @@ mod tests {
             operation_count: u32::try_from(batch.entries.len())?,
             fragment_count: prepared.fragment_count(),
             frame_buffer_bytes: prepared.frame_buffer_bytes(),
+            holds_preparation_bytes: false,
         })
     }
 
@@ -13341,6 +13343,7 @@ mod tests {
             operation_count: 1,
             fragment_count: prepared.fragment_count(),
             frame_buffer_bytes: prepared.frame_buffer_bytes(),
+            holds_preparation_bytes: false,
         };
         let (_assignment, mut guard) =
             coord.admit_and_publish_with_credit(plan, Some(&mut credit), |_| Ok(()))?;
@@ -13405,6 +13408,7 @@ mod tests {
                     operation_count: 1,
                     fragment_count: prepared0.fragment_count(),
                     frame_buffer_bytes: prepared0.frame_buffer_bytes(),
+                    holds_preparation_bytes: false,
                 };
                 WalV8PointBatchAdmissionItem { plan, credit }
             })
@@ -13487,6 +13491,7 @@ mod tests {
                     operation_count: 1,
                     fragment_count: prepared0.fragment_count(),
                     frame_buffer_bytes: prepared0.frame_buffer_bytes(),
+                    holds_preparation_bytes: false,
                 };
                 WalV8PointBatchAdmissionItem { plan, credit }
             })
@@ -13686,6 +13691,7 @@ mod tests {
             operation_count: 1,
             fragment_count: prepared.fragment_count(),
             frame_buffer_bytes: prepared.frame_buffer_bytes(),
+            holds_preparation_bytes: false,
         };
 
         // Foreign coordinator rejected.
@@ -14503,6 +14509,127 @@ mod tests {
         let mut wrap_encoded = admit(&wrap_batch, &coordinator)?.encode()?;
         assert_eq!(wrap_encoded.assignment().segment_ticket, 512);
         wrap_encoded.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
+    fn v8_uncredited_admission_without_preparation_bytes_waits_behind_oversized_head() -> Result<()>
+    {
+        let b = batch(1);
+        let prepared =
+            PreparedWalV8Batch::preflight(&b, crate::pitr::LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let reserved_bytes =
+            u64::try_from(prepared.logical_batch_bytes() + prepared.frame_buffer_bytes())?;
+        let coord = coordinator_with_byte_limit(2, reserved_bytes * 2)?;
+
+        let prep = coord.reserve_preparation(reserved_bytes)?;
+        let waker = task::Waker::noop();
+        let mut head_fut = coord.acquire_async_resource_credit(reserved_bytes + 1);
+        assert!(
+            matches!(
+                Pin::new(&mut head_fut).poll(&mut task::Context::from_waker(waker)),
+                Poll::Pending
+            ),
+            "head credit request must wait while preparation holds half the window"
+        );
+
+        let plan = WalV8AdmissionPlan {
+            commit_ts: b.commit_ts,
+            recorded_at: b.recorded_at,
+            write_class: prepared.write_class(),
+            logical_batch_bytes: prepared.logical_batch_bytes(),
+            #[cfg(feature = "bench")]
+            operation_count: 1,
+            fragment_count: prepared.fragment_count(),
+            frame_buffer_bytes: prepared.frame_buffer_bytes(),
+            holds_preparation_bytes: false,
+        };
+        let coord_bg = coord.clone();
+        let handle = std::thread::spawn(move || {
+            coord_bg.admit_and_publish_with_credit(plan, None, |_| Ok(()))
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while coord.inner.state.lock().protocol.credit_waiters.len() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for uncredited admission to queue behind head"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            !handle.is_finished(),
+            "zero-prep-byte uncredited admission must wait in FIFO behind oversized head"
+        );
+
+        drop(prep);
+        let Poll::Ready(Ok(head_credit)) =
+            Pin::new(&mut head_fut).poll(&mut task::Context::from_waker(waker))
+        else {
+            panic!("expected oversized head credit after dropping preparation reservation");
+        };
+        drop(head_credit);
+
+        let (assignment, guard) = handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("uncredited admission thread panicked"))??;
+        assert_eq!(assignment.segment_ticket, 0);
+        let mut encoded = prepared
+            .admit_with_preassigned(assignment, guard)?
+            .encode()?;
+        mark_producer_ready(&mut encoded, &coord, true)?;
+        let res = coord.reserve_frontier(1)?;
+        coord.publish_durable_frontier(res)?;
+        encoded.disarm_after_durable();
+        assert!(!coord.is_poisoned());
+        assert!(coord.is_quiescent_for_demotion());
+        Ok(())
+    }
+
+    #[test]
+    fn v8_uncredited_admission_with_preparation_bytes_fails_fast_behind_oversized_head()
+    -> Result<()> {
+        let b = batch(1);
+        let prepared =
+            PreparedWalV8Batch::preflight(&b, crate::pitr::LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let reserved_bytes =
+            u64::try_from(prepared.logical_batch_bytes() + prepared.frame_buffer_bytes())?;
+        let coord = coordinator_with_byte_limit(2, reserved_bytes * 2)?;
+
+        let prep = coord.reserve_preparation(reserved_bytes)?;
+        let waker = task::Waker::noop();
+        let mut head_fut = coord.acquire_async_resource_credit(reserved_bytes + 1);
+        assert!(
+            matches!(
+                Pin::new(&mut head_fut).poll(&mut task::Context::from_waker(waker)),
+                Poll::Pending
+            ),
+            "head credit request must wait while preparation holds half the window"
+        );
+
+        let plan = WalV8AdmissionPlan {
+            commit_ts: b.commit_ts,
+            recorded_at: b.recorded_at,
+            write_class: prepared.write_class(),
+            logical_batch_bytes: prepared.logical_batch_bytes(),
+            #[cfg(feature = "bench")]
+            operation_count: 1,
+            fragment_count: prepared.fragment_count(),
+            frame_buffer_bytes: prepared.frame_buffer_bytes(),
+            holds_preparation_bytes: true,
+        };
+        let Err(err) = coord.admit_and_publish_with_credit(plan, None, |_| Ok(())) else {
+            panic!("uncredited admission holding preparation bytes must fail fast");
+        };
+        assert!(
+            err.to_string()
+                .contains("v8 Parallel buffer reservation is full"),
+            "unexpected error: {err}"
+        );
+
+        drop(head_fut);
+        drop(prep);
+        assert!(coord.is_quiescent_for_demotion());
         Ok(())
     }
 }

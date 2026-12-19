@@ -2781,6 +2781,7 @@ impl LsmMvccInner {
                     operation_count: waiter.operation_count,
                     fragment_count: waiter.fragment_count,
                     frame_buffer_bytes: waiter.frame_buffer_bytes,
+                    holds_preparation_bytes: false,
                 };
                 items.push(crate::wal::v8::parallel::WalV8PointBatchAdmissionItem {
                     plan,

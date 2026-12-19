@@ -95,9 +95,15 @@ contributions of scheduling and batching were isolated.
 
 - A uses `44e48e00e139297dc9574ebe431afdf6182f8b46`. B uses
   `3878e33e4dbf15cc7aea0b893b989e70a99b2622`. See [builds.json](builds.json)
-  for commit, source patch and binary hashes. Both include the same optional
-  blocking workload in write-perf. The A diagnostic patch samples the inflight
-  histogram. B includes its own bench counters.
+  for commit, source patch and binary hashes. The runner
+  [scripts/run_fix_b_ab.py](scripts/run_fix_b_ab.py) and exact source patches
+  ([scripts/base-formal.patch](scripts/base-formal.patch),
+  [scripts/base.patch](scripts/base.patch),
+  [scripts/fix_b-formal.patch](scripts/fix_b-formal.patch), and
+  [scripts/fix_b.patch](scripts/fix_b.patch)) are archived alongside the results.
+  Both arms include the same optional blocking workload in write-perf. The A
+  diagnostic patch samples the inflight histogram. B includes its own bench
+  counters.
 - One z3-highmem-16-highlssd in us-east1-b, CPUs 0–15, eight Tokio workers.
   After building, the runner dismantled the temporary RAID and formatted
   /dev/nvme1n1 alone as ext4 with lazy inode and journal initialization disabled.

@@ -1,0 +1,93 @@
+diff --git a/kv-engine/src/bin/write-perf.rs b/kv-engine/src/bin/write-perf.rs
+index e55623d43d0fabad146785f497c690ef0a22d1cb..877eaf8dbe91e2d51b72e9d292afbb164ca4ce61 100644
+--- a/kv-engine/src/bin/write-perf.rs
++++ b/kv-engine/src/bin/write-perf.rs
+@@ -1750,6 +1750,7 @@ struct WalPipelineRecord {
+     v8_ticket_window_full_wait_count: u64,
+     v8_ticket_window_full_wait_ns: u64,
+     v8_inflight_tickets_max: u64,
++    credit_stats: [u64;17],
+     v8_inflight_tickets_event_sampled_occupancy_sum: u64,
+     v8_inflight_tickets_event_sampled_occupancy_samples: u64,
+     outstanding_write_sqes_max: u64,
+@@ -3815,6 +3816,7 @@ fn wal_pipeline_record(
+         v8_ticket_window_full_wait_count: profile.wal_v8_ticket_window_full_wait_count,
+         v8_ticket_window_full_wait_ns: profile.wal_v8_ticket_window_full_wait_ns,
+         v8_inflight_tickets_max: profile.wal_v8_inflight_tickets_max,
++        credit_stats: std::array::from_fn(|i| kv_engine::CREDIT_STATS[i].load(std::sync::atomic::Ordering::Relaxed)),
+         v8_inflight_tickets_event_sampled_occupancy_sum: profile
+             .wal_v8_inflight_tickets_event_sampled_occupancy_sum,
+         v8_inflight_tickets_event_sampled_occupancy_samples: profile
+@@ -7421,6 +7423,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+     let start = Instant::now();
+     let latency_samples = runtime.block_on(async {
+         let mut tasks = tokio::task::JoinSet::new();
++        let mixed = std::env::var_os("FIX_B_MIXED").is_some();
+         for t in 0..concurrency {
+             let eng = Arc::clone(&engine);
+             let val = value.clone();
+@@ -7428,6 +7431,26 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             let base = t * per_task + t.min(remainder);
+             let sample_every = cfg.latency_sample_every;
+             let retry_pitr_barrier = cfg.pitr;
++            if mixed && t >= concurrency - 2 {
++                tasks.spawn_blocking(move || {
++                    let mut samples = Vec::new();
++                    let mut worst = 0;
++                    let mut first = 0;
++                    for i in 0..count {
++                        let key_id = base + i;
++                        let key = format!("k_{key_id:010}");
++                        let began = Instant::now();
++                        with_pitr_admission_retry(retry_pitr_barrier, || eng.put(key.as_bytes(), &val))?;
++                        let elapsed = began.elapsed().as_nanos() as u64;
++                        if i==0 { first = start.elapsed().as_micros(); }
++                        worst = worst.max(elapsed);
++                        if sample_every.is_some_and(|every| key_id.is_multiple_of(every)) { samples.push(elapsed); }
++                    }
++                    eprintln!("BLOCKING {t} {count} {first} {} {worst}", start.elapsed().as_micros());
++                    Ok::<_,anyhow::Error>(samples)
++                });
++                continue;
++            }
+             tasks.spawn(async move {
+                 let mut samples = Vec::new();
+                 for i in 0..count {
+diff --git a/kv-engine/src/lib.rs b/kv-engine/src/lib.rs
+index e91623a8f25a374b973a8c8e94581e682ba88e00..e9be47f02ac1bc7b07b47dce2d03f007e73bec24 100644
+--- a/kv-engine/src/lib.rs
++++ b/kv-engine/src/lib.rs
+@@ -72,3 +72,5 @@ mod logforth_tests {
+         assert!(log::max_level() >= log::LevelFilter::Error);
+     }
+ }
++
++pub static CREDIT_STATS: [std::sync::atomic::AtomicU64; 17] = [const {std::sync::atomic::AtomicU64::new(0)}; 17];
+diff --git a/kv-engine/src/wal/v8/parallel.rs b/kv-engine/src/wal/v8/parallel.rs
+index f828de57a8fdc576945340eff25127330d095866..5fcd61cf72d66e12625345cc068bbbfe155c20f3 100644
+--- a/kv-engine/src/wal/v8/parallel.rs
++++ b/kv-engine/src/wal/v8/parallel.rs
+@@ -4065,6 +4065,7 @@ impl WalV8ParallelCoordinator {
+                 .fetch_max(current_inflight, Ordering::Relaxed);
+             if let Some(profile) = self.inner.profile.load().as_ref() {
+                 let current_u64 = current_inflight as u64;
++                crate::CREDIT_STATS[6 + (64-current_u64.leading_zeros() as usize).min(10)].fetch_add(1, Ordering::Relaxed);
+                 profile
+                     .wal_v8_inflight_tickets_max
+                     .fetch_max(current_u64, Ordering::Relaxed);
+@@ -5724,6 +5725,7 @@ impl WalV8ParallelCoordinator {
+                 .fetch_max(current_inflight, Ordering::Relaxed);
+             if let Some(profile) = self.inner.profile.load().as_ref() {
+                 let current_u64 = current_inflight as u64;
++                crate::CREDIT_STATS[6 + (64-current_u64.leading_zeros() as usize).min(10)].fetch_add(1, Ordering::Relaxed);
+                 profile
+                     .wal_v8_inflight_tickets_max
+                     .fetch_max(current_u64, Ordering::Relaxed);
+@@ -6005,6 +6007,7 @@ impl WalV8ParallelCoordinator {
+                 .fetch_max(current_inflight, Ordering::Relaxed);
+             if let Some(profile) = self.inner.profile.load().as_ref() {
+                 let current_u64 = current_inflight as u64;
++                crate::CREDIT_STATS[6 + (64-current_u64.leading_zeros() as usize).min(10)].fetch_add(1, Ordering::Relaxed);
+                 profile
+                     .wal_v8_inflight_tickets_max
+                     .fetch_max(current_u64, Ordering::Relaxed);
