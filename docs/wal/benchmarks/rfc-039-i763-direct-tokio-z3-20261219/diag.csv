@@ -1,0 +1,9 @@
+run_id,workload,arm,ops,bench_s,tps_bench,sync_wait_us_per_put,commit_groups,kv_per_group,sync_count,cycle_us,fdatasync_us_per_sync,frontier_us_per_sync,v8_inflight_tickets_avg,v8_inflight_tickets_max,worker_data_writev_sqe_count,worker_fsync_sqe_count,fallback_out_of_order_count,v8_ticket_window_full_wait_count,v8_ticket_window_full_wait_ns
+diag_point_c128_blocking,point_c128,blocking,100000,0.728342,137298.22,546.67,3057,32.71,3057,238.25,85.27,73.43,69.84,128,18262,3057,28180,0,0
+diag_point_c128_direct_tokio,point_c128,direct_tokio,100000,0.660760,151340.97,586.64,3140,31.85,3140,210.43,80.63,76.05,69.01,128,16089,3140,6385,0,0
+diag_point_c16_blocking,point_c16,blocking,100000,1.449378,68995.13,180.02,13835,7.23,13835,104.76,29.99,37.05,11.31,16,25221,13835,5384,0,0
+diag_point_c16_direct_tokio,point_c16,direct_tokio,100000,1.320969,75702.00,176.37,14560,6.87,14560,90.73,29.20,34.25,11.16,16,25541,14560,3300,0,0
+diag_point_c1_blocking,point_c1,blocking,20000,2.207201,9061.25,75.04,20000,1.00,20000,110.36,13.56,24.95,0.50,1,0,20000,0,0,0
+diag_point_c1_direct_tokio,point_c1,direct_tokio,20000,1.946887,10272.81,81.30,20000,1.00,20000,97.34,13.81,24.23,0.50,1,0,20000,0,0,0
+diag_point_c32_blocking,point_c32,blocking,100000,1.085400,92131.93,263.31,8218,12.17,8218,132.08,42.29,46.43,21.87,32,22526,8218,9727,0,0
+diag_point_c32_direct_tokio,point_c32,direct_tokio,100000,0.933732,107097.09,240.08,8371,11.95,8371,111.54,39.72,39.89,21.68,32,21387,8371,5260,0,0
