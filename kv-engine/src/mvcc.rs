@@ -124,6 +124,9 @@ pub(crate) fn v8_native_preparation_permits_from_env() -> anyhow::Result<usize> 
     )
 }
 
+/// Enables V8 native Direct Tokio point writes when unset or empty (`""`)
+/// (previously `false` by default). Set to `"0"` or `"false"` to fall back
+/// to the Blocking Pool path.
 const WAL_V8_NATIVE_DIRECT_TOKIO_POINT_ENV: &str = "TOYKV_WAL_V8_NATIVE_DIRECT_TOKIO_POINT";
 const WAL_V8_NATIVE_BATCH_SEQUENCER_ENV: &str = "TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER";
 const WAL_V8_NATIVE_BATCH_SEQUENCER_MAX_ENV: &str = "TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER_MAX";
