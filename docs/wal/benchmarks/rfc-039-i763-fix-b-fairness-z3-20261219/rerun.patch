@@ -1,0 +1,222 @@
+--- a/patch_sustained.py
++++ b/patch_sustained.py
+@@ -69,4 +69,8 @@
+             fairness_blocking_writers < concurrency,
+             "FAIRNESS_BLOCKING_WRITERS ({fairness_blocking_writers}) must be < concurrency ({concurrency})"
++        );
++        anyhow::ensure!(
++            cfg.latency_sample_every == Some(1),
++            "fairness runs require --latency-sample-every 1 for both classes"
+         );
+         let async_workers = concurrency - fairness_blocking_writers;
+@@ -274,23 +278,19 @@
+ src = src.replace(old_block, new_block, 1)
+
+-old_params = "            num: Some(num_keys),"
+-new_params = "            num: Some(actual_ops),"
+-assert src.count(old_params) >= 1
+-# Replace the occurrence in run_wal_async_point right after MeasurementParams {
+-anchor = '        "concurrent_async",\n        &options,\n        MeasurementParams {\n            num: Some(num_keys),'
+-new_anchor = '        "concurrent_async",\n        &options,\n        MeasurementParams {\n            num: Some(actual_ops),'
+-assert anchor in src, "MeasurementParams anchor not found"
+-src = src.replace(anchor, new_anchor, 1)
+-
+-# Also fix ops_per_sec / measure_ops in run_wal_async_point if it uses num_keys
+-old_measure = "    let measure_ops = num_keys as f64;"
+-if old_measure in src:
+-    # check if it's in run_wal_async_point
+-    idx = src.find(new_anchor)
+-    tail = src[idx:idx+2500]
+-    if "num_keys" in tail:
+-        tail_fixed = tail.replace("num_keys", "actual_ops")
+-        src = src[:idx] + tail_fixed + src[idx+2500:]
+-
+-p.write_text(src, encoding="utf-8")
+-print("Patched write-perf.rs successfully.")
++
++# Limit replacements to this workload after both writer classes have joined.
++start = src.index("    let elapsed = start.elapsed();", src.index(new_block) + len(new_block))
++end = src.index("\n}", start)
++tail = src[start:end]
++for field in (
++    "num: Some(num_keys)",
++    "ops: Some(num_keys as u64)",
++    "ops_per_sec: Some(rate(num_keys as u64, elapsed))",
++    "latency_record(sample_every, num_keys as u64, &latency_samples)",
++):
++    if tail.count(field) != 1:
++        raise RuntimeError(f"unexpected write-perf measurement field: {field}")
++    tail = tail.replace(field, field.replace("num_keys", "actual_ops"))
++if "num_keys" in tail:
++    raise RuntimeError("unexpected remaining use of planned operations")
++p.write_text(src[:start] + tail + src[end:], encoding="utf-8")
+--- a/run_fairness_ab.py
++++ b/run_fairness_ab.py
+@@ -12,12 +12,12 @@
+ from pathlib import Path
+
+-WORK_ROOT = Path("/mnt/test-ssd/work")
+-BUILD_ROOT = Path("/mnt/test-ssd/build")
+-STAGE_ROOT = Path("/home/tester/stage")
++WORK_ROOT = Path("/mnt/test-ssd/fairness-v2-work")
++BUILD_ROOT = Path("/mnt/test-ssd/fairness-v2-build")
++STAGE_ROOT = Path("/home/tester/fairness-v2")
+ FINAL_RESULTS = STAGE_ROOT / "results"
+ RUNS_DIR = FINAL_RESULTS / "runs"
+ SCRIPTS_DIR = FINAL_RESULTS / "scripts"
+ BIN_DIR = STAGE_ROOT / "bin"
+-ARCHIVE_PATH = Path("/home/tester/rfc039-i763-fix-b-fairness-z3-results.tar.gz")
++ARCHIVE_PATH = Path("/home/tester/rfc039-i763-fix-b-fairness-z3-v2-results.tar.gz")
+ DB_DIR = WORK_ROOT / "db"
+
+@@ -47,5 +47,5 @@
+         "target_sst_size": 536870912,
+         "memtable_limit": 4,
+-        "sample_every": 10,
++        "sample_every": 1,
+         "reps": 10,
+     },
+@@ -62,5 +62,5 @@
+         "target_sst_size": 536870912,
+         "memtable_limit": 4,
+-        "sample_every": 10,
++        "sample_every": 1,
+         "reps": 10,
+     },
+@@ -173,61 +173,21 @@
+
+
+-def invalidate_previous_status():
+-    for p in (FINAL_RESULTS / "summary.json", FINAL_RESULTS / "remote-exit.json"):
+-        if p.exists():
+-            p.unlink()
+-
+-
+-def switch_to_1ssd(mount_src: str, devs: list[str]) -> set[str]:
+-    if mount_src == "/dev/nvme1n1" and devs == ["nvme1n1"]:
+-        verify_no_ext4lazyinit()
+-        WORK_ROOT.mkdir(parents=True, exist_ok=True)
+-        return {"nvme1n1"}
+-    assert len(devs) == 2 and mount_src.startswith("/dev/md")
+-    assert {Path(f"/dev/disk/by-id/google-local-nvme-ssd-{i}").resolve().name for i in range(2)} == set(devs)
+-    dev0 = devs[0]
+-    dev0_path = f"/dev/{dev0}"
+-    print(f"[storage] Formatting 1ssd ({dev0_path}) with lazy_itable_init=0,lazy_journal_init=0...", flush=True)
+-    run_cmd(["sudo", "umount", "/mnt/test-ssd"])
+-    run_cmd(["sudo", "mdadm", "--stop", mount_src])
+-    for d in devs:
+-        run_cmd(["sudo", "mdadm", "--zero-superblock", "--force", f"/dev/{d}"], check=False)
+-    run_cmd(["sudo", "wipefs", "-af", dev0_path])
+-    run_cmd(
+-        ["sudo", "mkfs.ext4", "-F", "-q", "-E", "lazy_itable_init=0,lazy_journal_init=0", dev0_path],
+-        timeout=600,
+-    )
+-    run_cmd(["sudo", "mount", dev0_path, "/mnt/test-ssd"])
+-    run_cmd(["sudo", "chown", "tester:tester", "/mnt/test-ssd"])
++def setup_and_build() -> dict:
++    # Reserve a fresh output tree before touching the benchmark device.
++    for path in (ARCHIVE_PATH, ARCHIVE_PATH.with_suffix(".gz.sha256"), BUILD_ROOT):
++        if os.path.lexists(path):
++            raise FileExistsError(path)
++    STAGE_ROOT.mkdir()
++    FINAL_RESULTS.mkdir()
++    BUILD_ROOT.mkdir()
++    BIN_DIR.mkdir()
++    RUNS_DIR.mkdir()
++    SCRIPTS_DIR.mkdir()
++    meta_path = FINAL_RESULTS / "host-metadata.json"
++    mount_src, devs = detect_ssd_devices()
++    if mount_src != "/dev/nvme1n1" or devs != ["nvme1n1"]:
++        raise RuntimeError("prepare a dedicated single SSD before running")
+     verify_no_ext4lazyinit()
+-    WORK_ROOT.mkdir(parents=True, exist_ok=True)
+-    print(f"[storage] 1ssd ready ({dev0}), ext4lazyinit absent.", flush=True)
+-    return {dev0}
+-
+-
+-def setup_and_build() -> dict:
+-    meta_path = FINAL_RESULTS / "host-metadata.json"
+-    if meta_path.exists():
+-        existing = json.loads(meta_path.read_text(encoding="utf-8"))
+-        arms_meta = existing.get("arms", {})
+-        if all(
+-            (BIN_DIR / f"write-perf-prod-{arm}").exists()
+-            and arms_meta.get(arm, {}).get("sha") == sha
+-            and arms_meta.get(arm, {}).get("prod_bin_sha256") == sha256_file(BIN_DIR / f"write-perf-prod-{arm}")
+-            for arm, sha in ARMS
+-        ):
+-            print("[build] Reusing verified base & fix_b binaries.", flush=True)
+-            invalidate_previous_status()
+-            SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+-            shutil.copy2("/home/tester/run_fairness_ab.py", SCRIPTS_DIR / "run_fairness_ab.py")
+-            return existing
+-
+-    BUILD_ROOT.mkdir(parents=True, exist_ok=True)
+-    STAGE_ROOT.mkdir(parents=True, exist_ok=True)
+-    BIN_DIR.mkdir(parents=True, exist_ok=True)
+-    FINAL_RESULTS.mkdir(parents=True, exist_ok=True)
+-    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+-    SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+-    invalidate_previous_status()
++    WORK_ROOT.mkdir()
+
+     run_cmd(["sudo", "apt-get", "update", "-qq"])
+@@ -239,6 +199,5 @@
+
+     repo_dir = BUILD_ROOT / "repo"
+-    if not repo_dir.exists():
+-        run_cmd(["git", "clone", "https://github.com/ben1009/toy-kv-engine.git", str(repo_dir)])
++    run_cmd(["git", "clone", "https://github.com/ben1009/toy-kv-engine.git", str(repo_dir)])
+
+     arm_bins = {}
+@@ -284,5 +243,4 @@
+     (FINAL_RESULTS / "host-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+     shutil.rmtree(BUILD_ROOT)
+-    switch_to_1ssd(mount_src, devs)
+     return meta
+
+@@ -412,4 +370,9 @@
+         assert async_cls is not None and blocking_cls is not None, f"{run_id}: missing FAIRNESS_CLASS lines\n{stderr_txt}"
+         assert len(blocking_workers) == cell["blocking_writers"], f"{run_id}: blocking worker count mismatch"
++        completed = async_cls["puts"] + blocking_cls["puts"]
++        if completed <= 0 or res["result"]["ops"] != completed or res["params"]["num"] != completed:
++            raise ValueError(f"{run_id}: invalid completion count {completed}")
++        if not cell.get("unbounded") and completed > cell["num"]:
++            raise ValueError(f"{run_id}: exceeded operation limit")
+         meta["fairness"] = {
+             "async": async_cls,
+@@ -434,5 +397,5 @@
+     cpu_ms = float(r["process_cpu_user_ms"]) + float(r["process_cpu_system_ms"])
+     nvme_write_mib = float(diskstats["nvme_write_mib"])
+-    ssd_bw_bench_mibs = (nvme_write_mib / bench_s) if bench_s > 0 else 0.0
++    ssd_bw_process_mibs = nvme_write_mib / elapsed_s
+
+     fair = meta.get("fairness")
+@@ -474,5 +437,5 @@
+         "elapsed_s": elapsed_s,
+         "tps_elapsed": tps_elapsed,
+-        "ssd_bw_bench_mibs": ssd_bw_bench_mibs,
++        "ssd_bw_process_mibs": ssd_bw_process_mibs,
+         "p50_us": float(lat["p50_ms"]) * 1000.0,
+         "p99_us": float(lat["p99_ms"]) * 1000.0,
+@@ -544,5 +507,5 @@
+                     print(
+                         f"[formal] {run_id}: tps={row['tps']:.1f} p99={row['p99_us']:.0f}us"
+-                        f" p999={row['p999_us']:.0f}us bw={row['ssd_bw_bench_mibs']:.1f}MiB/s{extra}",
++                        f" p999={row['p999_us']:.0f}us bw={row['ssd_bw_process_mibs']:.1f}MiB/s{extra}",
+                         flush=True,
+                     )
+@@ -570,5 +533,5 @@
+                         "p999_us_max": max([r["p999_us"] for r in crows]),
+                         "cpu_per_put_us_mean": statistics.mean([r["cpu_per_put_us"] for r in crows]),
+-                        "ssd_bw_bench_mibs_mean": statistics.mean([r["ssd_bw_bench_mibs"] for r in crows]),
++                        "ssd_bw_process_mibs_mean": statistics.mean([r["ssd_bw_process_mibs"] for r in crows]),
+                     }
+                     if crows[0]["fairness_ratio"] != "":
+@@ -604,4 +567,6 @@
+         (FINAL_RESULTS / "remote-exit.json").write_text(json.dumps(exit_marker, indent=2), encoding="utf-8")
+
++    if exit_marker["failed"]:
++        raise RuntimeError("incomplete capture")
+     run_cmd(["tar", "-czf", str(ARCHIVE_PATH), "-C", str(FINAL_RESULTS), "."])
+     digest = sha256_file(ARCHIVE_PATH)
