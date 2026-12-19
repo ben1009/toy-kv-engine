@@ -124,6 +124,9 @@ pub(crate) fn v8_native_preparation_permits_from_env() -> anyhow::Result<usize> 
     )
 }
 
+/// Enables V8 native Direct Tokio point writes when unset or empty (`""`)
+/// (previously `false` by default). Set to `"0"` or `"false"` to fall back
+/// to the Blocking Pool path.
 const WAL_V8_NATIVE_DIRECT_TOKIO_POINT_ENV: &str = "TOYKV_WAL_V8_NATIVE_DIRECT_TOKIO_POINT";
 const WAL_V8_NATIVE_BATCH_SEQUENCER_ENV: &str = "TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER";
 const WAL_V8_NATIVE_BATCH_SEQUENCER_MAX_ENV: &str = "TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER_MAX";
@@ -180,18 +183,20 @@ impl Drop for V8NativeDirectTokioPointTestGuard {
     }
 }
 
-fn parse_v8_native_direct_tokio_point(
+fn parse_v8_native_bool_env(
     value: Option<&std::ffi::OsStr>,
     env_name: &str,
+    default: bool,
 ) -> anyhow::Result<bool> {
     let Some(raw) = value else {
-        return Ok(false);
+        return Ok(default);
     };
     let text = raw
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("{env_name} must be valid UTF-8"))?;
     match text.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "false" => Ok(false),
+        "" => Ok(default),
+        "0" | "false" => Ok(false),
         "1" | "true" => Ok(true),
         _ => anyhow::bail!("invalid {env_name}={text:?}; expected 0/1 or false/true"),
     }
@@ -202,7 +207,7 @@ fn resolve_v8_native_direct_tokio_point(value: Option<&std::ffi::OsStr>) -> anyh
     if let Some(enabled) = V8_NATIVE_DIRECT_TOKIO_POINT_TEST_OVERRIDE.with(std::cell::Cell::get) {
         return Ok(enabled);
     }
-    parse_v8_native_direct_tokio_point(value, WAL_V8_NATIVE_DIRECT_TOKIO_POINT_ENV)
+    parse_v8_native_bool_env(value, WAL_V8_NATIVE_DIRECT_TOKIO_POINT_ENV, true)
 }
 
 pub(crate) fn v8_native_direct_tokio_point_from_env() -> anyhow::Result<bool> {
@@ -216,7 +221,7 @@ fn resolve_v8_native_batch_sequencer(value: Option<&std::ffi::OsStr>) -> anyhow:
     if let Some((enabled, _)) = V8_NATIVE_BATCH_SEQUENCER_TEST_OVERRIDE.with(std::cell::Cell::get) {
         return Ok(enabled);
     }
-    parse_v8_native_direct_tokio_point(value, WAL_V8_NATIVE_BATCH_SEQUENCER_ENV)
+    parse_v8_native_bool_env(value, WAL_V8_NATIVE_BATCH_SEQUENCER_ENV, false)
 }
 
 pub(crate) fn v8_native_batch_sequencer_from_env() -> anyhow::Result<bool> {
@@ -5815,8 +5820,8 @@ mod v8_native_async_tests {
     #[test]
     fn parse_v8_native_direct_tokio_point_accepts_default_booleans_and_rejects_invalid() {
         use super::resolve_v8_native_direct_tokio_point;
-        assert!(!resolve_v8_native_direct_tokio_point(None).unwrap());
-        assert!(!resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new(""))).unwrap());
+        assert!(resolve_v8_native_direct_tokio_point(None).unwrap());
+        assert!(resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new(""))).unwrap());
         assert!(!resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("0"))).unwrap());
         assert!(
             !resolve_v8_native_direct_tokio_point(Some(std::ffi::OsStr::new("false"))).unwrap()
