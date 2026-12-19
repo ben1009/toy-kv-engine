@@ -370,22 +370,6 @@ def extract_formal_row(run_id: str, arm_name: str, cell: dict, rep: int, res: di
     }
 
 
-def _find_worker_sqes(obj) -> tuple[int, int]:
-    if isinstance(obj, dict):
-        if "worker_data_sqes_submitted" in obj and obj["worker_data_sqes_submitted"]:
-            return int(obj["worker_data_sqes_submitted"]), int(obj.get("worker_data_writev_sqe_count", 0) or 0)
-        for v in obj.values():
-            res = _find_worker_sqes(v)
-            if res != (0, 0):
-                return res
-    elif isinstance(obj, list):
-        for v in obj:
-            res = _find_worker_sqes(v)
-            if res != (0, 0):
-                return res
-    return (0, 0)
-
-
 def extract_diag_row(run_id: str, arm_name: str, cell: dict, res: dict, diskstats: dict, process_elapsed_s: float) -> dict:
     r = res["result"]
     wp = r.get("wal_pipeline", {})
@@ -397,7 +381,9 @@ def extract_diag_row(run_id: str, arm_name: str, cell: dict, res: dict, diskstat
     prep_wait_cnt = int(wp.get("native_preparation_wait_count", 0) or 0)
     credit_wait_ns = wp.get("native_async_credit_wait_ns")
     credit_wait_cnt = wp.get("native_async_credit_wait_count")
-    data_sqes, writev_sqes = _find_worker_sqes(res)
+    start, end = wp["wal_io_start"], wp["wal_io_end"]
+    data_sqes = end["worker_data_sqes_submitted"] - start["worker_data_sqes_submitted"]
+    writev_sqes = end["worker_data_writev_sqe_count"] - start["worker_data_writev_sqe_count"]
     return {
         "run_id": run_id,
         "arm": arm_name,
@@ -430,7 +416,7 @@ def write_csv(path: Path, rows: list[dict]):
             path.unlink()
         return
     with open(path, "w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()), lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
 
