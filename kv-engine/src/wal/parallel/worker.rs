@@ -1507,7 +1507,7 @@ pub(crate) struct WriteSubmission {
 
 struct CoalescedDataSqe {
     members: Vec<RequestId>,
-    iovecs: Box<[libc::iovec]>,
+    iovecs: Vec<libc::iovec>,
     total_write_len: usize,
 }
 
@@ -1733,7 +1733,9 @@ pub(crate) struct WorkerCore<B: WorkerBuffer> {
     groups: HashMap<GroupId, GroupState>,
     group_order: VecDeque<GroupId>,
     writes: HashMap<RequestId, OwnedWrite<B>>,
+    ready_by_offset: HashMap<u64, GroupId>,
     coalesced_sqes: HashMap<RequestId, CoalescedDataSqe>,
+    coalesced_sqe_pool: Vec<CoalescedDataSqe>,
     data_writev_max_iovecs: usize,
     durability_ops: [Option<OwnedDurabilityOp<B>>; MAX_INFLIGHT_DURABILITY_OPS],
     max_active_durability_ops: usize,
@@ -1769,7 +1771,9 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             groups: HashMap::new(),
             group_order: VecDeque::new(),
             writes: HashMap::new(),
+            ready_by_offset: HashMap::new(),
             coalesced_sqes: HashMap::new(),
+            coalesced_sqe_pool: Vec::new(),
             data_writev_max_iovecs: 1,
             durability_ops: std::array::from_fn(|_| None),
             max_active_durability_ops: 1,
@@ -1790,6 +1794,76 @@ impl<B: WorkerBuffer> WorkerCore<B> {
 
     pub(crate) fn set_data_writev_max_iovecs(&mut self, max_iovecs: usize) {
         self.data_writev_max_iovecs = max_iovecs.max(1);
+    }
+
+    fn index_group_next_ready(&mut self, group_id: GroupId) {
+        let Some(group) = self.groups.get(&group_id) else {
+            return;
+        };
+        if self
+            .poison_ticket
+            .is_some_and(|poison| group.tickets.start >= poison)
+        {
+            return;
+        }
+        let group_len = (group.request_ids.end - group.request_ids.start) as usize;
+        if group.next_ready_index >= group_len {
+            return;
+        }
+        let rid = RequestId(group.request_ids.start + group.next_ready_index as u64);
+        if let Some(write) = self.writes.get(&rid)
+            && write.state == WriteState::Ready
+        {
+            self.ready_by_offset.insert(write.file_offset, group_id);
+        }
+    }
+
+    fn advance_group_next_ready(
+        &mut self,
+        group_id: GroupId,
+        old_offset: u64,
+        new_next_ready_index: usize,
+    ) {
+        self.ready_by_offset.remove(&old_offset);
+        self.groups
+            .get_mut(&group_id)
+            .expect("selected group exists")
+            .next_ready_index = new_next_ready_index;
+        self.index_group_next_ready(group_id);
+    }
+
+    fn take_coalesced_sqe(&mut self) -> CoalescedDataSqe {
+        if let Some(mut coalesced) = self.coalesced_sqe_pool.pop() {
+            coalesced.members.clear();
+            coalesced.iovecs.clear();
+            coalesced.total_write_len = 0;
+            if coalesced.members.capacity() < self.data_writev_max_iovecs {
+                coalesced
+                    .members
+                    .reserve(self.data_writev_max_iovecs - coalesced.members.len());
+            }
+            if coalesced.iovecs.capacity() < self.data_writev_max_iovecs {
+                coalesced
+                    .iovecs
+                    .reserve(self.data_writev_max_iovecs - coalesced.iovecs.len());
+            }
+            coalesced
+        } else {
+            CoalescedDataSqe {
+                members: Vec::with_capacity(self.data_writev_max_iovecs),
+                iovecs: Vec::with_capacity(self.data_writev_max_iovecs),
+                total_write_len: 0,
+            }
+        }
+    }
+
+    fn recycle_coalesced_sqe(&mut self, mut coalesced: CoalescedDataSqe) {
+        coalesced.members.clear();
+        coalesced.iovecs.clear();
+        coalesced.total_write_len = 0;
+        if self.coalesced_sqe_pool.len() < MAX_OUTSTANDING_SQES {
+            self.coalesced_sqe_pool.push(coalesced);
+        }
     }
 
     #[cfg(feature = "bench")]
@@ -1936,6 +2010,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 worker_accepted_at,
             },
         );
+        self.index_group_next_ready(group_id);
         self.assert_invariants();
 
         Ok(group_id)
@@ -2035,10 +2110,6 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             let Some((index, group_id, request_id, next_ready_index)) = selected else {
                 break;
             };
-            self.groups
-                .get_mut(&group_id)
-                .expect("selected group exists")
-                .next_ready_index = next_ready_index;
             let (lead_buffer_id, lead_buffer_ptr, lead_file_offset, lead_write_len) = {
                 let write = self
                     .writes
@@ -2053,12 +2124,12 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     write.write_len,
                 )
             };
+            self.advance_group_next_ready(group_id, lead_file_offset, next_ready_index);
 
             let mut total_write_len = lead_write_len;
-            let mut last_group_index = index;
+            let mut last_group_id = group_id;
             let (iovecs_ptr, iovecs_len) = if self.data_writev_max_iovecs > 1 {
-                let mut members: Option<Vec<RequestId>> = None;
-                let mut iovecs: Option<Vec<libc::iovec>> = None;
+                let mut coalesced: Option<CoalescedDataSqe> = None;
                 let mut cur_end = lead_file_offset.saturating_add(lead_write_len as u64);
 
                 #[allow(clippy::too_many_arguments)]
@@ -2068,12 +2139,13 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     lead_request_id: RequestId,
                     lead_buffer_ptr: *const u8,
                     lead_write_len: usize,
-                    members: &mut Option<Vec<RequestId>>,
-                    iovecs: &mut Option<Vec<libc::iovec>>,
+                    coalesced: &mut Option<CoalescedDataSqe>,
                     total_write_len: &mut usize,
                     cur_end: &mut u64,
                 ) {
-                    while members.as_ref().map_or(1, Vec::len) < core.data_writev_max_iovecs {
+                    while coalesced.as_ref().map_or(1, |c| c.members.len())
+                        < core.data_writev_max_iovecs
+                    {
                         let candidate = {
                             let group = core.groups.get(&gid).expect("group exists");
                             let group_len =
@@ -2090,48 +2162,38 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                                         && (*total_write_len)
                                             .checked_add(w.write_len)
                                             .is_some_and(|n| n <= i32::MAX as usize))
-                                    .then_some((rid, w.write_len))
+                                    .then_some((rid, w.write_len, group.next_ready_index + 1))
                                 })
                             }
                         };
-                        let Some((rid, wlen)) = candidate else {
+                        let Some((rid, wlen, next_idx)) = candidate else {
                             break;
                         };
-                        core.groups
-                            .get_mut(&gid)
-                            .expect("group exists")
-                            .next_ready_index += 1;
-                        let write = core.writes.get_mut(&rid).expect("candidate write exists");
-                        let buf_ptr = write
-                            .buffer
-                            .as_ref()
-                            .expect("ready write owns buffer")
-                            .as_ptr();
-                        write.state = WriteState::Staged;
-                        if members.is_none() {
-                            let mut coalesced_members =
-                                Vec::with_capacity(core.data_writev_max_iovecs);
-                            coalesced_members.push(lead_request_id);
-                            *members = Some(coalesced_members);
-                            let mut coalesced_iovecs =
-                                Vec::with_capacity(core.data_writev_max_iovecs);
-                            coalesced_iovecs.push(libc::iovec {
+                        let buf_ptr = {
+                            let write = core.writes.get_mut(&rid).expect("candidate write exists");
+                            let buf_ptr = write
+                                .buffer
+                                .as_ref()
+                                .expect("ready write owns buffer")
+                                .as_ptr();
+                            write.state = WriteState::Staged;
+                            buf_ptr
+                        };
+                        core.advance_group_next_ready(gid, *cur_end, next_idx);
+                        let sqe = coalesced.get_or_insert_with(|| {
+                            let mut sqe = core.take_coalesced_sqe();
+                            sqe.members.push(lead_request_id);
+                            sqe.iovecs.push(libc::iovec {
                                 iov_base: lead_buffer_ptr.cast::<libc::c_void>().cast_mut(),
                                 iov_len: lead_write_len,
                             });
-                            *iovecs = Some(coalesced_iovecs);
-                        }
-                        members
-                            .as_mut()
-                            .expect("coalesced members initialized")
-                            .push(rid);
-                        iovecs
-                            .as_mut()
-                            .expect("coalesced iovecs initialized")
-                            .push(libc::iovec {
-                                iov_base: buf_ptr.cast::<libc::c_void>().cast_mut(),
-                                iov_len: wlen,
-                            });
+                            sqe
+                        });
+                        sqe.members.push(rid);
+                        sqe.iovecs.push(libc::iovec {
+                            iov_base: buf_ptr.cast::<libc::c_void>().cast_mut(),
+                            iov_len: wlen,
+                        });
                         *total_write_len += wlen;
                         *cur_end = cur_end.saturating_add(wlen as u64);
                     }
@@ -2143,68 +2205,54 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     request_id,
                     lead_buffer_ptr,
                     lead_write_len,
-                    &mut members,
-                    &mut iovecs,
+                    &mut coalesced,
                     &mut total_write_len,
                     &mut cur_end,
                 );
-                while members.as_ref().map_or(1, Vec::len) < self.data_writev_max_iovecs {
-                    let mut found_group = None;
-                    for step in 0..group_count {
-                        let scan_idx = (last_group_index + step) % group_count;
-                        let gid = self.group_order[scan_idx];
-                        let group = self.groups.get(&gid).expect("ordered group exists");
-                        let group_len = (group.request_ids.end - group.request_ids.start) as usize;
-                        if self
-                            .poison_ticket
-                            .is_some_and(|poison| group.tickets.start >= poison)
-                            || group.next_ready_index >= group_len
-                        {
-                            continue;
-                        }
-                        let rid =
-                            RequestId(group.request_ids.start + group.next_ready_index as u64);
-                        let matches = self.writes.get(&rid).is_some_and(|w| {
-                            w.state == WriteState::Ready
-                                && w.file_offset == cur_end
-                                && total_write_len
-                                    .checked_add(w.write_len)
-                                    .is_some_and(|n| n <= i32::MAX as usize)
-                        });
-                        if matches {
-                            found_group = Some((scan_idx, gid));
-                            break;
-                        }
-                    }
-                    let Some((scan_idx, gid)) = found_group else {
+                while coalesced.as_ref().map_or(1, |c| c.members.len())
+                    < self.data_writev_max_iovecs
+                {
+                    let Some(gid) = self.ready_by_offset.get(&cur_end).copied() else {
                         break;
                     };
-                    last_group_index = scan_idx;
+                    let group = self.groups.get(&gid).expect("indexed group exists");
+                    let group_len = (group.request_ids.end - group.request_ids.start) as usize;
+                    if self
+                        .poison_ticket
+                        .is_some_and(|poison| group.tickets.start >= poison)
+                        || group.next_ready_index >= group_len
+                    {
+                        break;
+                    }
+                    let rid = RequestId(group.request_ids.start + group.next_ready_index as u64);
+                    let matches = self.writes.get(&rid).is_some_and(|w| {
+                        w.state == WriteState::Ready
+                            && w.file_offset == cur_end
+                            && total_write_len
+                                .checked_add(w.write_len)
+                                .is_some_and(|n| n <= i32::MAX as usize)
+                    });
+                    if !matches {
+                        break;
+                    }
+                    last_group_id = gid;
                     take_contiguous_from_group(
                         self,
                         gid,
                         request_id,
                         lead_buffer_ptr,
                         lead_write_len,
-                        &mut members,
-                        &mut iovecs,
+                        &mut coalesced,
                         &mut total_write_len,
                         &mut cur_end,
                     );
                 }
 
-                if let (Some(members), Some(iovecs)) = (members, iovecs) {
-                    let iovecs_box = iovecs.into_boxed_slice();
-                    let ptr = iovecs_box.as_ptr();
-                    let len = iovecs_box.len() as u32;
-                    self.coalesced_sqes.insert(
-                        request_id,
-                        CoalescedDataSqe {
-                            members,
-                            iovecs: iovecs_box,
-                            total_write_len,
-                        },
-                    );
+                if let Some(mut coalesced) = coalesced {
+                    coalesced.total_write_len = total_write_len;
+                    let ptr = coalesced.iovecs.as_ptr();
+                    let len = coalesced.iovecs.len() as u32;
+                    self.coalesced_sqes.insert(request_id, coalesced);
                     (Some(ptr), len)
                 } else {
                     (None, 0)
@@ -2224,6 +2272,16 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 iovecs_len,
             };
             self.staged_sqes += 1;
+            let last_group_index = if last_group_id == group_id {
+                index
+            } else if self.group_order[(index + 1) % group_count] == last_group_id {
+                (index + 1) % group_count
+            } else {
+                self.group_order
+                    .iter()
+                    .position(|&id| id == last_group_id)
+                    .unwrap_or(index)
+            };
             self.stage_cursor = (last_group_index + 1) % group_count;
             staged.push(StagedSqe::Data(submission));
             count += 1;
@@ -2733,6 +2791,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             if let Some(failed_ticket) = min_failed_ticket {
                 self.poison_at(failed_ticket);
             }
+            self.recycle_coalesced_sqe(coalesced);
             events.extend(self.cancel_poisoned_ready_writes());
             events.extend(self.finish_completed_groups());
             self.assert_invariants();
@@ -2847,6 +2906,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     .expect("group write exists");
                 if write.state == WriteState::Ready {
                     write.state = WriteState::Cancelled;
+                    self.ready_by_offset.remove(&write.file_offset);
                     events.push(WorkerEvent::BufferRetired(
                         write.buffer.take().expect("ready write owns buffer"),
                     ));
@@ -2884,6 +2944,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 .groups
                 .remove(&group_id)
                 .expect("completed group exists");
+            debug_assert!(!self.ready_by_offset.values().any(|&gid| gid == group_id));
             let write_count = group.request_ids.end - group.request_ids.start;
             let write_bytes = group.write_bytes;
             self.group_order.retain(|queued_id| *queued_id != group_id);
@@ -2978,6 +3039,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 *cancelled_by_group.entry(write.group_id).or_default() += 1;
             }
         }
+        self.ready_by_offset.clear();
         for (group_id, cancelled_writes) in cancelled_by_group {
             let group = self
                 .groups
@@ -3191,6 +3253,41 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 let second = self.groups.get(second_id).expect("ordered group exists");
                 debug_assert!(first.tickets.end <= second.tickets.start);
                 debug_assert!(first.file_range.end <= second.file_range.start);
+            }
+        }
+
+        for (&offset, &gid) in &self.ready_by_offset {
+            let group = self.groups.get(&gid).expect("ready_by_offset group exists");
+            debug_assert!(
+                !self
+                    .poison_ticket
+                    .is_some_and(|poison| group.tickets.start >= poison)
+            );
+            let group_len = (group.request_ids.end - group.request_ids.start) as usize;
+            debug_assert!(group.next_ready_index < group_len);
+            let rid = RequestId(group.request_ids.start + group.next_ready_index as u64);
+            let write = self.writes.get(&rid).expect("ready_by_offset write exists");
+            debug_assert_eq!(write.state, WriteState::Ready);
+            debug_assert_eq!(write.file_offset, offset);
+        }
+        for (&gid, group) in &self.groups {
+            if self
+                .poison_ticket
+                .is_some_and(|poison| group.tickets.start >= poison)
+            {
+                continue;
+            }
+            let group_len = (group.request_ids.end - group.request_ids.start) as usize;
+            if group.next_ready_index < group_len {
+                let rid = RequestId(group.request_ids.start + group.next_ready_index as u64);
+                if let Some(write) = self.writes.get(&rid)
+                    && write.state == WriteState::Ready
+                {
+                    debug_assert_eq!(
+                        self.ready_by_offset.get(&write.file_offset).copied(),
+                        Some(gid)
+                    );
+                }
             }
         }
     }
@@ -4425,6 +4522,7 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
     #[cfg(feature = "chaos-testing")]
     let mut deferred_lowest_group_completions = Vec::new();
     let mut staged_sqes = Vec::<StagedSqe>::with_capacity(RING_SIZE);
+    let mut completed_cqes = Vec::<(u64, i32)>::with_capacity(RING_SIZE);
 
     loop {
         if !*stopping {
@@ -4534,31 +4632,27 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
 
         let completion_count = {
             let mut completion_event = sync_progress.begin_io_event();
-            #[cfg(feature = "chaos-testing")]
-            let mut completed = drain_completions(ring);
-            #[cfg(not(feature = "chaos-testing"))]
-            let completed = drain_completions(ring);
+            drain_completions_into(ring, &mut completed_cqes);
             let completion_at = completion_event.event_timestamp();
             completion_event.set_event_at(completion_at);
-            completion_event.record_write_completions(completed.len() as u64);
+            completion_event.record_write_completions(completed_cqes.len() as u64);
             #[cfg(feature = "chaos-testing")]
             if crate::chaos::failpoint::defer_lowest_parallel_wal_group_completion()
                 && let Some(lowest_ticket) = core.lowest_group_ticket()
             {
-                let mut ready = Vec::with_capacity(completed.len());
-                for completion in completed.drain(..) {
+                completed_cqes.retain(|&completion| {
                     if let Ok(tag) = WorkerSqeTag::decode(completion.0)
                         && tag.kind == WorkerSqeKind::Data
                         && core.request_ticket_start(RequestId(tag.token)) == Some(lowest_ticket)
                     {
                         deferred_lowest_group_completions.push(completion);
+                        false
                     } else {
-                        ready.push(completion);
+                        true
                     }
-                }
-                completed = ready;
+                });
             }
-            let completion_count = completed.len();
+            let completion_count = completed_cqes.len();
             #[cfg(feature = "bench")]
             let mut cpu_sample = {
                 let profile = sync_progress.profile();
@@ -4574,7 +4668,7 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
             };
             #[cfg(feature = "bench")]
             let completion_result = process_completions_with_cq_len(
-                completed,
+                &completed_cqes,
                 core,
                 buffer_pool,
                 group_permits,
@@ -4588,7 +4682,7 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
             );
             #[cfg(not(feature = "bench"))]
             let completion_result = process_completions(
-                completed,
+                &completed_cqes,
                 core,
                 buffer_pool,
                 group_permits,
@@ -5522,15 +5616,20 @@ fn mark_submitted_prefix<B: WorkerBuffer>(
     Ok(())
 }
 
+pub(crate) fn drain_completions_into(ring: &mut io_uring::IoUring, out: &mut Vec<(u64, i32)>) {
+    out.clear();
+    out.extend(ring.completion().map(|cqe| (cqe.user_data(), cqe.result())));
+}
+
 pub(crate) fn drain_completions(ring: &mut io_uring::IoUring) -> Vec<(u64, i32)> {
-    ring.completion()
-        .map(|cqe| (cqe.user_data(), cqe.result()))
-        .collect()
+    let mut out = Vec::new();
+    drain_completions_into(ring, &mut out);
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_completions<'h, B: WorkerBuffer>(
-    completed: Vec<(u64, i32)>,
+    completed: impl AsRef<[(u64, i32)]>,
     core: &mut WorkerCore<B>,
     buffer_pool: &ArrayQueue<B>,
     group_permits: &mut HashMap<GroupId, GroupPermit>,
@@ -5540,7 +5639,7 @@ pub(crate) fn process_completions<'h, B: WorkerBuffer>(
     durability_handler: Option<&mut (dyn DurabilityCqeHandler<B> + 'h)>,
 ) -> Result<()> {
     process_completions_impl(
-        completed,
+        completed.as_ref(),
         core,
         buffer_pool,
         group_permits,
@@ -5556,7 +5655,7 @@ pub(crate) fn process_completions<'h, B: WorkerBuffer>(
 #[cfg(feature = "bench")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_completions_with_cq_len<'h, B: WorkerBuffer>(
-    completed: Vec<(u64, i32)>,
+    completed: impl AsRef<[(u64, i32)]>,
     core: &mut WorkerCore<B>,
     buffer_pool: &ArrayQueue<B>,
     group_permits: &mut HashMap<GroupId, GroupPermit>,
@@ -5567,7 +5666,7 @@ pub(crate) fn process_completions_with_cq_len<'h, B: WorkerBuffer>(
     cq_ring_len: Option<&dyn Fn() -> usize>,
 ) -> Result<()> {
     process_completions_impl(
-        completed,
+        completed.as_ref(),
         core,
         buffer_pool,
         group_permits,
@@ -5581,7 +5680,7 @@ pub(crate) fn process_completions_with_cq_len<'h, B: WorkerBuffer>(
 
 #[allow(clippy::too_many_arguments)]
 fn process_completions_impl<'h, B: WorkerBuffer>(
-    completed: Vec<(u64, i32)>,
+    completed: &[(u64, i32)],
     core: &mut WorkerCore<B>,
     buffer_pool: &ArrayQueue<B>,
     group_permits: &mut HashMap<GroupId, GroupPermit>,
@@ -5599,7 +5698,7 @@ fn process_completions_impl<'h, B: WorkerBuffer>(
         ..CompletionBatch::default()
     };
     let result = (|| {
-        for (user_data, cqe_result) in completed {
+        for &(user_data, cqe_result) in completed {
             let tag = WorkerSqeTag::decode(user_data)
                 .map_err(|error| anyhow!("invalid WAL io_uring completion tag: {error:?}"))?;
             match tag.kind {
@@ -7626,7 +7725,7 @@ mod tests {
                 },
             );
         }
-        let cqes = submitted_ids(&mut core, 2)
+        let cqes: Vec<_> = submitted_ids(&mut core, 2)
             .into_iter()
             .map(|id| (id.0, 4096))
             .collect();
@@ -10608,6 +10707,151 @@ mod tests {
         drop(drain2);
         assert_eq!(core2.outstanding_sqe_count(), 0);
         assert_eq!(drops2.load(Ordering::Acquire), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn stage_data_writes_cross_group_coalesce_uses_ready_by_offset_and_cleans_up_on_poison()
+    -> Result<()> {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::with_ordering(true);
+        core.set_data_writev_max_iovecs(4);
+
+        // Enqueue out-of-order ticket ranges with contiguous offsets plus a later
+        // group that will be cancelled on poison.
+        core.enqueue(make_group(2..3, 8192, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g2: {e:?}"))?;
+        core.enqueue(make_group(0..1, 4096, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g0: {e:?}"))?;
+        core.enqueue(make_group(3..5, 12288, 2, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g3: {e:?}"))?;
+        core.enqueue(make_group(10..11, 32768, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g10: {e:?}"))?;
+
+        assert_eq!(core.ready_by_offset.len(), 4);
+        assert!(core.ready_by_offset.contains_key(&4096));
+        assert!(core.ready_by_offset.contains_key(&8192));
+        assert!(core.ready_by_offset.contains_key(&12288));
+        assert!(core.ready_by_offset.contains_key(&32768));
+
+        // Stage at most 1 SQE: lead is g2 (8192), which coalesces with g3's two
+        // contiguous writes (12288, 16384), leaving g0 (4096) and g10 (32768) ready.
+        let staged = core.stage_sqes(1).map_err(|e| anyhow!("stage 1: {e:?}"))?;
+        assert_eq!(staged.len(), 1);
+        match &staged[0] {
+            super::StagedSqe::Data(sub) => {
+                assert_eq!(sub.file_offset, 8192);
+                assert_eq!(sub.write_len, 12288);
+                assert_eq!(sub.iovecs_len, 3);
+            }
+            super::StagedSqe::Durability(_) => anyhow::bail!("expected Data SQE"),
+        }
+        assert_eq!(core.ready_by_offset.len(), 2);
+        assert!(core.ready_by_offset.contains_key(&4096));
+        assert!(core.ready_by_offset.contains_key(&32768));
+
+        let (tag, _) = super::build_staged_sqe(
+            staged.into_iter().next().unwrap(),
+            None,
+            super::WalSqeDurabilityMode::DirectDsync,
+        )?;
+        core.mark_tag_submitted(tag)
+            .map_err(|e| anyhow!("submit: {e:?}"))?;
+
+        // Failing g2..g5 at ticket 2 poisons g10 (32768) and cancels its ready write,
+        // while keeping g0 (4096) indexed and ready.
+        let events = core
+            .complete_write(super::RequestId(tag.token), -libc::EIO)
+            .map_err(|e| anyhow!("complete error: {e:?}"))?;
+        drop(events);
+
+        assert_eq!(core.poison_ticket, Some(2));
+        assert_eq!(core.ready_by_offset.len(), 1);
+        assert!(core.ready_by_offset.contains_key(&4096));
+        assert!(!core.ready_by_offset.contains_key(&32768));
+        Ok(())
+    }
+
+    #[test]
+    fn coalesced_sqe_pool_recycles_buffers_across_completions() -> Result<()> {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::with_ordering(true);
+        core.set_data_writev_max_iovecs(4);
+
+        for round in 0..2u64 {
+            let base_ticket = round * 2;
+            let base_offset = 4096 * (round * 2 + 1);
+            core.enqueue(make_group(
+                base_ticket..base_ticket + 1,
+                base_offset,
+                1,
+                4096,
+                &drops,
+            ))
+            .map_err(|e| anyhow!("enqueue a: {e:?}"))?;
+            core.enqueue(make_group(
+                base_ticket + 1..base_ticket + 2,
+                base_offset + 4096,
+                1,
+                4096,
+                &drops,
+            ))
+            .map_err(|e| anyhow!("enqueue b: {e:?}"))?;
+
+            let staged = core.stage_sqes(4).map_err(|e| anyhow!("stage: {e:?}"))?;
+            assert_eq!(staged.len(), 1);
+            // Pool entry was popped (or absent on round 0) while SQE is inflight.
+            assert!(core.coalesced_sqe_pool.is_empty());
+
+            let (tag, _) = super::build_staged_sqe(
+                staged.into_iter().next().unwrap(),
+                None,
+                super::WalSqeDurabilityMode::DirectDsync,
+            )?;
+            core.mark_tag_submitted(tag)
+                .map_err(|e| anyhow!("submit: {e:?}"))?;
+            let events = core
+                .complete_write(super::RequestId(tag.token), 8192)
+                .map_err(|e| anyhow!("complete: {e:?}"))?;
+            drop(events);
+            assert_eq!(core.coalesced_sqe_pool.len(), 1);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn drain_completions_into_clears_and_reuses_buffer() -> Result<()> {
+        let mut ring = match io_uring::IoUring::new(8) {
+            Ok(ring) => ring,
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                if io_uring_unavailable(&error) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+
+        let mut buf = Vec::with_capacity(8);
+        buf.push((999, -1));
+        let initial_ptr = buf.as_ptr();
+        let initial_cap = buf.capacity();
+
+        let nop = io_uring::opcode::Nop::new().build().user_data(0xDEAD_BEEF);
+        // SAFETY: `Nop` does not reference any userspace buffers, and `ring`
+        // is exclusively owned by this test.
+        unsafe {
+            ring.submission()
+                .push(&nop)
+                .map_err(|_| anyhow!("push nop SQE"))?;
+        }
+        ring.submit_and_wait(1)?;
+
+        super::drain_completions_into(&mut ring, &mut buf);
+        assert_eq!(buf, vec![(0xDEAD_BEEF, 0)]);
+        assert_eq!(buf.as_ptr(), initial_ptr);
+        assert_eq!(buf.capacity(), initial_cap);
         Ok(())
     }
 }
