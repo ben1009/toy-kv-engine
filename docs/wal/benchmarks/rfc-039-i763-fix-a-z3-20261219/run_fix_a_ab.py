@@ -370,6 +370,22 @@ def extract_formal_row(run_id: str, arm_name: str, cell: dict, rep: int, res: di
     }
 
 
+def _find_worker_sqes(obj) -> tuple[int, int]:
+    if isinstance(obj, dict):
+        if "worker_data_sqes_submitted" in obj and obj["worker_data_sqes_submitted"]:
+            return int(obj["worker_data_sqes_submitted"]), int(obj.get("worker_data_writev_sqe_count", 0) or 0)
+        for v in obj.values():
+            res = _find_worker_sqes(v)
+            if res != (0, 0):
+                return res
+    elif isinstance(obj, list):
+        for v in obj:
+            res = _find_worker_sqes(v)
+            if res != (0, 0):
+                return res
+    return (0, 0)
+
+
 def extract_diag_row(run_id: str, arm_name: str, cell: dict, res: dict, diskstats: dict, process_elapsed_s: float) -> dict:
     r = res["result"]
     wp = r.get("wal_pipeline", {})
@@ -377,12 +393,11 @@ def extract_diag_row(run_id: str, arm_name: str, cell: dict, res: dict, diskstat
     ops = int(r["ops"])
     occ_sum = float(wp.get("v8_inflight_tickets_event_sampled_occupancy_sum", 0) or 0)
     occ_samples = float(wp.get("v8_inflight_tickets_event_sampled_occupancy_samples", 0) or 0)
-    prep_wait_ns = float(r.get("native_preparation_wait_ns", 0) or 0)
-    prep_wait_cnt = int(r.get("native_preparation_wait_count", 0) or 0)
-    credit_wait_ns = r.get("native_async_credit_wait_ns")
-    credit_wait_cnt = r.get("native_async_credit_wait_count")
-    workers = wp.get("v8_workers") or r.get("wal_io_end", {}).get("v8_workers") or []
-    data_sqes = sum(int(w.get("worker_data_sqes_submitted", 0) or 0) for w in workers) if isinstance(workers, list) else 0
+    prep_wait_ns = float(wp.get("native_preparation_wait_ns", 0) or 0)
+    prep_wait_cnt = int(wp.get("native_preparation_wait_count", 0) or 0)
+    credit_wait_ns = wp.get("native_async_credit_wait_ns")
+    credit_wait_cnt = wp.get("native_async_credit_wait_count")
+    data_sqes, writev_sqes = _find_worker_sqes(res)
     return {
         "run_id": run_id,
         "arm": arm_name,
@@ -402,6 +417,7 @@ def extract_diag_row(run_id: str, arm_name: str, cell: dict, res: dict, diskstat
         "credit_wait_count": int(credit_wait_cnt) if credit_wait_cnt is not None else "",
         "credit_wait_per_put_us": (float(credit_wait_ns) / 1000.0 / ops) if (credit_wait_ns is not None and ops > 0) else "",
         "data_write_sqes": data_sqes,
+        "writev_sqes": writev_sqes,
         "eventfd_writes": wp.get("worker_eventfd_writes", ""),
         "nvme_write_mib": float(diskstats["nvme_write_mib"]),
         "sync_count": int(sync_count),

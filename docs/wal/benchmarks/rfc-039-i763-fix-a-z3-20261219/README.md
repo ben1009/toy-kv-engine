@@ -19,15 +19,15 @@ Standalone paired A/B evaluation of **Fix A** (PR #787: acquire V8 async resourc
 
 | Cell | Base TPS | Fix A TPS | Delta | Base `tps_elapsed` | Fix A `tps_elapsed` | Base P99 / P99.9 | Fix A P99 / P99.9 | CPU/put (Base → Fix A) | SSD BW (Base → Fix A) | B/put (Base → Fix A) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `c256_w128_p16` | 93,998 | 103,431 | **+10.04%** | 76,650 | 82,812 | 3.02 / 3.12 ms | 2.78 / 2.89 ms | 41.74 → 36.53 µs | 852.8 → 926.6 MiB/s | 9,513 → 9,396 |
-| `c256_w128_p32` | 93,957 | 103,645 | **+10.31%** | 76,608 | 83,355 | 3.05 / 3.22 ms | 2.80 / 2.91 ms | 41.99 → 36.49 µs | 852.4 → 928.7 MiB/s | 9,513 → 9,396 |
-| `c256_w128_p64` | 94,160 | 103,485 | **+9.90%** | 76,594 | 83,131 | 3.03 / 3.15 ms | 2.81 / 2.92 ms | 41.95 → 36.29 µs | 853.8 → 926.5 MiB/s | 9,508 → 9,387 |
-| `c512_w256_p16` | 91,588 | 100,295 | **+9.51%** | 74,474 | 80,693 | 6.02 / 6.10 ms | 5.53 / 5.67 ms | 42.71 → 37.19 µs | 833.3 → 900.3 MiB/s | 9,540 → 9,412 |
-| `c512_w256_p32` | 93,391 | 102,432 | **+9.68%** | 75,882 | 81,967 | 5.91 / 6.05 ms | 5.40 / 5.52 ms | 42.21 → 36.62 µs | 848.1 → 918.1 MiB/s | 9,522 → 9,398 |
-| `c512_w256_p64` | 91,579 | 100,355 | **+9.58%** | 74,316 | 80,623 | 6.04 / 6.19 ms | 5.51 / 5.62 ms | 42.70 → 37.13 µs | 834.5 → 902.4 MiB/s | 9,555 → 9,429 |
-| `c512_w512_p16` | 238,601 | 235,103 | -1.47% | 145,595 | 144,619 | 4.17 / 4.81 ms | 4.38 / 5.11 ms | 31.26 → 31.45 µs | 1,939.9 → 1,911.8 MiB/s | 8,526 → 8,529 |
-| `c1_w128_p16` | 9,290 | 9,912 | +6.70% | 8,452 | 8,925 | 0.18 / 0.22 ms | 0.19 / 0.22 ms | 64.46 → 62.27 µs | 151.8 → 162.0 MiB/s | 17,138 → 17,138 |
-| `mixed_w128_p16` | 173,051 | 172,613 | -0.25% | 127,610 | 127,542 | 0.55 / 0.82 ms | 0.54 / 0.83 ms | 16.77 → 16.86 µs | 844.4 → 840.9 MiB/s | 5,117 → 5,109 |
+| `c256_w128_p16` | 93,998 | 103,431 | **+10.04%** | 82,750 | 90,686 | 3.02 / 3.12 ms | 2.78 / 2.89 ms | 41.74 → 36.53 µs | 852.8 → 926.6 MiB/s | 9,513 → 9,396 |
+| `c256_w128_p32` | 93,957 | 103,645 | **+10.31%** | 82,847 | 90,883 | 3.05 / 3.22 ms | 2.80 / 2.91 ms | 41.99 → 36.49 µs | 852.4 → 928.7 MiB/s | 9,513 → 9,396 |
+| `c256_w128_p64` | 94,160 | 103,485 | **+9.90%** | 82,962 | 90,798 | 3.03 / 3.15 ms | 2.81 / 2.92 ms | 41.95 → 36.29 µs | 853.8 → 926.5 MiB/s | 9,508 → 9,387 |
+| `c512_w256_p16` | 91,588 | 100,295 | **+9.51%** | 81,024 | 88,135 | 6.02 / 6.10 ms | 5.53 / 5.67 ms | 42.71 → 37.19 µs | 833.3 → 900.3 MiB/s | 9,540 → 9,412 |
+| `c512_w256_p32` | 93,391 | 102,432 | **+9.68%** | 82,237 | 89,827 | 5.91 / 6.05 ms | 5.40 / 5.52 ms | 42.21 → 36.62 µs | 848.1 → 918.1 MiB/s | 9,522 → 9,398 |
+| `c512_w256_p64` | 91,579 | 100,355 | **+9.58%** | 81,058 | 88,232 | 6.04 / 6.19 ms | 5.51 / 5.62 ms | 42.70 → 37.13 µs | 834.5 → 902.4 MiB/s | 9,555 → 9,429 |
+| `c512_w512_p16` | 238,601 | 235,103 | -1.47% | 180,237 | 177,415 | 4.17 / 4.81 ms | 4.38 / 5.11 ms | 31.26 → 31.45 µs | 1,939.9 → 1,911.8 MiB/s | 8,526 → 8,529 |
+| `c1_w128_p16` | 9,290 | 9,912 | +6.70% | 8,919 | 9,493 | 0.18 / 0.22 ms | 0.19 / 0.22 ms | 64.46 → 62.27 µs | 151.8 → 162.0 MiB/s | 17,138 → 17,138 |
+| `mixed_w128_p16` | 173,051 | 172,613 | -0.25% | 145,464 | 145,433 | 0.55 / 0.82 ms | 0.54 / 0.83 ms | 16.77 → 16.86 µs | 844.4 → 840.9 MiB/s | 5,117 → 5,109 |
 
 ## 3. Diagnostic Comparison (`--features bench`, 1 Rep)
 
@@ -48,10 +48,13 @@ Standalone paired A/B evaluation of **Fix A** (PR #787: acquire V8 async resourc
 
 ## 4. Key Takeaways
 
-1. **Fix A cleanly eliminated `v8_native_preparation_permit` contention**: `prep_wait/put` dropped from `2.57–5.64 ms` to `0.15–0.17 µs`, CPU/put improved by `~5 µs`, and `C > W` throughput improved by **+9.5% to +10.3%** (`94.0K → 103.4K` TPS on `c256_w128`, `91.6K → 100.3K` TPS on `c512_w256`).
-2. **Fix B (batch FIFO credit grant) is confirmed as the primary remaining bottleneck**:
+1. **Fix A cleanly eliminated `v8_native_preparation_permit` contention**: `prep_wait/put` dropped from `2.57–5.64 ms` to `0.15–0.17 µs`, CPU/put improved by `~5 µs` (~12–14%), and `C > W` throughput improved by **+9.5% to +10.3%** (`94.0K → 103.4K` TPS on `c256_w128`, `91.6K → 100.3K` TPS on `c512_w256`).
+2. **Observed regressions & diagnostic-mode divergence**:
+   - On `c512_w512_p16` (non-overloaded peak), Fix A TPS decreased slightly in all 3 paired repetitions (`238,601 → 235,103` mean, `-1.47%`), and P99.9 latency increased by `+6.2%` (`4.81 → 5.11 ms` mean).
+   - On `--features bench` diagnostic runs for overloaded cells (`c256_w128`, `c512_w256`), Fix A TPS was slightly lower than Base (e.g. `85,944 → 85,622` on `c256_w128_p16`), opposite to the `+9.5%–10.3%` gain observed in formal non-`bench` Release runs; this is consistent with the additional `Instant::now()` instrumentation added around `acquire_v8_async_resource_credit` under `--features bench`.
+3. **High-confidence hypothesis for the remaining bottleneck (Fix B)**:
    - Even with `prep_wait` eliminated and `P` raised to `64`, `c256_w128` and `c512_w256` remain pinned at `inflight_tickets_mean ≈ 15–16`, `avg_kv_per_group ≈ 8.0–8.5`, and `~83K` DATA SQEs, with `credit_wait/put` at `2.75 ms` (`c256_w128`) and `6.00 ms` (`c512_w256`).
-   - This directly confirms that single-head FIFO wake in `DurabilityStateGuard::drop` + single-head reservation in `WalV8AsyncResourceCreditFuture::poll` serializes ticket window refill into a Tokio scheduling daisy chain.
+   - This strongly supports the hypothesis that single-head FIFO wake in `DurabilityStateGuard::drop` + single-head reservation in `WalV8AsyncResourceCreditFuture::poll` serializes ticket window refill into a Tokio scheduling daisy chain; independent A/B validation of Fix B (batch FIFO credit grant) is required to confirm how much throughput and group size recover.
 
 ## 5. Archival & Cleanup Verification
 
