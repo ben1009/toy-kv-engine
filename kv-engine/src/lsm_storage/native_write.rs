@@ -108,6 +108,40 @@ impl LsmStorageInner {
         let mut retries = 0;
 
         loop {
+            let snapshot_memtable = self.state.load().memtable.clone();
+            let credit = match snapshot_memtable.acquire_v8_async_resource_credit(reserved_bytes) {
+                Some(credit_future) => {
+                    #[cfg(feature = "bench")]
+                    let credit_started = std::time::Instant::now();
+                    let credit_result = credit_future.await;
+                    #[cfg(feature = "bench")]
+                    self.write_profile.record_native_async_credit_wait_ns(
+                        credit_started.elapsed().as_nanos() as u64,
+                    );
+                    match credit_result {
+                        Ok(credit) => Some(credit),
+                        Err(error)
+                            if error
+                                .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>()
+                                .is_some() =>
+                        {
+                            let lease = self.active_memtable_lock.read_async().await;
+                            let rotated = !Arc::ptr_eq(&self.state.load().memtable, &snapshot_memtable);
+                            drop(lease);
+                            if !rotated {
+                                return Err(error);
+                            }
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                None => None,
+            };
+            #[cfg(test)]
+            self.pause_native_write(NativeWriteStage::PointCreditAcquired, 0)
+                .await;
+
             #[cfg(feature = "bench")]
             let prep_started = std::time::Instant::now();
             let preparation = mvcc.v8_native_preparation_permit().await?;
@@ -115,31 +149,13 @@ impl LsmStorageInner {
             self.write_profile
                 .record_native_preparation_wait_ns(prep_started.elapsed().as_nanos() as u64);
 
-            let snapshot_memtable = self.state.load().memtable.clone();
-            let credit = match snapshot_memtable.acquire_v8_async_resource_credit(reserved_bytes) {
-                Some(credit_future) => match credit_future.await {
-                    Ok(credit) => Some(credit),
-                    Err(error)
-                        if error
-                            .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>()
-                            .is_some() =>
-                    {
-                        drop(preparation);
-                        let lease = self.active_memtable_lock.read_async().await;
-                        let rotated = !Arc::ptr_eq(&self.state.load().memtable, &snapshot_memtable);
-                        drop(lease);
-                        if !rotated {
-                            return Err(error);
-                        }
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                },
-                None => None,
-            };
-            #[cfg(test)]
-            self.pause_native_write(NativeWriteStage::PointCreditAcquired, 0)
-                .await;
+            if credit.is_some() && !Arc::ptr_eq(&self.state.load().memtable, &snapshot_memtable) {
+                drop(credit);
+                drop(preparation);
+                let lease = self.active_memtable_lock.read_async().await;
+                drop(lease);
+                continue;
+            }
 
             #[cfg(feature = "bench")]
             let started = std::time::Instant::now();
@@ -467,27 +483,36 @@ impl LsmStorageInner {
                     }
                     let credit = if let Some(reserved_bytes) = reserved_bytes {
                         match snapshot_memtable.acquire_v8_async_resource_credit(reserved_bytes) {
-                            Some(credit_future) => match credit_future.await {
-                                Ok(credit) => Some(credit),
-                                Err(error)
-                                    if error
-                                        .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>(
-                                        )
-                                        .is_some() =>
-                                {
-                                    let lease = self.active_memtable_lock.read_async().await;
-                                    let rotated = !Arc::ptr_eq(
-                                        &self.state.load().memtable,
-                                        &snapshot_memtable,
-                                    );
-                                    drop(lease);
-                                    if !rotated {
-                                        return Err(error);
+                            Some(credit_future) => {
+                                #[cfg(feature = "bench")]
+                                let credit_started = std::time::Instant::now();
+                                let credit_result = credit_future.await;
+                                #[cfg(feature = "bench")]
+                                self.write_profile.record_native_async_credit_wait_ns(
+                                    credit_started.elapsed().as_nanos() as u64,
+                                );
+                                match credit_result {
+                                    Ok(credit) => Some(credit),
+                                    Err(error)
+                                        if error
+                                            .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>(
+                                            )
+                                            .is_some() =>
+                                    {
+                                        let lease = self.active_memtable_lock.read_async().await;
+                                        let rotated = !Arc::ptr_eq(
+                                            &self.state.load().memtable,
+                                            &snapshot_memtable,
+                                        );
+                                        drop(lease);
+                                        if !rotated {
+                                            return Err(error);
+                                        }
+                                        continue;
                                     }
-                                    continue;
+                                    Err(error) => return Err(error),
                                 }
-                                Err(error) => return Err(error),
-                            },
+                            }
                             None => None,
                         }
                     } else {
@@ -836,23 +861,32 @@ impl LsmStorageInner {
                     .await;
             }
             let credit = match snapshot_memtable.acquire_v8_async_resource_credit(reserved_bytes) {
-                Some(credit_future) => match credit_future.await {
-                    Ok(credit) => Some(credit),
-                    Err(error)
-                        if error
-                            .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>()
-                            .is_some() =>
-                    {
-                        let lease = self.active_memtable_lock.read_async().await;
-                        let rotated = !Arc::ptr_eq(&self.state.load().memtable, &snapshot_memtable);
-                        drop(lease);
-                        if !rotated {
-                            return Err(error);
+                Some(credit_future) => {
+                    #[cfg(feature = "bench")]
+                    let credit_started = std::time::Instant::now();
+                    let credit_result = credit_future.await;
+                    #[cfg(feature = "bench")]
+                    self.write_profile.record_native_async_credit_wait_ns(
+                        credit_started.elapsed().as_nanos() as u64,
+                    );
+                    match credit_result {
+                        Ok(credit) => Some(credit),
+                        Err(error)
+                            if error
+                                .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>()
+                                .is_some() =>
+                        {
+                            let lease = self.active_memtable_lock.read_async().await;
+                            let rotated = !Arc::ptr_eq(&self.state.load().memtable, &snapshot_memtable);
+                            drop(lease);
+                            if !rotated {
+                                return Err(error);
+                            }
+                            continue;
                         }
-                        continue;
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
-                },
+                }
                 None => None,
             };
             let inner = Arc::clone(self);
@@ -4660,6 +4694,24 @@ mod tests {
             .await
             .unwrap();
         {
+            let admission = Arc::new(engine.inner.lifecycle.admit_write().unwrap());
+            let fut = mvcc.write_v8_point_direct_tokio(
+                &engine.inner,
+                &memtable,
+                (b"cancel-k", b"cancel-v"),
+                credit,
+                &admission,
+                || panic!("unexpected admission while unpolled"),
+            );
+            drop(fut);
+        }
+        assert_eq!(memtable.v8_parallel_reserved_credit_tickets(), Some(0));
+        let credit = memtable
+            .acquire_v8_async_resource_credit(bytes)
+            .unwrap()
+            .await
+            .unwrap();
+        {
             let _lease_hold = engine.inner.active_memtable_lock.write();
             let admission = Arc::new(engine.inner.lifecycle.admit_write().unwrap());
             let mut fut = Box::pin(mvcc.write_v8_point_direct_tokio(
@@ -4671,7 +4723,11 @@ mod tests {
                 || panic!("unexpected admission while memtable gate is held"),
             ));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            assert!(matches!(
+                fut.as_mut().poll(&mut cx),
+                std::task::Poll::Ready(Ok(None))
+            ));
+            assert_eq!(memtable.v8_parallel_reserved_credit_tickets(), Some(0));
             drop(fut);
         }
         assert_eq!(memtable.v8_parallel_reserved_credit_tickets(), Some(0));
@@ -5660,5 +5716,134 @@ mod tests {
             }
         }
         reopened.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v8_native_async_point_put_does_not_hold_prep_permit_while_waiting_for_credit() {
+        use crate::wal::v8::leader::{
+            with_v8_max_inflight_tickets_for_test, with_v8_native_async_for_test,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let _prep_guard = crate::mvcc::V8NativePrepPermitsTestGuard::set(1);
+        let Some(engine) = with_v8_native_async_for_test(|| {
+            with_v8_max_inflight_tickets_for_test(1, || open_v8_pitr_engine(dir.path(), true))
+        })
+        .unwrap() else {
+            return;
+        };
+        let mvcc = Arc::clone(engine.inner.mvcc.as_ref().unwrap());
+        let memtable = engine.inner.state.load().memtable.clone();
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), 1);
+
+        let reserved_bytes =
+            crate::wal::v8::prepare::PreparedWalV8Batch::<()>::point_put_reserved_bytes(
+                b"k-wait".len(),
+                b"v-wait".len(),
+            )
+            .unwrap();
+        let held_credit = memtable
+            .acquire_v8_async_resource_credit(reserved_bytes)
+            .unwrap()
+            .await
+            .unwrap();
+
+        let put_engine = Arc::clone(&engine);
+        let put_task =
+            tokio::spawn(async move { put_engine.put_async(b"k-wait", b"v-wait").await });
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            until(|| memtable.v8_parallel_async_credit_waiters_len_for_test() == Some(1)),
+        )
+        .await
+        .expect("put_async must park on async credit queue");
+
+        assert_eq!(
+            mvcc.v8_native_preparation_available_permits(),
+            1,
+            "credit-waiting task must not hold v8_native_preparation_permit"
+        );
+
+        drop(held_credit);
+        tokio::time::timeout(Duration::from_secs(5), put_task)
+            .await
+            .expect("put_async must complete after credit release")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            engine.get(b"k-wait").unwrap().as_deref(),
+            Some(b"v-wait".as_slice())
+        );
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), 1);
+        engine.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v8_native_async_point_put_cancelled_while_waiting_for_prep_permit_releases_credit() {
+        use crate::wal::v8::leader::{
+            with_v8_max_inflight_tickets_for_test, with_v8_native_async_for_test,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let _prep_guard = crate::mvcc::V8NativePrepPermitsTestGuard::set(1);
+        let Some(engine) = with_v8_native_async_for_test(|| {
+            with_v8_max_inflight_tickets_for_test(1, || open_v8_pitr_engine(dir.path(), true))
+        })
+        .unwrap() else {
+            return;
+        };
+        let mvcc = Arc::clone(engine.inner.mvcc.as_ref().unwrap());
+        let memtable = engine.inner.state.load().memtable.clone();
+
+        let held_prep = mvcc.v8_native_preparation_permit().await.unwrap();
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), 0);
+
+        let admission = engine.inner.lifecycle.admit_write().unwrap();
+        let inner = Arc::clone(&engine.inner);
+        let put_task = tokio::spawn(async move {
+            inner
+                .write_entries_native_with_origin(
+                    vec![(
+                        Bytes::from_static(b"k-cancel"),
+                        Bytes::from_static(b"v-cancel"),
+                        BatchEntryKind::PutRaw,
+                    )],
+                    false,
+                    admission,
+                    NativeWriteOrigin::PointPut,
+                )
+                .await
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            until(|| memtable.v8_parallel_reserved_credit_tickets() == Some(1)),
+        )
+        .await
+        .expect("put_async must acquire V8 credit before parking on preparation permit");
+
+        put_task.abort();
+        let _ = put_task.await;
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            until(|| memtable.v8_parallel_reserved_credit_tickets() == Some(0)),
+        )
+        .await
+        .expect("aborting task parked on preparation permit must release acquired V8 credit");
+
+        drop(held_prep);
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), 1);
+
+        engine.put_async(b"k-after", b"v-after").await.unwrap();
+        assert_eq!(
+            engine.get(b"k-after").unwrap().as_deref(),
+            Some(b"v-after".as_slice())
+        );
+        engine.close_async().await.unwrap();
     }
 }
