@@ -346,15 +346,17 @@ def run_one(run_id: str, cell: dict, rep: int, devs: set[str], bin_path: Path, e
     return res, diskstats, meta
 
 
-def extract_formal_row(run_id: str, cell: dict, rep: int, res: dict, diskstats: dict) -> dict:
+def extract_formal_row(run_id: str, cell: dict, rep: int, res: dict, diskstats: dict, process_elapsed_s: float) -> dict:
     r = res["result"]
     lat = res["latency"]
     ops = int(r["ops"])
-    elapsed_s = float(r["measure_elapsed_ms"]) / 1000.0
+    bench_s = float(r["measure_elapsed_ms"]) / 1000.0
+    elapsed_s = float(process_elapsed_s)
     tps_elapsed = ops / elapsed_s if elapsed_s > 0 else 0.0
     cpu_ms = float(r["process_cpu_user_ms"]) + float(r["process_cpu_system_ms"])
     nvme_write_mib = float(diskstats["nvme_write_mib"])
-    ssd_bw_bench_mibs = (nvme_write_mib / elapsed_s) if elapsed_s > 0 else 0.0
+    ssd_bw_bench_mibs = (nvme_write_mib / bench_s) if bench_s > 0 else 0.0
+    ssd_bw_elapsed_mibs = (nvme_write_mib / elapsed_s) if elapsed_s > 0 else 0.0
     bytes_per_put = (nvme_write_mib * 1024.0 * 1024.0 / ops) if ops > 0 else 0.0
     return {
         "run_id": run_id,
@@ -364,9 +366,11 @@ def extract_formal_row(run_id: str, cell: dict, rep: int, res: dict, diskstats: 
         "rep": rep,
         "ops": ops,
         "tps": float(r["ops_per_sec"]),
+        "bench_s": bench_s,
         "elapsed_s": elapsed_s,
         "tps_elapsed": tps_elapsed,
         "ssd_bw_bench_mibs": ssd_bw_bench_mibs,
+        "ssd_bw_elapsed_mibs": ssd_bw_elapsed_mibs,
         "bytes_per_put": bytes_per_put,
         "p50_us": float(lat["p50_ms"]) * 1000.0,
         "p99_us": float(lat["p99_ms"]) * 1000.0,
@@ -399,6 +403,7 @@ def extract_diag_row(run_id: str, cell: dict, res: dict) -> dict:
         "fdatasync_us": (fdatasync_ns / 1000.0 / sync_count) if sync_count > 0 else 0.0,
         "max_outstanding_write_sqe": wp.get("outstanding_write_sqes_max", ""),
         "max_inflight_tickets_observed": wp.get("v8_inflight_tickets_max", ""),
+        "inflight_groups_max": wp.get("inflight_groups_max", ""),
         "out_of_order_fallbacks": wp.get("fallback_out_of_order_count", ""),
         "eventfd_writes": wp.get("worker_eventfd_writes", ""),
         "sync_count": int(sync_count),
@@ -407,6 +412,8 @@ def extract_diag_row(run_id: str, cell: dict, res: dict) -> dict:
 
 def write_csv(path: Path, rows: list[dict]):
     if not rows:
+        if path.exists():
+            path.unlink()
         return
     with open(path, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
@@ -423,14 +430,16 @@ def main():
     diag_rows = []
     errors = []
     planned_runs = len(CELLS) * REPS + len(CELLS)
+    runs_started = 0
 
     try:
         for rep in range(1, REPS + 1):
             order = CELLS if rep % 2 == 1 else list(reversed(CELLS))
             for cell in order:
                 run_id = f"formal_{cell['name']}_rep{rep}"
-                res, ds, _ = run_one(run_id, cell, rep, devs, BIN_DIR / "write-perf-prod", False, RUNS_DIR)
-                row = extract_formal_row(run_id, cell, rep, res, ds)
+                runs_started += 1
+                res, ds, meta = run_one(run_id, cell, rep, devs, BIN_DIR / "write-perf-prod", False, RUNS_DIR)
+                row = extract_formal_row(run_id, cell, rep, res, ds, meta["elapsed_s"])
                 formal_rows.append(row)
                 print(
                     f"[formal] {run_id}: tps={row['tps']:.1f} p99={row['p99_us']:.0f}us "
@@ -440,6 +449,7 @@ def main():
 
         for cell in CELLS:
             run_id = f"diag_{cell['name']}_rep1"
+            runs_started += 1
             res, _, _ = run_one(run_id, cell, 1, devs, BIN_DIR / "write-perf-diag", True, DIAG_DIR)
             row = extract_diag_row(run_id, cell, res)
             diag_rows.append(row)
@@ -470,11 +480,13 @@ def main():
                     "tps_mean": statistics.mean([r["tps"] for r in crows]),
                     "tps_min": min(r["tps"] for r in crows),
                     "tps_max": max(r["tps"] for r in crows),
+                    "tps_elapsed_mean": statistics.mean([r["tps_elapsed"] for r in crows]),
                     "p50_us_mean": statistics.mean([r["p50_us"] for r in crows]),
                     "p99_us_mean": statistics.mean([r["p99_us"] for r in crows]),
                     "p999_us_mean": statistics.mean([r["p999_us"] for r in crows]),
                     "cpu_per_put_us_mean": statistics.mean([r["cpu_per_put_us"] for r in crows]),
                     "ssd_bw_bench_mibs_mean": statistics.mean([r["ssd_bw_bench_mibs"] for r in crows]),
+                    "ssd_bw_elapsed_mibs_mean": statistics.mean([r["ssd_bw_elapsed_mibs"] for r in crows]),
                     "bytes_per_put_mean": statistics.mean([r["bytes_per_put"] for r in crows]),
                     "diag": drows[0] if drows else None,
                 }
@@ -491,7 +503,7 @@ def main():
         (FINAL_RESULTS / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         exit_marker = {
             "failed": bool(errors) or completed_runs != planned_runs,
-            "runs_started": completed_runs,
+            "runs_started": runs_started,
             "formal_runs": len(formal_rows),
             "diag_runs": len(diag_rows),
             "errors": errors,

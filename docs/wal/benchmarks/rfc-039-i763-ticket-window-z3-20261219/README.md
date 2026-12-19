@@ -18,14 +18,16 @@ This archive records the Stage 3 GCP Z3 single-SSD benchmark sweep evaluating hi
 
 ## Formal Results (`write-perf-prod`, 3-Rep Arithmetic Mean)
 
-| Cell | Concurrency | Ticket Window | Mean TPS | Peak TPS | P50 (µs) | P99 (µs) | P99.9 (µs) | CPU/put (µs) | SSD Write (MiB/s) | B/put |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `c128_w128` | 128 | 128 | 187,895 | 189,651 | 662 | 1,159 | 1,441 | 33.21 | 1,567.2 | 8,746 |
-| `c128_w256` | 128 | 256 | 186,518 | 188,139 | 667 | 1,169 | 1,388 | 33.27 | 1,555.0 | 8,742 |
-| `c256_w128` | 256 | 128 | 92,879 | 93,531 | 2,745 | 3,081 | 3,412 | 42.22 | 842.4 | 9,511 |
-| `c256_w256` | 256 | 256 | **211,502** | 213,595 | 1,174 | 2,234 | 2,749 | 32.93 | 1,741.8 | 8,635 |
-| `c512_w256` | 512 | 256 | 93,010 | 94,259 | 5,522 | 5,931 | 6,062 | 42.21 | 845.3 | 9,529 |
-| `c512_w512` | 512 | 512 | **236,301** | **238,526** | 2,018 | 4,222 | 4,893 | **31.44** | **1,923.2** | **8,534** |
+| Cell | Concurrency | Ticket Window | Mean TPS | Peak TPS | P50 (µs) | P99 (µs) | P99.9 (µs) | CPU/put (µs) | Process Write / Bench Time (MiB/s)* | Process Write / Total Time (MiB/s)* | Process B/put* |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `c128_w128` | 128 | 128 | 187,895 | 189,651 | 662 | 1,159 | 1,441 | 33.21 | 1,567.2 | 1,196.7 | 8,746 |
+| `c128_w256` | 128 | 256 | 186,518 | 188,139 | 667 | 1,169 | 1,388 | 33.27 | 1,555.0 | 1,185.0 | 8,742 |
+| `c256_w128` | 256 | 128 | 92,879 | 93,531 | 2,745 | 3,081 | 3,412 | 42.22 | 842.4 | 730.9 | 9,511 |
+| `c256_w256` | 256 | 256 | **211,502** | 213,595 | 1,174 | 2,234 | 2,749 | 32.93 | 1,741.8 | 1,297.1 | 8,635 |
+| `c512_w256` | 512 | 256 | 93,010 | 94,259 | 5,522 | 5,931 | 6,062 | 42.21 | 845.3 | 733.3 | 9,529 |
+| `c512_w512` | 512 | 512 | **236,301** | **238,526** | 2,018 | 4,222 | 4,893 | **31.44** | **1,923.2** | **1,447.8** | **8,534** |
+
+*\*Note on diskstats metrics: `/proc/diskstats` is sampled around the entire `write-perf` child process (including PITR bootstrap before the measured phase and engine shutdown after it), so `Process Write / Bench Time` (`ssd_bw_bench_mibs`) and `Process B/put` (`bytes_per_put`) include whole-process NVMe write volume rather than strictly isolating measured-phase SSD writes. `runs.csv` also records `ssd_bw_elapsed_mibs` (`Process Write / Total Time`) using full child wall-clock `elapsed_s`.*
 
 ## Diagnostic Breakdown (`write-perf-diag`, 1 Rep)
 
@@ -40,8 +42,8 @@ This archive records the Stage 3 GCP Z3 single-SSD benchmark sweep evaluating hi
 
 ## Key Findings
 
-1. **Cleared 200K TPS**: Expanding `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS` alongside concurrency pushes single-SSD Point throughput from **187.9K TPS** (`C128/W128`) to **211.5K TPS** (`C256/W256`) and **236.3K TPS** (`C512/W512`, peak **238.5K TPS**). Group size increases from `34.9` to `65.0` KVs/group, SSD write bandwidth reaches **1,923 MiB/s**, and CPU/put drops to **31.44 µs**.
-2. **`C > W` Backpressure Degradation**: Whenever client concurrency exceeds the ticket window (`C256/W128`, `C512/W256`), throughput drops to **~93K TPS**, `avg_kv_per_group` collapses to `8.2–8.6`, and `sync_count` / `eventfd_writes` surge 4–8×. Production/benchmark configurations should keep `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS >= concurrent writers`.
+1. **Cleared 200K TPS**: Expanding `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS` alongside concurrency pushes single-SSD Point throughput from **187.9K TPS** (`C128/W128`) to **211.5K TPS** (`C256/W256`) and **236.3K TPS** (`C512/W512`, peak **238.5K TPS**). Group size increases from `34.9` to `65.0` KVs/group, whole-process NVMe write volume divided by measured-phase duration reaches **1,923.2 MiB/s** (**1,447.8 MiB/s** over total child process `elapsed_s`), and CPU/put drops to **31.44 µs**.
+2. **Observed `C > W` Overload Degradation (Under Current `P=16` / Admission Order)**: In this sweep, whenever client concurrency exceeded the ticket window (`C256/W128`, `C512/W256`), throughput dropped to **~93K TPS**, `avg_kv_per_group` fell to `8.2–8.6`, and `sync_count` / `eventfd_writes` jumped 4–8×. In the diagnostic JSON for `C256/W128` vs `C256/W256`, event-sampled mean inflight tickets were only `16.35` (vs `119.85`), and `native_preparation_wait_ns` averaged `2,507 µs/put` (vs `0.232 µs/put`). Because `native_write.rs` acquires `v8_native_preparation_permit()` (`P=16`) before `acquire_v8_async_resource_credit()`, tasks waiting on FIFO resource credits can hold preparation permits and starve pipeline refill; this hypothesis will be investigated directly before treating `C > W` degradation as a fixed limit.
 
 ## Provenance & Cleanup
 

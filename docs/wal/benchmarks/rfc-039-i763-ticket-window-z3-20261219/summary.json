@@ -36,7 +36,9 @@
         "out_of_order_fallbacks": 6982,
         "eventfd_writes": 3344,
         "sync_count": 2864
-      }
+      },
+      "tps_elapsed_mean": 149841.91021605956,
+      "ssd_bw_elapsed_mibs_mean": 1249.7669718125844
     },
     "c128_w256": {
       "threads": 128,
@@ -67,7 +69,9 @@
         "out_of_order_fallbacks": 7227,
         "eventfd_writes": 3021,
         "sync_count": 2803
-      }
+      },
+      "tps_elapsed_mean": 149056.0568112233,
+      "ssd_bw_elapsed_mibs_mean": 1242.6683680637698
     },
     "c256_w128": {
       "threads": 256,
@@ -98,7 +102,9 @@
         "out_of_order_fallbacks": 446,
         "eventfd_writes": 26823,
         "sync_count": 11594
-      }
+      },
+      "tps_elapsed_mean": 81649.05740200402,
+      "ssd_bw_elapsed_mibs_mean": 740.5692110157241
     },
     "c256_w256": {
       "threads": 256,
@@ -129,7 +135,9 @@
         "out_of_order_fallbacks": 7910,
         "eventfd_writes": 1650,
         "sync_count": 1999
-      }
+      },
+      "tps_elapsed_mean": 164407.20344158806,
+      "ssd_bw_elapsed_mibs_mean": 1353.9475240447803
     },
     "c512_w256": {
       "threads": 512,
@@ -160,7 +168,9 @@
         "out_of_order_fallbacks": 512,
         "eventfd_writes": 29902,
         "sync_count": 12212
-      }
+      },
+      "tps_elapsed_mean": 81779.30777727051,
+      "ssd_bw_elapsed_mibs_mean": 743.1958600983678
     },
     "c512_w512": {
       "threads": 512,
@@ -191,7 +201,9 @@
         "out_of_order_fallbacks": 8757,
         "eventfd_writes": 791,
         "sync_count": 1539
-      }
+      },
+      "tps_elapsed_mean": 177888.25058259908,
+      "ssd_bw_elapsed_mibs_mean": 1447.813656413469
     }
   }
 }
