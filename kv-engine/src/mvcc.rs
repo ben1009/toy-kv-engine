@@ -2936,8 +2936,13 @@ impl LsmMvccInner {
         on_admitted: impl FnOnce(),
     ) -> anyhow::Result<Option<(WalPublish, crate::lsm_storage::write_gate::MemtableLease)>> {
         let (key, value) = input;
-        let lease = storage.active_memtable_lock.read_async().await;
+        let Some(lease) = storage.active_memtable_lock.try_read_lease() else {
+            drop(credit);
+            return Ok(None);
+        };
         if !Arc::ptr_eq(memtable, &storage.state.load().memtable) {
+            drop(credit);
+            drop(lease);
             return Ok(None);
         }
         let (prefixed, batch) = Self::build_v8_point_batch(key, value);
