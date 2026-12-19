@@ -1,0 +1,30 @@
+{
+  "arms": {
+    "base": {
+      "sha": "44e48e00e139297dc9574ebe431afdf6182f8b46",
+      "formal_patch_sha256": "32b5ea3a78ccb5881e1051e473335e1e97c3b0bc40107b5f3e1373c5cd003701",
+      "diagnostic_patch_sha256": "3604b4b44cb8831990dac0542fbd9936ddcd912e8cea1763f788c57545364772",
+      "prod_bin_sha256": "95a6a0777995b1fa8bc932a8d0ef4c26576c6227b74cb5f0530f3bb4834b3a22",
+      "diag_bin_sha256": "dfa9ed5a26d3a493120f40f2b13e4715075e6c1f2b3f7169552afd28374f9012"
+    },
+    "fix_b": {
+      "sha": "3878e33e4dbf15cc7aea0b893b989e70a99b2622",
+      "formal_patch_sha256": "cfa225f86496ce4dd0c0076e32a735e1bb29cadef716471fb55108484af160b9",
+      "diagnostic_patch_sha256": "cfa225f86496ce4dd0c0076e32a735e1bb29cadef716471fb55108484af160b9",
+      "prod_bin_sha256": "a9b45eee37954ea77f9f5823818c1747134909bda2b57d8ad6104fd9f8c0fc99",
+      "diag_bin_sha256": "6d13d0bbb5082e0cfeb83a4c6e32487de1e8d421eda011846d8a5159d2ecac5b"
+    }
+  },
+  "nvme_member_devices": [
+    "nvme1n1",
+    "nvme2n1"
+  ],
+  "v8_base_env": {
+    "TOYKV_WAL_V8_DURABILITY_MODE": "native_async",
+    "TOYKV_WAL_V8_BATCH_ADMISSION_MAX": "1",
+    "TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER": "0",
+    "TOYKV_WAL_V8_EXTENT_LOOKAHEAD": "1",
+    "TOYKV_WAL_V8_EXTENT_WINDOW_KIB": "1024"
+  },
+  "rustc": "rustc 1.102.0-nightly (75a3786af 2026-11-30)"
+}
