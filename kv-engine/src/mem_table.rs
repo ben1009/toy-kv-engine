@@ -213,6 +213,10 @@ pub struct WriteProfile {
     pub native_preparation_wait_ns: AtomicU64,
     /// Count of native preparation permit waits recorded.
     pub native_preparation_wait_count: AtomicU64,
+    /// Time waiting for V8 async resource credit before MVCC/WAL preparation.
+    pub native_async_credit_wait_ns: AtomicU64,
+    /// Count of V8 async resource credit waits recorded.
+    pub native_async_credit_wait_count: AtomicU64,
     pub direct_tokio_point_count: AtomicU64,
     pub direct_tokio_prep_ns: AtomicU64,
     pub direct_tokio_sequencer_wait_ns: AtomicU64,
@@ -1803,6 +1807,8 @@ impl WriteProfile {
         self.batch_build_ns.store(0, o);
         self.native_preparation_wait_ns.store(0, o);
         self.native_preparation_wait_count.store(0, o);
+        self.native_async_credit_wait_ns.store(0, o);
+        self.native_async_credit_wait_count.store(0, o);
         self.direct_tokio_point_count.store(0, o);
         self.direct_tokio_prep_ns.store(0, o);
         self.direct_tokio_sequencer_wait_ns.store(0, o);
@@ -2026,6 +2032,8 @@ impl WriteProfile {
             batch_build_ns: self.batch_build_ns.load(o),
             native_preparation_wait_ns: self.native_preparation_wait_ns.load(o),
             native_preparation_wait_count: self.native_preparation_wait_count.load(o),
+            native_async_credit_wait_ns: self.native_async_credit_wait_ns.load(o),
+            native_async_credit_wait_count: self.native_async_credit_wait_count.load(o),
             direct_tokio_point_count: self.direct_tokio_point_count.load(o),
             direct_tokio_prep_ns: self.direct_tokio_prep_ns.load(o),
             direct_tokio_sequencer_wait_ns: self.direct_tokio_sequencer_wait_ns.load(o),
@@ -2875,6 +2883,14 @@ impl WriteProfile {
         self.native_preparation_wait_ns
             .fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
         self.native_preparation_wait_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_native_async_credit_wait_ns(&self, nanos: u64) {
+        self.native_async_credit_wait_ns
+            .fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+        self.native_async_credit_wait_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -3751,6 +3767,8 @@ pub struct WriteProfileSnapshot {
     pub batch_build_ns: u64,
     pub native_preparation_wait_ns: u64,
     pub native_preparation_wait_count: u64,
+    pub native_async_credit_wait_ns: u64,
+    pub native_async_credit_wait_count: u64,
     pub direct_tokio_point_count: u64,
     pub direct_tokio_prep_ns: u64,
     pub direct_tokio_sequencer_wait_ns: u64,
@@ -3911,6 +3929,12 @@ impl WriteProfileSnapshot {
             native_preparation_wait_count: self
                 .native_preparation_wait_count
                 .saturating_sub(before.native_preparation_wait_count),
+            native_async_credit_wait_ns: self
+                .native_async_credit_wait_ns
+                .saturating_sub(before.native_async_credit_wait_ns),
+            native_async_credit_wait_count: self
+                .native_async_credit_wait_count
+                .saturating_sub(before.native_async_credit_wait_count),
             direct_tokio_point_count: self
                 .direct_tokio_point_count
                 .saturating_sub(before.direct_tokio_point_count),

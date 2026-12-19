@@ -1791,6 +1791,10 @@ struct WalPipelineRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     native_preparation_wait_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    native_async_credit_wait_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_async_credit_wait_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     async_point_blocking_batch_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     async_point_blocking_point_count: Option<u64>,
@@ -3881,6 +3885,8 @@ fn wal_pipeline_record(
             Some(profile.native_preparation_wait_ns)
         },
         native_preparation_wait_count: Some(profile.native_preparation_wait_count),
+        native_async_credit_wait_ns: Some(profile.native_async_credit_wait_ns),
+        native_async_credit_wait_count: Some(profile.native_async_credit_wait_count),
         async_point_blocking_batch_count: Some(profile.async_point_blocking_batch_count),
         async_point_blocking_point_count: Some(profile.async_point_blocking_point_count),
         async_point_native_count: Some(profile.async_point_native_count),

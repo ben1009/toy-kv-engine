@@ -987,23 +987,33 @@ async fn acquire_v8_txn_credit(
             return Ok((snapshot_memtable, None));
         }
         match snapshot_memtable.acquire_v8_async_resource_credit(reserved_bytes) {
-            Some(credit_future) => match credit_future.await {
-                Ok(credit) => return Ok((snapshot_memtable, Some(credit))),
-                Err(error)
-                    if error
-                        .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>()
-                        .is_some() =>
-                {
-                    let lease = inner.active_memtable_lock.read_async().await;
-                    let rotated = !Arc::ptr_eq(&inner.state.load().memtable, &snapshot_memtable);
-                    drop(lease);
-                    if !rotated {
-                        return Err(error);
+            Some(credit_future) => {
+                #[cfg(feature = "bench")]
+                let credit_started = std::time::Instant::now();
+                let credit_result = credit_future.await;
+                #[cfg(feature = "bench")]
+                inner
+                    .write_profile
+                    .record_native_async_credit_wait_ns(credit_started.elapsed().as_nanos() as u64);
+                match credit_result {
+                    Ok(credit) => return Ok((snapshot_memtable, Some(credit))),
+                    Err(error)
+                        if error
+                            .downcast_ref::<crate::wal::v8::parallel::WalV8CoordinatorClosedError>()
+                            .is_some() =>
+                    {
+                        let lease = inner.active_memtable_lock.read_async().await;
+                        let rotated =
+                            !Arc::ptr_eq(&inner.state.load().memtable, &snapshot_memtable);
+                        drop(lease);
+                        if !rotated {
+                            return Err(error);
+                        }
+                        continue;
                     }
-                    continue;
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
-            },
+            }
             None => return Ok((snapshot_memtable, None)),
         }
     }
