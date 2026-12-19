@@ -1,0 +1,28 @@
+{
+  "arms": {
+    "base": {
+      "sha": "44e48e00e139297dc9574ebe431afdf6182f8b46",
+      "formal_patch_sha256": "c79bfbc0e7a9f52b477d7fc629f8687675a6e9f7f291917b4c8d7bcf0b8f6185",
+      "prod_bin_sha256": "975ca81186137f341334f62a1766eb56b1a2aadf32b15bf00cceb8dce8445828"
+    },
+    "fix_b": {
+      "sha": "e280b76430523db4d81b9246336b2fbcf8c30bb2",
+      "formal_patch_sha256": "5d885aa4ef3de3c80aebc4b888205dbb3714c3a3bab1022263bf7e7443445925",
+      "prod_bin_sha256": "ec530998fa42bd6d5266d1ee4ea309117dc73cfa4c0e62cfb04483cf2ec78ecc"
+    }
+  },
+  "initial_mount_source": "/dev/nvme1n1",
+  "nvme_member_devices": [
+    "nvme1n1"
+  ],
+  "v8_base_env": {
+    "TOYKV_WAL_V8_DURABILITY_MODE": "native_async",
+    "TOYKV_WAL_V8_BATCH_ADMISSION_MAX": "1",
+    "TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER": "0",
+    "TOYKV_WAL_V8_EXTENT_LOOKAHEAD": "1",
+    "TOYKV_WAL_V8_EXTENT_WINDOW_KIB": "1024"
+  },
+  "uname": "Linux gcp-z3fair-vm 7.0.0-1021-gcp #23~24.04.1-Ubuntu SMP PREEMPT Wed Dec  2 17:45:10 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux",
+  "lscpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           52 bits physical, 57 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  16\nOn-line CPU(s) list:                     0-15\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz\nCPU family:                              6\nModel:                                   143\nThread(s) per core:                      2\nCore(s) per socket:                      8\nSocket(s):                               1\nStepping:                                8\nBogoMIPS:                                5399.99\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch ssbd ibrs ibpb stibp ibrs_enhanced fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rtm avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx_vnni avx512_bf16 arat avx512vbmi umip avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq la57 rdpid cldemote movdiri movdir64b fsrm md_clear serialize tsxldtrk amx_bf16 avx512_fp16 amx_tile amx_int8 arch_capabilities\nHypervisor vendor:                       KVM\nVirtualization type:                     full\nL1d cache:                               384 KiB (8 instances)\nL1i cache:                               256 KiB (8 instances)\nL2 cache:                                16 MiB (8 instances)\nL3 cache:                                105 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-15\nVulnerability Gather data sampling:      Not affected\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Not affected\nVulnerability Mds:                       Not affected\nVulnerability Meltdown:                  Not affected\nVulnerability Mmio stale data:           Not affected\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Not affected\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Enhanced / Automatic IBRS; IBPB conditional; PBRSB-eIBRS SW sequence; BHI BHI_DIS_S\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Not affected\n",
+  "rustc": "rustc 1.102.0-nightly (75a3786af 2026-11-30)"
+}
