@@ -184,7 +184,7 @@ fn mixed_fifo_grant_races_async_cancellation() {
         let reserve = |waiter: &mut Option<u64>| {
             let mut state = DurabilityStateGuard::lock_credit(&c.inner);
             c.inner
-                .try_blocking_credit(&mut state.protocol, 4, waiter)
+                .try_blocking_credit(&mut state.protocol, 4, waiter, false)
                 .unwrap()
         };
         assert!(!reserve(&mut waiter));

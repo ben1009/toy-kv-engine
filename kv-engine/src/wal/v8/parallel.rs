@@ -5436,7 +5436,7 @@ impl WalV8ParallelCoordinator {
         loop {
             if self
                 .inner
-                .try_blocking_credit(&mut state.protocol, bytes, &mut waiter)?
+                .try_blocking_credit(&mut state.protocol, bytes, &mut waiter, false)?
             {
                 return Ok(WalV8AsyncResourceCredit {
                     coordinator: self.clone(),
@@ -5505,6 +5505,7 @@ impl WalV8ParallelCoordinator {
                 &mut state.protocol,
                 reserved_bytes,
                 &mut waiter,
+                true,
             )? {
                 // Ticket capacity is a backpressure boundary, not a failed write.
                 // The durability worker frees slots and signals this condition
@@ -7149,6 +7150,7 @@ impl CoordinatorInner {
         protocol: &mut SharedProtocolState,
         bytes: u64,
         waiter: &mut Option<u64>,
+        prepared_admission: bool,
     ) -> Result<bool> {
         ensure!(!protocol.poisoned, "v8 Parallel coordinator is poisoned");
         if protocol.closed {
@@ -7179,11 +7181,17 @@ impl CoordinatorInner {
             .first_key_value()
             .is_some_and(|(&head, _)| head == id)
             && self.try_reserve_credit_atomic(bytes).is_ok();
+        // Preflight credit can wait behind a larger head. An uncredited
+        // admission already holds preparation bytes and cannot wait for a
+        // head that needs those bytes to advance.
+        let free = self.max_inflight_bytes.saturating_sub(used);
         let stalled = tickets == 0
-            && protocol
-                .credit_waiters
-                .first_key_value()
-                .is_some_and(|(_, head)| head.bytes > self.max_inflight_bytes.saturating_sub(used));
+            && (bytes > free
+                || (prepared_admission
+                    && protocol
+                        .credit_waiters
+                        .first_key_value()
+                        .is_some_and(|(_, head)| head.bytes > free)));
         if acquired || stalled {
             protocol.credit_waiters.remove(&id);
             self.credit_waiters_pending.fetch_sub(1, Ordering::SeqCst);
@@ -13818,6 +13826,44 @@ mod tests {
         assert_eq!(coord.reserved_credit_tickets(), 0);
         assert_eq!(coord.remaining_inflight_tickets(), 2);
         assert!(coord.is_quiescent_for_demotion());
+        Ok(())
+    }
+
+    #[test]
+    fn fitting_blocking_credit_waits_behind_larger_async_head() -> Result<()> {
+        let c = coordinator_with_byte_limit(2, 8)?;
+        let prep = c.reserve_preparation(5)?;
+        let mut head = c.acquire_async_resource_credit(5);
+        let mut cx = task::Context::from_waker(task::Waker::noop());
+        assert!(Pin::new(&mut head).poll(&mut cx).is_pending());
+        {
+            let mut state = DurabilityStateGuard::lock_credit(&c.inner);
+            let err = c
+                .inner
+                .try_blocking_credit(&mut state.protocol, 2, &mut None, true)
+                .unwrap_err();
+            assert!(err.to_string().contains("buffer reservation is full"));
+        }
+        let other = c.clone();
+        let writer = std::thread::spawn(move || other.acquire_resource_credit_blocking(2));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while c.inner.state.lock().protocol.credit_waiters.len() != 2 {
+            assert!(
+                !writer.is_finished(),
+                "fitting request failed or bypassed the FIFO"
+            );
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(c.inner.credit_in_use(), (0, 5));
+        drop(prep);
+        let blocking = writer.join().unwrap()?;
+        assert_eq!(c.inner.credit_in_use(), (2, 7));
+        let Poll::Ready(Ok(first)) = Pin::new(&mut head).poll(&mut cx) else {
+            panic!()
+        };
+        drop((blocking, first));
+        assert_eq!(c.inner.credit_in_use(), (0, 0));
         Ok(())
     }
 
