@@ -143,3 +143,29 @@ fn window(tickets: usize, bytes: u64) -> WalV8ParallelCoordinator {
         .join()
         .unwrap()
 }
+
+#[test]
+fn batch_release_races_cancel_and_claim() {
+    model(|| {
+        let c = window(2, 8);
+        let held = c.acquire_resource_credit_blocking(8).unwrap();
+        let mut head = c.acquire_async_resource_credit(5);
+        let mut next = c.acquire_async_resource_credit(3);
+        let wake = Arc::new(Notification(AtomicBool::new(false)));
+        assert!(poll(&mut head, &wake).is_pending());
+        assert!(poll(&mut next, &wake).is_pending());
+        let release = thread::spawn(move || drop(held));
+        let result = poll(&mut next, &wake);
+        drop(head);
+        release.join().unwrap();
+        let claimed = if result.is_pending() {
+            poll(&mut next, &wake)
+        } else {
+            result
+        };
+        assert!(matches!(claimed, Poll::Ready(Ok(_))));
+        assert_eq!(c.inner.credit_in_use(), (1, 3));
+        drop(claimed);
+        idle(&c);
+    });
+}

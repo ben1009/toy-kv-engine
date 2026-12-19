@@ -290,34 +290,39 @@ impl Drop for DurabilityStateGuard<'_> {
                     .store(true, Ordering::Release);
             }
         }
-        if !state.protocol.async_credit_waiters.is_empty() {
-            if state.protocol.poisoned || state.protocol.closed {
-                let drained = std::mem::take(&mut state.protocol.async_credit_waiters);
-                let drained_len = drained.len();
-                if drained_len > 0 {
-                    self.inner
-                        .credit_waiters_pending
-                        .fetch_sub(drained_len, Ordering::SeqCst);
+        let protocol = &mut state.protocol;
+        if protocol.poisoned || protocol.closed {
+            let pending = std::mem::take(&mut protocol.async_credit_waiters);
+            if !pending.is_empty() {
+                self.inner
+                    .credit_waiters_pending
+                    .fetch_sub(pending.len(), Ordering::SeqCst);
+                waking.extend(pending.into_values().map(|waiter| waiter.waker));
+            }
+            // A grant owns capacity until claimed, cancelled, or revoked here.
+            for grant in std::mem::take(&mut protocol.async_credit_grants).into_values() {
+                self.inner.release_credit_atomic(1, grant.bytes);
+            }
+        } else if !protocol.async_credit_waiters.is_empty() {
+            let before = protocol.async_credit_waiters.len();
+            while let Some((&id, head)) = protocol.async_credit_waiters.first_key_value() {
+                if self.inner.try_reserve_credit_atomic(head.bytes).is_err() {
+                    break;
                 }
-                waking.extend(drained.into_values().map(|waiter| waiter.waker));
-            } else {
-                let (tickets_in_use, bytes_in_use) =
-                    unpack_credit(self.inner.credit_in_use.load(Ordering::SeqCst));
-                let free_tickets = self
-                    .inner
-                    .max_inflight_tickets
-                    .saturating_sub(tickets_in_use);
-                let free_bytes = self.inner.max_inflight_bytes.saturating_sub(bytes_in_use);
-                // Wake only the FIFO head waiter when it fits to prevent
-                // non-head waiters from waking early and re-polling.
-                if let Some((_, head)) = state.protocol.async_credit_waiters.iter_mut().next()
-                    && free_tickets > 0
-                    && head.bytes <= free_bytes
-                    && !head.notified
-                {
-                    head.notified = true;
-                    waking.push(head.waker.clone());
-                }
+                let (_, waiter) = protocol.async_credit_waiters.pop_first().unwrap();
+                protocol.async_credit_grants.insert(
+                    id,
+                    AsyncCreditGrant {
+                        bytes: waiter.bytes,
+                    },
+                );
+                waking.push(waiter.waker);
+            }
+            let granted = before - protocol.async_credit_waiters.len();
+            if granted > 0 {
+                self.inner
+                    .credit_waiters_pending
+                    .fetch_sub(granted, Ordering::SeqCst);
             }
         }
         drop(state);
@@ -979,7 +984,10 @@ pub(super) struct SegmentDurabilityCycleTrace {
 struct AsyncResourceCreditWaiter {
     bytes: u64,
     waker: Waker,
-    notified: bool,
+}
+
+struct AsyncCreditGrant {
+    bytes: u64,
 }
 
 struct SharedProtocolState {
@@ -997,6 +1005,7 @@ struct SharedProtocolState {
     async_waiters: BTreeMap<(u64, u64), Waker>,
     next_async_waiter_id: u64,
     async_credit_waiters: BTreeMap<u64, AsyncResourceCreditWaiter>,
+    async_credit_grants: BTreeMap<u64, AsyncCreditGrant>,
     next_async_credit_waiter_id: u64,
     segment_driver_wakes: Option<Vec<Waker>>,
     closed: bool,
@@ -2059,6 +2068,7 @@ impl WalV8ParallelCoordinator {
                         async_waiters: BTreeMap::new(),
                         next_async_waiter_id: 0,
                         async_credit_waiters: BTreeMap::new(),
+                        async_credit_grants: BTreeMap::new(),
                         next_async_credit_waiter_id: 0,
                         segment_driver_wakes: None,
                         closed: false,
@@ -6176,54 +6186,28 @@ impl std::future::Future for WalV8AsyncResourceCreditFuture {
         }
 
         let mut state = DurabilityStateGuard::lock_credit(&coordinator.inner);
-        if state.protocol.poisoned {
-            if let Some(id) = this.waiter_id.take()
-                && state.protocol.async_credit_waiters.remove(&id).is_some()
-            {
-                coordinator
-                    .inner
-                    .credit_waiters_pending
-                    .fetch_sub(1, Ordering::SeqCst);
-            }
+        if state.protocol.poisoned || state.protocol.closed {
+            // The terminal guard drains pending waiters and revokes unclaimed grants.
             this.completed = true;
-            return std::task::Poll::Ready(Err(anyhow::anyhow!(
-                "v8 Parallel coordinator is poisoned"
-            )));
-        }
-        if state.protocol.closed {
-            if let Some(id) = this.waiter_id.take()
-                && state.protocol.async_credit_waiters.remove(&id).is_some()
-            {
-                coordinator
-                    .inner
-                    .credit_waiters_pending
-                    .fetch_sub(1, Ordering::SeqCst);
-            }
-            this.completed = true;
-            return std::task::Poll::Ready(Err(anyhow::Error::new(WalV8CoordinatorClosedError)));
+            this.waiter_id = None;
+            return std::task::Poll::Ready(Err(if state.protocol.poisoned {
+                anyhow::anyhow!("v8 Parallel coordinator is poisoned")
+            } else {
+                anyhow::Error::new(WalV8CoordinatorClosedError)
+            }));
         }
 
-        let is_fifo_head = state.protocol.async_credit_waiters.is_empty()
-            || state
-                .protocol
-                .async_credit_waiters
-                .first_key_value()
-                .is_some_and(|(id, _)| Some(*id) == this.waiter_id);
-
-        if is_fifo_head
-            && coordinator
-                .inner
-                .try_reserve_credit_atomic(this.bytes)
-                .is_ok()
-        {
-            if let Some(id) = this.waiter_id.take()
-                && state.protocol.async_credit_waiters.remove(&id).is_some()
-            {
-                coordinator
+        let acquired = if let Some(id) = this.waiter_id {
+            state.protocol.async_credit_grants.remove(&id).is_some()
+        } else {
+            state.protocol.async_credit_waiters.is_empty()
+                && coordinator
                     .inner
-                    .credit_waiters_pending
-                    .fetch_sub(1, Ordering::SeqCst);
-            }
+                    .try_reserve_credit_atomic(this.bytes)
+                    .is_ok()
+        };
+        if acquired {
+            this.waiter_id = None;
             this.completed = true;
             return std::task::Poll::Ready(Ok(WalV8AsyncResourceCredit {
                 coordinator: coordinator.clone(),
@@ -6235,7 +6219,6 @@ impl std::future::Future for WalV8AsyncResourceCreditFuture {
         let waiter = AsyncResourceCreditWaiter {
             bytes: this.bytes,
             waker: cx.waker().clone(),
-            notified: false,
         };
         if let Some(id) = this.waiter_id {
             state.protocol.async_credit_waiters.insert(id, waiter);
@@ -6285,7 +6268,10 @@ impl Drop for WalV8AsyncResourceCreditFuture {
             && let Some(id) = self.waiter_id.take()
         {
             let mut state = DurabilityStateGuard::lock_credit(&self.coordinator.inner);
-            if state.protocol.async_credit_waiters.remove(&id).is_some() {
+            if let Some(grant) = state.protocol.async_credit_grants.remove(&id) {
+                self.coordinator.inner.release_credit_atomic(1, grant.bytes);
+                signal_change(&self.coordinator.inner, &mut state);
+            } else if state.protocol.async_credit_waiters.remove(&id).is_some() {
                 self.coordinator
                     .inner
                     .credit_waiters_pending
@@ -13631,6 +13617,49 @@ mod tests {
     }
 
     #[test]
+    fn batch_credit_respects_fifo_limits_and_revokes_on_terminal_state() -> Result<()> {
+        for (tickets, poison) in [(2, false), (3, true)] {
+            let coord = coordinator_with_byte_limit(tickets, 8)?;
+            let held = coord.acquire_resource_credit_blocking(5)?;
+            let mut futures = [5, 2, 2, 1].map(|bytes| coord.acquire_async_resource_credit(bytes));
+            let mut cx = task::Context::from_waker(task::Waker::noop());
+            for f in &mut futures {
+                assert!(Pin::new(f).poll(&mut cx).is_pending());
+            }
+            // Three free bytes cannot bypass the five-byte head.
+            assert_eq!(coord.inner.credit_in_use(), (1, 5));
+            drop(held);
+            // One release grants two. The next request hits either the ticket or byte limit.
+            assert_eq!(coord.inner.credit_in_use(), (2, 7));
+            assert_eq!(coord.async_credit_waiters_len_for_test(), 2);
+            let [head, mut second, third, fourth] = futures;
+            let Poll::Ready(Ok(claimed)) = Pin::new(&mut second).poll(&mut cx) else {
+                panic!()
+            };
+            drop(head);
+            assert_eq!(
+                coord.inner.credit_in_use(),
+                if tickets == 2 { (2, 4) } else { (3, 5) }
+            );
+            if poison {
+                coord.poison();
+            } else {
+                coord.close();
+            }
+            assert_eq!(coord.inner.credit_in_use(), (1, 2));
+            for mut f in [third, fourth] {
+                assert!(matches!(
+                    Pin::new(&mut f).poll(&mut cx),
+                    Poll::Ready(Err(_))
+                ));
+            }
+            drop(claimed);
+            assert_eq!(coord.inner.credit_in_use(), (0, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn async_resource_credit_fifo_out_of_order_poll_and_remaining_tickets() -> Result<()> {
         let coord = coordinator_with_limits(2, 64 * 1024, MAX_WAL_FILE_SIZE)?;
         assert_eq!(coord.remaining_inflight_tickets(), 2);
@@ -13664,27 +13693,19 @@ mod tests {
         assert!(matches!(Pin::new(&mut f1).poll(&mut cx1), Poll::Pending));
         assert!(matches!(Pin::new(&mut f2).poll(&mut cx2), Poll::Pending));
 
-        // Free BOTH tickets at once: head-only notification wakes only W1, not W2.
         drop(c0a);
-        drop(c0b);
         assert_eq!(probe1.count(), 1);
         assert_eq!(probe2.count(), 0);
-        assert_eq!(coord.remaining_inflight_tickets(), 2);
-
-        // Out-of-order poll of W2 returns Pending and must NOT self-wake W2.
-        assert!(matches!(Pin::new(&mut f2).poll(&mut cx2), Poll::Pending));
-        assert_eq!(probe2.count(), 0);
-
-        // Polling W1 grants credit to W1 and advances head notification to W2.
-        let Poll::Ready(Ok(c1)) = Pin::new(&mut f1).poll(&mut cx1) else {
-            panic!("expected W1 ready");
-        };
-        assert_eq!(coord.reserved_credit_tickets(), 1);
-        assert_eq!(coord.remaining_inflight_tickets(), 1);
+        drop(c0b);
         assert_eq!(probe2.count(), 1);
+        assert_eq!(coord.remaining_inflight_tickets(), 0);
 
+        // FIFO authorization allows the second task to resume first.
         let Poll::Ready(Ok(c2)) = Pin::new(&mut f2).poll(&mut cx2) else {
-            panic!("expected W2 ready");
+            panic!()
+        };
+        let Poll::Ready(Ok(c1)) = Pin::new(&mut f1).poll(&mut cx1) else {
+            panic!()
         };
         assert_eq!(coord.reserved_credit_tickets(), 2);
         assert_eq!(coord.remaining_inflight_tickets(), 0);
