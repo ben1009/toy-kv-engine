@@ -1793,10 +1793,23 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     }
 
     pub(crate) fn set_data_writev_max_iovecs(&mut self, max_iovecs: usize) {
-        self.data_writev_max_iovecs = max_iovecs.max(1);
+        let next = max_iovecs.max(1);
+        let prev = self.data_writev_max_iovecs;
+        self.data_writev_max_iovecs = next;
+        if next <= 1 {
+            self.ready_by_offset.clear();
+        } else if prev <= 1 && !self.groups.is_empty() {
+            let group_ids: Vec<GroupId> = self.group_order.iter().copied().collect();
+            for group_id in group_ids {
+                self.index_group_next_ready(group_id);
+            }
+        }
     }
 
     fn index_group_next_ready(&mut self, group_id: GroupId) {
+        if self.data_writev_max_iovecs <= 1 {
+            return;
+        }
         let Some(group) = self.groups.get(&group_id) else {
             return;
         };
@@ -1824,12 +1837,16 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         old_offset: u64,
         new_next_ready_index: usize,
     ) {
-        self.ready_by_offset.remove(&old_offset);
+        if self.data_writev_max_iovecs > 1 {
+            self.ready_by_offset.remove(&old_offset);
+        }
         self.groups
             .get_mut(&group_id)
             .expect("selected group exists")
             .next_ready_index = new_next_ready_index;
-        self.index_group_next_ready(group_id);
+        if self.data_writev_max_iovecs > 1 {
+            self.index_group_next_ready(group_id);
+        }
     }
 
     fn take_coalesced_sqe(&mut self) -> CoalescedDataSqe {
@@ -2906,7 +2923,9 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     .expect("group write exists");
                 if write.state == WriteState::Ready {
                     write.state = WriteState::Cancelled;
-                    self.ready_by_offset.remove(&write.file_offset);
+                    if self.data_writev_max_iovecs > 1 {
+                        self.ready_by_offset.remove(&write.file_offset);
+                    }
                     events.push(WorkerEvent::BufferRetired(
                         write.buffer.take().expect("ready write owns buffer"),
                     ));
@@ -3224,69 +3243,77 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     }
 
     fn assert_invariants(&self) {
-        debug_assert!(self.groups.len() <= self.max_inflight_groups);
-        debug_assert_eq!(self.group_order.len(), self.groups.len());
-        debug_assert!(self.active_durability_op_count() <= self.max_active_durability_ops);
-        debug_assert!(self.staged_sqes + self.outstanding_sqes <= MAX_OUTSTANDING_SQES);
-        debug_assert!(self.stage_cursor < self.group_order.len().max(1));
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(self.groups.len() <= self.max_inflight_groups);
+            debug_assert_eq!(self.group_order.len(), self.groups.len());
+            debug_assert!(self.active_durability_op_count() <= self.max_active_durability_ops);
+            debug_assert!(self.staged_sqes + self.outstanding_sqes <= MAX_OUTSTANDING_SQES);
+            debug_assert!(self.stage_cursor < self.group_order.len().max(1));
 
-        if self.allow_out_of_order_groups {
-            for (index, first_id) in self.group_order.iter().enumerate() {
-                let first = self.groups.get(first_id).expect("ordered group exists");
-                for second_id in self.group_order.iter().skip(index + 1) {
+            if self.allow_out_of_order_groups {
+                for (index, first_id) in self.group_order.iter().enumerate() {
+                    let first = self.groups.get(first_id).expect("ordered group exists");
+                    for second_id in self.group_order.iter().skip(index + 1) {
+                        let second = self.groups.get(second_id).expect("ordered group exists");
+                        debug_assert!(
+                            first.tickets.end <= second.tickets.start
+                                || second.tickets.end <= first.tickets.start
+                        );
+                        debug_assert!(
+                            first.file_range.end <= second.file_range.start
+                                || second.file_range.end <= first.file_range.start
+                        );
+                    }
+                }
+            } else {
+                for (first_id, second_id) in
+                    self.group_order.iter().zip(self.group_order.iter().skip(1))
+                {
+                    let first = self.groups.get(first_id).expect("ordered group exists");
                     let second = self.groups.get(second_id).expect("ordered group exists");
-                    debug_assert!(
-                        first.tickets.end <= second.tickets.start
-                            || second.tickets.end <= first.tickets.start
-                    );
-                    debug_assert!(
-                        first.file_range.end <= second.file_range.start
-                            || second.file_range.end <= first.file_range.start
-                    );
+                    debug_assert!(first.tickets.end <= second.tickets.start);
+                    debug_assert!(first.file_range.end <= second.file_range.start);
                 }
             }
-        } else {
-            for (first_id, second_id) in
-                self.group_order.iter().zip(self.group_order.iter().skip(1))
-            {
-                let first = self.groups.get(first_id).expect("ordered group exists");
-                let second = self.groups.get(second_id).expect("ordered group exists");
-                debug_assert!(first.tickets.end <= second.tickets.start);
-                debug_assert!(first.file_range.end <= second.file_range.start);
-            }
-        }
 
-        for (&offset, &gid) in &self.ready_by_offset {
-            let group = self.groups.get(&gid).expect("ready_by_offset group exists");
-            debug_assert!(
-                !self
-                    .poison_ticket
-                    .is_some_and(|poison| group.tickets.start >= poison)
-            );
-            let group_len = (group.request_ids.end - group.request_ids.start) as usize;
-            debug_assert!(group.next_ready_index < group_len);
-            let rid = RequestId(group.request_ids.start + group.next_ready_index as u64);
-            let write = self.writes.get(&rid).expect("ready_by_offset write exists");
-            debug_assert_eq!(write.state, WriteState::Ready);
-            debug_assert_eq!(write.file_offset, offset);
-        }
-        for (&gid, group) in &self.groups {
-            if self
-                .poison_ticket
-                .is_some_and(|poison| group.tickets.start >= poison)
-            {
-                continue;
-            }
-            let group_len = (group.request_ids.end - group.request_ids.start) as usize;
-            if group.next_ready_index < group_len {
-                let rid = RequestId(group.request_ids.start + group.next_ready_index as u64);
-                if let Some(write) = self.writes.get(&rid)
-                    && write.state == WriteState::Ready
-                {
-                    debug_assert_eq!(
-                        self.ready_by_offset.get(&write.file_offset).copied(),
-                        Some(gid)
+            if self.data_writev_max_iovecs <= 1 {
+                debug_assert!(self.ready_by_offset.is_empty());
+            } else {
+                for (&offset, &gid) in &self.ready_by_offset {
+                    let group = self.groups.get(&gid).expect("ready_by_offset group exists");
+                    debug_assert!(
+                        !self
+                            .poison_ticket
+                            .is_some_and(|poison| group.tickets.start >= poison)
                     );
+                    let group_len = (group.request_ids.end - group.request_ids.start) as usize;
+                    debug_assert!(group.next_ready_index < group_len);
+                    let rid = RequestId(group.request_ids.start + group.next_ready_index as u64);
+                    let write = self.writes.get(&rid).expect("ready_by_offset write exists");
+                    debug_assert_eq!(write.state, WriteState::Ready);
+                    debug_assert_eq!(write.file_offset, offset);
+                }
+                for (&gid, group) in &self.groups {
+                    if self
+                        .poison_ticket
+                        .is_some_and(|poison| group.tickets.start >= poison)
+                    {
+                        continue;
+                    }
+                    let group_len = (group.request_ids.end - group.request_ids.start) as usize;
+                    if group.next_ready_index < group_len {
+                        let rid =
+                            RequestId(group.request_ids.start + group.next_ready_index as u64);
+                        if let Some(write) = self.writes.get(&rid)
+                            && write.state == WriteState::Ready
+                        {
+                            debug_assert_eq!(
+                                self.ready_by_offset.get(&write.file_offset).copied(),
+                                Some(gid)
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -10852,6 +10879,24 @@ mod tests {
         assert_eq!(buf, vec![(0xDEAD_BEEF, 0)]);
         assert_eq!(buf.as_ptr(), initial_ptr);
         assert_eq!(buf.capacity(), initial_cap);
+        Ok(())
+    }
+
+    #[test]
+    fn ready_by_offset_is_skipped_when_writev_disabled() -> Result<()> {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::with_ordering(true);
+        assert_eq!(core.data_writev_max_iovecs, 1);
+
+        core.enqueue(make_group(0..1, 4096, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g0: {e:?}"))?;
+        core.enqueue(make_group(1..2, 8192, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g1: {e:?}"))?;
+        assert!(core.ready_by_offset.is_empty());
+
+        let staged = core.stage_sqes(2).map_err(|e| anyhow!("stage: {e:?}"))?;
+        assert_eq!(staged.len(), 2);
+        assert!(core.ready_by_offset.is_empty());
         Ok(())
     }
 }
