@@ -52,7 +52,7 @@ const FRAME_LEN_U64: u64 = WAL_V8_FRAME_LEN as u64;
 /// Default and upper-bound limits for concurrent unresolved v8 tickets and
 /// the allocation-free cursor retirement scratch buffer.
 pub(crate) const DEFAULT_PARALLEL_INFLIGHT_TICKETS: usize = 32;
-pub(crate) const MAX_PARALLEL_INFLIGHT_TICKETS: usize = 128;
+pub(crate) const MAX_PARALLEL_INFLIGHT_TICKETS: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WalV8ProgressTokenWait {
@@ -14252,5 +14252,47 @@ mod tests {
                 .to_string()
                 .contains("byte window exceeds packed credit capacity")
         );
+    }
+
+    #[test]
+    fn cursor_coordinator_admits_and_retires_512_inflight_tickets() -> Result<()> {
+        let coordinator = coordinator_with_progress_mode(512, 0, WalV8ProgressMode::Cursor)?;
+        assert_eq!(coordinator.max_inflight_tickets(), 512);
+
+        let mut encoded_batches = Vec::with_capacity(512);
+        for seq in 1..=512_u64 {
+            let b = batch(seq * 10);
+            let mut encoded = admit(&b, &coordinator)?.encode()?;
+            mark_producer_ready(&mut encoded, &coordinator, false)?;
+            encoded_batches.push(encoded);
+        }
+
+        let mut driver = coordinator
+            .acquire_durability_driver(512)?
+            .context("test driver was not elected")?;
+        let completed_groups: Vec<WalV8CompletedGroupEvent> = (0..512_u64)
+            .map(|ticket| WalV8CompletedGroupEvent {
+                group_id: ticket,
+                tickets: ticket..(ticket + 1),
+                write_count: 1,
+                write_bytes: 4096,
+                #[cfg(feature = "bench")]
+                completion_observed_at: None,
+            })
+            .collect();
+        coordinator.advance_and_snapshot(&driver, &completed_groups, false)?;
+        let frontier = coordinator.reserve_frontier(512)?;
+        coordinator.publish_durable_frontier(frontier)?;
+        driver.complete();
+        for encoded in &mut encoded_batches {
+            encoded.disarm_after_durable();
+        }
+        assert_eq!(coordinator.durable_ticket_end(), 512);
+
+        let wrap_batch = batch(5130);
+        let mut wrap_encoded = admit(&wrap_batch, &coordinator)?.encode()?;
+        assert_eq!(wrap_encoded.assignment().segment_ticket, 512);
+        wrap_encoded.disarm_after_durable();
+        Ok(())
     }
 }

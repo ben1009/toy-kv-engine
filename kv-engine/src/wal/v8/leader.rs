@@ -1498,11 +1498,13 @@ fn parse_v8_max_inflight_tickets(value: Option<&std::ffi::OsStr>) -> Result<usiz
         Ok(32) => Ok(32),
         Ok(64) => Ok(64),
         Ok(128) => Ok(128),
+        Ok(256) => Ok(256),
+        Ok(512) => Ok(512),
         Ok(other) => anyhow::bail!(
-            "unsupported {WAL_V8_MAX_INFLIGHT_TICKETS_ENV}={other}; expected 32, 64, or 128"
+            "unsupported {WAL_V8_MAX_INFLIGHT_TICKETS_ENV}={other}; expected 32, 64, 128, 256, or 512"
         ),
         Err(err) => anyhow::bail!(
-            "invalid {WAL_V8_MAX_INFLIGHT_TICKETS_ENV}={text:?}; expected 32, 64, or 128: {err}"
+            "invalid {WAL_V8_MAX_INFLIGHT_TICKETS_ENV}={text:?}; expected 32, 64, 128, 256, or 512: {err}"
         ),
     }
 }
@@ -45596,7 +45598,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_max_inflight_tickets_accepts_32_64_128_and_rejects_invalid() {
+    fn parse_max_inflight_tickets_accepts_32_64_128_256_512_and_rejects_invalid() {
         use std::ffi::OsStr;
 
         assert_eq!(parse_v8_max_inflight_tickets(None).unwrap(), 32);
@@ -45616,8 +45618,16 @@ mod tests {
             parse_v8_max_inflight_tickets(Some(OsStr::new("128"))).unwrap(),
             128
         );
+        assert_eq!(
+            parse_v8_max_inflight_tickets(Some(OsStr::new("256"))).unwrap(),
+            256
+        );
+        assert_eq!(
+            parse_v8_max_inflight_tickets(Some(OsStr::new("512"))).unwrap(),
+            512
+        );
 
-        for invalid in ["0", "16", "48", "256", "abc"] {
+        for invalid in ["0", "16", "48", "192", "1024", "abc"] {
             assert!(
                 parse_v8_max_inflight_tickets(Some(OsStr::new(invalid))).is_err(),
                 "expected {invalid:?} to be rejected"
