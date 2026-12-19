@@ -74,6 +74,12 @@ per-request vector lengths and scan costs. The larger cap merits follow-up,
 but C1 regressed and C256 repetition 2 reached 15.751 ms P99.9 with cap 16.
 The C256 median run P99.9 moved from 3.037 to 2.945 ms. Keep defaults unchanged.
 
+**Batch64 tail recurrence.** In [extra-090-writev](extra-wal.csv), repetition 4
+at cap 8 reached **18.629275 ms P99.9** with P99 of 1.391478 ms. The cap 16
+maximum was 3.687193 ms. This single control spike strongly affects the
+−44.63% change in mean P99.9. Neither a lasting improvement nor the cause
+of the earlier Batch64 spikes can be inferred from eight pairs.
+
 ## fio sequential direct writes
 
 Single-job overwrite probes use io_uring. Zero means no periodic fdatasync.
@@ -103,6 +109,70 @@ Completion latency excludes sync latency. WAL append has a different I/O pattern
 | 2 | 48 | 8 | 0 | 5,121.2 | 109,251 | 185.3 |
 | 1 | 1024 | 32 | 0 | 2,560.4 | 2,558 | 12998.0 |
 | 2 | 1024 | 32 | 0 | 5,119.7 | 5,117 | 6324.2 |
+
+## Reproduction
+
+[Capture scripts and configuration](reproduce/) include the executed Python
+drivers, input plans, source commit, tool versions, binary hashes and offline
+verification and analysis scripts. The single SSD fio screen precedes the
+WAL stages. The paired fio runs precede the independent writev follow-up.
+The 27 diagnostics use the bench build. Only fsync diagnostics enable cycle
+tracing. The command builders in `screen.py` and `extra.py` specify each CLI
+argument and WAL environment override, including latency sampling.
+
+Use a clean copy of `reproduce/` on a fresh disposable benchmark host with
+fio 3.36, Rust nightly-2026-12-01, Python 3, git and taskset. Clear inherited
+TOYKV overrides. Prepare empty writable ext4 mounts before running.
+The drivers overwrite `fio.dat` and remove their own per-run DB directories.
+The original dm tables used 512-byte sectors, with A and B corresponding
+to the two local NVMe devices in the order in `disks`. Adjust that file to
+match verified local SSD names on the new host.
+
+| Mount | Device mapper table |
+| --- | --- |
+| /mnt/p2single | `0 268435456 linear A 2048` |
+| /mnt/p2dual | `0 268435456 striped 2 256 A 270532608 B 270532608` |
+
+Both volumes used ext4 defaults with `lazy_itable_init=0,lazy_journal_init=0`.
+Wait for ext4 initialization to finish. The original setup scripts that
+reformatted local disks are intentionally excluded. Run from the clean copy.
+
+```bash
+set -euo pipefail
+mountpoint -q /mnt/p2single
+mountpoint -q /mnt/p2dual
+for f in /mnt/p2{single,dual}/fio.dat results extra src phase2.{tgz,sha256} extra.{tgz,sha256}; do
+  test ! -e "$f"
+done
+mkdir results
+cp sha disks *-plan.csv *.py results/
+git init -q src
+git -C src fetch --depth=1 https://github.com/ben1009/toy-kv-engine.git "$(cat sha)"
+git -C src checkout -q --detach FETCH_HEAD
+test "$(git -C src rev-parse HEAD)" = "$(cat sha)"
+(
+  cd src
+  for kind in release bench; do
+    flags=(--no-default-features)
+    if [[ "$kind" == bench ]]; then flags=(--features bench); fi
+    cargo +nightly-2026-12-01 build --locked --release -p kv-engine --bin write-perf "${flags[@]}"
+    cp target/release/write-perf "../$kind"
+  done
+)
+sha256sum release bench > results/binaries.sha256
+python3 screen.py
+sha256sum -c phase2.sha256
+python3 verify.py
+python3 extra.py
+sha256sum -c extra.sha256
+python3 verifyextra.py
+python3 analyze.py
+python3 extra-analysis.py
+```
+
+For offline analysis of the original archives, check both SHA-256 digests,
+extract `results/` and `extra/` alongside the scripts, and run only the two
+verification and two analysis commands. Generated CSVs go in that directory.
 
 ## Data
 
