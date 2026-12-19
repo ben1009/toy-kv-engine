@@ -169,3 +169,39 @@ fn batch_release_races_cancel_and_claim() {
         idle(&c);
     });
 }
+
+#[test]
+fn mixed_fifo_grant_races_async_cancellation() {
+    model(|| {
+        let c = window(2, 8);
+        let held = c.acquire_resource_credit_blocking(8).unwrap();
+        let wake = Arc::new(Notification(AtomicBool::new(false)));
+        let mut first = c.acquire_async_resource_credit(4);
+        assert!(poll(&mut first, &wake).is_pending());
+        // Model the blocking caller's critical sections on either side of
+        // the native condvar sleep, which Loom cannot schedule directly.
+        let mut waiter = None;
+        let reserve = |waiter: &mut Option<u64>| {
+            let mut state = DurabilityStateGuard::lock_credit(&c.inner);
+            c.inner
+                .try_blocking_credit(&mut state.protocol, 4, waiter)
+                .unwrap()
+        };
+        assert!(!reserve(&mut waiter));
+        let mut last = c.acquire_async_resource_credit(5);
+        assert!(poll(&mut last, &wake).is_pending());
+        let release = thread::spawn(move || drop(held));
+        drop(first);
+        release.join().unwrap();
+        assert!(reserve(&mut waiter));
+        let blocking = WalV8AsyncResourceCredit {
+            coordinator: c.clone(),
+            bytes: 4,
+            consumed: false,
+        };
+        assert!(poll(&mut last, &wake).is_pending());
+        drop(blocking);
+        assert!(matches!(poll(&mut last, &wake), Poll::Ready(Ok(_))));
+        idle(&c);
+    });
+}

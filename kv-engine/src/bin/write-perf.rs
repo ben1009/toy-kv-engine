@@ -1749,6 +1749,24 @@ struct WalPipelineRecord {
     v8_ticket_window_full_wait_requests: u64,
     v8_ticket_window_full_wait_count: u64,
     v8_ticket_window_full_wait_ns: u64,
+    #[cfg(feature = "bench")]
+    v8_credit_grant_batches: u64,
+    #[cfg(feature = "bench")]
+    v8_credit_grants: u64,
+    #[cfg(feature = "bench")]
+    v8_credit_grant_batch_max: u64,
+    #[cfg(feature = "bench")]
+    v8_credit_unclaimed_sum: u64,
+    #[cfg(feature = "bench")]
+    v8_credit_unclaimed_max: u64,
+    #[cfg(feature = "bench")]
+    v8_credit_grant_to_poll_ns: u64,
+    #[cfg(feature = "bench")]
+    v8_credit_grant_polls: u64,
+    #[cfg(feature = "bench")]
+    v8_credit_tickets_sampled_sum: u64,
+    #[cfg(feature = "bench")]
+    v8_inflight_histogram: [u64; 11],
     v8_inflight_tickets_max: u64,
     v8_inflight_tickets_event_sampled_occupancy_sum: u64,
     v8_inflight_tickets_event_sampled_occupancy_samples: u64,
@@ -3814,6 +3832,24 @@ fn wal_pipeline_record(
         v8_ticket_window_full_wait_requests: profile.wal_v8_ticket_window_full_wait_requests,
         v8_ticket_window_full_wait_count: profile.wal_v8_ticket_window_full_wait_count,
         v8_ticket_window_full_wait_ns: profile.wal_v8_ticket_window_full_wait_ns,
+        #[cfg(feature = "bench")]
+        v8_credit_grant_batches: profile.wal_v8_credit_grant_batches,
+        #[cfg(feature = "bench")]
+        v8_credit_grants: profile.wal_v8_credit_grants,
+        #[cfg(feature = "bench")]
+        v8_credit_grant_batch_max: profile.wal_v8_credit_grant_batch_max,
+        #[cfg(feature = "bench")]
+        v8_credit_unclaimed_sum: profile.wal_v8_credit_unclaimed_sum,
+        #[cfg(feature = "bench")]
+        v8_credit_unclaimed_max: profile.wal_v8_credit_unclaimed_max,
+        #[cfg(feature = "bench")]
+        v8_credit_grant_to_poll_ns: profile.wal_v8_credit_grant_to_poll_ns,
+        #[cfg(feature = "bench")]
+        v8_credit_grant_polls: profile.wal_v8_credit_grant_polls,
+        #[cfg(feature = "bench")]
+        v8_credit_tickets_sampled_sum: profile.wal_v8_credit_tickets_sampled_sum,
+        #[cfg(feature = "bench")]
+        v8_inflight_histogram: profile.wal_v8_inflight_histogram,
         v8_inflight_tickets_max: profile.wal_v8_inflight_tickets_max,
         v8_inflight_tickets_event_sampled_occupancy_sum: profile
             .wal_v8_inflight_tickets_event_sampled_occupancy_sum,
