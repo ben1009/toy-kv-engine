@@ -2892,6 +2892,13 @@ impl Wal {
     }
 
     #[cfg(test)]
+    pub(crate) fn v8_worker_writev_and_drain_cap_for_test(&self) -> Option<(usize, Option<usize>)> {
+        self.v8_parallel
+            .as_ref()
+            .map(|writer| writer.worker_writev_and_drain_cap_for_test())
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_v8_before_driver_sync_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
         if let Some(writer) = &self.v8_parallel {
             writer.set_before_driver_sync_for_test(hook);
