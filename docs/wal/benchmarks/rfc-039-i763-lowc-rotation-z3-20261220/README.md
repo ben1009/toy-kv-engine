@@ -14,8 +14,8 @@ All 104 runs ran on one `z3-highmem-16-highlssd` (`us-east1-b`, single clean `ex
 ## Binary Provenance
 
 - Source commit: `b2accdea00d9dade9845da08c55cb7d11106b3bb` (clean `REPO_DIR` verified before build; inherited `TOYKV_*` env stripped before every run).
-- `write-perf-formal` (`--release --no-default-features`): built in `51.17s`, SHA-256 `7c7438b31d8c3de070b9bc96e5d5eac8b553381f65bbb6bc5b664721e2e7ffeb` (verified on every formal run).
-- `write-perf-diag` (`--release --features bench`): built in `36.36s`, SHA-256 `5fa0ed9edb139d6148736acbd74288656abedc4129db6984ae563525468072f0` (verified on every diagnostic run).
+- `write-perf-formal` (`--release --no-default-features`): built in `51.17s`, SHA-256 `7c7438b31d8c3de070b9bc96e5d5eac8b553381f65bbb6bc5b664721e2e7ffeb` (recorded in builds.json and each run-metadata.json; --recompute verifies metadata consistency against builds.json, while runtime execution did not re-hash the binary before each run).
+- `write-perf-diag` (`--release --features bench`): built in `36.36s`, SHA-256 `5fa0ed9edb139d6148736acbd74288656abedc4129db6984ae563525468072f0` (recorded in builds.json and each run-metadata.json; --recompute verifies metadata consistency against builds.json, while runtime execution did not re-hash the binary before each run).
 
 ## Suite 1: Low-Concurrency 4-Arm Formal Matrix (80 runs)
 
@@ -78,9 +78,9 @@ Note: `deferred` accumulates `commands.len()` queue-depth snapshots observed whe
 
 ## Key Findings
 
-- **Earlier 3-rep `c1_point` dip was sampling noise**: Diagnostic `C1` proves neither `writev=16` nor `cap=0` ever triggers at `C1` (`writev_sqes = 0`, `cap_hits = 0`, `drained = 0`, `deferred = 0` across all 4 arms). Across 8 Latin-square reps, all 4 arms occupy the same 8.6K–10.9K TPS band, and Arm D led at **+1.85%** (5 / 8 wins, lowest CPU `62.32`, lowest P50 `97.7 µs`).
-- **Low-concurrency gains start at `C8`**: At `C8`, `C16`, and `C32`, Arm D won **4/4**, **3/4**, and **4/4** (+2.07%, +1.68%, +1.95%). At `C32`, `cap=0` cut `fsync_enqueue_to_submit` in half (`4.21 → 1.92 µs`), while `writev=16` reduced `DATA SQEs` (`47,584 → 44,366`).
-- **Multi-rotation gains hold with tight tails**: In `rot16m_c256` (~8 rotations), Arm D won **4/4** (**+7.84%**, `212,462 → 229,112 TPS`) with lower P99 (`2,306.9 → 2,192.3 µs`) and lower P99.9 median (`2,867.6 → 2,752.4 µs`, max `3,409.6 µs`).
+- **Earlier 3-rep `c1_point` dip is consistent with run-to-run variance rather than a code-path regression**: Diagnostic `C1` proves neither `writev=16` nor `cap=0` ever triggers at `C1` (`writev_sqes = 0`, `cap_hits = 0`, `drained = 0`, `deferred = 0` across all 4 arms). Across 8 Latin-square reps, all 4 arms occupy the same 8.6K–10.9K TPS band, and Arm D led at **+1.85%** (5 / 8 wins, lowest CPU `62.32`, lowest P50 `97.7 µs`). Across the 8 paired reps, the approximate 95% confidence interval spans roughly `−8.7%` to `+13.6%`, so small effects cannot be ruled out strictly.
+- **Low-concurrency gains start at `C8`**: At `C8`, `C16`, and `C32`, Arm D won **4/4**, **3/4**, and **4/4** (+2.07%, +1.68%, +1.95%). At `C32`, `cap=0` cut `fsync_enqueue_to_submit` in half (`4.21 → 1.92 µs`), while combining `writev=16` and `cap=0` reduced `DATA SQEs` (`47,584 → 44,366`; `writev=16` alone reached `46,152` and `cap=0` alone reached `45,574`).
+- **Multi-rotation gains hold with tight median tails**: In `rot16m_c256` (~8 rotations, ~0.6 s measurement window per run rather than a long-running sustained-write test), Arm D won **4/4** (**+7.84%**, `212,462 → 229,112 TPS`) with lower P99 (`2,306.9 → 2,192.3 µs`) and lower P99.9 median (`2,867.6 → 2,752.4 µs`, ~4% lower), though Arm D's worst-case P99.9 (`3,409.6 µs`) was ~16.5% higher than Arm A (`2,927.1 µs`).
 
 ## Reproduction and Artifacts
 
