@@ -1341,6 +1341,9 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
         None
     }
 
+    /// Called after each receive iteration that began with a `Ready` durability operation.
+    /// `deferred_commands` is the `commands.len()` queue-depth snapshot observed on a cap hit
+    /// (may include control commands and recount entries across repeated cap hits).
     #[cfg(feature = "bench")]
     fn on_durability_ready_data_drain(
         &mut self,
