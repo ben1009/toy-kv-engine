@@ -327,6 +327,8 @@ def write_outputs(out_dir: Path, plan: list[dict], rows: list[dict], sha: str, f
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()), lineterminator="\n")
             w.writeheader()
             w.writerows(rows)
+    else:
+        (out_dir / "runs.csv").unlink(missing_ok=True)
 
     summary: dict = {
         "complete": (not failed and len(rows) == len(plan)),
@@ -552,10 +554,12 @@ def main() -> None:
 
             if db_dir.exists():
                 shutil.rmtree(db_dir)
-    except Exception as exc:
+    except BaseException as exc:
         failed = True
-        error_msg = str(exc)
+        error_msg = str(exc) or type(exc).__name__
         print(f"ERROR: {error_msg}", file=sys.stderr, flush=True)
+        if not isinstance(exc, Exception):
+            raise
     finally:
         write_outputs(RESULTS_DIR, plan, rows, sha, failed=failed)
         (RESULTS_DIR / "remote-exit.json").write_text(
