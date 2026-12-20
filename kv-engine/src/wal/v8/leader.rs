@@ -13225,6 +13225,9 @@ struct WorkerDurabilityCounters {
     durability_completion_count: AtomicU64,
     data_writev_sqe_count: AtomicU64,
     data_writev_buffers_coalesced: AtomicU64,
+    durability_ready_drain_cap_hits: AtomicU64,
+    durability_ready_data_groups_drained: AtomicU64,
+    durability_ready_data_groups_deferred: AtomicU64,
 }
 
 struct WalV8WorkerDurabilityHandler {
@@ -14246,6 +14249,26 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
 
     fn durability_ready_data_drain_cap(&self) -> Option<usize> {
         self.durability_ready_data_drain_cap
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_durability_ready_data_drain(
+        &mut self,
+        drained_groups: usize,
+        cap_hit: bool,
+        deferred_commands: usize,
+    ) {
+        self.durability_counters
+            .durability_ready_data_groups_drained
+            .fetch_add(drained_groups as u64, Ordering::Relaxed);
+        if cap_hit {
+            self.durability_counters
+                .durability_ready_drain_cap_hits
+                .fetch_add(1, Ordering::Relaxed);
+            self.durability_counters
+                .durability_ready_data_groups_deferred
+                .fetch_add(deferred_commands as u64, Ordering::Relaxed);
+        }
     }
 
     #[cfg(test)]
@@ -15663,6 +15686,9 @@ impl WalV8LeaderWriter {
             worker_data_writev_max_iovecs: 1,
             worker_data_writev_sqe_count: 0,
             worker_data_writev_buffers_coalesced: 0,
+            worker_durability_ready_drain_cap_hits: 0,
+            worker_durability_ready_data_groups_drained: 0,
+            worker_durability_ready_data_groups_deferred: 0,
             worker_critical_path_enabled: false,
             worker_critical_path_snapshot: None,
             dedicated_durability_diagnostics_enabled: false,
@@ -17186,6 +17212,18 @@ impl WalV8ParallelWriter {
         diagnostics.worker_data_writev_buffers_coalesced = self
             .worker_durability_counters
             .data_writev_buffers_coalesced
+            .load(Ordering::Relaxed);
+        diagnostics.worker_durability_ready_drain_cap_hits = self
+            .worker_durability_counters
+            .durability_ready_drain_cap_hits
+            .load(Ordering::Relaxed);
+        diagnostics.worker_durability_ready_data_groups_drained = self
+            .worker_durability_counters
+            .durability_ready_data_groups_drained
+            .load(Ordering::Relaxed);
+        diagnostics.worker_durability_ready_data_groups_deferred = self
+            .worker_durability_counters
+            .durability_ready_data_groups_deferred
             .load(Ordering::Relaxed);
         diagnostics.worker_critical_path_enabled =
             self.effective_config.worker_critical_path_enabled;

@@ -3119,6 +3119,9 @@ struct WalIoDiagnosticsRecord {
     worker_data_writev_max_iovecs: usize,
     worker_data_writev_sqe_count: u64,
     worker_data_writev_buffers_coalesced: u64,
+    worker_durability_ready_drain_cap_hits: u64,
+    worker_durability_ready_data_groups_drained: u64,
+    worker_durability_ready_data_groups_deferred: u64,
     worker_critical_path_enabled: bool,
     #[cfg(feature = "bench")]
     #[serde(skip)]
@@ -3334,6 +3337,12 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
             worker_data_writev_max_iovecs: diagnostics.worker_data_writev_max_iovecs,
             worker_data_writev_sqe_count: diagnostics.worker_data_writev_sqe_count,
             worker_data_writev_buffers_coalesced: diagnostics.worker_data_writev_buffers_coalesced,
+            worker_durability_ready_drain_cap_hits: diagnostics
+                .worker_durability_ready_drain_cap_hits,
+            worker_durability_ready_data_groups_drained: diagnostics
+                .worker_durability_ready_data_groups_drained,
+            worker_durability_ready_data_groups_deferred: diagnostics
+                .worker_durability_ready_data_groups_deferred,
             worker_critical_path_enabled: diagnostics.worker_critical_path_enabled,
             worker_critical_path_snapshot: diagnostics.worker_critical_path_snapshot,
             dedicated_durability_diagnostics_enabled: diagnostics
@@ -15526,6 +15535,9 @@ mod tests {
                         worker_data_writev_max_iovecs: 1,
                         worker_data_writev_sqe_count: 0,
                         worker_data_writev_buffers_coalesced: 0,
+                        worker_durability_ready_drain_cap_hits: 0,
+                        worker_durability_ready_data_groups_drained: 0,
+                        worker_durability_ready_data_groups_deferred: 0,
                         worker_critical_path_enabled: false,
                         #[cfg(feature = "bench")]
                         worker_critical_path_snapshot: None,
@@ -15627,6 +15639,9 @@ mod tests {
                         worker_data_writev_max_iovecs: 1,
                         worker_data_writev_sqe_count: 3,
                         worker_data_writev_buffers_coalesced: 9,
+                        worker_durability_ready_drain_cap_hits: 0,
+                        worker_durability_ready_data_groups_drained: 0,
+                        worker_durability_ready_data_groups_deferred: 0,
                         worker_critical_path_enabled: false,
                         #[cfg(feature = "bench")]
                         worker_critical_path_snapshot: None,
