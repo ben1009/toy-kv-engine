@@ -2483,7 +2483,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn v8_native_async_point_put_without_segment_driver_falls_back_to_blocking() {
         let directory = tempfile::tempdir().unwrap();
-        let Some(engine) = open_v8_pitr_engine(directory.path(), false).unwrap() else {
+        let Some(engine) = crate::wal::v8::leader::with_v8_requested_config_for_test(
+            crate::wal::v8::leader::WalV8RequestedConfig::candidate(),
+            || open_v8_pitr_engine(directory.path(), false),
+        )
+        .unwrap() else {
             return;
         };
         assert!(
