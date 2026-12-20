@@ -1,0 +1,30 @@
+{
+  "timestamp_utc": "2026-12-20T14:41:14.237412+00:00",
+  "kernel": "7.0.0-1021-gcp",
+  "machine": "x86_64",
+  "mount_source": "/dev/nvme1n1",
+  "nvme_device": "nvme1n1",
+  "cpu_count": 16,
+  "sha": "8b22ab3b993397112081c643d00f09ca3011c486",
+  "arm_envs": {
+    "arm_a": {
+      "TOYKV_WAL_V8_DURABILITY_MODE": "native_async",
+      "TOYKV_WAL_V8_BATCH_ADMISSION_MAX": "1",
+      "TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER": "0",
+      "TOYKV_WAL_V8_EXTENT_WINDOW_KIB": "1024",
+      "TOYKV_WAL_V8_NATIVE_PREP_PERMITS": "16",
+      "TOYKV_WAL_V8_EXTENT_LOOKAHEAD": "1",
+      "TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS": "8",
+      "TOYKV_WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP": "off"
+    },
+    "arm_b": {
+      "TOYKV_WAL_V8_DURABILITY_MODE": "native_async",
+      "TOYKV_WAL_V8_BATCH_ADMISSION_MAX": "1",
+      "TOYKV_WAL_V8_NATIVE_BATCH_SEQUENCER": "0",
+      "TOYKV_WAL_V8_EXTENT_WINDOW_KIB": "1024",
+      "TOYKV_WAL_V8_NATIVE_PREP_PERMITS": "16",
+      "TOYKV_WAL_V8_EXTENT_LOOKAHEAD": "1"
+    },
+    "arm_zero_env": {}
+  }
+}
