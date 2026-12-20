@@ -137,7 +137,14 @@ The largest part of admission to submission was entering the enqueue
 function to worker acceptance (62.49 µs). This includes time spent entering
 the queue. CQE to ready includes ordered prefix advancement and overlap
 with the previous cycle. Wake to poll includes the wake call and runtime
-handoff. The wrapper and timestamp lookups perturb scheduling. Neither
+handoff. Wrapping the waiter's `Waker` in `WakeStamp` (`instrument.py`)
+alters `will_wake()` comparisons (each wrapper creates a new `Arc`),
+which may cause extra waker registrations and allocations on re-polls;
+together with timestamp lookups, this perturbs scheduling. In addition,
+the `poll` timestamp overwrites its slot on every poll while the waiter
+is registered (`this.id.is_some()`), so `Waker invocation → waiter poll`
+records the last written poll time rather than strictly the first poll
+after wakeup. Neither
 this interval nor the CQE-to-ready interval alone proves saturation.
 No kernel completion timestamps were collected. These short bench runs
 cannot establish sustained throughput or the effect of changing defaults.
