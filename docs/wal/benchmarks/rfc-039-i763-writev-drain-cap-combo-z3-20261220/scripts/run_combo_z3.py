@@ -446,6 +446,9 @@ def main() -> None:
     sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=REPO_DIR, capture=True).stdout.strip()
     if sha != PINNED_SHA:
         raise RuntimeError(f"Expected commit {PINNED_SHA}, got {sha}")
+    repo_status = run_cmd(["git", "status", "--porcelain"], cwd=REPO_DIR, capture=True).stdout.strip()
+    if repo_status:
+        raise RuntimeError(f"REPO_DIR is dirty; refusing to build SHA-keyed binary:\n{repo_status}")
 
     host_meta = {
         "captured_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -528,7 +531,7 @@ def main() -> None:
             if is_diag:
                 cmd.append("--wal-durability-cycle-trace")
 
-            env = os.environ.copy()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("TOYKV_")}
             env.update(COMMON_ENV)
             env["TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS"] = str(entry["window"])
             env["TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS"] = str(entry["writev"])
@@ -608,8 +611,15 @@ def recompute(results_dir: Path, out_dir: Path) -> None:
     rows = []
     for entry in plan:
         run_dir = results_dir / entry["run_id"]
-        payload = json.loads((run_dir / "result.json").read_text())
-        meta = json.loads((run_dir / "run-metadata.json").read_text())
+        result_path = run_dir / "result.json"
+        meta_path = run_dir / "run-metadata.json"
+        if not result_path.is_file() or not meta_path.is_file():
+            if failed:
+                continue
+            missing = [p.name for p in (result_path, meta_path) if not p.is_file()]
+            raise FileNotFoundError(f"Missing output file(s) in {run_dir}: {', '.join(missing)}")
+        payload = json.loads(result_path.read_text())
+        meta = json.loads(meta_path.read_text())
         if meta.get("run_id") != entry["run_id"]:
             raise RuntimeError(f"run_id mismatch in {run_dir}: {meta.get('run_id')} != {entry['run_id']}")
         if meta.get("sha") != builds["sha"]:
