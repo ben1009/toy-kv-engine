@@ -655,7 +655,13 @@ def recompute(results_dir: Path, out_dir: Path) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "--recompute":
+    if len(sys.argv) == 1:
+        run_suite()
+    elif len(sys.argv) == 4 and sys.argv[1] == "--recompute":
         recompute(Path(sys.argv[2]), Path(sys.argv[3]))
     else:
-        run_suite()
+        print(
+            f"usage: {sys.argv[0]} [--recompute <results_dir> <out_dir>]",
+            file=sys.stderr,
+        )
+        sys.exit(2)

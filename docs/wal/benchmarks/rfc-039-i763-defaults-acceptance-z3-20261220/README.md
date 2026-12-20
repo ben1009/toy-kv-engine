@@ -29,7 +29,7 @@ All 58 runs ran on one `z3-highmem-16-highlssd` (`us-east1-b`, single clean `ext
 
 Notes:
 - `c1_point` paired reps: `arm_a` = `[10,187.7, 10,683.6, 10,731.2]` (median `10,683.6`), `arm_b` = `[10,694.6, 10,733.9, 8,621.7]` (median `10,694.6`, won 2/3 paired reps). The −4.91% mean delta is driven by a single `8.6K` outlier in rep 3, within the same 8.6K–10.9K variance band measured in [#799](../rfc-039-i763-lowc-rotation-z3-20261220/README.md) where neither `writev=16` nor `cap=0` triggers at `C1`.
-- `sustained_rot` ran with `--target-sst-size 8388608 --memtable-limit 2` (`128,000` puts, ~16 WAL segment rotations per run; ~0.7–0.8 s wall time per run).
+- `sustained_rot` (Multi-Rotation, cell name retained from `runs.csv`): ran with `--target-sst-size 8388608 --memtable-limit 2` (`128,000` puts, ~16 WAL segment rotations per run; ~0.7–0.8 s wall time per run — a multi-rotation test, not a long-running sustained-write test).
 - `batch64` (`wal_batch_concurrent`, `C=16`, `640,000` puts, `--wal-batch-size 64`) dipped −1.07% mean while keeping P99 slightly lower (`1,386.9 → 1,376.9 µs`) and identical process NVMe write rate (`1,553.1 → 1,555.5 MiB/s`).
 - `blocking_pool` (`TOYKV_WAL_V8_NATIVE_DIRECT_TOKIO_POINT=0`) showed no regression (+1.84%, 3/3 wins).
 
@@ -39,7 +39,7 @@ Notes:
 |---|---|---:|---:|---:|---:|
 | `zero_env_prod` | `arm_zero_env` | 2 | 10,999.6 | 16,828.7 | 19,028.4 |
 
-Both runs executed with **zero** `TOYKV_*` environment variables (verified by `--recompute` against `run-metadata.json`), confirming the default `Caller` path remains unaffected.
+Both runs executed with **zero** `TOYKV_*` environment variables (verified by `--recompute` against `run-metadata.json`), confirming the default `Caller` path executes cleanly on post-#800 commit `8b22ab3b`. Because no pre-#800 `Caller` baseline was measured in this suite, these two runs do not prove zero regression on `Caller`.
 
 ## Observed Whole-Process I/O Metadata
 
@@ -55,12 +55,13 @@ Both runs executed with **zero** `TOYKV_*` environment variables (verified by `-
 
 ## Key Takeaway
 
-Production defaults in PR #800 reproduce the full gains from #798 and #799 (`C128` +5.91%, `C256` +9.19%, `C512` +5.87% at **250,861 TPS**, `sustained_rot` +7.26%, 100% paired win rate across all four cells) with no regressions on `Mixed`, `Blocking Pool`, `C16`, or zero-env `Caller` defaults. This closes out the RFC 039 scheduling round; the next major lever is WAL 4 KiB page packing to reduce physical write amplification.
+Production defaults in PR #800 reproduce the full gains from #798 and #799 (`C128` +5.91%, `C256` +9.19%, `C512` +5.87% at **250,861 TPS**, Multi-Rotation `sustained_rot` +7.26%, 100% paired win rate across all four cells) with no regressions observed on `Mixed`, `Blocking Pool`, or `C16`. This closes out the RFC 039 scheduling round; note that `NativeAsync` is not yet the global default when `TOYKV_WAL_V8_DURABILITY_MODE` is unset (`Caller` remains the current default), and the next major levers are promoting `NativeAsync` as the default for eligible V8 Parallel WALs and WAL 4 KiB page packing to reduce physical write amplification.
 
 ## Reproduction and Integrity Verification
 
 - Runner: [scripts/run_defaults_accept_z3.py](scripts/run_defaults_accept_z3.py) (pinned to `8b22ab3b993397112081c643d00f09ca3011c486`, clean-repo check, SHA+feature keyed cache, per-run binary SHA-256 re-hash before execution, `TOYKV_*` env stripping, `BaseException` interrupt handling, stale `runs.csv` unlink on empty recompute).
 - Metadata & data: [builds.json](builds.json), [host-metadata.json](host-metadata.json), [plan.json](plan.json), [runs.csv](runs.csv), [summary.json](summary.json), [remote-exit.json](remote-exit.json).
-- Raw archive SHA-256: `34ce4c87163ecd5b1f1a84576ccbef81c141e82d52a411e69168f1750ffe7a0b` (verified `OK`).
+- Raw archive SHA-256: `34ce4c87163ecd5b1f1a84576ccbef81c141e82d52a411e69168f1750ffe7a0b` (`defaults-accept-z3-results.tar.gz`, retained off-repo because it contains per-run `runs/<run_id>/` logs and not committed to git; verified locally with `sha256sum -c defaults-accept-z3-results.tar.gz.sha256` → `OK`).
+- Recompute command (with extracted raw archive): `python3 scripts/run_defaults_accept_z3.py --recompute <extracted>/defaults-accept-z3 <out_dir>`.
 - Integrity verification: `summary.json` `complete: true` (`58/58`), `remote-exit.json` `failed: false` (`runs_started: 58`), `--recompute` verified all 58 runs (`run_id`, `sha`, `arm`, `exit_code == 0`, `binary_sha256`, `ops == expected_ops`, `arm_zero_env` empty `toykv_env`, `arm_b` unset `writev` & `drain_cap`).
 - After local verification, Terraform destroyed all 5 temporary GCP resources and `gcloud` inventory checks confirmed `[]` across `instances`, `disks`, `firewall-rules`, `networks`, `subnets`, and `routes`.
