@@ -895,19 +895,26 @@ pub(crate) fn with_v8_native_async_for_test<T>(run: impl FnOnce() -> T) -> T {
     with_v8_requested_config_for_test(WalV8RequestedConfig::native_async(), run)
 }
 
-fn worker_durability_override_from_value(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+fn worker_durability_override_from_value(value: Option<&std::ffi::OsStr>) -> Result<Option<bool>> {
     #[cfg(test)]
     if let Some(enabled) = WAL_V8_TEST_WORKER_DURABILITY_OVERRIDE.with(std::cell::Cell::get) {
-        return Some(enabled);
+        return Ok(Some(enabled));
     }
 
-    let value = value?;
-    if value == "1" || value.eq_ignore_ascii_case("true") {
-        Some(true)
-    } else if value == "0" || value.eq_ignore_ascii_case("false") {
-        Some(false)
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("TOYKV_WAL_V8_WORKER_DURABILITY must be valid UTF-8"))?;
+    if text == "1" || text.eq_ignore_ascii_case("true") {
+        Ok(Some(true))
+    } else if text == "0" || text.eq_ignore_ascii_case("false") {
+        Ok(Some(false))
     } else {
-        None
+        anyhow::bail!(
+            "invalid TOYKV_WAL_V8_WORKER_DURABILITY={text:?}; expected 0, 1, false, or true"
+        )
     }
 }
 
@@ -2519,11 +2526,35 @@ fn resolve_durability_settings_from_values(
             Some(WalV8DurabilityMode::Segment) => (true, false),
             Some(WalV8DurabilityMode::NativeAsync) => (false, true),
             None => {
-                if segment_durability_driver_enabled_from_environment() {
+                #[cfg(feature = "bench")]
+                let segment_driver_enabled = {
+                    #[cfg(test)]
+                    {
+                        WAL_V8_TEST_SEGMENT_DRIVER_OVERRIDE
+                            .with(std::cell::Cell::get)
+                            .unwrap_or_else(|| {
+                                segment_driver_value.is_some_and(|value| {
+                                    value == "1" || value.eq_ignore_ascii_case("true")
+                                })
+                            })
+                    }
+                    #[cfg(not(test))]
+                    {
+                        segment_driver_value
+                            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+                    }
+                };
+                #[cfg(not(feature = "bench"))]
+                let segment_driver_enabled = segment_durability_driver_enabled_from_environment();
+                let worker_override =
+                    worker_durability_override_from_value(worker_durability_value)?;
+                ensure!(
+                    !(segment_driver_enabled && worker_override == Some(true)),
+                    "v8 embedded worker durability cannot be enabled together with segment_durability_driver_enabled"
+                );
+                if segment_driver_enabled {
                     (true, false)
-                } else if let Some(enabled) =
-                    worker_durability_override_from_value(worker_durability_value)
-                {
+                } else if let Some(enabled) = worker_override {
                     (false, enabled)
                 } else if native_async_default_eligible(base) {
                     default_selected_native_async = true;
@@ -45005,6 +45036,69 @@ mod tests {
     }
 
     #[test]
+    fn rfc039_v8_default_native_async_buffered_fallback_e2e_write_and_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rfc039_default_na_buffered_fallback.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let buffered_worker_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let writer = match open_writer(&path, &installed)?
+            .into_parallel_with_worker_file(buffered_worker_file)
+        {
+            Ok(writer) => writer,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping buffered fallback e2e test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let owner = Arc::new(WalV8ParallelOwner::open(writer)?);
+        assert!(owner.worker_durability_enabled());
+        assert!(!owner.effective_config.o_direct_worker);
+        assert_eq!(
+            owner.effective_config.frontier_mode,
+            WalV8FrontierWriteMode::Buffered
+        );
+
+        const TOTAL: u64 = 4;
+        let mut tickets = Vec::new();
+        for seq in 1..=TOTAL {
+            let b = batch(seq);
+            let p = owner.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let j = owner.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p),
+                seq,
+                b.recorded_at,
+            )?;
+            tickets.push(j.assignment().segment_ticket);
+            j.finish()?;
+        }
+        for ticket in tickets {
+            owner.wait_durable(ticket)?;
+        }
+        owner.close_segment_driver()?;
+        assert_eq!(owner.coordinator.durable_ticket_end(), TOTAL);
+        let durable_frontier = owner.frontier.lock().frontier;
+        drop(owner);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(recovered.active_boundary.ticket_end, TOTAL);
+        assert_eq!(replayed_batches(&path, &recovered)?.len(), TOTAL as usize);
+        Ok(())
+    }
+
+    #[test]
     fn rfc039_v8_native_async_data_writev_e2e_write_and_recovery() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("rfc039_native_async_writev_e2e.wal");
@@ -45350,6 +45444,48 @@ mod tests {
             None,
         )?;
         assert!(!explicit_disable_resolved.0 && !explicit_disable_resolved.1);
+
+        // 1d. Invalid `TOYKV_WAL_V8_WORKER_DURABILITY` -> explicit error (never silently enables
+        // NativeAsync).
+        for bad in ["yes", "2", ""] {
+            assert!(
+                super::resolve_durability_settings_from_values(
+                    &base,
+                    None,
+                    Some(OsStr::new(bad)),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .is_err(),
+                "expected invalid worker durability value {bad:?} to fail"
+            );
+        }
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = OsStr::from_bytes(&[0xff, 0xfe]);
+            assert!(
+                super::resolve_durability_settings_from_values(
+                    &base,
+                    None,
+                    Some(non_utf8),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .is_err()
+            );
+        }
+
+        // 1e. Conflicting legacy segment driver + worker durability -> fail closed.
+        #[cfg(feature = "bench")]
+        assert!(
+            super::resolve_durability_settings_from_values(
+                &base,
+                None,
+                Some(OsStr::new("1")),
+                Some(OsStr::new("1")),
+            )
+            .is_err()
+        );
 
         // 2. Explicit `native_async` -> WorkerLocal + Short + EventDriven + 5 us.
         let native_resolved = super::resolve_durability_settings_from_values(

@@ -44330,11 +44330,161 @@ mod tests {
             .arg("--nocapture")
             .env(CHILD_DIR_ENV, directory.path())
             .env("TOYKV_WAL_V8_PROFILE", "candidate")
+            .env("TOYKV_WAL_V8_DURABILITY_MODE", "caller")
             .output()
             .unwrap();
         assert!(
             output.status.success(),
             "candidate crash child failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        let acked_path = directory.path().join("acked.txt");
+        if !acked_path.exists() {
+            // Child skipped cleanly because io_uring is unavailable.
+            return Ok(());
+        }
+        let acked_contents = std::fs::read_to_string(&acked_path)?;
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let mut options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+        options.pitr_repository = Some(repository);
+        let recovered = KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel)?;
+        for line in acked_contents.lines() {
+            let (k, v) = line
+                .split_once('=')
+                .expect("acked entry has key=value format");
+            assert_eq!(
+                recovered.get(k.as_bytes())?.as_deref(),
+                Some(v.as_bytes()),
+                "missing or mismatched ACKed key {k} after crash recovery"
+            );
+        }
+        recovered.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failpoint_v8_default_native_async_crash_recovery() -> anyhow::Result<()> {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::WalV8Profile;
+
+        const CHILD_DIR_ENV: &str = "TOYKV_TEST_V8_DEFAULT_NATIVE_ASYNC_CRASH_DIR";
+
+        if let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) {
+            let root = std::path::PathBuf::from(child_dir);
+            let database = root.join("db");
+            let repository = root.join("repository");
+            let acked_path = root.join("acked.txt");
+            let options = LsmStorageOptions {
+                enable_wal: true,
+                target_sst_size: 1 << 30,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine =
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Arc::new(engine),
+                    Err(error) if is_io_uring_unavailable_error(&error) => {
+                        std::process::exit(0);
+                    }
+                    Err(error) => return Err(error),
+                };
+            engine.enable_pitr(PitrOptions {
+                repository,
+                config: PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 4 * 1024 * 1024,
+                    max_unarchived_bytes: 16 * 1024 * 1024,
+                    max_source_spool_bytes: 64 * 1024 * 1024,
+                },
+                runtime: PitrRuntimeOptions::default(),
+            })?;
+
+            let active = engine.inner.state.load().memtable.clone();
+            assert!(active.v8_worker_durability_enabled());
+            assert_eq!(
+                active.v8_worker_writev_and_drain_cap_for_test(),
+                Some((16, Some(0)))
+            );
+            assert_eq!(
+                active
+                    .v8_effective_config_for_test()
+                    .expect("effective config")
+                    .profile,
+                WalV8Profile::Candidate
+            );
+            drop(active);
+
+            let acked = std::sync::Mutex::new(Vec::<String>::new());
+            std::thread::scope(|scope| -> anyhow::Result<()> {
+                let mut handles = Vec::new();
+                for tid in 0..8u32 {
+                    let engine = Arc::clone(&engine);
+                    let acked = &acked;
+                    handles.push(scope.spawn(move || -> anyhow::Result<()> {
+                        for iter in 0..8u32 {
+                            let key = format!("default-na-p-{tid:02}-{iter:02}");
+                            let val = format!("default-na-pv-{tid:02}-{iter:02}");
+                            engine.put(key.as_bytes(), val.as_bytes())?;
+                            acked.lock().unwrap().push(format!("{key}={val}"));
+                        }
+                        Ok(())
+                    }));
+                }
+                for tid in 0..4u32 {
+                    let engine = Arc::clone(&engine);
+                    let acked = &acked;
+                    handles.push(scope.spawn(move || -> anyhow::Result<()> {
+                        for iter in 0..4u32 {
+                            let k = format!("default-na-b-{tid:02}-{iter:02}");
+                            let v = format!("default-na-bv-{tid:02}-{iter:02}");
+                            engine.write_batch(&[WriteBatchRecord::Put(
+                                k.as_bytes().to_vec(),
+                                v.as_bytes().to_vec(),
+                            )])?;
+                            acked.lock().unwrap().push(format!("{k}={v}"));
+                        }
+                        Ok(())
+                    }));
+                }
+                for handle in handles {
+                    handle.join().expect("crash child worker panicked")?;
+                }
+                Ok(())
+            })?;
+
+            std::fs::write(&acked_path, acked.into_inner().unwrap().join("\n"))?;
+            // Simulate abrupt process exit without calling `engine.close()`.
+            std::mem::forget(engine);
+            std::process::exit(0);
+        }
+
+        let directory = tempdir()?;
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("TOYKV_") {
+                command.env_remove(key);
+            }
+        }
+        let output = command
+            .arg("--exact")
+            .arg("lsm_storage::tests::failpoint_v8_default_native_async_crash_recovery")
+            .arg("--nocapture")
+            .env(CHILD_DIR_ENV, directory.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "default native async crash child failed: stdout={}, stderr={}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
