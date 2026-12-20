@@ -871,7 +871,10 @@ pub(crate) fn with_v8_worker_durability_for_test<T>(run: impl FnOnce() -> T) -> 
 }
 
 #[cfg(test)]
-pub(crate) fn with_v8_native_async_for_test<T>(run: impl FnOnce() -> T) -> T {
+pub(crate) fn with_v8_requested_config_for_test<T>(
+    config: WalV8RequestedConfig,
+    run: impl FnOnce() -> T,
+) -> T {
     struct Restore(Option<WalV8RequestedConfig>);
 
     impl Drop for Restore {
@@ -880,11 +883,16 @@ pub(crate) fn with_v8_native_async_for_test<T>(run: impl FnOnce() -> T) -> T {
         }
     }
 
-    let previous = WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE
-        .with(|current| current.replace(Some(WalV8RequestedConfig::native_async())));
+    let previous =
+        WAL_V8_TEST_REQUESTED_CONFIG_OVERRIDE.with(|current| current.replace(Some(config)));
     let _restore = Restore(previous);
 
     run()
+}
+
+#[cfg(test)]
+pub(crate) fn with_v8_native_async_for_test<T>(run: impl FnOnce() -> T) -> T {
+    with_v8_requested_config_for_test(WalV8RequestedConfig::native_async(), run)
 }
 
 fn worker_durability_enabled_from_environment() -> bool {
@@ -38836,6 +38844,110 @@ mod tests {
             rotated_memtable.v8_worker_writev_and_drain_cap_for_test(),
             Some((16, Some(0))),
             "rotated successor V8 PITR WAL must inherit writev=16 and drain_cap=Some(0)"
+        );
+        engine.put(b"k3", b"v3")?;
+        engine.put(b"k4", b"v4")?;
+        engine.sync()?;
+        engine.close()?;
+
+        let reopened = KvEngine::open_with_wal_io_mode(&db, options(), WalIoMode::Parallel)?;
+        assert_eq!(reopened.get(b"k1")?.as_deref(), Some(&b"v1"[..]));
+        assert_eq!(reopened.get(b"k2")?.as_deref(), Some(&b"v2"[..]));
+        assert_eq!(reopened.get(b"k3")?.as_deref(), Some(&b"v3"[..]));
+        assert_eq!(reopened.get(b"k4")?.as_deref(), Some(&b"v4"[..]));
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn engine_rotation_and_recovery_preserves_explicit_writev_and_drain_cap_opt_out() -> Result<()>
+    {
+        use crate::{
+            lsm_storage::{KvEngine, LsmStorageOptions},
+            pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions},
+            tests::harness::is_io_uring_unavailable_error as engine_io_uring_unavailable,
+            wal::WalIoMode,
+        };
+
+        let root = tempfile::tempdir()?;
+        let db = root.path().join("db");
+        let repo = root.path().join("repo");
+        let options = || {
+            let mut opts = LsmStorageOptions::default_for_test();
+            opts.enable_wal = true;
+            opts.target_sst_size = 1 << 20;
+            opts
+        };
+
+        let mut requested = WalV8RequestedConfig::native_async();
+        requested.data_writev_max_iovecs = Some(8);
+        requested.durability_ready_data_drain_cap =
+            super::WalV8DurabilityReadyDataDrainCapConfig::Disabled;
+
+        let engine = match with_v8_requested_config_for_test(
+            requested,
+            || -> Result<Option<Arc<KvEngine>>> {
+                let engine =
+                    match KvEngine::open_with_wal_io_mode(&db, options(), WalIoMode::Parallel) {
+                        Ok(engine) => engine,
+                        Err(error) if engine_io_uring_unavailable(&error) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                engine.enable_pitr(PitrOptions {
+                    repository: repo.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: Duration::from_millis(50),
+                        max_segment_bytes: 4 * 1024 * 1024,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            },
+        )? {
+            Some(engine) => engine,
+            None => {
+                eprintln!("skipping test (io_uring unavailable)");
+                return Ok(());
+            }
+        };
+
+        let initial_memtable = Arc::clone(&engine.inner.state.load().memtable);
+        assert!(
+            initial_memtable.v8_worker_durability_enabled(),
+            "initial V8 PITR WAL must use Worker durability"
+        );
+        assert_eq!(
+            initial_memtable.v8_worker_writev_and_drain_cap_for_test(),
+            Some((8, None)),
+            "initial V8 PITR WAL must apply explicit writev=8 and drain_cap=off opt-out"
+        );
+        engine.put(b"k1", b"v1")?;
+        engine.put(b"k2", b"v2")?;
+
+        // Wait for background PITR rotation outside `with_v8_requested_config_for_test`
+        // so thread-local override cannot mask config inheritance on the rotation thread.
+        let rotate_deadline = Instant::now() + Duration::from_secs(5);
+        let rotated_memtable = loop {
+            let current = Arc::clone(&engine.inner.state.load().memtable);
+            if !Arc::ptr_eq(&current, &initial_memtable) {
+                break current;
+            }
+            ensure!(
+                Instant::now() < rotate_deadline,
+                "V8 PITR archiver did not rotate the active WAL segment in time"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            rotated_memtable.v8_worker_durability_enabled(),
+            "rotated successor V8 PITR WAL must inherit Worker durability"
+        );
+        assert_eq!(
+            rotated_memtable.v8_worker_writev_and_drain_cap_for_test(),
+            Some((8, None)),
+            "rotated successor V8 PITR WAL must preserve explicit writev=8 and drain_cap=off opt-out"
         );
         engine.put(b"k3", b"v3")?;
         engine.put(b"k4", b"v4")?;
