@@ -1,0 +1,8 @@
+{
+  "captured_at_utc": "2026-12-20T13:00:56.107000+00:00",
+  "kernel": "7.0.0-1021-gcp",
+  "mount_source": "/dev/nvme1n1",
+  "nvme_device": "nvme1n1",
+  "cpu_count": 16,
+  "sha": "b2accdea00d9dade9845da08c55cb7d11106b3bb"
+}
