@@ -22918,7 +22918,14 @@ mod tests {
                         FRAME_LEN_U64,
                         sync_file,
                     )?;
-                    leader.into_parallel_with_worker_file(worker_file)?
+                    if requested_candidate {
+                        with_v8_requested_config_for_test(
+                            WalV8RequestedConfig::candidate(),
+                            || leader.into_parallel_with_worker_file(worker_file),
+                        )?
+                    } else {
+                        leader.into_parallel_with_worker_file(worker_file)?
+                    }
                 } else {
                     open_writer(wal_path, &installed)?
                         .into_parallel_with_worker_file(worker_file)?
@@ -22968,14 +22975,18 @@ mod tests {
                     FRAME_LEN_U64,
                     sync_file,
                 )?;
-                leader.into_parallel_with_worker_file(worker_file)?
+                with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+                    leader.into_parallel_with_worker_file(worker_file)
+                })?
             } else if requested_direct_frontier {
                 let worker_file = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .custom_flags(libc::O_DIRECT)
                     .open(wal_path)?;
-                open_writer(wal_path, &installed)?.into_parallel_with_worker_file(worker_file)?
+                with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+                    open_writer(wal_path, &installed)?.into_parallel_with_worker_file(worker_file)
+                })?
             } else {
                 open_writer(wal_path, &installed)?.into_parallel()?
             };

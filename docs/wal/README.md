@@ -111,13 +111,20 @@ ring with direct completion, `Direct` FRONTIER mode, and non-blocking extent pre
 now default to **`NativeAsync`** (`WorkerLocal` durability state, `Short` coalescing,
 `EventDriven` 5 µs retry, `data_writev_max_iovecs = 16`, and
 `durability_ready_data_drain_cap = Some(0)` on `io_uring`) when
-`TOYKV_WAL_V8_DURABILITY_MODE` is unset. Ineligible configurations (e.g.
+`TOYKV_WAL_V8_DURABILITY_MODE` is unset (and legacy `TOYKV_WAL_V8_WORKER_DURABILITY`
+is also unset; leaving `TOYKV_WAL_V8_WORKER_DURABILITY=0` set overrides the default
+and keeps `Caller`). Ineligible configurations (e.g.
 `TOYKV_WAL_V8_PROFILE=legacy`, `Adaptive` backend, `Buffered` FRONTIER, or blocking
 extent preparation) fall back to `Caller` durability.
 
-Explicit durability mode fallbacks remain available:
+Explicit durability mode fallbacks remain available (unset any incompatible legacy or
+worker-durability scheduling overrides first, or configuration resolution/writer
+construction will fail closed):
 
 ```bash
+unset TOYKV_WAL_V8_WORKER_DURABILITY
+unset TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS
+unset TOYKV_WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP
 export TOYKV_WAL_V8_DURABILITY_MODE=caller   # or: segment
 ```
 
