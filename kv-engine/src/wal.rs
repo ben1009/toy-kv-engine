@@ -210,6 +210,15 @@ pub struct WalIoDiagnostics {
     pub worker_data_writev_max_iovecs: usize,
     pub worker_data_writev_sqe_count: u64,
     pub worker_data_writev_buffers_coalesced: u64,
+    /// Number of receive iterations where a durability operation was `Ready` and the drain cap
+    /// stopped draining while commands remained queued.
+    pub worker_durability_ready_drain_cap_hits: u64,
+    /// Total `WorkerCommand::Group` commands drained while a durability operation was `Ready`.
+    pub worker_durability_ready_data_groups_drained: u64,
+    /// Cumulative `commands.len()` queue-depth snapshots observed when the drain cap triggered.
+    /// May include control commands and recount entries deferred across multiple cap hits; this is
+    /// not a deduplicated count of DATA groups.
+    pub worker_durability_ready_data_groups_deferred: u64,
     pub worker_critical_path_enabled: bool,
     pub worker_critical_path_snapshot: Option<Arc<WalWorkerCriticalPathSnapshot>>,
     pub dedicated_durability_diagnostics_enabled: bool,

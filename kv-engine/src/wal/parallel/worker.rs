@@ -1337,6 +1337,26 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
         1
     }
 
+    fn durability_ready_data_drain_cap(&self) -> Option<usize> {
+        None
+    }
+
+    /// Called after each receive iteration that began with a `Ready` durability operation.
+    /// `deferred_commands` is the `commands.len()` queue-depth snapshot observed on a cap hit
+    /// (may include control commands and recount entries across repeated cap hits).
+    #[cfg(feature = "bench")]
+    fn on_durability_ready_data_drain(
+        &mut self,
+        drained_groups: usize,
+        cap_hit: bool,
+        deferred_commands: usize,
+    ) {
+        let _ = (drained_groups, cap_hit, deferred_commands);
+    }
+
+    #[cfg(test)]
+    fn on_test_sqes_staged(&mut self, _staged: &[StagedSqe]) {}
+
     #[cfg(feature = "bench")]
     fn on_data_sqe_submitted(&mut self, buffers: usize) {
         let _ = buffers;
@@ -4550,10 +4570,19 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
     let mut deferred_lowest_group_completions = Vec::new();
     let mut staged_sqes = Vec::<StagedSqe>::with_capacity(RING_SIZE);
     let mut completed_cqes = Vec::<(u64, i32)>::with_capacity(RING_SIZE);
+    let durability_ready_data_drain_cap = durability_handler
+        .as_deref()
+        .and_then(|handler| handler.durability_ready_data_drain_cap());
 
     loop {
         if !*stopping {
-            while core.can_receive_command(*stopping) {
+            let had_ready_durability_op = core.has_ready_durability_op();
+            let data_drain_cap =
+                durability_ready_data_drain_cap.filter(|_| had_ready_durability_op);
+            let mut drained_data_groups = 0usize;
+            while core.can_receive_command(*stopping)
+                && data_drain_cap.is_none_or(|cap| drained_data_groups < cap)
+            {
                 match commands.try_recv() {
                     Ok(WorkerCommand::Group { id, group, permit }) => {
                         #[cfg(feature = "bench")]
@@ -4575,6 +4604,7 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                             completions,
                             timeline_sample_every,
                         )?;
+                        drained_data_groups += 1;
                     }
                     Ok(WorkerCommand::Rebase { cursor, reply }) => {
                         let _ = reply.send(handle_rebase_command(
@@ -4607,6 +4637,17 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                     }
                 }
             }
+            #[cfg(feature = "bench")]
+            if had_ready_durability_op && let Some(handler) = durability_handler.as_deref_mut() {
+                let cap_hit = data_drain_cap.is_some_and(|cap| drained_data_groups >= cap)
+                    && !commands.is_empty();
+                let deferred_commands = if cap_hit { commands.len() } else { 0 };
+                handler.on_durability_ready_data_drain(
+                    drained_data_groups,
+                    cap_hit,
+                    deferred_commands,
+                );
+            }
         }
 
         if ring_staged.is_empty() {
@@ -4620,6 +4661,10 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                 });
             core.stage_sqes_into(available, &mut staged_sqes)
                 .map_err(|error| anyhow!("invalid WAL worker scheduling state: {error:?}"))?;
+            #[cfg(test)]
+            if let Some(handler) = durability_handler.as_deref_mut() {
+                handler.on_test_sqes_staged(&staged_sqes);
+            }
             for staged in staged_sqes.drain(..) {
                 #[cfg(test)]
                 if let StagedSqe::Data(ref submission) = staged
@@ -9894,6 +9939,502 @@ mod tests {
             ]
         );
         assert!(shutdown_rx.try_recv()?.is_ok());
+        assert!(core.is_idle());
+        Ok(())
+    }
+
+    struct DrainCapObservation {
+        /// `(durability_kind, data_sqes_in_same_batch)` for the first batch
+        /// containing `FrontierWrite`.
+        frontier_stage_batch: Option<(super::WorkerSqeKind, usize)>,
+        /// Total DATA SQEs staged across all batches.
+        total_data_sqes_staged: usize,
+        /// Number of batches containing DATA SQEs staged after `FrontierWrite`.
+        data_batches_after_frontier: usize,
+    }
+
+    fn run_drain_cap_case(
+        cap: Option<usize>,
+        queued_groups: usize,
+    ) -> Result<Option<DrainCapObservation>> {
+        struct DrainCapHandler {
+            cap: Option<usize>,
+            frontier_staged: bool,
+            frontier_completed: bool,
+            fsync_completed: bool,
+            frontier_stage_batch: Option<(super::WorkerSqeKind, usize)>,
+            total_data_sqes_staged: usize,
+            data_batches_after_frontier: usize,
+        }
+
+        impl super::DurabilityCqeHandler<DirectBuf> for DrainCapHandler {
+            fn durability_ready_data_drain_cap(&self) -> Option<usize> {
+                self.cap
+            }
+
+            fn on_test_sqes_staged(&mut self, staged: &[super::StagedSqe]) {
+                let data_count = staged
+                    .iter()
+                    .filter(|sqe| matches!(sqe, super::StagedSqe::Data(_)))
+                    .count();
+                self.total_data_sqes_staged += data_count;
+                let mut saw_frontier = false;
+                for sqe in staged {
+                    if let super::StagedSqe::Durability(op) = sqe
+                        && op.kind == super::WorkerSqeKind::FrontierWrite
+                    {
+                        saw_frontier = true;
+                        assert_eq!(
+                            self.frontier_stage_batch, None,
+                            "expected FrontierWrite to be staged exactly once"
+                        );
+                        self.frontier_stage_batch = Some((op.kind, data_count));
+                    }
+                }
+                if saw_frontier {
+                    self.frontier_staged = true;
+                } else if self.frontier_staged && data_count > 0 {
+                    self.data_batches_after_frontier += 1;
+                }
+            }
+
+            fn poll_durability(
+                &mut self,
+                _now: std::time::Instant,
+            ) -> Result<super::DurabilityNextOp<DirectBuf>> {
+                Ok(super::DurabilityNextOp::None)
+            }
+
+            fn on_durability_terminal(
+                &mut self,
+                terminal: super::DurabilityTerminal<DirectBuf>,
+            ) -> Result<super::DurabilityNextOp<DirectBuf>> {
+                match terminal {
+                    super::DurabilityTerminal::Completed(completed) => match completed.kind {
+                        super::DurabilitySqeKind::FrontierWrite => {
+                            assert_eq!(completed.result, DIRECT_IO_ALIGNMENT as i32);
+                            self.frontier_completed = true;
+                            Ok(super::DurabilityNextOp::EnqueueFsync {
+                                token: completed.token + 1,
+                            })
+                        }
+                        super::DurabilitySqeKind::Fsync => {
+                            assert_eq!(completed.result, 0);
+                            self.fsync_completed = true;
+                            Ok(super::DurabilityNextOp::None)
+                        }
+                    },
+                    super::DurabilityTerminal::Cancelled { .. } => {
+                        panic!("unexpected durability cancellation")
+                    }
+                }
+            }
+
+            fn on_durability_enqueue_failed(
+                &mut self,
+                _kind: super::DurabilitySqeKind,
+                _token: u64,
+            ) {
+                panic!("unexpected enqueue failure");
+            }
+
+            fn durability_is_idle(&self) -> bool {
+                self.fsync_completed
+            }
+        }
+
+        let base =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-opt/drain-cap-unit-tests");
+        std::fs::create_dir_all(&base).context("create drain cap test base directory")?;
+        let directory = tempfile::tempdir_in(base).context("create drain cap test tempdir")?;
+        let path = directory.path().join("drain-cap.wal");
+        File::create(&path)?
+            .set_len(128 * 1024)
+            .context("pre-size WAL file")?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+            .context("open O_DIRECT WAL file")?;
+
+        let mut ring = match io_uring::IoUring::new(32) {
+            Ok(ring) => ring,
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                if io_uring_unavailable(&error) {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+        };
+        ring.submitter()
+            .register_files(&[file.as_raw_fd()])
+            .context("register WAL fd")?;
+        let mut core = WorkerCore::<DirectBuf>::with_limits(false, 64);
+        core.set_max_active_durability_ops(2);
+        let mut frontier_buf = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        frontier_buf.as_mut_slice().fill(0xA5);
+        frontier_buf.set_len(DIRECT_IO_ALIGNMENT);
+        core.enqueue_durability_frontier_write(1, 0, frontier_buf)
+            .map_err(|e| anyhow!("enqueue Ready FrontierWrite: {e:?}"))?;
+
+        let buffer_pool = ArrayQueue::new(queued_groups.max(1));
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (comp_tx, comp_rx) = crossbeam_channel::unbounded();
+        let completions = WorkerCompletionSender::Relay(comp_tx);
+        let slots = Arc::new(GroupSlots::with_limit(64));
+        let wake = WorkerWake::new()?;
+        let sync_progress = WalSyncProgress::default();
+        let mut group_permits = std::collections::HashMap::new();
+        let mut ring_staged = VecDeque::new();
+
+        for idx in 0..queued_groups {
+            let mut data_buf = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+            data_buf.as_mut_slice().fill((idx as u8).wrapping_add(1));
+            data_buf.set_len(DIRECT_IO_ALIGNMENT);
+            let file_offset = ((idx + 1) * DIRECT_IO_ALIGNMENT) as u64;
+            let mut writes = WriteGroupBuffers::with_capacity(1);
+            writes.push(WriteBuffer::new(data_buf, file_offset, DIRECT_IO_ALIGNMENT));
+            let ticket = idx as u64;
+            let group = WriteGroup::new(ticket..ticket + 1, writes)
+                .map_err(|e| anyhow!("build test WriteGroup: {e:?}"))?;
+            slots.active_groups.fetch_add(1, Ordering::AcqRel);
+            let permit = GroupPermit {
+                slots: Arc::clone(&slots),
+            };
+            cmd_tx
+                .send(WorkerCommand::Group {
+                    id: GroupId(idx as u64),
+                    group,
+                    permit,
+                })
+                .map_err(|_| anyhow!("send data group"))?;
+        }
+        let (shutdown_tx, shutdown_rx) = bounded(1);
+        cmd_tx
+            .send(WorkerCommand::Shutdown(shutdown_tx))
+            .map_err(|_| anyhow!("send shutdown"))?;
+
+        let mut shutdown_reply = None;
+        let mut stopping = false;
+        let mut handler = DrainCapHandler {
+            cap,
+            frontier_staged: false,
+            frontier_completed: false,
+            fsync_completed: false,
+            frontier_stage_batch: None,
+            total_data_sqes_staged: 0,
+            data_batches_after_frontier: 0,
+        };
+
+        super::run_worker_loop(
+            &mut ring,
+            &buffer_pool,
+            &cmd_rx,
+            &completions,
+            &slots,
+            &wake,
+            &sync_progress,
+            None,
+            &mut core,
+            &mut group_permits,
+            &mut ring_staged,
+            &mut shutdown_reply,
+            &mut stopping,
+            Some(&mut handler),
+        )?;
+
+        assert!(handler.frontier_completed);
+        assert!(handler.fsync_completed);
+        assert!(shutdown_rx.try_recv()?.is_ok());
+        let completed_groups: Vec<_> = comp_rx.try_iter().collect();
+        assert_eq!(completed_groups.len(), queued_groups);
+        for item in completed_groups {
+            assert!(
+                item.error.is_none(),
+                "unexpected group error: {:?}",
+                item.error
+            );
+        }
+        assert!(core.is_idle());
+        Ok(Some(DrainCapObservation {
+            frontier_stage_batch: handler.frontier_stage_batch,
+            total_data_sqes_staged: handler.total_data_sqes_staged,
+            data_batches_after_frontier: handler.data_batches_after_frontier,
+        }))
+    }
+
+    #[test]
+    fn durability_ready_data_drain_cap_none_drains_all_queued_data_with_frontier() -> Result<()> {
+        let Some(obs) = run_drain_cap_case(None, 10)? else {
+            return Ok(());
+        };
+        assert_eq!(
+            obs.frontier_stage_batch,
+            Some((super::WorkerSqeKind::FrontierWrite, 10))
+        );
+        assert_eq!(obs.total_data_sqes_staged, 10);
+        assert_eq!(obs.data_batches_after_frontier, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn durability_ready_data_drain_cap_zero_submits_durability_before_draining_queued_data()
+    -> Result<()> {
+        let Some(obs) = run_drain_cap_case(Some(0), 10)? else {
+            return Ok(());
+        };
+        assert_eq!(
+            obs.frontier_stage_batch,
+            Some((super::WorkerSqeKind::FrontierWrite, 0))
+        );
+        assert_eq!(obs.total_data_sqes_staged, 10);
+        assert!(
+            obs.data_batches_after_frontier >= 1,
+            "expected queued DATA groups to drain once FrontierWrite was Submitted"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn durability_ready_data_drain_cap_eight_limits_drained_data_groups_when_durability_ready()
+    -> Result<()> {
+        let Some(obs) = run_drain_cap_case(Some(8), 10)? else {
+            return Ok(());
+        };
+        assert_eq!(
+            obs.frontier_stage_batch,
+            Some((super::WorkerSqeKind::FrontierWrite, 8))
+        );
+        assert_eq!(obs.total_data_sqes_staged, 10);
+        assert!(
+            obs.data_batches_after_frontier >= 1,
+            "expected remaining 2 DATA groups to drain after FrontierWrite was Submitted"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn durability_ready_data_drain_cap_preserves_preexisting_ring_staged_order() -> Result<()> {
+        struct PreStagedHandler {
+            seen_batches: Vec<(usize, usize)>,
+            frontier_completed: bool,
+            fsync_completed: bool,
+        }
+
+        impl super::DurabilityCqeHandler<DirectBuf> for PreStagedHandler {
+            fn durability_ready_data_drain_cap(&self) -> Option<usize> {
+                Some(0)
+            }
+
+            fn on_test_sqes_staged(&mut self, staged: &[super::StagedSqe]) {
+                let dur = staged
+                    .iter()
+                    .filter(|s| matches!(s, super::StagedSqe::Durability(_)))
+                    .count();
+                let data = staged
+                    .iter()
+                    .filter(|s| matches!(s, super::StagedSqe::Data(_)))
+                    .count();
+                if dur > 0 || data > 0 {
+                    self.seen_batches.push((dur, data));
+                }
+            }
+
+            fn poll_durability(
+                &mut self,
+                _now: std::time::Instant,
+            ) -> Result<super::DurabilityNextOp<DirectBuf>> {
+                Ok(super::DurabilityNextOp::None)
+            }
+
+            fn on_durability_terminal(
+                &mut self,
+                terminal: super::DurabilityTerminal<DirectBuf>,
+            ) -> Result<super::DurabilityNextOp<DirectBuf>> {
+                match terminal {
+                    super::DurabilityTerminal::Completed(completed) => match completed.kind {
+                        super::DurabilitySqeKind::FrontierWrite => {
+                            assert_eq!(completed.result, DIRECT_IO_ALIGNMENT as i32);
+                            self.frontier_completed = true;
+                            Ok(super::DurabilityNextOp::EnqueueFsync {
+                                token: completed.token + 1,
+                            })
+                        }
+                        super::DurabilitySqeKind::Fsync => {
+                            assert_eq!(completed.result, 0);
+                            self.fsync_completed = true;
+                            Ok(super::DurabilityNextOp::None)
+                        }
+                    },
+                    super::DurabilityTerminal::Cancelled { .. } => {
+                        panic!("unexpected durability cancellation")
+                    }
+                }
+            }
+
+            fn on_durability_enqueue_failed(
+                &mut self,
+                _kind: super::DurabilitySqeKind,
+                _token: u64,
+            ) {
+                panic!("unexpected enqueue failure");
+            }
+
+            fn durability_is_idle(&self) -> bool {
+                self.fsync_completed
+            }
+        }
+
+        let base =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-opt/drain-cap-unit-tests");
+        std::fs::create_dir_all(&base).context("create drain cap test base directory")?;
+        let directory = tempfile::tempdir_in(base).context("create drain cap test tempdir")?;
+        let path = directory.path().join("drain-cap-prestaged.wal");
+        File::create(&path)?
+            .set_len(64 * 1024)
+            .context("pre-size WAL file")?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+            .context("open O_DIRECT WAL file")?;
+
+        let mut ring = match io_uring::IoUring::new(32) {
+            Ok(ring) => ring,
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                if io_uring_unavailable(&error) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        ring.submitter()
+            .register_files(&[file.as_raw_fd()])
+            .context("register WAL fd")?;
+
+        let mut core = WorkerCore::<DirectBuf>::with_limits(false, 16);
+        core.set_max_active_durability_ops(2);
+
+        // Pre-stage one DATA SQE into `core` and the io_uring SQ so `ring_staged` is non-empty
+        // before the Ready `FrontierWrite` arrives.
+        let mut pre_buf = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        pre_buf.as_mut_slice().fill(0x11);
+        pre_buf.set_len(DIRECT_IO_ALIGNMENT);
+        let mut pre_writes = WriteGroupBuffers::with_capacity(1);
+        pre_writes.push(WriteBuffer::new(
+            pre_buf,
+            DIRECT_IO_ALIGNMENT as u64,
+            DIRECT_IO_ALIGNMENT,
+        ));
+        let pre_group = WriteGroup::new(0..1, pre_writes)
+            .map_err(|e| anyhow!("build pre-staged WriteGroup: {e:?}"))?;
+        let pre_id = core
+            .enqueue(pre_group)
+            .map_err(|e| anyhow!("enqueue pre-staged group: {e:?}"))?;
+        assert_eq!(pre_id, GroupId(0));
+        let mut pre_staged = Vec::new();
+        core.stage_sqes_into(1, &mut pre_staged)
+            .map_err(|e| anyhow!("stage pre-existing DATA SQE: {e:?}"))?;
+        assert_eq!(pre_staged.len(), 1);
+        let (pre_tag, pre_sqe) = super::build_staged_sqe(
+            pre_staged.pop().expect("one pre-staged SQE"),
+            None,
+            super::WalSqeDurabilityMode::BufferedFsync,
+        )?;
+        // SAFETY: `core` owns `pre_buf` until its CQE is consumed, and `ring` is local to
+        // this test thread with no SQPOLL mode.
+        unsafe {
+            ring.submission()
+                .push(&pre_sqe)
+                .map_err(|_| anyhow!("push pre-staged SQE"))?;
+        }
+        let mut ring_staged = VecDeque::new();
+        ring_staged.push_back(pre_tag);
+
+        let mut frontier_buf = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        frontier_buf.as_mut_slice().fill(0xA5);
+        frontier_buf.set_len(DIRECT_IO_ALIGNMENT);
+        core.enqueue_durability_frontier_write(1, 0, frontier_buf)
+            .map_err(|e| anyhow!("enqueue Ready FrontierWrite: {e:?}"))?;
+
+        let buffer_pool = ArrayQueue::new(4);
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (comp_tx, comp_rx) = crossbeam_channel::unbounded();
+        let completions = WorkerCompletionSender::Relay(comp_tx);
+        let slots = Arc::new(GroupSlots::with_limit(16));
+        let wake = WorkerWake::new()?;
+        let sync_progress = WalSyncProgress::default();
+        let mut group_permits = std::collections::HashMap::new();
+        slots.active_groups.fetch_add(1, Ordering::AcqRel);
+        group_permits.insert(
+            pre_id,
+            GroupPermit {
+                slots: Arc::clone(&slots),
+            },
+        );
+
+        let mut late_buf = DirectBuf::new(DIRECT_IO_ALIGNMENT);
+        late_buf.as_mut_slice().fill(0x22);
+        late_buf.set_len(DIRECT_IO_ALIGNMENT);
+        let mut late_writes = WriteGroupBuffers::with_capacity(1);
+        late_writes.push(WriteBuffer::new(
+            late_buf,
+            (2 * DIRECT_IO_ALIGNMENT) as u64,
+            DIRECT_IO_ALIGNMENT,
+        ));
+        let late_group = WriteGroup::new(1..2, late_writes)
+            .map_err(|e| anyhow!("build late WriteGroup: {e:?}"))?;
+        slots.active_groups.fetch_add(1, Ordering::AcqRel);
+        cmd_tx
+            .send(WorkerCommand::Group {
+                id: GroupId(1),
+                group: late_group,
+                permit: GroupPermit {
+                    slots: Arc::clone(&slots),
+                },
+            })
+            .map_err(|_| anyhow!("send late group"))?;
+        let (shutdown_tx, shutdown_rx) = bounded(1);
+        cmd_tx
+            .send(WorkerCommand::Shutdown(shutdown_tx))
+            .map_err(|_| anyhow!("send shutdown"))?;
+
+        let mut shutdown_reply = None;
+        let mut stopping = false;
+        let mut handler = PreStagedHandler {
+            seen_batches: Vec::new(),
+            frontier_completed: false,
+            fsync_completed: false,
+        };
+
+        super::run_worker_loop(
+            &mut ring,
+            &buffer_pool,
+            &cmd_rx,
+            &completions,
+            &slots,
+            &wake,
+            &sync_progress,
+            None,
+            &mut core,
+            &mut group_permits,
+            &mut ring_staged,
+            &mut shutdown_reply,
+            &mut stopping,
+            Some(&mut handler),
+        )?;
+
+        assert!(handler.frontier_completed);
+        assert!(handler.fsync_completed);
+        assert!(shutdown_rx.try_recv()?.is_ok());
+        assert_eq!(comp_rx.try_iter().count(), 2);
+        // The pre-staged DATA SQE was flushed before the Ready FrontierWrite was staged,
+        // and the Ready FrontierWrite was staged with 0 newly drained DATA groups.
+        assert_eq!(handler.seen_batches.first().copied(), Some((1, 0)));
         assert!(core.is_idle());
         Ok(())
     }

@@ -1618,6 +1618,36 @@ fn worker_max_inflight_fsyncs_from_value(value: Option<&std::ffi::OsStr>) -> Res
 const WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV: &str = "TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS";
 const LEGACY_WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV: &str = "TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS";
 const DEFAULT_WAL_V8_DATA_WRITEV_MAX_IOVECS: usize = 8;
+const WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP_ENV: &str =
+    "TOYKV_WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP";
+const MAX_WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP: usize = 512;
+
+fn durability_ready_data_drain_cap_from_value(
+    value: Option<&std::ffi::OsStr>,
+) -> Result<Option<usize>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let text = raw.to_str().ok_or_else(|| {
+        anyhow::anyhow!("{WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP_ENV} must be valid UTF-8")
+    })?;
+    let parsed = text.parse::<usize>().map_err(|err| {
+        anyhow::anyhow!(
+            "invalid {WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP_ENV}={text:?}; expected integer in 0..={MAX_WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP}: {err}"
+        )
+    })?;
+    anyhow::ensure!(
+        parsed <= MAX_WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP,
+        "invalid {WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP_ENV}={parsed}; expected integer in 0..={MAX_WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP}"
+    );
+    Ok(Some(parsed))
+}
+
+fn durability_ready_data_drain_cap_from_environment() -> Result<Option<usize>> {
+    durability_ready_data_drain_cap_from_value(
+        std::env::var_os(WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP_ENV).as_deref(),
+    )
+}
 
 fn data_writev_max_iovecs_from_values(
     value: Option<&std::ffi::OsStr>,
@@ -2011,6 +2041,7 @@ pub(crate) struct WalV8RequestedConfig {
     #[cfg(feature = "bench")]
     data_submit_ready_order: bool,
     data_writev_max_iovecs: Option<usize>,
+    durability_ready_data_drain_cap: Option<usize>,
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
     worker_coalesce_mode: WalV8WorkerCoalesceMode,
@@ -2086,6 +2117,7 @@ impl WalV8RequestedConfig {
             #[cfg(feature = "bench")]
             data_submit_ready_order: false,
             data_writev_max_iovecs: None,
+            durability_ready_data_drain_cap: None,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: false,
             worker_coalesce_mode: WalV8WorkerCoalesceMode::Dynamic,
@@ -2274,6 +2306,7 @@ impl WalV8RequestedConfig {
         #[cfg(feature = "bench")]
         let data_submit_ready_order = benchmark_submits_any_ready_ticket()?;
         let data_writev_max_iovecs = data_writev_max_iovecs_from_environment()?;
+        let durability_ready_data_drain_cap = durability_ready_data_drain_cap_from_environment()?;
         #[cfg(feature = "bench")]
         let point_direct_frame_enabled = point_direct_frame_from_environment()?;
         let (
@@ -2325,6 +2358,7 @@ impl WalV8RequestedConfig {
             #[cfg(feature = "bench")]
             data_submit_ready_order,
             data_writev_max_iovecs,
+            durability_ready_data_drain_cap,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled,
             worker_coalesce_mode,
@@ -2529,6 +2563,7 @@ pub(crate) struct WalV8EffectiveConfig {
     #[cfg(feature = "bench")]
     data_submit_ready_order: bool,
     data_writev_max_iovecs: usize,
+    durability_ready_data_drain_cap: Option<usize>,
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
     worker_coalesce_mode: WalV8WorkerCoalesceMode,
@@ -2766,6 +2801,11 @@ impl WalV8EffectiveConfig {
                     1
                 }
             }),
+            durability_ready_data_drain_cap: if requested.worker_durability_enabled {
+                requested.durability_ready_data_drain_cap
+            } else {
+                None
+            },
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: requested.point_direct_frame_enabled,
             worker_coalesce_mode: requested.worker_coalesce_mode,
@@ -13185,6 +13225,9 @@ struct WorkerDurabilityCounters {
     durability_completion_count: AtomicU64,
     data_writev_sqe_count: AtomicU64,
     data_writev_buffers_coalesced: AtomicU64,
+    durability_ready_drain_cap_hits: AtomicU64,
+    durability_ready_data_groups_drained: AtomicU64,
+    durability_ready_data_groups_deferred: AtomicU64,
 }
 
 struct WalV8WorkerDurabilityHandler {
@@ -13238,6 +13281,7 @@ struct WalV8WorkerDurabilityHandler {
     shadow_local: Option<super::worker_durability::WorkerLocalDurabilityState>,
     dsync_mode: bool,
     data_writev_max_iovecs: usize,
+    durability_ready_data_drain_cap: Option<usize>,
     #[cfg(feature = "bench")]
     durability_counters: Arc<WorkerDurabilityCounters>,
 }
@@ -13311,6 +13355,7 @@ impl WalV8WorkerDurabilityHandler {
             shadow_local,
             dsync_mode: false,
             data_writev_max_iovecs: 1,
+            durability_ready_data_drain_cap: None,
             #[cfg(feature = "bench")]
             durability_counters: Arc::new(WorkerDurabilityCounters::default()),
         }
@@ -14200,6 +14245,30 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
 
     fn data_writev_max_iovecs(&self) -> usize {
         self.data_writev_max_iovecs
+    }
+
+    fn durability_ready_data_drain_cap(&self) -> Option<usize> {
+        self.durability_ready_data_drain_cap
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_durability_ready_data_drain(
+        &mut self,
+        drained_groups: usize,
+        cap_hit: bool,
+        deferred_commands: usize,
+    ) {
+        self.durability_counters
+            .durability_ready_data_groups_drained
+            .fetch_add(drained_groups as u64, Ordering::Relaxed);
+        if cap_hit {
+            self.durability_counters
+                .durability_ready_drain_cap_hits
+                .fetch_add(1, Ordering::Relaxed);
+            self.durability_counters
+                .durability_ready_data_groups_deferred
+                .fetch_add(deferred_commands as u64, Ordering::Relaxed);
+        }
     }
 
     #[cfg(test)]
@@ -15617,6 +15686,9 @@ impl WalV8LeaderWriter {
             worker_data_writev_max_iovecs: 1,
             worker_data_writev_sqe_count: 0,
             worker_data_writev_buffers_coalesced: 0,
+            worker_durability_ready_drain_cap_hits: 0,
+            worker_durability_ready_data_groups_drained: 0,
+            worker_durability_ready_data_groups_deferred: 0,
             worker_critical_path_enabled: false,
             worker_critical_path_snapshot: None,
             dedicated_durability_diagnostics_enabled: false,
@@ -15934,6 +16006,11 @@ impl WalV8LeaderWriter {
                     "{WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV}={requested_iovecs} requires worker durability"
                 );
             }
+            if let Some(drain_cap) = requested.durability_ready_data_drain_cap {
+                anyhow::bail!(
+                    "{WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP_ENV}={drain_cap} requires worker durability"
+                );
+            }
             #[cfg(feature = "bench")]
             {
                 ensure!(
@@ -16179,6 +16256,8 @@ impl WalV8LeaderWriter {
                 let worker_dsync_mode =
                     requested.worker_fsync_mode == WalV8WorkerFsyncMode::RwfDsync;
                 let worker_data_writev_max_iovecs = effective_config.data_writev_max_iovecs;
+                let worker_durability_ready_data_drain_cap =
+                    effective_config.durability_ready_data_drain_cap;
                 #[cfg(feature = "bench")]
                 let sync_fdatasync_file =
                     if requested.worker_fsync_mode == WalV8WorkerFsyncMode::SyncFdatasync {
@@ -16259,6 +16338,8 @@ impl WalV8LeaderWriter {
                         let mut handler = Box::new(handler);
                         handler.set_worker_durability_state_mode(worker_durability_state_mode);
                         handler.data_writev_max_iovecs = worker_data_writev_max_iovecs.max(1);
+                        handler.durability_ready_data_drain_cap =
+                            worker_durability_ready_data_drain_cap;
                         handler
                     },
                 ))
@@ -17131,6 +17212,18 @@ impl WalV8ParallelWriter {
         diagnostics.worker_data_writev_buffers_coalesced = self
             .worker_durability_counters
             .data_writev_buffers_coalesced
+            .load(Ordering::Relaxed);
+        diagnostics.worker_durability_ready_drain_cap_hits = self
+            .worker_durability_counters
+            .durability_ready_drain_cap_hits
+            .load(Ordering::Relaxed);
+        diagnostics.worker_durability_ready_data_groups_drained = self
+            .worker_durability_counters
+            .durability_ready_data_groups_drained
+            .load(Ordering::Relaxed);
+        diagnostics.worker_durability_ready_data_groups_deferred = self
+            .worker_durability_counters
+            .durability_ready_data_groups_deferred
             .load(Ordering::Relaxed);
         diagnostics.worker_critical_path_enabled =
             self.effective_config.worker_critical_path_enabled;
@@ -44407,6 +44500,39 @@ mod tests {
             super::data_writev_max_iovecs_from_values(Some(OsStr::new("8")), Some(OsStr::new("1")))
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn durability_ready_data_drain_cap_parser_validates_bounds() -> Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(
+            super::durability_ready_data_drain_cap_from_value(None)?,
+            None
+        );
+        assert_eq!(
+            super::durability_ready_data_drain_cap_from_value(Some(OsStr::new("0")))?,
+            Some(0)
+        );
+        assert_eq!(
+            super::durability_ready_data_drain_cap_from_value(Some(OsStr::new("8")))?,
+            Some(8)
+        );
+        assert_eq!(
+            super::durability_ready_data_drain_cap_from_value(Some(OsStr::new("512")))?,
+            Some(512)
+        );
+        assert!(
+            super::durability_ready_data_drain_cap_from_value(Some(OsStr::new("513"))).is_err()
+        );
+        assert!(super::durability_ready_data_drain_cap_from_value(Some(OsStr::new("-1"))).is_err());
+        assert!(
+            super::durability_ready_data_drain_cap_from_value(Some(OsStr::new("bad"))).is_err()
+        );
+        let non_utf8 = OsStr::from_bytes(&[0xff, 0xfe]);
+        assert!(super::durability_ready_data_drain_cap_from_value(Some(non_utf8)).is_err());
         Ok(())
     }
 
