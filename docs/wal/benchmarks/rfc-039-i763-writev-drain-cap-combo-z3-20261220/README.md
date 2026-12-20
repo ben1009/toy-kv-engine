@@ -70,14 +70,17 @@ Note: `deferred` accumulates `commands.len()` queue-depth snapshots observed whe
 
 ## Key Takeaways
 
+- **Partial additivity at C512**: Enabling `cap=0` on top of `writev=16` added **+0.40%** (`249,667.8 → 250,665.1` TPS) at C512; the two optimizations are not fully additive at high concurrency.
 - **Stackable concurrent point gains**: Arm D (`writev=16, cap=0`) beat Arm A **4/4** at C128 (**+6.23%**), C256 (**+8.52%**), and C512 (**+5.59%**, **250,665 TPS**), **3/3** on `batch64` (**+1.12%**), **3/3** on `mixed` (**+0.75%**), and **3/3** on `rotation_c256` (**+6.19%**), cutting `DATA SQEs` by **−34.3%** (`23,258 → 15,272`) and `fsync_enqueue_to_submit` by **−95.5%** (`44.36 → 2.00 µs`).
 - **`T5 → T6` overlap hypothesis**: Under `cap=0`, `T5 → T6` rose (`108.72 → 148.87 µs` in Arm C and `132.19 µs` in Arm D). Shifting pre-submit work into the `Fsync` window is consistent with the data, though the trace cannot separate kernel/device contention from worker CQE processing delay.
-- **Arm C (`writev=8, cap=0`) is zero-regression across all tested cells** (including `c1_point` `+2.88%`). Keep defaults unchanged until the `c1_point` variance under `writev=16` is isolated.
+- **Physical write volume unchanged**: At C512, whole-process device writes per put remained essentially unchanged (`8.29 → 8.32 KiB/put`, measured from subprocess `/proc/diskstats` rather than pure WAL write amplification). These optimizations reduce SQE and scheduling overhead rather than physical bytes written, motivating WAL Record Page Packing next.
+- **Arm C (`writev=8, cap=0`) and tail-latency caveats**: Arm C improved **mean throughput** across all tested cells (including `c1_point` `+2.88%`), but this does not imply zero tail-latency regression — C256 Arm C P99.9 rose ~9.2% (`2,676.6 → 2,922.9 µs`), and `rotation_c256` Arm D P99.9 rose ~49.7% (`2,774.8 → 4,153.5 µs`, driven by a `6.51 ms` rep2 outlier). Keep defaults unchanged until the `c1_point` variance under `writev=16` and rotation tail latencies are investigated.
 
 ## Reproduction and Artifacts
 
 - Source commit: `4ee0d7bdf80d5b428a3874c8e763e2dcc2314b11`, recorded in [builds.json](builds.json) and [host-metadata.json](host-metadata.json).
 - Runner: [scripts/run_combo_z3.py](scripts/run_combo_z3.py) (pinned to `4ee0d7bdf80d5b428a3874c8e763e2dcc2314b11`; requires a fresh `RESULTS_DIR`; computes `nvme_process_mib_per_s` over full subprocess `wall_s`; `--recompute` honors `remote-exit.json` and validates per-run `run_id`, `sha`, `arm`, `exit_code == 0`, and `ops == entry["num"]`).
+- Binary provenance note: Archived [builds.json](builds.json) records `formal_build_s: 0.0` and `diag_build_s: 0.0` because the two binaries were compiled earlier in the same freshly provisioned disposable VM session at `4ee0d7bdf80d5b428a3874c8e763e2dcc2314b11` (during the aborted v1/v2 attempts before `combo-z3-v3`) and reused without a SHA-keyed cache or binary checksum. [scripts/run_combo_z3.py](scripts/run_combo_z3.py) was hardened post-run to key cached binaries by `<sha>-<feature>` and verify/record `formal_bin_sha256`, `diag_bin_sha256`, and per-run `binary_sha256`.
 - Data & exit record: [plan.json](plan.json), [runs.csv](runs.csv), [summary.json](summary.json), [remote-exit.json](remote-exit.json).
 - Raw archive SHA-256: `87da2e95b41103f9b388b8951c1f42b8efa9f77c414d494d486ccebfba44edd0` (verified `OK`).
 - Integrity verification: `summary.json` `complete: true` (`88/88`), `remote-exit.json` `failed: false` (`runs_started: 88`), all 88 run IDs verified with `result.json` + matching `run-metadata.json`.

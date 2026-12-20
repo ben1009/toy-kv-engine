@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import platform
@@ -326,6 +327,32 @@ def summarize_metrics(entry: dict, payload: dict, delta: dict[str, int], wall_s:
     return row
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_binary(label: str, sha: str, feature_args: list[str], target_dir: Path, cargo_env: dict[str, str]) -> tuple[Path, str, float]:
+    bin_path = BIN_DIR / f"write-perf-{sha}-{label}"
+    sidecar = Path(f"{bin_path}.sha256")
+    if bin_path.is_file() and sidecar.is_file():
+        expected = sidecar.read_text().strip().split()[0]
+        actual = sha256_file(bin_path)
+        if actual == expected:
+            return bin_path, actual, 0.0
+    print(f"Building write-perf-{label} at {sha[:8]}...", flush=True)
+    t0 = time.time()
+    run_cmd(["cargo", "build", "--locked", "--release", *feature_args, "--bin", "write-perf"], cwd=REPO_DIR, env=cargo_env)
+    shutil.copy2(target_dir / "release" / "write-perf", bin_path)
+    build_s = round(time.time() - t0, 2)
+    digest = sha256_file(bin_path)
+    sidecar.write_text(f"{digest}  {bin_path.name}\n")
+    return bin_path, digest, build_s
+
+
 def write_outputs(out_dir: Path, plan: list[dict], rows: list[dict], sha: str, failed: bool) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     if rows:
@@ -436,26 +463,25 @@ def main() -> None:
     target_dir = WORK_DIR / "target"
     cargo_env["CARGO_TARGET_DIR"] = str(target_dir)
 
-    formal_bin = BIN_DIR / "write-perf-formal"
-    diag_bin = BIN_DIR / "write-perf-diag"
-    if formal_bin.is_file() and diag_bin.is_file():
-        formal_build_s = 0.0
-        diag_build_s = 0.0
-    else:
-        print("Building write-perf-formal...", flush=True)
-        t0 = time.time()
-        run_cmd(["cargo", "build", "--locked", "--release", "--no-default-features", "--bin", "write-perf"], cwd=REPO_DIR, env=cargo_env)
-        shutil.copy2(target_dir / "release" / "write-perf", formal_bin)
-        formal_build_s = round(time.time() - t0, 2)
-
-        print("Building write-perf-diag...", flush=True)
-        t1 = time.time()
-        run_cmd(["cargo", "build", "--locked", "--release", "--features", "bench", "--bin", "write-perf"], cwd=REPO_DIR, env=cargo_env)
-        shutil.copy2(target_dir / "release" / "write-perf", diag_bin)
-        diag_build_s = round(time.time() - t1, 2)
+    formal_bin, formal_sha256, formal_build_s = ensure_binary(
+        "formal", sha, ["--no-default-features"], target_dir, cargo_env
+    )
+    diag_bin, diag_sha256, diag_build_s = ensure_binary(
+        "diag", sha, ["--features", "bench"], target_dir, cargo_env
+    )
 
     (RESULTS_DIR / "builds.json").write_text(
-        json.dumps({"sha": sha, "formal_build_s": formal_build_s, "diag_build_s": diag_build_s}, indent=2) + "\n"
+        json.dumps(
+            {
+                "sha": sha,
+                "formal_build_s": formal_build_s,
+                "diag_build_s": diag_build_s,
+                "formal_bin_sha256": formal_sha256,
+                "diag_bin_sha256": diag_sha256,
+            },
+            indent=2,
+        )
+        + "\n"
     )
 
     plan = build_plan()
@@ -539,6 +565,7 @@ def main() -> None:
                 "expected_ops": entry["num"],
                 "rep": entry["rep"],
                 "sha": sha,
+                "binary_sha256": diag_sha256 if is_diag else formal_sha256,
                 "exit_code": proc.returncode,
                 "started_at_utc": started_at,
                 "wall_s": wall_s,
@@ -594,6 +621,12 @@ def recompute(results_dir: Path, out_dir: Path) -> None:
         ops = payload.get("result", {}).get("ops")
         if ops != entry["num"]:
             raise RuntimeError(f"unexpected ops in {run_dir}: {ops} != {entry['num']}")
+        expected_bin_key = "diag_bin_sha256" if entry.get("diagnostic") else "formal_bin_sha256"
+        if expected_bin_key in builds or "binary_sha256" in meta:
+            if meta.get("binary_sha256") != builds.get(expected_bin_key):
+                raise RuntimeError(
+                    f"binary_sha256 mismatch in {run_dir}: {meta.get('binary_sha256')} != {builds.get(expected_bin_key)}"
+                )
         rows.append(summarize_metrics(entry, payload, meta["disk_delta"], float(meta["wall_s"])))
     write_outputs(out_dir, plan, rows, builds["sha"], failed=failed)
     print(f"Recomputed {len(rows)}/{len(plan)} runs (failed={failed}) into {out_dir}")
