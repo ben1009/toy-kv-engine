@@ -1,0 +1,268 @@
+{
+  "result": {
+    "ops": 49152,
+    "measure_elapsed_ms": 238.043405,
+    "wal_pipeline": {
+      "sync_count": 674,
+      "frontier_writes": 674,
+      "commit_buffers": 49152,
+      "native_async_credit_wait_ns": 12426356,
+      "native_preparation_wait_ns": 11684433,
+      "native_async_credit_wait_count": 49152,
+      "native_preparation_wait_count": 49152,
+      "v8_credit_grants": 0,
+      "fdatasync_ns": 105620515,
+      "frontier_write_ns": 62599084,
+      "wal_io_end": {
+        "worker_data_buffers_completed": 49152
+      },
+      "durability_cycle_trace": {
+        "cycle_count": 674,
+        "dropped_cycles": 0,
+        "invalid_cycle_order_count": 0,
+        "t1_to_t2_attribution_overflow_count": 0,
+        "missing_t0_cycle_count": 0,
+        "missing_head_ticket_inputs_ready_cycle_count": 0,
+        "missing_t1_observed_ready_cycle_count": 0,
+        "total_observed_client_waits": 49152,
+        "client_sample_every": 1,
+        "slow_wait_threshold_ns": 500000,
+        "slow_client_wait_count": 48267,
+        "client_resume_count": 49152,
+        "dropped_client_resumes": 0,
+        "matched_client_resumes": 49152,
+        "valid_trace_matched_client_resumes": 49152,
+        "matched_invalid_cycle_client_resumes": 0,
+        "unmatched_client_resumes": 0,
+        "invalid_client_resume_order_count": 0,
+        "match_ratio": 1.0,
+        "valid_trace_match_ratio": 1.0,
+        "t0_first_to_t1_observed": {
+          "count": 674,
+          "mean_ns": 288163.0756676558
+        },
+        "t0_last_to_t1_observed": {
+          "count": 569,
+          "mean_ns": 61893.764499121266
+        },
+        "head_ticket_inputs_ready_to_observed_ready": {
+          "count": 674,
+          "mean_ns": 288117.2729970326
+        },
+        "t1_observed_to_t2": {
+          "count": 674,
+          "mean_ns": 12360.772997032642
+        },
+        "wait_prev_cycle_from_head_ticket_inputs_ready": {
+          "count": 674,
+          "mean_ns": 240635.09198813056
+        },
+        "wait_prev_cycle_observed": {
+          "count": 674,
+          "mean_ns": 4458.961424332344
+        },
+        "prev_cycle_overlap_from_t0": {
+          "count": 674,
+          "mean_ns": 240680.8946587537
+        },
+        "wait_coalesce": {
+          "count": 674,
+          "mean_ns": 2677.5712166172107
+        },
+        "wait_coordinator_retry": {
+          "count": 674,
+          "mean_ns": 330.59792284866467
+        },
+        "extent_prepare": {
+          "count": 674,
+          "mean_ns": 773.7804154302671
+        },
+        "wait_t1_to_t2_residual": {
+          "count": 674,
+          "mean_ns": 4893.642433234421
+        },
+        "t2_to_t3": {
+          "count": 674,
+          "mean_ns": 20696.645400593472
+        },
+        "t3_to_t4": {
+          "count": 674,
+          "mean_ns": 77481.63946587537
+        },
+        "t4_to_t5": {
+          "count": 674,
+          "mean_ns": 46795.97329376855
+        },
+        "t5_to_t6": {
+          "count": 674,
+          "mean_ns": 110356.06083086053
+        },
+        "t6_to_t7": {
+          "count": 674,
+          "mean_ns": 34789.26409495549
+        },
+        "t7_to_t8": {
+          "count": 49152,
+          "mean_ns": 319844.0569864909
+        },
+        "prev_t7_to_t3": {
+          "count": 673,
+          "mean_ns": 80925.86775631501
+        },
+        "fsync_cqe_backlog_samples": 674,
+        "ready_tickets_at_fsync_cqe_mean": 72.23887240356083,
+        "inflight_data_at_fsync_cqe_mean": 2.7626112759643915,
+        "empty_queue_on_fsync_cqe_pct": 0.44510385756676557,
+        "frontier_overlap": {
+          "count": 674,
+          "mean_ns": 0.0
+        },
+        "fsync_turn_wait": {
+          "count": 674,
+          "mean_ns": 0.0
+        },
+        "pre_sched_unattributed_wait": {
+          "count": 674,
+          "mean_ns": 0.0
+        },
+        "overlapped_cycle_count": 0,
+        "window_full_pct": 100.0,
+        "max_unretired_cycles": 1,
+        "max_inflight_fsyncs": 1,
+        "dual_fsync_cycle_ratio": 0.0,
+        "max_submitted_inflight_fsyncs": 1,
+        "dual_fsync_inflight_ns": 0,
+        "dual_fsync_cycle_count": 0,
+        "completed_wait_predecessor_ns": 0,
+        "fsync_completion_count": 674,
+        "fsync_completion_batch_count": 674,
+        "retired_cycle_count": 674
+      },
+      "worker_critical_path": {
+        "publish_attribution_overflow_count": 0,
+        "publish_total": {
+          "count": 674,
+          "total_ns": 42912940,
+          "p50_ns": 65535,
+          "p95_ns": 131071,
+          "p99_ns": 163839,
+          "max_ns": 269578
+        },
+        "publish_coordinator_wake": {
+          "count": 674,
+          "total_ns": 6503204,
+          "p50_ns": 10239,
+          "p95_ns": 24575,
+          "p99_ns": 32767,
+          "max_ns": 41381
+        },
+        "publish_coordinator_lock_wait": {
+          "count": 674,
+          "total_ns": 343355,
+          "p50_ns": 511,
+          "p95_ns": 895,
+          "p99_ns": 2047,
+          "max_ns": 4219
+        },
+        "fsync_submit_syscall": {
+          "count": 674,
+          "total_ns": 6067906,
+          "p50_ns": 8191,
+          "p95_ns": 20479,
+          "p99_ns": 28671,
+          "max_ns": 84138
+        },
+        "fsync_submit_return_to_cqe": {
+          "count": 674,
+          "total_ns": 68312079,
+          "p50_ns": 114687,
+          "p95_ns": 262143,
+          "p99_ns": 393215,
+          "max_ns": 778985
+        },
+        "worker_ppoll_wait": {
+          "count": 1079,
+          "total_ns": 7878880,
+          "p50_ns": 2559,
+          "p95_ns": 24575,
+          "p99_ns": 32767,
+          "max_ns": 101187
+        },
+        "frontier_enqueue_to_submit": {
+          "count": 674,
+          "total_ns": 10007794,
+          "p50_ns": 12287,
+          "p95_ns": 40959,
+          "p99_ns": 57343,
+          "max_ns": 83197
+        },
+        "fsync_enqueue_to_submit": {
+          "count": 674,
+          "total_ns": 31172967,
+          "p50_ns": 28671,
+          "p95_ns": 163839,
+          "p99_ns": 196607,
+          "max_ns": 305998
+        },
+        "data_cqe_during_fsync_count": 32056,
+        "data_cqe_during_active_durability_count": 41670,
+        "publish_to_durable": {
+          "count": 674,
+          "total_ns": 30275086,
+          "p50_ns": 49151,
+          "p95_ns": 98303,
+          "p99_ns": 114687,
+          "max_ns": 169653
+        },
+        "publish_retire_resources": {
+          "count": 674,
+          "total_ns": 19640841,
+          "p50_ns": 28671,
+          "p95_ns": 81919,
+          "p99_ns": 81919,
+          "max_ns": 124474
+        },
+        "publish_coordinator_state_update": {
+          "count": 674,
+          "total_ns": 2538071,
+          "p50_ns": 3583,
+          "p95_ns": 8191,
+          "p99_ns": 10239,
+          "max_ns": 18418
+        },
+        "publish_mark_durable": {
+          "count": 674,
+          "total_ns": 86804,
+          "p50_ns": 127,
+          "p95_ns": 191,
+          "p99_ns": 191,
+          "max_ns": 740
+        },
+        "publish_retire_guards": {
+          "count": 674,
+          "total_ns": 3484412,
+          "p50_ns": 5119,
+          "p95_ns": 14335,
+          "p99_ns": 24575,
+          "max_ns": 34264
+        },
+        "publish_post_guards": {
+          "count": 674,
+          "total_ns": 9052035,
+          "p50_ns": 14335,
+          "p95_ns": 28671,
+          "p99_ns": 40959,
+          "max_ns": 139271
+        },
+        "publish_unattributed": {
+          "count": 674,
+          "total_ns": 1103655,
+          "p50_ns": 1791,
+          "p95_ns": 2559,
+          "p99_ns": 2559,
+          "max_ns": 8415
+        }
+      }
+    }
+  }
+}
