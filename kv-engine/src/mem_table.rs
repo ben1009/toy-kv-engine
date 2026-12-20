@@ -6785,6 +6785,13 @@ impl MemTable {
     }
 
     #[cfg(test)]
+    pub(crate) fn v8_worker_writev_and_drain_cap_for_test(&self) -> Option<(usize, Option<usize>)> {
+        self.wal
+            .as_ref()
+            .and_then(Wal::v8_worker_writev_and_drain_cap_for_test)
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_v8_before_driver_sync_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
         if let Some(wal) = &self.wal {
             wal.set_v8_before_driver_sync_for_test(hook);

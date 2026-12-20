@@ -103,6 +103,30 @@ coalescing, `CallerDriven` durability, and `Legacy` ACK).
 fallback. See the [RFC 028 closeout decision](rfc-028-v8-candidate-target8-default-20261126.md),
 the [80-run D2 qualification](benchmarks/rfc-028-v8-d2-qualification-gcp-20261126.md),
 and the [18-run equal-throughput verification](benchmarks/rfc-028-v8-equal-throughput-gcp-20261126.md).
+
+### Worker durability scheduling defaults (RFC 039 / #763)
+
+On the `io_uring` + Worker Durability path (`TOYKV_WAL_V8_DURABILITY_MODE=native_async`),
+when neither scheduling override is set:
+
+- `data_writev_max_iovecs` defaults to **`16`** (previously `8`).
+- `durability_ready_data_drain_cap` defaults to **`Some(0)`** (previously `None`).
+
+Non-worker-durability paths (`Caller`, `Segment`, and Blocking Pool without worker
+durability) as well as non-`io_uring` bench fsync modes (`RwfDsync`, `SyncFdatasync`)
+remain `writev=1` and `drain_cap=None`.
+
+To explicitly restore the previous scheduling behavior:
+
+```bash
+export TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS=8
+export TOYKV_WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP=off
+```
+
+`TOYKV_WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP` accepts `off`, `none`, or `unlimited`
+(case-insensitive) to explicitly disable the cap, or an integer in `0..=512` to set an
+explicit limit. Setting a numeric cap without worker durability fails closed.
+`TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS` accepts an integer in `1..=16`.
 Historical singleton submission, fixed-budget, target-scan, cursor-publication,
 resource-retirement, ACK, and Dedicated Driver suites are blocked from live
 execution. Their reports and archive verifiers remain available for review.
