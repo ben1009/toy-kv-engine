@@ -25618,13 +25618,16 @@ mod tests {
         let directory = tempfile::tempdir_in(parent)?;
         let path = directory.path().join("pressured-v8.wal");
         let installed = install_empty(&path, header())?;
-        let (writer, owner, preallocator) = open_extent_accounted_parallel_writer(
-            &path,
-            &installed,
-            SEGMENT_LIMIT,
-            2 * SEGMENT_LIMIT + FRAME_LEN_U64,
-            WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES,
-        )?;
+        let (writer, owner, preallocator) =
+            with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+                open_extent_accounted_parallel_writer(
+                    &path,
+                    &installed,
+                    SEGMENT_LIMIT,
+                    2 * SEGMENT_LIMIT + FRAME_LEN_U64,
+                    WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES,
+                )
+            })?;
         let batches = [batch(10), batch(20)];
         for batch in &batches {
             writer.append_prepared_batch(
