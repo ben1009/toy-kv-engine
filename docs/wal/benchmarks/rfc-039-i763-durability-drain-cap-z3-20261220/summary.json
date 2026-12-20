@@ -14,7 +14,7 @@
       "p50_mean_us": 659.3,
       "p99_mean_us": 1227.9,
       "p999_mean_us": 1502.4,
-      "nvme_mib_per_s_mean": 1574.2
+      "nvme_process_mib_per_s_mean": 1284.0
     },
     "c128_arm_b": {
       "n": 5,
@@ -26,7 +26,7 @@
       "p50_mean_us": 639.3,
       "p99_mean_us": 1229.4,
       "p999_mean_us": 1544.2,
-      "nvme_mib_per_s_mean": 1624.7
+      "nvme_process_mib_per_s_mean": 1316.6
     },
     "c128_arm_c": {
       "n": 5,
@@ -38,7 +38,7 @@
       "p50_mean_us": 653.7,
       "p99_mean_us": 1245.3,
       "p999_mean_us": 1564.5,
-      "nvme_mib_per_s_mean": 1590.6
+      "nvme_process_mib_per_s_mean": 1295.2
     },
     "c256_arm_a": {
       "n": 5,
@@ -50,7 +50,7 @@
       "p50_mean_us": 1187.1,
       "p99_mean_us": 2397.0,
       "p999_mean_us": 2963.9,
-      "nvme_mib_per_s_mean": 1742.4
+      "nvme_process_mib_per_s_mean": 1383.1
     },
     "c256_arm_b": {
       "n": 5,
@@ -62,7 +62,7 @@
       "p50_mean_us": 1124.2,
       "p99_mean_us": 2369.5,
       "p999_mean_us": 2920.9,
-      "nvme_mib_per_s_mean": 1802.3
+      "nvme_process_mib_per_s_mean": 1421.7
     },
     "c256_arm_c": {
       "n": 5,
@@ -74,7 +74,7 @@
       "p50_mean_us": 1104.6,
       "p99_mean_us": 2281.2,
       "p999_mean_us": 2822.2,
-      "nvme_mib_per_s_mean": 1831.2
+      "nvme_process_mib_per_s_mean": 1436.4
     },
     "c512_arm_a": {
       "n": 5,
@@ -86,7 +86,7 @@
       "p50_mean_us": 2019.3,
       "p99_mean_us": 4599.2,
       "p999_mean_us": 5310.5,
-      "nvme_mib_per_s_mean": 1932.4
+      "nvme_process_mib_per_s_mean": 1487.6
     },
     "c512_arm_b": {
       "n": 5,
@@ -98,7 +98,7 @@
       "p50_mean_us": 1957.7,
       "p99_mean_us": 4423.3,
       "p999_mean_us": 5205.4,
-      "nvme_mib_per_s_mean": 1992.4
+      "nvme_process_mib_per_s_mean": 1527.0
     },
     "c512_arm_c": {
       "n": 5,
@@ -110,7 +110,7 @@
       "p50_mean_us": 1978.7,
       "p99_mean_us": 4507.1,
       "p999_mean_us": 5485.5,
-      "nvme_mib_per_s_mean": 1981.7
+      "nvme_process_mib_per_s_mean": 1523.1
     }
   },
   "diagnostic_aggregates": {
@@ -124,7 +124,7 @@
       "p50_mean_us": 721.8,
       "p99_mean_us": 1304.5,
       "p999_mean_us": 1953.4,
-      "nvme_mib_per_s_mean": 1439.1,
+      "nvme_process_mib_per_s_mean": 1103.3,
       "kv_per_group": 36.75,
       "data_sqes": 30315,
       "writev_sqes": 22173,
@@ -150,7 +150,7 @@
       "p50_mean_us": 704.3,
       "p99_mean_us": 1344.5,
       "p999_mean_us": 1602.8,
-      "nvme_mib_per_s_mean": 1466.5,
+      "nvme_process_mib_per_s_mean": 1118.2,
       "kv_per_group": 36.364,
       "data_sqes": 28377,
       "writev_sqes": 21987,
@@ -176,7 +176,7 @@
       "p50_mean_us": 703.2,
       "p99_mean_us": 1302.3,
       "p999_mean_us": 1684.2,
-      "nvme_mib_per_s_mean": 1471.4,
+      "nvme_process_mib_per_s_mean": 1122.5,
       "kv_per_group": 36.952,
       "data_sqes": 29062,
       "writev_sqes": 21742,
@@ -202,7 +202,7 @@
       "p50_mean_us": 1198.4,
       "p99_mean_us": 2461.2,
       "p999_mean_us": 2796.5,
-      "nvme_mib_per_s_mean": 1663.2,
+      "nvme_process_mib_per_s_mean": 1224.5,
       "kv_per_group": 52.893,
       "data_sqes": 26137,
       "writev_sqes": 20798,
@@ -228,7 +228,7 @@
       "p50_mean_us": 1212.3,
       "p99_mean_us": 2620.0,
       "p999_mean_us": 3088.4,
-      "nvme_mib_per_s_mean": 1638.3,
+      "nvme_process_mib_per_s_mean": 1208.4,
       "kv_per_group": 52.373,
       "data_sqes": 25019,
       "writev_sqes": 20725,
@@ -254,7 +254,7 @@
       "p50_mean_us": 1218.0,
       "p99_mean_us": 2791.1,
       "p999_mean_us": 3717.4,
-      "nvme_mib_per_s_mean": 1654.5,
+      "nvme_process_mib_per_s_mean": 1215.2,
       "kv_per_group": 52.675,
       "data_sqes": 25242,
       "writev_sqes": 20420,
@@ -280,7 +280,7 @@
       "p50_mean_us": 2190.0,
       "p99_mean_us": 5438.2,
       "p999_mean_us": 6337.0,
-      "nvme_mib_per_s_mean": 1777.4,
+      "nvme_process_mib_per_s_mean": 1275.8,
       "kv_per_group": 76.693,
       "data_sqes": 22659,
       "writev_sqes": 19358,
@@ -306,7 +306,7 @@
       "p50_mean_us": 2148.7,
       "p99_mean_us": 5226.0,
       "p999_mean_us": 6193.4,
-      "nvme_mib_per_s_mean": 1821.8,
+      "nvme_process_mib_per_s_mean": 1296.7,
       "kv_per_group": 80.706,
       "data_sqes": 21863,
       "writev_sqes": 19243,
@@ -332,7 +332,7 @@
       "p50_mean_us": 2129.8,
       "p99_mean_us": 6381.1,
       "p999_mean_us": 7772.0,
-      "nvme_mib_per_s_mean": 1795.8,
+      "nvme_process_mib_per_s_mean": 1291.5,
       "kv_per_group": 61.925,
       "data_sqes": 23771,
       "writev_sqes": 20067,

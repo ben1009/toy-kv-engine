@@ -16,7 +16,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-EXPECTED_SHA_PREFIX = "ec61dc6e"
+PINNED_SHA = "ec61dc6eb728f830473ddfb567a10e63dceecbf9"
 REPO_URL = "https://github.com/ben1009/toy-kv-engine.git"
 MOUNT_POINT = Path("/mnt/test-ssd")
 WORK_DIR = MOUNT_POINT / "work"
@@ -143,7 +143,7 @@ def extract_json_stdout(text: str) -> dict:
     return json.loads(text[start : end + 1])
 
 
-def summarize_metrics(entry: dict, payload: dict, delta: dict[str, int]) -> dict:
+def summarize_metrics(entry: dict, payload: dict, delta: dict[str, int], wall_s: float) -> dict:
     res = payload["result"]
     elapsed_ms = float(res.get("measure_elapsed_ms") or res.get("elapsed_ms") or 0.0)
     ops = int(res["ops"])
@@ -174,7 +174,8 @@ def summarize_metrics(entry: dict, payload: dict, delta: dict[str, int]) -> dict
         "nvme_writes_completed": delta["writes_completed"],
         "nvme_written_mib": round(delta["sectors_written"] * 512 / (1024 * 1024), 3),
         "nvme_io_ms": delta["io_ms"],
-        "nvme_mib_per_s": round((delta["sectors_written"] * 512 / (1024 * 1024)) / (elapsed_ms / 1000.0), 3) if elapsed_ms > 0 else None,
+        "wall_s": round(wall_s, 3),
+        "nvme_process_mib_per_s": round((delta["sectors_written"] * 512 / (1024 * 1024)) / wall_s, 3) if wall_s > 0 else None,
         "cpu_us_per_put": None,
         "sync_count": None,
         "kv_per_group": None,
@@ -230,6 +231,8 @@ def summarize_metrics(entry: dict, payload: dict, delta: dict[str, int]) -> dict
 
 
 def main() -> None:
+    if RESULTS_DIR.exists() and any(RESULTS_DIR.iterdir()):
+        raise RuntimeError(f"RESULTS_DIR must be empty/fresh before starting a run: {RESULTS_DIR}")
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     DB_ROOT.mkdir(parents=True, exist_ok=True)
@@ -239,11 +242,11 @@ def main() -> None:
 
     if not (REPO_DIR / ".git").exists():
         run_cmd(["git", "clone", "--no-tags", REPO_URL, str(REPO_DIR)])
-    run_cmd(["git", "fetch", "origin", "perf/v8-durability-ready-drain-cap"], cwd=REPO_DIR)
-    run_cmd(["git", "checkout", "--detach", "origin/perf/v8-durability-ready-drain-cap"], cwd=REPO_DIR)
+    run_cmd(["git", "fetch", "origin", PINNED_SHA], cwd=REPO_DIR)
+    run_cmd(["git", "checkout", "--detach", PINNED_SHA], cwd=REPO_DIR)
     sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=REPO_DIR, capture=True).stdout.strip()
-    if not sha.startswith(EXPECTED_SHA_PREFIX):
-        raise RuntimeError(f"Expected commit {EXPECTED_SHA_PREFIX}*, got {sha}")
+    if sha != PINNED_SHA:
+        raise RuntimeError(f"Expected commit {PINNED_SHA}, got {sha}")
 
     # Record host metadata
     host_meta = {
@@ -367,7 +370,7 @@ def main() -> None:
             }
             (run_dir / "run-metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
 
-            row = summarize_metrics(entry, payload, delta)
+            row = summarize_metrics(entry, payload, delta, wall_s)
             rows.append(row)
             print(f"[{runs_started}/{len(plan)}] {run_id}: tps={row['tps']:.1f} p99={row['p99_us']} p999={row['p999_us']} wall={wall_s}s", flush=True)
 
@@ -405,7 +408,7 @@ def main() -> None:
                         "tps_median": round(statistics.median(r["tps"] for r in subset), 1),
                         "p99_mean_us": round(statistics.mean(r["p99_us"] for r in subset if r["p99_us"] is not None), 2) if any(r["p99_us"] is not None for r in subset) else None,
                         "p999_mean_us": round(statistics.mean(r["p999_us"] for r in subset if r["p999_us"] is not None), 2) if any(r["p999_us"] is not None for r in subset) else None,
-                        "nvme_mib_per_s_mean": round(statistics.mean(r["nvme_mib_per_s"] for r in subset if r["nvme_mib_per_s"] is not None), 2) if any(r["nvme_mib_per_s"] is not None for r in subset) else None,
+                        "nvme_process_mib_per_s_mean": round(statistics.mean(r["nvme_process_mib_per_s"] for r in subset if r["nvme_process_mib_per_s"] is not None), 2) if any(r["nvme_process_mib_per_s"] is not None for r in subset) else None,
                     }
                     if suite_name == "diagnostic":
                         for field in (
@@ -480,7 +483,7 @@ def write_outputs(out_dir: Path, plan: list[dict], rows: list[dict], sha: str, f
                     "p50_mean_us": round(statistics.mean(r["p50_us"] for r in subset if r["p50_us"] is not None), 1) if any(r["p50_us"] is not None for r in subset) else None,
                     "p99_mean_us": round(statistics.mean(r["p99_us"] for r in subset if r["p99_us"] is not None), 1) if any(r["p99_us"] is not None for r in subset) else None,
                     "p999_mean_us": round(statistics.mean(r["p999_us"] for r in subset if r["p999_us"] is not None), 1) if any(r["p999_us"] is not None for r in subset) else None,
-                    "nvme_mib_per_s_mean": round(statistics.mean(r["nvme_mib_per_s"] for r in subset if r["nvme_mib_per_s"] is not None), 1) if any(r["nvme_mib_per_s"] is not None for r in subset) else None,
+                    "nvme_process_mib_per_s_mean": round(statistics.mean(r["nvme_process_mib_per_s"] for r in subset if r["nvme_process_mib_per_s"] is not None), 1) if any(r["nvme_process_mib_per_s"] is not None for r in subset) else None,
                 }
                 if suite_name == "diagnostic":
                     for field in (
@@ -509,14 +512,30 @@ def write_outputs(out_dir: Path, plan: list[dict], rows: list[dict], sha: str, f
 def recompute(results_dir: Path, out_dir: Path) -> None:
     plan = json.loads((results_dir / "plan.json").read_text())
     builds = json.loads((results_dir / "builds.json").read_text())
+    remote_exit = json.loads((results_dir / "remote-exit.json").read_text())
+    if builds.get("sha") != PINNED_SHA:
+        raise RuntimeError(f"Expected builds.json sha={PINNED_SHA}, got {builds.get('sha')}")
+    failed = bool(remote_exit.get("failed", True)) or (remote_exit.get("runs_started") != len(plan))
     rows = []
     for entry in plan:
         run_dir = results_dir / entry["run_id"]
         payload = json.loads((run_dir / "result.json").read_text())
         meta = json.loads((run_dir / "run-metadata.json").read_text())
-        rows.append(summarize_metrics(entry, payload, meta["disk_delta"]))
-    write_outputs(out_dir, plan, rows, builds["sha"], failed=False)
-    print(f"Recomputed {len(rows)}/{len(plan)} runs into {out_dir}")
+        if meta.get("run_id") != entry["run_id"]:
+            raise RuntimeError(f"run_id mismatch in {run_dir}: {meta.get('run_id')} != {entry['run_id']}")
+        if meta.get("sha") != builds["sha"]:
+            raise RuntimeError(f"sha mismatch in {run_dir}: {meta.get('sha')} != {builds['sha']}")
+        if meta.get("arm") != entry["arm"]:
+            raise RuntimeError(f"arm mismatch in {run_dir}: {meta.get('arm')} != {entry['arm']}")
+        if meta.get("exit_code") != 0:
+            raise RuntimeError(f"non-zero exit_code in {run_dir}: {meta.get('exit_code')}")
+        ops = payload.get("result", {}).get("ops")
+        if ops != 128000:
+            raise RuntimeError(f"unexpected ops in {run_dir}: {ops} != 128000")
+        wall_s = float(meta["wall_s"])
+        rows.append(summarize_metrics(entry, payload, meta["disk_delta"], wall_s))
+    write_outputs(out_dir, plan, rows, builds["sha"], failed=failed)
+    print(f"Recomputed {len(rows)}/{len(plan)} runs (failed={failed}) into {out_dir}")
 
 
 if __name__ == "__main__":
