@@ -25,9 +25,9 @@
 | `mixed` | 159,494.2 | **157,816.0** | −1.05% | 180.25 / **180.47** | +0.22 |
 | `rotation_c256` | 120,846.6 | **207,943.3** | **+72.07%** | 204.00 / **189.27** | **−14.73** |
 
-### Latency, CPU, and Process NVMe Write Metrics (3-rep means)
+### Latency, CPU, and Device NVMe Write Metrics (3-rep means)
 
-| Cell | Arm | CPU µs/put | P50 µs | P99 µs | P99.9 µs (mean / median / max) | Process NVMe MiB/s | **Bytes/op** |
+| Cell | Arm | CPU µs/put | P50 µs | P99 µs | P99.9 µs (mean / median / max) | Device NVMe MiB/s | **Bytes/op** |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `c1_point` | A / **B** | 61.95 / **66.76** | 96.1 / **108.8** | 216.0 / **215.4** | 357 / 351 / 370 · **346 / 343 / 358** | 154.3 / **142.9** | 16,946.9 / **17,087.3** |
 | `c16_point` | A / **B** | 34.09 / **33.97** | 173.9 / **172.8** | 542.6 / **544.0** | 612 / 550 / 739 · **621 / 583 / 698** | 651.3 / **652.2** | 9,742.5 / **9,735.3** |
@@ -37,21 +37,30 @@
 | `mixed` | A / **B** | 15.93 / **15.91** | 263.8 / **269.8** | 553.5 / **548.0** | 734 / 738 / 783 · **751 / 714 / 868** | 588.6 / **576.0** | 4,445.2 / **4,389.3** |
 | `rotation_c256` | A / **B** | 36.66 / **32.53** | 2,097.7 / **1,221.0** | 2,528.2 / **2,426.7** | 2,792 / 2,773 / 2,975 · **2,904 / 2,838 / 3,116** | 905.1 / **1,278.8** | 9,097.0 / **8,579.4** |
 
-> Note on `c1_point`: At single concurrency (`C1`), `W=512` is never saturated. Mean P99 (`215.4` vs `216.0 µs`) and P99.9 (`346.1` vs `357.0 µs`) are flat/slightly better; the −8.37% TPS mean reflects run-to-run jitter consistent with earlier Z3 low-concurrency measurements.
+> **Device NVMe metric note**: `bytes_written = disk_delta["sectors_written"] * 512` is collected from device-level `/proc/diskstats` over process `wall_s`, so `Device NVMe MiB/s` and `Bytes/op` include filesystem metadata/journal writes and are not strictly process-only I/O. (CSV column names remain unchanged to preserve exact `--recompute` parity.)
+>
+> **Note on `c1_point`**: Paired rep TPS deltas are **−16.77%**, **−12.84%**, and **+6.61%** (mean −8.37%), with mean P50 **+13.2%** (`96.1 → 108.8 µs`), mean CPU/put **+7.8%** (`61.95 → 66.76 µs`), and flat/slightly better mean P99 (`216.0 → 215.4 µs`) and P99.9 (`357 → 346 µs`). With only 3 reps, this neither proves random jitter nor confirms a systematic `W=512` regression; it does not warrant rolling back `W=512`.
+>
+> **Note on `rotation_c256`**: Configured with `--target-sst-size 8388608` (8 MiB), `--memtable-limit 2`, and `128,000 × 1 KiB` values (~128 MiB logical value payload, ~16 expected memtable/WAL rotations per run). Formal `--no-default-features` `result.json` / `run-metadata.json` outputs do not record an explicit rotation counter.
 
 ## Zero-Env Diagnostic Config Proof
 
-Run `043-diag-c128_point-r1-arm_b` executed with **no `TOYKV_*` environment variables**:
+Run `043-diag-c128_point-r1-arm_b` executed with **no `TOYKV_*` environment variables** (`result.json` fields):
 
 | Field | Observed Value |
 | --- | --- |
-| `tps` | `177,108.12` |
-| `max_inflight_tickets` | **`512`** |
-| `worker_data_writev_max_iovecs` | **`16`** |
-| `worker_data_writev_sqe_count` | `16,386` |
-| `worker_durability_ready_drain_cap_hits` | `5,224` |
-| `worker_fsync_mode` | **`io_uring`** |
-| `worker_fsync_sqe_count` | `3,671` |
+| `result.ops_per_sec` | `177,108.12` |
+| `params.v8_max_inflight_tickets` | **`512`** |
+| `params.v8_native_prep_permits` | **`4`** (`P=4`) |
+| `params.v8_data_backend` / `v8_native_direct_tokio_point` | **`"worker"`** / **`true`** |
+| `wal_io_end.sliding_extent_preparation.mode` | **`"sliding-point-lookahead"`** (`PointOnlyLookahead`) |
+| `wal_io_end.worker_durability_enabled` | **`true`** |
+| `wal_io_end.worker_durability_state_mode` | **`"worker_local"`** |
+| `wal_io_end.worker_coalesce_mode` | **`"short"`** |
+| `wal_io_end.worker_coordinator_retry_mode` / `retry_us` | **`"event_driven"`** / **`5`** |
+| `wal_io_end.worker_data_writev_max_iovecs` | **`16`** (`writev_sqe_count`: `16,386`, `buffers_coalesced`: `122,637`) |
+| `wal_io_end.worker_durability_ready_drain_cap_hits` | `5,224` (`ready_data_groups_drained`: `0`) |
+| `wal_io_end.worker_fsync_mode` / `fsync_sqe_count` | **`"io_uring"`** / `3,671` |
 
 ## Acceptance Summary & Frozen Production Defaults
 
@@ -59,6 +68,7 @@ The merged zero-env production defaults reproduce and slightly exceed the PR #81
 
 - **`c128_point`**: **+51.14%** TPS (`120.3K → 181.8K`), CPU/put −10.5%, RSS −9.66 MiB
 - **`c512_point`**: **+70.03%** TPS (`120.4K → 204.7K`), CPU/put −10.4%, RSS −71.26 MiB
+  - *Tail-latency caveat*: while mean P99.9 slightly improved (`5,770 → 5,682 µs`), the 3-rep **median P99.9 increased +13.3%** (`4,979 → 5,643 µs`) as a potential trade-off of higher concurrency.
 - **`rotation_c256`**: **+72.07%** TPS (`120.8K → 207.9K`), CPU/put −11.3%, RSS −14.73 MiB
 - **`batch64`**: **+0.00%** TPS (`1,276.7K → 1,276.8K KV/s`), `bytes_per_op` `1,145.9 → 1,146.6 B/op` (no write amplification)
 - **`mixed`**: **−1.05%** TPS (`159.5K → 157.8K`), `bytes_per_op` −1.3%, RSS +0.22 MiB
