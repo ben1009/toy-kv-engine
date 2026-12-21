@@ -622,6 +622,10 @@ pub struct WriteProfile {
     #[cfg(feature = "bench")]
     wal_v8_durability_cycles_dropped: AtomicU64,
     #[cfg(feature = "bench")]
+    pub(crate) wal_v8_durability_cycle_trace_hook_ns: AtomicU64,
+    #[cfg(feature = "bench")]
+    pub(crate) wal_v8_durability_cycle_trace_hook_count: AtomicU64,
+    #[cfg(feature = "bench")]
     wal_v8_client_resumes: Mutex<Vec<WalV8ClientRequestRecord>>,
     #[cfg(feature = "bench")]
     wal_v8_client_resumes_dropped: AtomicU64,
@@ -3251,6 +3255,10 @@ impl WriteProfile {
         self.wal_v8_durability_cycles.lock().clear();
         self.wal_v8_durability_cycles_dropped
             .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_durability_cycle_trace_hook_ns
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.wal_v8_durability_cycle_trace_hook_count
+            .store(0, std::sync::atomic::Ordering::Release);
         self.wal_v8_client_resumes.lock().clear();
         self.wal_v8_client_resumes_dropped
             .store(0, std::sync::atomic::Ordering::Release);
@@ -3318,6 +3326,14 @@ impl WriteProfile {
             return;
         }
         guard.push(record);
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn record_wal_v8_durability_cycle_trace_hook_ns(&self, ns: u64) {
+        self.wal_v8_durability_cycle_trace_hook_ns
+            .fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        self.wal_v8_durability_cycle_trace_hook_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cfg(feature = "bench")]

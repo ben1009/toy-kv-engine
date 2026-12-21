@@ -4195,7 +4195,12 @@ impl WalV8ParallelCoordinator {
         let durable_published_at = Instant::now();
         #[cfg(feature = "bench")]
         if let Some(callback) = on_durable_publish {
+            let hook_started = Instant::now();
             callback(durable_published_at);
+            let hook_ns = hook_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            if let Some(profile) = self.inner.profile.load().as_ref() {
+                profile.record_wal_v8_durability_cycle_trace_hook_ns(hook_ns);
+            }
         }
         self.inner
             .durable_ticket_end_atomic

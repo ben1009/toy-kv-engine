@@ -5908,19 +5908,22 @@ mod tests {
                 .wal_v8_reservation_owner()
                 .expect("active V8 PITR memtable has reservation owner");
             let chunk_bytes = 32 * 1024_u64;
+            let unit_bytes = active_owner.source_allocation_unit();
             let mut spool_holds = Vec::new();
-            loop {
-                match active_owner.reserve_extent_slack(chunk_bytes) {
-                    Ok(id) => spool_holds.push((id, chunk_bytes)),
-                    Err(error) => {
-                        assert!(
-                            matches!(
-                                error,
-                                crate::wal::v7::admission::WalV7ReservationError::SourceSpoolLimit { .. }
-                            ),
-                            "expected SourceSpoolLimit while filling spool, got {error:?}"
-                        );
-                        break;
+            for step in [chunk_bytes, unit_bytes] {
+                loop {
+                    match active_owner.reserve_extent_slack(step) {
+                        Ok(id) => spool_holds.push((id, step)),
+                        Err(error) => {
+                            assert!(
+                                matches!(
+                                    error,
+                                    crate::wal::v7::admission::WalV7ReservationError::SourceSpoolLimit { .. }
+                                ),
+                                "expected SourceSpoolLimit while filling spool (step={step}), got {error:?}"
+                            );
+                            break;
+                        }
                     }
                 }
             }
@@ -5929,10 +5932,13 @@ mod tests {
                 "expected at least one source-spool reservation before hitting limit"
             );
 
-            let err = engine
-                .put_async(b"spool-limit-trigger", &payload)
-                .await
-                .expect_err("put_async must fail with SourceSpoolLimit when spool is exhausted");
+            let err = tokio::time::timeout(
+                Duration::from_secs(20),
+                engine.put_async(b"spool-limit-trigger", &payload),
+            )
+            .await
+            .expect("put_async must fail with SourceSpoolLimit without timing out")
+            .expect_err("put_async must fail with SourceSpoolLimit when spool is exhausted");
             assert!(
                 err.chain().any(|cause| {
                     matches!(
