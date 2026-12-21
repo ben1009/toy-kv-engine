@@ -41290,122 +41290,121 @@ mod tests {
     #[test]
     fn v8_cursor_direct_completion_mode_is_inherited_across_engine_rotation_and_recovery()
     -> anyhow::Result<()> {
-        crate::wal::v8::leader::with_cursor_direct_completion_for_test(|| {
-            use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
-            use crate::tests::harness::is_io_uring_unavailable_error;
-            use crate::wal::WalIoMode;
+        crate::wal::v8::leader::with_v8_requested_config_for_test(
+            crate::wal::v8::leader::WalV8RequestedConfig::candidate(),
+            || {
+                use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+                use crate::tests::harness::is_io_uring_unavailable_error;
+                use crate::wal::WalIoMode;
 
-            const MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
-            const VALUE: &[u8] = &[0x72; 1024];
-            const BEFORE_ROTATION: &[u8] = b"select-before-rotation";
-            const AFTER_ROTATION: &[u8] = b"select-after-rotation";
+                const MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
+                const VALUE: &[u8] = &[0x72; 1024];
+                const BEFORE_ROTATION: &[u8] = b"select-before-rotation";
+                const AFTER_ROTATION: &[u8] = b"select-after-rotation";
 
-            let directory = tempdir()?;
-            let database = directory.path().join("db");
-            let repository = directory.path().join("repository");
-            let mut options = LsmStorageOptions {
-                enable_wal: true,
-                target_sst_size: 1 << 30,
-                ..LsmStorageOptions::default_for_test()
-            };
-            let engine = match KvEngine::open_with_wal_io_mode(
-                &database,
-                options.clone(),
-                WalIoMode::Parallel,
-            ) {
-                Ok(engine) => engine,
-                Err(error) if is_io_uring_unavailable_error(&error) => {
-                    eprintln!("skipping test (io_uring unavailable): {error:#}");
-                    return Ok(());
+                let directory = tempdir()?;
+                let database = directory.path().join("db");
+                let repository = directory.path().join("repository");
+                let mut options = LsmStorageOptions {
+                    enable_wal: true,
+                    target_sst_size: 1 << 30,
+                    ..LsmStorageOptions::default_for_test()
+                };
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => {
+                        eprintln!("skipping test (io_uring unavailable): {error:#}");
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Err(error) = engine.enable_pitr(PitrOptions {
+                    repository: repository.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_secs(3600),
+                        max_segment_bytes: MAX_SEGMENT_BYTES,
+                        max_unarchived_bytes: 8 * 1024 * 1024,
+                        max_source_spool_bytes: 32 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                }) {
+                    if is_io_uring_unavailable_error(&error) {
+                        eprintln!("skipping test (io_uring unavailable): {error:#}");
+                        engine.close()?;
+                        return Ok(());
+                    }
+                    return Err(error);
                 }
-                Err(error) => return Err(error),
-            };
-            if let Err(error) = engine.enable_pitr(PitrOptions {
-                repository: repository.clone(),
-                config: PersistedPitrConfig {
-                    archive_interval: std::time::Duration::from_secs(3600),
-                    max_segment_bytes: MAX_SEGMENT_BYTES,
-                    max_unarchived_bytes: 8 * 1024 * 1024,
-                    max_source_spool_bytes: 32 * 1024 * 1024,
-                },
-                runtime: PitrRuntimeOptions::default(),
-            }) {
-                if is_io_uring_unavailable_error(&error) {
-                    eprintln!("skipping test (io_uring unavailable): {error:#}");
-                    engine.close()?;
-                    return Ok(());
-                }
-                return Err(error);
-            }
 
-            let first_memtable = engine.inner.state.load().memtable.clone();
-            assert!(first_memtable.uses_v8_wal());
-            assert!(first_memtable.uses_v8_cursor_direct_completion());
-            #[cfg(feature = "bench")]
-            assert!(
-                first_memtable
-                    .benchmark_wal_io_diagnostics()
-                    .is_some_and(
-                        |diagnostics| !diagnostics.cursor_direct_completion_select_wake_enabled
-                    )
-            );
-            engine.put(BEFORE_ROTATION, VALUE)?;
-            assert!(matches!(
-                engine.create_recovery_point()?,
-                crate::pitr::api::RecoveryPointOutcome::Durable(_)
-            ));
+                let first_memtable = engine.inner.state.load().memtable.clone();
+                assert!(first_memtable.uses_v8_wal());
+                assert!(first_memtable.uses_v8_cursor_direct_completion());
+                #[cfg(feature = "bench")]
+                assert!(
+                    first_memtable
+                        .benchmark_wal_io_diagnostics()
+                        .is_some_and(
+                            |diagnostics| !diagnostics.cursor_direct_completion_select_wake_enabled
+                        )
+                );
+                engine.put(BEFORE_ROTATION, VALUE)?;
+                assert!(matches!(
+                    engine.create_recovery_point()?,
+                    crate::pitr::api::RecoveryPointOutcome::Durable(_)
+                ));
 
-            let second_memtable = engine.inner.state.load().memtable.clone();
-            assert!(second_memtable.uses_v8_wal());
-            assert!(second_memtable.uses_v8_cursor_direct_completion());
-            assert!(!Arc::ptr_eq(&first_memtable, &second_memtable));
-            #[cfg(feature = "bench")]
-            assert!(
-                second_memtable
-                    .benchmark_wal_io_diagnostics()
-                    .is_some_and(
-                        |diagnostics| !diagnostics.cursor_direct_completion_select_wake_enabled
-                    )
-            );
-            engine.put(AFTER_ROTATION, VALUE)?;
-            engine.sync()?;
-            assert_eq!(engine.get(BEFORE_ROTATION)?.as_deref(), Some(VALUE));
-            assert_eq!(engine.get(AFTER_ROTATION)?.as_deref(), Some(VALUE));
+                let second_memtable = engine.inner.state.load().memtable.clone();
+                assert!(second_memtable.uses_v8_wal());
+                assert!(second_memtable.uses_v8_cursor_direct_completion());
+                assert!(!Arc::ptr_eq(&first_memtable, &second_memtable));
+                #[cfg(feature = "bench")]
+                assert!(second_memtable.benchmark_wal_io_diagnostics().is_some_and(
+                    |diagnostics| !diagnostics.cursor_direct_completion_select_wake_enabled
+                ));
+                engine.put(AFTER_ROTATION, VALUE)?;
+                engine.sync()?;
+                assert_eq!(engine.get(BEFORE_ROTATION)?.as_deref(), Some(VALUE));
+                assert_eq!(engine.get(AFTER_ROTATION)?.as_deref(), Some(VALUE));
 
-            engine.close()?;
-            drop(second_memtable);
-            drop(first_memtable);
-            drop(engine);
+                engine.close()?;
+                drop(second_memtable);
+                drop(first_memtable);
+                drop(engine);
 
-            options.pitr_repository = Some(repository);
-            let reopened =
-                KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel)?;
-            assert!(
-                reopened
-                    .inner
-                    .state
-                    .load()
-                    .memtable
-                    .uses_v8_cursor_direct_completion()
-            );
-            #[cfg(feature = "bench")]
-            assert!(
-                reopened
-                    .inner
-                    .state
-                    .load()
-                    .memtable
-                    .benchmark_wal_io_diagnostics()
-                    .is_some_and(
-                        |diagnostics| !diagnostics.cursor_direct_completion_select_wake_enabled
-                    )
-            );
-            assert_eq!(reopened.get(BEFORE_ROTATION)?.as_deref(), Some(VALUE));
-            assert_eq!(reopened.get(AFTER_ROTATION)?.as_deref(), Some(VALUE));
-            reopened.close()?;
+                options.pitr_repository = Some(repository);
+                let reopened =
+                    KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel)?;
+                assert!(
+                    reopened
+                        .inner
+                        .state
+                        .load()
+                        .memtable
+                        .uses_v8_cursor_direct_completion()
+                );
+                #[cfg(feature = "bench")]
+                assert!(
+                    reopened
+                        .inner
+                        .state
+                        .load()
+                        .memtable
+                        .benchmark_wal_io_diagnostics()
+                        .is_some_and(
+                            |diagnostics| !diagnostics.cursor_direct_completion_select_wake_enabled
+                        )
+                );
+                assert_eq!(reopened.get(BEFORE_ROTATION)?.as_deref(), Some(VALUE));
+                assert_eq!(reopened.get(AFTER_ROTATION)?.as_deref(), Some(VALUE));
+                reopened.close()?;
 
-            Ok(())
-        })
+                Ok(())
+            },
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -41837,27 +41836,36 @@ mod tests {
             ..LsmStorageOptions::default_for_test()
         };
 
-        // 1. Open with default (Candidate), verify manual and automatic PITR
+        // 1. Open with explicit Caller Candidate profile, verify manual and automatic PITR
         // rotations inherit Candidate.
-        let engine = match KvEngine::open_with_wal_io_mode(
-            &database,
-            options.clone(),
-            WalIoMode::Parallel,
-        ) {
-            Ok(engine) => engine,
-            Err(error) if is_io_uring_unavailable_error(&error) => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        engine.enable_pitr(PitrOptions {
-            repository: repository.clone(),
-            config: PersistedPitrConfig {
-                archive_interval: std::time::Duration::from_millis(100),
-                max_segment_bytes: MAX_SEGMENT_BYTES,
-                max_unarchived_bytes: 16 * 1024 * 1024,
-                max_source_spool_bytes: 64 * 1024 * 1024,
+        let engine = match crate::wal::v8::leader::with_v8_requested_config_for_test(
+            crate::wal::v8::leader::WalV8RequestedConfig::candidate(),
+            || -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &database,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(PitrOptions {
+                    repository: repository.clone(),
+                    config: PersistedPitrConfig {
+                        archive_interval: std::time::Duration::from_millis(100),
+                        max_segment_bytes: MAX_SEGMENT_BYTES,
+                        max_unarchived_bytes: 16 * 1024 * 1024,
+                        max_source_spool_bytes: 64 * 1024 * 1024,
+                    },
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
             },
-            runtime: PitrRuntimeOptions::default(),
-        })?;
+        )? {
+            Some(engine) => engine,
+            None => return Ok(()),
+        };
         let source = engine.inner.state.load().memtable.clone();
         let source_effective = source
             .v8_effective_config_for_test()
@@ -41934,13 +41942,13 @@ mod tests {
         legacy_reopened.close()?;
         drop(legacy_reopened);
 
-        // 3. Reopen without override: recovery re-parses defaults back to Candidate.
+        // 3. Reopen without override: recovery re-parses defaults to NativeAsync Candidate.
         let mut reopen_options = options;
         reopen_options.pitr_repository = Some(repository);
         let reopened =
             KvEngine::open_with_wal_io_mode(&database, reopen_options, WalIoMode::Parallel)?;
         let reopened_active = reopened.inner.state.load().memtable.clone();
-        assert!(reopened_active.uses_v8_cursor_direct_completion());
+        assert!(reopened_active.v8_worker_durability_enabled());
         let reopened_effective = reopened_active
             .v8_effective_config_for_test()
             .expect("reopened V8 WAL exposes effective config");
@@ -42151,7 +42159,7 @@ mod tests {
         use crate::wal::WalIoMode;
         use crate::wal::v8::leader::{
             WalV8CoalesceTargetPolicy, WalV8ExtentPreparationPolicy, WalV8FrontierWriteMode,
-            WalV8Profile, with_candidate_profile_for_test,
+            WalV8Profile,
         };
         use crate::wal::v8::parallel::WalV8ProgressMode;
 
@@ -42166,8 +42174,9 @@ mod tests {
             ..LsmStorageOptions::default_for_test()
         };
 
-        let engine =
-            match with_candidate_profile_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+        let engine = match crate::wal::v8::leader::with_v8_requested_config_for_test(
+            crate::wal::v8::leader::WalV8RequestedConfig::candidate(),
+            || -> anyhow::Result<Option<Arc<KvEngine>>> {
                 let engine = match KvEngine::open_with_wal_io_mode(
                     &database,
                     options.clone(),
@@ -42188,10 +42197,11 @@ mod tests {
                     runtime: PitrRuntimeOptions::default(),
                 })?;
                 Ok(Some(engine))
-            })? {
-                Some(engine) => engine,
-                None => return Ok(()),
-            };
+            },
+        )? {
+            Some(engine) => engine,
+            None => return Ok(()),
+        };
 
         let assert_candidate_active = |memtable: &crate::mem_table::MemTable| {
             assert!(memtable.uses_v8_cursor_direct_completion());
@@ -44127,9 +44137,7 @@ mod tests {
         use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
         use crate::tests::harness::is_io_uring_unavailable_error;
         use crate::wal::WalIoMode;
-        use crate::wal::v8::leader::{
-            WalV8CoalesceTargetPolicy, WalV8Profile, with_candidate_profile_for_test,
-        };
+        use crate::wal::v8::leader::{WalV8CoalesceTargetPolicy, WalV8Profile};
         use crate::wal::v8::parallel::WalV8ProgressMode;
 
         const MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
@@ -44143,8 +44151,9 @@ mod tests {
             ..LsmStorageOptions::default_for_test()
         };
 
-        let engine =
-            match with_candidate_profile_for_test(|| -> anyhow::Result<Option<Arc<KvEngine>>> {
+        let engine = match crate::wal::v8::leader::with_v8_requested_config_for_test(
+            crate::wal::v8::leader::WalV8RequestedConfig::candidate(),
+            || -> anyhow::Result<Option<Arc<KvEngine>>> {
                 let engine = match KvEngine::open_with_wal_io_mode(
                     &database,
                     options.clone(),
@@ -44165,10 +44174,11 @@ mod tests {
                     runtime: PitrRuntimeOptions::default(),
                 })?;
                 Ok(Some(engine))
-            })? {
-                Some(engine) => engine,
-                None => return Ok(()),
-            };
+            },
+        )? {
+            Some(engine) => engine,
+            None => return Ok(()),
+        };
 
         let source = engine.inner.state.load().memtable.clone();
         engine.put(b"auto-rot-key", b"auto-rot-val")?;
@@ -44320,11 +44330,161 @@ mod tests {
             .arg("--nocapture")
             .env(CHILD_DIR_ENV, directory.path())
             .env("TOYKV_WAL_V8_PROFILE", "candidate")
+            .env("TOYKV_WAL_V8_DURABILITY_MODE", "caller")
             .output()
             .unwrap();
         assert!(
             output.status.success(),
             "candidate crash child failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        let acked_path = directory.path().join("acked.txt");
+        if !acked_path.exists() {
+            // Child skipped cleanly because io_uring is unavailable.
+            return Ok(());
+        }
+        let acked_contents = std::fs::read_to_string(&acked_path)?;
+        let database = directory.path().join("db");
+        let repository = directory.path().join("repository");
+        let mut options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+        options.pitr_repository = Some(repository);
+        let recovered = KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel)?;
+        for line in acked_contents.lines() {
+            let (k, v) = line
+                .split_once('=')
+                .expect("acked entry has key=value format");
+            assert_eq!(
+                recovered.get(k.as_bytes())?.as_deref(),
+                Some(v.as_bytes()),
+                "missing or mismatched ACKed key {k} after crash recovery"
+            );
+        }
+        recovered.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failpoint_v8_default_native_async_crash_recovery() -> anyhow::Result<()> {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::WalV8Profile;
+
+        const CHILD_DIR_ENV: &str = "TOYKV_TEST_V8_DEFAULT_NATIVE_ASYNC_CRASH_DIR";
+
+        if let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) {
+            let root = std::path::PathBuf::from(child_dir);
+            let database = root.join("db");
+            let repository = root.join("repository");
+            let acked_path = root.join("acked.txt");
+            let options = LsmStorageOptions {
+                enable_wal: true,
+                target_sst_size: 1 << 30,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine =
+                match KvEngine::open_with_wal_io_mode(&database, options, WalIoMode::Parallel) {
+                    Ok(engine) => Arc::new(engine),
+                    Err(error) if is_io_uring_unavailable_error(&error) => {
+                        std::process::exit(0);
+                    }
+                    Err(error) => return Err(error),
+                };
+            engine.enable_pitr(PitrOptions {
+                repository,
+                config: PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 4 * 1024 * 1024,
+                    max_unarchived_bytes: 16 * 1024 * 1024,
+                    max_source_spool_bytes: 64 * 1024 * 1024,
+                },
+                runtime: PitrRuntimeOptions::default(),
+            })?;
+
+            let active = engine.inner.state.load().memtable.clone();
+            assert!(active.v8_worker_durability_enabled());
+            assert_eq!(
+                active.v8_worker_writev_and_drain_cap_for_test(),
+                Some((16, Some(0)))
+            );
+            assert_eq!(
+                active
+                    .v8_effective_config_for_test()
+                    .expect("effective config")
+                    .profile,
+                WalV8Profile::Candidate
+            );
+            drop(active);
+
+            let acked = std::sync::Mutex::new(Vec::<String>::new());
+            std::thread::scope(|scope| -> anyhow::Result<()> {
+                let mut handles = Vec::new();
+                for tid in 0..8u32 {
+                    let engine = Arc::clone(&engine);
+                    let acked = &acked;
+                    handles.push(scope.spawn(move || -> anyhow::Result<()> {
+                        for iter in 0..8u32 {
+                            let key = format!("default-na-p-{tid:02}-{iter:02}");
+                            let val = format!("default-na-pv-{tid:02}-{iter:02}");
+                            engine.put(key.as_bytes(), val.as_bytes())?;
+                            acked.lock().unwrap().push(format!("{key}={val}"));
+                        }
+                        Ok(())
+                    }));
+                }
+                for tid in 0..4u32 {
+                    let engine = Arc::clone(&engine);
+                    let acked = &acked;
+                    handles.push(scope.spawn(move || -> anyhow::Result<()> {
+                        for iter in 0..4u32 {
+                            let k = format!("default-na-b-{tid:02}-{iter:02}");
+                            let v = format!("default-na-bv-{tid:02}-{iter:02}");
+                            engine.write_batch(&[WriteBatchRecord::Put(
+                                k.as_bytes().to_vec(),
+                                v.as_bytes().to_vec(),
+                            )])?;
+                            acked.lock().unwrap().push(format!("{k}={v}"));
+                        }
+                        Ok(())
+                    }));
+                }
+                for handle in handles {
+                    handle.join().expect("crash child worker panicked")?;
+                }
+                Ok(())
+            })?;
+
+            std::fs::write(&acked_path, acked.into_inner().unwrap().join("\n"))?;
+            // Simulate abrupt process exit without calling `engine.close()`.
+            std::mem::forget(engine);
+            std::process::exit(0);
+        }
+
+        let directory = tempdir()?;
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("TOYKV_") {
+                command.env_remove(key);
+            }
+        }
+        let output = command
+            .arg("--exact")
+            .arg("lsm_storage::tests::failpoint_v8_default_native_async_crash_recovery")
+            .arg("--nocapture")
+            .env(CHILD_DIR_ENV, directory.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "default native async crash child failed: stdout={}, stderr={}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -49043,8 +49203,8 @@ mod tests {
         engine.close()?;
         drop(engine);
 
-        // Reopen without Native Async override -> resolves default Caller mode and recovers all
-        // keys.
+        // Reopen without Native Async override -> defaults to NativeAsync for eligible V8 Parallel
+        // WALs and recovers all keys.
         let reopened = KvEngine::open(&db_dir, options)?;
         reopened.resume_pitr(repo_dir)?;
         assert_eq!(
@@ -49054,14 +49214,7 @@ mod tests {
                 .load()
                 .memtable
                 .v8_durability_config_for_test(),
-            Some((
-                false,
-                false,
-                WalV8WorkerDurabilityStateMode::Coordinator,
-                WalV8WorkerCoalesceMode::Dynamic,
-                WalV8WorkerCoordinatorRetryMode::Timer,
-                200_u64,
-            ))
+            expected_native_async
         );
         assert_eq!(reopened.get(b"u5a-k1")?.as_deref(), Some(b"v1".as_slice()));
         assert_eq!(reopened.get(b"u5a-k2")?.as_deref(), Some(b"v2".as_slice()));

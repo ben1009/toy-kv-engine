@@ -895,14 +895,52 @@ pub(crate) fn with_v8_native_async_for_test<T>(run: impl FnOnce() -> T) -> T {
     with_v8_requested_config_for_test(WalV8RequestedConfig::native_async(), run)
 }
 
-fn worker_durability_enabled_from_environment() -> bool {
+fn worker_durability_override_from_value(value: Option<&std::ffi::OsStr>) -> Result<Option<bool>> {
     #[cfg(test)]
     if let Some(enabled) = WAL_V8_TEST_WORKER_DURABILITY_OVERRIDE.with(std::cell::Cell::get) {
-        return enabled;
+        return Ok(Some(enabled));
     }
 
-    std::env::var_os("TOYKV_WAL_V8_WORKER_DURABILITY")
-        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("TOYKV_WAL_V8_WORKER_DURABILITY must be valid UTF-8"))?;
+    if text == "1" || text.eq_ignore_ascii_case("true") {
+        Ok(Some(true))
+    } else if text == "0" || text.eq_ignore_ascii_case("false") {
+        Ok(Some(false))
+    } else {
+        anyhow::bail!(
+            "invalid TOYKV_WAL_V8_WORKER_DURABILITY={text:?}; expected 0, 1, false, or true"
+        )
+    }
+}
+
+fn native_async_default_eligible(base: &WalV8RequestedConfig) -> bool {
+    let core_eligible = base.profile == WalV8Profile::Candidate
+        && base.data_backend == WalV8DataBackendKind::Worker
+        && base.direct_completion_enabled
+        && base.progress_mode.uses_ring()
+        && base.frontier_mode == WalV8FrontierWriteMode::Direct;
+    #[cfg(feature = "bench")]
+    {
+        core_eligible
+            && !matches!(
+                base.extent_preparation,
+                Some(WalV8BenchExtentOverride::Mode(
+                    WalExtentPreparationMode::SlidingFallocate
+                        | WalExtentPreparationMode::Fallocate
+                        | WalExtentPreparationMode::Initialize,
+                    _,
+                ))
+            )
+    }
+    #[cfg(not(feature = "bench"))]
+    {
+        core_eligible
+    }
 }
 
 fn segment_durability_driver_enabled_from_environment() -> bool {
@@ -2333,6 +2371,16 @@ impl WalV8RequestedConfig {
         let durability_ready_data_drain_cap = durability_ready_data_drain_cap_from_environment()?;
         #[cfg(feature = "bench")]
         let point_direct_frame_enabled = point_direct_frame_from_environment()?;
+        let mut eligibility_base = base;
+        eligibility_base.profile = profile;
+        eligibility_base.progress_mode = progress_mode;
+        eligibility_base.direct_completion_enabled = direct_completion_enabled;
+        eligibility_base.frontier_mode = frontier_mode;
+        eligibility_base.data_backend = data_backend;
+        #[cfg(feature = "bench")]
+        {
+            eligibility_base.extent_preparation = extent_preparation;
+        }
         let (
             segment_durability_driver_enabled,
             worker_durability_enabled,
@@ -2342,7 +2390,7 @@ impl WalV8RequestedConfig {
             worker_extent_pending_retry_mode,
             worker_durability_state_mode,
         ) = resolve_durability_settings_from_values(
-            &base,
+            &eligibility_base,
             std::env::var_os(WAL_V8_DURABILITY_MODE_ENV).as_deref(),
             std::env::var_os("TOYKV_WAL_V8_WORKER_DURABILITY").as_deref(),
             #[cfg(feature = "bench")]
@@ -2399,6 +2447,17 @@ impl WalV8RequestedConfig {
             #[cfg(feature = "bench")]
             worker_critical_path_enabled,
         })
+    }
+
+    fn with_caller_durability(mut self) -> Self {
+        self.segment_durability_driver_enabled = false;
+        self.worker_durability_enabled = false;
+        self.worker_coalesce_mode = WalV8WorkerCoalesceMode::Dynamic;
+        self.worker_coordinator_retry_us = DEFAULT_WORKER_COORDINATOR_RETRY_US;
+        self.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::Timer;
+        self.worker_extent_pending_retry_mode = WalV8WorkerExtentPendingRetryMode::Timer;
+        self.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::Coordinator;
+        self
     }
 
     pub(crate) fn with_progress_and_completion(
@@ -2460,21 +2519,56 @@ fn resolve_durability_settings_from_values(
             "{WAL_V8_DURABILITY_MODE_ENV} and TOYKV_BENCH_V8_SEGMENT_DURABILITY_DRIVER cannot both be set"
         );
     }
+    let mut default_selected_native_async = false;
     let (segment_durability_driver_enabled, worker_durability_enabled) =
         match explicit_durability_mode {
             Some(WalV8DurabilityMode::Caller) => (false, false),
             Some(WalV8DurabilityMode::Segment) => (true, false),
             Some(WalV8DurabilityMode::NativeAsync) => (false, true),
-            None => (
-                segment_durability_driver_enabled_from_environment(),
-                worker_durability_enabled_from_environment(),
-            ),
+            None => {
+                #[cfg(feature = "bench")]
+                let segment_driver_enabled = {
+                    #[cfg(test)]
+                    {
+                        WAL_V8_TEST_SEGMENT_DRIVER_OVERRIDE
+                            .with(std::cell::Cell::get)
+                            .unwrap_or_else(|| {
+                                segment_driver_value.is_some_and(|value| {
+                                    value == "1" || value.eq_ignore_ascii_case("true")
+                                })
+                            })
+                    }
+                    #[cfg(not(test))]
+                    {
+                        segment_driver_value
+                            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+                    }
+                };
+                #[cfg(not(feature = "bench"))]
+                let segment_driver_enabled = segment_durability_driver_enabled_from_environment();
+                let worker_override =
+                    worker_durability_override_from_value(worker_durability_value)?;
+                ensure!(
+                    !(segment_driver_enabled && worker_override == Some(true)),
+                    "v8 embedded worker durability cannot be enabled together with segment_durability_driver_enabled"
+                );
+                if segment_driver_enabled {
+                    (true, false)
+                } else if let Some(enabled) = worker_override {
+                    (false, enabled)
+                } else if native_async_default_eligible(base) {
+                    default_selected_native_async = true;
+                    (false, true)
+                } else {
+                    (false, false)
+                }
+            }
         };
     let native_async_production_defaults = explicit_durability_mode
         == Some(WalV8DurabilityMode::NativeAsync)
-        || (cfg!(not(feature = "bench"))
-            && explicit_durability_mode.is_none()
-            && worker_durability_enabled);
+        || (worker_durability_enabled
+            && (default_selected_native_async
+                || (cfg!(not(feature = "bench")) && explicit_durability_mode.is_none())));
     #[cfg(feature = "bench")]
     let worker_coalesce_mode = if std::env::var_os(WAL_V8_WORKER_COALESCE_ENV).is_some() {
         WalV8WorkerCoalesceMode::from_environment()?
@@ -15897,7 +15991,8 @@ impl WalV8LeaderWriter {
         let direct_completion_enabled =
             production_direct_completion_enabled_from_environment(progress_mode)?;
         let requested = WalV8RequestedConfig::from_environment()?
-            .with_progress_and_completion(progress_mode, direct_completion_enabled);
+            .with_progress_and_completion(progress_mode, direct_completion_enabled)
+            .with_caller_durability();
 
         self.into_parallel_with_worker_file_config_and_overrides(
             worker_file,
@@ -15919,7 +16014,8 @@ impl WalV8LeaderWriter {
         #[cfg(test)] extent_strategy_override: Option<(WalV8ExtentPreparationStrategy, u64)>,
     ) -> Result<WalV8ParallelWriter> {
         let mut requested = WalV8RequestedConfig::from_environment()?
-            .with_progress_and_completion(progress_mode, direct_completion_enabled);
+            .with_progress_and_completion(progress_mode, direct_completion_enabled)
+            .with_caller_durability();
         requested.frontier_mode = frontier_mode;
 
         self.into_parallel_with_worker_file_config_and_overrides(
@@ -22822,7 +22918,14 @@ mod tests {
                         FRAME_LEN_U64,
                         sync_file,
                     )?;
-                    leader.into_parallel_with_worker_file(worker_file)?
+                    if requested_candidate {
+                        with_v8_requested_config_for_test(
+                            WalV8RequestedConfig::candidate(),
+                            || leader.into_parallel_with_worker_file(worker_file),
+                        )?
+                    } else {
+                        leader.into_parallel_with_worker_file(worker_file)?
+                    }
                 } else {
                     open_writer(wal_path, &installed)?
                         .into_parallel_with_worker_file(worker_file)?
@@ -22872,14 +22975,18 @@ mod tests {
                     FRAME_LEN_U64,
                     sync_file,
                 )?;
-                leader.into_parallel_with_worker_file(worker_file)?
+                with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+                    leader.into_parallel_with_worker_file(worker_file)
+                })?
             } else if requested_direct_frontier {
                 let worker_file = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .custom_flags(libc::O_DIRECT)
                     .open(wal_path)?;
-                open_writer(wal_path, &installed)?.into_parallel_with_worker_file(worker_file)?
+                with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+                    open_writer(wal_path, &installed)?.into_parallel_with_worker_file(worker_file)
+                })?
             } else {
                 open_writer(wal_path, &installed)?.into_parallel()?
             };
@@ -23199,7 +23306,9 @@ mod tests {
         )?;
         assert_eq!(installed.next_ticket, 1);
 
-        let writer = open_writer(&path, &installed)?.into_parallel()?;
+        let writer = with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+            open_writer(&path, &installed)?.into_parallel()
+        })?;
         let profile = Arc::new(crate::mem_table::WriteProfile::default());
         writer.set_write_profile(Arc::clone(&profile))?;
         writer.set_wal_sync_diagnostics_enabled(&profile, true)?;
@@ -24218,7 +24327,10 @@ mod tests {
         let path = directory.path().join("active-direct-point-ooo-v8.wal");
         let header = header();
         let installed = install_empty(&path, header)?;
-        let writer = Arc::new(open_writer(&path, &installed)?.into_parallel()?);
+        let writer = Arc::new(with_v8_requested_config_for_test(
+            WalV8RequestedConfig::candidate(),
+            || open_writer(&path, &installed)?.into_parallel(),
+        )?);
         let first_batch = batch(10);
         let first_prepared = writer.preflight_batch(&first_batch, LIVE_WAL_V5_LIMITS)?;
         let second_batch = batch(20);
@@ -24651,8 +24763,10 @@ mod tests {
         );
         // SAFETY: sync_fd was returned by open and ownership transfers to File.
         let sync_file = unsafe { File::from_raw_fd(sync_fd) };
-        let writer = WalV8LeaderWriter::new(write_file, sync_file, &installed, MAX_WAL_FILE_SIZE)?
-            .into_parallel()?;
+        let writer = with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+            WalV8LeaderWriter::new(write_file, sync_file, &installed, MAX_WAL_FILE_SIZE)?
+                .into_parallel()
+        })?;
         let first_batch = batch(10);
         let prepared = writer.preflight_batch(&first_batch, LIVE_WAL_V5_LIMITS)?;
         let mut data_buffer = DirectBuf::new(prepared.frame_buffer_bytes());
@@ -24721,7 +24835,9 @@ mod tests {
         let path = directory.path().join("admitted-groups.wal");
         let header = header();
         let installed = install_empty(&path, header)?;
-        let writer = open_writer(&path, &installed)?.into_parallel()?;
+        let writer = with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+            open_writer(&path, &installed)?.into_parallel()
+        })?;
         writer
             .io
             .group_join_micros
@@ -24789,7 +24905,9 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("small-data-group.wal");
         let installed = install_empty(&path, header())?;
-        let writer = open_writer(&path, &installed)?.into_parallel()?;
+        let writer = with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+            open_writer(&path, &installed)?.into_parallel()
+        })?;
         writer
             .io
             .group_join_micros
@@ -25226,7 +25344,10 @@ mod tests {
         let path = directory.path().join("active-v8.wal");
         let header = header();
         let installed = install_empty(&path, header)?;
-        let writer = Arc::new(open_writer(&path, &installed)?.into_parallel()?);
+        let writer = Arc::new(with_v8_requested_config_for_test(
+            WalV8RequestedConfig::candidate(),
+            || open_writer(&path, &installed)?.into_parallel(),
+        )?);
         let first_batch = batch(10);
         let second_batch = batch(20);
         let first_prepared = writer.preflight_batch(&first_batch, LIVE_WAL_V5_LIMITS)?;
@@ -25355,13 +25476,16 @@ mod tests {
         let directory = tempfile::tempdir_in(parent)?;
         let path = directory.path().join("accounted-v8.wal");
         let installed = install_empty(&path, header())?;
-        let (writer, owner, preallocator) = open_extent_accounted_parallel_writer(
-            &path,
-            &installed,
-            SEGMENT_LIMIT,
-            2 * SEGMENT_LIMIT,
-            WINDOW_BYTES,
-        )?;
+        let (writer, owner, preallocator) =
+            with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+                open_extent_accounted_parallel_writer(
+                    &path,
+                    &installed,
+                    SEGMENT_LIMIT,
+                    2 * SEGMENT_LIMIT,
+                    WINDOW_BYTES,
+                )
+            })?;
 
         let mut previous_frontier_end = installed.image_len;
         // Each single-entry commit advances one DATA frame and one FRONTIER frame.
@@ -25413,14 +25537,16 @@ mod tests {
         let path = directory.path().join("lookahead-recovery-v8.wal");
         let installed = install_empty(&path, header())?;
         let (writer, owner, preallocator) =
-            match open_extent_accounted_parallel_writer_with_lookahead(
-                &path,
-                &installed,
-                SEGMENT_LIMIT,
-                2 * SEGMENT_LIMIT,
-                WINDOW_BYTES,
-                true,
-            ) {
+            match with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+                open_extent_accounted_parallel_writer_with_lookahead(
+                    &path,
+                    &installed,
+                    SEGMENT_LIMIT,
+                    2 * SEGMENT_LIMIT,
+                    WINDOW_BYTES,
+                    true,
+                )
+            }) {
                 Ok(writer) => writer,
                 Err(error) if is_io_uring_unavailable_error(&error) => {
                     eprintln!("skipping test (io_uring unavailable): {error:#}");
@@ -25492,13 +25618,16 @@ mod tests {
         let directory = tempfile::tempdir_in(parent)?;
         let path = directory.path().join("pressured-v8.wal");
         let installed = install_empty(&path, header())?;
-        let (writer, owner, preallocator) = open_extent_accounted_parallel_writer(
-            &path,
-            &installed,
-            SEGMENT_LIMIT,
-            2 * SEGMENT_LIMIT + FRAME_LEN_U64,
-            WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES,
-        )?;
+        let (writer, owner, preallocator) =
+            with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+                open_extent_accounted_parallel_writer(
+                    &path,
+                    &installed,
+                    SEGMENT_LIMIT,
+                    2 * SEGMENT_LIMIT + FRAME_LEN_U64,
+                    WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES,
+                )
+            })?;
         let batches = [batch(10), batch(20)];
         for batch in &batches {
             writer.append_prepared_batch(
@@ -38963,6 +39092,92 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn engine_default_pitr_v8_parallel_uses_native_async_rotation_and_recovery() -> Result<()> {
+        use crate::{
+            lsm_storage::{KvEngine, LsmStorageOptions},
+            pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions},
+            tests::harness::is_io_uring_unavailable_error as engine_io_uring_unavailable,
+            wal::WalIoMode,
+        };
+
+        let root = tempfile::tempdir()?;
+        let db = root.path().join("db");
+        let repo = root.path().join("repo");
+        let options = || {
+            let mut opts = LsmStorageOptions::default_for_test();
+            opts.enable_wal = true;
+            opts.target_sst_size = 1 << 20;
+            opts
+        };
+
+        let engine = match KvEngine::open_with_wal_io_mode(&db, options(), WalIoMode::Parallel) {
+            Ok(engine) => engine,
+            Err(error) if engine_io_uring_unavailable(&error) => {
+                eprintln!("skipping test (io_uring unavailable)");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(PitrOptions {
+            repository: repo,
+            config: PersistedPitrConfig {
+                archive_interval: Duration::from_millis(50),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 64 * 1024 * 1024,
+            },
+            runtime: PitrRuntimeOptions::default(),
+        })?;
+
+        let initial_memtable = Arc::clone(&engine.inner.state.load().memtable);
+        assert!(
+            initial_memtable.v8_worker_durability_enabled(),
+            "zero-override V8 PITR Parallel WAL must default to NativeAsync worker durability"
+        );
+        assert_eq!(
+            initial_memtable.v8_worker_writev_and_drain_cap_for_test(),
+            Some((16, Some(0))),
+            "zero-override V8 PITR Parallel WAL must default to writev=16 and drain_cap=Some(0)"
+        );
+        engine.put(b"k1", b"v1")?;
+        engine.put(b"k2", b"v2")?;
+
+        let rotate_deadline = Instant::now() + Duration::from_secs(5);
+        let rotated_memtable = loop {
+            let current = Arc::clone(&engine.inner.state.load().memtable);
+            if !Arc::ptr_eq(&current, &initial_memtable) {
+                break current;
+            }
+            ensure!(
+                Instant::now() < rotate_deadline,
+                "V8 PITR archiver did not rotate the active WAL segment in time"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            rotated_memtable.v8_worker_durability_enabled(),
+            "rotated successor V8 PITR WAL must inherit NativeAsync worker durability"
+        );
+        assert_eq!(
+            rotated_memtable.v8_worker_writev_and_drain_cap_for_test(),
+            Some((16, Some(0))),
+            "rotated successor V8 PITR WAL must inherit writev=16 and drain_cap=Some(0)"
+        );
+        engine.put(b"k3", b"v3")?;
+        engine.put(b"k4", b"v4")?;
+        engine.sync()?;
+        engine.close()?;
+
+        let reopened = KvEngine::open_with_wal_io_mode(&db, options(), WalIoMode::Parallel)?;
+        assert_eq!(reopened.get(b"k1")?.as_deref(), Some(&b"v1"[..]));
+        assert_eq!(reopened.get(b"k2")?.as_deref(), Some(&b"v2"[..]));
+        assert_eq!(reopened.get(b"k3")?.as_deref(), Some(&b"v3"[..]));
+        assert_eq!(reopened.get(b"k4")?.as_deref(), Some(&b"v4"[..]));
+        reopened.close()?;
+        Ok(())
+    }
+
     #[cfg(feature = "chaos-testing")]
     #[test]
     fn failpoint_worker_durability_crashes_at_durability_boundaries() -> Result<()> {
@@ -41848,21 +42063,25 @@ mod tests {
             pitr_writer_format: crate::PitrWriterFormat::V8,
             ..crate::lsm_storage::LsmStorageOptions::default_for_test()
         };
-        let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
-            &db,
-            opts,
-            crate::wal::WalIoMode::Parallel,
-        )?;
-        engine.enable_pitr(crate::pitr::api::PitrOptions {
-            repository: repo,
-            config: crate::pitr::api::PersistedPitrConfig {
-                archive_interval: Duration::from_secs(60),
-                max_segment_bytes: 64 * 1024 * 1024,
-                max_unarchived_bytes: 128 * 1024 * 1024,
-                max_source_spool_bytes: 512 * 1024 * 1024,
-            },
-            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
-        })?;
+        let engine =
+            with_v8_segment_driver_for_test(|| -> Result<Arc<crate::lsm_storage::KvEngine>> {
+                let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                    &db,
+                    opts,
+                    crate::wal::WalIoMode::Parallel,
+                )?;
+                engine.enable_pitr(crate::pitr::api::PitrOptions {
+                    repository: repo,
+                    config: crate::pitr::api::PersistedPitrConfig {
+                        archive_interval: Duration::from_secs(60),
+                        max_segment_bytes: 64 * 1024 * 1024,
+                        max_unarchived_bytes: 128 * 1024 * 1024,
+                        max_source_spool_bytes: 512 * 1024 * 1024,
+                    },
+                    runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                })?;
+                Ok(engine)
+            })?;
 
         // Disabled mode records nothing.
         engine.set_wal_v8_durability_cycle_trace(false, 1)?;
@@ -44831,6 +45050,69 @@ mod tests {
     }
 
     #[test]
+    fn rfc039_v8_default_native_async_buffered_fallback_e2e_write_and_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rfc039_default_na_buffered_fallback.wal");
+        let wal_header = header();
+        let installed = install_empty(&path, wal_header)?;
+
+        let buffered_worker_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let writer = match open_writer(&path, &installed)?
+            .into_parallel_with_worker_file(buffered_worker_file)
+        {
+            Ok(writer) => writer,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping buffered fallback e2e test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let owner = Arc::new(WalV8ParallelOwner::open(writer)?);
+        assert!(owner.worker_durability_enabled());
+        assert!(!owner.effective_config.o_direct_worker);
+        assert_eq!(
+            owner.effective_config.frontier_mode,
+            WalV8FrontierWriteMode::Buffered
+        );
+
+        const TOTAL: u64 = 4;
+        let mut tickets = Vec::new();
+        for seq in 1..=TOTAL {
+            let b = batch(seq);
+            let p = owner.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let j = owner.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p),
+                seq,
+                b.recorded_at,
+            )?;
+            tickets.push(j.assignment().segment_ticket);
+            j.finish()?;
+        }
+        for ticket in tickets {
+            owner.wait_durable(ticket)?;
+        }
+        owner.close_segment_driver()?;
+        assert_eq!(owner.coordinator.durable_ticket_end(), TOTAL);
+        let durable_frontier = owner.frontier.lock().frontier;
+        drop(owner);
+
+        let recovered = super::super::install::recover_and_install_active(
+            &path,
+            &[boundary_for(wal_header, durable_frontier)],
+            wal_header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(recovered.active_boundary.ticket_end, TOTAL);
+        assert_eq!(replayed_batches(&path, &recovered)?.len(), TOTAL as usize);
+        Ok(())
+    }
+
+    #[test]
     fn rfc039_v8_native_async_data_writev_e2e_write_and_recovery() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("rfc039_native_async_writev_e2e.wal");
@@ -45101,7 +45383,7 @@ mod tests {
 
         let base = WalV8RequestedConfig::candidate();
 
-        // 1. No env vars -> Caller default.
+        // 1. No env vars with eligible Candidate base -> NativeAsync default.
         let default_resolved = super::resolve_durability_settings_from_values(
             &base,
             None,
@@ -45113,6 +45395,29 @@ mod tests {
             default_resolved,
             (
                 false,
+                true,
+                super::WalV8WorkerCoalesceMode::Short,
+                super::NATIVE_ASYNC_COORDINATOR_RETRY_US,
+                super::WalV8WorkerCoordinatorRetryMode::EventDriven,
+                super::WalV8WorkerExtentPendingRetryMode::EventDriven,
+                super::WalV8WorkerDurabilityStateMode::WorkerLocal,
+            )
+        );
+
+        // 1b. No env vars with ineligible base (legacy, adaptive, buffered frontier) -> Caller
+        // fallback.
+        let legacy_base = WalV8RequestedConfig::legacy();
+        let legacy_resolved = super::resolve_durability_settings_from_values(
+            &legacy_base,
+            None,
+            None,
+            #[cfg(feature = "bench")]
+            None,
+        )?;
+        assert_eq!(
+            legacy_resolved,
+            (
+                false,
                 false,
                 super::WalV8WorkerCoalesceMode::Dynamic,
                 super::DEFAULT_WORKER_COORDINATOR_RETRY_US,
@@ -45120,6 +45425,80 @@ mod tests {
                 super::WalV8WorkerExtentPendingRetryMode::Timer,
                 super::WalV8WorkerDurabilityStateMode::Coordinator,
             )
+        );
+
+        let mut adaptive_base = WalV8RequestedConfig::candidate();
+        adaptive_base.data_backend = super::WalV8DataBackendKind::Adaptive;
+        let adaptive_resolved = super::resolve_durability_settings_from_values(
+            &adaptive_base,
+            None,
+            None,
+            #[cfg(feature = "bench")]
+            None,
+        )?;
+        assert!(!adaptive_resolved.0 && !adaptive_resolved.1);
+
+        let mut buffered_frontier_base = WalV8RequestedConfig::candidate();
+        buffered_frontier_base.frontier_mode = super::WalV8FrontierWriteMode::Buffered;
+        let buffered_frontier_resolved = super::resolve_durability_settings_from_values(
+            &buffered_frontier_base,
+            None,
+            None,
+            #[cfg(feature = "bench")]
+            None,
+        )?;
+        assert!(!buffered_frontier_resolved.0 && !buffered_frontier_resolved.1);
+
+        // 1c. Explicit legacy env opt-out (`TOYKV_WAL_V8_WORKER_DURABILITY=0`) -> Caller fallback.
+        let explicit_disable_resolved = super::resolve_durability_settings_from_values(
+            &base,
+            None,
+            Some(OsStr::new("0")),
+            #[cfg(feature = "bench")]
+            None,
+        )?;
+        assert!(!explicit_disable_resolved.0 && !explicit_disable_resolved.1);
+
+        // 1d. Invalid `TOYKV_WAL_V8_WORKER_DURABILITY` -> explicit error (never silently enables
+        // NativeAsync).
+        for bad in ["yes", "2", ""] {
+            assert!(
+                super::resolve_durability_settings_from_values(
+                    &base,
+                    None,
+                    Some(OsStr::new(bad)),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .is_err(),
+                "expected invalid worker durability value {bad:?} to fail"
+            );
+        }
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = OsStr::from_bytes(&[0xff, 0xfe]);
+            assert!(
+                super::resolve_durability_settings_from_values(
+                    &base,
+                    None,
+                    Some(non_utf8),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .is_err()
+            );
+        }
+
+        // 1e. Conflicting legacy segment driver + worker durability -> fail closed.
+        #[cfg(feature = "bench")]
+        assert!(
+            super::resolve_durability_settings_from_values(
+                &base,
+                None,
+                Some(OsStr::new("1")),
+                Some(OsStr::new("1")),
+            )
+            .is_err()
         );
 
         // 2. Explicit `native_async` -> WorkerLocal + Short + EventDriven + 5 us.

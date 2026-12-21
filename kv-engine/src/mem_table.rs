@@ -9538,12 +9538,17 @@ mod tests {
                 let path = directory.path().join("active-v8.wal");
                 let (header, anchor) = install_empty_v8(&path)?;
                 let installed = recover_v8(&path, header, &[anchor])?;
-                let (memtable, max_ts) = MemTable::recover_from_v8_active(
-                    8,
-                    false,
-                    &path,
-                    installed,
-                    TEST_V8_MAX_IMAGE_LEN,
+                let (memtable, max_ts) = crate::wal::v8::leader::with_v8_requested_config_for_test(
+                    crate::wal::v8::leader::WalV8RequestedConfig::candidate(),
+                    || {
+                        MemTable::recover_from_v8_active(
+                            8,
+                            false,
+                            &path,
+                            installed,
+                            TEST_V8_MAX_IMAGE_LEN,
+                        )
+                    },
                 )?;
                 let mvcc = LsmMvccInner::new(max_ts);
                 failpoint::cfg("wal.v8.leader.fdatasync", action).expect("arm v8 sync failure");
