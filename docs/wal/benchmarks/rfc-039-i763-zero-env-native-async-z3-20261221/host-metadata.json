@@ -1,0 +1,18 @@
+{
+  "timestamp_utc": "2026-12-21T01:41:36.874112+00:00",
+  "kernel": "7.0.0-1021-gcp",
+  "machine": "x86_64",
+  "mount_source": "/dev/nvme1n1",
+  "nvme_device": "nvme1n1",
+  "cpu_count": 16,
+  "sha": "59c928e15d426c9c3c91269a7d6951cebe7025b8",
+  "arm_envs": {
+    "arm_a": {
+      "TOYKV_WAL_V8_DURABILITY_MODE": "caller"
+    },
+    "arm_b": {
+      "TOYKV_WAL_V8_DURABILITY_MODE": "native_async"
+    },
+    "arm_c": {}
+  }
+}
