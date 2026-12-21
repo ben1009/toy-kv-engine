@@ -2476,6 +2476,13 @@ impl WalV8RequestedConfig {
         })
     }
 
+    pub(crate) fn resolved_max_inflight_tickets(&self) -> usize {
+        resolve_v8_max_inflight_tickets(
+            self.max_inflight_tickets_override,
+            self.worker_durability_enabled,
+        )
+    }
+
     fn with_caller_durability(mut self) -> Self {
         self.segment_durability_driver_enabled = false;
         self.worker_durability_enabled = false;
@@ -15685,13 +15692,15 @@ impl WalV8AdmissionPublisher for WalV8LeaderAdmissionPublisher<'_> {
 }
 
 impl WalV8LeaderWriter {
-    /// Resume a writer with image-bound source and recovery-workspace charges.
-    pub(crate) fn new_with_reservation_owner(
+    /// Resume a writer with image-bound source and recovery-workspace charges
+    /// using an already-resolved inflight ticket window when provided.
+    pub(crate) fn new_with_reservation_owner_and_max_inflight_tickets(
         write_file: File,
         sync_file: File,
         installed: &WalV8InstalledRecovery,
         max_file_size: u64,
         reservation_owner: Arc<WalV8ReservationOwner>,
+        max_inflight_tickets: Option<usize>,
     ) -> Result<Self> {
         reservation_owner.validate_image_and_workspace(installed, max_file_size)?;
 
@@ -15701,6 +15710,26 @@ impl WalV8LeaderWriter {
             installed,
             max_file_size,
             Some(reservation_owner),
+            max_inflight_tickets,
+        )
+    }
+
+    /// Resume a writer with image-bound source and recovery-workspace charges.
+    #[cfg(test)]
+    pub(crate) fn new_with_reservation_owner(
+        write_file: File,
+        sync_file: File,
+        installed: &WalV8InstalledRecovery,
+        max_file_size: u64,
+        reservation_owner: Arc<WalV8ReservationOwner>,
+    ) -> Result<Self> {
+        Self::new_with_reservation_owner_and_max_inflight_tickets(
+            write_file,
+            sync_file,
+            installed,
+            max_file_size,
+            reservation_owner,
+            None,
         )
     }
 
@@ -15712,7 +15741,7 @@ impl WalV8LeaderWriter {
         installed: &WalV8InstalledRecovery,
         max_file_size: u64,
     ) -> Result<Self> {
-        Self::new_inner(write_file, sync_file, installed, max_file_size, None)
+        Self::new_inner(write_file, sync_file, installed, max_file_size, None, None)
     }
 
     fn new_inner(
@@ -15721,6 +15750,7 @@ impl WalV8LeaderWriter {
         installed: &WalV8InstalledRecovery,
         max_file_size: u64,
         reservation_owner: Option<Arc<WalV8ReservationOwner>>,
+        max_inflight_tickets_override: Option<usize>,
     ) -> Result<Self> {
         ensure!(
             max_file_size >= installed.image_len && max_file_size <= MAX_WAL_FILE_SIZE,
@@ -15787,13 +15817,16 @@ impl WalV8LeaderWriter {
                 && installed.next_ticket == installed.active_boundary.ticket_end,
             "installed v8 FRONTIER does not match its logical recovery boundary"
         );
-        let env_max_inflight_tickets = v8_max_inflight_tickets_from_env()?;
+        let base_max_inflight_tickets = match max_inflight_tickets_override {
+            Some(tickets) => tickets,
+            None => v8_max_inflight_tickets_from_env()?,
+        };
         #[cfg(test)]
         let max_inflight_tickets = V8_MAX_INFLIGHT_TICKETS_TEST_OVERRIDE
             .with(std::cell::Cell::get)
-            .unwrap_or(env_max_inflight_tickets);
+            .unwrap_or(base_max_inflight_tickets);
         #[cfg(not(test))]
-        let max_inflight_tickets = env_max_inflight_tickets;
+        let max_inflight_tickets = base_max_inflight_tickets;
         let coordinator = WalV8ParallelCoordinator::new(
             header,
             WalV8ParallelConfig {
@@ -39218,7 +39251,7 @@ mod tests {
             Err(error) => return Err(error),
         };
         engine.enable_pitr(PitrOptions {
-            repository: repo,
+            repository: repo.clone(),
             config: PersistedPitrConfig {
                 archive_interval: Duration::from_millis(50),
                 max_segment_bytes: 4 * 1024 * 1024,
@@ -39237,6 +39270,11 @@ mod tests {
             initial_memtable.v8_worker_writev_and_drain_cap_for_test(),
             Some((16, Some(0))),
             "zero-override V8 PITR Parallel WAL must default to writev=16 and drain_cap=Some(0)"
+        );
+        assert_eq!(
+            initial_memtable.v8_max_inflight_tickets(),
+            Some(512),
+            "zero-override V8 PITR Parallel WAL must default to W=512"
         );
         engine.put(b"k1", b"v1")?;
         engine.put(b"k2", b"v2")?;
@@ -39262,12 +39300,30 @@ mod tests {
             Some((16, Some(0))),
             "rotated successor V8 PITR WAL must inherit writev=16 and drain_cap=Some(0)"
         );
+        assert_eq!(
+            rotated_memtable.v8_max_inflight_tickets(),
+            Some(512),
+            "rotated successor V8 PITR WAL must inherit W=512"
+        );
         engine.put(b"k3", b"v3")?;
         engine.put(b"k4", b"v4")?;
         engine.sync()?;
         engine.close()?;
 
-        let reopened = KvEngine::open_with_wal_io_mode(&db, options(), WalIoMode::Parallel)?;
+        let mut reopen_opts = options();
+        reopen_opts.pitr_repository = Some(repo);
+        let reopened = KvEngine::open_with_wal_io_mode(&db, reopen_opts, WalIoMode::Parallel)?;
+        let reopened_memtable = Arc::clone(&reopened.inner.state.load().memtable);
+        assert!(reopened_memtable.v8_worker_durability_enabled());
+        assert_eq!(
+            reopened_memtable.v8_worker_writev_and_drain_cap_for_test(),
+            Some((16, Some(0)))
+        );
+        assert_eq!(
+            reopened_memtable.v8_max_inflight_tickets(),
+            Some(512),
+            "reopened zero-override V8 PITR Parallel WAL must default to W=512"
+        );
         assert_eq!(reopened.get(b"k1")?.as_deref(), Some(&b"v1"[..]));
         assert_eq!(reopened.get(b"k2")?.as_deref(), Some(&b"v2"[..]));
         assert_eq!(reopened.get(b"k3")?.as_deref(), Some(&b"v3"[..]));

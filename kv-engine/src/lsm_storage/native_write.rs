@@ -4098,11 +4098,15 @@ mod tests {
             let retry_limit = retry_memtable.v8_max_inflight_tickets().unwrap();
             let mut retry_memtable_credits = Vec::with_capacity(retry_limit);
             for _ in 0..retry_limit {
-                let credit = retry_memtable
-                    .acquire_v8_async_resource_credit(point_bytes)
-                    .expect("retry_memtable supports V8 async credit")
-                    .await
-                    .unwrap();
+                let credit = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    retry_memtable
+                        .acquire_v8_async_resource_credit(point_bytes)
+                        .expect("retry_memtable supports V8 async credit"),
+                )
+                .await
+                .expect("timed out acquiring retry_memtable credit")
+                .unwrap();
                 retry_memtable_credits.push(credit);
             }
             assert_eq!(
