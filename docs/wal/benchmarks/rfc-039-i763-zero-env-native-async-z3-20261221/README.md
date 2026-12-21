@@ -35,7 +35,7 @@ Notes:
 - **Zero-env (`arm_c`) matches explicit `native_async` (`arm_b`)** within **−1.60% to +1.36%** across all 7 multi-threaded cells (`c16`, `c128`, `c256`, `c512`, `batch64`, `mixed`, `rotation_c256`).
 - **`c1_point` per-rep TPS**: `arm_a` = `[5,629.0, 5,412.7, 5,699.5]`, `arm_b` = `[10,564.6, 10,416.4, 10,762.5]`, `arm_c` = `[8,405.4, 10,634.5, 8,804.3]`. Even with two reps in the bimodal `8.4–8.8K` C1 band previously observed in #799/#801, `arm_c` is **1.66× faster** than `arm_a` (`caller`).
 - **`rotation_c256`** used `--target-sst-size 8388608 --memtable-limit 2` (`128,000` puts, ~16 WAL segment rotations per run; ~1.2 s wall time for `arm_b`/`arm_c` vs ~35–39 s for `arm_a`).
-- **Why `c128/c256/c512` sit at ~121–123K TPS here vs ~198–251K TPS in #801**: this suite intentionally left all tuning env vars unset, so `W` defaulted to `128`, `P` defaulted to `4`, and `EXTENT_LOOKAHEAD` stayed at its default rather than the explicit `W=256/512, P=16, EXTENT_LOOKAHEAD=1` used in #801.
+- **Why `c128/c256/c512` sit at ~121–123K TPS here vs ~198–251K TPS in #801**: this suite intentionally left all tuning env vars unset, so `W` defaulted to `32` (`DEFAULT_PARALLEL_INFLIGHT_TICKETS = 32` in `kv-engine/src/wal/v8/parallel.rs:54`), `P` defaulted to `4`, and `EXTENT_LOOKAHEAD` stayed at its default rather than the explicit `W=256/512, P=16, EXTENT_LOOKAHEAD=1` used in #801.
 
 ## Suite 2: Diagnostic Config-Equivalence Check (`C=128`, 2 runs)
 

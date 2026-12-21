@@ -1,0 +1,9 @@
+{
+  "sha": "6ff9243b0e1a326dfdf4cfbc1de4cef5f8eac7df",
+  "formal_bin": "/mnt/test-ssd/work/bins/write-perf-6ff9243b0e1a326dfdf4cfbc1de4cef5f8eac7df-formal",
+  "formal_bin_sha256": "f1c1c2df8a1cbe3a6f508baaf2b189f44415ac0fab9ce556339d56da326b3c4d",
+  "formal_build_s": 50.8,
+  "diag_bin": "/mnt/test-ssd/work/bins/write-perf-6ff9243b0e1a326dfdf4cfbc1de4cef5f8eac7df-diag",
+  "diag_bin_sha256": "4232ba9af71ff2aa8b057c07cc7945e054ac00a51f513f80925a8fa63d615a32",
+  "diag_build_s": 44.39
+}
