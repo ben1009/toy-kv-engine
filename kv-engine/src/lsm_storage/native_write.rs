@@ -5850,4 +5850,224 @@ mod tests {
         );
         engine.close_async().await.unwrap();
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v8_native_async_default_source_spool_quota_pressure_and_recovery() {
+        use crate::{
+            pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions},
+            tests::harness::is_io_uring_unavailable_error,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("db");
+        let repo = directory.path().join("repo");
+        let mut opts = options();
+        opts.target_sst_size = 256 * 1024;
+        opts.num_memtable_limit = 2;
+
+        let engine = match KvEngine::open_with_wal_io_mode(&db, opts.clone(), WalIoMode::Parallel) {
+            Ok(engine) => Arc::new(engine),
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping spool quota pressure test (io_uring unavailable): {error:#}");
+                return;
+            }
+            Err(error) => panic!("failed to open engine: {error:#}"),
+        };
+        engine
+            .enable_pitr(PitrOptions {
+                repository: repo.clone(),
+                config: PersistedPitrConfig {
+                    archive_interval: Duration::from_millis(50),
+                    max_segment_bytes: 512 * 1024,
+                    max_unarchived_bytes: 1024 * 1024,
+                    max_source_spool_bytes: 3 * 1024 * 1024,
+                },
+                runtime: PitrRuntimeOptions::default(),
+            })
+            .unwrap();
+
+        let initial_memtable = Arc::clone(&engine.inner.state.load().memtable);
+        assert!(initial_memtable.v8_worker_durability_enabled());
+        assert_eq!(
+            initial_memtable.v8_worker_writev_and_drain_cap_for_test(),
+            Some((16, Some(0)))
+        );
+        drop(initial_memtable);
+
+        // Write ~4 MiB of payload across 8 concurrent tasks against a 3 MiB
+        // source spool limit and 512 KiB segment limit to exercise rotations,
+        // flush/archive reclamation, and spool quota backpressure.
+        const TASKS: usize = 8;
+        const PUTS_PER_TASK: usize = 128;
+        let payload = vec![0x5a_u8; 4096];
+        let mut handles = Vec::with_capacity(TASKS);
+        for tid in 0..TASKS {
+            let engine = Arc::clone(&engine);
+            let value = payload.clone();
+            handles.push(tokio::spawn(async move {
+                let mut written = Vec::with_capacity(PUTS_PER_TASK);
+                for idx in 0..PUTS_PER_TASK {
+                    let key = format!("spool-{tid:02}-{idx:03}");
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                    loop {
+                        match engine.put_async(key.as_bytes(), &value).await {
+                            Ok(()) => {
+                                written.push(key);
+                                break;
+                            }
+                            Err(err) => {
+                                let msg = format!("{err:#}");
+                                if (msg.contains("segment rotation required")
+                                    || msg.contains("PITR barrier")
+                                    || msg.contains("logical WAL limit exceeded")
+                                    || msg.contains("seal index limit exceeded")
+                                    || msg.contains("InsufficientSourceSpool")
+                                    || msg.contains("source-spool"))
+                                    && tokio::time::Instant::now() < deadline
+                                {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                    continue;
+                                }
+                                panic!("unexpected put_async failure on {key}: {msg}");
+                            }
+                        }
+                    }
+                }
+                written
+            }));
+        }
+
+        let mut all_keys = Vec::with_capacity(TASKS * PUTS_PER_TASK);
+        for handle in handles {
+            all_keys.extend(
+                tokio::time::timeout(Duration::from_secs(60), handle)
+                    .await
+                    .expect("spool quota pressure workload must not deadlock")
+                    .unwrap(),
+            );
+        }
+
+        for key in &all_keys {
+            assert_eq!(
+                engine.get(key.as_bytes()).unwrap().as_deref(),
+                Some(payload.as_slice()),
+                "missing or mismatched key {key} before close"
+            );
+        }
+        engine.close_async().await.unwrap();
+        drop(engine);
+
+        let mut reopen_opts = opts;
+        reopen_opts.pitr_repository = Some(repo);
+        let reopened = KvEngine::open_with_wal_io_mode(&db, reopen_opts, WalIoMode::Parallel)
+            .expect("reopen after spool quota pressure");
+        for key in &all_keys {
+            assert_eq!(
+                reopened.get(key.as_bytes()).unwrap().as_deref(),
+                Some(payload.as_slice()),
+                "missing or mismatched key {key} after reopen"
+            );
+        }
+        reopened.close().unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", feature = "chaos-testing"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn failpoint_v8_native_async_fsync_cqe_failure_poisons_mvcc() {
+        use crate::{
+            chaos::failpoint::{self, FailScenario},
+            pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions},
+            tests::harness::is_io_uring_unavailable_error,
+        };
+
+        let _scenario = FailScenario::setup();
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("db");
+        let repo = directory.path().join("repo");
+
+        let engine = match KvEngine::open_with_wal_io_mode(&db, options(), WalIoMode::Parallel) {
+            Ok(engine) => engine,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping fsync CQE poison test (io_uring unavailable): {error:#}");
+                return;
+            }
+            Err(error) => panic!("failed to open engine: {error:#}"),
+        };
+        engine
+            .enable_pitr(PitrOptions {
+                repository: repo.clone(),
+                config: PersistedPitrConfig {
+                    archive_interval: Duration::from_secs(60),
+                    max_segment_bytes: 16 * 1024 * 1024,
+                    max_unarchived_bytes: 64 * 1024 * 1024,
+                    max_source_spool_bytes: 128 * 1024 * 1024,
+                },
+                runtime: PitrRuntimeOptions::default(),
+            })
+            .unwrap();
+        assert!(
+            engine
+                .inner
+                .state
+                .load()
+                .memtable
+                .v8_worker_durability_enabled()
+        );
+
+        engine.put_async(b"prefix", b"ok").await.unwrap();
+        assert_eq!(
+            engine.get(b"prefix").unwrap().as_deref(),
+            Some(b"ok".as_slice())
+        );
+
+        failpoint::cfg("wal.v8.worker.fsync_cqe_eio", "return").unwrap();
+        let failed = engine.put_async(b"failed", b"invisible").await;
+        failpoint::cfg("wal.v8.worker.fsync_cqe_eio", "off").unwrap();
+        assert!(
+            failed.is_err(),
+            "put_async must fail when worker Fsync CQE returns -EIO"
+        );
+        assert_eq!(
+            engine.get(b"prefix").unwrap().as_deref(),
+            Some(b"ok".as_slice())
+        );
+        assert_eq!(
+            engine.get(b"failed").unwrap(),
+            None,
+            "failed write must not be published to MVCC"
+        );
+        assert!(
+            engine.put_async(b"later-async", b"rejected").await.is_err(),
+            "subsequent async write must fail closed after Fsync CQE poison"
+        );
+        assert!(
+            engine.put(b"later-sync", b"rejected").is_err(),
+            "subsequent sync write must fail closed after Fsync CQE poison"
+        );
+        assert!(
+            engine.close_async().await.is_err(),
+            "close_async must surface poison error after Fsync CQE failure"
+        );
+        drop(engine);
+
+        let mut reopen_opts = options();
+        reopen_opts.pitr_repository = Some(repo);
+        let reopened = KvEngine::open_with_wal_io_mode(&db, reopen_opts, WalIoMode::Parallel)
+            .expect("reopen after Fsync CQE poison");
+        assert_eq!(
+            reopened.get(b"prefix").unwrap().as_deref(),
+            Some(b"ok".as_slice())
+        );
+        // Because DATA + FRONTIER frames were already written before the injected
+        // Fsync CQE -EIO, recovery after reopen may either omit or replay the
+        // CRC-valid frame; in-memory MVCC never published it before poison.
+        let recovered_failed = reopened.get(b"failed").unwrap();
+        assert!(
+            recovered_failed.is_none()
+                || recovered_failed.as_deref() == Some(b"invisible".as_slice()),
+            "unexpected recovered value for failed key: {recovered_failed:?}"
+        );
+        reopened.close().unwrap();
+    }
 }

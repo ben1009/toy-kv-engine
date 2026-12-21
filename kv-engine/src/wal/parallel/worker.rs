@@ -2581,6 +2581,17 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             WorkerSqeKind::Fsync => DurabilitySqeKind::Fsync,
             WorkerSqeKind::Data => unreachable!("durability_op cannot hold Data kind"),
         };
+        #[cfg(feature = "chaos-testing")]
+        let result = if durability_kind == DurabilitySqeKind::Fsync {
+            (|| {
+                crate::chaos::failpoint::fail_point!("wal.v8.worker.fsync_cqe_eio", |_| {
+                    -libc::EIO
+                });
+                result
+            })()
+        } else {
+            result
+        };
         Ok(CompletedDurabilityOp {
             kind: durability_kind,
             token: op.token,
