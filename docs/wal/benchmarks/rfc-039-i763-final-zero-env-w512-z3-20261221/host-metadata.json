@@ -1,0 +1,19 @@
+{
+  "timestamp_utc": "2026-12-21T08:24:03.438449+00:00",
+  "kernel": "7.0.0-1021-gcp",
+  "machine": "x86_64",
+  "mount_source": "/dev/nvme1n1",
+  "nvme_device": "nvme1n1",
+  "cpu_count": 16,
+  "sha": "a0cb5bf93adf262f5dceb848757e43c480e941c9",
+  "arm_envs": {
+    "arm_a": {
+      "TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS": "32"
+    },
+    "arm_b": {}
+  },
+  "arm_labels": {
+    "arm_a": "Rollback W=32 (NativeAsync, P=4, PointOnlyLookahead, writev=16, drain_cap=0)",
+    "arm_b": "Zero-env production default (NativeAsync, W=512, P=4, PointOnlyLookahead, writev=16, drain_cap=0)"
+  }
+}
