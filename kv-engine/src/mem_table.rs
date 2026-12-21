@@ -5336,12 +5336,15 @@ impl MemTable {
             wal_v8_config,
             |write, sync, installed| {
                 let owner = create_owner(installed)?;
-                let writer = crate::wal::v8::leader::WalV8LeaderWriter::new_with_reservation_owner(
+                let resolved_max_inflight = (io_mode == WalIoMode::Parallel)
+                    .then(|| wal_v8_config.resolved_max_inflight_tickets());
+                let writer = crate::wal::v8::leader::WalV8LeaderWriter::new_with_reservation_owner_and_max_inflight_tickets(
                     write,
                     sync,
                     installed,
                     max_file_size,
                     Arc::clone(&owner),
+                    resolved_max_inflight,
                 )?;
 
                 Ok((writer, Some(owner)))
