@@ -3952,10 +3952,7 @@ mod tests {
     fn v8_native_async_transaction_capacity_retry_reacquires_credit_asynchronously() {
         use crate::{
             tests::harness::is_io_uring_unavailable_error,
-            wal::v8::{
-                leader::{with_v8_max_inflight_tickets_for_test, with_v8_native_async_for_test},
-                prepare::PreparedWalV8Batch,
-            },
+            wal::v8::{leader::with_v8_max_inflight_tickets_for_test, prepare::PreparedWalV8Batch},
         };
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3967,7 +3964,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let database = dir.path().join("db");
             let repository = dir.path().join("repository");
-            let engine = with_v8_native_async_for_test(|| {
+            let mut requested = crate::wal::v8::leader::WalV8RequestedConfig::native_async();
+            requested.max_inflight_tickets_override = Some(32);
+            let engine = crate::wal::v8::leader::with_v8_requested_config_for_test(requested, || {
                 with_v8_max_inflight_tickets_for_test(1, || {
                     let engine = match KvEngine::open_with_wal_io_mode(
                         &database,

@@ -79,11 +79,11 @@ use super::{
     digest,
     install::WalV8InstalledRecovery,
     parallel::{
-        DEFAULT_PARALLEL_INFLIGHT_TICKETS, WalV8AsyncResourceCredit,
-        WalV8AsyncResourceCreditFuture, WalV8CompletedGroupEvent, WalV8DurabilityDriver,
-        WalV8FrontierReadySnapshot, WalV8FrontierReservation, WalV8ParallelAdmissionGuard,
-        WalV8ParallelConfig, WalV8ParallelCoordinator, WalV8PreparationReservation,
-        WalV8ProgressMode, WalV8ProgressTokenWait, WalV8ReadyPrefix,
+        DEFAULT_NATIVE_ASYNC_INFLIGHT_TICKETS, DEFAULT_PARALLEL_INFLIGHT_TICKETS,
+        WalV8AsyncResourceCredit, WalV8AsyncResourceCreditFuture, WalV8CompletedGroupEvent,
+        WalV8DurabilityDriver, WalV8FrontierReadySnapshot, WalV8FrontierReservation,
+        WalV8ParallelAdmissionGuard, WalV8ParallelConfig, WalV8ParallelCoordinator,
+        WalV8PreparationReservation, WalV8ProgressMode, WalV8ProgressTokenWait, WalV8ReadyPrefix,
         consume_progress_token_before_scan, wait_for_progress_token,
     },
     prepare::{
@@ -1529,23 +1529,25 @@ const NATIVE_ASYNC_COORDINATOR_RETRY_US: u64 = 5;
 const WAL_V8_DURABILITY_MODE_ENV: &str = "TOYKV_WAL_V8_DURABILITY_MODE";
 const WAL_V8_MAX_INFLIGHT_TICKETS_ENV: &str = "TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS";
 
-fn parse_v8_max_inflight_tickets(value: Option<&std::ffi::OsStr>) -> Result<usize> {
+fn parse_v8_max_inflight_tickets_override(
+    value: Option<&std::ffi::OsStr>,
+) -> Result<Option<usize>> {
     let Some(raw) = value else {
-        return Ok(DEFAULT_PARALLEL_INFLIGHT_TICKETS);
+        return Ok(None);
     };
     let text = raw
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("{WAL_V8_MAX_INFLIGHT_TICKETS_ENV} must be valid UTF-8"))?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Ok(DEFAULT_PARALLEL_INFLIGHT_TICKETS);
+        return Ok(None);
     }
     match trimmed.parse::<usize>() {
-        Ok(32) => Ok(32),
-        Ok(64) => Ok(64),
-        Ok(128) => Ok(128),
-        Ok(256) => Ok(256),
-        Ok(512) => Ok(512),
+        Ok(32) => Ok(Some(32)),
+        Ok(64) => Ok(Some(64)),
+        Ok(128) => Ok(Some(128)),
+        Ok(256) => Ok(Some(256)),
+        Ok(512) => Ok(Some(512)),
         Ok(other) => anyhow::bail!(
             "unsupported {WAL_V8_MAX_INFLIGHT_TICKETS_ENV}={other}; expected 32, 64, 128, 256, or 512"
         ),
@@ -1555,8 +1557,27 @@ fn parse_v8_max_inflight_tickets(value: Option<&std::ffi::OsStr>) -> Result<usiz
     }
 }
 
+fn resolve_v8_max_inflight_tickets(
+    explicit: Option<usize>,
+    worker_durability_enabled: bool,
+) -> usize {
+    explicit.unwrap_or(if worker_durability_enabled {
+        DEFAULT_NATIVE_ASYNC_INFLIGHT_TICKETS
+    } else {
+        DEFAULT_PARALLEL_INFLIGHT_TICKETS
+    })
+}
+
+#[cfg(test)]
+fn parse_v8_max_inflight_tickets(value: Option<&std::ffi::OsStr>) -> Result<usize> {
+    Ok(parse_v8_max_inflight_tickets_override(value)?.unwrap_or(DEFAULT_PARALLEL_INFLIGHT_TICKETS))
+}
+
 fn v8_max_inflight_tickets_from_env() -> Result<usize> {
-    parse_v8_max_inflight_tickets(std::env::var_os(WAL_V8_MAX_INFLIGHT_TICKETS_ENV).as_deref())
+    Ok(parse_v8_max_inflight_tickets_override(
+        std::env::var_os(WAL_V8_MAX_INFLIGHT_TICKETS_ENV).as_deref(),
+    )?
+    .unwrap_or(DEFAULT_PARALLEL_INFLIGHT_TICKETS))
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2104,6 +2125,7 @@ pub(crate) struct WalV8RequestedConfig {
     data_submit_ready_order: bool,
     data_writev_max_iovecs: Option<usize>,
     durability_ready_data_drain_cap: WalV8DurabilityReadyDataDrainCapConfig,
+    pub(crate) max_inflight_tickets_override: Option<usize>,
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
     worker_coalesce_mode: WalV8WorkerCoalesceMode,
@@ -2180,6 +2202,7 @@ impl WalV8RequestedConfig {
             data_submit_ready_order: false,
             data_writev_max_iovecs: None,
             durability_ready_data_drain_cap: WalV8DurabilityReadyDataDrainCapConfig::Default,
+            max_inflight_tickets_override: None,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: false,
             worker_coalesce_mode: WalV8WorkerCoalesceMode::Dynamic,
@@ -2404,6 +2427,9 @@ impl WalV8RequestedConfig {
         let worker_max_inflight_fsyncs = worker_max_inflight_fsyncs_from_environment()?;
         #[cfg(feature = "bench")]
         let worker_critical_path_enabled = worker_critical_path_enabled_from_environment()?;
+        let max_inflight_tickets_override = parse_v8_max_inflight_tickets_override(
+            std::env::var_os(WAL_V8_MAX_INFLIGHT_TICKETS_ENV).as_deref(),
+        )?;
 
         Ok(Self {
             profile,
@@ -2431,6 +2457,7 @@ impl WalV8RequestedConfig {
             data_submit_ready_order,
             data_writev_max_iovecs,
             durability_ready_data_drain_cap,
+            max_inflight_tickets_override,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled,
             worker_coalesce_mode,
@@ -16068,9 +16095,23 @@ impl WalV8LeaderWriter {
             #[cfg(test)]
             extent_strategy_override,
         )?;
+        let resolved_max_inflight_tickets = resolve_v8_max_inflight_tickets(
+            requested.max_inflight_tickets_override,
+            requested.worker_durability_enabled,
+        );
+        #[cfg(test)]
+        let effective_max_inflight_tickets = V8_MAX_INFLIGHT_TICKETS_TEST_OVERRIDE
+            .with(std::cell::Cell::get)
+            .unwrap_or(resolved_max_inflight_tickets);
+        #[cfg(not(test))]
+        let effective_max_inflight_tickets = resolved_max_inflight_tickets;
         self.coordinator = self
             .coordinator
-            .with_progress_mode(self.header, effective_config.progress_mode)?;
+            .with_progress_mode_and_max_inflight_tickets(
+                self.header,
+                effective_config.progress_mode,
+                effective_max_inflight_tickets,
+            )?;
         #[cfg(feature = "bench")]
         self.coordinator
             .set_progress_counters_enabled(effective_config.progress_counters_enabled)?;
@@ -46445,6 +46486,32 @@ mod tests {
             assert!(
                 parse_v8_max_inflight_tickets(Some(OsStr::new(invalid))).is_err(),
                 "expected {invalid:?} to be rejected"
+            );
+            assert!(
+                parse_v8_max_inflight_tickets_override(Some(OsStr::new(invalid))).is_err(),
+                "expected override parse of {invalid:?} to be rejected"
+            );
+        }
+
+        assert_eq!(parse_v8_max_inflight_tickets_override(None).unwrap(), None);
+        assert_eq!(
+            parse_v8_max_inflight_tickets_override(Some(OsStr::new(""))).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_v8_max_inflight_tickets_override(Some(OsStr::new(" 32 "))).unwrap(),
+            Some(32)
+        );
+        assert_eq!(resolve_v8_max_inflight_tickets(None, true), 512);
+        assert_eq!(resolve_v8_max_inflight_tickets(None, false), 32);
+        for explicit in [32, 64, 128, 256, 512] {
+            assert_eq!(
+                resolve_v8_max_inflight_tickets(Some(explicit), true),
+                explicit
+            );
+            assert_eq!(
+                resolve_v8_max_inflight_tickets(Some(explicit), false),
+                explicit
             );
         }
     }

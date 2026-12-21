@@ -41964,6 +41964,122 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn v8_native_async_defaults_to_w512_preserves_rotation_override_and_caller_w32()
+    -> anyhow::Result<()> {
+        use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
+        use crate::tests::harness::is_io_uring_unavailable_error;
+        use crate::wal::WalIoMode;
+        use crate::wal::v8::leader::{WalV8RequestedConfig, with_v8_requested_config_for_test};
+
+        let pitr_config = PersistedPitrConfig {
+            archive_interval: std::time::Duration::from_secs(3600),
+            max_segment_bytes: 4 * 1024 * 1024,
+            max_unarchived_bytes: 16 * 1024 * 1024,
+            max_source_spool_bytes: 64 * 1024 * 1024,
+        };
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            target_sst_size: 1 << 30,
+            ..LsmStorageOptions::default_for_test()
+        };
+
+        // 1. Default NativeAsync gets W=512 and inherits it across PITR rotation.
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let engine = match with_v8_requested_config_for_test(
+            WalV8RequestedConfig::native_async(),
+            || -> anyhow::Result<Option<Arc<KvEngine>>> {
+                let engine = match KvEngine::open_with_wal_io_mode(
+                    &db,
+                    options.clone(),
+                    WalIoMode::Parallel,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) if is_io_uring_unavailable_error(&error) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                engine.enable_pitr(PitrOptions {
+                    repository: repo.clone(),
+                    config: pitr_config.clone(),
+                    runtime: PitrRuntimeOptions::default(),
+                })?;
+                Ok(Some(engine))
+            },
+        )? {
+            Some(engine) => engine,
+            None => return Ok(()),
+        };
+        let initial = engine.inner.state.load().memtable.clone();
+        assert!(initial.v8_worker_durability_enabled());
+        assert_eq!(initial.v8_max_inflight_tickets(), Some(512));
+
+        engine.put(b"k1", b"v1")?;
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        let rotated = engine.inner.state.load().memtable.clone();
+        assert!(!Arc::ptr_eq(&initial, &rotated));
+        assert!(rotated.v8_worker_durability_enabled());
+        assert_eq!(rotated.v8_max_inflight_tickets(), Some(512));
+        engine.close()?;
+        drop((rotated, initial, engine));
+
+        // 2. Explicit W=32 override on NativeAsync wins and is inherited across rotation.
+        let mut override_cfg = WalV8RequestedConfig::native_async();
+        override_cfg.max_inflight_tickets_override = Some(32);
+        let mut reopen_opts = options.clone();
+        reopen_opts.pitr_repository = Some(repo.clone());
+        let engine = with_v8_requested_config_for_test(override_cfg, || {
+            KvEngine::open_with_wal_io_mode(&db, reopen_opts.clone(), WalIoMode::Parallel)
+        })?;
+        let initial = engine.inner.state.load().memtable.clone();
+        assert!(initial.v8_worker_durability_enabled());
+        assert_eq!(initial.v8_max_inflight_tickets(), Some(32));
+
+        engine.put(b"k2", b"v2")?;
+        assert!(matches!(
+            engine.create_recovery_point()?,
+            crate::pitr::api::RecoveryPointOutcome::Durable(_)
+        ));
+        let rotated = engine.inner.state.load().memtable.clone();
+        assert!(!Arc::ptr_eq(&initial, &rotated));
+        assert_eq!(rotated.v8_max_inflight_tickets(), Some(32));
+        engine.close()?;
+        drop((rotated, initial, engine));
+
+        // 3. Reopen with unset override re-parses back to W=512.
+        let engine =
+            with_v8_requested_config_for_test(WalV8RequestedConfig::native_async(), || {
+                KvEngine::open_with_wal_io_mode(&db, reopen_opts.clone(), WalIoMode::Parallel)
+            })?;
+        let active = engine.inner.state.load().memtable.clone();
+        assert_eq!(active.v8_max_inflight_tickets(), Some(512));
+        assert_eq!(engine.get(b"k1")?.as_deref(), Some(&b"v1"[..]));
+        assert_eq!(engine.get(b"k2")?.as_deref(), Some(&b"v2"[..]));
+        engine.close()?;
+        drop((active, engine));
+
+        // 4. Caller Candidate and Legacy stay at W=32.
+        for cfg in [
+            WalV8RequestedConfig::candidate(),
+            WalV8RequestedConfig::legacy(),
+        ] {
+            let engine = with_v8_requested_config_for_test(cfg, || {
+                KvEngine::open_with_wal_io_mode(&db, reopen_opts.clone(), WalIoMode::Parallel)
+            })?;
+            let active = engine.inner.state.load().memtable.clone();
+            assert!(!active.v8_worker_durability_enabled());
+            assert_eq!(active.v8_max_inflight_tickets(), Some(32));
+            engine.close()?;
+        }
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn v8_pitr_seal_quiesces_extent_preparation_and_keeps_sealed_length() -> anyhow::Result<()> {
         use crate::pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions};
         use crate::tests::harness::is_io_uring_unavailable_error;

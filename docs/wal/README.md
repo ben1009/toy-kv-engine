@@ -109,13 +109,14 @@ and the [18-run equal-throughput verification](benchmarks/rfc-028-v8-equal-throu
 Eligible V8 Parallel WALs (`Candidate` profile, `Worker` DATA backend, `Cursor` progress
 ring with direct completion, `Direct` FRONTIER mode, and non-blocking extent preparation)
 now default to **`NativeAsync`** (`WorkerLocal` durability state, `Short` coalescing,
-`EventDriven` 5 µs retry, `data_writev_max_iovecs = 16`, and
+`EventDriven` 5 µs retry, `max_inflight_tickets = 512`,
+`data_writev_max_iovecs = 16`, and
 `durability_ready_data_drain_cap = Some(0)` on `io_uring`) when
 `TOYKV_WAL_V8_DURABILITY_MODE` is unset (and legacy `TOYKV_WAL_V8_WORKER_DURABILITY`
 is also unset; leaving `TOYKV_WAL_V8_WORKER_DURABILITY=0` set overrides the default
 and keeps `Caller`). Ineligible configurations (e.g.
 `TOYKV_WAL_V8_PROFILE=legacy`, `Adaptive` backend, `Buffered` FRONTIER, or blocking
-extent preparation) fall back to `Caller` durability.
+extent preparation) fall back to `Caller` durability and keep `max_inflight_tickets = 32`.
 
 Explicit durability mode fallbacks remain available (unset any incompatible legacy or
 worker-durability scheduling overrides first, or configuration resolution/writer
@@ -130,11 +131,13 @@ export TOYKV_WAL_V8_DURABILITY_MODE=caller   # or: segment
 
 Non-worker-durability paths (`Caller`, `Segment`, and Blocking Pool without worker
 durability) as well as non-`io_uring` bench fsync modes (`RwfDsync`, `SyncFdatasync`)
-remain `writev=1` and `drain_cap=None`.
+remain `writev=1` and `drain_cap=None`. `Caller` and `Legacy` paths keep
+`max_inflight_tickets = 32` unless overridden via `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS`.
 
-To keep `NativeAsync` enabled while restoring the previous scheduling parameters:
+To keep `NativeAsync` enabled while restoring the previous window and scheduling parameters:
 
 ```bash
+export TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=32
 export TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS=8
 export TOYKV_WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP=off
 ```

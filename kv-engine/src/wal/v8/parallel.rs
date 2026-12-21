@@ -52,6 +52,7 @@ const FRAME_LEN_U64: u64 = WAL_V8_FRAME_LEN as u64;
 /// Default and upper-bound limits for concurrent unresolved v8 tickets and
 /// the allocation-free cursor retirement scratch buffer.
 pub(crate) const DEFAULT_PARALLEL_INFLIGHT_TICKETS: usize = 32;
+pub(crate) const DEFAULT_NATIVE_ASYNC_INFLIGHT_TICKETS: usize = 512;
 pub(crate) const MAX_PARALLEL_INFLIGHT_TICKETS: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1781,7 +1782,26 @@ impl WalV8ParallelCoordinator {
         header: WalV8Header,
         mode: WalV8ProgressMode,
     ) -> Result<Self> {
-        if self.inner.progress_mode == mode {
+        self.with_progress_mode_and_max_inflight_tickets(
+            header,
+            mode,
+            self.inner.max_inflight_tickets,
+        )
+    }
+
+    /// Build a fresh coordinator with the requested readiness backend and
+    /// inflight ticket window before the writer is attached to the parallel
+    /// pipeline. Reconfiguration is only valid while the recovered writer has
+    /// no admitted work.
+    pub(crate) fn with_progress_mode_and_max_inflight_tickets(
+        &self,
+        header: WalV8Header,
+        mode: WalV8ProgressMode,
+        max_inflight_tickets: usize,
+    ) -> Result<Self> {
+        if self.inner.progress_mode == mode
+            && self.inner.max_inflight_tickets == max_inflight_tickets
+        {
             return Ok(self.clone());
         }
 
@@ -1812,7 +1832,7 @@ impl WalV8ParallelCoordinator {
                 last_commit_ts: state.protocol.last_commit_ts,
                 last_recorded_at: state.protocol.last_recorded_at,
                 durable_prefix_digest: state.protocol.durable_prefix_digest,
-                max_inflight_tickets: self.inner.max_inflight_tickets,
+                max_inflight_tickets,
                 max_inflight_bytes: self.inner.max_inflight_bytes,
                 max_file_size: self.inner.max_file_size,
                 progress_mode: mode,
