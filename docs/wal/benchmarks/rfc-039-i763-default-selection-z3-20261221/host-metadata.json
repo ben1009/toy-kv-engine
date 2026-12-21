@@ -1,0 +1,41 @@
+{
+  "timestamp_utc": "2026-12-21T03:14:29.080265+00:00",
+  "kernel": "7.0.0-1021-gcp",
+  "machine": "x86_64",
+  "mount_source": "/dev/nvme1n1",
+  "nvme_device": "nvme1n1",
+  "cpu_count": 16,
+  "sha": "d8d60ff764fdce105d5a803975c7626cabbdd30a",
+  "arm_envs": {
+    "arm_a": {
+      "TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS": "512",
+      "TOYKV_WAL_V8_NATIVE_PREP_PERMITS": "16"
+    },
+    "arm_b": {
+      "TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS": "512",
+      "TOYKV_WAL_V8_EXTENT_LOOKAHEAD": "1"
+    },
+    "arm_c": {
+      "TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS": "128",
+      "TOYKV_WAL_V8_NATIVE_PREP_PERMITS": "16",
+      "TOYKV_WAL_V8_EXTENT_LOOKAHEAD": "1"
+    },
+    "arm_d": {
+      "TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS": "256",
+      "TOYKV_WAL_V8_NATIVE_PREP_PERMITS": "16",
+      "TOYKV_WAL_V8_EXTENT_LOOKAHEAD": "1"
+    },
+    "arm_e": {
+      "TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS": "512",
+      "TOYKV_WAL_V8_NATIVE_PREP_PERMITS": "16",
+      "TOYKV_WAL_V8_EXTENT_LOOKAHEAD": "1"
+    }
+  },
+  "arm_labels": {
+    "arm_a": "W=512, P=16, Extent=default(PointOnlyLookahead)",
+    "arm_b": "W=512, P=default(4), Extent=Lookahead",
+    "arm_c": "W=128, P=16, Extent=Lookahead",
+    "arm_d": "W=256, P=16, Extent=Lookahead",
+    "arm_e": "W=512, P=16, Extent=Lookahead"
+  }
+}
