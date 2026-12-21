@@ -13706,12 +13706,19 @@ impl WalV8WorkerDurabilityHandler {
         let mut post_guards_started = None;
         let mut worker_local_published: Option<(u64, u64, super::digest::WalV8Digest)> = None;
         #[cfg(feature = "bench")]
+        let (prev_t5_at, prev_t6_at, prev_t7_at) = (
+            self.cycle_trace.prev_t5_at,
+            self.cycle_trace.prev_t6_at,
+            self.cycle_trace.prev_t7_at,
+        );
+        #[cfg(feature = "bench")]
+        let worker_local_for_trace = self.worker_local.as_ref();
+        #[cfg(feature = "bench")]
         let mut cycle_trace_published: Option<(
-            u64,
-            u64,
-            u64,
             Instant,
-            CycleTraceTimestamps,
+            Option<Instant>,
+            Option<Instant>,
+            bool,
         )> = None;
         let mut published_sync_latency: Option<Duration> = None;
         #[cfg(test)]
@@ -13769,162 +13776,38 @@ impl WalV8WorkerDurabilityHandler {
                 retire_resources_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             }
             #[cfg(feature = "bench")]
-            if let Some(validated_prefix) = cycle.validated_prefix {
-                coord_timings = coordinator
-                    .publish_durable_frontier_with_validated_prefix_metrics(
-                        cycle.reservation,
-                        validated_prefix,
-                        publish_started.is_some(),
-                    )?;
-                worker_local_published = Some((
-                    cycle.ticket_end,
-                    cycle.reservation.preceding_ticket_end,
-                    cycle.reservation.prefix_digest,
-                ));
-            } else {
-                coord_timings = coordinator.publish_durable_frontier_with_metrics(
-                    cycle.reservation,
-                    publish_started.is_some(),
-                )?;
-            }
-            #[cfg(not(feature = "bench"))]
-            if let Some(validated_prefix) = cycle.validated_prefix {
-                coordinator.publish_durable_frontier_with_validated_prefix(
-                    cycle.reservation,
-                    validated_prefix,
-                )?;
-                worker_local_published = Some((
-                    cycle.ticket_end,
-                    cycle.reservation.preceding_ticket_end,
-                    cycle.reservation.prefix_digest,
-                ));
-            } else {
-                coordinator.publish_durable_frontier(cycle.reservation)?;
-            }
-            #[cfg(test)]
-            {
-                shadow_published = Some((cycle.ticket_end, cycle.reservation.prefix_digest));
-            }
+            let trace_t5_at = cycle.trace.t5_fsync_submitted_at;
             #[cfg(feature = "bench")]
-            let mark_durable_started = publish_started.map(|_| Instant::now());
-            progress.mark_durable(cycle.ticket_end);
+            let trace_t6_at = cycle.trace.t6_fsync_cqe_observed_at;
             #[cfg(feature = "bench")]
-            if progress
+            let trace_dual_fsync = cycle.trace.dual_fsync;
+            #[cfg(feature = "bench")]
+            let trace_profile = progress
                 .profile()
-                .as_ref()
-                .is_some_and(|p| p.wal_v8_durability_cycle_trace_enabled())
-            {
-                cycle_trace_published = coord_timings.durable_published_at.map(|t7_at| {
-                    (
-                        cycle.frontier.generation,
-                        cycle.first_ticket,
-                        cycle.ticket_end,
-                        t7_at,
-                        cycle.trace,
-                    )
-                });
-            }
+                .filter(|p| p.wal_v8_durability_cycle_trace_enabled());
             #[cfg(feature = "bench")]
-            if let Some(started) = mark_durable_started {
-                mark_durable_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            }
+            let cycle_id_for_trace = cycle.frontier.generation;
             #[cfg(feature = "bench")]
-            if publish_started.is_some() {
-                publish_durable_at = Some(Instant::now());
-            }
-            #[cfg(feature = "chaos-testing")]
-            crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_durable_publish");
-            #[cfg(test)]
-            if let Some(hook) = after_publish_hook.lock().take() {
-                hook();
-            }
+            let first_ticket_for_trace = cycle.first_ticket;
             #[cfg(feature = "bench")]
-            let retire_guards_started = publish_started.map(|_| Instant::now());
-            let _ = WalV8ParallelWriter::retire_frontier_guards_from(
-                &coordinator,
-                &ticket_resources,
-                cycle.first_ticket,
-                cycle.ticket_end,
-                false,
-            )?;
+            let ticket_end_for_trace = cycle.ticket_end;
             #[cfg(feature = "bench")]
-            if let Some(started) = retire_guards_started {
-                retire_guards_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                post_guards_started = Some(Instant::now());
-            }
-            previous.frontier = cycle.frontier;
-            previous.offset = cycle.reservation.frame_offset;
-            previous.digest = cycle.frontier_digest;
-            if let Some(latency) = durability_latency {
-                previous.last_sync_latency = Some(latency);
-            }
-            cycle.cycle_guard.complete();
+            let cycle_trace_for_hook = cycle.trace;
             #[cfg(feature = "bench")]
-            if let Some(profile) = progress.profile() {
-                let groups = cycle.ticket_end.saturating_sub(cycle.first_ticket);
-                profile.record_wal_commit_group(groups, cycle.data_bytes);
-                profile.record_wal_frontier_write(WAL_V8_FRAME_LEN as u64, cycle.frontier_write_ns);
-                profile.record_wal_sync(groups);
-                if let Some(latency) = physical_fsync_latency {
-                    profile
-                        .record_wal_fdatasync_ns(latency.as_nanos().min(u64::MAX as u128) as u64);
-                }
-            }
-            drop(previous);
-            coordinator.wake_segment_driver_waiters();
-            Ok(())
-        });
-        if result.is_err() {
-            self.poison_and_wake();
-        } else {
-            if let Some(latency) = published_sync_latency {
-                self.last_sync_latency = Some(latency);
-            }
+            let segment_incarnation_for_trace = coordinator.segment_incarnation();
             #[cfg(feature = "bench")]
-            if let Some(profile) = progress.profile()
-                && profile.wal_v8_durability_cycle_trace_enabled()
-            {
-                profile
-                    .wal_v8_retired_cycle_count
-                    .fetch_add(1, Ordering::Relaxed);
-                if cycle_trace_published
-                    .as_ref()
-                    .is_some_and(|(_, _, _, _, trace)| trace.dual_fsync)
-                {
-                    profile
-                        .wal_v8_dual_fsync_cycle_count
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                let (active_ns, full_ns, max_unretired_cycles, max_inflight_fsyncs) =
-                    self.state_machine.ring.take_window_stats();
-                profile.record_wal_v8_durability_window_stats(
-                    active_ns,
-                    full_ns,
-                    max_unretired_cycles,
-                    max_inflight_fsyncs,
-                );
-            }
-            #[cfg(feature = "bench")]
-            if let Some((cycle_id, first_ticket, ticket_end, t7_at, cycle_trace)) =
-                cycle_trace_published
-            {
-                let t5_at = cycle_trace.t5_fsync_submitted_at;
-                let t6_at = cycle_trace.t6_fsync_cqe_observed_at;
-                if let Some(profile) = progress.profile()
-                    && profile.wal_v8_durability_cycle_trace_enabled()
-                {
+            let on_durable_publish = trace_profile.map(|profile| {
+                move |t7_at: Instant| {
                     let (t0_first, t0_last, head_ticket_inputs_ready_at, t1_observed_ready_at) =
-                        self.worker_local
-                            .as_ref()
-                            .map_or((None, None, None, None), |local| {
-                                local.cycle_t0_t1_timestamps(first_ticket, ticket_end)
-                            });
-                    let prev_t5_at = self.cycle_trace.prev_t5_at;
-                    let prev_t6_at = self.cycle_trace.prev_t6_at;
-                    let prev_t7_at = self.cycle_trace.prev_t7_at;
-                    let t2_at = cycle_trace.t2_group_selected_at;
-                    let t3_at = cycle_trace.t3_frontier_submitted_at;
-                    let t4_at = cycle_trace.t4_frontier_cqe_observed_at;
+                        worker_local_for_trace.map_or((None, None, None, None), |local| {
+                            local.cycle_t0_t1_timestamps(
+                                first_ticket_for_trace,
+                                ticket_end_for_trace,
+                            )
+                        });
+                    let t2_at = cycle_trace_for_hook.t2_group_selected_at;
+                    let t3_at = cycle_trace_for_hook.t3_frontier_submitted_at;
+                    let t4_at = cycle_trace_for_hook.t4_frontier_cqe_observed_at;
                     let t7_ns = profile.monotonic_ns(t7_at);
                     let prev_cycle_published_ns = prev_t7_at.map(|ts| profile.monotonic_ns(ts));
                     let prev_t7_to_t3_ns = match (prev_t7_at, t3_at) {
@@ -13935,7 +13818,7 @@ impl WalV8WorkerDurabilityHandler {
                         ),
                         _ => None,
                     };
-                    let first_sched_at = cycle_trace.scheduling_started_at.or(t2_at);
+                    let first_sched_at = cycle_trace_for_hook.scheduling_started_at.or(t2_at);
                     let overlapped_before_prev_publish = matches!(
                         (first_sched_at, prev_t7_at),
                         (Some(sched), Some(prev_t7)) if sched < prev_t7
@@ -14002,8 +13885,8 @@ impl WalV8WorkerDurabilityHandler {
                         _ => 0,
                     };
                     let fsync_turn_wait_ns = match (
-                        cycle_trace.waiting_fsync_turn_started_at,
-                        cycle_trace.fsync_turn_promoted_at,
+                        cycle_trace_for_hook.waiting_fsync_turn_started_at,
+                        cycle_trace_for_hook.fsync_turn_promoted_at,
                     ) {
                         (Some(wait_start), Some(turn_end)) if turn_end > wait_start => turn_end
                             .saturating_duration_since(wait_start)
@@ -14020,9 +13903,9 @@ impl WalV8WorkerDurabilityHandler {
                         }
                         _ => 0,
                     };
-                    let wait_coalesce_ns = cycle_trace.wait_coalesce_ns;
-                    let wait_coordinator_retry_ns = cycle_trace.wait_coordinator_retry_ns;
-                    let extent_prepare_ns = cycle_trace.extent_prepare_ns;
+                    let wait_coalesce_ns = cycle_trace_for_hook.wait_coalesce_ns;
+                    let wait_coordinator_retry_ns = cycle_trace_for_hook.wait_coordinator_retry_ns;
+                    let extent_prepare_ns = cycle_trace_for_hook.extent_prepare_ns;
                     let attributed_wait_ns = wait_prev_cycle_observed_ns
                         .saturating_add(wait_coalesce_ns)
                         .saturating_add(wait_coordinator_retry_ns);
@@ -14035,10 +13918,10 @@ impl WalV8WorkerDurabilityHandler {
                     profile.record_wal_v8_durability_cycle(
                         crate::mem_table::WalV8DurabilityCycleRecord {
                             driver: crate::mem_table::WalV8DurabilityDriverKind::WorkerLocal,
-                            segment_incarnation: coordinator.segment_incarnation(),
-                            cycle_id,
-                            ticket_start: first_ticket,
-                            ticket_end,
+                            segment_incarnation: segment_incarnation_for_trace,
+                            cycle_id: cycle_id_for_trace,
+                            ticket_start: first_ticket_for_trace,
+                            ticket_end: ticket_end_for_trace,
                             t0_first_data_cqe_observed_ns: t0_first
                                 .map(|ts| profile.monotonic_ns(ts)),
                             t0_last_data_cqe_observed_ns: t0_last
@@ -14050,8 +13933,9 @@ impl WalV8WorkerDurabilityHandler {
                             t2_group_selected_ns: t2_at.map(|ts| profile.monotonic_ns(ts)),
                             t3_frontier_submitted_ns: t3_at.map(|ts| profile.monotonic_ns(ts)),
                             t4_frontier_cqe_observed_ns: t4_at.map(|ts| profile.monotonic_ns(ts)),
-                            t5_fsync_submitted_ns: t5_at.map(|ts| profile.monotonic_ns(ts)),
-                            t6_fsync_cqe_observed_ns: t6_at.map(|ts| profile.monotonic_ns(ts)),
+                            t5_fsync_submitted_ns: trace_t5_at.map(|ts| profile.monotonic_ns(ts)),
+                            t6_fsync_cqe_observed_ns: trace_t6_at
+                                .map(|ts| profile.monotonic_ns(ts)),
                             t7_durable_published_ns: t7_ns,
                             prev_cycle_published_ns,
                             prev_t7_to_t3_ns,
@@ -14067,6 +13951,137 @@ impl WalV8WorkerDurabilityHandler {
                             fsync_turn_wait_ns,
                             pre_sched_unattributed_wait_ns,
                         },
+                    );
+                }
+            });
+            #[cfg(feature = "bench")]
+            if let Some(validated_prefix) = cycle.validated_prefix {
+                coord_timings = coordinator
+                    .publish_durable_frontier_with_validated_prefix_metrics_and_hook(
+                        cycle.reservation,
+                        validated_prefix,
+                        publish_started.is_some(),
+                        on_durable_publish,
+                    )?;
+                worker_local_published = Some((
+                    cycle.ticket_end,
+                    cycle.reservation.preceding_ticket_end,
+                    cycle.reservation.prefix_digest,
+                ));
+            } else {
+                coord_timings = coordinator.publish_durable_frontier_with_metrics_and_hook(
+                    cycle.reservation,
+                    publish_started.is_some(),
+                    on_durable_publish,
+                )?;
+            }
+            #[cfg(not(feature = "bench"))]
+            if let Some(validated_prefix) = cycle.validated_prefix {
+                coordinator.publish_durable_frontier_with_validated_prefix(
+                    cycle.reservation,
+                    validated_prefix,
+                )?;
+                worker_local_published = Some((
+                    cycle.ticket_end,
+                    cycle.reservation.preceding_ticket_end,
+                    cycle.reservation.prefix_digest,
+                ));
+            } else {
+                coordinator.publish_durable_frontier(cycle.reservation)?;
+            }
+            #[cfg(test)]
+            {
+                shadow_published = Some((cycle.ticket_end, cycle.reservation.prefix_digest));
+            }
+            #[cfg(feature = "bench")]
+            let mark_durable_started = publish_started.map(|_| Instant::now());
+            progress.mark_durable(cycle.ticket_end);
+            #[cfg(feature = "bench")]
+            if progress
+                .profile()
+                .as_ref()
+                .is_some_and(|p| p.wal_v8_durability_cycle_trace_enabled())
+            {
+                cycle_trace_published = coord_timings
+                    .durable_published_at
+                    .map(|t7_at| (t7_at, trace_t5_at, trace_t6_at, trace_dual_fsync));
+            }
+            #[cfg(feature = "bench")]
+            if let Some(started) = mark_durable_started {
+                mark_durable_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            }
+            #[cfg(feature = "bench")]
+            if publish_started.is_some() {
+                publish_durable_at = Some(Instant::now());
+            }
+            #[cfg(feature = "chaos-testing")]
+            crate::chaos::failpoint::wal_crash_point("wal_v8.parallel.after_durable_publish");
+            #[cfg(test)]
+            if let Some(hook) = after_publish_hook.lock().take() {
+                hook();
+            }
+            #[cfg(feature = "bench")]
+            let retire_guards_started = publish_started.map(|_| Instant::now());
+            let _ = WalV8ParallelWriter::retire_frontier_guards_from(
+                &coordinator,
+                &ticket_resources,
+                cycle.first_ticket,
+                cycle.ticket_end,
+                false,
+            )?;
+            #[cfg(feature = "bench")]
+            if let Some(started) = retire_guards_started {
+                retire_guards_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                post_guards_started = Some(Instant::now());
+            }
+            previous.frontier = cycle.frontier;
+            previous.offset = cycle.reservation.frame_offset;
+            previous.digest = cycle.frontier_digest;
+            if let Some(latency) = durability_latency {
+                previous.last_sync_latency = Some(latency);
+            }
+            cycle.cycle_guard.complete();
+            #[cfg(feature = "bench")]
+            if let Some(profile) = progress.profile() {
+                let groups = cycle.ticket_end.saturating_sub(cycle.first_ticket);
+                profile.record_wal_commit_group(groups, cycle.data_bytes);
+                profile.record_wal_frontier_write(WAL_V8_FRAME_LEN as u64, cycle.frontier_write_ns);
+                profile.record_wal_sync(groups);
+                if let Some(latency) = physical_fsync_latency {
+                    profile
+                        .record_wal_fdatasync_ns(latency.as_nanos().min(u64::MAX as u128) as u64);
+                }
+            }
+            drop(previous);
+            coordinator.wake_segment_driver_waiters();
+            Ok(())
+        });
+        if result.is_err() {
+            self.poison_and_wake();
+        } else {
+            if let Some(latency) = published_sync_latency {
+                self.last_sync_latency = Some(latency);
+            }
+            #[cfg(feature = "bench")]
+            if let Some((t7_at, t5_at, t6_at, dual_fsync)) = cycle_trace_published {
+                if let Some(profile) = progress.profile()
+                    && profile.wal_v8_durability_cycle_trace_enabled()
+                {
+                    profile
+                        .wal_v8_retired_cycle_count
+                        .fetch_add(1, Ordering::Relaxed);
+                    if dual_fsync {
+                        profile
+                            .wal_v8_dual_fsync_cycle_count
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    let (active_ns, full_ns, max_unretired_cycles, max_inflight_fsyncs) =
+                        self.state_machine.ring.take_window_stats();
+                    profile.record_wal_v8_durability_window_stats(
+                        active_ns,
+                        full_ns,
+                        max_unretired_cycles,
+                        max_inflight_fsyncs,
                     );
                 }
                 self.cycle_trace.prev_t5_at = t5_at;
@@ -18675,136 +18690,130 @@ impl WalV8ParallelWriter {
             } else {
                 None
             };
-            let publish_outcome = self.publish_durability_cycle(
-                cycle,
-                &mut previous,
-                #[cfg(feature = "bench")]
-                profile.as_ref(),
-                #[cfg(feature = "bench")]
-                driver_attempt_sequence,
-                #[cfg(feature = "bench")]
-                phase_sample_id,
-            )?;
             #[cfg(feature = "bench")]
-            if cycle_trace_enabled && let Some(profile) = profile.as_ref() {
+            let segment_cycle_trace = if cycle_trace_enabled && let Some(profile) = profile.as_ref()
+            {
+                let (t0_first, t0_last, t0_first_ticket, t1_observed_ready_at, prev_t7_at) =
+                    if let Some(trace) = driver.cycle_trace_state.as_mut() {
+                        let mut t0_first: Option<Instant> = None;
+                        let mut t0_last: Option<Instant> = None;
+                        for (_, &ts) in trace
+                            .ticket_t0_observed_at
+                            .range(first_ticket..frontier_ticket_end)
+                        {
+                            t0_first = Some(t0_first.map_or(ts, |prev| prev.min(ts)));
+                            t0_last = Some(t0_last.map_or(ts, |prev| prev.max(ts)));
+                        }
+                        let t0_first_ticket =
+                            trace.ticket_t0_observed_at.get(&first_ticket).copied();
+                        trace
+                            .ticket_t0_observed_at
+                            .retain(|&ticket, _| ticket >= frontier_ticket_end);
+                        let t1_observed_ready_at = trace
+                            .first_ready_at
+                            .take()
+                            .filter(|(t, _)| *t == first_ticket)
+                            .map(|(_, ts)| ts);
+                        let prev_t7_at = trace.prev_t7_at;
+                        (
+                            t0_first,
+                            t0_last,
+                            t0_first_ticket,
+                            t1_observed_ready_at,
+                            prev_t7_at,
+                        )
+                    } else {
+                        (None, None, None, None, None)
+                    };
                 let t2_ns = segment_t2_at.map(|ts| profile.monotonic_ns(ts));
                 let t3_ns = write_outcome.t3_at.map(|ts| profile.monotonic_ns(ts));
                 let t4_ns = write_outcome.t4_at.map(|ts| profile.monotonic_ns(ts));
                 let t5_ns = sync_outcome.t5_at.map(|ts| profile.monotonic_ns(ts));
                 let t6_ns = sync_outcome.t6_at.map(|ts| profile.monotonic_ns(ts));
-                if let Some(t7_at) = publish_outcome.t7_at {
-                    let (t0_first, t0_last, t0_first_ticket, t1_observed_ready_at, prev_t7_at) =
-                        if let Some(trace) = driver.cycle_trace_state.as_mut() {
-                            let mut t0_first: Option<Instant> = None;
-                            let mut t0_last: Option<Instant> = None;
-                            for (_, &ts) in trace
-                                .ticket_t0_observed_at
-                                .range(first_ticket..frontier_ticket_end)
-                            {
-                                t0_first = Some(t0_first.map_or(ts, |prev| prev.min(ts)));
-                                t0_last = Some(t0_last.map_or(ts, |prev| prev.max(ts)));
-                            }
-                            let t0_first_ticket =
-                                trace.ticket_t0_observed_at.get(&first_ticket).copied();
-                            trace
-                                .ticket_t0_observed_at
-                                .retain(|&ticket, _| ticket >= frontier_ticket_end);
-                            let t1_observed_ready_at = trace
-                                .first_ready_at
-                                .take()
-                                .filter(|(t, _)| *t == first_ticket)
-                                .map(|(_, ts)| ts);
-                            let prev_t7 = trace.prev_t7_at.replace(t7_at);
-                            (
-                                t0_first,
-                                t0_last,
-                                t0_first_ticket,
-                                t1_observed_ready_at,
-                                prev_t7,
-                            )
-                        } else {
-                            (None, None, None, None, None)
-                        };
-                    let head_ticket_inputs_ready_at =
-                        match (t0_first_ticket, segment_producer_inputs_ready_at) {
-                            (Some(t0), Some(prod)) => Some(t0.max(prod)),
-                            _ => None,
-                        };
-                    let prev_cycle_published_ns = prev_t7_at.map(|ts| profile.monotonic_ns(ts));
-                    let wait_prev_cycle_from_head_ticket_inputs_ready_ns =
-                        head_ticket_inputs_ready_at.map(|t1_in| match prev_t7_at {
-                            Some(prev_t7) if prev_t7 > t1_in => prev_t7
-                                .saturating_duration_since(t1_in)
-                                .as_nanos()
-                                .min(u64::MAX as u128)
-                                as u64,
-                            _ => 0,
-                        });
-                    let wait_prev_cycle_observed_ns = match (prev_t7_at, t1_observed_ready_at) {
-                        (Some(prev_t7), Some(t1_obs)) if prev_t7 > t1_obs => prev_t7
-                            .saturating_duration_since(t1_obs)
-                            .as_nanos()
-                            .min(u64::MAX as u128)
-                            as u64,
-                        _ => 0,
-                    };
-                    let prev_cycle_overlap_from_t0_ns = match (prev_t7_at, t0_first) {
-                        (Some(prev_t7), Some(t0)) if prev_t7 > t0 => prev_t7
-                            .saturating_duration_since(t0)
-                            .as_nanos()
-                            .min(u64::MAX as u128)
-                            as u64,
-                        _ => 0,
-                    };
-                    let wait_coalesce_ns = segment_coalesce_wait_ns;
-                    let wait_coordinator_retry_ns = 0_u64;
-                    let extent_prepare_ns = segment_extent_wait_ns;
-                    let t1_to_t2_ns = match (t1_observed_ready_at, segment_t2_at) {
-                        (Some(t1_obs), Some(t2)) if t2 >= t1_obs => {
-                            t2.saturating_duration_since(t1_obs)
-                                .as_nanos()
-                                .min(u64::MAX as u128) as u64
-                        }
-                        _ => 0,
-                    };
-                    let attributed_wait_ns = wait_prev_cycle_observed_ns
-                        .saturating_add(wait_coalesce_ns)
-                        .saturating_add(wait_coordinator_retry_ns);
-                    let (wait_t1_to_t2_residual_ns, t1_to_t2_attribution_overflow) =
-                        if attributed_wait_ns > t1_to_t2_ns {
-                            (0, true)
-                        } else {
-                            (t1_to_t2_ns - attributed_wait_ns, false)
-                        };
-                    let prev_t7_to_t3_ns = match (prev_t7_at, write_outcome.t3_at) {
-                        (Some(prev), Some(t3)) => Some(
-                            t3.saturating_duration_since(prev)
-                                .as_nanos()
-                                .min(u64::MAX as u128) as u64,
-                        ),
+                let head_ticket_inputs_ready_at =
+                    match (t0_first_ticket, segment_producer_inputs_ready_at) {
+                        (Some(t0), Some(prod)) => Some(t0.max(prod)),
                         _ => None,
                     };
-                    profile.record_wal_v8_durability_cycle(
+                let prev_cycle_published_ns = prev_t7_at.map(|ts| profile.monotonic_ns(ts));
+                let wait_prev_cycle_from_head_ticket_inputs_ready_ns = head_ticket_inputs_ready_at
+                    .map(|t1_in| match prev_t7_at {
+                        Some(prev_t7) if prev_t7 > t1_in => prev_t7
+                            .saturating_duration_since(t1_in)
+                            .as_nanos()
+                            .min(u64::MAX as u128)
+                            as u64,
+                        _ => 0,
+                    });
+                let wait_prev_cycle_observed_ns = match (prev_t7_at, t1_observed_ready_at) {
+                    (Some(prev_t7), Some(t1_obs)) if prev_t7 > t1_obs => prev_t7
+                        .saturating_duration_since(t1_obs)
+                        .as_nanos()
+                        .min(u64::MAX as u128)
+                        as u64,
+                    _ => 0,
+                };
+                let prev_cycle_overlap_from_t0_ns = match (prev_t7_at, t0_first) {
+                    (Some(prev_t7), Some(t0)) if prev_t7 > t0 => prev_t7
+                        .saturating_duration_since(t0)
+                        .as_nanos()
+                        .min(u64::MAX as u128)
+                        as u64,
+                    _ => 0,
+                };
+                let wait_coalesce_ns = segment_coalesce_wait_ns;
+                let wait_coordinator_retry_ns = 0_u64;
+                let extent_prepare_ns = segment_extent_wait_ns;
+                let t1_to_t2_ns = match (t1_observed_ready_at, segment_t2_at) {
+                    (Some(t1_obs), Some(t2)) if t2 >= t1_obs => {
+                        t2.saturating_duration_since(t1_obs)
+                            .as_nanos()
+                            .min(u64::MAX as u128) as u64
+                    }
+                    _ => 0,
+                };
+                let attributed_wait_ns = wait_prev_cycle_observed_ns
+                    .saturating_add(wait_coalesce_ns)
+                    .saturating_add(wait_coordinator_retry_ns);
+                let (wait_t1_to_t2_residual_ns, t1_to_t2_attribution_overflow) =
+                    if attributed_wait_ns > t1_to_t2_ns {
+                        (0, true)
+                    } else {
+                        (t1_to_t2_ns - attributed_wait_ns, false)
+                    };
+                let prev_t7_to_t3_ns = match (prev_t7_at, write_outcome.t3_at) {
+                    (Some(prev), Some(t3)) => Some(
+                        t3.saturating_duration_since(prev)
+                            .as_nanos()
+                            .min(u64::MAX as u128) as u64,
+                    ),
+                    _ => None,
+                };
+                let segment_incarnation = self.coordinator.segment_incarnation();
+                let cycle_id = cycle.frontier.generation;
+                let profile_for_hook = Arc::clone(profile);
+                Some(move |t7_at: Instant| {
+                    profile_for_hook.record_wal_v8_durability_cycle(
                         crate::mem_table::WalV8DurabilityCycleRecord {
                             driver: crate::mem_table::WalV8DurabilityDriverKind::Segment,
-                            segment_incarnation: self.coordinator.segment_incarnation(),
-                            cycle_id: publish_outcome.cycle_id,
+                            segment_incarnation,
+                            cycle_id,
                             ticket_start: first_ticket,
                             ticket_end: frontier_ticket_end,
                             t0_first_data_cqe_observed_ns: t0_first
-                                .map(|ts| profile.monotonic_ns(ts)),
+                                .map(|ts| profile_for_hook.monotonic_ns(ts)),
                             t0_last_data_cqe_observed_ns: t0_last
-                                .map(|ts| profile.monotonic_ns(ts)),
+                                .map(|ts| profile_for_hook.monotonic_ns(ts)),
                             head_ticket_inputs_ready_ns: head_ticket_inputs_ready_at
-                                .map(|ts| profile.monotonic_ns(ts)),
+                                .map(|ts| profile_for_hook.monotonic_ns(ts)),
                             t1_observed_ready_ns: t1_observed_ready_at
-                                .map(|ts| profile.monotonic_ns(ts)),
+                                .map(|ts| profile_for_hook.monotonic_ns(ts)),
                             t2_group_selected_ns: t2_ns,
                             t3_frontier_submitted_ns: t3_ns,
                             t4_frontier_cqe_observed_ns: t4_ns,
                             t5_fsync_submitted_ns: t5_ns,
                             t6_fsync_cqe_observed_ns: t6_ns,
-                            t7_durable_published_ns: profile.monotonic_ns(t7_at),
+                            t7_durable_published_ns: profile_for_hook.monotonic_ns(t7_at),
                             prev_cycle_published_ns,
                             prev_t7_to_t3_ns,
                             wait_prev_cycle_from_head_ticket_inputs_ready_ns,
@@ -18820,6 +18829,27 @@ impl WalV8ParallelWriter {
                             pre_sched_unattributed_wait_ns: 0,
                         },
                     );
+                })
+            } else {
+                None
+            };
+            #[cfg(feature = "bench")]
+            let publish_outcome = self.publish_durability_cycle_with_hook(
+                cycle,
+                &mut previous,
+                profile.as_ref(),
+                driver_attempt_sequence,
+                phase_sample_id,
+                segment_cycle_trace,
+            )?;
+            #[cfg(not(feature = "bench"))]
+            let publish_outcome = self.publish_durability_cycle(cycle, &mut previous)?;
+            #[cfg(feature = "bench")]
+            if cycle_trace_enabled && profile.is_some() {
+                if let (Some(t7_at), Some(trace)) =
+                    (publish_outcome.t7_at, driver.cycle_trace_state.as_mut())
+                {
+                    trace.prev_t7_at = Some(t7_at);
                 }
             } else {
                 #[cfg(feature = "bench")]
@@ -19644,11 +19674,34 @@ impl WalV8ParallelWriter {
 
     fn publish_durability_cycle(
         &self,
+        cycle: PendingDurabilityCycle,
+        previous: &mut WalV8ParallelFrontier,
+        #[cfg(feature = "bench")] profile: Option<&Arc<crate::mem_table::WriteProfile>>,
+        #[cfg(feature = "bench")] driver_attempt_sequence: Option<u64>,
+        #[cfg(feature = "bench")] phase_sample_id: Option<u64>,
+    ) -> Result<DurabilityPublishOutcome> {
+        self.publish_durability_cycle_with_hook(
+            cycle,
+            previous,
+            #[cfg(feature = "bench")]
+            profile,
+            #[cfg(feature = "bench")]
+            driver_attempt_sequence,
+            #[cfg(feature = "bench")]
+            phase_sample_id,
+            #[cfg(feature = "bench")]
+            None::<fn(Instant)>,
+        )
+    }
+
+    fn publish_durability_cycle_with_hook(
+        &self,
         mut cycle: PendingDurabilityCycle,
         previous: &mut WalV8ParallelFrontier,
         #[cfg(feature = "bench")] profile: Option<&Arc<crate::mem_table::WriteProfile>>,
         #[cfg(feature = "bench")] driver_attempt_sequence: Option<u64>,
         #[cfg(feature = "bench")] phase_sample_id: Option<u64>,
+        #[cfg(feature = "bench")] on_durable_publish: Option<impl FnOnce(Instant)>,
     ) -> Result<DurabilityPublishOutcome> {
         #[cfg(feature = "bench")]
         let resource_retire_before_publish = self.retire_frontier_resources(
@@ -19661,7 +19714,11 @@ impl WalV8ParallelWriter {
         #[cfg(feature = "bench")]
         let publish_metrics_raw = self
             .coordinator
-            .publish_durable_frontier_with_metrics(cycle.reservation, phase_sample_id.is_some())?;
+            .publish_durable_frontier_with_metrics_and_hook(
+                cycle.reservation,
+                phase_sample_id.is_some(),
+                on_durable_publish,
+            )?;
         #[cfg(feature = "bench")]
         let t7_at = if profile.is_some_and(|p| p.wal_v8_durability_cycle_trace_enabled()) {
             publish_metrics_raw.durable_published_at
@@ -42181,23 +42238,8 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })?;
 
-        let deadline = Instant::now() + Duration::from_millis(200);
-        let (cycles, dropped_cycles, resumes, dropped_resumes) = loop {
-            let (cycles, dropped_cycles) = engine.write_profile_v8_durability_cycles();
-            let (resumes, dropped_resumes) = engine.write_profile_v8_client_resumes();
-            let all_covered = !resumes.is_empty()
-                && resumes.iter().all(|req| {
-                    cycles.iter().any(|c| {
-                        c.segment_incarnation == req.segment_incarnation
-                            && req.ticket >= c.ticket_start
-                            && req.ticket < c.ticket_end
-                    })
-                });
-            if all_covered || Instant::now() >= deadline {
-                break (cycles, dropped_cycles, resumes, dropped_resumes);
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        };
+        let (cycles, dropped_cycles) = engine.write_profile_v8_durability_cycles();
+        let (resumes, dropped_resumes) = engine.write_profile_v8_client_resumes();
         assert_eq!(dropped_cycles, 0);
         assert_eq!(dropped_resumes, 0);
         assert_cycle_records_valid(
