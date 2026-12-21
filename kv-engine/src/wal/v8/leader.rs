@@ -24074,26 +24074,31 @@ mod tests {
             max_file_size,
             max_source_spool_bytes,
             FRAME_LEN_U64,
-            sync_file.try_clone()?,
+            sync_file,
         )?;
         let worker_file = OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_DIRECT)
             .open(path)?;
-        let preallocator = Arc::new(WalV8ExtentPreallocator::new_with_lookahead(
-            worker_file.try_clone()?,
-            &sync_file,
-            installed.image_len,
-            max_file_size,
-            window_bytes,
-            Some(Arc::clone(&owner)),
-            lookahead,
-        )?);
-        let mut writer = leader.into_parallel_with_worker_file(worker_file)?;
-        Arc::get_mut(&mut writer.io)
-            .context("new V8 writer unexpectedly shares its I/O state")?
-            .extent_preallocator = Some(Arc::clone(&preallocator));
+        let strategy = if lookahead {
+            WalV8ExtentPreparationStrategy::Lookahead
+        } else {
+            WalV8ExtentPreparationStrategy::FallocateOnly
+        };
+        let writer = leader.into_parallel_with_worker_file_config_and_overrides(
+            worker_file,
+            WalV8RequestedConfig::from_environment()?,
+            None,
+            Some((strategy, window_bytes)),
+        )?;
+        let preallocator = Arc::clone(
+            writer
+                .io
+                .extent_preallocator
+                .as_ref()
+                .context("expected accounted extent preallocator on parallel V8 writer")?,
+        );
 
         Ok((writer, owner, preallocator))
     }
@@ -25800,13 +25805,16 @@ mod tests {
         let directory = tempfile::tempdir_in(parent)?;
         let path = directory.path().join("pending-v8.wal");
         let installed = install_empty(&path, header())?;
-        let (writer, owner, preallocator) = open_extent_accounted_parallel_writer(
-            &path,
-            &installed,
-            SEGMENT_LIMIT,
-            2 * SEGMENT_LIMIT + 2 * FRAME_LEN_U64,
-            WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES,
-        )?;
+        let (writer, owner, preallocator) =
+            with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+                open_extent_accounted_parallel_writer(
+                    &path,
+                    &installed,
+                    SEGMENT_LIMIT,
+                    2 * SEGMENT_LIMIT + 2 * FRAME_LEN_U64,
+                    WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES,
+                )
+            })?;
         let batches = [batch(10), batch(20), batch(30)];
         writer.append_prepared_batch(
             writer.preflight_batch(&batches[0], LIVE_WAL_V5_LIMITS)?,
@@ -46640,22 +46648,25 @@ mod tests {
         let installed = install_empty(&path, header())?;
         let limit = 64 * 1024;
         let window = 4 * FRAME_LEN_U64;
-        let (writer, quota, extent) = match open_extent_accounted_parallel_writer(
-            &path,
-            &installed,
-            limit,
-            limit + FIXED_IMAGE_TEST_BYTES + window + FRAME_LEN_U64,
-            window,
-        ) {
-            Ok(v) => v,
-            Err(e)
-                if std::env::var_os("TOYKV_REQUIRE_IO_URING").is_none()
-                    && is_io_uring_unavailable_error(&e) =>
-            {
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        };
+        let (writer, quota, extent) =
+            match with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+                open_extent_accounted_parallel_writer(
+                    &path,
+                    &installed,
+                    limit,
+                    limit + FIXED_IMAGE_TEST_BYTES + window + FRAME_LEN_U64,
+                    window,
+                )
+            }) {
+                Ok(v) => v,
+                Err(e)
+                    if std::env::var_os("TOYKV_REQUIRE_IO_URING").is_none()
+                        && is_io_uring_unavailable_error(&e) =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
         let owner = WalV8ParallelOwner::open(writer)?;
         let end = installed.image_len + FRAME_LEN_U64;
         // An independently prepared writer can be assigned while sync is paused.
