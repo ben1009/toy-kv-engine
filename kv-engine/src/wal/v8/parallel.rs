@@ -3840,6 +3840,38 @@ impl WalV8ParallelCoordinator {
         prefix: super::worker_durability::ValidatedReadyPrefix,
         sample: bool,
     ) -> Result<WalV8DurabilityPublishMetrics> {
+        self.publish_durable_frontier_with_validated_prefix_metrics_impl(
+            reservation,
+            prefix,
+            sample,
+            #[cfg(feature = "bench")]
+            None::<fn(Instant)>,
+        )
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn publish_durable_frontier_with_validated_prefix_metrics_and_hook(
+        &self,
+        reservation: WalV8FrontierReservation,
+        prefix: super::worker_durability::ValidatedReadyPrefix,
+        sample: bool,
+        on_durable_publish: Option<impl FnOnce(Instant)>,
+    ) -> Result<WalV8DurabilityPublishMetrics> {
+        self.publish_durable_frontier_with_validated_prefix_metrics_impl(
+            reservation,
+            prefix,
+            sample,
+            on_durable_publish,
+        )
+    }
+
+    fn publish_durable_frontier_with_validated_prefix_metrics_impl(
+        &self,
+        reservation: WalV8FrontierReservation,
+        prefix: super::worker_durability::ValidatedReadyPrefix,
+        sample: bool,
+        #[cfg(feature = "bench")] on_durable_publish: Option<impl FnOnce(Instant)>,
+    ) -> Result<WalV8DurabilityPublishMetrics> {
         #[cfg(feature = "bench")]
         let publish_started = sample.then(Instant::now);
         #[cfg(feature = "bench")]
@@ -3955,6 +3987,8 @@ impl WalV8ParallelCoordinator {
             coordinator_lock_wait_ns,
             #[cfg(feature = "bench")]
             coordinator_lock_wait_cpu_ns,
+            #[cfg(feature = "bench")]
+            on_durable_publish,
         )
     }
 
@@ -3962,6 +3996,30 @@ impl WalV8ParallelCoordinator {
         &self,
         reservation: WalV8FrontierReservation,
         sample: bool,
+    ) -> Result<WalV8DurabilityPublishMetrics> {
+        self.publish_durable_frontier_with_metrics_impl(
+            reservation,
+            sample,
+            #[cfg(feature = "bench")]
+            None::<fn(Instant)>,
+        )
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn publish_durable_frontier_with_metrics_and_hook(
+        &self,
+        reservation: WalV8FrontierReservation,
+        sample: bool,
+        on_durable_publish: Option<impl FnOnce(Instant)>,
+    ) -> Result<WalV8DurabilityPublishMetrics> {
+        self.publish_durable_frontier_with_metrics_impl(reservation, sample, on_durable_publish)
+    }
+
+    fn publish_durable_frontier_with_metrics_impl(
+        &self,
+        reservation: WalV8FrontierReservation,
+        sample: bool,
+        #[cfg(feature = "bench")] on_durable_publish: Option<impl FnOnce(Instant)>,
     ) -> Result<WalV8DurabilityPublishMetrics> {
         ensure!(
             self.legacy_driver_state_enabled(),
@@ -4065,6 +4123,8 @@ impl WalV8ParallelCoordinator {
             coordinator_lock_wait_ns,
             #[cfg(feature = "bench")]
             coordinator_lock_wait_cpu_ns,
+            #[cfg(feature = "bench")]
+            on_durable_publish,
         )
     }
 
@@ -4081,6 +4141,7 @@ impl WalV8ParallelCoordinator {
         #[cfg(feature = "bench")] lock_acquired_at: Option<Instant>,
         #[cfg(feature = "bench")] coordinator_lock_wait_ns: u64,
         #[cfg(feature = "bench")] coordinator_lock_wait_cpu_ns: u64,
+        #[cfg(feature = "bench")] on_durable_publish: Option<impl FnOnce(Instant)>,
     ) -> Result<WalV8DurabilityPublishMetrics> {
         #[cfg(not(feature = "bench"))]
         let _ = ticket_span;
@@ -4132,6 +4193,15 @@ impl WalV8ParallelCoordinator {
         }
         #[cfg(feature = "bench")]
         let durable_published_at = Instant::now();
+        #[cfg(feature = "bench")]
+        if let Some(callback) = on_durable_publish {
+            let hook_started = Instant::now();
+            callback(durable_published_at);
+            let hook_ns = hook_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            if let Some(profile) = self.inner.profile.load().as_ref() {
+                profile.record_wal_v8_durability_cycle_trace_hook_ns(hook_ns);
+            }
+        }
         self.inner
             .durable_ticket_end_atomic
             .store(reservation.ticket_end, Ordering::Release);
