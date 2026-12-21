@@ -1,0 +1,25 @@
+{
+  "timestamp_utc": "2026-12-21T03:41:54.206844+00:00",
+  "kernel": "7.0.0-1021-gcp",
+  "machine": "x86_64",
+  "mount_source": "/dev/nvme1n1",
+  "nvme_device": "nvme1n1",
+  "cpu_count": 16,
+  "sha": "d1413cdfe6becdaae331dd2858d94ffbad28948a",
+  "arm_envs": {
+    "arm_a": {},
+    "arm_b": {
+      "TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS": "256",
+      "TOYKV_WAL_V8_EXTENT_LOOKAHEAD": "1"
+    },
+    "arm_c": {
+      "TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS": "512",
+      "TOYKV_WAL_V8_EXTENT_LOOKAHEAD": "1"
+    }
+  },
+  "arm_labels": {
+    "arm_a": "W=default(32), P=default(4), Extent=default(PointOnlyLookahead)",
+    "arm_b": "W=256, P=default(4), Extent=Lookahead",
+    "arm_c": "W=512, P=default(4), Extent=Lookahead"
+  }
+}
