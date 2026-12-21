@@ -5895,12 +5895,74 @@ mod tests {
         );
         drop(initial_memtable);
 
+        // Deterministically exhaust the source spool quota and confirm that a
+        // NativeAsync put_async fails with SourceSpoolLimit, then succeeds once
+        // the spool reservations are released.
+        let payload = vec![0x5a_u8; 4096];
+        {
+            let active_owner = engine
+                .inner
+                .state
+                .load()
+                .memtable
+                .wal_v8_reservation_owner()
+                .expect("active V8 PITR memtable has reservation owner");
+            let chunk_bytes = 32 * 1024_u64;
+            let mut spool_holds = Vec::new();
+            loop {
+                match active_owner.reserve_extent_slack(chunk_bytes) {
+                    Ok(id) => spool_holds.push((id, chunk_bytes)),
+                    Err(error) => {
+                        assert!(
+                            matches!(
+                                error,
+                                crate::wal::v7::admission::WalV7ReservationError::SourceSpoolLimit { .. }
+                            ),
+                            "expected SourceSpoolLimit while filling spool, got {error:?}"
+                        );
+                        break;
+                    }
+                }
+            }
+            assert!(
+                !spool_holds.is_empty(),
+                "expected at least one source-spool reservation before hitting limit"
+            );
+
+            let err = engine
+                .put_async(b"spool-limit-trigger", &payload)
+                .await
+                .expect_err("put_async must fail with SourceSpoolLimit when spool is exhausted");
+            assert!(
+                err.chain().any(|cause| {
+                    matches!(
+                        cause.downcast_ref::<crate::wal::v7::admission::WalV7ReservationError>(),
+                        Some(crate::wal::v7::admission::WalV7ReservationError::SourceSpoolLimit { .. })
+                    )
+                }),
+                "expected SourceSpoolLimit error chain, got {err:#}"
+            );
+
+            for (id, bytes) in spool_holds {
+                active_owner.release_extent_slack(id, bytes).unwrap();
+            }
+
+            engine
+                .put_async(b"spool-limit-trigger", &payload)
+                .await
+                .expect("spool-limit-trigger put_async must succeed after holds release");
+            assert_eq!(
+                engine.get(b"spool-limit-trigger").unwrap().as_deref(),
+                Some(payload.as_slice()),
+                "spool-limit-trigger value mismatch"
+            );
+        }
+
         // Write ~4 MiB of payload across 8 concurrent tasks against a 3 MiB
         // source spool limit and 512 KiB segment limit to exercise rotations,
         // flush/archive reclamation, and spool quota backpressure.
         const TASKS: usize = 8;
         const PUTS_PER_TASK: usize = 128;
-        let payload = vec![0x5a_u8; 4096];
         let mut handles = Vec::with_capacity(TASKS);
         for tid in 0..TASKS {
             let engine = Arc::clone(&engine);
@@ -5962,6 +6024,11 @@ mod tests {
         reopen_opts.pitr_repository = Some(repo);
         let reopened = KvEngine::open_with_wal_io_mode(&db, reopen_opts, WalIoMode::Parallel)
             .expect("reopen after spool quota pressure");
+        assert_eq!(
+            reopened.get(b"spool-limit-trigger").unwrap().as_deref(),
+            Some(payload.as_slice()),
+            "missing or mismatched spool-limit-trigger after reopen"
+        );
         for key in &all_keys {
             assert_eq!(
                 reopened.get(key.as_bytes()).unwrap().as_deref(),
