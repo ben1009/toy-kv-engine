@@ -117,6 +117,8 @@ pub(crate) struct WalV8RecoveryDiagnostics {
     pub(crate) discarded_physical_tail: Option<(u64, u64)>,
 }
 
+pub(crate) const WAL_V8_PREFIX_CHECKPOINT_BYTES: usize = std::mem::size_of::<PrefixCheckpoint>();
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PrefixCheckpoint {
     data_start: u64,
@@ -327,6 +329,7 @@ pub(crate) fn select_active_candidate<R: Read + Seek>(
         expected_predecessor,
         limits,
         SelectionPayload::RecoveryBatches,
+        None,
     )?;
 
     Ok(selection)
@@ -351,6 +354,7 @@ pub(crate) fn select_active_candidate_for_replay<R: Read + Seek>(
         expected_predecessor,
         limits,
         SelectionPayload::RecoveryIndex,
+        None,
     )
 }
 
@@ -372,6 +376,7 @@ pub(crate) fn select_active_candidate_for_validation<R: Read + Seek>(
         expected_predecessor,
         limits,
         SelectionPayload::ValidationOnly,
+        None,
     )?;
 
     Ok(selection)
@@ -386,6 +391,7 @@ pub(crate) fn select_active_candidate_for_seal<R: Read + Seek>(
     expected_predecessor: crate::pitr::ChainAnchor,
     limits: WalV5Limits,
 ) -> Result<WalV8SealSelection> {
+    let max_verified_tickets = anchors.iter().map(|anchor| anchor.ticket_end).max();
     let (selection, tickets) = select_active_candidate_inner(
         reader,
         file_len,
@@ -394,6 +400,7 @@ pub(crate) fn select_active_candidate_for_seal<R: Read + Seek>(
         expected_predecessor,
         limits,
         SelectionPayload::SealIndex,
+        max_verified_tickets,
     )?;
 
     Ok(WalV8SealSelection {
@@ -414,6 +421,7 @@ pub(crate) fn select_sealed_candidate_for_index<R: Read + Seek>(
     expected_predecessor: crate::pitr::ChainAnchor,
     limits: WalV5Limits,
 ) -> Result<(WalV8RecoverySelection, Vec<WalV8SealTicket>)> {
+    let max_verified_tickets = anchors.iter().map(|anchor| anchor.ticket_end).max();
     select_active_candidate_inner(
         reader,
         file_len,
@@ -422,9 +430,11 @@ pub(crate) fn select_sealed_candidate_for_index<R: Read + Seek>(
         expected_predecessor,
         limits,
         SelectionPayload::SealIndex,
+        max_verified_tickets,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_active_candidate_inner<R: Read + Seek>(
     reader: &mut R,
     file_len: u64,
@@ -433,6 +443,7 @@ fn select_active_candidate_inner<R: Read + Seek>(
     expected_predecessor: crate::pitr::ChainAnchor,
     limits: WalV5Limits,
     payload: SelectionPayload,
+    max_verified_tickets: Option<u64>,
 ) -> Result<(WalV8RecoverySelection, Vec<WalV8SealTicket>)> {
     ensure!(
         !anchors.is_empty(),
@@ -565,6 +576,12 @@ fn select_active_candidate_inner<R: Read + Seek>(
                         }
                     };
                 let expected_ticket = u64::try_from(checkpoints.len() - 1)?;
+                if let Some(max_tickets) = max_verified_tickets {
+                    ensure!(
+                        expected_ticket < max_tickets,
+                        "v8 strict recovery DATA ticket {expected_ticket} exceeds expected ticket_end {max_tickets}"
+                    );
+                }
                 if first_fragment.segment_ticket != expected_ticket
                     || first_fragment.fragment_index != 0
                 {
@@ -772,6 +789,15 @@ fn select_active_candidate_inner<R: Read + Seek>(
                     .checked_add(limits.max_batch_data_bytes)
                     .context("v8 maximum logical batch length overflows")?;
                 let record_count = view.record_count();
+                if let Some(max_tickets) = max_verified_tickets {
+                    let page_ticket_end = expected_ticket
+                        .checked_add(u64::try_from(record_count)?)
+                        .context("v8 PACKED_DATA ticket end overflows")?;
+                    ensure!(
+                        page_ticket_end <= max_tickets,
+                        "v8 strict recovery PACKED_DATA ticket end {page_ticket_end} exceeds expected ticket_end {max_tickets}"
+                    );
+                }
                 let mut page_checkpoints = Vec::with_capacity(record_count);
                 let mut prev_checkpoint = *checkpoints.last().expect("initial checkpoint exists");
                 let mut prev_recorded_at = last_recorded_at;

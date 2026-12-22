@@ -1204,13 +1204,23 @@ impl V8Seal {
         Self::validation_memory_bytes_for_flags(sealed_end, ticket_end, 0)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn preparation_memory_bytes_for_flags(
         sealed_end: u64,
         ticket_end: u64,
         flags: u16,
     ) -> Result<u64> {
         Self::validation_memory_bytes_for_flags(sealed_end, ticket_end, flags)
+    }
+
+    pub(crate) fn max_entry_count_for_flags(max_segment_bytes: u64, flags: u16) -> Result<usize> {
+        v8_max_entry_count_for_flags(max_segment_bytes, flags)
+    }
+
+    pub(crate) fn max_preparation_memory_bytes_for_flags(
+        max_segment_bytes: u64,
+        flags: u16,
+    ) -> Result<u64> {
+        Self::max_validation_memory_bytes_for_flags(max_segment_bytes, flags)
     }
 
     pub(crate) fn max_encoded_len(max_segment_bytes: u64) -> Result<usize> {
@@ -1287,12 +1297,15 @@ impl V8Seal {
             })
             .ok_or_else(|| anyhow::anyhow!("v8 seal decode workspace overflows"))?;
 
-        // Retain candidates per frame plus per-ticket prefix checkpoints.
+        // Retain candidates per frame plus per-ticket prefix checkpoints
+        // (including generation zero) with 2x Vec capacity doubling headroom.
+        const _: () = assert!(2 * crate::wal::v8::recovery::WAL_V8_PREFIX_CHECKPOINT_BYTES <= 256);
         let recovery_scan_workspace = frame_count
             .checked_mul(1024)
             .and_then(|bytes| {
                 ticket_end
-                    .checked_mul(128)
+                    .checked_add(1)
+                    .and_then(|count| count.checked_mul(256))
                     .and_then(|tickets| bytes.checked_add(tickets))
             })
             .and_then(|bytes| bytes.checked_add(64 * 1024))
@@ -1334,7 +1347,6 @@ impl V8Seal {
         Self::max_validation_memory_bytes_for_flags(max_segment_bytes, 0)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn max_validation_memory_bytes_for_flags(
         max_segment_bytes: u64,
         flags: u16,
@@ -4167,6 +4179,225 @@ mod tests {
         let hdr_crc = crc32fast::hash(&bad_reserved[8..316]);
         bad_reserved[316..320].copy_from_slice(&hdr_crc.to_be_bytes());
         assert!(V8Seal::decode(&bad_reserved, valid.boundary.sealed_end).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn strict_seal_recovery_rejects_packed_data_and_data_exceeding_declared_ticket_end()
+    -> Result<()> {
+        use crate::wal::v8::{
+            WAL_V8_HEADER_LEN,
+            codec::{
+                WAL_V8_FRAME_LEN, WAL_V8_HEADER_FLAG_PACKED_DATA, WalV8DataFragmentHeader,
+                WalV8Frontier, WalV8Header, decode_frame_structural,
+                encode_data_fragment_frame_into, encode_frontier_successor,
+                encode_generation_zero_frontier, encode_packed_data_frame, frame_record_digest,
+            },
+            digest,
+        };
+
+        let header_len = WAL_V8_HEADER_LEN as u64;
+        let frame_len = WAL_V8_FRAME_LEN as u64;
+
+        // 1) PackedData: 2 packed pages x 4 tickets = 8 actual tickets, declared ticket_end = 2.
+        let packed_header = WalV8Header {
+            timeline_id: crate::pitr::TimelineId([0x51; 16]),
+            archive_epoch_id: crate::pitr::ArchiveEpochId([0x52; 16]),
+            segment_id: crate::pitr::SegmentId(11),
+            predecessor: ChainAnchor::Genesis {
+                archive_epoch_id: crate::pitr::ArchiveEpochId([0x52; 16]),
+            },
+            incarnation: [0x53; 16],
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+        };
+        let phys = packed_header.physical_digest()?;
+        let p0 = packed_header.initial_prefix_digest()?;
+        let f0_bytes = encode_generation_zero_frontier(phys, p0)?;
+        let f0 = WalV8Frontier::decode_body(
+            &decode_frame_structural(&f0_bytes, header_len, &phys, &p0)?.body,
+        )?;
+        let f0_digest = frame_record_digest(&f0_bytes)?;
+
+        let mut prev_p = p0;
+        let mut page1_records = Vec::new();
+        for t in 0..4_u64 {
+            let (r, _, d) = encode_v8_test_record(t, (t + 1) * 10)?;
+            prev_p = digest::advance_prefix(&prev_p, t, u64::try_from(r.len())?, &d);
+            page1_records.push(r);
+        }
+        let mut page2_records = Vec::new();
+        for t in 4..8_u64 {
+            let (r, _, d) = encode_v8_test_record(t, (t + 1) * 10)?;
+            prev_p = digest::advance_prefix(&prev_p, t, u64::try_from(r.len())?, &d);
+            page2_records.push(r);
+        }
+        let p1_refs: Vec<&[u8]> = page1_records.iter().map(Vec::as_slice).collect();
+        let p2_refs: Vec<&[u8]> = page2_records.iter().map(Vec::as_slice).collect();
+
+        let page1_off = header_len + frame_len;
+        let page2_off = page1_off + frame_len;
+        let f1_off = page2_off + frame_len;
+        let page1_frame = encode_packed_data_frame(phys, p0, page1_off, 0, &p1_refs)?;
+        let page2_frame = encode_packed_data_frame(phys, p0, page2_off, 4, &p2_refs)?;
+        let f1 = WalV8Frontier {
+            generation: 1,
+            ticket_end: 8,
+            durable_end: f1_off,
+            last_commit_ts: 80,
+            prefix_digest: prev_p,
+            previous_frontier_offset: header_len,
+            previous_frontier_digest: f0_digest,
+        };
+        let f1_bytes = encode_frontier_successor(f1, f0, header_len, &f0_digest, f1_off, phys, p0)?;
+
+        let mut packed_wal = Vec::new();
+        packed_wal.extend_from_slice(&packed_header.encode()?);
+        packed_wal.extend_from_slice(&f0_bytes);
+        packed_wal.extend_from_slice(&page1_frame);
+        packed_wal.extend_from_slice(&page2_frame);
+        packed_wal.extend_from_slice(&f1_bytes);
+        let packed_end = u64::try_from(packed_wal.len())?;
+
+        let low_declared_boundary = ActiveBoundary {
+            timeline_id: packed_header.timeline_id.0,
+            archive_epoch_id: packed_header.archive_epoch_id.0,
+            segment_id: packed_header.segment_id.0,
+            incarnation: packed_header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: packed_header.flags,
+            ticket_end: 2,
+            durable_end: f1_off,
+            last_commit_ts: 80,
+            prefix_digest: prev_p,
+        };
+        let packed_err = build_v8_seal_from_reader(
+            &mut std::io::Cursor::new(&packed_wal),
+            packed_end,
+            low_declared_boundary,
+            packed_header.predecessor,
+        )
+        .expect_err("strict seal must reject packed page exceeding declared ticket_end");
+        assert!(
+            packed_err
+                .to_string()
+                .contains("exceeds expected ticket_end"),
+            "unexpected error: {packed_err:#}"
+        );
+
+        let discovery = discover_v8_frontier_candidates(
+            &mut std::io::Cursor::new(&packed_wal),
+            packed_end,
+            &phys,
+            &p0,
+        )?;
+        let index_err = crate::wal::v8::recovery::select_sealed_candidate_for_index(
+            &mut std::io::Cursor::new(&packed_wal),
+            packed_end,
+            &discovery,
+            &[low_declared_boundary],
+            packed_header.predecessor,
+            crate::pitr::LIVE_WAL_V5_LIMITS,
+        )
+        .err()
+        .expect("strict index recovery must reject packed page exceeding declared ticket_end");
+        assert!(
+            index_err
+                .to_string()
+                .contains("exceeds expected ticket_end"),
+            "unexpected error: {index_err:#}"
+        );
+
+        // 2) Ordinary DATA: 2 DATA frames, declared ticket_end = 1.
+        let data_header = WalV8Header {
+            flags: 0,
+            segment_id: crate::pitr::SegmentId(12),
+            ..packed_header
+        };
+        let d_phys = data_header.physical_digest()?;
+        let d_p0 = data_header.initial_prefix_digest()?;
+        let d_f0_bytes = encode_generation_zero_frontier(d_phys, d_p0)?;
+        let d_f0 = WalV8Frontier::decode_body(
+            &decode_frame_structural(&d_f0_bytes, header_len, &d_phys, &d_p0)?.body,
+        )?;
+        let d_f0_digest = frame_record_digest(&d_f0_bytes)?;
+        let (dr0, _, dd0) = encode_v8_test_record(0, 10)?;
+        let (dr1, _, dd1) = encode_v8_test_record(1, 20)?;
+        let dp1 = digest::advance_prefix(&d_p0, 0, u64::try_from(dr0.len())?, &dd0);
+        let dp2 = digest::advance_prefix(&dp1, 1, u64::try_from(dr1.len())?, &dd1);
+        let d0_off = header_len + frame_len;
+        let d1_off = d0_off + frame_len;
+        let df1_off = d1_off + frame_len;
+        let mut df0_frame = vec![0_u8; WAL_V8_FRAME_LEN];
+        encode_data_fragment_frame_into::<true>(
+            d_phys,
+            d_p0,
+            d0_off,
+            WalV8DataFragmentHeader {
+                segment_ticket: 0,
+                fragment_index: 0,
+                fragment_count: 1,
+                batch_bytes: u64::try_from(dr0.len())?,
+            },
+            &dr0,
+            &mut df0_frame,
+        )?;
+        let mut df1_frame = vec![0_u8; WAL_V8_FRAME_LEN];
+        encode_data_fragment_frame_into::<true>(
+            d_phys,
+            d_p0,
+            d1_off,
+            WalV8DataFragmentHeader {
+                segment_ticket: 1,
+                fragment_index: 0,
+                fragment_count: 1,
+                batch_bytes: u64::try_from(dr1.len())?,
+            },
+            &dr1,
+            &mut df1_frame,
+        )?;
+        let df1 = WalV8Frontier {
+            generation: 1,
+            ticket_end: 2,
+            durable_end: df1_off,
+            last_commit_ts: 20,
+            prefix_digest: dp2,
+            previous_frontier_offset: header_len,
+            previous_frontier_digest: d_f0_digest,
+        };
+        let df1_bytes =
+            encode_frontier_successor(df1, d_f0, header_len, &d_f0_digest, df1_off, d_phys, d_p0)?;
+        let mut data_wal = Vec::new();
+        data_wal.extend_from_slice(&data_header.encode()?);
+        data_wal.extend_from_slice(&d_f0_bytes);
+        data_wal.extend_from_slice(&df0_frame);
+        data_wal.extend_from_slice(&df1_frame);
+        data_wal.extend_from_slice(&df1_bytes);
+        let data_end = u64::try_from(data_wal.len())?;
+
+        let low_data_boundary = ActiveBoundary {
+            timeline_id: data_header.timeline_id.0,
+            archive_epoch_id: data_header.archive_epoch_id.0,
+            segment_id: data_header.segment_id.0,
+            incarnation: data_header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: 0,
+            ticket_end: 1,
+            durable_end: df1_off,
+            last_commit_ts: 20,
+            prefix_digest: dp2,
+        };
+        let data_err = build_v8_seal_from_reader(
+            &mut std::io::Cursor::new(&data_wal),
+            data_end,
+            low_data_boundary,
+            data_header.predecessor,
+        )
+        .expect_err("strict seal must reject DATA ticket exceeding declared ticket_end");
+        assert!(
+            data_err.to_string().contains("exceeds expected ticket_end"),
+            "unexpected error: {data_err:#}"
+        );
 
         Ok(())
     }
