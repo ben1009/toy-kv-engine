@@ -1311,6 +1311,12 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
         false
     }
 
+    fn has_active_durability_work(&self) -> bool {
+        !self.durability_is_idle()
+    }
+
+    fn on_shutdown_abandon_unrunnable_deferred(&mut self) {}
+
     fn max_active_durability_ops(&self) -> usize {
         1
     }
@@ -4688,7 +4694,10 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                             completions,
                             timeline_sample_every,
                         )?;
-                        drained_data_groups += 1;
+                        #[cfg(feature = "bench")]
+                        {
+                            drained_data_groups += 1;
+                        }
                     }
                 }
             }
@@ -4864,12 +4873,25 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
             false
         };
 
-        let durability_idle = durability_handler
+        let mut durability_idle = durability_handler
             .as_deref()
             .is_none_or(|handler| handler.durability_is_idle());
-        let durability_deadline = durability_handler
+        let mut durability_deadline = durability_handler
             .as_deref()
             .and_then(|handler| handler.next_durability_deadline());
+
+        if *stopping
+            && core.is_idle()
+            && ring_staged.is_empty()
+            && !durability_idle
+            && let Some(handler) = durability_handler.as_deref_mut()
+            && !handler.has_active_durability_work()
+            && handler.has_pending_deferred_data()
+        {
+            handler.on_shutdown_abandon_unrunnable_deferred();
+            durability_idle = handler.durability_is_idle();
+            durability_deadline = handler.next_durability_deadline();
+        }
 
         if core.is_idle()
             && ring_staged.is_empty()
@@ -4967,7 +4989,9 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
             && !core.has_ready_durability_op()
             && !prepare_has_more_work
             && !deferred_has_more_work
-            && (core.outstanding_sqe_count() > 0 || durability_deadline.is_some())
+            && (core.outstanding_sqe_count() > 0
+                || durability_deadline.is_some()
+                || !durability_idle)
         {
             // Wake on either a later group, a CQE, or the next durability deadline.
             #[cfg(feature = "bench")]

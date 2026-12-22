@@ -2973,6 +2973,8 @@ impl WalV8EffectiveConfig {
 
         let deferred_placement = requested.deferred_placement
             && requested.worker_durability_enabled
+            && requested.worker_durability_state_mode
+                == WalV8WorkerDurabilityStateMode::WorkerLocal
             && requested.data_backend == WalV8DataBackendKind::Worker
             && requested.progress_mode == WalV8ProgressMode::Cursor;
 
@@ -13815,6 +13817,12 @@ impl WalV8WorkerDurabilityHandler {
         self.state_machine.poison();
         self.pending_data_completions.clear();
         self.pending_extent_tickets.clear();
+        if let Some(incoming) = &self.deferred_incoming {
+            while incoming.pop().is_some() {}
+        }
+        if let Some(queue) = self.deferred_queue.as_mut() {
+            queue.clear();
+        }
         self.deferred_retry_after = None;
         self.deferred_extent_pending_deadline = None;
         if let Some(local) = self.worker_local.as_mut() {
@@ -15272,6 +15280,17 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             || !self.pending_extent_tickets.is_empty()
     }
 
+    fn has_active_durability_work(&self) -> bool {
+        !self.pending_data_completions.is_empty() || !self.state_machine.durability_is_idle()
+    }
+
+    fn on_shutdown_abandon_unrunnable_deferred(&mut self) {
+        if self.has_pending_deferred_data() {
+            self.state_machine.coordinator.poison();
+            self.poison_and_wake();
+        }
+    }
+
     fn poll_deferred_data_groups(
         &mut self,
         max_groups: usize,
@@ -15335,52 +15354,14 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     );
                 }
                 ExtentReadiness::BackgroundPending => {
-                    if self
-                        .deferred_extent_pending_deadline
-                        .is_some_and(|deadline| now >= deadline)
-                    {
-                        if let Err(error) = prepare_extent_fallback_with(
-                            &self.extent_preallocator,
-                            #[cfg(feature = "bench")]
-                            &self.extent_preparation,
-                            front.first_data_offset,
-                            front.data_end,
-                        ) {
-                            self.state_machine.coordinator.poison();
-                            self.poison_and_wake();
-                            return Err(error);
-                        }
-                        self.deferred_extent_pending_deadline = None;
-                        ready_tickets.push(
-                            self.pending_extent_tickets
-                                .pop_front()
-                                .expect("front existed"),
-                        );
-                    } else {
-                        self.deferred_extent_pending_deadline
-                            .get_or_insert(now + Duration::from_micros(200));
-                        extent_blocked = true;
-                        break;
-                    }
+                    self.deferred_extent_pending_deadline = Some(now + Duration::from_micros(200));
+                    extent_blocked = true;
+                    break;
                 }
                 ExtentReadiness::NeedsPreparation => {
-                    if let Err(error) = prepare_extent_fallback_with(
-                        &self.extent_preallocator,
-                        #[cfg(feature = "bench")]
-                        &self.extent_preparation,
-                        front.first_data_offset,
-                        front.data_end,
-                    ) {
-                        self.state_machine.coordinator.poison();
-                        self.poison_and_wake();
-                        return Err(error);
-                    }
-                    self.deferred_extent_pending_deadline = None;
-                    ready_tickets.push(
-                        self.pending_extent_tickets
-                            .pop_front()
-                            .expect("front existed"),
-                    );
+                    self.state_machine.coordinator.poison();
+                    self.poison_and_wake();
+                    anyhow::bail!("v8 deferred placement requires non-blocking extent preparation");
                 }
             }
         }
@@ -15456,26 +15437,18 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                         ready_tickets.push(item);
                     }
                     ExtentReadiness::BackgroundPending => {
-                        self.deferred_extent_pending_deadline
-                            .get_or_insert(now + Duration::from_micros(200));
+                        self.deferred_extent_pending_deadline =
+                            Some(now + Duration::from_micros(200));
                         self.pending_extent_tickets.push_back(item);
                         self.pending_extent_tickets.extend(iter);
                         break;
                     }
                     ExtentReadiness::NeedsPreparation => {
-                        if let Err(error) = prepare_extent_fallback_with(
-                            &self.extent_preallocator,
-                            #[cfg(feature = "bench")]
-                            &self.extent_preparation,
-                            item.first_data_offset,
-                            item.data_end,
-                        ) {
-                            self.state_machine.coordinator.poison();
-                            self.poison_and_wake();
-                            return Err(error);
-                        }
-                        self.deferred_extent_pending_deadline = None;
-                        ready_tickets.push(item);
+                        self.state_machine.coordinator.poison();
+                        self.poison_and_wake();
+                        anyhow::bail!(
+                            "v8 deferred placement requires non-blocking extent preparation"
+                        );
                     }
                 }
             }
@@ -20955,6 +20928,20 @@ impl WalV8ParallelWriter {
 
     pub(crate) fn admitted_ticket_end(&self) -> u64 {
         self.coordinator.admitted_ticket_end()
+    }
+
+    pub(crate) fn admitted_length(&self) -> u64 {
+        self.coordinator.admitted_length()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn placed_length(&self) -> u64 {
+        self.coordinator.placed_length()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn durable_length(&self) -> u64 {
+        self.coordinator.durable_length()
     }
 
     /// Completing callers consume published state without waiting for the
@@ -48233,6 +48220,13 @@ mod tests {
         let caller_eff = WalV8EffectiveConfig::resolve(&caller_req, &probe, true)?;
         assert!(!caller_eff.deferred_placement);
 
+        // Disabled when worker durability state mode is not WorkerLocal.
+        let mut coord_mode_req = WalV8RequestedConfig::native_async();
+        coord_mode_req.deferred_placement = true;
+        coord_mode_req.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::Coordinator;
+        let coord_mode_eff = WalV8EffectiveConfig::resolve(&coord_mode_req, &probe, true)?;
+        assert!(!coord_mode_eff.deferred_placement);
+
         Ok(())
     }
 
@@ -48619,6 +48613,221 @@ mod tests {
         let ticket = job.assignment().segment_ticket;
         job.finish()?;
         owner.wait_durable(ticket)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deferred_placement_out_of_order_shutdown_abandons_orphaned_ticket() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dp-ooo-shutdown.wal");
+        let installed = install_empty(&path, header())?;
+        let coordinator = WalV8ParallelCoordinator::new(
+            header(),
+            WalV8ParallelConfig {
+                next_ticket: 0,
+                next_data_offset: installed.image_len,
+                last_commit_ts: 0,
+                last_recorded_at: None,
+                durable_prefix_digest: installed.frontier.prefix_digest,
+                max_inflight_tickets: 8,
+                max_inflight_bytes: 16 * 1024 * 1024,
+                max_file_size: 16 * 1024 * 1024,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )?;
+        coordinator.set_worker_local_execution_mode()?;
+        let incoming = Arc::new(crossbeam_queue::SegQueue::new());
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: coordinator.clone(),
+            pending_frontier_offsets: Arc::new(crossbeam_queue::SegQueue::new()),
+            frames_ready: Arc::new(Condvar::new()),
+            extent_preallocator: None,
+            #[cfg(feature = "bench")]
+            extent_preparation: None,
+            progress: Arc::new(crate::wal::parallel_worker::WalSyncProgress::default()),
+            ticket_resources: Arc::new(Mutex::new(BTreeMap::new())),
+            frontier: Arc::new(Mutex::new(WalV8ParallelFrontier {
+                frontier: installed.frontier,
+                offset: installed.frontier_offset,
+                digest: installed.frontier_digest,
+                last_sync_latency: None,
+            })),
+            has_reservation_owner: false,
+            physical_header_digest: installed.header_digest,
+            initial_prefix_digest: coordinator.initial_prefix_digest(),
+            max_file_size: 16 * 1024 * 1024,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Short,
+            worker_coordinator_retry_us: 5,
+            #[cfg(feature = "bench")]
+            worker_critical_path: None,
+            #[cfg(test)]
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        });
+        handler.set_worker_durability_state_mode(WalV8WorkerDurabilityStateMode::WorkerLocal);
+        handler.enable_deferred_placement(Arc::clone(&incoming), 0, 8);
+
+        // Enqueue ticket 1 while ticket 0 is absent: must not be runnable or busy-spin.
+        let mut buf = DirectBuf::new(WAL_V8_FRAME_LEN);
+        buf.as_mut_slice().fill(0);
+        buf.set_len(WAL_V8_FRAME_LEN);
+        incoming.push(super::super::placement::DeferredDataTicket {
+            ticket: 1,
+            payload_crcs: vec![0],
+            frames: WalV8DeferredDataBuffer {
+                buffer: WalV8DataBuffer(buf),
+                write_class: WalV8WriteClass::Point,
+                frame_ready_at: None,
+            },
+        });
+
+        let (groups, has_more) = handler.poll_deferred_data_groups(8, Instant::now())?;
+        assert!(groups.is_empty());
+        assert!(!has_more);
+        assert!(handler.has_pending_deferred_data());
+        assert!(!handler.has_active_durability_work());
+        assert!(!handler.durability_is_idle());
+
+        // Shutdown with only orphaned out-of-order deferred data abandons and poisons cleanly.
+        handler.on_shutdown_abandon_unrunnable_deferred();
+        assert!(coordinator.is_poisoned());
+        assert!(!handler.has_pending_deferred_data());
+        assert!(handler.durability_is_idle());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deferred_placement_extent_pending_never_blocks_worker() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dp-extent-pending.wal");
+        let installed = install_empty(&path, header())?;
+        let limit = 64 * 1024;
+        let window = 4 * FRAME_LEN_U64;
+        let max_file_size = limit;
+        let mut req = WalV8RequestedConfig::native_async();
+        req.deferred_placement = true;
+        let (_writer, _quota, preallocator) = match with_v8_requested_config_for_test(req, || {
+            open_extent_accounted_parallel_writer_with_lookahead(
+                &path,
+                &installed,
+                max_file_size,
+                limit + FIXED_IMAGE_TEST_BYTES + window + FRAME_LEN_U64,
+                window,
+                true,
+            )
+        }) {
+            Ok(v) => v,
+            Err(e)
+                if std::env::var_os("TOYKV_REQUIRE_IO_URING").is_none()
+                    && is_io_uring_unavailable_error(&e) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let coordinator = WalV8ParallelCoordinator::new(
+            header(),
+            WalV8ParallelConfig {
+                next_ticket: 0,
+                next_data_offset: installed.image_len,
+                last_commit_ts: 0,
+                last_recorded_at: None,
+                durable_prefix_digest: installed.frontier.prefix_digest,
+                max_inflight_tickets: 8,
+                max_inflight_bytes: 16 * 1024 * 1024,
+                max_file_size,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )?;
+        coordinator.set_worker_local_execution_mode()?;
+        let incoming = Arc::new(crossbeam_queue::SegQueue::new());
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: coordinator.clone(),
+            pending_frontier_offsets: Arc::new(crossbeam_queue::SegQueue::new()),
+            frames_ready: Arc::new(Condvar::new()),
+            extent_preallocator: Some(Arc::clone(&preallocator)),
+            #[cfg(feature = "bench")]
+            extent_preparation: None,
+            progress: Arc::new(crate::wal::parallel_worker::WalSyncProgress::default()),
+            ticket_resources: Arc::new(Mutex::new(BTreeMap::new())),
+            frontier: Arc::new(Mutex::new(WalV8ParallelFrontier {
+                frontier: installed.frontier,
+                offset: installed.frontier_offset,
+                digest: installed.frontier_digest,
+                last_sync_latency: None,
+            })),
+            has_reservation_owner: false,
+            physical_header_digest: installed.header_digest,
+            initial_prefix_digest: coordinator.initial_prefix_digest(),
+            max_file_size,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Short,
+            worker_coordinator_retry_us: 5,
+            #[cfg(feature = "bench")]
+            worker_critical_path: None,
+            #[cfg(test)]
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        });
+        handler.set_worker_durability_state_mode(WalV8WorkerDurabilityStateMode::WorkerLocal);
+        handler.enable_deferred_placement(Arc::clone(&incoming), 0, 8);
+
+        let b0 = batch(10);
+        let prepared = PreparedWalV8Batch::preflight(&b0, LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let plan = WalV8AdmissionPlan {
+            commit_ts: b0.commit_ts,
+            recorded_at: b0.recorded_at,
+            write_class: WalV8WriteClass::Point,
+            logical_batch_bytes: prepared.logical_batch_bytes(),
+            #[cfg(feature = "bench")]
+            operation_count: 1,
+            fragment_count: prepared.fragment_count(),
+            frame_buffer_bytes: prepared.frame_buffer_bytes(),
+            holds_preparation_bytes: false,
+        };
+        let (assignment, guard) = coordinator.admit_deferred_with_credit(plan, None)?;
+        let mut buf = DirectBuf::new(WAL_V8_FRAME_LEN);
+        buf.set_len(WAL_V8_FRAME_LEN);
+        let admitted = prepared.admit_deferred_with_preassigned(assignment, guard)?;
+        let mut encoded = admitted.encode()?;
+        let crcs = encoded.encode_deferred_data_frames_into::<false>(buf.as_mut_slice())?;
+        incoming.push(super::super::placement::DeferredDataTicket {
+            ticket: assignment.segment_ticket,
+            payload_crcs: crcs,
+            frames: WalV8DeferredDataBuffer {
+                buffer: WalV8DataBuffer(buf),
+                write_class: WalV8WriteClass::Point,
+                frame_ready_at: None,
+            },
+        });
+
+        // Hold extent preallocator state lock so try_check returns BackgroundPending.
+        let extent_lock = preallocator.state.lock();
+        let now = Instant::now();
+        let (groups, has_more) = handler.poll_deferred_data_groups(8, now)?;
+        assert!(groups.is_empty());
+        assert!(!has_more);
+        assert!(handler.has_pending_deferred_data());
+        assert!(handler.deferred_extent_pending_deadline.is_some());
+
+        // Even after deadline elapses, Worker must NOT block on synchronous extent fallback.
+        let (groups_after_deadline, has_more_after_deadline) =
+            handler.poll_deferred_data_groups(8, now + Duration::from_secs(1))?;
+        assert!(groups_after_deadline.is_empty());
+        assert!(!has_more_after_deadline);
+        drop(extent_lock);
+
+        // Once background preparation completes, the pending ticket becomes runnable.
+        preallocator.ensure_prepared_through(installed.image_len + FRAME_LEN_U64)?;
+        let (ready_groups, _) =
+            handler.poll_deferred_data_groups(8, now + Duration::from_secs(2))?;
+        assert_eq!(ready_groups.len(), 1);
+        assert!(!handler.has_pending_deferred_data());
         Ok(())
     }
 }

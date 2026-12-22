@@ -75,6 +75,13 @@ impl<B> WalV8DeferredPlacementQueue<B> {
         self.buffered == 0
     }
 
+    pub(crate) fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = None;
+        }
+        self.buffered = 0;
+    }
+
     pub(crate) fn enqueue(&mut self, item: DeferredDataTicket<B>) -> Result<()>
     where
         B: DerefMut<Target = [u8]>,

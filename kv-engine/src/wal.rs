@@ -2676,6 +2676,12 @@ fn nanos_now() -> u64 {
 
 impl Wal {
     pub(crate) fn logical_length(&self) -> u64 {
+        if let Some(writer) = &self.v8_parallel {
+            return self
+                .alloc_offset
+                .load(Ordering::Acquire)
+                .max(writer.admitted_length());
+        }
         self.parallel_runtime.as_ref().map_or_else(
             || self.alloc_offset.load(Ordering::Acquire),
             |runtime| runtime.logical_length(),
