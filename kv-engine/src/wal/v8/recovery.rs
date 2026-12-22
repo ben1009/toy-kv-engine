@@ -739,13 +739,10 @@ fn select_active_candidate_inner<R: Read + Seek>(
                 cursor = batch_end;
             }
             WalV8FrameKind::PackedData => {
-                if !header.supports_packed_data() {
-                    stopped_at = Some((
-                        frame_offset,
-                        "v8 PACKED_DATA frame requires PACKED_DATA header flag".into(),
-                    ));
-                    break;
-                }
+                ensure!(
+                    header.supports_packed_data(),
+                    "v8 PACKED_DATA frame requires PACKED_DATA header flag"
+                );
                 let page_end = match frame_offset.checked_add(FRAME_LEN_U64) {
                     Some(end) if end <= max_prefix_end => end,
                     _ => {
@@ -3591,9 +3588,12 @@ mod tests {
             },
         )?;
 
+        use std::os::unix::fs::MetadataExt;
+
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("unflagged-packed.wal");
         std::fs::write(&path, &img)?;
+        let ino = std::fs::metadata(&path)?.ino();
         let anchor = ActiveBoundary {
             timeline_id: header.timeline_id.0,
             archive_epoch_id: header.archive_epoch_id.0,
@@ -3606,16 +3606,19 @@ mod tests {
             last_commit_ts: 0,
             prefix_digest: p0,
         };
-        // Active recovery rejects the invalid F1 and falls back to F0.
-        let rec = crate::wal::v8::install::recover_and_install_active(
-            &path,
-            &[anchor],
-            header.predecessor,
-            LIVE_WAL_V5_LIMITS,
-            crate::wal::MAX_WAL_FILE_SIZE,
-        )?;
-        assert_eq!(rec.frontier.generation, 0);
-        assert_eq!(rec.frontier.ticket_end, 0);
+        // Format contract violation: must fail closed without rewriting the WAL.
+        assert!(
+            crate::wal::v8::install::recover_and_install_active(
+                &path,
+                &[anchor],
+                header.predecessor,
+                LIVE_WAL_V5_LIMITS,
+                crate::wal::MAX_WAL_FILE_SIZE,
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::metadata(&path)?.ino(), ino);
+        assert_eq!(std::fs::read(&path)?, img);
         Ok(())
     }
 
