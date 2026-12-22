@@ -1682,6 +1682,31 @@ fn worker_max_inflight_fsyncs_from_value(value: Option<&std::ffi::OsStr>) -> Res
     Ok(parsed)
 }
 
+const ENV_WAL_V8_DEFERRED_PLACEMENT: &str = "TOYKV_WAL_V8_DEFERRED_PLACEMENT";
+const DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET: usize = 32;
+
+fn deferred_placement_from_value(value: Option<&std::ffi::OsStr>) -> Result<bool> {
+    let Some(raw) = value else {
+        return Ok(false);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("{ENV_WAL_V8_DEFERRED_PLACEMENT} must be valid UTF-8"))?;
+    if text == "1" || text.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if text == "0" || text.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        anyhow::bail!(
+            "invalid {ENV_WAL_V8_DEFERRED_PLACEMENT}={text}; expected 0, 1, false, or true"
+        );
+    }
+}
+
+fn deferred_placement_from_environment() -> Result<bool> {
+    deferred_placement_from_value(std::env::var_os(ENV_WAL_V8_DEFERRED_PLACEMENT).as_deref())
+}
+
 const WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV: &str = "TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS";
 const LEGACY_WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV: &str = "TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS";
 const DEFAULT_WAL_V8_DATA_WRITEV_MAX_IOVECS: usize = 16;
@@ -2113,6 +2138,7 @@ pub(crate) struct WalV8RequestedConfig {
     pub(crate) solo_direct_serial_point: bool,
     pub(crate) segment_durability_driver_enabled: bool,
     pub(crate) worker_durability_enabled: bool,
+    pub(crate) deferred_placement: bool,
     #[cfg(feature = "bench")]
     progress_counters_enabled: bool,
     #[cfg(feature = "bench")]
@@ -2190,6 +2216,7 @@ impl WalV8RequestedConfig {
             solo_direct_serial_point: false,
             segment_durability_driver_enabled: false,
             worker_durability_enabled: false,
+            deferred_placement: false,
             #[cfg(feature = "bench")]
             progress_counters_enabled: false,
             #[cfg(feature = "bench")]
@@ -2392,6 +2419,7 @@ impl WalV8RequestedConfig {
         let data_submit_ready_order = benchmark_submits_any_ready_ticket()?;
         let data_writev_max_iovecs = data_writev_max_iovecs_from_environment()?;
         let durability_ready_data_drain_cap = durability_ready_data_drain_cap_from_environment()?;
+        let deferred_placement = deferred_placement_from_environment()?;
         #[cfg(feature = "bench")]
         let point_direct_frame_enabled = point_direct_frame_from_environment()?;
         let mut eligibility_base = base;
@@ -2445,6 +2473,7 @@ impl WalV8RequestedConfig {
             solo_direct_serial_point,
             segment_durability_driver_enabled,
             worker_durability_enabled,
+            deferred_placement,
             #[cfg(feature = "bench")]
             progress_counters_enabled,
             #[cfg(feature = "bench")]
@@ -2716,6 +2745,7 @@ pub(crate) struct WalV8EffectiveConfig {
     data_submit_ready_order: bool,
     data_writev_max_iovecs: usize,
     durability_ready_data_drain_cap: Option<usize>,
+    deferred_placement: bool,
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
     worker_coalesce_mode: WalV8WorkerCoalesceMode,
@@ -2941,6 +2971,11 @@ impl WalV8EffectiveConfig {
             }
         };
 
+        let deferred_placement = requested.deferred_placement
+            && requested.worker_durability_enabled
+            && requested.data_backend == WalV8DataBackendKind::Worker
+            && requested.progress_mode == WalV8ProgressMode::Cursor;
+
         Ok(Self {
             profile: requested.profile,
             progress_mode: requested.progress_mode,
@@ -2966,6 +3001,7 @@ impl WalV8EffectiveConfig {
             data_submit_ready_order: requested.data_submit_ready_order,
             data_writev_max_iovecs,
             durability_ready_data_drain_cap,
+            deferred_placement,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: requested.point_direct_frame_enabled,
             worker_coalesce_mode: requested.worker_coalesce_mode,
@@ -6155,10 +6191,32 @@ impl WorkerBuffer for WalV8DataBuffer {
     fn retire(self, _pool: &ArrayQueue<Self>) {}
 }
 
+struct WalV8DeferredDataBuffer {
+    buffer: WalV8DataBuffer,
+    write_class: WalV8WriteClass,
+    frame_ready_at: Option<Instant>,
+}
+
+impl Deref for WalV8DeferredDataBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.buffer.0.as_slice()
+    }
+}
+
+impl DerefMut for WalV8DeferredDataBuffer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.buffer.as_mut_slice()
+    }
+}
+
 struct WalV8SubmissionState {
     next_ticket: u64,
     next_file_offset: Option<u64>,
     pending: BTreeMap<u64, PendingV8DataWrite>,
+    deferred_placement:
+        Option<super::placement::WalV8DeferredPlacementQueue<WalV8DeferredDataBuffer>>,
     frontier_offsets: BTreeSet<u64>,
     submit_any_ready_ticket: bool,
     packing: bool,
@@ -8844,6 +8902,7 @@ struct WalV8ParallelIo {
     progress: Arc<crate::wal::parallel_worker::WalSyncProgress>,
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
+    deferred_placement: bool,
     #[cfg(feature = "bench")]
     profile: arc_swap::ArcSwapOption<crate::mem_table::WriteProfile>,
     #[cfg(feature = "bench")]
@@ -8912,6 +8971,7 @@ struct WalV8ParallelIoConfig {
     data_submit_ready_order: bool,
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
+    deferred_placement: bool,
     #[cfg(test)]
     worker_group_limit: Option<usize>,
 }
@@ -9223,6 +9283,12 @@ impl WalV8ParallelIo {
                 next_ticket: first_ticket,
                 next_file_offset: None,
                 pending: BTreeMap::new(),
+                deferred_placement: config.deferred_placement.then(|| {
+                    super::placement::WalV8DeferredPlacementQueue::new(
+                        first_ticket,
+                        coordinator.completion_queue_capacity(),
+                    )
+                }),
                 frontier_offsets: BTreeSet::new(),
                 submit_any_ready_ticket,
                 packing: false,
@@ -9246,6 +9312,7 @@ impl WalV8ParallelIo {
             progress,
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: config.point_direct_frame_enabled,
+            deferred_placement: config.deferred_placement,
             #[cfg(feature = "bench")]
             profile: arc_swap::ArcSwapOption::empty(),
             #[cfg(feature = "bench")]
@@ -10020,6 +10087,104 @@ impl WalV8ParallelIo {
         {
             DATA_GROUP_JOIN_BUDGET
         }
+    }
+
+    fn publish_deferred_data(
+        &self,
+        ticket: u64,
+        payload_crcs: Vec<u32>,
+        buffer: WalV8DataBuffer,
+        write_class: WalV8WriteClass,
+        frame_ready_at: Option<Instant>,
+    ) -> Result<()> {
+        let initial_prefix_digest = self.coordinator.initial_prefix_digest();
+        let preallocator = self
+            .extent_preallocator
+            .as_deref()
+            .filter(|preallocator| preallocator.strategy.is_point_only());
+
+        // Enqueue once under `self.submission`.
+        {
+            let mut submission = self.submission.lock();
+            let queue = submission
+                .deferred_placement
+                .as_mut()
+                .context("v8 deferred placement queue is not enabled")?;
+            queue.enqueue(super::placement::DeferredDataTicket {
+                ticket,
+                payload_crcs,
+                frames: WalV8DeferredDataBuffer {
+                    buffer,
+                    write_class,
+                    frame_ready_at,
+                },
+            })?;
+        }
+
+        // Drain contiguous ready tickets in bounded passes, yielding if the
+        // coordinator allocator lock is temporarily contended.
+        loop {
+            let mut placed = Vec::new();
+            let outcome = {
+                let mut submission = self.submission.lock();
+                let queue = submission
+                    .deferred_placement
+                    .as_mut()
+                    .context("v8 deferred placement queue is not enabled")?;
+                let out = queue.drain_contiguous_nonblocking(
+                    &self.coordinator,
+                    &initial_prefix_digest,
+                    DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET,
+                    |_ticket, frames, start, end| {
+                        if let Some(preallocator) = preallocator {
+                            preallocator.register_data_range(
+                                start,
+                                end,
+                                frames.write_class,
+                                end - start,
+                            )?;
+                        }
+                        Ok(())
+                    },
+                    |item| {
+                        placed.push(item);
+                        Ok(())
+                    },
+                );
+                match out {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        self.coordinator.poison();
+                        return Err(error);
+                    }
+                }
+            };
+
+            for item in placed {
+                if let Err(error) = self.publish_data(
+                    item.ticket,
+                    item.first_data_offset,
+                    item.frames.buffer,
+                    item.frames.frame_ready_at,
+                ) {
+                    self.coordinator.poison();
+                    return Err(error).context("submit v8 deferred placed DATA frames");
+                }
+            }
+
+            if outcome.busy {
+                if self.coordinator.is_poisoned() {
+                    anyhow::bail!("v8 Parallel coordinator is poisoned during deferred placement");
+                }
+                std::thread::yield_now();
+                continue;
+            }
+            if outcome.budget_exhausted {
+                continue;
+            }
+            break;
+        }
+        Ok(())
     }
 
     fn publish_data(
@@ -15405,13 +15570,15 @@ impl WalV8FrameJob<'_> {
             .admitted
             .take()
             .context("v8 producer job lost its admitted batch")?;
+        let deferred_placement = self.writer.io.deferred_placement;
         let single_frame_point = admitted.can_encode_point_single_frame();
+        let write_class = admitted.write_class();
         let merge_digest_and_frames_ready = self.writer.coordinator.progress_ring_enabled()
             && self.writer.coordinator.progress_cursor_enabled()
             && single_frame_point;
         // The selector is injectable in unit tests. Production only enables it
         // through the bench-only OnceLock above.
-        let direct_point = direct_point_enabled && single_frame_point;
+        let direct_point = direct_point_enabled && single_frame_point && !deferred_placement;
         let mut early_buffer = if direct_point {
             Some(WalV8DataBuffer(
                 self.data_buffer
@@ -15505,7 +15672,14 @@ impl WalV8FrameJob<'_> {
                 profile.record_v8_point_direct_frame_encoded();
             }
         }
-        let data_len = if direct_point {
+        let mut deferred_payload_crcs = None;
+        let data_len = if deferred_placement {
+            let crcs =
+                encoded.encode_deferred_data_frames_into::<false>(data_buffer.as_mut_slice())?;
+            let len = crcs.len() * WAL_V8_FRAME_LEN;
+            deferred_payload_crcs = Some(crcs);
+            len
+        } else if direct_point {
             encoded.frame_buffer_bytes()
         } else if single_frame_point {
             // The DATA allocation was just zeroed by initialize().
@@ -15613,14 +15787,24 @@ impl WalV8FrameJob<'_> {
                 }
             }
         }
-        let write_result = self.writer.io.publish_data_with_expected_range(
-            ticket,
-            self.assignment.first_data_offset,
-            data_buffer,
-            frame_ready_at,
-            self.execution_mode,
-            Some((self.assignment.first_data_offset, self.expected_frame_bytes)),
-        );
+        let write_result = if let Some(payload_crcs) = deferred_payload_crcs {
+            self.writer.io.publish_deferred_data(
+                ticket,
+                payload_crcs,
+                data_buffer,
+                write_class,
+                frame_ready_at,
+            )
+        } else {
+            self.writer.io.publish_data_with_expected_range(
+                ticket,
+                self.assignment.first_data_offset,
+                data_buffer,
+                frame_ready_at,
+                self.execution_mode,
+                Some((self.assignment.first_data_offset, self.expected_frame_bytes)),
+            )
+        };
         if let Err(error) = write_result {
             self.writer.coordinator.poison();
             return Err(error).context("submit v8 Parallel DATA frames");
@@ -15651,6 +15835,7 @@ struct WalV8LeaderAdmissionPublisher<'a> {
     reservation: RefCell<&'a mut Option<WalV7OwnedBatchReservation>>,
     async_credit: RefCell<Option<&'a mut WalV8AsyncResourceCredit>>,
     extent_preallocator: Option<&'a WalV8ExtentPreallocator>,
+    deferred_placement: bool,
 }
 
 impl WalV8AdmissionPublisher for WalV8LeaderAdmissionPublisher<'_> {
@@ -15660,29 +15845,34 @@ impl WalV8AdmissionPublisher for WalV8LeaderAdmissionPublisher<'_> {
         &self,
         plan: WalV8AdmissionPlan,
     ) -> Result<(WalV8BatchAssignment, Self::Guard)> {
-        let admitted = self.coordinator.admit_and_publish_with_credit(
-            plan,
-            self.async_credit.borrow_mut().as_deref_mut(),
-            |assignment| {
-                if let Some(preallocator) = self
-                    .extent_preallocator
-                    .filter(|preallocator| preallocator.strategy.is_point_only())
-                {
-                    let data_end = assignment
-                        .first_data_offset
-                        .checked_add(u64::try_from(plan.frame_buffer_bytes)?)
-                        .context("V8 admitted DATA range end overflows")?;
-                    preallocator.register_data_range(
-                        assignment.first_data_offset,
-                        data_end,
-                        plan.write_class,
-                        u64::try_from(plan.frame_buffer_bytes)?,
-                    )?;
-                }
+        let admitted = if self.deferred_placement {
+            self.coordinator
+                .admit_deferred_with_credit(plan, self.async_credit.borrow_mut().as_deref_mut())?
+        } else {
+            self.coordinator.admit_and_publish_with_credit(
+                plan,
+                self.async_credit.borrow_mut().as_deref_mut(),
+                |assignment| {
+                    if let Some(preallocator) = self
+                        .extent_preallocator
+                        .filter(|preallocator| preallocator.strategy.is_point_only())
+                    {
+                        let data_end = assignment
+                            .first_data_offset
+                            .checked_add(u64::try_from(plan.frame_buffer_bytes)?)
+                            .context("V8 admitted DATA range end overflows")?;
+                        preallocator.register_data_range(
+                            assignment.first_data_offset,
+                            data_end,
+                            plan.write_class,
+                            u64::try_from(plan.frame_buffer_bytes)?,
+                        )?;
+                    }
 
-                Ok(())
-            },
-        )?;
+                    Ok(())
+                },
+            )?
+        };
         if let Some(reservation) = self.reservation.borrow_mut().as_mut() {
             reservation.mark_admitted();
         }
@@ -16583,6 +16773,7 @@ impl WalV8LeaderWriter {
                 data_submit_ready_order: effective_config.data_submit_ready_order,
                 #[cfg(feature = "bench")]
                 point_direct_frame_enabled: effective_config.point_direct_frame_enabled,
+                deferred_placement: effective_config.deferred_placement,
                 #[cfg(test)]
                 worker_group_limit,
             },
@@ -16922,6 +17113,7 @@ impl WalV8LeaderWriter {
                 reservation: RefCell::new(reservation),
                 async_credit: RefCell::new(None),
                 extent_preallocator: None,
+                deferred_placement: false,
             };
             admitted_batches.push(prepared.admit_with_metadata(
                 commit_ts,
@@ -17974,6 +18166,30 @@ impl WalV8ParallelWriter {
             .extent_preallocator
             .as_deref()
             .filter(|preallocator| preallocator.strategy.is_point_only());
+        if self.io.deferred_placement {
+            let mut outcomes = Vec::with_capacity(items.len());
+            let mut rotation_required = false;
+            for item in items {
+                if rotation_required {
+                    outcomes.push(Err(anyhow::Error::new(
+                        WalV8LeaderCapacityError::RotationRequired,
+                    )));
+                    continue;
+                }
+                let result = self
+                    .coordinator
+                    .admit_deferred_with_credit(item.plan, Some(item.credit));
+                if result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|err| err.downcast_ref::<WalV8LeaderCapacityError>().is_some())
+                {
+                    rotation_required = true;
+                }
+                outcomes.push(result);
+            }
+            return Ok(outcomes);
+        }
         self.coordinator
             .admit_point_batch_with_credits(items, |start, end| {
                 if let Some(preallocator) = preallocator
@@ -18026,7 +18242,11 @@ impl WalV8ParallelWriter {
             }
         };
         let expected_frame_bytes = prepared.frame_buffer_bytes();
-        let admitted = prepared.admit_with_preassigned(assignment, admission_guard)?;
+        let admitted = if self.io.deferred_placement {
+            prepared.admit_deferred_with_preassigned(assignment, admission_guard)?
+        } else {
+            prepared.admit_with_preassigned(assignment, admission_guard)?
+        };
         if let Some(reservation) = resources.reservation.as_mut() {
             reservation.mark_admitted();
         }
@@ -18239,8 +18459,13 @@ impl WalV8ParallelWriter {
             reservation: RefCell::new(&mut resources.reservation),
             async_credit: RefCell::new(async_credit),
             extent_preallocator: self.io.extent_preallocator.as_deref(),
+            deferred_placement: self.io.deferred_placement,
         };
-        let admitted = prepared.admit_with_metadata(commit_ts, recorded_at, &publisher)?;
+        let admitted = if self.io.deferred_placement {
+            prepared.admit_deferred_with_metadata(commit_ts, recorded_at, &publisher)?
+        } else {
+            prepared.admit_with_metadata(commit_ts, recorded_at, &publisher)?
+        };
         let assignment = admitted.assignment();
         if let Some(lease) = guard.and_then(|guard| guard.as_solo_mut()) {
             lease.mark_admitted(assignment.segment_ticket)?;
@@ -24916,6 +25141,7 @@ mod tests {
             reservation: RefCell::new(&mut reservation),
             async_credit: RefCell::new(None),
             extent_preallocator: writer.io.extent_preallocator.as_deref(),
+            deferred_placement: false,
         };
         let admitted = prepared.admit_with_metadata(10, first_batch.recorded_at, &publisher)?;
         let mut encoded = admitted.encode()?;
@@ -47686,6 +47912,206 @@ mod tests {
             reopened.close()?;
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_placement_config_parsing_and_eligibility() -> Result<()> {
+        use std::ffi::OsStr;
+
+        assert!(!deferred_placement_from_value(None)?);
+        assert!(!deferred_placement_from_value(Some(OsStr::new("0")))?);
+        assert!(!deferred_placement_from_value(Some(OsStr::new("false")))?);
+        assert!(deferred_placement_from_value(Some(OsStr::new("1")))?);
+        assert!(deferred_placement_from_value(Some(OsStr::new("TRUE")))?);
+        assert!(deferred_placement_from_value(Some(OsStr::new("maybe"))).is_err());
+
+        let dir = tempfile::tempdir()?;
+        let probe = std::fs::File::create(dir.path().join("probe.wal"))?;
+        let mut req = WalV8RequestedConfig::native_async();
+        assert!(!req.deferred_placement);
+        req.deferred_placement = true;
+        let effective = WalV8EffectiveConfig::resolve(&req, &probe, true)?;
+        assert!(effective.deferred_placement);
+
+        // Disabled when worker durability is off.
+        let mut caller_req = WalV8RequestedConfig::candidate();
+        caller_req.deferred_placement = true;
+        let caller_eff = WalV8EffectiveConfig::resolve(&caller_req, &probe, true)?;
+        assert!(!caller_eff.deferred_placement);
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deferred_placement_live_async_writes_rotation_and_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            target_sst_size: 64 * 1024 * 1024,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let mut req = WalV8RequestedConfig::native_async();
+        req.deferred_placement = true;
+        with_v8_requested_config_for_test(req, || -> Result<()> {
+            let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts.clone(),
+                crate::wal::WalIoMode::Parallel,
+            )?;
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo.clone(),
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: Duration::from_secs(60),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 4 * 1024 * 1024,
+                    max_source_spool_bytes: 4 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()?;
+            let is_transient = |err: &anyhow::Error| {
+                let msg = format!("{err:#}");
+                msg.contains("commit admission is stopped at a PITR barrier")
+                    || msg.contains("v8 WAL segment rotation required before retrying batch")
+            };
+            let initial_memtable = engine.inner.state.load().memtable.clone();
+
+            let mut expected = std::collections::BTreeMap::<Vec<u8>, Option<Vec<u8>>>::new();
+            rt.block_on(async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                // 1) Concurrent point async puts.
+                let mut tasks = Vec::new();
+                for i in 0..32_usize {
+                    let eng = engine.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let key = format!("dp-pt-{i:03}").into_bytes();
+                        let val = vec![b'p'; 512];
+                        loop {
+                            match eng.put_async(&key, &val).await {
+                                Ok(()) => return Ok::<_, anyhow::Error>((key, val)),
+                                Err(e)
+                                    if is_transient(&e)
+                                        && tokio::time::Instant::now() < deadline =>
+                                {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }));
+                }
+                for task in tasks {
+                    let (k, v) = task.await??;
+                    expected.insert(k, Some(v));
+                }
+
+                // 2) Multi-fragment batch write (~10 KiB > 1 frame).
+                let batch_val = vec![b'b'; 5 * 1024];
+                loop {
+                    let ops = [
+                        crate::lsm_storage::WriteBatchRecord::Put(
+                            b"dp-batch-0".as_slice(),
+                            &batch_val,
+                        ),
+                        crate::lsm_storage::WriteBatchRecord::Put(
+                            b"dp-batch-1".as_slice(),
+                            &batch_val,
+                        ),
+                    ];
+                    match engine.write_batch_async(&ops).await {
+                        Ok(()) => break,
+                        Err(e) if is_transient(&e) && tokio::time::Instant::now() < deadline => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                expected.insert(b"dp-batch-0".to_vec(), Some(batch_val.clone()));
+                expected.insert(b"dp-batch-1".to_vec(), Some(batch_val));
+
+                // 3) Range delete over a slice of point keys.
+                loop {
+                    match engine.delete_range_async(b"dp-pt-010", b"dp-pt-015").await {
+                        Ok(()) => break,
+                        Err(e) if is_transient(&e) && tokio::time::Instant::now() < deadline => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                for i in 10..15_usize {
+                    expected.insert(format!("dp-pt-{i:03}").into_bytes(), None);
+                }
+
+                // 4) Large puts to force segment rotation across multiple PITR segments.
+                let big_val = vec![b'r'; 20 * 1024];
+                for j in 0..24_usize {
+                    let key = format!("dp-rot-{j:03}").into_bytes();
+                    loop {
+                        match engine.put_async(&key, &big_val).await {
+                            Ok(()) => break,
+                            Err(e)
+                                if is_transient(&e) && tokio::time::Instant::now() < deadline =>
+                            {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    expected.insert(key, Some(big_val.clone()));
+                }
+                Ok::<_, anyhow::Error>(())
+            })?;
+
+            assert!(
+                !Arc::ptr_eq(&engine.inner.state.load().memtable, &initial_memtable),
+                "expected at least one PITR segment rotation under deferred placement"
+            );
+            rt.block_on(engine.close_async())?;
+            drop(engine);
+            Ok(())
+        })?;
+
+        // Reopen with standard defaults (recovery replays the WAL written under deferred
+        // placement).
+        let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+            &db,
+            opts,
+            crate::wal::WalIoMode::Parallel,
+        )?;
+        for i in 0..32_usize {
+            let key = format!("dp-pt-{i:03}").into_bytes();
+            let got = reopened.get(&key)?.map(|b| b.to_vec());
+            if (10..15).contains(&i) {
+                assert_eq!(got, None, "deleted range key {i} reappeared");
+            } else {
+                assert_eq!(got.as_deref(), Some(vec![b'p'; 512].as_slice()));
+            }
+        }
+        assert_eq!(
+            reopened.get(b"dp-batch-0")?.as_deref(),
+            Some(vec![b'b'; 5 * 1024].as_slice())
+        );
+        assert_eq!(
+            reopened.get(b"dp-batch-1")?.as_deref(),
+            Some(vec![b'b'; 5 * 1024].as_slice())
+        );
+        for j in 0..24_usize {
+            let key = format!("dp-rot-{j:03}").into_bytes();
+            assert_eq!(
+                reopened.get(&key)?.as_deref(),
+                Some(vec![b'r'; 20 * 1024].as_slice())
+            );
+        }
+        reopened.close()?;
         Ok(())
     }
 }

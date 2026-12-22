@@ -1073,6 +1073,13 @@ impl DirectBuf {
         self.write_at(pos, &value.to_be_bytes());
     }
 
+    /// The whole initialized allocation as an immutable slice.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        // SAFETY: `initialize` initializes all `cap` bytes, and later writes only
+        // replace initialized bytes without invalidating the allocation.
+        unsafe { std::slice::from_raw_parts(self.allocation.ptr, self.allocation.cap) }
+    }
+
     /// The whole initialized allocation as a slice, for encoders and I/O
     /// operations that need a mutable byte buffer.
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {

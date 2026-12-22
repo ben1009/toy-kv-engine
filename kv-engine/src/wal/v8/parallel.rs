@@ -1099,6 +1099,10 @@ impl FrontierAllocatorState {
             .is_some_and(|end| end <= max_file_size))
     }
 
+    fn peek_next_unplaced_reservation(&self) -> Option<u64> {
+        self.unplaced_ticket_data_bytes.front().copied()
+    }
+
     fn admit_deferred_ticket(
         &mut self,
         worst_case_data_bytes: u64,
@@ -2553,6 +2557,10 @@ impl WalV8ParallelCoordinator {
         self.inner.placed_ticket_end.load(Ordering::Acquire)
     }
 
+    pub(crate) fn initial_prefix_digest(&self) -> WalV8Digest {
+        self.inner.initial_prefix_digest
+    }
+
     #[allow(dead_code)]
     pub(crate) fn unplaced_data_bytes(&self) -> u64 {
         self.inner.allocator.lock().unplaced_data_bytes
@@ -2586,6 +2594,11 @@ impl WalV8ParallelCoordinator {
             "v8 M3b placement supports single-ticket placement only"
         );
         let mut alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
+        ensure!(
+            alloc.peek_next_unplaced_reservation() == Some(actual_data_bytes),
+            "v8 single-ticket placement actual_data_bytes ({actual_data_bytes}) must match reserved bytes ({:?})",
+            alloc.peek_next_unplaced_reservation()
+        );
         let range = alloc.place_tickets(
             ticket_start,
             ticket_count,
@@ -2634,6 +2647,11 @@ impl WalV8ParallelCoordinator {
         let Some(mut alloc) = self.try_lock_allocator_for_worker() else {
             return Ok(None);
         };
+        ensure!(
+            alloc.peek_next_unplaced_reservation() == Some(actual_data_bytes),
+            "v8 single-ticket placement actual_data_bytes ({actual_data_bytes}) must match reserved bytes ({:?})",
+            alloc.peek_next_unplaced_reservation()
+        );
         let range = alloc.place_tickets(
             ticket_start,
             ticket_count,
