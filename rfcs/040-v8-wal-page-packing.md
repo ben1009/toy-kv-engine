@@ -73,7 +73,7 @@ This RFC leaves the following V8 guarantees **100% unchanged**:
 
 - `WAL_FORMAT_VERSION_V8 = 8` (no new segment format version required)
 - `WAL_V8_FRAME_LEN = 4096` (all frames remain 4 KiB aligned for `O_DIRECT`)
-- Common 64-byte frame header (`TKVW8FR1`, version `1`, `physical_header_digest`, `frame_offset`, `body_len`, `frame_crc` over all 4,096 bytes)
+- Common 64-byte frame header (`TKVW8FR1`, version `1`, `physical_header_digest`, `frame_offset`, `body_len`, `frame_crc`). `frame_crc` (`codec.rs:931`) **excludes the CRC field itself (bytes `60..64`)** and hashes **`frame[..60]` followed by `frame[64..4096]`** (including zero tail padding).
 - `WalV8LogicalBatchHeader` (48 B) and canonical entry stream encoding
 - `WalV8Frontier` (`kind = 2`) layout and ordered chain verification
 - RFC 026 composable BLAKE3 prefix digest (`kv-engine/src/wal/v8/digest.rs:232`):
@@ -100,6 +100,9 @@ pub(crate) const WAL_V8_HEADER_FLAG_PACKED_DATA: u16 = 0x0001;
 
 - Existing `codec.rs:90–93` **already rejects any nonzero header flags** (`"unknown v8 WAL flags"`). Any older binary opening a segment with `WAL_V8_HEADER_FLAG_PACKED_DATA` fails closed immediately during header validation.
 - **Immutability**: header flags are fixed when a new V8 segment is created and must **never** be mutated in place on an existing segment.
+- **Propagation across Manifest, Seal, and V5 Projection**: adding `WAL_V8_HEADER_FLAG_PACKED_DATA` changes the raw V8 header bytes, which changes `physical_header_digest()`, `initial_prefix_digest()`, and the generation-zero `FRONTIER`. Therefore:
+  - Feature flags **must** be persisted in both `ActiveBoundary` (`pitr/manifest.rs:1276–1291`, used to reconstruct successor headers and verify `initial_prefix_digest()`) and the `V8Seal` header. Legacy records without a flags field decode as `0`.
+  - `WalV8Header::decode` (`codec.rs:110–118`) **must** clear V8-specific feature flags in its temporary V5 projection buffer before calling `decode_v5_file_header(&v5_projection)`, so V5 common-field validation does not reject V8 flags.
 - **Rollout & downgrade semantics**:
   - Existing V8 segments (`flags == 0`) contain only `kind = 1` and `kind = 2` and recover identically.
   - Setting `TOYKV_WAL_V8_PAGE_PACKING=0` only stops creating **new** segments with `WAL_V8_HEADER_FLAG_PACKED_DATA`; it does **not** make a database that already contains a `PACKED_DATA`-flagged segment safe to downgrade to an older binary.
@@ -159,9 +162,16 @@ pub(crate) const WAL_V8_PACKED_HEADER_LEN: usize = 16;
 pub(crate) const WAL_V8_PACKED_MAX_RECORDS_PER_FRAME: usize = 64;
 pub(crate) const WAL_V8_PACKED_MIN_RECORDS_PER_FRAME: usize = 2;
 pub(crate) const WAL_V8_PACKED_OFFSET_ENTRY_LEN: usize = 2; // u16
-pub(crate) const WAL_V8_PACKED_MAX_RECORD_BYTES: usize = WAL_V8_FRAME_BODY_CAPACITY
-    - WAL_V8_PACKED_HEADER_LEN
-    - WAL_V8_PACKED_OFFSET_ENTRY_LEN * (WAL_V8_PACKED_MIN_RECORDS_PER_FRAME + 1);
+pub(crate) const WAL_V8_PACKED_MAX_RECORD_BYTES: usize = {
+    let packed_two_record_cap = WAL_V8_FRAME_BODY_CAPACITY
+        - WAL_V8_PACKED_HEADER_LEN
+        - WAL_V8_PACKED_OFFSET_ENTRY_LEN * (WAL_V8_PACKED_MIN_RECORDS_PER_FRAME + 1);
+    if packed_two_record_cap < WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY {
+        packed_two_record_cap
+    } else {
+        WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY // 4,008 B: guarantees k=1 fallback to kind=1
+    }
+};
 ```
 
 **Capacity verification (3 × 1 KiB point puts)**:
@@ -232,10 +242,10 @@ A `PackedData` frame containing tickets `[T .. T+k)` is an **indivisible unit** 
 **Producer path (parallel, outside `write_lock`)**:
 
 1. Credit & permit acquisition: unchanged (`AsyncResourceCredit` + `P = 4` preparation permit).
-2. Inside `write_lock`: assign strictly monotonic `commit_ts`, `recorded_at`, `segment_ticket = T`, and acquire worst-case 6-class reservations (Section 4). Do **not** bind `first_data_offset`.
+2. Inside `write_lock`: assign strictly monotonic `commit_ts`, `recorded_at`, `segment_ticket = T`, and acquire worst-case 7-class reservations (Section 4). Do **not** bind `first_data_offset`.
 3. Outside `write_lock` (parallel on Tokio task):
    - **Packable small batch** (`logical_batch_bytes <= WAL_V8_PACKED_MAX_RECORD_BYTES`): encode `[48 B WalV8LogicalBatchHeader | canonical entry_stream]` into a compact pooled buffer while computing `entry_stream_crc` and BLAKE3 `batch_digest` in one pass.
-   - **Multi-fragment batch (`Batch64`)**: encode payload frames in parallel into 4 KiB `DirectBuf`s as today, and precompute per-frame `payload_crc = crc32(frame[64..4096])` so the worker can stamp `frame_offset` and combine `header_crc.combine(payload_crc)` via `crc32fast::Hasher::combine`. *(No latency figure is assumed here; **M3** must include a microbenchmark comparing `crc32fast::combine` vs full-frame CRC on multi-fragment batches.)*
+   - **Multi-fragment batch (`Batch64`)**: encode payload frames in parallel into 4 KiB `DirectBuf`s as today, and precompute per-frame `payload_crc = crc32(frame[64..4096])` so the worker can stamp `frame_offset` and combine `crc32(frame[..60]).combine(payload_crc)` via `crc32fast::Hasher::combine`, preserving the exact `frame_crc` exclusion of bytes `60..64` (`codec.rs:931`). *(No latency figure is assumed here; **M3** must include a microbenchmark comparing `crc32fast::combine` vs full-frame CRC on multi-fragment batches.)*
 
 **Worker path (`io_uring` worker, single-threaded)**:
 
@@ -250,23 +260,29 @@ A `PackedData` frame containing tickets `[T .. T+k)` is an **indivisible unit** 
 3. **Extent preparation (`PointOnlyLookahead`)**:
    - The worker coordinates with `WalV8ExtentPreallocator` using the exact `next_physical_offset` before SQE submission.
 
-## 4. PITR Seal Index Refactoring & 6-Class Resource Quota Model
+## 4. PITR Seal Index Refactoring & 7-Class Resource Quota Model
 
 ### PITR Seal Index, Archive, and Restore Refactoring
 
-Two existing assumptions in `kv-engine/src/pitr/seal.rs` break when multiple tickets share one 4 KiB `first_data_offset`:
+Multiple tickets sharing one 4 KiB `first_data_offset` break existing assumptions across `kv-engine/src/pitr/seal.rs`, `pitr/archive.rs`, and `pitr/restore.rs`:
 
 1. `v8_max_entry_count()` assumes at most **1 ticket per 4 KiB `DATA` frame**.
 2. `seal.rs:1555` enforces **strictly increasing** `first_data_offset` (`previous < entry.first_data_offset`).
+3. `seal.rs:1217` calls `V7Seal::preparation_memory_bytes(sealed_end, ticket_end)`, which caps ticket count to the number of physical `DATA` frames.
 
-Therefore, supporting `PackedData` requires changes across `recovery.rs`, `pitr/seal.rs`, `pitr/archive.rs`, and `pitr/restore.rs` (not just an in-memory field):
+Therefore, supporting `PackedData` requires changes across `recovery.rs`, `pitr/manifest.rs`, `pitr/seal.rs`, `pitr/archive.rs`, and `pitr/restore.rs`:
 
 - **Versioned on-disk `V8SealEntry`**:
   - Extend the persisted `V8SealEntry` format with a version bump / feature flag so entries carry `packed_record_index: Option<u16>` (`None` for `kind = 1`, `Some(0..record_count)` for `kind = 3`).
   - Existing V8 seal sidecars decode with `packed_record_index = None` (backward compatible).
-- **Updated `v8_max_entry_count()`**:
-  - For segments without `WAL_V8_HEADER_FLAG_PACKED_DATA`: keep the existing 1-ticket-per-frame bound.
-  - For segments with `WAL_V8_HEADER_FLAG_PACKED_DATA`: raise the bound to reflect `WAL_V8_PACKED_MAX_RECORDS_PER_FRAME` tickets per data frame.
+- **Updated Seal & Recovery Workspace bounds**:
+  - For segments without `WAL_V8_HEADER_FLAG_PACKED_DATA`: keep the existing 1-ticket-per-frame bounds.
+  - For segments with `WAL_V8_HEADER_FLAG_PACKED_DATA`: update **all** of the following together:
+    - `v8_max_entry_count()` (scaled to `WAL_V8_PACKED_MAX_RECORDS_PER_FRAME` tickets per data frame)
+    - `V8Seal::max_encoded_len()`
+    - `V8Seal::validation_memory_bytes()`
+    - `V8Seal::max_validation_memory_bytes()`
+    - `V8Seal` / `V7Seal` preparation-memory calculation (`seal.rs:1217`), Recovery Workspace, and Seal Preparation Quota.
 - **Lexicographic offset monotonicity (`seal.rs:1555`)**:
   - Replace strict `previous_offset < entry.first_data_offset` with lexicographic ordering on `(entry.first_data_offset, entry.packed_record_index)`:
     - If `entry.first_data_offset == previous.first_data_offset`, both entries must have `Some(idx)` with `idx == prev_idx + 1` and belong to the same `PackedData` page.
@@ -274,19 +290,32 @@ Therefore, supporting `PackedData` requires changes across `recovery.rs`, `pitr/
 - **Archive / Restore / Replay**:
   - Update `pitr/archive.rs` and `pitr/restore.rs` to validate and preserve repeated `first_data_offset` entries with increasing `packed_record_index`.
   - Update `decode_batch_at` (`recovery.rs`) to read the enclosing 4 KiB frame and slice record `idx` directly via the `u16` offset directory in O(1).
+- **Minimal acceptance test case**: a segment containing **exactly one `PackedData` frame with two tickets (`ticket 0`, `ticket 1`)**, completing full Seal, Archive, and Restore verification.
 
-### 6-Class Resource Quota Accounting (`resource.rs:188–219`)
+### 7-Class Resource Quota Accounting (`resource.rs:188–219`)
 
-Because `resource.rs:188–219` currently charges **both** `DATA` space and one worst-case `FRONTIER` frame per batch at admission, packing **cannot** simply subtract `(k - 1) * 4,096 B` from a single undifferentiated counter. All six resource classes must be tracked independently:
+Because `resource.rs:188–219` charges **both** `DATA` space and one worst-case `FRONTIER` frame per batch at admission — and **bytes actually written to disk remain charged until segment/source cleanup retires the image** — packing must distinguish **used** vs **unused** credits across all seven independent resource classes (explicitly retaining `recovery_workspace_bytes`):
 
 | # | Resource Class | Charged at Admission | On Packing (`k` tickets → 1 frame) | On `DATA` CQE | On `FRONTIER` Durable / Retire |
 | --- | --- | --- | --- | --- | --- |
 | 1 | **Ticket Credit (`W`)** | `1` credit per ticket | Unchanged (`k` credits remain held) | Unchanged | All `k` credits released together |
 | 2 | **Buffer Memory Quota** (`buffer_memory_bytes`) | Compact encoded buffer (packable) or `fragment_count * 4 KiB` `DirectBuf` (batch) | Temporary pooled 4 KiB `DirectBuf` held for assembled packed frame; compact buffers freed after copy | Packed / batch `DirectBuf` released | — |
-| 3 | **`DATA` Physical Space** (`max_file_size` / `logical_wal_bytes`) | Worst-case `1 * 4 KiB` (packable) or `fragment_count * 4 KiB` (batch) | Reclaim `(k - 1) * 4 KiB` of unused `DATA` reservation when `k >= 2` | Physical bytes consumed | — |
-| 4 | **`FRONTIER` Physical Space** (`marker_source_bytes`) | `1 * 4 KiB` worst-case per batch (separate from `DATA`) | **Unchanged** (still governed by `FRONTIER` reservation/cycle, not `DATA` packing) | Unchanged | Released when `FRONTIER` is written and durable |
-| 5 | **Source Spool Quota** (`source_spool_bytes`) | `round_up(DATA) + marker_source_bytes` (rounded to `source_allocation_unit`) | Reclaim `round_up(DATA)` delta for packed unused `DATA` frames; keep `extent_slack` and `marker_source_bytes` distinct | Unchanged | Release `marker_source_bytes` on durable publication; release `extent_slack` on consumption or `reclaim_tail()` |
-| 6 | **Seal Index Quota** | `1` entry per ticket (sized against packed-aware `v8_max_entry_count()`) | Unchanged (`k` seal entries still exist for `k` tickets) | Unchanged | Released upon segment seal / retirement |
+| 3 | **`DATA` Physical Space** (`max_file_size` / `logical_wal_bytes`) | Worst-case `1 * 4 KiB` (packable) or `fragment_count * 4 KiB` (batch) | Retain `1` used frame; reclaim `(k - 1) * 4 KiB` unused `DATA` reservation when `k >= 2` | Used `DATA` frame remains accounted on disk | Released only when segment/source cleanup retires the image |
+| 4 | **`FRONTIER` Physical Space** (`marker_source_bytes`) | `1 * 4 KiB` worst-case per batch (separate from `DATA`) | Unchanged (governed by `FRONTIER` reservation/cycle, not `DATA` packing) | Unchanged | **Retain** the `1` written `FRONTIER` frame on disk; **release only the unused** `(group_size - 1)` `FRONTIER` credits |
+| 5 | **Source Spool Quota** (`source_spool_bytes`) | `round_up(DATA) + marker_source_bytes` (rounded to `source_allocation_unit`) | Reclaim `round_up(DATA)` delta for unused packed `DATA` frames; keep `extent_slack` and `marker_source_bytes` distinct | Unchanged | On-disk `DATA` + `FRONTIER` bytes **stay charged** until image retirement; release unused `FRONTIER` credits and consumed/truncated `extent_slack` |
+| 6 | **Seal Index Quota** | `1` entry per ticket (sized against packed-aware `v8_max_entry_count()`) | Unchanged (`k` seal entries remain for `k` tickets) | Unchanged | Released upon segment seal / retirement |
+| 7 | **Recovery Workspace Quota** (`recovery_workspace_bytes`) | Independent workspace charge scaled for packed ticket density | Unchanged (`k` tickets still require replay/index workspace) | Unchanged | Released upon segment seal / retirement |
+
+**Concrete example (3 tickets sharing 1 `PackedData` frame, persisted by 1 `FRONTIER`)**:
+
+| Resource | Disposition after Durable Publication |
+| --- | --- |
+| 3 Ticket Credits | All 3 released |
+| 3 `DATA` Space Credits | **Retain 1** (on-disk `PackedData` frame), **release 2** (unused) |
+| 3 `FRONTIER` Credits | **Retain 1** (on-disk `FRONTIER` frame), **release 2** (unused by group commit) |
+| On-disk `source_spool_bytes` | Continues charging written `DATA` + `FRONTIER` (plus any remaining `extent_slack`) until segment retirement |
+| Seal Index | Retain all 3 entries |
+| `recovery_workspace_bytes` | Retained independently until segment seal / retirement |
 
 ## 5. Risks, Edge Cases & Diagnostics
 
@@ -311,16 +340,17 @@ Because `resource.rs:188–219` currently charges **both** `DATA` space and one 
 To isolate protocol/allocator correctness from packing performance tuning, **M3** validates the deferred physical allocator with **1 ticket per page** before **M4** enables multi-ticket packing:
 
 - **M0 — Design Revision (this RFC)**:
-  - Freeze header feature flag, `u16` offset directory, 3-cursor single physical allocator, packed-page indivisibility invariants, versioned `V8SealEntry`, and 6-class quota model.
+  - Freeze header feature flag propagation, `u16` offset directory, 3-cursor single physical allocator, packed-page indivisibility invariants, versioned `V8SealEntry` + workspace bounds, and 7-class quota model.
 - **M1 — `PackedData` Codec & Segment Header Feature Flag**:
-  - Add `WAL_V8_HEADER_FLAG_PACKED_DATA` (`0x0001`) and `WalV8FrameKind::PackedData` (`kind = 3`) with `u16` offset directory encode/decode/validation in `codec.rs`.
+  - Add `WAL_V8_HEADER_FLAG_PACKED_DATA` (`0x0001`), clear V8-specific flags in `WalV8Header::decode`'s V5 projection (`codec.rs:110–118`), persist feature flags in `ActiveBoundary` (`pitr/manifest.rs:1276–1291`) and `V8Seal` header (legacy default `0`).
+  - Add `WalV8FrameKind::PackedData` (`kind = 3`) with `u16` offset directory and `WAL_V8_PACKED_MAX_RECORD_BYTES <= 4,008 B` encode/decode/validation in `codec.rs`.
   - Add unit and corruption/fuzz tests verifying older-flag fail-closed rejection and structural boundary checks.
 - **M2 — Recovery, Seal, Archive, and Restore**:
   - Extend `recovery.rs` (`verify_prefix` indivisible page commit, `decode_batch_at` O(1) slice via `u16` directory).
-  - Add versioned `V8SealEntry`, updated `v8_max_entry_count()`, lexicographic `(first_data_offset, packed_record_index)` validation, and `pitr/archive.rs` + `pitr/restore.rs` support + Seal Index quota updates.
-  - Add mixed `kind = 1` + `kind = 3` recovery, fallback, and PITR seal/archive/restore round-trip tests.
-- **M3 — Deferred Physical Allocator + 6-Class Quota Accounting (1 Ticket/Page Only)**:
-  - Implement the three cursors (`admitted_ticket_end`, `placed_ticket_end`, `durable_ticket_end`), single physical allocator shared by `DATA` and `FRONTIER`, and 6-class quota accounting while keeping **1 ticket per page**.
+  - Add versioned `V8SealEntry`, updated `v8_max_entry_count()`, `V8Seal::max_encoded_len()`, `V8Seal::validation_memory_bytes()`, `V8Seal::max_validation_memory_bytes()`, `V8Seal` / `V7Seal` preparation-memory bounds (`seal.rs:1217`), lexicographic `(first_data_offset, packed_record_index)` validation, and `pitr/archive.rs` + `pitr/restore.rs` support + Seal Index / Recovery Workspace quota updates.
+  - Add mixed `kind = 1` + `kind = 3` recovery, fallback, and PITR seal/archive/restore round-trip tests, **including the minimal 1-`PackedData`-frame / 2-ticket case**.
+- **M3 — Deferred Physical Allocator + 7-Class Quota Accounting (1 Ticket/Page Only)**:
+  - Implement the three cursors (`admitted_ticket_end`, `placed_ticket_end`, `durable_ticket_end`), single physical allocator shared by `DATA` and `FRONTIER`, and 7-class quota accounting (distinguishing used vs unused `DATA`/`FRONTIER` credits and retaining `recovery_workspace_bytes`) while keeping **1 ticket per page**.
   - Run a microbenchmark comparing `crc32fast::Hasher::combine` vs full-frame CRC on multi-fragment batches.
   - Qualify Crash Recovery, Rotation, `SourceSpoolLimit` reclamation, and Quota Pressure tests before enabling packing.
 - **M4 — Worker-Side Multi-Ticket Packing (`TOYKV_WAL_V8_PAGE_PACKING=1`)**:
