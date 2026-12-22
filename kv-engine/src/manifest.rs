@@ -303,6 +303,7 @@ mod manifest_revalidation_tests {
                         durable_end: 4096,
                         last_commit_ts: 0,
                         prefix_digest: [4; 32],
+                        wal_header_flags: 0,
                     },
                 })],
             )

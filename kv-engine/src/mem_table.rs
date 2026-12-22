@@ -6883,6 +6883,7 @@ impl MemTable {
                 durable_end: frontier.durable_end,
                 last_commit_ts: frontier.last_commit_ts,
                 prefix_digest: frontier.prefix_digest,
+                wal_header_flags: 0,
             }
         };
         let empty = active_boundary(genesis);
@@ -8671,6 +8672,7 @@ mod tests {
                 archive_epoch_id: ArchiveEpochId([22; 16]),
             },
             incarnation: [23; 16],
+            flags: 0,
         };
         let boundary = create_empty_active_image(path, header)?;
 
@@ -8849,6 +8851,7 @@ mod tests {
                 durable_end: WAL_V7_HEADER_LEN as u64,
                 last_commit_ts: 0,
                 prefix_digest: header.digest()?,
+                wal_header_flags: 0,
             },
         )
     }

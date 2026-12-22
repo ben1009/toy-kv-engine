@@ -84,6 +84,10 @@ pub(crate) struct PersistedCommitAnchor {
     pub(crate) entry_digest: [u8; 32],
 }
 
+fn is_zero_u16(value: &u16) -> bool {
+    *value == 0
+}
+
 /// Logical recovery boundary for an Active WAL.
 ///
 /// This deliberately excludes the physical FRONTIER offset, generation, and
@@ -98,6 +102,10 @@ pub(crate) struct ActiveBoundary {
     /// which are v7 because those manifest versions had no v8 writer.
     #[serde(default = "legacy_active_boundary_format")]
     pub(crate) wal_format: PitrWalFormat,
+    /// Required V8 segment header feature flags (`bytes 6..8`). Legacy records
+    /// without this field default to `0`.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub(crate) wal_header_flags: u16,
     pub(crate) ticket_end: u64,
     pub(crate) durable_end: u64,
     pub(crate) last_commit_ts: u64,
@@ -110,6 +118,16 @@ impl ActiveBoundary {
             matches!(self.wal_format, PitrWalFormat::V7 | PitrWalFormat::V8),
             "Active WAL boundary has no supported digest format"
         );
+        match self.wal_format {
+            PitrWalFormat::V8 => ensure!(
+                self.wal_header_flags & !crate::wal::v8::codec::WAL_V8_HEADER_KNOWN_FLAGS == 0,
+                "Active WAL boundary carries unknown V8 header flags"
+            ),
+            _ => ensure!(
+                self.wal_header_flags == 0,
+                "non-V8 Active WAL boundary cannot carry V8 header flags"
+            ),
+        }
         ensure!(
             self.timeline_id != [0; 16],
             "Active WAL timeline identity is empty"
@@ -1285,6 +1303,7 @@ fn replay_pitr_records_inner(
                             },
                         ),
                         incarnation: boundary.incarnation,
+                        flags: boundary.wal_header_flags,
                     };
                     ensure!(
                         header.initial_prefix_digest()? == boundary.prefix_digest,
@@ -1813,7 +1832,8 @@ fn validate_active_boundary_advance(previous: ActiveBoundary, next: ActiveBounda
             && previous.archive_epoch_id == next.archive_epoch_id
             && previous.segment_id == next.segment_id
             && previous.incarnation == next.incarnation
-            && previous.wal_format == next.wal_format,
+            && previous.wal_format == next.wal_format
+            && previous.wal_header_flags == next.wal_header_flags,
         "Active WAL boundary changes segment identity"
     );
     ensure!(
@@ -1965,6 +1985,7 @@ mod tests {
             durable_end: 3 * 4096,
             last_commit_ts: 5,
             prefix_digest: [6; 32],
+            wal_header_flags: 0,
         }
     }
 
@@ -1979,6 +2000,7 @@ mod tests {
             durable_end: 4096,
             last_commit_ts: 0,
             prefix_digest: [6; 32],
+            wal_header_flags: 0,
         }
     }
 
@@ -2111,6 +2133,7 @@ mod tests {
             segment_id: SegmentId(v8_successor.segment_id),
             predecessor: ChainAnchor::Segment(predecessor),
             incarnation: v8_successor.incarnation,
+            flags: 0,
         };
         v8_successor.prefix_digest = successor_header.initial_prefix_digest().unwrap();
         let mut records = enable();
@@ -2168,6 +2191,7 @@ mod tests {
             segment_id: SegmentId(v8_successor.segment_id),
             predecessor: ChainAnchor::Segment(predecessor),
             incarnation: v8_successor.incarnation,
+            flags: 0,
         };
         v8_successor.prefix_digest = successor_header.initial_prefix_digest().unwrap();
 
@@ -2901,6 +2925,7 @@ mod tests {
             segment_id: SegmentId(successor_boundary.segment_id),
             predecessor: ChainAnchor::Segment(predecessor),
             incarnation: successor_boundary.incarnation,
+            flags: 0,
         };
         successor_boundary.prefix_digest = successor_header.initial_prefix_digest().unwrap();
 
@@ -4200,5 +4225,58 @@ mod tests {
         assert!(
             replay_pitr_records([PitrManifestRecord::Snapshot(Box::new(invalid_gap))]).is_err()
         );
+    }
+
+    #[test]
+    fn active_boundary_header_flags_serde_and_validation() {
+        let v8_zero = ActiveBoundary {
+            timeline_id: [1; 16],
+            archive_epoch_id: [2; 16],
+            segment_id: 1,
+            incarnation: [3; 16],
+            wal_format: PitrWalFormat::V8,
+            wal_header_flags: 0,
+            ticket_end: 0,
+            durable_end: 4096,
+            last_commit_ts: 0,
+            prefix_digest: [4; 32],
+        };
+        v8_zero.validate().unwrap();
+        let json_zero = serde_json::to_string(&v8_zero).unwrap();
+        assert!(!json_zero.contains("wal_header_flags"));
+        let decoded_legacy: ActiveBoundary = serde_json::from_str(&json_zero).unwrap();
+        assert_eq!(decoded_legacy.wal_header_flags, 0);
+
+        let v8_packed = ActiveBoundary {
+            wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
+            ..v8_zero
+        };
+        v8_packed.validate().unwrap();
+        let json_packed = serde_json::to_string(&v8_packed).unwrap();
+        assert!(json_packed.contains("wal_header_flags"));
+        let decoded_packed: ActiveBoundary = serde_json::from_str(&json_packed).unwrap();
+        assert_eq!(decoded_packed, v8_packed);
+
+        let v8_unknown = ActiveBoundary {
+            wal_header_flags: 0x0002,
+            ..v8_zero
+        };
+        assert!(v8_unknown.validate().is_err());
+
+        let v7_flagged = ActiveBoundary {
+            wal_format: PitrWalFormat::V7,
+            wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
+            ..v8_zero
+        };
+        assert!(v7_flagged.validate().is_err());
+
+        let v8_advanced_packed = ActiveBoundary {
+            wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
+            ticket_end: 1,
+            durable_end: 3 * 4096,
+            last_commit_ts: 1,
+            ..v8_zero
+        };
+        assert!(validate_active_boundary_advance(v8_zero, v8_advanced_packed).is_err());
     }
 }

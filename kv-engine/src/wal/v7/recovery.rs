@@ -859,6 +859,7 @@ pub(crate) fn select_recovery_candidate_with_limits<R: Read + Seek>(
                 durable_end: selected.frontier.durable_end,
                 last_commit_ts: selected.frontier.last_commit_ts,
                 prefix_digest: selected.frontier.prefix_digest,
+                wal_header_flags: 0,
             };
             active_boundary.validate()?;
             let diagnostics = recovery_diagnostics(
@@ -1549,6 +1550,7 @@ mod tests {
             durable_end: frontier.durable_end,
             last_commit_ts: frontier.last_commit_ts,
             prefix_digest: frontier.prefix_digest,
+            wal_header_flags: 0,
         }
     }
 

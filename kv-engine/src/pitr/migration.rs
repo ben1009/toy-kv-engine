@@ -1206,6 +1206,7 @@ mod tests {
             durable_end: u64::MAX,
             last_commit_ts: u64::MAX,
             prefix_digest: [u8::MAX; 32],
+            wal_header_flags: 0,
         };
         let recorded_at = PersistedRecordedAt {
             secs: i64::MIN,

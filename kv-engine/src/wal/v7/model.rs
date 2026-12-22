@@ -1392,6 +1392,7 @@ mod tests {
             durable_end: frontier.durable_end,
             last_commit_ts: frontier.last_commit_ts,
             prefix_digest: frontier.prefix_digest,
+            wal_header_flags: 0,
         }
     }
 
@@ -1408,6 +1409,7 @@ mod tests {
             durable_end: anchor.durable_end,
             last_commit_ts: anchor.last_commit_ts,
             prefix_digest: anchor.prefix_digest,
+            wal_header_flags: 0,
         }
     }
 

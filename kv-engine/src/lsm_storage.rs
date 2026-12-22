@@ -4393,6 +4393,7 @@ impl KvEngine {
                 seal_digest,
             }),
             incarnation,
+            flags: 0,
         };
         let successor_active_boundary = crate::pitr::manifest::ActiveBoundary {
             timeline_id: immutable_boundary.active.timeline_id,
@@ -4404,6 +4405,7 @@ impl KvEngine {
             durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: successor_header.initial_prefix_digest()?,
+            wal_header_flags: 0,
         };
         drop(prepared);
         drop(active_memtable_guard);
@@ -5266,6 +5268,7 @@ impl KvEngine {
             durable_end: WAL_V7_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: successor_header.digest()?,
+            wal_header_flags: 0,
         };
         let record = PitrManifestRecord::MigrationStarted {
             segment_id: source_segment_id,
@@ -5522,6 +5525,7 @@ impl KvEngine {
                         segment_id: crate::pitr::SegmentId(boundary.segment_id),
                         predecessor,
                         incarnation: boundary.incarnation,
+                        flags: boundary.wal_header_flags,
                     };
                     ensure!(
                         boundary.ticket_end == 0
@@ -5584,6 +5588,7 @@ impl KvEngine {
                 segment_id: crate::pitr::SegmentId(boundary.segment_id),
                 predecessor,
                 incarnation: boundary.incarnation,
+                flags: boundary.wal_header_flags,
             };
             ensure!(
                 boundary.wal_format == PitrWalFormat::V8
@@ -7037,6 +7042,7 @@ impl KvEngine {
                 segment_id: SegmentId(boundary.segment_id),
                 predecessor: crate::pitr::ChainAnchor::Segment(seal_anchor),
                 incarnation: boundary.incarnation,
+                flags: boundary.wal_header_flags,
             };
             ensure!(
                 header.initial_prefix_digest()? == boundary.prefix_digest,
@@ -7206,6 +7212,7 @@ impl KvEngine {
                 durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
                 last_commit_ts: 0,
                 prefix_digest: header.initial_prefix_digest()?,
+                wal_header_flags: 0,
             };
             ensure!(
                 migration_successor_boundary == Some(boundary),
@@ -7226,6 +7233,7 @@ impl KvEngine {
                 durable_end: crate::wal::v7::codec::WAL_V7_HEADER_LEN as u64,
                 last_commit_ts: 0,
                 prefix_digest: header.digest()?,
+                wal_header_flags: 0,
             }
         };
         let persisted_anchor = crate::pitr::manifest::PersistedChainAnchor::Segment {
@@ -7435,6 +7443,7 @@ impl KvEngine {
             segment_id: SegmentId(successor_segment_id),
             predecessor: crate::pitr::ChainAnchor::Segment(seal_anchor),
             incarnation,
+            flags: 0,
         };
         let successor_active_boundary = crate::pitr::manifest::ActiveBoundary {
             timeline_id: successor_header.timeline_id.0,
@@ -7446,6 +7455,7 @@ impl KvEngine {
             durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: successor_header.initial_prefix_digest()?,
+            wal_header_flags: 0,
         };
         let seal = &prepared.seal;
         let repository_id = state
@@ -12630,6 +12640,7 @@ impl LsmStorageInner {
             durable_end: crate::wal::v7::codec::WAL_V7_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: header.digest()?,
+            wal_header_flags: 0,
         });
         state.legacy_v7_boundary_recovery = false;
         state.validate_for_status()?;
@@ -13218,6 +13229,7 @@ impl LsmStorageInner {
                     segment_id: crate::pitr::SegmentId(boundary.segment_id),
                     predecessor,
                     incarnation: boundary.incarnation,
+                    flags: boundary.wal_header_flags,
                 };
                 ensure!(
                     header.initial_prefix_digest()? == boundary.prefix_digest,
@@ -21495,6 +21507,7 @@ impl LsmStorageInner {
             durable_end: crate::wal::v7::codec::WAL_V7_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: header.digest()?,
+            wal_header_flags: 0,
         };
         ensure!(
             header.segment_id.0 == successor_segment_id
@@ -21778,6 +21791,7 @@ impl LsmStorageInner {
             durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: header.initial_prefix_digest()?,
+            wal_header_flags: 0,
         };
         ensure!(
             obligation.logical_length == immutable_boundary.sealed_end
@@ -22250,6 +22264,7 @@ impl LsmStorageInner {
             durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: header.initial_prefix_digest()?,
+            wal_header_flags: 0,
         };
         ensure!(
             empty_boundary == expected_empty_boundary,
@@ -23261,6 +23276,7 @@ mod tests {
                         durable_end: 8192,
                         last_commit_ts: 0,
                         prefix_digest: [6; 32],
+                        wal_header_flags: 0,
                     }),
                     (ObligationState::Sealed, true) => Some(ActiveBoundary {
                         timeline_id: [1; 16],
@@ -23272,6 +23288,7 @@ mod tests {
                         durable_end: 4096,
                         last_commit_ts: 0,
                         prefix_digest: [4; 32],
+                        wal_header_flags: 0,
                     }),
                     _ => None,
                 },
@@ -23297,6 +23314,7 @@ mod tests {
                             durable_end: 4096,
                             last_commit_ts: 0,
                             prefix_digest: [4; 32],
+                            wal_header_flags: 0,
                         }),
                 },
             );
@@ -26438,6 +26456,7 @@ mod tests {
             durable_end: WAL_V7_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: header.digest()?,
+            wal_header_flags: 0,
         };
         let installed = recover_and_install_active(
             &wal_path,
@@ -26561,6 +26580,7 @@ mod tests {
                 pitr_state.predecessor_anchor.unwrap(),
             ),
             incarnation: [8; 16],
+            flags: 0,
         };
         let empty_boundary = create_empty_active_image(&wal_path, header)?;
         let manifest = crate::manifest::Manifest::recover(database.join("MANIFEST"))?.0;
@@ -27324,6 +27344,7 @@ mod tests {
                 pitr_state.predecessor_anchor.unwrap(),
             ),
             incarnation: [0x86; 16],
+            flags: 0,
         };
         let empty_boundary = create_empty_active_image(&wal_path, header)?;
         let max_segment_bytes = pitr_state.config.as_ref().unwrap().max_segment_bytes;
@@ -27498,6 +27519,7 @@ mod tests {
                         .ok_or_else(|| anyhow::anyhow!("sealed v8 source has no predecessor"))?,
                 ),
                 incarnation: wrong_incarnation,
+                flags: 0,
             };
             create_empty_active_image(&successor_path, wrong_header)?;
             let mismatched_image_resume = engine.resume_pitr(directory.path().join("repository"));
@@ -27633,6 +27655,7 @@ mod tests {
             segment_id: crate::pitr::SegmentId(successor_segment_id),
             predecessor: crate::pitr::ChainAnchor::Segment(source_anchor),
             incarnation: [0x91; 16],
+            flags: 0,
         };
         let successor_boundary = ActiveBoundary {
             timeline_id: successor_header.timeline_id.0,
@@ -27644,6 +27667,7 @@ mod tests {
             durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: successor_header.initial_prefix_digest()?,
+            wal_header_flags: 0,
         };
         let successor_wal_path = database.join(format!("pitr-{successor_segment_id:020}.wal"));
         assert!(!successor_wal_path.exists());
@@ -27886,6 +27910,7 @@ mod tests {
                 seal_digest: source_seal_digest,
             }),
             incarnation: successor_boundary.incarnation,
+            flags: 0,
         };
         assert_eq!(
             orphan_header.initial_prefix_digest()?,
@@ -28116,6 +28141,7 @@ mod tests {
             durable_end: WAL_V7_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: successor_header.digest()?,
+            wal_header_flags: 0,
         };
         let mut records = vec![ManifestRecord::Pitr(PitrManifestRecord::SealStarted {
             segment_id: header.segment_id.0,
@@ -28800,6 +28826,7 @@ mod tests {
             durable_end: WAL_V7_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: successor_header.digest()?,
+            wal_header_flags: 0,
         };
         let recorded_at = PersistedRecordedAt {
             secs: source_recorded_at.secs,
@@ -29081,6 +29108,7 @@ mod tests {
             durable_end: WAL_V7_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: boundary_header.digest()?,
+            wal_header_flags: 0,
         };
         engine
             .inner
@@ -30161,6 +30189,7 @@ mod tests {
                 archive_epoch_id: ArchiveEpochId(archive_epoch_id),
             },
             incarnation: [6; 16],
+            flags: 0,
         };
         let header_bytes = header.encode()?;
         let initial_prefix_digest = header.initial_prefix_digest()?;
@@ -30180,6 +30209,7 @@ mod tests {
             durable_end: WAL_V8_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: initial_prefix_digest,
+            wal_header_flags: 0,
         };
         let boundary = ImmutableBoundary {
             active,
@@ -30263,6 +30293,7 @@ mod tests {
             durable_end: WAL_V7_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: successor_header.digest()?,
+            wal_header_flags: 0,
         };
         let successor_path = database.join(format!("pitr-{successor_id:020}.wal"));
         let mut successor_state = state.clone();
@@ -30320,6 +30351,7 @@ mod tests {
             segment_id: SegmentId(successor_id),
             predecessor: ChainAnchor::Segment(predecessor_anchor),
             incarnation: [8; 16],
+            flags: 0,
         };
         let v8_successor_boundary = ActiveBoundary {
             timeline_id,
@@ -30331,6 +30363,7 @@ mod tests {
             durable_end: WAL_V8_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: v8_successor_header.initial_prefix_digest()?,
+            wal_header_flags: 0,
         };
         let mut v8_successor_state = successor_state.clone();
         v8_successor_state.active_boundary = Some(v8_successor_boundary);
@@ -30543,6 +30576,7 @@ mod tests {
                 archive_epoch_id: ArchiveEpochId(archive_epoch_id),
             },
             incarnation: [0x34; 16],
+            flags: 0,
         };
         let source_header_bytes = source_header.encode()?;
         let physical_header_digest = source_header.physical_digest()?;
@@ -30643,6 +30677,7 @@ mod tests {
                 durable_end: terminal_frontier_offset,
                 last_commit_ts: batch.commit_ts,
                 prefix_digest,
+                wal_header_flags: 0,
             },
             sealed_end: source_sealed_end,
             terminal_frontier_digest: frame_record_digest(&terminal_frontier_frame)?,
@@ -30674,6 +30709,7 @@ mod tests {
             segment_id: SegmentId(successor_segment_id),
             predecessor: ChainAnchor::Segment(successor_predecessor),
             incarnation: [0x35; 16],
+            flags: 0,
         };
         let successor_active_boundary = ActiveBoundary {
             timeline_id,
@@ -30685,6 +30721,7 @@ mod tests {
             durable_end: WAL_V8_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: successor_header.initial_prefix_digest()?,
+            wal_header_flags: 0,
         };
 
         let last_recorded_at = PersistedRecordedAt {
@@ -30729,6 +30766,7 @@ mod tests {
                     durable_end: WAL_V8_HEADER_LEN as u64,
                     last_commit_ts: 0,
                     prefix_digest: initial_prefix_digest,
+                    wal_header_flags: 0,
                 },
             }),
             ManifestRecord::Pitr(PitrManifestRecord::ActiveBoundaryAdvanced {
@@ -31154,6 +31192,7 @@ mod tests {
                 durable_end: WAL_V7_HEADER_LEN as u64,
                 last_commit_ts: 0,
                 prefix_digest: header.digest()?,
+                wal_header_flags: 0,
             };
             let last = seal.entries.last().unwrap();
             let recorded_at = PersistedRecordedAt {
