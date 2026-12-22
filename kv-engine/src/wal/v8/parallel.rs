@@ -550,6 +550,11 @@ struct CoordinatorInner {
     /// allocator. Always satisfies `durable_ticket_end <= placed_ticket_end <=
     /// admitted_ticket_end`.
     placed_ticket_end: AtomicU64,
+    /// Exclusive physical end offset of all placed DATA/FRONTIER frames.
+    placed_end_offset: AtomicU64,
+    /// Exclusive logical end offset including placed frames plus unplaced
+    /// deferred DATA reservations (`placed_end_offset + unplaced_data_bytes`).
+    admitted_end_offset: AtomicU64,
     /// Mirrors the monotonically non-decreasing `state.protocol.durable_ticket_end` so
     /// `poison_ticket_prefix_if_pending` can verify already-published prefixes
     /// without re-acquiring `state.lock()`.
@@ -1099,6 +1104,10 @@ impl FrontierAllocatorState {
             .is_some_and(|end| end <= max_file_size))
     }
 
+    fn peek_next_unplaced_reservation(&self) -> Option<u64> {
+        self.unplaced_ticket_data_bytes.front().copied()
+    }
+
     fn admit_deferred_ticket(
         &mut self,
         worst_case_data_bytes: u64,
@@ -1149,6 +1158,27 @@ impl FrontierAllocatorState {
         max_file_size: u64,
         register: impl FnOnce(u64, u64) -> Result<()>,
     ) -> Result<(u64, u64)> {
+        self.try_place_tickets(
+            ticket_start,
+            ticket_count,
+            actual_data_bytes,
+            max_file_size,
+            |start, end| {
+                register(start, end)?;
+                Ok(true)
+            },
+        )?
+        .ok_or_else(|| anyhow::anyhow!("v8 blocking placement unexpectedly returned busy"))
+    }
+
+    fn try_place_tickets(
+        &mut self,
+        ticket_start: u64,
+        ticket_count: u64,
+        actual_data_bytes: u64,
+        max_file_size: u64,
+        register: impl FnOnce(u64, u64) -> Result<bool>,
+    ) -> Result<Option<(u64, u64)>> {
         ensure!(!self.poisoned, "v8 Parallel coordinator is poisoned");
         ensure!(
             ticket_count > 0,
@@ -1201,13 +1231,15 @@ impl FrontierAllocatorState {
             data_end <= max_file_size,
             "v8 physical DATA allocation exceeds the configured segment limit"
         );
-        register(first_data_offset, data_end)?;
+        if !register(first_data_offset, data_end)? {
+            return Ok(None);
+        }
         self.unplaced_ticket_data_bytes.drain(..count);
         self.next_data_offset = data_end;
         self.placed_ticket_end = ticket_end;
         self.unplaced_data_bytes = remaining_unplaced;
         self.debug_assert_invariants();
-        Ok((first_data_offset, data_end))
+        Ok(Some((first_data_offset, data_end)))
     }
 
     fn reserve_frontier_frame(
@@ -2436,6 +2468,8 @@ impl WalV8ParallelCoordinator {
                 lifecycle_flags: credit_sync::AtomicU8::new(0),
                 admitted_ticket_end: AtomicU64::new(config.next_ticket),
                 placed_ticket_end: AtomicU64::new(config.next_ticket),
+                placed_end_offset: AtomicU64::new(config.next_data_offset),
+                admitted_end_offset: AtomicU64::new(config.next_data_offset),
                 durable_ticket_end_atomic: AtomicU64::new(config.next_ticket),
                 segment_driver_wakes_pending: AtomicBool::new(false),
                 outstanding_batch_tickets_atomic: std::sync::atomic::AtomicUsize::new(0),
@@ -2553,6 +2587,10 @@ impl WalV8ParallelCoordinator {
         self.inner.placed_ticket_end.load(Ordering::Acquire)
     }
 
+    pub(crate) fn initial_prefix_digest(&self) -> WalV8Digest {
+        self.inner.initial_prefix_digest
+    }
+
     #[allow(dead_code)]
     pub(crate) fn unplaced_data_bytes(&self) -> u64 {
         self.inner.allocator.lock().unplaced_data_bytes
@@ -2586,6 +2624,11 @@ impl WalV8ParallelCoordinator {
             "v8 M3b placement supports single-ticket placement only"
         );
         let mut alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
+        ensure!(
+            alloc.peek_next_unplaced_reservation() == Some(actual_data_bytes),
+            "v8 single-ticket placement actual_data_bytes ({actual_data_bytes}) must match reserved bytes ({:?})",
+            alloc.peek_next_unplaced_reservation()
+        );
         let range = alloc.place_tickets(
             ticket_start,
             ticket_count,
@@ -2596,6 +2639,15 @@ impl WalV8ParallelCoordinator {
         self.inner
             .placed_ticket_end
             .store(alloc.placed_ticket_end, Ordering::Release);
+        self.inner
+            .placed_end_offset
+            .fetch_max(alloc.next_data_offset, Ordering::Release);
+        self.inner.admitted_end_offset.fetch_max(
+            alloc
+                .next_data_offset
+                .saturating_add(alloc.unplaced_data_bytes),
+            Ordering::Release,
+        );
         drop(alloc);
         if let Err(error) = self.update_progress_ring_placed_range(
             ticket_start,
@@ -2607,6 +2659,18 @@ impl WalV8ParallelCoordinator {
             return Err(error);
         }
         Ok(range)
+    }
+
+    pub(crate) fn admitted_length(&self) -> u64 {
+        self.inner.admitted_end_offset.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn placed_length(&self) -> u64 {
+        self.inner.placed_end_offset.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn durable_length(&self) -> u64 {
+        self.published_cursor().1
     }
 
     /// Non-blocking Worker placement for a single admitted ticket.
@@ -2625,7 +2689,7 @@ impl WalV8ParallelCoordinator {
         register: F,
     ) -> Result<Option<(u64, u64)>>
     where
-        F: FnOnce(u64, u64) -> Result<()>,
+        F: FnOnce(u64, u64) -> Result<bool>,
     {
         ensure!(
             ticket_count == 1,
@@ -2634,16 +2698,33 @@ impl WalV8ParallelCoordinator {
         let Some(mut alloc) = self.try_lock_allocator_for_worker() else {
             return Ok(None);
         };
-        let range = alloc.place_tickets(
+        ensure!(
+            alloc.peek_next_unplaced_reservation() == Some(actual_data_bytes),
+            "v8 single-ticket placement actual_data_bytes ({actual_data_bytes}) must match reserved bytes ({:?})",
+            alloc.peek_next_unplaced_reservation()
+        );
+        let Some(range) = alloc.try_place_tickets(
             ticket_start,
             ticket_count,
             actual_data_bytes,
             self.inner.max_file_size,
             register,
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         self.inner
             .placed_ticket_end
             .store(alloc.placed_ticket_end, Ordering::Release);
+        self.inner
+            .placed_end_offset
+            .fetch_max(alloc.next_data_offset, Ordering::Release);
+        self.inner.admitted_end_offset.fetch_max(
+            alloc
+                .next_data_offset
+                .saturating_add(alloc.unplaced_data_bytes),
+            Ordering::Release,
+        );
         drop(alloc);
         if let Err(error) = self.update_progress_ring_placed_range(
             ticket_start,
@@ -4126,6 +4207,15 @@ impl WalV8ParallelCoordinator {
         };
         let reservation =
             alloc.reserve_frontier_frame(ticket_end, prefix_digest, self.inner.max_file_size)?;
+        self.inner
+            .placed_end_offset
+            .fetch_max(alloc.next_data_offset, Ordering::Release);
+        self.inner.admitted_end_offset.fetch_max(
+            alloc
+                .next_data_offset
+                .saturating_add(alloc.unplaced_data_bytes),
+            Ordering::Release,
+        );
         if let Err(error) = publish(reservation) {
             alloc.poisoned = true;
             drop(alloc);
@@ -4173,6 +4263,15 @@ impl WalV8ParallelCoordinator {
             prefix.prefix_digest,
             self.inner.max_file_size,
         )?;
+        self.inner
+            .placed_end_offset
+            .fetch_max(alloc.next_data_offset, Ordering::Release);
+        self.inner.admitted_end_offset.fetch_max(
+            alloc
+                .next_data_offset
+                .saturating_add(alloc.unplaced_data_bytes),
+            Ordering::Release,
+        );
         if let Err(error) = publish(reservation) {
             alloc.poisoned = true;
             drop(alloc);
@@ -6089,6 +6188,12 @@ impl WalV8ParallelCoordinator {
             .last_recorded_at
             .map_or(plan.recorded_at, |previous| previous.max(plan.recorded_at));
         let is_deferred = matches!(mode, SingleAdmissionMode::Deferred);
+        if is_deferred {
+            ensure!(
+                !self.legacy_driver_state_enabled(),
+                "v8 deferred placement requires WorkerLocal durability state mode"
+            );
+        }
         let (ticket, next_ticket, assignment, data_end) = {
             let mut alloc = AllocatorStateGuard::new_with_timer(
                 &self.inner,
@@ -6177,11 +6282,23 @@ impl WalV8ParallelCoordinator {
                     alloc.placed_ticket_end = next_ticket;
                     alloc.next_data_offset = data_end;
                     alloc.debug_assert_invariants();
+                    self.inner
+                        .placed_end_offset
+                        .fetch_max(data_end, Ordering::Release);
+                    self.inner
+                        .admitted_end_offset
+                        .fetch_max(data_end, Ordering::Release);
                     (ticket, next_ticket, assignment, data_end)
                 }
                 SingleAdmissionMode::Deferred => {
                     let (ticket, next_ticket) =
                         alloc.admit_deferred_ticket(data_bytes, self.inner.max_file_size)?;
+                    self.inner.admitted_end_offset.fetch_max(
+                        alloc
+                            .next_data_offset
+                            .saturating_add(alloc.unplaced_data_bytes),
+                        Ordering::Release,
+                    );
                     let assignment = WalV8BatchAssignment {
                         segment_ticket: ticket,
                         commit_ts: plan.commit_ts,
@@ -6330,6 +6447,25 @@ impl WalV8ParallelCoordinator {
     where
         F: FnOnce(u64, u64) -> Result<()>,
     {
+        self.admit_point_batch_with_credits_inner(items, false, register_range)
+    }
+
+    pub(crate) fn admit_deferred_point_batch_with_credits(
+        &self,
+        items: &mut [WalV8PointBatchAdmissionItem<'_>],
+    ) -> Result<Vec<Result<(WalV8BatchAssignment, WalV8ParallelAdmissionGuard)>>> {
+        self.admit_point_batch_with_credits_inner(items, true, |_, _| Ok(()))
+    }
+
+    fn admit_point_batch_with_credits_inner<F>(
+        &self,
+        items: &mut [WalV8PointBatchAdmissionItem<'_>],
+        deferred: bool,
+        register_range: F,
+    ) -> Result<Vec<Result<(WalV8BatchAssignment, WalV8ParallelAdmissionGuard)>>>
+    where
+        F: FnOnce(u64, u64) -> Result<()>,
+    {
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -6391,6 +6527,12 @@ impl WalV8ParallelCoordinator {
             item_recorded_at.push(rec);
         }
 
+        if deferred {
+            ensure!(
+                !self.legacy_driver_state_enabled(),
+                "v8 deferred placement requires WorkerLocal durability state mode"
+            );
+        }
         let mut admitted_count = 0usize;
         let mut assignments = Vec::with_capacity(items.len());
         let (base_ticket, next_ticket, base_data_offset, data_end) = {
@@ -6402,15 +6544,18 @@ impl WalV8ParallelCoordinator {
                 ),
             );
             ensure!(!alloc.poisoned, "v8 Parallel coordinator is poisoned");
-            ensure!(
-                alloc.placed_ticket_end == alloc.next_ticket && alloc.unplaced_data_bytes == 0,
-                "v8 immediate batch placement requires no pending unplaced tickets"
-            );
+            if !deferred {
+                ensure!(
+                    alloc.placed_ticket_end == alloc.next_ticket && alloc.unplaced_data_bytes == 0,
+                    "v8 immediate batch placement requires no pending unplaced tickets"
+                );
+            }
 
             let base_ticket = alloc.next_ticket;
             let base_data_offset = alloc.next_data_offset;
             let pending_frontiers = u64::try_from(alloc.pending_frontiers.len())?;
             let mut running_offset = base_data_offset;
+            let mut running_unplaced = alloc.unplaced_data_bytes;
             let mut first_capacity_err = None;
 
             for (idx, (item, &data_bytes)) in items.iter().zip(item_data_bytes.iter()).enumerate() {
@@ -6420,9 +6565,20 @@ impl WalV8ParallelCoordinator {
                 let next_ticket = ticket
                     .checked_add(1)
                     .context("v8 Parallel ticket cursor overflows")?;
-                let data_end = running_offset
-                    .checked_add(data_bytes)
-                    .context("v8 Parallel DATA allocation end overflows")?;
+                let (data_end, next_unplaced) = if deferred {
+                    let next_unplaced = running_unplaced
+                        .checked_add(data_bytes)
+                        .context("v8 Parallel unplaced DATA reservation overflows")?;
+                    let data_end = base_data_offset
+                        .checked_add(next_unplaced)
+                        .context("v8 Parallel DATA allocation end overflows")?;
+                    (data_end, next_unplaced)
+                } else {
+                    let data_end = running_offset
+                        .checked_add(data_bytes)
+                        .context("v8 Parallel DATA allocation end overflows")?;
+                    (data_end, 0)
+                };
                 let reserved_frontier_bytes = next_ticket
                     .checked_sub(alloc.durable_ticket_end)
                     .and_then(|tickets| tickets.checked_sub(pending_frontiers))
@@ -6448,16 +6604,21 @@ impl WalV8ParallelCoordinator {
                     }
                     break;
                 }
+                let first_data_offset = if deferred { 0 } else { running_offset };
                 assignments.push(WalV8BatchAssignment {
                     segment_ticket: ticket,
                     commit_ts: item.plan.commit_ts,
                     recorded_at: item_recorded_at[idx],
-                    first_data_offset: running_offset,
+                    first_data_offset,
                     segment_incarnation: self.inner.segment_incarnation,
                     physical_header_digest: self.inner.physical_header_digest,
                     initial_prefix_digest: self.inner.initial_prefix_digest,
                 });
-                running_offset = data_end;
+                if deferred {
+                    running_unplaced = next_unplaced;
+                } else {
+                    running_offset = data_end;
+                }
                 admitted_count = idx + 1;
             }
 
@@ -6486,12 +6647,33 @@ impl WalV8ParallelCoordinator {
                 }
             }
 
-            register_range(base_data_offset, running_offset)?;
+            if !deferred {
+                register_range(base_data_offset, running_offset)?;
+            }
 
             let next_ticket = base_ticket + u64::try_from(admitted_count)?;
             alloc.next_ticket = next_ticket;
-            alloc.placed_ticket_end = next_ticket;
-            alloc.next_data_offset = running_offset;
+            if deferred {
+                alloc.unplaced_data_bytes = running_unplaced;
+                for &data_bytes in item_data_bytes.iter().take(admitted_count) {
+                    alloc.unplaced_ticket_data_bytes.push_back(data_bytes);
+                }
+                self.inner.admitted_end_offset.fetch_max(
+                    alloc
+                        .next_data_offset
+                        .saturating_add(alloc.unplaced_data_bytes),
+                    Ordering::Release,
+                );
+            } else {
+                alloc.placed_ticket_end = next_ticket;
+                alloc.next_data_offset = running_offset;
+                self.inner
+                    .placed_end_offset
+                    .fetch_max(running_offset, Ordering::Release);
+                self.inner
+                    .admitted_end_offset
+                    .fetch_max(running_offset, Ordering::Release);
+            }
             alloc.debug_assert_invariants();
             (base_ticket, next_ticket, base_data_offset, running_offset)
         };
@@ -6595,9 +6777,11 @@ impl WalV8ParallelCoordinator {
         self.inner
             .admitted_ticket_end
             .store(next_ticket, Ordering::Release);
-        self.inner
-            .placed_ticket_end
-            .store(next_ticket, Ordering::Release);
+        if !deferred {
+            self.inner
+                .placed_ticket_end
+                .store(next_ticket, Ordering::Release);
+        }
         #[cfg(feature = "bench")]
         if let Some(profile) = self.inner.profile.load().as_ref() {
             for assignment in &assignments {
@@ -15372,6 +15556,120 @@ mod tests {
         assert_eq!(coord.placed_ticket_end(), 2);
         assert_eq!(coord.unplaced_data_bytes(), 0);
 
+        Ok(())
+    }
+
+    #[test]
+    fn admit_deferred_point_batch_with_credits_batches_and_splits_on_rotation() -> Result<()> {
+        let b0 = batch(1);
+        let prepared0 =
+            PreparedWalV8Batch::preflight(&b0, crate::pitr::LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let data_bytes = u64::try_from(prepared0.frame_buffer_bytes())?;
+        let reserved_bytes =
+            u64::try_from(prepared0.logical_batch_bytes() + prepared0.frame_buffer_bytes())?;
+        // Fit exactly 3 deferred items (plus 3 frontier reservations) in coord.
+        let max_file_size = DATA_START + 3 * (data_bytes + FRAME_LEN_U64);
+        let coord = coordinator_with_limits(8, 128 * 1024, max_file_size)?
+            .with_progress_mode(header(), WalV8ProgressMode::Cursor)?;
+        coord.set_worker_local_execution_mode()?;
+
+        let probe = AsyncWakeProbe::new(&coord);
+        let waker = Arc::clone(&probe).into();
+        let mut credits = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let mut fut = coord.acquire_async_resource_credit(reserved_bytes);
+            let Poll::Ready(Ok(credit)) =
+                Pin::new(&mut fut).poll(&mut task::Context::from_waker(&waker))
+            else {
+                panic!("expected immediate async resource credit");
+            };
+            credits.push(credit);
+        }
+
+        let mut items: Vec<_> = credits
+            .iter_mut()
+            .enumerate()
+            .map(|(idx, credit)| WalV8PointBatchAdmissionItem {
+                plan: WalV8AdmissionPlan {
+                    commit_ts: u64::try_from(idx + 1).unwrap(),
+                    recorded_at: crate::pitr::RecordedAt {
+                        secs: 10,
+                        nanos: u32::try_from(idx).unwrap(),
+                    },
+                    write_class: WalV8WriteClass::Point,
+                    logical_batch_bytes: prepared0.logical_batch_bytes(),
+                    #[cfg(feature = "bench")]
+                    operation_count: 1,
+                    fragment_count: prepared0.fragment_count(),
+                    frame_buffer_bytes: prepared0.frame_buffer_bytes(),
+                    holds_preparation_bytes: false,
+                },
+                credit,
+            })
+            .collect();
+
+        let outcomes = coord.admit_deferred_point_batch_with_credits(&mut items)?;
+        assert_eq!(outcomes.len(), 5);
+        let mut guards = Vec::new();
+        for (idx, outcome) in outcomes.into_iter().enumerate() {
+            if idx < 3 {
+                let (assignment, guard) = outcome?;
+                assert_eq!(assignment.segment_ticket, u64::try_from(idx)?);
+                assert_eq!(assignment.first_data_offset, 0);
+                assert!(assignment.is_deferred());
+                assert_eq!(assignment.placed_first_data_offset(), None);
+                guards.push(guard);
+            } else {
+                let err = outcome.err().expect("suffix must request rotation");
+                assert!(matches!(
+                    err.downcast_ref::<WalV8LeaderCapacityError>(),
+                    Some(WalV8LeaderCapacityError::RotationRequired)
+                ));
+            }
+        }
+        assert_eq!(coord.admitted_ticket_end(), 3);
+        assert_eq!(coord.placed_ticket_end(), 0);
+        assert_eq!(coord.unplaced_data_bytes(), 3 * data_bytes);
+        assert_eq!(coord.durable_length(), DATA_START);
+        assert_eq!(coord.placed_length(), DATA_START);
+        assert_eq!(coord.admitted_length(), DATA_START + 3 * data_bytes);
+        assert!(items[0].credit.consumed);
+        assert!(items[1].credit.consumed);
+        assert!(items[2].credit.consumed);
+        assert!(!items[3].credit.consumed);
+        assert!(!items[4].credit.consumed);
+
+        // Non-WorkerLocal coordinator must reject deferred admission.
+        let legacy_coord = coordinator_with_limits(8, 128 * 1024, max_file_size)?;
+        let legacy_plan = WalV8AdmissionPlan {
+            commit_ts: 1,
+            recorded_at: crate::pitr::RecordedAt { secs: 10, nanos: 0 },
+            write_class: WalV8WriteClass::Point,
+            logical_batch_bytes: prepared0.logical_batch_bytes(),
+            #[cfg(feature = "bench")]
+            operation_count: 1,
+            fragment_count: prepared0.fragment_count(),
+            frame_buffer_bytes: prepared0.frame_buffer_bytes(),
+            holds_preparation_bytes: false,
+        };
+        assert!(
+            legacy_coord
+                .admit_deferred_with_credit(legacy_plan, None)
+                .is_err()
+        );
+        let mut legacy_credit = legacy_coord.acquire_resource_credit_blocking(reserved_bytes)?;
+        let mut legacy_items = [WalV8PointBatchAdmissionItem {
+            plan: legacy_plan,
+            credit: &mut legacy_credit,
+        }];
+        assert!(
+            legacy_coord
+                .admit_deferred_point_batch_with_credits(&mut legacy_items)
+                .is_err()
+        );
+
+        // Clean up armed guards so test does not trip unintended poison assertions.
+        drop(guards);
         Ok(())
     }
 }

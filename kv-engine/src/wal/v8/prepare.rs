@@ -34,6 +34,18 @@ pub(crate) struct WalV8BatchAssignment {
     pub(crate) initial_prefix_digest: digest::WalV8Digest,
 }
 
+impl WalV8BatchAssignment {
+    #[inline]
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.first_data_offset == 0
+    }
+
+    #[inline]
+    pub(crate) fn placed_first_data_offset(&self) -> Option<u64> {
+        (self.first_data_offset != 0).then_some(self.first_data_offset)
+    }
+}
+
 /// Checked sizes that the runtime must reserve before assigning a ticket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct WalV8AdmissionPlan {
@@ -481,6 +493,106 @@ impl<'a, R> PreparedWalV8Batch<'a, R> {
             preparation_reservation: self.preparation_reservation,
         })
     }
+
+    pub(crate) fn admit_deferred_with_preassigned<G>(
+        self,
+        assignment: WalV8BatchAssignment,
+        admission_guard: G,
+    ) -> Result<AdmittedWalV8Batch<'a, G, R>>
+    where
+        G: WalV8AdmissionGuard,
+    {
+        let plan = self.admission_plan(assignment.commit_ts, assignment.recorded_at)?;
+        validate_deferred_assignment(assignment, plan)?;
+        ensure!(
+            admission_guard.segment_ticket() == assignment.segment_ticket,
+            "v8 admission guard ticket does not match its published assignment"
+        );
+
+        Ok(AdmittedWalV8Batch {
+            canonical: self.canonical,
+            limits: self.limits,
+            logical_batch_bytes: self.logical_batch_bytes,
+            assignment,
+            write_class: self.write_class,
+            fragment_count: self.fragment_count,
+            frame_buffer_bytes: self.frame_buffer_bytes,
+            admission_guard,
+            preparation_reservation: self.preparation_reservation,
+        })
+    }
+
+    pub(crate) fn admit_deferred_with_metadata<P>(
+        self,
+        commit_ts: u64,
+        recorded_at: RecordedAt,
+        publisher: &P,
+    ) -> Result<AdmittedWalV8Batch<'a, P::Guard, R>>
+    where
+        P: WalV8AdmissionPublisher,
+    {
+        ensure!(commit_ts > 0, "v8 admission commit timestamp is zero");
+        ensure!(
+            recorded_at.nanos < 1_000_000_000,
+            "v8 admission recorded-at timestamp is invalid"
+        );
+        let plan = WalV8AdmissionPlan {
+            commit_ts,
+            recorded_at,
+            write_class: self.write_class,
+            logical_batch_bytes: self.logical_batch_bytes,
+            #[cfg(feature = "bench")]
+            operation_count: self.operation_count,
+            fragment_count: self.fragment_count,
+            frame_buffer_bytes: self.frame_buffer_bytes,
+            holds_preparation_bytes: self.preparation_buffer_bytes > 0,
+        };
+        let (assignment, admission_guard) = publisher.admit_and_publish(plan)?;
+        validate_deferred_assignment(assignment, plan)?;
+        ensure!(
+            admission_guard.segment_ticket() == assignment.segment_ticket,
+            "v8 admission guard ticket does not match its published assignment"
+        );
+
+        Ok(AdmittedWalV8Batch {
+            canonical: self.canonical,
+            limits: self.limits,
+            logical_batch_bytes: self.logical_batch_bytes,
+            assignment,
+            write_class: self.write_class,
+            fragment_count: self.fragment_count,
+            frame_buffer_bytes: self.frame_buffer_bytes,
+            admission_guard,
+            preparation_reservation: self.preparation_reservation,
+        })
+    }
+}
+
+fn validate_deferred_assignment(
+    assignment: WalV8BatchAssignment,
+    plan: WalV8AdmissionPlan,
+) -> Result<()> {
+    ensure!(
+        assignment.commit_ts == plan.commit_ts,
+        "v8 admission changed the batch commit timestamp"
+    );
+    ensure!(
+        assignment.recorded_at >= plan.recorded_at,
+        "v8 admission moved the recorded-at timestamp backwards"
+    );
+    ensure!(
+        assignment.commit_ts > 0,
+        "v8 batch commit timestamp is zero"
+    );
+    ensure!(
+        assignment.recorded_at.nanos < 1_000_000_000,
+        "v8 recorded-at nanos out of range"
+    );
+    ensure!(
+        assignment.first_data_offset == 0,
+        "v8 deferred admission assignment must use sentinel offset 0"
+    );
+    Ok(())
 }
 
 fn validate_assignment(assignment: WalV8BatchAssignment, plan: WalV8AdmissionPlan) -> Result<()> {
@@ -923,6 +1035,69 @@ impl<G: WalV8AdmissionGuard> EncodedWalV8Batch<G> {
         }
 
         result
+    }
+
+    /// Materialize the assigned logical bytes into deferred v8 DATA frames
+    /// without assigning `frame_offset` or `frame_crc`, returning the per-frame
+    /// payload CRCs for Worker-side O(1) stamping (RFC 040 M3c).
+    pub(crate) fn encode_deferred_data_frames_into<const CLEAR_OUTPUT: bool>(
+        &mut self,
+        output: &mut [u8],
+    ) -> Result<Vec<u32>> {
+        let result = self.encode_deferred_data_frames::<CLEAR_OUTPUT>(output);
+        if result.is_err() {
+            self.admission_guard.poison();
+        }
+        result
+    }
+
+    fn encode_deferred_data_frames<const CLEAR_OUTPUT: bool>(
+        &self,
+        output: &mut [u8],
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            matches!(&self.storage, EncodedWalV8BatchStorage::Logical(_)),
+            "direct DATA frame is already materialized"
+        );
+        let EncodedWalV8BatchStorage::Logical(logical_batch) = &self.storage else {
+            anyhow::bail!("direct DATA frame is already materialized")
+        };
+        ensure!(
+            output.len() >= self.frame_buffer_bytes,
+            "v8 DATA frame output buffer is too small"
+        );
+        let chunk_capacity = codec::WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY;
+        let batch_bytes = u64::try_from(logical_batch.len())?;
+        let actual_fragment_count = codec::data_fragment_count(batch_bytes)
+            .context("v8 logical batch length is outside wire bounds")?;
+        ensure!(
+            actual_fragment_count == self.fragment_count,
+            "v8 DATA fragment count changed after admission"
+        );
+        let mut payload_crcs = Vec::with_capacity(usize::try_from(self.fragment_count)?);
+        for (index, payload) in logical_batch.chunks(chunk_capacity).enumerate() {
+            let fragment_index = u32::try_from(index)?;
+            let fragment = codec::WalV8DataFragmentHeader {
+                segment_ticket: self.assignment.segment_ticket,
+                fragment_index,
+                fragment_count: self.fragment_count,
+                batch_bytes,
+            };
+            let output_start = index
+                .checked_mul(codec::WAL_V8_FRAME_LEN)
+                .context("v8 DATA frame output offset overflows")?;
+            let output_end = output_start
+                .checked_add(codec::WAL_V8_FRAME_LEN)
+                .context("v8 DATA frame output end overflows")?;
+            let payload_crc = codec::encode_deferred_data_fragment_frame_into::<CLEAR_OUTPUT>(
+                self.assignment.physical_header_digest,
+                fragment,
+                payload,
+                &mut output[output_start..output_end],
+            )?;
+            payload_crcs.push(payload_crc);
+        }
+        Ok(payload_crcs)
     }
 
     fn encode_data_frames<const CLEAR_OUTPUT: bool>(&self, output: &mut [u8]) -> Result<usize> {

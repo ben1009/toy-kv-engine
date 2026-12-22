@@ -75,6 +75,13 @@ impl<B> WalV8DeferredPlacementQueue<B> {
         self.buffered == 0
     }
 
+    pub(crate) fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = None;
+        }
+        self.buffered = 0;
+    }
+
     pub(crate) fn enqueue(&mut self, item: DeferredDataTicket<B>) -> Result<()>
     where
         B: DerefMut<Target = [u8]>,
@@ -141,7 +148,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
     ) -> Result<DeferredPlacementDrainOutcome>
     where
         B: DerefMut<Target = [u8]>,
-        F: FnMut(u64, u64, u64) -> Result<()>,
+        F: FnMut(u64, &B, u64, u64) -> Result<bool>,
         G: FnMut(PlacedDataTicket<B>) -> Result<()>,
     {
         let capacity = u64::try_from(self.slots.len())?;
@@ -175,7 +182,13 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                 slot_ticket,
                 1,
                 actual_data_bytes,
-                |start, end| register(slot_ticket, start, end),
+                |start, end| {
+                    let frames = &self.slots[slot_index]
+                        .as_ref()
+                        .expect("slot remained occupied across placement")
+                        .frames;
+                    register(slot_ticket, frames, start, end)
+                },
             )?
             else {
                 return Ok(DeferredPlacementDrainOutcome {
@@ -386,7 +399,7 @@ mod tests {
             &coord,
             &p0,
             usize::MAX,
-            |_, _, _| Ok(()),
+            |_, _, _, _| Ok(true),
             |item| {
                 placed.push(item);
                 Ok(())
@@ -409,7 +422,7 @@ mod tests {
             &coord,
             &p0,
             1,
-            |_, _, _| Ok(()),
+            |_, _, _, _| Ok(true),
             |item| {
                 placed.push(item);
                 Ok(())
@@ -430,7 +443,7 @@ mod tests {
             &coord,
             &p0,
             usize::MAX,
-            |_, _, _| Ok(()),
+            |_, _, _, _| Ok(true),
             |item| {
                 placed.push(item);
                 Ok(())
@@ -480,7 +493,7 @@ mod tests {
             &coord,
             &p0,
             usize::MAX,
-            |_, _, _| Ok(()),
+            |_, _, _, _| Ok(true),
             |item| {
                 placed.push(item);
                 Ok(())
@@ -523,7 +536,7 @@ mod tests {
             &coord,
             &a0.initial_prefix_digest,
             usize::MAX,
-            |_, _, _| panic!("register must not run when allocator is busy"),
+            |_, _, _, _| panic!("register must not run when allocator is busy"),
             |_| panic!("on_placed must not run when allocator is busy"),
         )?;
         assert_eq!(
@@ -544,7 +557,7 @@ mod tests {
                 &coord,
                 &a0.initial_prefix_digest,
                 usize::MAX,
-                |_, _, _| anyhow::bail!("simulated extent failure"),
+                |_, _, _, _| anyhow::bail!("simulated extent failure"),
                 |_| panic!("on_placed must not run after register error"),
             )
             .unwrap_err()
@@ -557,16 +570,35 @@ mod tests {
 
         // Retry succeeds cleanly.
         let mut placed = Vec::new();
+        let busy_register = queue.drain_contiguous_nonblocking(
+            &coord,
+            &a0.initial_prefix_digest,
+            usize::MAX,
+            |_, _, _, _| Ok(false),
+            |_| panic!("on_placed must not run when register returns busy"),
+        )?;
+        assert_eq!(
+            busy_register,
+            DeferredPlacementDrainOutcome {
+                placed_count: 0,
+                busy: true,
+                budget_exhausted: false,
+            }
+        );
+        assert_eq!(queue.buffered_len(), 1);
+        assert_eq!(coord.placed_ticket_end(), 0);
+        assert_eq!(coord.unplaced_data_bytes(), FRAME_LEN_U64);
+
         let ok = queue.drain_contiguous_nonblocking(
             &coord,
             &a0.initial_prefix_digest,
             usize::MAX,
-            |ticket, start, end| {
+            |ticket, _frames, start, end| {
                 assert_eq!(
                     (ticket, start, end),
                     (0, DATA_START, DATA_START + FRAME_LEN_U64)
                 );
-                Ok(())
+                Ok(true)
             },
             |item| {
                 placed.push(item);
@@ -615,13 +647,31 @@ mod tests {
 
         // P2-1: Multi-ticket placement is rejected before mutating allocator state.
         let (_a0, _g0) = coord.admit_deferred_with_credit(deferred_plan(10, 1), None)?;
-        let (_a1, _g1) = coord.admit_deferred_with_credit(deferred_plan(20, 1), None)?;
+        let (_a1, _g1) = coord.admit_deferred_with_credit(deferred_plan(20, 2), None)?;
         let multi_err = coord
-            .try_place_admitted_tickets(0, 2, 2 * FRAME_LEN_U64, |_, _| Ok(()))
+            .try_place_admitted_tickets(0, 2, 2 * FRAME_LEN_U64, |_, _| Ok(true))
             .unwrap_err()
             .to_string();
         assert!(multi_err.contains("single-ticket"), "{multi_err}");
         assert_eq!(coord.placed_ticket_end(), 0);
+        assert_eq!(coord.unplaced_data_bytes(), 3 * FRAME_LEN_U64);
+
+        // Place ticket 0 normally (1 frame == 1 frame reserved).
+        assert!(
+            coord
+                .try_place_admitted_tickets(0, 1, FRAME_LEN_U64, |_, _| Ok(true))?
+                .is_some()
+        );
+        // P2 (#825): Single-ticket placement must reject actual_data_bytes < reserved bytes.
+        let mismatch_err = coord
+            .try_place_admitted_tickets(1, 1, FRAME_LEN_U64, |_, _| Ok(true))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            mismatch_err.contains("must match reserved bytes"),
+            "{mismatch_err}"
+        );
+        assert_eq!(coord.placed_ticket_end(), 1);
         assert_eq!(coord.unplaced_data_bytes(), 2 * FRAME_LEN_U64);
 
         Ok(())
@@ -640,7 +690,7 @@ mod tests {
                     &coord,
                     &a0.initial_prefix_digest,
                     usize::MAX,
-                    |_, _, _| Ok(()),
+                    |_, _, _, _| Ok(true),
                     |_| anyhow::bail!("simulated on_placed failure"),
                 )
                 .unwrap_err()
@@ -664,7 +714,7 @@ mod tests {
                         &coord,
                         &a0.initial_prefix_digest,
                         usize::MAX,
-                        |_, _, _| Ok(()),
+                        |_, _, _, _| Ok(true),
                         |_| panic!("on_placed must not run after stamp failure"),
                     )
                     .is_err()
@@ -678,7 +728,7 @@ mod tests {
             let (_a0, _g0) = coord.admit_deferred_with_credit(deferred_plan(10, 1), None)?;
             coord.corrupt_progress_ring_offset_for_test(0);
             let err = coord
-                .try_place_admitted_tickets(0, 1, FRAME_LEN_U64, |_, _| Ok(()))
+                .try_place_admitted_tickets(0, 1, FRAME_LEN_U64, |_, _| Ok(true))
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("already has a physical DATA offset"), "{err}");

@@ -1298,6 +1298,25 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
         Ok(DurabilityNextOp::None)
     }
 
+    fn poll_deferred_data_groups(
+        &mut self,
+        max_groups: usize,
+        now: Instant,
+    ) -> Result<(Vec<WriteGroup<B>>, bool)> {
+        let _ = (max_groups, now);
+        Ok((Vec::new(), false))
+    }
+
+    fn has_pending_deferred_data(&self) -> bool {
+        false
+    }
+
+    fn has_active_durability_work(&self) -> bool {
+        !self.durability_is_idle()
+    }
+
+    fn on_shutdown_abandon_unrunnable_deferred(&mut self) {}
+
     fn max_active_durability_ops(&self) -> usize {
         1
     }
@@ -3144,6 +3163,10 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         self.groups.len()
     }
 
+    fn available_group_slots(&self) -> usize {
+        self.max_inflight_groups.saturating_sub(self.groups.len())
+    }
+
     fn can_receive_command(&self, stopping: bool) -> bool {
         !stopping && self.group_count() < self.max_inflight_groups
     }
@@ -4586,6 +4609,7 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
         .and_then(|handler| handler.durability_ready_data_drain_cap());
 
     loop {
+        let mut deferred_has_more_work = false;
         if !*stopping {
             let had_ready_durability_op = core.has_ready_durability_op();
             let data_drain_cap =
@@ -4648,10 +4672,39 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                     }
                 }
             }
+            if !*stopping
+                && let Some(handler) = durability_handler.as_deref_mut()
+                && handler.has_pending_deferred_data()
+            {
+                let remaining_cap = data_drain_cap
+                    .map_or(usize::MAX, |cap| cap.saturating_sub(drained_data_groups))
+                    .min(core.available_group_slots());
+                if remaining_cap > 0 {
+                    let (deferred_groups, has_more) =
+                        handler.poll_deferred_data_groups(remaining_cap, Instant::now())?;
+                    deferred_has_more_work = has_more;
+                    #[cfg(feature = "bench")]
+                    let timeline_sample_every = sync_progress.completion_timeline_sample_every();
+                    #[cfg(not(feature = "bench"))]
+                    let timeline_sample_every = 0;
+                    for group in deferred_groups {
+                        enqueue_worker_placed_group(
+                            group,
+                            core,
+                            completions,
+                            timeline_sample_every,
+                        )?;
+                        #[cfg(feature = "bench")]
+                        {
+                            drained_data_groups += 1;
+                        }
+                    }
+                }
+            }
             #[cfg(feature = "bench")]
             if had_ready_durability_op && let Some(handler) = durability_handler.as_deref_mut() {
                 let cap_hit = data_drain_cap.is_some_and(|cap| drained_data_groups >= cap)
-                    && !commands.is_empty();
+                    && (!commands.is_empty() || handler.has_pending_deferred_data());
                 let deferred_commands = if cap_hit { commands.len() } else { 0 };
                 handler.on_durability_ready_data_drain(
                     drained_data_groups,
@@ -4820,12 +4873,25 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
             false
         };
 
-        let durability_idle = durability_handler
+        let mut durability_idle = durability_handler
             .as_deref()
             .is_none_or(|handler| handler.durability_is_idle());
-        let durability_deadline = durability_handler
+        let mut durability_deadline = durability_handler
             .as_deref()
             .and_then(|handler| handler.next_durability_deadline());
+
+        if *stopping
+            && core.is_idle()
+            && ring_staged.is_empty()
+            && !durability_idle
+            && let Some(handler) = durability_handler.as_deref_mut()
+            && !handler.has_active_durability_work()
+            && handler.has_pending_deferred_data()
+        {
+            handler.on_shutdown_abandon_unrunnable_deferred();
+            durability_idle = handler.durability_is_idle();
+            durability_deadline = handler.next_durability_deadline();
+        }
 
         if core.is_idle()
             && ring_staged.is_empty()
@@ -4922,7 +4988,10 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
             && ring_staged.is_empty()
             && !core.has_ready_durability_op()
             && !prepare_has_more_work
-            && (core.outstanding_sqe_count() > 0 || durability_deadline.is_some())
+            && !deferred_has_more_work
+            && (core.outstanding_sqe_count() > 0
+                || durability_deadline.is_some()
+                || !durability_idle)
         {
             // Wake on either a later group, a CQE, or the next durability deadline.
             #[cfg(feature = "bench")]
@@ -5250,6 +5319,47 @@ fn enqueue_group_command<B: WorkerBuffer>(
                 error: Some(format!("WAL worker rejected group: {error:?}")),
             })?;
             bail!("WAL worker rejected group: {error:?}");
+        }
+    }
+
+    Ok(())
+}
+
+fn enqueue_worker_placed_group<B: WorkerBuffer>(
+    group: WriteGroup<B>,
+    core: &mut WorkerCore<B>,
+    completions: &WorkerCompletionSender,
+    timeline_sample_every: u64,
+) -> Result<()> {
+    let id = GroupId(core.next_group_id);
+    let tickets = group.tickets.clone();
+    match core.enqueue(group) {
+        Ok(assigned_id) if assigned_id == id => {
+            #[cfg(feature = "bench")]
+            core.sample_completion_timeline(id, timeline_sample_every);
+            #[cfg(not(feature = "bench"))]
+            let _ = timeline_sample_every;
+        }
+        Ok(_) => bail!("WAL worker assigned an unexpected group identifier"),
+        Err(WorkerError::Poisoned) => {
+            let poison_ticket = core.poison_ticket.unwrap_or(tickets.start);
+            completions.send(GroupWriteResult {
+                group_id: id.0,
+                tickets,
+                write_count: 0,
+                write_bytes: 0,
+                error: Some(format!("WAL poisoned at ticket {poison_ticket}")),
+            })?;
+        }
+        Err(error) => {
+            completions.send(GroupWriteResult {
+                group_id: id.0,
+                tickets,
+                write_count: 0,
+                write_bytes: 0,
+                error: Some(format!("WAL worker rejected deferred group: {error:?}")),
+            })?;
+            bail!("WAL worker rejected deferred group: {error:?}");
         }
     }
 
