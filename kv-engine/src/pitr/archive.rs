@@ -926,7 +926,8 @@ pub(crate) fn decode_v8_archive_seal(
         seal.header.timeline_id == metadata.key.timeline_id
             && seal.header.archive_epoch_id == metadata.key.archive_epoch_id
             && seal.header.segment_id == metadata.key.segment_id
-            && seal.header.predecessor == metadata.predecessor,
+            && seal.header.predecessor == metadata.predecessor
+            && seal.header.flags == boundary.active.wal_header_flags,
         "v8 archive seal identity mismatch"
     );
     anyhow::ensure!(
@@ -2775,5 +2776,379 @@ mod tests {
             .unwrap();
         assert!(catalog.commit_segment(second, &prepared).is_err());
         assert_eq!(catalog.bytes(), torn);
+    }
+
+    fn encode_v8_archive_test_record(
+        ticket: u64,
+        commit_ts: u64,
+        key: &[u8],
+        value: &[u8],
+    ) -> (Vec<u8>, WalBatch, crate::wal::v8::digest::WalV8Digest) {
+        use crate::wal::v8::{
+            codec::WalV8LogicalBatchHeader,
+            digest::{self, WalV8EntryHasher},
+        };
+
+        let batch = WalBatch {
+            commit_ts,
+            recorded_at: RecordedAt {
+                secs: i64::try_from(100 + commit_ts).unwrap(),
+                nanos: 7,
+            },
+            entries: vec![WalEntry::Put {
+                key: key.to_vec(),
+                value: value.to_vec(),
+            }],
+        };
+        let legacy_batch =
+            crate::pitr::encode_v5_batch(&batch, crate::pitr::LIVE_WAL_V5_LIMITS).unwrap();
+        let entry_len =
+            usize::try_from(u32::from_be_bytes(legacy_batch[24..28].try_into().unwrap())).unwrap();
+        let entry_start = crate::pitr::WAL_V5_BATCH_HEADER_LEN;
+        let entries = &legacy_batch[entry_start..entry_start + entry_len];
+        let logical_header = WalV8LogicalBatchHeader {
+            segment_ticket: ticket,
+            commit_ts: batch.commit_ts,
+            recorded_at_secs: batch.recorded_at.secs,
+            recorded_at_nanos: batch.recorded_at.nanos,
+            entry_count: u32::try_from(batch.entries.len()).unwrap(),
+        }
+        .encode(entries, crate::pitr::LIVE_WAL_V5_LIMITS)
+        .unwrap();
+        let mut logical_batch = logical_header.to_vec();
+        logical_batch.extend_from_slice(entries);
+        let mut entry_hasher = WalV8EntryHasher::new(u64::try_from(entries.len()).unwrap());
+        entry_hasher.update(entries).unwrap();
+        let entry_digest = entry_hasher.finish().unwrap();
+        let batch_digest = digest::batch_digest(&logical_header, &entry_digest);
+
+        (logical_batch, batch, batch_digest)
+    }
+
+    #[test]
+    fn minimal_one_packed_frame_two_tickets_seal_catalog_archive_restore_round_trip() {
+        use crate::wal::v8::{
+            WAL_V8_HEADER_LEN,
+            codec::{
+                WAL_V8_FRAME_LEN, WAL_V8_HEADER_FLAG_PACKED_DATA, WalV8Frontier, WalV8Header,
+                decode_frame_structural, encode_frontier_successor,
+                encode_generation_zero_frontier, encode_packed_data_frame, frame_record_digest,
+            },
+            digest,
+        };
+
+        let key = crate::pitr::catalog::SegmentKey {
+            repository_id: [0x21; 16],
+            timeline_id: TimelineId([0x22; 16]),
+            archive_epoch_id: ArchiveEpochId([0x23; 16]),
+            segment_id: SegmentId(1),
+        };
+        let predecessor = ChainAnchor::Genesis {
+            archive_epoch_id: key.archive_epoch_id,
+        };
+        let header = WalV8Header {
+            timeline_id: key.timeline_id,
+            archive_epoch_id: key.archive_epoch_id,
+            segment_id: key.segment_id,
+            predecessor,
+            incarnation: [0x24; 16],
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+        };
+        let header_len = WAL_V8_HEADER_LEN as u64;
+        let frame_len = WAL_V8_FRAME_LEN as u64;
+        let phys = header.physical_digest().unwrap();
+        let p0 = header.initial_prefix_digest().unwrap();
+        let f0_bytes = encode_generation_zero_frontier(phys, p0).unwrap();
+        let f0 = WalV8Frontier::decode_body(
+            &decode_frame_structural(&f0_bytes, header_len, &phys, &p0)
+                .unwrap()
+                .body,
+        )
+        .unwrap();
+        let f0_digest = frame_record_digest(&f0_bytes).unwrap();
+
+        let (r0, b0, d0) = encode_v8_archive_test_record(0, 10, b"k0", b"v0");
+        let (r1, b1, d1) = encode_v8_archive_test_record(1, 20, b"k1", b"v1");
+        let p1 = digest::advance_prefix(&p0, 0, u64::try_from(r0.len()).unwrap(), &d0);
+        let p2 = digest::advance_prefix(&p1, 1, u64::try_from(r1.len()).unwrap(), &d1);
+
+        let packed_off = header_len + frame_len;
+        let packed_frame = encode_packed_data_frame(phys, p0, packed_off, 0, &[&r0, &r1]).unwrap();
+        let f1_off = packed_off + frame_len;
+        let f1 = WalV8Frontier {
+            generation: 1,
+            ticket_end: 2,
+            durable_end: f1_off,
+            last_commit_ts: 20,
+            prefix_digest: p2,
+            previous_frontier_offset: header_len,
+            previous_frontier_digest: f0_digest,
+        };
+        let f1_bytes =
+            encode_frontier_successor(f1, f0, header_len, &f0_digest, f1_off, phys, p0).unwrap();
+
+        let mut wal = Vec::new();
+        wal.extend_from_slice(&header.encode().unwrap());
+        wal.extend_from_slice(&f0_bytes);
+        wal.extend_from_slice(&packed_frame);
+        wal.extend_from_slice(&f1_bytes);
+        let sealed_end = u64::try_from(wal.len()).unwrap();
+        assert_eq!(sealed_end, 16 * 1024);
+
+        let active = crate::pitr::manifest::ActiveBoundary {
+            timeline_id: header.timeline_id.0,
+            archive_epoch_id: header.archive_epoch_id.0,
+            segment_id: header.segment_id.0,
+            incarnation: header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: header.flags,
+            ticket_end: 2,
+            durable_end: f1_off,
+            last_commit_ts: 20,
+            prefix_digest: p2,
+        };
+        let (seal, seal_bytes) = crate::pitr::seal::build_v8_seal_from_reader(
+            &mut std::io::Cursor::new(&wal),
+            sealed_end,
+            active,
+            predecessor,
+        )
+        .unwrap();
+        let seal_digest: [u8; 32] = Sha256::digest(&seal_bytes).into();
+        let metadata = SegmentMetadata {
+            key,
+            wal_format_version: crate::wal::format::WAL_FORMAT_VERSION_V8,
+            seal_format_version: 3,
+            immutable_boundary: Some(Box::new(seal.boundary)),
+            anchor: SegmentAnchor {
+                segment_id: key.segment_id,
+                wal_digest: seal.boundary.wal_digest,
+                seal_digest,
+            },
+            predecessor,
+            first_commit_ts: Some(10),
+            last_commit_ts: Some(20),
+            batch_count: 2,
+            logical_bytes: u64::try_from(r0.len() + r1.len()).unwrap(),
+            wal_bytes: sealed_end,
+            wal_digest: seal.boundary.wal_digest,
+            seal_digest,
+            source_identity: [0x25; 32],
+        };
+        metadata.validate().unwrap();
+
+        // Publish through PitrArchiveCatalog and replay from catalog bytes.
+        let mut catalog = PitrArchiveCatalog::open(Vec::new()).unwrap();
+        let prepared = catalog
+            .prepare_objects(&metadata, &wal, &seal_bytes)
+            .unwrap();
+        assert!(matches!(
+            catalog.commit_segment(metadata.clone(), &prepared).unwrap(),
+            ArchivePublicationOutcome::Committed { sequence: 1 }
+        ));
+        let replayed = crate::pitr::catalog::replay_catalog(catalog.bytes()).unwrap();
+        let restored_metadata = match &replayed.records[0] {
+            crate::pitr::catalog::PitrCatalogRecord::CommitSegment { metadata } => metadata.clone(),
+            other => panic!("expected CommitSegment, got {other:?}"),
+        };
+        assert_eq!(restored_metadata, metadata);
+
+        // Restore and verify both packed tickets.
+        verify_v8_archive_objects(&restored_metadata, &wal, &seal_bytes).unwrap();
+        let batches = crate::pitr::restore::decode_restore_segment_batches(
+            &wal,
+            &seal_bytes,
+            &restored_metadata,
+            crate::pitr::LIVE_WAL_V5_LIMITS,
+        )
+        .unwrap();
+        assert_eq!(batches, vec![b0, b1]);
+
+        // RetentionSnapshot also round-trips packed metadata cleanly.
+        let snapshot = crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(
+            crate::pitr::catalog::RetentionSnapshot {
+                repository_id: key.repository_id,
+                replaced_prefix_high_water: 1,
+                replaced_prefix_digest: [0x26; 32],
+                chain_starts: Vec::new(),
+                segments: vec![metadata.clone()],
+                breaks: Vec::new(),
+                retention_cutoff: None,
+                oldest_advertised_commit_ts: Some(10),
+                backup_catalog_high_water: 0,
+                backup_catalog_digest: [0; 32],
+            },
+        );
+        let snap_bytes = crate::pitr::catalog::encode_catalog(&[snapshot]).unwrap();
+        let snap_replay = crate::pitr::catalog::replay_catalog(&snap_bytes).unwrap();
+        match &snap_replay.records[0] {
+            crate::pitr::catalog::PitrCatalogRecord::RetentionSnapshot(s) => {
+                assert_eq!(s.segments, vec![metadata.clone()]);
+            }
+            other => panic!("expected RetentionSnapshot, got {other:?}"),
+        }
+
+        // Tampering wal_header_flags to 0 must fail closed.
+        let mut tampered = metadata;
+        tampered
+            .immutable_boundary
+            .as_deref_mut()
+            .unwrap()
+            .active
+            .wal_header_flags = 0;
+        assert!(decode_v8_archive_seal(&tampered, &seal_bytes).is_err());
+    }
+
+    #[test]
+    fn mixed_data_and_packed_data_v8_archive_and_restore_round_trip() {
+        use crate::wal::v8::{
+            WAL_V8_HEADER_LEN,
+            codec::{
+                WAL_V8_FRAME_LEN, WAL_V8_HEADER_FLAG_PACKED_DATA, WalV8DataFragmentHeader,
+                WalV8Frontier, WalV8Header, decode_frame_structural,
+                encode_data_fragment_frame_into, encode_frontier_successor,
+                encode_generation_zero_frontier, encode_packed_data_frame, frame_record_digest,
+            },
+            digest,
+        };
+
+        let key = crate::pitr::catalog::SegmentKey {
+            repository_id: [0x31; 16],
+            timeline_id: TimelineId([0x32; 16]),
+            archive_epoch_id: ArchiveEpochId([0x33; 16]),
+            segment_id: SegmentId(2),
+        };
+        let predecessor = ChainAnchor::Genesis {
+            archive_epoch_id: key.archive_epoch_id,
+        };
+        let header = WalV8Header {
+            timeline_id: key.timeline_id,
+            archive_epoch_id: key.archive_epoch_id,
+            segment_id: key.segment_id,
+            predecessor,
+            incarnation: [0x34; 16],
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+        };
+        let header_len = WAL_V8_HEADER_LEN as u64;
+        let frame_len = WAL_V8_FRAME_LEN as u64;
+        let phys = header.physical_digest().unwrap();
+        let p0 = header.initial_prefix_digest().unwrap();
+        let f0_bytes = encode_generation_zero_frontier(phys, p0).unwrap();
+        let f0 = WalV8Frontier::decode_body(
+            &decode_frame_structural(&f0_bytes, header_len, &phys, &p0)
+                .unwrap()
+                .body,
+        )
+        .unwrap();
+        let f0_digest = frame_record_digest(&f0_bytes).unwrap();
+
+        let (r0, b0, d0) = encode_v8_archive_test_record(0, 100, b"plain-0", b"pv0");
+        let (r1, b1, d1) = encode_v8_archive_test_record(1, 101, b"pack-1", b"pk1");
+        let (r2, b2, d2) = encode_v8_archive_test_record(2, 102, b"pack-2", b"pk2");
+        let p1 = digest::advance_prefix(&p0, 0, u64::try_from(r0.len()).unwrap(), &d0);
+        let p2 = digest::advance_prefix(&p1, 1, u64::try_from(r1.len()).unwrap(), &d1);
+        let p3 = digest::advance_prefix(&p2, 2, u64::try_from(r2.len()).unwrap(), &d2);
+
+        let data_off = header_len + frame_len;
+        let mut data_frame = vec![0_u8; WAL_V8_FRAME_LEN];
+        encode_data_fragment_frame_into::<true>(
+            phys,
+            p0,
+            data_off,
+            WalV8DataFragmentHeader {
+                segment_ticket: 0,
+                fragment_index: 0,
+                fragment_count: 1,
+                batch_bytes: u64::try_from(r0.len()).unwrap(),
+            },
+            &r0,
+            &mut data_frame,
+        )
+        .unwrap();
+        let packed_off = data_off + frame_len;
+        let packed_frame = encode_packed_data_frame(phys, p0, packed_off, 1, &[&r1, &r2]).unwrap();
+        let f1_off = packed_off + frame_len;
+        let f1 = WalV8Frontier {
+            generation: 1,
+            ticket_end: 3,
+            durable_end: f1_off,
+            last_commit_ts: 102,
+            prefix_digest: p3,
+            previous_frontier_offset: header_len,
+            previous_frontier_digest: f0_digest,
+        };
+        let f1_bytes =
+            encode_frontier_successor(f1, f0, header_len, &f0_digest, f1_off, phys, p0).unwrap();
+
+        let mut wal = Vec::new();
+        wal.extend_from_slice(&header.encode().unwrap());
+        wal.extend_from_slice(&f0_bytes);
+        wal.extend_from_slice(&data_frame);
+        wal.extend_from_slice(&packed_frame);
+        wal.extend_from_slice(&f1_bytes);
+        let sealed_end = u64::try_from(wal.len()).unwrap();
+
+        let active = crate::pitr::manifest::ActiveBoundary {
+            timeline_id: header.timeline_id.0,
+            archive_epoch_id: header.archive_epoch_id.0,
+            segment_id: header.segment_id.0,
+            incarnation: header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: header.flags,
+            ticket_end: 3,
+            durable_end: f1_off,
+            last_commit_ts: 102,
+            prefix_digest: p3,
+        };
+        let (seal, seal_bytes) = crate::pitr::seal::build_v8_seal_from_reader(
+            &mut std::io::Cursor::new(&wal),
+            sealed_end,
+            active,
+            predecessor,
+        )
+        .unwrap();
+        let seal_digest: [u8; 32] = Sha256::digest(&seal_bytes).into();
+        let metadata = SegmentMetadata {
+            key,
+            wal_format_version: crate::wal::format::WAL_FORMAT_VERSION_V8,
+            seal_format_version: 3,
+            immutable_boundary: Some(Box::new(seal.boundary)),
+            anchor: SegmentAnchor {
+                segment_id: key.segment_id,
+                wal_digest: seal.boundary.wal_digest,
+                seal_digest,
+            },
+            predecessor,
+            first_commit_ts: Some(100),
+            last_commit_ts: Some(102),
+            batch_count: 3,
+            logical_bytes: u64::try_from(r0.len() + r1.len() + r2.len()).unwrap(),
+            wal_bytes: sealed_end,
+            wal_digest: seal.boundary.wal_digest,
+            seal_digest,
+            source_identity: [0x35; 32],
+        };
+
+        let mut catalog = PitrArchiveCatalog::open(Vec::new()).unwrap();
+        let prepared = catalog
+            .prepare_objects(&metadata, &wal, &seal_bytes)
+            .unwrap();
+        assert!(matches!(
+            catalog.commit_segment(metadata.clone(), &prepared).unwrap(),
+            ArchivePublicationOutcome::Committed { sequence: 1 }
+        ));
+        let replayed = crate::pitr::catalog::replay_catalog(catalog.bytes()).unwrap();
+        let restored_metadata = match &replayed.records[0] {
+            crate::pitr::catalog::PitrCatalogRecord::CommitSegment { metadata } => metadata.clone(),
+            other => panic!("expected CommitSegment, got {other:?}"),
+        };
+        let batches = crate::pitr::restore::decode_restore_segment_batches(
+            &wal,
+            &seal_bytes,
+            &restored_metadata,
+            crate::pitr::LIVE_WAL_V5_LIMITS,
+        )
+        .unwrap();
+        assert_eq!(batches, vec![b0, b1, b2]);
     }
 }
