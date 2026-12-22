@@ -745,6 +745,38 @@ impl TicketProgressRing {
         Ok(())
     }
 
+    fn update_placed_offset(
+        &self,
+        ticket: u64,
+        first_data_offset: u64,
+        actual_frame_buffer_bytes: usize,
+    ) -> Result<()> {
+        ensure!(
+            first_data_offset >= DATA_START && first_data_offset.is_multiple_of(FRAME_LEN_U64),
+            "v8 placed DATA offset is outside the aligned DATA region"
+        );
+        let mut payload = self.cell(ticket)?.payload.lock();
+        ensure!(
+            payload.identity
+                == Some(TicketCellIdentity {
+                    segment_incarnation: self.segment_incarnation,
+                    ticket,
+                }),
+            "v8 progress ring slot identity mismatch during placement"
+        );
+        let assignment = payload
+            .assignment
+            .as_mut()
+            .context("v8 progress ring slot is missing its assignment")?;
+        ensure!(
+            assignment.first_data_offset == 0,
+            "v8 progress ring slot already has a physical DATA offset"
+        );
+        assignment.first_data_offset = first_data_offset;
+        payload.frame_buffer_bytes = actual_frame_buffer_bytes;
+        Ok(())
+    }
+
     fn validate_digest_locked(
         &self,
         payload: &TicketProgressPayload,
@@ -1067,7 +1099,6 @@ impl FrontierAllocatorState {
             .is_some_and(|end| end <= max_file_size))
     }
 
-    #[cfg(test)]
     fn admit_deferred_ticket(
         &mut self,
         worst_case_data_bytes: u64,
@@ -1083,9 +1114,17 @@ impl FrontierAllocatorState {
             .checked_add(1)
             .context("v8 Parallel ticket cursor overflows")?;
         if !self.check_admission_capacity(next_ticket, worst_case_data_bytes, max_file_size)? {
-            return Err(anyhow::Error::new(
-                WalV8LeaderCapacityError::RotationRequired,
-            ));
+            let fresh_end = u64::try_from(WAL_V8_HEADER_LEN)
+                .ok()
+                .and_then(|header| header.checked_add(FRAME_LEN_U64))
+                .and_then(|data_start| data_start.checked_add(worst_case_data_bytes))
+                .and_then(|data_end| data_end.checked_add(FRAME_LEN_U64));
+            let error = if fresh_end.is_some_and(|end| end <= max_file_size) {
+                WalV8LeaderCapacityError::RotationRequired
+            } else {
+                WalV8LeaderCapacityError::BatchTooLarge
+            };
+            return Err(anyhow::Error::new(error));
         }
         let next_unplaced = self
             .unplaced_data_bytes
@@ -2542,6 +2581,10 @@ impl WalV8ParallelCoordinator {
     where
         F: FnOnce(u64, u64) -> Result<()>,
     {
+        ensure!(
+            ticket_count == 1,
+            "v8 M3b placement supports single-ticket placement only"
+        );
         let mut alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
         let range = alloc.place_tickets(
             ticket_start,
@@ -2553,7 +2596,106 @@ impl WalV8ParallelCoordinator {
         self.inner
             .placed_ticket_end
             .store(alloc.placed_ticket_end, Ordering::Release);
+        drop(alloc);
+        if let Err(error) = self.update_progress_ring_placed_range(
+            ticket_start,
+            ticket_count,
+            range.0,
+            actual_data_bytes,
+        ) {
+            self.poison();
+            return Err(error);
+        }
         Ok(range)
+    }
+
+    /// Non-blocking Worker placement for a single admitted ticket.
+    /// Returns `Ok(None)` when the allocator lock is contended so the Worker
+    /// never blocks CQE handling or durability scheduling.
+    ///
+    /// Pre-commit errors (`register` failure) leave allocator cursors untouched
+    /// and are retryable. Once physical placement commits, any post-commit
+    /// failure poisons the coordinator so waiters cannot hang forever.
+    #[allow(dead_code)]
+    pub(crate) fn try_place_admitted_tickets<F>(
+        &self,
+        ticket_start: u64,
+        ticket_count: u64,
+        actual_data_bytes: u64,
+        register: F,
+    ) -> Result<Option<(u64, u64)>>
+    where
+        F: FnOnce(u64, u64) -> Result<()>,
+    {
+        ensure!(
+            ticket_count == 1,
+            "v8 M3b placement supports single-ticket placement only"
+        );
+        let Some(mut alloc) = self.try_lock_allocator_for_worker() else {
+            return Ok(None);
+        };
+        let range = alloc.place_tickets(
+            ticket_start,
+            ticket_count,
+            actual_data_bytes,
+            self.inner.max_file_size,
+            register,
+        )?;
+        self.inner
+            .placed_ticket_end
+            .store(alloc.placed_ticket_end, Ordering::Release);
+        drop(alloc);
+        if let Err(error) = self.update_progress_ring_placed_range(
+            ticket_start,
+            ticket_count,
+            range.0,
+            actual_data_bytes,
+        ) {
+            self.poison();
+            return Err(error);
+        }
+        Ok(Some(range))
+    }
+
+    fn update_progress_ring_placed_range(
+        &self,
+        ticket_start: u64,
+        ticket_count: u64,
+        first_data_offset: u64,
+        actual_data_bytes: u64,
+    ) -> Result<()> {
+        ensure!(
+            ticket_count == 1,
+            "v8 M3b progress ring placement supports single-ticket placement only"
+        );
+        if let Some(progress_ring) = &self.inner.progress_ring {
+            let actual_frame_buffer_bytes = usize::try_from(actual_data_bytes)?;
+            progress_ring.update_placed_offset(
+                ticket_start,
+                first_data_offset,
+                actual_frame_buffer_bytes,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_progress_ring_offset_for_test(&self, ticket: u64) {
+        if let Some(progress_ring) = &self.inner.progress_ring {
+            let mut payload = progress_ring
+                .cell(ticket)
+                .expect("test ticket cell")
+                .payload
+                .lock();
+            if let Some(assignment) = payload.assignment.as_mut() {
+                assignment.first_data_offset = DATA_START;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_allocator_for_test(&self) -> impl Drop + '_ {
+        self.inner.allocator.lock()
     }
 
     #[cfg(feature = "bench")]
@@ -5702,6 +5844,11 @@ impl Drop for WalV8DurabilityDriver {
     }
 }
 
+enum SingleAdmissionMode<F> {
+    Immediate(F),
+    Deferred,
+}
+
 impl WalV8AdmissionPublisher for WalV8ParallelCoordinator {
     type Guard = WalV8ParallelAdmissionGuard;
 
@@ -5777,6 +5924,40 @@ impl WalV8ParallelCoordinator {
         plan: WalV8AdmissionPlan,
         credit: Option<&mut WalV8AsyncResourceCredit>,
         register: F,
+    ) -> Result<(WalV8BatchAssignment, WalV8ParallelAdmissionGuard)>
+    where
+        F: FnOnce(WalV8BatchAssignment) -> Result<()>,
+    {
+        self.admit_single_with_credit_inner(plan, credit, SingleAdmissionMode::Immediate(register))
+    }
+
+    /// Logically admit a ticket and reserve worst-case DATA/FRONTIER space
+    /// without assigning a physical `first_data_offset` yet (`first_data_offset == 0`).
+    /// Reuses the exact same `validate_plan`, credit ownership, FIFO credit wait,
+    /// rotation error classification, and progress-ring initialization as
+    /// `admit_and_publish_with_credit`.
+    #[allow(dead_code)]
+    pub(crate) fn admit_deferred_with_credit(
+        &self,
+        plan: WalV8AdmissionPlan,
+        credit: Option<&mut WalV8AsyncResourceCredit>,
+    ) -> Result<(WalV8BatchAssignment, WalV8ParallelAdmissionGuard)> {
+        ensure!(
+            self.progress_cursor_enabled() && !self.legacy_driver_state_enabled(),
+            "v8 deferred placement requires Cursor/WorkerLocal mode"
+        );
+        self.admit_single_with_credit_inner::<fn(WalV8BatchAssignment) -> Result<()>>(
+            plan,
+            credit,
+            SingleAdmissionMode::Deferred,
+        )
+    }
+
+    fn admit_single_with_credit_inner<F>(
+        &self,
+        plan: WalV8AdmissionPlan,
+        credit: Option<&mut WalV8AsyncResourceCredit>,
+        mode: SingleAdmissionMode<F>,
     ) -> Result<(WalV8BatchAssignment, WalV8ParallelAdmissionGuard)>
     where
         F: FnOnce(WalV8BatchAssignment) -> Result<()>,
@@ -5907,6 +6088,7 @@ impl WalV8ParallelCoordinator {
             .protocol
             .last_recorded_at
             .map_or(plan.recorded_at, |previous| previous.max(plan.recorded_at));
+        let is_deferred = matches!(mode, SingleAdmissionMode::Deferred);
         let (ticket, next_ticket, assignment, data_end) = {
             let mut alloc = AllocatorStateGuard::new_with_timer(
                 &self.inner,
@@ -5918,76 +6100,101 @@ impl WalV8ParallelCoordinator {
             #[cfg(feature = "bench")]
             coord_lock_timer.finish();
             ensure!(!alloc.poisoned, "v8 Parallel coordinator is poisoned");
-            ensure!(
-                alloc.placed_ticket_end == alloc.next_ticket && alloc.unplaced_data_bytes == 0,
-                "v8 immediate placement requires no pending unplaced tickets"
-            );
-            let ticket = alloc.next_ticket;
-            let next_ticket = ticket
-                .checked_add(1)
-                .context("v8 Parallel ticket cursor overflows")?;
-            let first_data_offset = alloc.next_data_offset;
-            let data_end = first_data_offset
-                .checked_add(data_bytes)
-                .context("v8 Parallel DATA allocation end overflows")?;
-            // Each admitted ticket retains space for its own FRONTIER until it is
-            // durable: earlier tickets may finish before later DATA is ready. A
-            // pending marker occupies one of those reserved slots; unused group
-            // reservations are released only when that marker becomes durable.
-            if !alloc.check_admission_capacity(next_ticket, data_bytes, self.inner.max_file_size)? {
-                let fresh_end = u64::try_from(WAL_V8_HEADER_LEN)
-                    .ok()
-                    .and_then(|header| header.checked_add(FRAME_LEN_U64))
-                    .and_then(|data_start| data_start.checked_add(data_bytes))
-                    .and_then(|data_end| data_end.checked_add(FRAME_LEN_U64));
-                let error = if fresh_end.is_some_and(|end| end <= self.inner.max_file_size) {
-                    WalV8LeaderCapacityError::RotationRequired
-                } else {
-                    WalV8LeaderCapacityError::BatchTooLarge
-                };
-                return Err(anyhow::Error::new(error));
+            match mode {
+                SingleAdmissionMode::Immediate(register) => {
+                    ensure!(
+                        alloc.placed_ticket_end == alloc.next_ticket
+                            && alloc.unplaced_data_bytes == 0,
+                        "v8 immediate placement requires no pending unplaced tickets"
+                    );
+                    let ticket = alloc.next_ticket;
+                    let next_ticket = ticket
+                        .checked_add(1)
+                        .context("v8 Parallel ticket cursor overflows")?;
+                    let first_data_offset = alloc.next_data_offset;
+                    let data_end = first_data_offset
+                        .checked_add(data_bytes)
+                        .context("v8 Parallel DATA allocation end overflows")?;
+                    // Each admitted ticket retains space for its own FRONTIER until it is
+                    // durable: earlier tickets may finish before later DATA is ready. A
+                    // pending marker occupies one of those reserved slots; unused group
+                    // reservations are released only when that marker becomes durable.
+                    if !alloc.check_admission_capacity(
+                        next_ticket,
+                        data_bytes,
+                        self.inner.max_file_size,
+                    )? {
+                        let fresh_end = u64::try_from(WAL_V8_HEADER_LEN)
+                            .ok()
+                            .and_then(|header| header.checked_add(FRAME_LEN_U64))
+                            .and_then(|data_start| data_start.checked_add(data_bytes))
+                            .and_then(|data_end| data_end.checked_add(FRAME_LEN_U64));
+                        let error = if fresh_end.is_some_and(|end| end <= self.inner.max_file_size)
+                        {
+                            WalV8LeaderCapacityError::RotationRequired
+                        } else {
+                            WalV8LeaderCapacityError::BatchTooLarge
+                        };
+                        return Err(anyhow::Error::new(error));
+                    }
+                    let assignment = WalV8BatchAssignment {
+                        segment_ticket: ticket,
+                        commit_ts: plan.commit_ts,
+                        recorded_at,
+                        first_data_offset,
+                        segment_incarnation: self.inner.segment_incarnation,
+                        physical_header_digest: self.inner.physical_header_digest,
+                        initial_prefix_digest: self.inner.initial_prefix_digest,
+                    };
+
+                    if !self.progress_cursor_enabled()
+                        && let Some(progress_ring) = &self.inner.progress_ring
+                        && let Err(error) = progress_ring.ensure_free(ticket)
+                    {
+                        alloc.poisoned = true;
+                        drop(alloc);
+                        poison_locked(&self.inner, &mut state);
+                        return Err(error).context("check v8 progress ring admission slot");
+                    }
+
+                    // Register physical-range ownership before publishing the assigned
+                    // ticket. Extent preparation can otherwise race ahead and initialize
+                    // a range whose DATA strategy has not yet been made visible. The
+                    // Coordinator/allocator locks and admission bound exclude slot reuse
+                    // here, so cursor mode only checks the cell in initialize after
+                    // registration. A failed registration leaves the cell and allocator
+                    // cursors untouched.
+                    #[cfg(feature = "bench")]
+                    let extent_register_timer = crate::mem_table::AdmissionSubstageTimer::start(
+                        crate::mem_table::AdmissionSubstage::RegisterCallback,
+                    );
+                    let register_result = register(assignment);
+                    #[cfg(feature = "bench")]
+                    extent_register_timer.finish();
+                    register_result?;
+
+                    alloc.next_ticket = next_ticket;
+                    alloc.placed_ticket_end = next_ticket;
+                    alloc.next_data_offset = data_end;
+                    alloc.debug_assert_invariants();
+                    (ticket, next_ticket, assignment, data_end)
+                }
+                SingleAdmissionMode::Deferred => {
+                    let (ticket, next_ticket) =
+                        alloc.admit_deferred_ticket(data_bytes, self.inner.max_file_size)?;
+                    let assignment = WalV8BatchAssignment {
+                        segment_ticket: ticket,
+                        commit_ts: plan.commit_ts,
+                        recorded_at,
+                        // Sentinel indicating physical DATA offset will be assigned by the Worker.
+                        first_data_offset: 0,
+                        segment_incarnation: self.inner.segment_incarnation,
+                        physical_header_digest: self.inner.physical_header_digest,
+                        initial_prefix_digest: self.inner.initial_prefix_digest,
+                    };
+                    (ticket, next_ticket, assignment, 0)
+                }
             }
-            let assignment = WalV8BatchAssignment {
-                segment_ticket: ticket,
-                commit_ts: plan.commit_ts,
-                recorded_at,
-                first_data_offset,
-                segment_incarnation: self.inner.segment_incarnation,
-                physical_header_digest: self.inner.physical_header_digest,
-                initial_prefix_digest: self.inner.initial_prefix_digest,
-            };
-
-            if !self.progress_cursor_enabled()
-                && let Some(progress_ring) = &self.inner.progress_ring
-                && let Err(error) = progress_ring.ensure_free(ticket)
-            {
-                alloc.poisoned = true;
-                drop(alloc);
-                poison_locked(&self.inner, &mut state);
-                return Err(error).context("check v8 progress ring admission slot");
-            }
-
-            // Register physical-range ownership before publishing the assigned
-            // ticket. Extent preparation can otherwise race ahead and initialize
-            // a range whose DATA strategy has not yet been made visible. The
-            // Coordinator/allocator locks and admission bound exclude slot reuse
-            // here, so cursor mode only checks the cell in initialize after
-            // registration. A failed registration leaves the cell and allocator
-            // cursors untouched.
-            #[cfg(feature = "bench")]
-            let extent_register_timer = crate::mem_table::AdmissionSubstageTimer::start(
-                crate::mem_table::AdmissionSubstage::RegisterCallback,
-            );
-            let register_result = register(assignment);
-            #[cfg(feature = "bench")]
-            extent_register_timer.finish();
-            register_result?;
-
-            alloc.next_ticket = next_ticket;
-            alloc.placed_ticket_end = next_ticket;
-            alloc.next_data_offset = data_end;
-            alloc.debug_assert_invariants();
-            (ticket, next_ticket, assignment, data_end)
         };
         let _ = data_end;
 
@@ -6092,9 +6299,11 @@ impl WalV8ParallelCoordinator {
         self.inner
             .admitted_ticket_end
             .store(next_ticket, Ordering::Release);
-        self.inner
-            .placed_ticket_end
-            .store(next_ticket, Ordering::Release);
+        if !is_deferred {
+            self.inner
+                .placed_ticket_end
+                .store(next_ticket, Ordering::Release);
+        }
         #[cfg(feature = "bench")]
         if let Some(profile) = self.inner.profile.load().as_ref() {
             profile.record_commit_order_ticket_admitted(plan.commit_ts, ticket);
@@ -15019,12 +15228,18 @@ mod tests {
         assert_eq!(snap_before.next_data_offset, frontier_end);
         assert_eq!(snap_before.unplaced_data_bytes, 2 * FRAME_LEN_U64);
 
-        let (first_data_offset, data_end) =
-            coord.place_admitted_tickets(2, 2, FRAME_LEN_U64, |start, end| {
+        let (first_data_offset, data_end) = coord.inner.allocator.lock().place_tickets(
+            2,
+            2,
+            FRAME_LEN_U64,
+            max_file_size,
+            |start, end| {
                 assert_eq!(start, frontier_end);
                 assert_eq!(end, frontier_end + FRAME_LEN_U64);
                 Ok(())
-            })?;
+            },
+        )?;
+        coord.inner.placed_ticket_end.store(4, Ordering::Release);
         assert_eq!(first_data_offset, frontier_end);
         assert_eq!(data_end, frontier_end + FRAME_LEN_U64);
         let snap_after = coord.allocator_cursors_snapshot();
@@ -15121,7 +15336,14 @@ mod tests {
 
         // Placing ticket 0 with actual 1 frame < reserved 2 frames retires ONLY ticket 0's
         // 2-frame reservation, leaving exactly ticket 1's 1-frame reservation intact.
-        let (start, end) = coord.place_admitted_tickets(0, 1, FRAME_LEN_U64, |_, _| Ok(()))?;
+        let (start, end) = coord.inner.allocator.lock().place_tickets(
+            0,
+            1,
+            FRAME_LEN_U64,
+            max_file_size,
+            |_, _| Ok(()),
+        )?;
+        coord.inner.placed_ticket_end.store(1, Ordering::Release);
         assert_eq!((start, end), (DATA_START, DATA_START + FRAME_LEN_U64));
         assert_eq!(coord.placed_ticket_end(), 1);
         assert_eq!(coord.unplaced_data_bytes(), FRAME_LEN_U64);
@@ -15135,7 +15357,14 @@ mod tests {
         assert_eq!(coord.placed_ticket_end(), 1);
         assert_eq!(coord.unplaced_data_bytes(), FRAME_LEN_U64);
 
-        let (start1, end1) = coord.place_admitted_tickets(1, 1, FRAME_LEN_U64, |_, _| Ok(()))?;
+        let (start1, end1) = coord.inner.allocator.lock().place_tickets(
+            1,
+            1,
+            FRAME_LEN_U64,
+            max_file_size,
+            |_, _| Ok(()),
+        )?;
+        coord.inner.placed_ticket_end.store(2, Ordering::Release);
         assert_eq!(
             (start1, end1),
             (DATA_START + FRAME_LEN_U64, DATA_START + 2 * FRAME_LEN_U64)
