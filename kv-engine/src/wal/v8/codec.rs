@@ -835,6 +835,84 @@ pub(crate) fn encode_data_fragment_frame_into<const CLEAR_OUTPUT: bool>(
     )
 }
 
+/// Encode a DATA fragment without assigning `frame_offset` or `frame_crc` yet,
+/// returning the CRC32 over `output[WAL_V8_FRAME_HEADER_LEN..WAL_V8_FRAME_LEN]`
+/// so the Worker can stamp `frame_offset` and finalize `frame_crc` in O(1) via
+/// `stamp_deferred_data_frame_offset`.
+pub(crate) fn encode_deferred_data_fragment_frame_into<const CLEAR_OUTPUT: bool>(
+    physical_header_digest: [u8; 32],
+    fragment: WalV8DataFragmentHeader,
+    payload: &[u8],
+    output: &mut [u8],
+) -> Result<u32> {
+    fragment.validate_payload_len(payload.len())?;
+    let body_len = WAL_V8_DATA_FRAGMENT_HEADER_LEN
+        .checked_add(payload.len())
+        .context("v8 DATA fragment body length overflows")?;
+    WalV8FrameKind::Data.validate_body_len(body_len)?;
+    ensure!(
+        output.len() == WAL_V8_FRAME_LEN,
+        "v8 frame output buffer must be exactly one frame"
+    );
+    let body_len_u32 = u32::try_from(body_len)?;
+
+    if CLEAR_OUTPUT {
+        output.fill(0);
+    }
+    output[..8].copy_from_slice(&WAL_V8_FRAME_MAGIC);
+    output[8..10].copy_from_slice(&WAL_V8_FRAME_VERSION.to_be_bytes());
+    output[10..12].copy_from_slice(&WalV8FrameKind::Data.to_wire().to_be_bytes());
+    output[12..14].copy_from_slice(&(WAL_V8_FRAME_HEADER_LEN as u16).to_be_bytes());
+    output[16..48].copy_from_slice(&physical_header_digest);
+    // Leave bytes [48..56] (frame_offset) and [60..64] (frame_crc) zeroed until placement.
+    output[48..56].fill(0);
+    output[56..60].copy_from_slice(&body_len_u32.to_be_bytes());
+    output[60..64].fill(0);
+
+    let body_end = WAL_V8_FRAME_HEADER_LEN
+        .checked_add(body_len)
+        .context("v8 frame body end overflows")?;
+    let body = &mut output[WAL_V8_FRAME_HEADER_LEN..body_end];
+    body[0..8].copy_from_slice(&fragment.segment_ticket.to_be_bytes());
+    body[8..12].copy_from_slice(&fragment.fragment_index.to_be_bytes());
+    body[12..16].copy_from_slice(&fragment.fragment_count.to_be_bytes());
+    body[16..24].copy_from_slice(&fragment.batch_bytes.to_be_bytes());
+    body[WAL_V8_DATA_FRAGMENT_HEADER_LEN..].copy_from_slice(payload);
+
+    Ok(crc32fast::hash(&output[WAL_V8_FRAME_HEADER_LEN..]))
+}
+
+/// Stamp the assigned physical `frame_offset` into a deferred DATA frame and
+/// compute its final `frame_crc` in O(1) using `crc32fast::Hasher::combine`.
+pub(crate) fn stamp_deferred_data_frame_offset(
+    frame_offset: u64,
+    payload_crc: u32,
+    initial_prefix_digest: &digest::WalV8Digest,
+    output: &mut [u8],
+) -> Result<()> {
+    ensure!(
+        output.len() == WAL_V8_FRAME_LEN,
+        "v8 frame output buffer must be exactly one frame"
+    );
+    validate_frame_offset(frame_offset)?;
+    let body_len = usize::try_from(u32::from_be_bytes(output[56..60].try_into()?))?;
+    WalV8FrameKind::Data.validate_body_len(body_len)?;
+    let body_end = WAL_V8_FRAME_HEADER_LEN
+        .checked_add(body_len)
+        .context("v8 frame body end overflows")?;
+    WalV8FrameKind::Data.validate_position(
+        &output[WAL_V8_FRAME_HEADER_LEN..body_end],
+        initial_prefix_digest,
+        frame_offset,
+    )?;
+
+    output[48..56].copy_from_slice(&frame_offset.to_be_bytes());
+    let header_prefix: &[u8; 60] = output[..60].try_into()?;
+    let crc = frame_crc_with_payload_crc(header_prefix, payload_crc);
+    output[60..64].copy_from_slice(&crc.to_be_bytes());
+    Ok(())
+}
+
 pub(crate) fn encode_generation_zero_frontier(
     physical_header_digest: [u8; 32],
     initial_prefix_digest: digest::WalV8Digest,
@@ -1212,7 +1290,6 @@ fn frame_crc(frame: &[u8]) -> u32 {
 
 /// Compute `frame_crc` from the 60-byte header prefix (`frame[..60]`) and a
 /// precomputed CRC over `frame[64..4096]`, preserving exclusion of bytes `60..64`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn frame_crc_with_payload_crc(header_prefix: &[u8; 60], payload_crc: u32) -> u32 {
     let mut header = crc32fast::Hasher::new();
     header.update(header_prefix);
@@ -1785,6 +1862,90 @@ mod tests {
         let mut bad_crc = valid;
         bad_crc[60] ^= 1;
         assert!(decode_frame_structural(&bad_crc, 8192, &physical_digest, &p0).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_data_frame_encode_and_stamp_matches_direct_encoding() -> Result<()> {
+        let physical_digest = decode_array::<32>(PHYSICAL_HEADER_DIGEST);
+        let p0 = decode_array::<32>(VALID_P0);
+
+        let multi_frag_batch_bytes = u64::try_from(WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY + 16)?;
+        let frag0 = vec![0xA1_u8; WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY];
+        let frag1 = vec![0xB2_u8; 16];
+        let single_payload = vec![0xC3_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + 8];
+        for (fragment_index, fragment_count, batch_bytes, offset, payload) in [
+            (
+                0_u32,
+                1_u32,
+                u64::try_from(single_payload.len())?,
+                8192_u64,
+                single_payload.as_slice(),
+            ),
+            (
+                0_u32,
+                2_u32,
+                multi_frag_batch_bytes,
+                12288_u64,
+                frag0.as_slice(),
+            ),
+            (
+                1_u32,
+                2_u32,
+                multi_frag_batch_bytes,
+                16384_u64,
+                frag1.as_slice(),
+            ),
+        ] {
+            let fragment = WalV8DataFragmentHeader {
+                segment_ticket: 3,
+                fragment_index,
+                fragment_count,
+                batch_bytes,
+            };
+            let mut direct = vec![0_u8; WAL_V8_FRAME_LEN];
+            encode_data_fragment_frame_into::<true>(
+                physical_digest,
+                p0,
+                offset,
+                fragment,
+                payload,
+                &mut direct,
+            )?;
+
+            let mut deferred = vec![0_u8; WAL_V8_FRAME_LEN];
+            let payload_crc = encode_deferred_data_fragment_frame_into::<true>(
+                physical_digest,
+                fragment,
+                payload,
+                &mut deferred,
+            )?;
+            assert_eq!(&deferred[48..56], &[0_u8; 8]);
+            assert_eq!(&deferred[60..64], &[0_u8; 4]);
+
+            stamp_deferred_data_frame_offset(offset, payload_crc, &p0, &mut deferred)?;
+            assert_eq!(deferred, direct);
+            let decoded = decode_frame_structural(&deferred, offset, &physical_digest, &p0)?;
+            assert_eq!(decoded.kind, WalV8FrameKind::Data);
+        }
+
+        // Invalid frame offset (4096 = generation-zero FRONTIER slot) must fail.
+        let invalid_payload = vec![0xD4_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + 8];
+        let fragment = WalV8DataFragmentHeader {
+            segment_ticket: 0,
+            fragment_index: 0,
+            fragment_count: 1,
+            batch_bytes: u64::try_from(invalid_payload.len())?,
+        };
+        let mut deferred = vec![0_u8; WAL_V8_FRAME_LEN];
+        let payload_crc = encode_deferred_data_fragment_frame_into::<true>(
+            physical_digest,
+            fragment,
+            &invalid_payload,
+            &mut deferred,
+        )?;
+        assert!(stamp_deferred_data_frame_offset(4096, payload_crc, &p0, &mut deferred).is_err());
 
         Ok(())
     }

@@ -745,6 +745,38 @@ impl TicketProgressRing {
         Ok(())
     }
 
+    fn update_placed_offset(
+        &self,
+        ticket: u64,
+        first_data_offset: u64,
+        actual_frame_buffer_bytes: usize,
+    ) -> Result<()> {
+        ensure!(
+            first_data_offset >= DATA_START && first_data_offset.is_multiple_of(FRAME_LEN_U64),
+            "v8 placed DATA offset is outside the aligned DATA region"
+        );
+        let mut payload = self.cell(ticket)?.payload.lock();
+        ensure!(
+            payload.identity
+                == Some(TicketCellIdentity {
+                    segment_incarnation: self.segment_incarnation,
+                    ticket,
+                }),
+            "v8 progress ring slot identity mismatch during placement"
+        );
+        let assignment = payload
+            .assignment
+            .as_mut()
+            .context("v8 progress ring slot is missing its assignment")?;
+        ensure!(
+            assignment.first_data_offset == 0,
+            "v8 progress ring slot already has a physical DATA offset"
+        );
+        assignment.first_data_offset = first_data_offset;
+        payload.frame_buffer_bytes = actual_frame_buffer_bytes;
+        Ok(())
+    }
+
     fn validate_digest_locked(
         &self,
         payload: &TicketProgressPayload,
@@ -1067,7 +1099,6 @@ impl FrontierAllocatorState {
             .is_some_and(|end| end <= max_file_size))
     }
 
-    #[cfg(test)]
     fn admit_deferred_ticket(
         &mut self,
         worst_case_data_bytes: u64,
@@ -2553,7 +2584,79 @@ impl WalV8ParallelCoordinator {
         self.inner
             .placed_ticket_end
             .store(alloc.placed_ticket_end, Ordering::Release);
+        drop(alloc);
+        self.update_progress_ring_placed_range(
+            ticket_start,
+            ticket_count,
+            range.0,
+            actual_data_bytes,
+        )?;
         Ok(range)
+    }
+
+    /// Non-blocking Worker placement for contiguous admitted tickets.
+    /// Returns `Ok(None)` when the allocator lock is contended so the Worker
+    /// never blocks CQE handling or durability scheduling.
+    #[allow(dead_code)]
+    pub(crate) fn try_place_admitted_tickets<F>(
+        &self,
+        ticket_start: u64,
+        ticket_count: u64,
+        actual_data_bytes: u64,
+        register: F,
+    ) -> Result<Option<(u64, u64)>>
+    where
+        F: FnOnce(u64, u64) -> Result<()>,
+    {
+        let Some(mut alloc) = self.try_lock_allocator_for_worker() else {
+            return Ok(None);
+        };
+        let range = alloc.place_tickets(
+            ticket_start,
+            ticket_count,
+            actual_data_bytes,
+            self.inner.max_file_size,
+            register,
+        )?;
+        self.inner
+            .placed_ticket_end
+            .store(alloc.placed_ticket_end, Ordering::Release);
+        drop(alloc);
+        self.update_progress_ring_placed_range(
+            ticket_start,
+            ticket_count,
+            range.0,
+            actual_data_bytes,
+        )?;
+        Ok(Some(range))
+    }
+
+    fn update_progress_ring_placed_range(
+        &self,
+        ticket_start: u64,
+        ticket_count: u64,
+        first_data_offset: u64,
+        actual_data_bytes: u64,
+    ) -> Result<()> {
+        if let Some(progress_ring) = &self.inner.progress_ring {
+            let actual_frame_buffer_bytes = usize::try_from(actual_data_bytes)?;
+            for offset in 0..ticket_count {
+                let ticket = ticket_start
+                    .checked_add(offset)
+                    .context("v8 placed ticket cursor overflows")?;
+                progress_ring.update_placed_offset(
+                    ticket,
+                    first_data_offset,
+                    actual_frame_buffer_bytes,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_allocator_for_test(&self) -> impl Drop + '_ {
+        self.inner.allocator.lock()
     }
 
     #[cfg(feature = "bench")]
@@ -6102,6 +6205,157 @@ impl WalV8ParallelCoordinator {
         signal_change(&self.inner, &mut state);
         #[cfg(feature = "bench")]
         ring_init_timer.finish();
+
+        Ok((
+            assignment,
+            WalV8ParallelAdmissionGuard {
+                coordinator: self.clone(),
+                ticket,
+                armed: true,
+            },
+        ))
+    }
+
+    /// Logically admit a ticket and reserve worst-case DATA/FRONTIER space
+    /// without assigning a physical `first_data_offset` yet (`first_data_offset == 0`).
+    /// The Worker assigns physical offsets in ticket order via
+    /// `try_place_admitted_tickets` (RFC 040 M3b).
+    #[allow(dead_code)]
+    pub(crate) fn admit_deferred_with_credit(
+        &self,
+        plan: WalV8AdmissionPlan,
+        credit: Option<&mut WalV8AsyncResourceCredit>,
+    ) -> Result<(WalV8BatchAssignment, WalV8ParallelAdmissionGuard)> {
+        ensure!(
+            self.progress_cursor_enabled() && !self.legacy_driver_state_enabled(),
+            "v8 deferred placement requires Cursor/WorkerLocal mode"
+        );
+        ensure!(plan.commit_ts > 0, "v8 batch commit timestamp is zero");
+        ensure!(
+            plan.recorded_at.nanos < 1_000_000_000,
+            "v8 recorded-at nanos out of range"
+        );
+        let data_bytes = u64::try_from(plan.frame_buffer_bytes)?;
+        ensure!(
+            data_bytes > 0 && data_bytes.is_multiple_of(FRAME_LEN_U64),
+            "v8 DATA buffer reservation is not frame aligned"
+        );
+        let logical_bytes = u64::try_from(plan.logical_batch_bytes)?;
+        let reserved_bytes = logical_bytes
+            .checked_add(data_bytes)
+            .context("v8 Parallel reservation overflows")?;
+        ensure!(
+            reserved_bytes <= self.inner.max_inflight_bytes,
+            "v8 Parallel batch exceeds the configured in-flight buffer limit"
+        );
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
+        ensure!(
+            !state.protocol.poisoned,
+            "v8 Parallel coordinator is poisoned"
+        );
+        ensure!(!state.protocol.closed, "v8 Parallel coordinator is closed");
+        let mut uncredited_reservation = if credit.is_none() {
+            let mut waited_credit = false;
+            while state.protocol.inflight_tickets() >= self.inner.max_inflight_tickets
+                || self
+                    .inner
+                    .try_reserve_credit_atomic(reserved_bytes)
+                    .is_err()
+            {
+                if waited_credit {
+                    return Err(anyhow::Error::new(
+                        WalV8LeaderCapacityError::RotationRequired,
+                    ));
+                }
+                ensure!(
+                    !state.protocol.poisoned,
+                    "v8 Parallel coordinator is poisoned"
+                );
+                ensure!(!state.protocol.closed, "v8 Parallel coordinator is closed");
+                waited_credit = true;
+                self.inner.notify_worker_retry_if_interested();
+                state.protocol.changed_waiters += 1;
+                self.inner.changed.wait(&mut state);
+                state.protocol.changed_waiters -= 1;
+            }
+            Some(CreditReservationGuard {
+                inner: &self.inner,
+                bytes: reserved_bytes,
+                armed: true,
+            })
+        } else {
+            None
+        };
+        if let Some(credit_ref) = credit.as_deref() {
+            ensure!(
+                !credit_ref.consumed && credit_ref.bytes >= reserved_bytes,
+                "v8 async resource credit is invalid for deferred admission"
+            );
+        }
+        let new_reserved_bytes = state
+            .resources
+            .reserved_bytes
+            .checked_add(reserved_bytes)
+            .context("v8 Parallel reservation accounting overflows")?;
+        ensure!(
+            plan.commit_ts > state.protocol.last_commit_ts,
+            "v8 Parallel commit timestamp does not advance"
+        );
+        let recorded_at = state
+            .protocol
+            .last_recorded_at
+            .map_or(plan.recorded_at, |previous| previous.max(plan.recorded_at));
+        let (ticket, next_ticket) = {
+            let mut alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
+            alloc.admit_deferred_ticket(data_bytes, self.inner.max_file_size)?
+        };
+        let assignment = WalV8BatchAssignment {
+            segment_ticket: ticket,
+            commit_ts: plan.commit_ts,
+            recorded_at,
+            // Sentinel indicating physical DATA offset will be assigned by the Worker.
+            first_data_offset: 0,
+            segment_incarnation: self.inner.segment_incarnation,
+            physical_header_digest: self.inner.physical_header_digest,
+            initial_prefix_digest: self.inner.initial_prefix_digest,
+        };
+        if let Some(progress_ring) = &self.inner.progress_ring
+            && let Err(error) = progress_ring.initialize(assignment, &plan, reserved_bytes)
+        {
+            poison_locked(&self.inner, &mut state);
+            return Err(error).context("initialize v8 progress ring deferred slot");
+        }
+        state.protocol.next_ticket = next_ticket;
+        state.protocol.last_commit_ts = plan.commit_ts;
+        state.protocol.last_recorded_at = Some(recorded_at);
+        state.resources.reserved_bytes = new_reserved_bytes;
+        if let Some(credit) = credit {
+            let excess = credit
+                .bytes
+                .checked_sub(reserved_bytes)
+                .expect("v8 async resource credit must cover admitted batch bytes");
+            if excess > 0 {
+                self.inner.release_credit_atomic(0, excess);
+            }
+            credit.consumed = true;
+        } else if let Some(guard) = uncredited_reservation.as_mut() {
+            guard.armed = false;
+        }
+        let current_inflight = state.protocol.inflight_tickets();
+        self.inner
+            .inflight_tickets
+            .store(current_inflight, Ordering::Release);
+        if plan.write_class == WalV8WriteClass::Batch {
+            state.resources.outstanding_batch_tickets += 1;
+            self.inner
+                .outstanding_batch_tickets_atomic
+                .fetch_add(1, Ordering::Release);
+        }
+        // Only advance admitted_ticket_end; placed_ticket_end advances when the Worker places it.
+        self.inner
+            .admitted_ticket_end
+            .store(next_ticket, Ordering::Release);
+        signal_change(&self.inner, &mut state);
 
         Ok((
             assignment,
@@ -15121,7 +15375,14 @@ mod tests {
 
         // Placing ticket 0 with actual 1 frame < reserved 2 frames retires ONLY ticket 0's
         // 2-frame reservation, leaving exactly ticket 1's 1-frame reservation intact.
-        let (start, end) = coord.place_admitted_tickets(0, 1, FRAME_LEN_U64, |_, _| Ok(()))?;
+        let (start, end) = coord.inner.allocator.lock().place_tickets(
+            0,
+            1,
+            FRAME_LEN_U64,
+            max_file_size,
+            |_, _| Ok(()),
+        )?;
+        coord.inner.placed_ticket_end.store(1, Ordering::Release);
         assert_eq!((start, end), (DATA_START, DATA_START + FRAME_LEN_U64));
         assert_eq!(coord.placed_ticket_end(), 1);
         assert_eq!(coord.unplaced_data_bytes(), FRAME_LEN_U64);
@@ -15135,7 +15396,14 @@ mod tests {
         assert_eq!(coord.placed_ticket_end(), 1);
         assert_eq!(coord.unplaced_data_bytes(), FRAME_LEN_U64);
 
-        let (start1, end1) = coord.place_admitted_tickets(1, 1, FRAME_LEN_U64, |_, _| Ok(()))?;
+        let (start1, end1) = coord.inner.allocator.lock().place_tickets(
+            1,
+            1,
+            FRAME_LEN_U64,
+            max_file_size,
+            |_, _| Ok(()),
+        )?;
+        coord.inner.placed_ticket_end.store(2, Ordering::Release);
         assert_eq!(
             (start1, end1),
             (DATA_START + FRAME_LEN_U64, DATA_START + 2 * FRAME_LEN_U64)
