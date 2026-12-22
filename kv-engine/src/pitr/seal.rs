@@ -1777,6 +1777,10 @@ pub(crate) fn build_v8_seal_from_reader<R: Read + Seek>(
         .context("read v8 PITR WAL immutable header")?;
     let header = WalV8Header::decode(&header_bytes)?;
     ensure!(
+        !header.supports_packed_data(),
+        "v8 PACKED_DATA sealing is not supported yet"
+    );
+    ensure!(
         header.encode()?.as_slice() == header_bytes,
         "v8 PITR WAL header is not canonical"
     );

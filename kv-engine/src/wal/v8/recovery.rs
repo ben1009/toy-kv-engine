@@ -17,8 +17,9 @@ use super::{
     WAL_V8_HEADER_LEN as HEADER_LEN,
     codec::{
         WAL_V8_LOGICAL_BATCH_HEADER_LEN, WalV8DataFragmentHeader, WalV8FrameKind, WalV8Frontier,
-        WalV8Header, WalV8LogicalBatchHeader, decode_frame_structural, decode_frontier_successor,
-        encode_generation_zero_frontier, frame_record_digest, is_frontier_frame_header,
+        WalV8Header, WalV8LogicalBatchHeader, WalV8PackedDataHeader, decode_frame_structural,
+        decode_frontier_successor, encode_generation_zero_frontier, frame_record_digest,
+        is_frontier_frame_header,
     },
     digest::{self, WalV8Digest, WalV8EntryHasher},
 };
@@ -120,6 +121,7 @@ pub(crate) struct WalV8RecoveryDiagnostics {
 struct PrefixCheckpoint {
     data_start: u64,
     data_end: u64,
+    packed_record_index: Option<u16>,
     last_commit_ts: u64,
     recorded_at: Option<RecordedAt>,
     prefix_digest: WalV8Digest,
@@ -156,6 +158,7 @@ pub(crate) struct WalV8RecoverySelection {
 pub(crate) struct WalV8SealTicket {
     pub(crate) first_data_offset: u64,
     pub(crate) data_end: u64,
+    pub(crate) packed_record_index: Option<u16>,
     pub(crate) commit_ts: u64,
     pub(crate) recorded_at: RecordedAt,
 }
@@ -457,10 +460,6 @@ fn select_active_candidate_inner<R: Read + Seek>(
         header.predecessor == expected_predecessor,
         "v8 WAL predecessor differs from authoritative segment identity"
     );
-    ensure!(
-        !header.supports_packed_data(),
-        "v8 PACKED_DATA segment recovery is not supported yet"
-    );
     for anchor in anchors {
         anchor.validate()?;
         ensure!(
@@ -519,6 +518,7 @@ fn select_active_candidate_inner<R: Read + Seek>(
     checkpoints.push(PrefixCheckpoint {
         data_start: HEADER_LEN_U64,
         data_end: HEADER_LEN_U64,
+        packed_record_index: None,
         last_commit_ts: 0,
         recorded_at: None,
         prefix_digest: initial_prefix_digest,
@@ -730,6 +730,7 @@ fn select_active_candidate_inner<R: Read + Seek>(
                 checkpoints.push(PrefixCheckpoint {
                     data_start: frame_offset,
                     data_end: batch_end,
+                    packed_record_index: None,
                     last_commit_ts: batch.commit_ts,
                     recorded_at: Some(batch.recorded_at),
                     prefix_digest,
@@ -738,7 +739,141 @@ fn select_active_candidate_inner<R: Read + Seek>(
                 cursor = batch_end;
             }
             WalV8FrameKind::PackedData => {
-                anyhow::bail!("v8 PACKED_DATA recovery is not supported yet");
+                if !header.supports_packed_data() {
+                    stopped_at = Some((
+                        frame_offset,
+                        "v8 PACKED_DATA frame requires PACKED_DATA header flag".into(),
+                    ));
+                    break;
+                }
+                let page_end = match frame_offset.checked_add(FRAME_LEN_U64) {
+                    Some(end) if end <= max_prefix_end => end,
+                    _ => {
+                        stopped_at = Some((
+                            frame_offset,
+                            "v8 PACKED_DATA page extends beyond verified prefix".into(),
+                        ));
+                        break;
+                    }
+                };
+                let view = match WalV8PackedDataHeader::decode_body(&frame.body) {
+                    Ok(view) => view,
+                    Err(error) => {
+                        stopped_at = Some((frame_offset, format!("{error:#}")));
+                        break;
+                    }
+                };
+                let expected_ticket = u64::try_from(checkpoints.len() - 1)?;
+                if view.header().first_segment_ticket != expected_ticket {
+                    stopped_at = Some((
+                        frame_offset,
+                        "v8 PACKED_DATA ticket order is invalid".into(),
+                    ));
+                    break;
+                }
+                let max_batch_len = WAL_V8_LOGICAL_BATCH_HEADER_LEN
+                    .checked_add(limits.max_batch_data_bytes)
+                    .context("v8 maximum logical batch length overflows")?;
+                let record_count = view.record_count();
+                let mut page_checkpoints = Vec::with_capacity(record_count);
+                let mut prev_checkpoint = *checkpoints.last().expect("initial checkpoint exists");
+                let mut prev_recorded_at = last_recorded_at;
+                let mut page_error: Option<String> = None;
+
+                for idx in 0..record_count {
+                    let record = match view.record(idx) {
+                        Ok(record) => record,
+                        Err(error) => {
+                            page_error = Some(format!("{error:#}"));
+                            break;
+                        }
+                    };
+                    if record.len() > max_batch_len
+                        || record.len() < WAL_V8_LOGICAL_BATCH_HEADER_LEN
+                    {
+                        page_error = Some("v8 PACKED_DATA record exceeds byte limit".into());
+                        break;
+                    }
+                    let ticket = expected_ticket
+                        .checked_add(u64::try_from(idx)?)
+                        .context("v8 PACKED_DATA ticket overflows")?;
+                    let entry_bytes = &record[WAL_V8_LOGICAL_BATCH_HEADER_LEN..];
+                    let logical_header = match WalV8LogicalBatchHeader::decode(
+                        &record[..WAL_V8_LOGICAL_BATCH_HEADER_LEN],
+                        entry_bytes,
+                        ticket,
+                        u64::try_from(record.len())?,
+                        limits,
+                    ) {
+                        Ok(header) => header,
+                        Err(error) => {
+                            page_error = Some(format!("{error:#}"));
+                            break;
+                        }
+                    };
+                    let recorded_at = RecordedAt {
+                        secs: logical_header.recorded_at_secs,
+                        nanos: logical_header.recorded_at_nanos,
+                    };
+                    let batch = match decode_wal_entry_stream(
+                        logical_header.commit_ts,
+                        recorded_at,
+                        logical_header.entry_count,
+                        entry_bytes,
+                        limits,
+                    ) {
+                        Ok(batch) => batch,
+                        Err(error) => {
+                            page_error = Some(format!("{error:#}"));
+                            break;
+                        }
+                    };
+                    if batch.commit_ts <= prev_checkpoint.last_commit_ts
+                        || prev_recorded_at.is_some_and(|previous| batch.recorded_at < previous)
+                    {
+                        page_error =
+                            Some("v8 commit timestamps or recorded times are out of order".into());
+                        break;
+                    }
+                    let mut entry_hasher = WalV8EntryHasher::new(u64::try_from(entry_bytes.len())?);
+                    if let Err(error) = entry_hasher.update(entry_bytes) {
+                        page_error = Some(format!("{error:#}"));
+                        break;
+                    }
+                    let entry_digest = entry_hasher.finish()?;
+                    let logical_header_bytes: &[u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN] =
+                        record[..WAL_V8_LOGICAL_BATCH_HEADER_LEN].try_into()?;
+                    let batch_digest = digest::batch_digest(logical_header_bytes, &entry_digest);
+                    let prefix_digest = digest::advance_prefix(
+                        &prev_checkpoint.prefix_digest,
+                        ticket,
+                        u64::try_from(record.len())?,
+                        &batch_digest,
+                    );
+                    let checkpoint = PrefixCheckpoint {
+                        data_start: frame_offset,
+                        data_end: page_end,
+                        packed_record_index: Some(u16::try_from(idx)?),
+                        last_commit_ts: batch.commit_ts,
+                        recorded_at: Some(batch.recorded_at),
+                        prefix_digest,
+                    };
+                    prev_checkpoint = checkpoint;
+                    prev_recorded_at = Some(batch.recorded_at);
+                    page_checkpoints.push(checkpoint);
+                }
+
+                if let Some(reason) = page_error {
+                    stopped_at = Some((frame_offset, reason));
+                    break;
+                }
+                // Commit all records in the PackedData page atomically.
+                checkpoints
+                    .try_reserve(page_checkpoints.len())
+                    .context("grow v8 prefix checkpoints for packed page")?;
+                checkpoints.extend(page_checkpoints);
+                last_recorded_at = prev_recorded_at;
+                cursor = page_end;
             }
             WalV8FrameKind::Frontier => {
                 let frontier = match WalV8Frontier::decode_body(&frame.body) {
@@ -920,6 +1055,7 @@ fn select_active_candidate_inner<R: Read + Seek>(
             seal_tickets.push(WalV8SealTicket {
                 first_data_offset: checkpoint.data_start,
                 data_end: checkpoint.data_end,
+                packed_record_index: checkpoint.packed_record_index,
                 commit_ts: checkpoint.last_commit_ts,
                 recorded_at: checkpoint
                     .recorded_at
@@ -1006,6 +1142,7 @@ fn decode_selected_batches<R: Read + Seek>(
             reader,
             checkpoint.data_start,
             checkpoint.data_end,
+            checkpoint.packed_record_index,
             u64::try_from(ticket)?,
             physical_header_digest,
             initial_prefix_digest,
@@ -1074,6 +1211,7 @@ pub(crate) fn replay_selected_batches<R: Read + Seek>(
             reader,
             ticket.first_data_offset,
             ticket.data_end,
+            ticket.packed_record_index,
             ticket_number,
             &selection.physical_header_digest,
             &selection.initial_prefix_digest,
@@ -1106,15 +1244,81 @@ pub(crate) fn replay_selected_batches<R: Read + Seek>(
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments)]
 fn decode_batch_at<R: Read + Seek>(
     reader: &mut R,
     frame_offset: u64,
     expected_end: u64,
+    packed_record_index: Option<u16>,
     expected_ticket: u64,
     physical_header_digest: &[u8; 32],
     initial_prefix_digest: &WalV8Digest,
     limits: WalV5Limits,
 ) -> Result<(Vec<u8>, WalBatch)> {
+    if let Some(record_index) = packed_record_index {
+        let actual_end = frame_offset
+            .checked_add(FRAME_LEN_U64)
+            .context("selected v8 PACKED_DATA frame end overflows")?;
+        ensure!(
+            actual_end == expected_end,
+            "selected v8 PACKED_DATA frame range changed after validation"
+        );
+        let bytes = read_frame(reader, frame_offset)?;
+        let frame = decode_frame_structural(
+            &bytes,
+            frame_offset,
+            physical_header_digest,
+            initial_prefix_digest,
+        )?;
+        ensure!(
+            frame.kind == WalV8FrameKind::PackedData,
+            "selected v8 packed ticket is not PACKED_DATA"
+        );
+        let view = WalV8PackedDataHeader::decode_body(&frame.body)?;
+        let expected_first = view
+            .header()
+            .first_segment_ticket
+            .checked_add(u64::from(record_index))
+            .context("selected v8 PACKED_DATA ticket overflows")?;
+        ensure!(
+            expected_first == expected_ticket,
+            "selected v8 PACKED_DATA ticket order changed after validation"
+        );
+        let record = view.record(usize::from(record_index))?;
+        let max_batch_len = WAL_V8_LOGICAL_BATCH_HEADER_LEN
+            .checked_add(limits.max_batch_data_bytes)
+            .context("v8 maximum logical batch length overflows")?;
+        ensure!(
+            record.len() >= WAL_V8_LOGICAL_BATCH_HEADER_LEN && record.len() <= max_batch_len,
+            "selected v8 PACKED_DATA record length is outside configured limits"
+        );
+        let entry_bytes = &record[WAL_V8_LOGICAL_BATCH_HEADER_LEN..];
+        let logical_header = WalV8LogicalBatchHeader::decode(
+            &record[..WAL_V8_LOGICAL_BATCH_HEADER_LEN],
+            entry_bytes,
+            expected_ticket,
+            u64::try_from(record.len())?,
+            limits,
+        )?;
+        let recorded_at = RecordedAt {
+            secs: logical_header.recorded_at_secs,
+            nanos: logical_header.recorded_at_nanos,
+        };
+        let batch = decode_wal_entry_stream(
+            logical_header.commit_ts,
+            recorded_at,
+            logical_header.entry_count,
+            entry_bytes,
+            limits,
+        )?;
+        let mut logical_bytes = Vec::new();
+        logical_bytes
+            .try_reserve_exact(record.len())
+            .context("reserve selected v8 packed logical batch")?;
+        logical_bytes.extend_from_slice(record);
+        return Ok((logical_bytes, batch));
+    }
+
     let first_bytes = read_frame(reader, frame_offset)?;
     let first = decode_frame_structural(
         &first_bytes,
@@ -3174,152 +3378,495 @@ mod tests {
         Ok(())
     }
 
+    fn encode_logical_record(
+        ticket: u64,
+        commit_ts: u64,
+    ) -> Result<(Vec<u8>, WalBatch, WalV8Digest)> {
+        let batch = WalBatch {
+            commit_ts,
+            recorded_at: RecordedAt {
+                secs: 1_700_000_000 + i64::try_from(commit_ts)?,
+                nanos: 123_456,
+            },
+            entries: vec![WalEntry::Put {
+                key: format!("k-{commit_ts}").into_bytes(),
+                value: format!("v-{commit_ts}-{}", "x".repeat(64)).into_bytes(),
+            }],
+        };
+        let encoded_v5 = encode_v5_batch(&batch, LIVE_WAL_V5_LIMITS)?;
+        let data_len = usize::try_from(u32::from_be_bytes(
+            encoded_v5[24..28]
+                .try_into()
+                .expect("v5 data length is four bytes"),
+        ))?;
+        let entries = &encoded_v5
+            [crate::pitr::WAL_V5_BATCH_HEADER_LEN..crate::pitr::WAL_V5_BATCH_HEADER_LEN + data_len];
+        let logical_header = WalV8LogicalBatchHeader {
+            segment_ticket: ticket,
+            commit_ts,
+            recorded_at_secs: batch.recorded_at.secs,
+            recorded_at_nanos: batch.recorded_at.nanos,
+            entry_count: u32::try_from(batch.entries.len())?,
+        }
+        .encode(entries, LIVE_WAL_V5_LIMITS)?;
+        let mut logical_bytes = Vec::with_capacity(logical_header.len() + entries.len());
+        logical_bytes.extend_from_slice(&logical_header);
+        logical_bytes.extend_from_slice(entries);
+        let entry_digest = {
+            let mut hasher = WalV8EntryHasher::new(u64::try_from(entries.len())?);
+            hasher.update(entries)?;
+            hasher.finish()?
+        };
+        let batch_digest = digest::batch_digest(&logical_header, &entry_digest);
+        Ok((logical_bytes, batch, batch_digest))
+    }
+
+    fn append_packed_records(
+        image: &mut Vec<u8>,
+        header: WalV8Header,
+        frame_offset: u64,
+        first_ticket: u64,
+        records: &[Vec<u8>],
+    ) -> Result<u64> {
+        let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        let frame = crate::wal::v8::codec::encode_packed_data_frame(
+            header.physical_digest()?,
+            header.initial_prefix_digest()?,
+            frame_offset,
+            first_ticket,
+            &refs,
+        )?;
+        install_frame(image, frame_offset, &frame)?;
+        Ok(frame_offset + FRAME_LEN_U64)
+    }
+
+    fn append_data_record_with_header(
+        image: &mut Vec<u8>,
+        header: WalV8Header,
+        frame_offset: u64,
+        ticket: u64,
+        logical_bytes: &[u8],
+    ) -> Result<u64> {
+        let fragment = WalV8DataFragmentHeader {
+            segment_ticket: ticket,
+            fragment_index: 0,
+            fragment_count: 1,
+            batch_bytes: u64::try_from(logical_bytes.len())?,
+        };
+        let body = fragment.encode_body(logical_bytes)?;
+        let frame = encode_data_frame(
+            header.physical_digest()?,
+            header.initial_prefix_digest()?,
+            frame_offset,
+            &body,
+        )?;
+        install_frame(image, frame_offset, &frame)?;
+        Ok(frame_offset + FRAME_LEN_U64)
+    }
+
+    fn append_frontier_with_header(
+        image: &mut Vec<u8>,
+        header: WalV8Header,
+        append: FrontierAppend,
+    ) -> Result<(WalV8Frontier, [u8; 32])> {
+        let frontier = WalV8Frontier {
+            generation: append.previous.generation + 1,
+            ticket_end: append.ticket_end,
+            durable_end: append.durable_end,
+            last_commit_ts: append.last_commit_ts,
+            prefix_digest: append.prefix_digest,
+            previous_frontier_offset: append.previous_offset,
+            previous_frontier_digest: append.previous_digest,
+        };
+        let frame = crate::wal::v8::codec::encode_frontier_successor(
+            frontier,
+            append.previous,
+            append.previous_offset,
+            &append.previous_digest,
+            append.frame_offset,
+            header.physical_digest()?,
+            header.initial_prefix_digest()?,
+        )?;
+        install_frame(image, append.frame_offset, &frame)?;
+        Ok((frontier, frame_record_digest(&frame)?))
+    }
+
+    fn init_v8_image(header: WalV8Header) -> Result<(Vec<u8>, WalV8Frontier, [u8; 32], u64)> {
+        let phys = header.physical_digest()?;
+        let p0 = header.initial_prefix_digest()?;
+        let f0_bytes = encode_generation_zero_frontier(phys, p0)?;
+        let f0 = WalV8Frontier::decode_body(
+            &decode_frame_structural(&f0_bytes, HEADER_LEN_U64, &phys, &p0)?.body,
+        )?;
+        let f0_digest = frame_record_digest(&f0_bytes)?;
+        let mut image = Vec::new();
+        image.extend_from_slice(&header.encode()?);
+        image.extend_from_slice(&f0_bytes);
+        Ok((image, f0, f0_digest, HEADER_LEN_U64 + FRAME_LEN_U64))
+    }
+
     #[test]
-    fn packed_data_recovery_fails_closed_without_mutating_wal_and_checks_anchor_flags() -> Result<()>
-    {
+    fn plain_data_wal_rejects_mismatched_anchor_header_flags() -> Result<()> {
         use std::os::unix::fs::MetadataExt;
 
-        let dir = tempfile::tempdir()?;
-        let r0 = vec![0xA1_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1];
-        let r1 = vec![0xB2_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1];
-
-        // (a) Header carries WAL_V8_HEADER_FLAG_PACKED_DATA.
-        let packed_header = WalV8Header {
-            flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
-            ..test_header()
-        };
-        let packed_phys = packed_header.physical_digest()?;
-        let packed_p0 = packed_header.initial_prefix_digest()?;
-        let packed_f0 = encode_generation_zero_frontier(packed_phys, packed_p0)?;
-        let packed_frame = crate::wal::v8::codec::encode_packed_data_frame(
-            packed_phys,
-            packed_p0,
-            HEADER_LEN_U64 + FRAME_LEN_U64,
+        let header = test_header();
+        let (mut img, f0, f0_digest, off) = init_v8_image(header)?;
+        let (r0, _, d0) = encode_logical_record(0, 1)?;
+        let p1 = digest::advance_prefix(
+            &header.initial_prefix_digest()?,
             0,
-            &[&r0, &r1],
+            u64::try_from(r0.len())?,
+            &d0,
+        );
+        let data_end = append_data_record_with_header(&mut img, header, off, 0, &r0)?;
+        let _ = append_frontier_with_header(
+            &mut img,
+            header,
+            FrontierAppend {
+                previous: f0,
+                previous_offset: HEADER_LEN_U64,
+                previous_digest: f0_digest,
+                frame_offset: data_end,
+                ticket_end: 1,
+                durable_end: data_end,
+                last_commit_ts: 1,
+                prefix_digest: p1,
+            },
         )?;
-        let mut flagged_img = Vec::new();
-        flagged_img.extend_from_slice(&packed_header.encode()?);
-        flagged_img.extend_from_slice(&packed_f0);
-        flagged_img.extend_from_slice(&packed_frame);
 
-        let flagged_path = dir.path().join("packed-flagged.wal");
-        std::fs::write(&flagged_path, &flagged_img)?;
-        let flagged_ino = std::fs::metadata(&flagged_path)?.ino();
-        let flagged_anchor = ActiveBoundary {
-            timeline_id: packed_header.timeline_id.0,
-            archive_epoch_id: packed_header.archive_epoch_id.0,
-            segment_id: packed_header.segment_id.0,
-            incarnation: packed_header.incarnation,
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("plain-flags-mismatch.wal");
+        std::fs::write(&path, &img)?;
+        let ino = std::fs::metadata(&path)?.ino();
+
+        let bad_anchor = ActiveBoundary {
+            timeline_id: header.timeline_id.0,
+            archive_epoch_id: header.archive_epoch_id.0,
+            segment_id: header.segment_id.0,
+            incarnation: header.incarnation,
             wal_format: crate::pitr::manifest::PitrWalFormat::V8,
-            wal_header_flags: packed_header.flags,
+            wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
             ticket_end: 0,
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
-            prefix_digest: packed_p0,
+            prefix_digest: header.initial_prefix_digest()?,
         };
         assert!(
             crate::wal::v8::install::recover_and_install_active(
-                &flagged_path,
-                &[flagged_anchor],
-                packed_header.predecessor,
+                &path,
+                &[bad_anchor],
+                header.predecessor,
                 LIVE_WAL_V5_LIMITS,
                 crate::wal::MAX_WAL_FILE_SIZE,
             )
             .is_err()
         );
-        assert_eq!(std::fs::metadata(&flagged_path)?.ino(), flagged_ino);
-        assert_eq!(std::fs::read(&flagged_path)?, flagged_img);
+        assert_eq!(std::fs::metadata(&path)?.ino(), ino);
+        assert_eq!(std::fs::read(&path)?, img);
+        Ok(())
+    }
 
-        // (b) Header has flags = 0, but a PackedData frame appears between F0 and F1.
-        let unflagged_header = test_header();
-        let unflagged_phys = unflagged_header.physical_digest()?;
-        let unflagged_p0 = unflagged_header.initial_prefix_digest()?;
-        let unflagged_f0_bytes = encode_generation_zero_frontier(unflagged_phys, unflagged_p0)?;
-        let unflagged_f0 = WalV8Frontier::decode_body(
-            &decode_frame_structural(
-                &unflagged_f0_bytes,
-                HEADER_LEN_U64,
-                &unflagged_phys,
-                &unflagged_p0,
-            )?
-            .body,
+    #[test]
+    fn unflagged_segment_rejects_packed_data_frame() -> Result<()> {
+        let header = test_header();
+        let p0 = header.initial_prefix_digest()?;
+        let (mut img, f0, f0_digest, off) = init_v8_image(header)?;
+        let (r0, _, d0) = encode_logical_record(0, 1)?;
+        let (r1, _, d1) = encode_logical_record(1, 2)?;
+        let p1 = digest::advance_prefix(&p0, 0, u64::try_from(r0.len())?, &d0);
+        let p2 = digest::advance_prefix(&p1, 1, u64::try_from(r1.len())?, &d1);
+        let packed_end = append_packed_records(&mut img, header, off, 0, &[r0, r1])?;
+        let _ = append_frontier_with_header(
+            &mut img,
+            header,
+            FrontierAppend {
+                previous: f0,
+                previous_offset: HEADER_LEN_U64,
+                previous_digest: f0_digest,
+                frame_offset: packed_end,
+                ticket_end: 2,
+                durable_end: packed_end,
+                last_commit_ts: 2,
+                prefix_digest: p2,
+            },
         )?;
-        let unflagged_f0_digest = frame_record_digest(&unflagged_f0_bytes)?;
-        let unflagged_packed = crate::wal::v8::codec::encode_packed_data_frame(
-            unflagged_phys,
-            unflagged_p0,
-            HEADER_LEN_U64 + FRAME_LEN_U64,
-            0,
-            &[&r0, &r1],
-        )?;
-        let unflagged_f1 = WalV8Frontier {
-            generation: 1,
-            ticket_end: 2,
-            durable_end: HEADER_LEN_U64 + 2 * FRAME_LEN_U64,
-            last_commit_ts: 2,
-            prefix_digest: [0x22; 32],
-            previous_frontier_offset: HEADER_LEN_U64,
-            previous_frontier_digest: unflagged_f0_digest,
-        };
-        let unflagged_f1_bytes = crate::wal::v8::codec::encode_frontier_successor(
-            unflagged_f1,
-            unflagged_f0,
-            HEADER_LEN_U64,
-            &unflagged_f0_digest,
-            HEADER_LEN_U64 + 2 * FRAME_LEN_U64,
-            unflagged_phys,
-            unflagged_p0,
-        )?;
-        let mut unflagged_img = Vec::new();
-        unflagged_img.extend_from_slice(&unflagged_header.encode()?);
-        unflagged_img.extend_from_slice(&unflagged_f0_bytes);
-        unflagged_img.extend_from_slice(&unflagged_packed);
-        unflagged_img.extend_from_slice(&unflagged_f1_bytes);
 
-        let unflagged_path = dir.path().join("packed-unflagged.wal");
-        std::fs::write(&unflagged_path, &unflagged_img)?;
-        let unflagged_ino = std::fs::metadata(&unflagged_path)?.ino();
-        let unflagged_anchor = ActiveBoundary {
-            timeline_id: unflagged_header.timeline_id.0,
-            archive_epoch_id: unflagged_header.archive_epoch_id.0,
-            segment_id: unflagged_header.segment_id.0,
-            incarnation: unflagged_header.incarnation,
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("unflagged-packed.wal");
+        std::fs::write(&path, &img)?;
+        let anchor = ActiveBoundary {
+            timeline_id: header.timeline_id.0,
+            archive_epoch_id: header.archive_epoch_id.0,
+            segment_id: header.segment_id.0,
+            incarnation: header.incarnation,
             wal_format: crate::pitr::manifest::PitrWalFormat::V8,
             wal_header_flags: 0,
             ticket_end: 0,
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
-            prefix_digest: unflagged_p0,
+            prefix_digest: p0,
+        };
+        // Active recovery rejects the invalid F1 and falls back to F0.
+        let rec = crate::wal::v8::install::recover_and_install_active(
+            &path,
+            &[anchor],
+            header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            crate::wal::MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(rec.frontier.generation, 0);
+        assert_eq!(rec.frontier.ticket_end, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_data_and_packed_data_recovers_and_replays_all_batches() -> Result<()> {
+        let header = WalV8Header {
+            flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
+            ..test_header()
+        };
+        let p0 = header.initial_prefix_digest()?;
+        let (mut img, f0, f0_digest, off) = init_v8_image(header)?;
+
+        let (r0, b0, d0) = encode_logical_record(0, 10)?;
+        let (r1, b1, d1) = encode_logical_record(1, 20)?;
+        let (r2, b2, d2) = encode_logical_record(2, 30)?;
+        let (r3, b3, d3) = encode_logical_record(3, 40)?;
+        let (r4, b4, d4) = encode_logical_record(4, 50)?;
+        let (r5, b5, d5) = encode_logical_record(5, 60)?;
+
+        let mut p = p0;
+        p = digest::advance_prefix(&p, 0, u64::try_from(r0.len())?, &d0);
+        p = digest::advance_prefix(&p, 1, u64::try_from(r1.len())?, &d1);
+        p = digest::advance_prefix(&p, 2, u64::try_from(r2.len())?, &d2);
+        p = digest::advance_prefix(&p, 3, u64::try_from(r3.len())?, &d3);
+        let p_after_f1 = p;
+        p = digest::advance_prefix(&p, 4, u64::try_from(r4.len())?, &d4);
+        p = digest::advance_prefix(&p, 5, u64::try_from(r5.len())?, &d5);
+        let p_after_f2 = p;
+
+        let off = append_data_record_with_header(&mut img, header, off, 0, &r0)?;
+        let off = append_packed_records(&mut img, header, off, 1, &[r1, r2, r3])?;
+        let (f1, f1_digest) = append_frontier_with_header(
+            &mut img,
+            header,
+            FrontierAppend {
+                previous: f0,
+                previous_offset: HEADER_LEN_U64,
+                previous_digest: f0_digest,
+                frame_offset: off,
+                ticket_end: 4,
+                durable_end: off,
+                last_commit_ts: 40,
+                prefix_digest: p_after_f1,
+            },
+        )?;
+        let f1_off = off;
+        let off = append_packed_records(&mut img, header, f1_off + FRAME_LEN_U64, 4, &[r4, r5])?;
+        let _ = append_frontier_with_header(
+            &mut img,
+            header,
+            FrontierAppend {
+                previous: f1,
+                previous_offset: f1_off,
+                previous_digest: f1_digest,
+                frame_offset: off,
+                ticket_end: 6,
+                durable_end: off,
+                last_commit_ts: 60,
+                prefix_digest: p_after_f2,
+            },
+        )?;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mixed-packed.wal");
+        std::fs::write(&path, &img)?;
+        let anchor = ActiveBoundary {
+            timeline_id: header.timeline_id.0,
+            archive_epoch_id: header.archive_epoch_id.0,
+            segment_id: header.segment_id.0,
+            incarnation: header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: header.flags,
+            ticket_end: 0,
+            durable_end: HEADER_LEN_U64,
+            last_commit_ts: 0,
+            prefix_digest: p0,
+        };
+        let rec = crate::wal::v8::install::recover_and_install_active(
+            &path,
+            &[anchor],
+            header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            crate::wal::MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(rec.frontier.generation, 2);
+        assert_eq!(rec.frontier.ticket_end, 6);
+        assert_eq!(rec.frontier.last_commit_ts, 60);
+        assert_eq!(
+            rec.active_boundary.wal_header_flags,
+            crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA
+        );
+        assert_eq!(
+            installed_batches(&path, &rec)?,
+            vec![b0, b1, b2, b3, b4, b5]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn packed_data_page_atomicity_rejects_corrupt_record_and_interior_boundaries() -> Result<()> {
+        let header = WalV8Header {
+            flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
+            ..test_header()
+        };
+        let p0 = header.initial_prefix_digest()?;
+        let (r0, b0, d0) = encode_logical_record(0, 10)?;
+        let (r1, _, d1) = encode_logical_record(1, 20)?;
+        let (r2, _, d2) = encode_logical_record(2, 30)?;
+        let (mut bad_r3, _, d3) = encode_logical_record(3, 40)?;
+        let p1 = digest::advance_prefix(&p0, 0, u64::try_from(r0.len())?, &d0);
+        let p2 = digest::advance_prefix(&p1, 1, u64::try_from(r1.len())?, &d1);
+        let p3 = digest::advance_prefix(&p2, 2, u64::try_from(r2.len())?, &d2);
+        let p4 = digest::advance_prefix(&p3, 3, u64::try_from(bad_r3.len())?, &d3);
+
+        // (a) Corrupt 3rd record entry CRC inside a 3-ticket PackedData page after F1.
+        // Active recovery must reject the entire page and fall back to F1 (only b0).
+        let (mut corrupt_img, f0, f0_digest, off) = init_v8_image(header)?;
+        let off = append_data_record_with_header(&mut corrupt_img, header, off, 0, &r0)?;
+        let (f1, f1_digest) = append_frontier_with_header(
+            &mut corrupt_img,
+            header,
+            FrontierAppend {
+                previous: f0,
+                previous_offset: HEADER_LEN_U64,
+                previous_digest: f0_digest,
+                frame_offset: off,
+                ticket_end: 1,
+                durable_end: off,
+                last_commit_ts: 10,
+                prefix_digest: p1,
+            },
+        )?;
+        let f1_off = off;
+        let last_idx = bad_r3.len() - 1;
+        bad_r3[last_idx] ^= 0xFF;
+        let off = append_packed_records(
+            &mut corrupt_img,
+            header,
+            f1_off + FRAME_LEN_U64,
+            1,
+            &[r1.clone(), r2.clone(), bad_r3],
+        )?;
+        let _ = append_frontier_with_header(
+            &mut corrupt_img,
+            header,
+            FrontierAppend {
+                previous: f1,
+                previous_offset: f1_off,
+                previous_digest: f1_digest,
+                frame_offset: off,
+                ticket_end: 4,
+                durable_end: off,
+                last_commit_ts: 40,
+                prefix_digest: p4,
+            },
+        )?;
+
+        let dir = tempfile::tempdir()?;
+        let corrupt_path = dir.path().join("packed-corrupt-record.wal");
+        std::fs::write(&corrupt_path, &corrupt_img)?;
+        let anchor_f0 = ActiveBoundary {
+            timeline_id: header.timeline_id.0,
+            archive_epoch_id: header.archive_epoch_id.0,
+            segment_id: header.segment_id.0,
+            incarnation: header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: header.flags,
+            ticket_end: 0,
+            durable_end: HEADER_LEN_U64,
+            last_commit_ts: 0,
+            prefix_digest: p0,
+        };
+        let rec = crate::wal::v8::install::recover_and_install_active(
+            &corrupt_path,
+            &[anchor_f0],
+            header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            crate::wal::MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(rec.frontier.generation, 1);
+        assert_eq!(rec.frontier.ticket_end, 1);
+        assert_eq!(installed_batches(&corrupt_path, &rec)?, vec![b0]);
+
+        // (b) Interior FRONTIER and Hard Anchor (ticket_end = 1 inside 2-ticket page [0, 1]).
+        let (mut interior_img, f0, f0_digest, off) = init_v8_image(header)?;
+        let packed_end =
+            append_packed_records(&mut interior_img, header, off, 0, &[r0.clone(), r1.clone()])?;
+        let p_t1 = digest::advance_prefix(&p0, 0, u64::try_from(r0.len())?, &d0);
+        let p_t2 = digest::advance_prefix(&p_t1, 1, u64::try_from(r1.len())?, &d1);
+        let _ = append_frontier_with_header(
+            &mut interior_img,
+            header,
+            FrontierAppend {
+                previous: f0,
+                previous_offset: HEADER_LEN_U64,
+                previous_digest: f0_digest,
+                frame_offset: packed_end,
+                ticket_end: 1, // splits page [0, 1]!
+                durable_end: packed_end,
+                last_commit_ts: 10,
+                prefix_digest: p_t1,
+            },
+        )?;
+        let interior_path = dir.path().join("packed-interior-frontier.wal");
+        std::fs::write(&interior_path, &interior_img)?;
+        let rec_interior = crate::wal::v8::install::recover_and_install_active(
+            &interior_path,
+            &[anchor_f0],
+            header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            crate::wal::MAX_WAL_FILE_SIZE,
+        )?;
+        assert_eq!(rec_interior.frontier.generation, 0);
+        assert_eq!(rec_interior.frontier.ticket_end, 0);
+
+        // Hard Anchor splitting a valid 2-ticket PackedData page must error.
+        let (mut anchor_img, f0, f0_digest, off) = init_v8_image(header)?;
+        let packed_end = append_packed_records(&mut anchor_img, header, off, 0, &[r0, r1])?;
+        let _ = append_frontier_with_header(
+            &mut anchor_img,
+            header,
+            FrontierAppend {
+                previous: f0,
+                previous_offset: HEADER_LEN_U64,
+                previous_digest: f0_digest,
+                frame_offset: packed_end,
+                ticket_end: 2,
+                durable_end: packed_end,
+                last_commit_ts: 20,
+                prefix_digest: p_t2,
+            },
+        )?;
+        let anchor_path = dir.path().join("packed-interior-anchor.wal");
+        std::fs::write(&anchor_path, &anchor_img)?;
+        let interior_anchor = ActiveBoundary {
+            ticket_end: 1,
+            durable_end: packed_end,
+            last_commit_ts: 10,
+            prefix_digest: p_t1,
+            ..anchor_f0
         };
         assert!(
             crate::wal::v8::install::recover_and_install_active(
-                &unflagged_path,
-                &[unflagged_anchor],
-                unflagged_header.predecessor,
+                &anchor_path,
+                &[interior_anchor],
+                header.predecessor,
                 LIVE_WAL_V5_LIMITS,
                 crate::wal::MAX_WAL_FILE_SIZE,
             )
             .is_err()
         );
-        assert_eq!(std::fs::metadata(&unflagged_path)?.ino(), unflagged_ino);
-        assert_eq!(std::fs::read(&unflagged_path)?, unflagged_img);
-
-        // (c) Anchor with mismatched wal_header_flags must be rejected.
-        let mut bad_anchor = unflagged_anchor;
-        bad_anchor.wal_header_flags = crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
-        assert!(
-            crate::wal::v8::install::recover_and_install_active(
-                &unflagged_path,
-                &[bad_anchor],
-                unflagged_header.predecessor,
-                LIVE_WAL_V5_LIMITS,
-                crate::wal::MAX_WAL_FILE_SIZE,
-            )
-            .is_err()
-        );
-        assert_eq!(std::fs::metadata(&unflagged_path)?.ino(), unflagged_ino);
-        assert_eq!(std::fs::read(&unflagged_path)?, unflagged_img);
 
         Ok(())
     }
