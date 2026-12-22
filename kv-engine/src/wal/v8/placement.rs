@@ -37,6 +37,7 @@ pub(crate) struct PlacedDataTicket<B> {
 pub(crate) struct DeferredPlacementDrainOutcome {
     pub(crate) placed_count: usize,
     pub(crate) busy: bool,
+    pub(crate) budget_exhausted: bool,
 }
 
 /// Bounded, ticket-indexed reorder queue sized dynamically from `max_inflight_tickets`.
@@ -123,16 +124,18 @@ impl<B> WalV8DeferredPlacementQueue<B> {
         Ok(())
     }
 
-    /// Drain contiguous tickets starting at `next_place_ticket`, allocating
-    /// physical offsets non-blockingly from `coordinator`.
+    /// Drain up to `max_tickets` contiguous tickets starting at `next_place_ticket`,
+    /// allocating physical offsets non-blockingly from `coordinator`.
     ///
-    /// If the allocator lock is contended, the current head remains buffered
-    /// and `busy: true` is returned without blocking the Worker thread.
-    /// If `register` fails, the head remains buffered and the error is returned.
+    /// Pre-commit errors (`busy` or `register` failure) leave the head buffered
+    /// and do not poison the coordinator so callers may retry. Once physical
+    /// placement commits, any post-commit error (frame stamping or `on_placed`)
+    /// poisons the coordinator so waiters cannot stall permanently.
     pub(crate) fn drain_contiguous_nonblocking<F, G>(
         &mut self,
         coordinator: &WalV8ParallelCoordinator,
         initial_prefix_digest: &WalV8Digest,
+        max_tickets: usize,
         mut register: F,
         mut on_placed: G,
     ) -> Result<DeferredPlacementDrainOutcome>
@@ -150,6 +153,13 @@ impl<B> WalV8DeferredPlacementQueue<B> {
         } {
             if slot_ticket != self.next_place_ticket {
                 break;
+            }
+            if placed_count >= max_tickets {
+                return Ok(DeferredPlacementDrainOutcome {
+                    placed_count,
+                    busy: false,
+                    budget_exhausted: true,
+                });
             }
             let slot_index = usize::try_from(self.next_place_ticket % capacity)?;
             let frame_count = self.slots[slot_index]
@@ -171,6 +181,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                 return Ok(DeferredPlacementDrainOutcome {
                     placed_count,
                     busy: true,
+                    budget_exhausted: false,
                 });
             };
 
@@ -183,36 +194,43 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                 .context("deferred placement cursor overflows")?;
             self.buffered -= 1;
 
-            for (frame_idx, &payload_crc) in item.payload_crcs.iter().enumerate() {
-                let start = frame_idx * WAL_V8_FRAME_LEN;
-                let end = start + WAL_V8_FRAME_LEN;
-                let frame_offset = first_data_offset
-                    .checked_add(
-                        u64::try_from(frame_idx)?
-                            .checked_mul(FRAME_LEN_U64)
-                            .context("deferred placement frame offset overflows")?,
-                    )
-                    .context("deferred placement frame offset overflows")?;
-                codec::stamp_deferred_data_frame_offset(
-                    frame_offset,
-                    payload_crc,
-                    initial_prefix_digest,
-                    &mut item.frames[start..end],
-                )?;
-            }
+            let post_commit_result = (|| -> Result<()> {
+                for (frame_idx, &payload_crc) in item.payload_crcs.iter().enumerate() {
+                    let start = frame_idx * WAL_V8_FRAME_LEN;
+                    let end = start + WAL_V8_FRAME_LEN;
+                    let frame_offset = first_data_offset
+                        .checked_add(
+                            u64::try_from(frame_idx)?
+                                .checked_mul(FRAME_LEN_U64)
+                                .context("deferred placement frame offset overflows")?,
+                        )
+                        .context("deferred placement frame offset overflows")?;
+                    codec::stamp_deferred_data_frame_offset(
+                        frame_offset,
+                        payload_crc,
+                        initial_prefix_digest,
+                        &mut item.frames[start..end],
+                    )?;
+                }
 
-            on_placed(PlacedDataTicket {
-                ticket: item.ticket,
-                first_data_offset,
-                data_end,
-                frames: item.frames,
-            })?;
+                on_placed(PlacedDataTicket {
+                    ticket: item.ticket,
+                    first_data_offset,
+                    data_end,
+                    frames: item.frames,
+                })
+            })();
+            if let Err(error) = post_commit_result {
+                coordinator.poison();
+                return Err(error);
+            }
             placed_count += 1;
         }
 
         Ok(DeferredPlacementDrainOutcome {
             placed_count,
             busy: false,
+            budget_exhausted: false,
         })
     }
 }
@@ -264,6 +282,15 @@ mod tests {
     }
 
     fn deferred_plan(commit_ts: u64, fragment_count: u32) -> WalV8AdmissionPlan {
+        use crate::wal::v8::codec::{
+            WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY, WAL_V8_LOGICAL_BATCH_HEADER_LEN,
+        };
+        let count = usize::try_from(fragment_count).unwrap();
+        let logical_batch_bytes = if count == 1 {
+            WAL_V8_LOGICAL_BATCH_HEADER_LEN + 8
+        } else {
+            (count - 1) * WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY + 16
+        };
         WalV8AdmissionPlan {
             commit_ts,
             recorded_at: RecordedAt {
@@ -275,11 +302,11 @@ mod tests {
             } else {
                 WalV8WriteClass::Batch
             },
-            logical_batch_bytes: 64,
+            logical_batch_bytes,
             #[cfg(feature = "bench")]
             operation_count: 1,
             fragment_count,
-            frame_buffer_bytes: usize::try_from(fragment_count).unwrap() * WAL_V8_FRAME_LEN,
+            frame_buffer_bytes: count * WAL_V8_FRAME_LEN,
             holds_preparation_bytes: false,
         }
     }
@@ -358,6 +385,7 @@ mod tests {
         let out = queue.drain_contiguous_nonblocking(
             &coord,
             &p0,
+            usize::MAX,
             |_, _, _| Ok(()),
             |item| {
                 placed.push(item);
@@ -368,17 +396,19 @@ mod tests {
             out,
             DeferredPlacementDrainOutcome {
                 placed_count: 0,
-                busy: false
+                busy: false,
+                budget_exhausted: false,
             }
         );
         assert_eq!(queue.buffered_len(), 1);
         assert_eq!(coord.placed_ticket_end(), 0);
 
-        // Enqueue ticket 0: places ticket 0 (1 frame) then ticket 1 (2 frames) in order.
+        // Enqueue ticket 0: drain budget of 1 places ticket 0 and reports budget_exhausted.
         queue.enqueue(encode_deferred_ticket(phys, 0, 1)?)?;
         let out = queue.drain_contiguous_nonblocking(
             &coord,
             &p0,
+            1,
             |_, _, _| Ok(()),
             |item| {
                 placed.push(item);
@@ -388,8 +418,30 @@ mod tests {
         assert_eq!(
             out,
             DeferredPlacementDrainOutcome {
-                placed_count: 2,
-                busy: false
+                placed_count: 1,
+                busy: false,
+                budget_exhausted: true,
+            }
+        );
+        assert_eq!(queue.buffered_len(), 1);
+
+        // Next drain completes ticket 1.
+        let out = queue.drain_contiguous_nonblocking(
+            &coord,
+            &p0,
+            usize::MAX,
+            |_, _, _| Ok(()),
+            |item| {
+                placed.push(item);
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            out,
+            DeferredPlacementDrainOutcome {
+                placed_count: 1,
+                busy: false,
+                budget_exhausted: false,
             }
         );
         assert!(queue.is_empty());
@@ -427,6 +479,7 @@ mod tests {
         let out = queue.drain_contiguous_nonblocking(
             &coord,
             &p0,
+            usize::MAX,
             |_, _, _| Ok(()),
             |item| {
                 placed.push(item);
@@ -469,6 +522,7 @@ mod tests {
         let busy = queue.drain_contiguous_nonblocking(
             &coord,
             &a0.initial_prefix_digest,
+            usize::MAX,
             |_, _, _| panic!("register must not run when allocator is busy"),
             |_| panic!("on_placed must not run when allocator is busy"),
         )?;
@@ -476,23 +530,27 @@ mod tests {
             busy,
             DeferredPlacementDrainOutcome {
                 placed_count: 0,
-                busy: true
+                busy: true,
+                budget_exhausted: false,
             }
         );
         assert_eq!(queue.buffered_len(), 1);
         drop(guard);
 
-        // Failing extent registration leaves queue, cursors, and unplaced bytes unchanged.
+        // Failing extent registration leaves queue, cursors, and unplaced bytes unchanged,
+        // and does NOT poison the coordinator (pre-commit error is retryable).
         let err = queue
             .drain_contiguous_nonblocking(
                 &coord,
                 &a0.initial_prefix_digest,
+                usize::MAX,
                 |_, _, _| anyhow::bail!("simulated extent failure"),
                 |_| panic!("on_placed must not run after register error"),
             )
             .unwrap_err()
             .to_string();
         assert!(err.contains("simulated extent failure"), "{err}");
+        assert!(!coord.is_poisoned());
         assert_eq!(queue.buffered_len(), 1);
         assert_eq!(coord.placed_ticket_end(), 0);
         assert_eq!(coord.unplaced_data_bytes(), FRAME_LEN_U64);
@@ -502,6 +560,7 @@ mod tests {
         let ok = queue.drain_contiguous_nonblocking(
             &coord,
             &a0.initial_prefix_digest,
+            usize::MAX,
             |ticket, start, end| {
                 assert_eq!(
                     (ticket, start, end),
@@ -518,13 +577,113 @@ mod tests {
             ok,
             DeferredPlacementDrainOutcome {
                 placed_count: 1,
-                busy: false
+                busy: false,
+                budget_exhausted: false,
             }
         );
         assert!(queue.is_empty());
         assert_eq!(placed.len(), 1);
         assert_eq!(coord.placed_ticket_end(), 1);
         assert_eq!(coord.unplaced_data_bytes(), 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_admission_enforces_credit_ownership_validate_plan_and_single_ticket_placement()
+    -> Result<()> {
+        let coord = test_coordinator(4)?;
+        let other = test_coordinator(4)?;
+
+        // P1-1: Foreign-coordinator credit must be rejected before admission.
+        let mut foreign_credit =
+            other.acquire_resource_credit_blocking(WAL_V8_FRAME_LEN as u64 + 64)?;
+        let err = coord
+            .admit_deferred_with_credit(deferred_plan(10, 1), Some(&mut foreign_credit))
+            .err()
+            .expect("foreign credit must be rejected")
+            .to_string();
+        assert!(err.contains("another coordinator"), "{err}");
+        assert_eq!(coord.admitted_ticket_end(), 0);
+        drop(foreign_credit);
+
+        // P1-2: Invalid plan (mismatched frame_buffer_bytes) is rejected via shared validate_plan.
+        let mut bad_plan = deferred_plan(10, 1);
+        bad_plan.frame_buffer_bytes = 2 * WAL_V8_FRAME_LEN;
+        assert!(coord.admit_deferred_with_credit(bad_plan, None).is_err());
+        assert_eq!(coord.admitted_ticket_end(), 0);
+
+        // P2-1: Multi-ticket placement is rejected before mutating allocator state.
+        let (_a0, _g0) = coord.admit_deferred_with_credit(deferred_plan(10, 1), None)?;
+        let (_a1, _g1) = coord.admit_deferred_with_credit(deferred_plan(20, 1), None)?;
+        let multi_err = coord
+            .try_place_admitted_tickets(0, 2, 2 * FRAME_LEN_U64, |_, _| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(multi_err.contains("single-ticket"), "{multi_err}");
+        assert_eq!(coord.placed_ticket_end(), 0);
+        assert_eq!(coord.unplaced_data_bytes(), 2 * FRAME_LEN_U64);
+
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_placement_poisons_coordinator_on_post_commit_failures() -> Result<()> {
+        // 1) Post-commit on_placed error poisons coordinator.
+        {
+            let coord = test_coordinator(4)?;
+            let (a0, _g0) = coord.admit_deferred_with_credit(deferred_plan(10, 1), None)?;
+            let mut queue = WalV8DeferredPlacementQueue::new(0, 4);
+            queue.enqueue(encode_deferred_ticket(a0.physical_header_digest, 0, 1)?)?;
+            let err = queue
+                .drain_contiguous_nonblocking(
+                    &coord,
+                    &a0.initial_prefix_digest,
+                    usize::MAX,
+                    |_, _, _| Ok(()),
+                    |_| anyhow::bail!("simulated on_placed failure"),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("simulated on_placed failure"), "{err}");
+            assert!(coord.is_poisoned());
+        }
+
+        // 2) Post-commit frame stamping error poisons coordinator.
+        {
+            let coord = test_coordinator(4)?;
+            let (a0, _g0) = coord.admit_deferred_with_credit(deferred_plan(10, 1), None)?;
+            let mut item = encode_deferred_ticket(a0.physical_header_digest, 0, 1)?;
+            // Corrupt body_len in frame header so stamp_deferred_data_frame_offset fails.
+            item.frames[56..60].copy_from_slice(&0_u32.to_be_bytes());
+            let mut queue = WalV8DeferredPlacementQueue::new(0, 4);
+            queue.enqueue(item)?;
+            assert!(
+                queue
+                    .drain_contiguous_nonblocking(
+                        &coord,
+                        &a0.initial_prefix_digest,
+                        usize::MAX,
+                        |_, _, _| Ok(()),
+                        |_| panic!("on_placed must not run after stamp failure"),
+                    )
+                    .is_err()
+            );
+            assert!(coord.is_poisoned());
+        }
+
+        // 3) Post-commit progress-ring update_placed_offset failure poisons coordinator.
+        {
+            let coord = test_coordinator(4)?;
+            let (_a0, _g0) = coord.admit_deferred_with_credit(deferred_plan(10, 1), None)?;
+            coord.corrupt_progress_ring_offset_for_test(0);
+            let err = coord
+                .try_place_admitted_tickets(0, 1, FRAME_LEN_U64, |_, _| Ok(()))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("already has a physical DATA offset"), "{err}");
+            assert!(coord.is_poisoned());
+        }
 
         Ok(())
     }
