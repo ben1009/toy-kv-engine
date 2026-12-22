@@ -1832,7 +1832,8 @@ fn validate_active_boundary_advance(previous: ActiveBoundary, next: ActiveBounda
             && previous.archive_epoch_id == next.archive_epoch_id
             && previous.segment_id == next.segment_id
             && previous.incarnation == next.incarnation
-            && previous.wal_format == next.wal_format,
+            && previous.wal_format == next.wal_format
+            && previous.wal_header_flags == next.wal_header_flags,
         "Active WAL boundary changes segment identity"
     );
     ensure!(
@@ -4268,5 +4269,14 @@ mod tests {
             ..v8_zero
         };
         assert!(v7_flagged.validate().is_err());
+
+        let v8_advanced_packed = ActiveBoundary {
+            wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
+            ticket_end: 1,
+            durable_end: 3 * 4096,
+            last_commit_ts: 1,
+            ..v8_zero
+        };
+        assert!(validate_active_boundary_advance(v8_zero, v8_advanced_packed).is_err());
     }
 }

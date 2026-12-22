@@ -457,13 +457,18 @@ fn select_active_candidate_inner<R: Read + Seek>(
         header.predecessor == expected_predecessor,
         "v8 WAL predecessor differs from authoritative segment identity"
     );
+    ensure!(
+        !header.supports_packed_data(),
+        "v8 PACKED_DATA segment recovery is not supported yet"
+    );
     for anchor in anchors {
         anchor.validate()?;
         ensure!(
             anchor.timeline_id == header.timeline_id.0
                 && anchor.archive_epoch_id == header.archive_epoch_id.0
                 && anchor.segment_id == header.segment_id.0
-                && anchor.incarnation == header.incarnation,
+                && anchor.incarnation == header.incarnation
+                && anchor.wal_header_flags == header.flags,
             "v8 Active durable anchor identifies a different segment"
         );
         ensure!(
@@ -733,11 +738,7 @@ fn select_active_candidate_inner<R: Read + Seek>(
                 cursor = batch_end;
             }
             WalV8FrameKind::PackedData => {
-                stopped_at = Some((
-                    frame_offset,
-                    "v8 PACKED_DATA recovery is not enabled yet".into(),
-                ));
-                break;
+                anyhow::bail!("v8 PACKED_DATA recovery is not supported yet");
             }
             WalV8FrameKind::Frontier => {
                 let frontier = match WalV8Frontier::decode_body(&frame.body) {
@@ -3170,6 +3171,156 @@ mod tests {
         assert_eq!(rec.frontier.generation, 0);
         assert_eq!(rec.frontier.ticket_end, 0);
         assert!(installed_batches(&wal_path, &rec)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn packed_data_recovery_fails_closed_without_mutating_wal_and_checks_anchor_flags() -> Result<()>
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir()?;
+        let r0 = vec![0xA1_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1];
+        let r1 = vec![0xB2_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1];
+
+        // (a) Header carries WAL_V8_HEADER_FLAG_PACKED_DATA.
+        let packed_header = WalV8Header {
+            flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
+            ..test_header()
+        };
+        let packed_phys = packed_header.physical_digest()?;
+        let packed_p0 = packed_header.initial_prefix_digest()?;
+        let packed_f0 = encode_generation_zero_frontier(packed_phys, packed_p0)?;
+        let packed_frame = crate::wal::v8::codec::encode_packed_data_frame(
+            packed_phys,
+            packed_p0,
+            HEADER_LEN_U64 + FRAME_LEN_U64,
+            0,
+            &[&r0, &r1],
+        )?;
+        let mut flagged_img = Vec::new();
+        flagged_img.extend_from_slice(&packed_header.encode()?);
+        flagged_img.extend_from_slice(&packed_f0);
+        flagged_img.extend_from_slice(&packed_frame);
+
+        let flagged_path = dir.path().join("packed-flagged.wal");
+        std::fs::write(&flagged_path, &flagged_img)?;
+        let flagged_ino = std::fs::metadata(&flagged_path)?.ino();
+        let flagged_anchor = ActiveBoundary {
+            timeline_id: packed_header.timeline_id.0,
+            archive_epoch_id: packed_header.archive_epoch_id.0,
+            segment_id: packed_header.segment_id.0,
+            incarnation: packed_header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: packed_header.flags,
+            ticket_end: 0,
+            durable_end: HEADER_LEN_U64,
+            last_commit_ts: 0,
+            prefix_digest: packed_p0,
+        };
+        assert!(
+            crate::wal::v8::install::recover_and_install_active(
+                &flagged_path,
+                &[flagged_anchor],
+                packed_header.predecessor,
+                LIVE_WAL_V5_LIMITS,
+                crate::wal::MAX_WAL_FILE_SIZE,
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::metadata(&flagged_path)?.ino(), flagged_ino);
+        assert_eq!(std::fs::read(&flagged_path)?, flagged_img);
+
+        // (b) Header has flags = 0, but a PackedData frame appears between F0 and F1.
+        let unflagged_header = test_header();
+        let unflagged_phys = unflagged_header.physical_digest()?;
+        let unflagged_p0 = unflagged_header.initial_prefix_digest()?;
+        let unflagged_f0_bytes = encode_generation_zero_frontier(unflagged_phys, unflagged_p0)?;
+        let unflagged_f0 = WalV8Frontier::decode_body(
+            &decode_frame_structural(
+                &unflagged_f0_bytes,
+                HEADER_LEN_U64,
+                &unflagged_phys,
+                &unflagged_p0,
+            )?
+            .body,
+        )?;
+        let unflagged_f0_digest = frame_record_digest(&unflagged_f0_bytes)?;
+        let unflagged_packed = crate::wal::v8::codec::encode_packed_data_frame(
+            unflagged_phys,
+            unflagged_p0,
+            HEADER_LEN_U64 + FRAME_LEN_U64,
+            0,
+            &[&r0, &r1],
+        )?;
+        let unflagged_f1 = WalV8Frontier {
+            generation: 1,
+            ticket_end: 2,
+            durable_end: HEADER_LEN_U64 + 2 * FRAME_LEN_U64,
+            last_commit_ts: 2,
+            prefix_digest: [0x22; 32],
+            previous_frontier_offset: HEADER_LEN_U64,
+            previous_frontier_digest: unflagged_f0_digest,
+        };
+        let unflagged_f1_bytes = crate::wal::v8::codec::encode_frontier_successor(
+            unflagged_f1,
+            unflagged_f0,
+            HEADER_LEN_U64,
+            &unflagged_f0_digest,
+            HEADER_LEN_U64 + 2 * FRAME_LEN_U64,
+            unflagged_phys,
+            unflagged_p0,
+        )?;
+        let mut unflagged_img = Vec::new();
+        unflagged_img.extend_from_slice(&unflagged_header.encode()?);
+        unflagged_img.extend_from_slice(&unflagged_f0_bytes);
+        unflagged_img.extend_from_slice(&unflagged_packed);
+        unflagged_img.extend_from_slice(&unflagged_f1_bytes);
+
+        let unflagged_path = dir.path().join("packed-unflagged.wal");
+        std::fs::write(&unflagged_path, &unflagged_img)?;
+        let unflagged_ino = std::fs::metadata(&unflagged_path)?.ino();
+        let unflagged_anchor = ActiveBoundary {
+            timeline_id: unflagged_header.timeline_id.0,
+            archive_epoch_id: unflagged_header.archive_epoch_id.0,
+            segment_id: unflagged_header.segment_id.0,
+            incarnation: unflagged_header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: 0,
+            ticket_end: 0,
+            durable_end: HEADER_LEN_U64,
+            last_commit_ts: 0,
+            prefix_digest: unflagged_p0,
+        };
+        assert!(
+            crate::wal::v8::install::recover_and_install_active(
+                &unflagged_path,
+                &[unflagged_anchor],
+                unflagged_header.predecessor,
+                LIVE_WAL_V5_LIMITS,
+                crate::wal::MAX_WAL_FILE_SIZE,
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::metadata(&unflagged_path)?.ino(), unflagged_ino);
+        assert_eq!(std::fs::read(&unflagged_path)?, unflagged_img);
+
+        // (c) Anchor with mismatched wal_header_flags must be rejected.
+        let mut bad_anchor = unflagged_anchor;
+        bad_anchor.wal_header_flags = crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+        assert!(
+            crate::wal::v8::install::recover_and_install_active(
+                &unflagged_path,
+                &[bad_anchor],
+                unflagged_header.predecessor,
+                LIVE_WAL_V5_LIMITS,
+                crate::wal::MAX_WAL_FILE_SIZE,
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::metadata(&unflagged_path)?.ino(), unflagged_ino);
+        assert_eq!(std::fs::read(&unflagged_path)?, unflagged_img);
+
         Ok(())
     }
 }

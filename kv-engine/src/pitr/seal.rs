@@ -1492,7 +1492,8 @@ impl V8Seal {
             active.timeline_id == self.header.timeline_id.0
                 && active.archive_epoch_id == self.header.archive_epoch_id.0
                 && active.segment_id == self.header.segment_id.0
-                && active.incarnation == self.header.incarnation,
+                && active.incarnation == self.header.incarnation
+                && active.wal_header_flags == self.header.flags,
             "v8 PITR seal identity differs from its immutable boundary"
         );
         ensure!(
@@ -3652,6 +3653,11 @@ mod tests {
         let header_crc = crc32fast::hash(&unknown_encoded[8..316]);
         unknown_encoded[316..320].copy_from_slice(&header_crc.to_be_bytes());
         assert!(V8Seal::decode(&unknown_encoded, seal.boundary.sealed_end).is_err());
+
+        let mut mismatched = seal;
+        mismatched.header.flags = flag;
+        mismatched.boundary.active.wal_header_flags = 0;
+        assert!(mismatched.encode().is_err());
 
         Ok(())
     }
