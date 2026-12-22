@@ -5036,7 +5036,11 @@ impl WalV8ParallelCoordinator {
         self.inner
             .durable_ticket_end_atomic
             .store(ticket_end, Ordering::Release);
-        self.inner.allocator.lock().durable_ticket_end = ticket_end;
+        let mut alloc = self.inner.allocator.lock();
+        alloc.durable_ticket_end = ticket_end;
+        alloc.reserved_ticket_end = alloc
+            .reserved_ticket_end
+            .max(ticket_end.min(alloc.placed_ticket_end));
     }
 
     #[cfg(feature = "bench")]
@@ -7945,29 +7949,7 @@ mod tests {
     }
 
     fn set_durable_ticket_end_for_test(coordinator: &WalV8ParallelCoordinator, ticket_end: u64) {
-        let mut state = coordinator.inner.state.lock();
-        let retired_tickets = usize::try_from(
-            ticket_end
-                .min(state.protocol.next_ticket)
-                .saturating_sub(state.protocol.durable_ticket_end),
-        )
-        .expect("retired ticket count must fit in usize");
-        coordinator.inner.release_credit_atomic(retired_tickets, 0);
-        state.protocol.durable_ticket_end = ticket_end;
-        while state
-            .legacy
-            .tickets
-            .front()
-            .is_some_and(|entry| entry.assignment.segment_ticket < ticket_end)
-        {
-            let _ = state.legacy.tickets.pop_front();
-        }
-        drop(state);
-        coordinator
-            .inner
-            .durable_ticket_end_atomic
-            .store(ticket_end, Ordering::Release);
-        coordinator.inner.allocator.lock().durable_ticket_end = ticket_end;
+        coordinator.set_durable_ticket_end_for_test(ticket_end);
     }
 
     #[test]
