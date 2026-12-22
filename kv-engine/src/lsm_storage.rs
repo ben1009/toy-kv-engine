@@ -13110,9 +13110,10 @@ impl LsmStorageInner {
                 let immutable_boundary = obligation
                     .immutable_boundary
                     .ok_or_else(|| anyhow!("sealed v8 predecessor has no immutable boundary"))?;
-                crate::pitr::seal::V8Seal::validation_memory_bytes(
+                crate::pitr::seal::V8Seal::validation_memory_bytes_for_flags(
                     immutable_boundary.sealed_end,
                     immutable_boundary.active.ticket_end,
+                    immutable_boundary.active.wal_header_flags,
                 )?
             }
             PitrWalFormat::Unspecified | PitrWalFormat::V7 => 0,
@@ -30309,8 +30310,11 @@ mod tests {
         source_obligation.state = ObligationState::Sealed;
         source_obligation.successor_segment_id = successor_id;
 
-        let v8_validation_buffer_bytes =
-            V8Seal::validation_memory_bytes(sealed_end, active.ticket_end)?;
+        let v8_validation_buffer_bytes = V8Seal::validation_memory_bytes_for_flags(
+            sealed_end,
+            active.ticket_end,
+            active.wal_header_flags,
+        )?;
         let (retained, validation_workspace, _) =
             LsmStorageInner::reserve_v7_active_recovery_workspace_with_buffer_memory(
                 &successor_state,
@@ -30689,6 +30693,7 @@ mod tests {
             entries: vec![V8SealEntry {
                 ticket: 0,
                 first_data_offset,
+                packed_record_index: None,
                 commit_ts: batch.commit_ts,
                 recorded_at,
             }],

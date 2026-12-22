@@ -1328,6 +1328,7 @@ mod tests {
             entries: vec![crate::pitr::seal::V8SealEntry {
                 ticket: 0,
                 first_data_offset: data_offset,
+                packed_record_index: None,
                 commit_ts: batch.commit_ts,
                 recorded_at: batch.recorded_at,
             }],
