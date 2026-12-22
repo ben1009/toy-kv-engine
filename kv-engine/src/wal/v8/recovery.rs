@@ -117,6 +117,8 @@ pub(crate) struct WalV8RecoveryDiagnostics {
     pub(crate) discarded_physical_tail: Option<(u64, u64)>,
 }
 
+pub(crate) const WAL_V8_PREFIX_CHECKPOINT_BYTES: usize = std::mem::size_of::<PrefixCheckpoint>();
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PrefixCheckpoint {
     data_start: u64,
@@ -327,6 +329,7 @@ pub(crate) fn select_active_candidate<R: Read + Seek>(
         expected_predecessor,
         limits,
         SelectionPayload::RecoveryBatches,
+        None,
     )?;
 
     Ok(selection)
@@ -351,6 +354,7 @@ pub(crate) fn select_active_candidate_for_replay<R: Read + Seek>(
         expected_predecessor,
         limits,
         SelectionPayload::RecoveryIndex,
+        None,
     )
 }
 
@@ -372,6 +376,7 @@ pub(crate) fn select_active_candidate_for_validation<R: Read + Seek>(
         expected_predecessor,
         limits,
         SelectionPayload::ValidationOnly,
+        None,
     )?;
 
     Ok(selection)
@@ -386,6 +391,7 @@ pub(crate) fn select_active_candidate_for_seal<R: Read + Seek>(
     expected_predecessor: crate::pitr::ChainAnchor,
     limits: WalV5Limits,
 ) -> Result<WalV8SealSelection> {
+    let max_verified_tickets = anchors.iter().map(|anchor| anchor.ticket_end).max();
     let (selection, tickets) = select_active_candidate_inner(
         reader,
         file_len,
@@ -394,6 +400,7 @@ pub(crate) fn select_active_candidate_for_seal<R: Read + Seek>(
         expected_predecessor,
         limits,
         SelectionPayload::SealIndex,
+        max_verified_tickets,
     )?;
 
     Ok(WalV8SealSelection {
@@ -414,6 +421,7 @@ pub(crate) fn select_sealed_candidate_for_index<R: Read + Seek>(
     expected_predecessor: crate::pitr::ChainAnchor,
     limits: WalV5Limits,
 ) -> Result<(WalV8RecoverySelection, Vec<WalV8SealTicket>)> {
+    let max_verified_tickets = anchors.iter().map(|anchor| anchor.ticket_end).max();
     select_active_candidate_inner(
         reader,
         file_len,
@@ -422,9 +430,11 @@ pub(crate) fn select_sealed_candidate_for_index<R: Read + Seek>(
         expected_predecessor,
         limits,
         SelectionPayload::SealIndex,
+        max_verified_tickets,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_active_candidate_inner<R: Read + Seek>(
     reader: &mut R,
     file_len: u64,
@@ -433,6 +443,7 @@ fn select_active_candidate_inner<R: Read + Seek>(
     expected_predecessor: crate::pitr::ChainAnchor,
     limits: WalV5Limits,
     payload: SelectionPayload,
+    max_verified_tickets: Option<u64>,
 ) -> Result<(WalV8RecoverySelection, Vec<WalV8SealTicket>)> {
     ensure!(
         !anchors.is_empty(),
@@ -565,6 +576,12 @@ fn select_active_candidate_inner<R: Read + Seek>(
                         }
                     };
                 let expected_ticket = u64::try_from(checkpoints.len() - 1)?;
+                if let Some(max_tickets) = max_verified_tickets {
+                    ensure!(
+                        expected_ticket < max_tickets,
+                        "v8 strict recovery DATA ticket {expected_ticket} exceeds expected ticket_end {max_tickets}"
+                    );
+                }
                 if first_fragment.segment_ticket != expected_ticket
                     || first_fragment.fragment_index != 0
                 {
@@ -772,6 +789,15 @@ fn select_active_candidate_inner<R: Read + Seek>(
                     .checked_add(limits.max_batch_data_bytes)
                     .context("v8 maximum logical batch length overflows")?;
                 let record_count = view.record_count();
+                if let Some(max_tickets) = max_verified_tickets {
+                    let page_ticket_end = expected_ticket
+                        .checked_add(u64::try_from(record_count)?)
+                        .context("v8 PACKED_DATA ticket end overflows")?;
+                    ensure!(
+                        page_ticket_end <= max_tickets,
+                        "v8 strict recovery PACKED_DATA ticket end {page_ticket_end} exceeds expected ticket_end {max_tickets}"
+                    );
+                }
                 let mut page_checkpoints = Vec::with_capacity(record_count);
                 let mut prev_checkpoint = *checkpoints.last().expect("initial checkpoint exists");
                 let mut prev_recorded_at = last_recorded_at;
@@ -1112,6 +1138,13 @@ fn select_active_candidate_inner<R: Read + Seek>(
     ))
 }
 
+struct CachedPackedPage {
+    frame_offset: u64,
+    first_segment_ticket: u64,
+    record_count: u16,
+    body: Vec<u8>,
+}
+
 /// Decode only batches covered by the selected frontier. The verification scan
 /// above retains compact prefix checkpoints rather than every decoded batch,
 /// so valid speculative tails rejected by Active fallback do not accumulate
@@ -1130,6 +1163,7 @@ fn decode_selected_batches<R: Read + Seek>(
         .try_reserve_exact(ticket_end)
         .context("reserve selected v8 recovery batches")?;
     let mut prefix_digest = *initial_prefix_digest;
+    let mut packed_page_cache = None;
 
     for ticket in 0..ticket_end {
         let checkpoint = checkpoints
@@ -1144,6 +1178,7 @@ fn decode_selected_batches<R: Read + Seek>(
             physical_header_digest,
             initial_prefix_digest,
             limits,
+            &mut packed_page_cache,
         )?;
         ensure!(
             batch.commit_ts == checkpoint.last_commit_ts,
@@ -1197,6 +1232,7 @@ pub(crate) fn replay_selected_batches<R: Read + Seek>(
         "v8 replay index does not match the accepted ticket boundary"
     );
     let mut prefix_digest = selection.initial_prefix_digest;
+    let mut packed_page_cache = None;
     for (ticket_number, ticket) in tickets.iter().enumerate() {
         ensure!(
             ticket.first_data_offset < ticket.data_end
@@ -1213,6 +1249,7 @@ pub(crate) fn replay_selected_batches<R: Read + Seek>(
             &selection.physical_header_digest,
             &selection.initial_prefix_digest,
             limits,
+            &mut packed_page_cache,
         )?;
         ensure!(
             batch.commit_ts == ticket.commit_ts && batch.recorded_at == ticket.recorded_at,
@@ -1251,6 +1288,7 @@ fn decode_batch_at<R: Read + Seek>(
     physical_header_digest: &[u8; 32],
     initial_prefix_digest: &WalV8Digest,
     limits: WalV5Limits,
+    packed_page_cache: &mut Option<CachedPackedPage>,
 ) -> Result<(Vec<u8>, WalBatch)> {
     if let Some(record_index) = packed_record_index {
         let actual_end = frame_offset
@@ -1260,28 +1298,50 @@ fn decode_batch_at<R: Read + Seek>(
             actual_end == expected_end,
             "selected v8 PACKED_DATA frame range changed after validation"
         );
-        let bytes = read_frame(reader, frame_offset)?;
-        let frame = decode_frame_structural(
-            &bytes,
-            frame_offset,
-            physical_header_digest,
-            initial_prefix_digest,
-        )?;
-        ensure!(
-            frame.kind == WalV8FrameKind::PackedData,
-            "selected v8 packed ticket is not PACKED_DATA"
-        );
-        let view = WalV8PackedDataHeader::decode_body(&frame.body)?;
-        let expected_first = view
-            .header()
+        let cache_hit = packed_page_cache
+            .as_ref()
+            .is_some_and(|cached| cached.frame_offset == frame_offset);
+        if !cache_hit {
+            let bytes = read_frame(reader, frame_offset)?;
+            let frame = decode_frame_structural(
+                &bytes,
+                frame_offset,
+                physical_header_digest,
+                initial_prefix_digest,
+            )?;
+            ensure!(
+                frame.kind == WalV8FrameKind::PackedData,
+                "selected v8 packed ticket is not PACKED_DATA"
+            );
+            let view = WalV8PackedDataHeader::decode_body(&frame.body)?;
+            let packed_header = view.header();
+            *packed_page_cache = Some(CachedPackedPage {
+                frame_offset,
+                first_segment_ticket: packed_header.first_segment_ticket,
+                record_count: packed_header.record_count,
+                body: frame.body,
+            });
+        }
+        let cached = packed_page_cache
+            .as_ref()
+            .expect("single-page cache populated");
+        let expected_first = cached
             .first_segment_ticket
             .checked_add(u64::from(record_index))
             .context("selected v8 PACKED_DATA ticket overflows")?;
         ensure!(
-            expected_first == expected_ticket,
+            expected_first == expected_ticket && record_index < cached.record_count,
             "selected v8 PACKED_DATA ticket order changed after validation"
         );
-        let record = view.record(usize::from(record_index))?;
+        let dir_offset = crate::wal::v8::codec::WAL_V8_PACKED_HEADER_LEN
+            + usize::from(record_index) * crate::wal::v8::codec::WAL_V8_PACKED_OFFSET_ENTRY_LEN;
+        let rec_start = usize::from(u16::from_be_bytes(
+            cached.body[dir_offset..dir_offset + 2].try_into()?,
+        ));
+        let rec_end = usize::from(u16::from_be_bytes(
+            cached.body[dir_offset + 2..dir_offset + 4].try_into()?,
+        ));
+        let record = &cached.body[rec_start..rec_end];
         let max_batch_len = WAL_V8_LOGICAL_BATCH_HEADER_LEN
             .checked_add(limits.max_batch_data_bytes)
             .context("v8 maximum logical batch length overflows")?;
@@ -3871,6 +3931,105 @@ mod tests {
             .is_err()
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn packed_data_replay_reads_each_page_only_once() -> Result<()> {
+        struct CountingCursor {
+            inner: std::io::Cursor<Vec<u8>>,
+            read_calls: usize,
+            bytes_read: usize,
+        }
+        impl Read for CountingCursor {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.read_calls += 1;
+                let n = self.inner.read(buf)?;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+        impl Seek for CountingCursor {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let header = WalV8Header {
+            flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
+            ..test_header()
+        };
+        let p0 = header.initial_prefix_digest()?;
+        let (mut img, f0, f0_digest, off) = init_v8_image(header)?;
+        let (r0, b0, d0) = encode_logical_record(0, 10)?;
+        let (r1, b1, d1) = encode_logical_record(1, 20)?;
+        let (r2, b2, d2) = encode_logical_record(2, 30)?;
+        let p1 = digest::advance_prefix(&p0, 0, u64::try_from(r0.len())?, &d0);
+        let p2 = digest::advance_prefix(&p1, 1, u64::try_from(r1.len())?, &d1);
+        let p3 = digest::advance_prefix(&p2, 2, u64::try_from(r2.len())?, &d2);
+        let packed_off = off;
+        let packed_end = append_packed_records(&mut img, header, packed_off, 0, &[r0, r1, r2])?;
+        let _ = append_frontier_with_header(
+            &mut img,
+            header,
+            FrontierAppend {
+                previous: f0,
+                previous_offset: HEADER_LEN_U64,
+                previous_digest: f0_digest,
+                frame_offset: packed_end,
+                ticket_end: 3,
+                durable_end: packed_end,
+                last_commit_ts: 30,
+                prefix_digest: p3,
+            },
+        )?;
+        let file_len = u64::try_from(img.len())?;
+        let discovery = discover_frontier_candidates(
+            &mut std::io::Cursor::new(&img),
+            file_len,
+            &header.physical_digest()?,
+            &p0,
+        )?;
+        let anchor = ActiveBoundary {
+            timeline_id: header.timeline_id.0,
+            archive_epoch_id: header.archive_epoch_id.0,
+            segment_id: header.segment_id.0,
+            incarnation: header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: header.flags,
+            ticket_end: 0,
+            durable_end: HEADER_LEN_U64,
+            last_commit_ts: 0,
+            prefix_digest: p0,
+        };
+        let (selection, tickets) = select_active_candidate_for_replay(
+            &mut std::io::Cursor::new(&img),
+            file_len,
+            &discovery,
+            &[anchor],
+            header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+        )?;
+        assert_eq!(tickets.len(), 3);
+
+        let mut reader = CountingCursor {
+            inner: std::io::Cursor::new(img),
+            read_calls: 0,
+            bytes_read: 0,
+        };
+        let mut replayed = Vec::new();
+        replay_selected_batches(
+            &mut reader,
+            &selection,
+            &tickets,
+            LIVE_WAL_V5_LIMITS,
+            |batch| {
+                replayed.push(batch);
+                Ok(())
+            },
+        )?;
+        assert_eq!(replayed, vec![b0, b1, b2]);
+        assert_eq!(reader.bytes_read, FRAME_LEN);
         Ok(())
     }
 }

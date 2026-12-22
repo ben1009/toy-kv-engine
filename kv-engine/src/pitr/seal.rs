@@ -155,9 +155,22 @@ fn read_seal_file_inner(
         b"TKVSEAL3" => {
             let max_segment_bytes = max_segment_bytes
                 .ok_or_else(|| anyhow::anyhow!("PITR v8 source has no persisted segment limit"))?;
+            let header_flags = if sidecar_len >= 16 {
+                let mut rest = [0_u8; 8];
+                file.read_exact(&mut rest)?;
+                let flags = u16::from_be_bytes([rest[6], rest[7]]);
+                ensure!(
+                    flags & !crate::wal::v8::codec::WAL_V8_HEADER_KNOWN_FLAGS == 0,
+                    "unknown v8 PITR seal WAL header flags"
+                );
+                file.seek(SeekFrom::Start(magic.len() as u64))?;
+                flags
+            } else {
+                0
+            };
             (
                 SealSidecarFormat::V8,
-                V8Seal::max_encoded_len(max_segment_bytes)?,
+                V8Seal::max_encoded_len_for_flags(max_segment_bytes, header_flags)?,
             )
         }
         _ => anyhow::bail!("unknown PITR source seal magic"),
@@ -211,14 +224,25 @@ fn v7_max_seal_bytes(entry_count: usize) -> Result<usize> {
 }
 
 fn v8_max_entry_count(wal_bytes: u64) -> Result<usize> {
+    v8_max_entry_count_for_flags(wal_bytes, 0)
+}
+
+fn v8_max_entry_count_for_flags(wal_bytes: u64, flags: u16) -> Result<usize> {
     let fixed_bytes = u64::try_from(
         crate::wal::v8::WAL_V8_HEADER_LEN + 2 * crate::wal::v8::codec::WAL_V8_FRAME_LEN,
     )?;
+    let data_frames =
+        wal_bytes.saturating_sub(fixed_bytes) / crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64;
+    let per_frame = if flags & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA != 0 {
+        crate::wal::v8::codec::WAL_V8_PACKED_MAX_RECORDS_PER_FRAME as u64
+    } else {
+        1
+    };
 
-    usize::try_from(
-        wal_bytes.saturating_sub(fixed_bytes) / crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64,
-    )
-    .map_err(Into::into)
+    data_frames
+        .checked_mul(per_frame)
+        .ok_or_else(|| anyhow::anyhow!("v8 PITR seal entry count overflows"))
+        .and_then(|count| usize::try_from(count).map_err(Into::into))
 }
 
 fn v8_max_seal_bytes(entry_count: usize) -> Result<usize> {
@@ -1143,12 +1167,16 @@ impl V7Seal {
     }
 }
 
-/// One ticket's immutable v8 seal-index entry. Its layout matches v7, while
-/// the containing sidecar version fixes the distinct logical digest scheme.
+/// One ticket's immutable v8 seal-index entry.
+///
+/// The 4 trailing bytes (previously reserved zero) encode `packed_record_index`:
+/// - `[0, 0, 0, 0]` => `None` (standalone `kind = 1` DATA batch)
+/// - `[1, 0, hi, lo]` => `Some(u16::from_be_bytes([hi, lo]))` (record inside a `kind = 3` page)
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct V8SealEntry {
     pub(crate) ticket: u64,
     pub(crate) first_data_offset: u64,
+    pub(crate) packed_record_index: Option<u16>,
     pub(crate) commit_ts: u64,
     pub(crate) recorded_at: RecordedAt,
 }
@@ -1173,10 +1201,33 @@ impl V8Seal {
     /// Bound the temporary memory needed to rebuild and encode an Active v8
     /// seal before its Sealing intent becomes durable.
     pub(crate) fn preparation_memory_bytes(sealed_end: u64, ticket_end: u64) -> Result<u64> {
-        Self::validation_memory_bytes(sealed_end, ticket_end)
+        Self::validation_memory_bytes_for_flags(sealed_end, ticket_end, 0)
+    }
+
+    pub(crate) fn preparation_memory_bytes_for_flags(
+        sealed_end: u64,
+        ticket_end: u64,
+        flags: u16,
+    ) -> Result<u64> {
+        Self::validation_memory_bytes_for_flags(sealed_end, ticket_end, flags)
+    }
+
+    pub(crate) fn max_entry_count_for_flags(max_segment_bytes: u64, flags: u16) -> Result<usize> {
+        v8_max_entry_count_for_flags(max_segment_bytes, flags)
+    }
+
+    pub(crate) fn max_preparation_memory_bytes_for_flags(
+        max_segment_bytes: u64,
+        flags: u16,
+    ) -> Result<u64> {
+        Self::max_validation_memory_bytes_for_flags(max_segment_bytes, flags)
     }
 
     pub(crate) fn max_encoded_len(max_segment_bytes: u64) -> Result<usize> {
+        Self::max_encoded_len_for_flags(max_segment_bytes, 0)
+    }
+
+    pub(crate) fn max_encoded_len_for_flags(max_segment_bytes: u64, flags: u16) -> Result<usize> {
         let minimum = crate::wal::v8::WAL_V8_HEADER_LEN
             .checked_add(crate::wal::v8::codec::WAL_V8_FRAME_LEN)
             .ok_or_else(|| anyhow::anyhow!("v8 PITR seal minimum length overflows"))?;
@@ -1189,48 +1240,117 @@ impl V8Seal {
             "persisted v8 PITR segment limit exceeds the WAL format limit"
         );
 
-        v8_max_seal_bytes(v8_max_entry_count(max_segment_bytes)?)
+        v8_max_seal_bytes(v8_max_entry_count_for_flags(max_segment_bytes, flags)?)
     }
 
     /// Conservatively estimate the peak memory for strict validation of a
-    /// frozen v8 image. V7's estimate covers the shared frame scan and logical
-    /// batch decoding work; v8 adds its compact ticket index and keeps the
-    /// original sidecar plus two encoded sidecars during strict comparison.
+    /// frozen v8 image with `flags = 0`.
     pub(crate) fn validation_memory_bytes(sealed_end: u64, ticket_end: u64) -> Result<u64> {
+        Self::validation_memory_bytes_for_flags(sealed_end, ticket_end, 0)
+    }
+
+    /// Conservatively estimate the peak memory for strict validation of a
+    /// frozen v8 image, accounting for `WAL_V8_HEADER_FLAG_PACKED_DATA` density.
+    pub(crate) fn validation_memory_bytes_for_flags(
+        sealed_end: u64,
+        ticket_end: u64,
+        flags: u16,
+    ) -> Result<u64> {
+        let header_len = crate::wal::v8::WAL_V8_HEADER_LEN as u64;
+        let frame_len = WAL_V8_FRAME_LEN as u64;
         ensure!(
-            crate::wal::v8::WAL_V8_HEADER_LEN == WAL_V7_HEADER_LEN
-                && WAL_V8_FRAME_LEN == WAL_V7_FRAME_LEN
-                && crate::wal::v8::codec::WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY
-                    == WAL_V7_DATA_FRAGMENT_PAYLOAD_CAPACITY
-                && crate::wal::v8::codec::WAL_V8_LOGICAL_BATCH_HEADER_LEN
-                    == WAL_V7_LOGICAL_BATCH_HEADER_LEN
-                && V8_ENTRY_BYTES == V7_ENTRY_BYTES
-                && std::mem::size_of::<V8SealEntry>() == std::mem::size_of::<V7SealEntry>(),
-            "v8 seal validation estimate requires v7-compatible frame geometry"
+            sealed_end >= header_len + frame_len
+                && sealed_end <= crate::wal::MAX_WAL_FILE_SIZE
+                && sealed_end.is_multiple_of(frame_len),
+            "v8 seal validation image length is outside its bounds"
         );
-        let shared_scan_and_decode = V7Seal::preparation_memory_bytes(sealed_end, ticket_end)?;
+
+        let frame_count = (sealed_end - header_len) / frame_len;
+        let maximum_data_frames = frame_count.saturating_sub(2);
+        let max_tickets = u64::try_from(v8_max_entry_count_for_flags(sealed_end, flags)?)?;
+        ensure!(
+            ticket_end <= max_tickets,
+            "v8 seal ticket count exceeds its physical DATA-frame bound"
+        );
+
+        let max_batch_bytes = maximum_data_frames
+            .checked_mul(crate::wal::v8::codec::WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY as u64)
+            .ok_or_else(|| anyhow::anyhow!("v8 seal batch workspace overflows"))?
+            .min(u64::try_from(
+                crate::wal::v8::codec::WAL_V8_LOGICAL_BATCH_HEADER_LEN
+                    .checked_add(crate::pitr::LIVE_WAL_V5_LIMITS.max_batch_data_bytes)
+                    .ok_or_else(|| anyhow::anyhow!("v8 seal batch limit overflows"))?,
+            )?);
+        let max_entry_count = usize::try_from(
+            max_batch_bytes
+                .saturating_sub(crate::wal::v8::codec::WAL_V8_LOGICAL_BATCH_HEADER_LEN as u64)
+                / 6,
+        )?
+        .min(crate::pitr::LIVE_WAL_V5_LIMITS.max_entry_count);
+        let batch_decode_workspace = max_batch_bytes
+            .checked_mul(3)
+            .and_then(|bytes| {
+                u64::try_from(max_entry_count)
+                    .ok()
+                    .and_then(|count| count.checked_mul(256))
+                    .and_then(|entries| bytes.checked_add(entries))
+            })
+            .ok_or_else(|| anyhow::anyhow!("v8 seal decode workspace overflows"))?;
+
+        // Retain candidates per frame plus per-ticket prefix checkpoints
+        // (including generation zero) with 2x Vec capacity doubling headroom.
+        const _: () = assert!(2 * crate::wal::v8::recovery::WAL_V8_PREFIX_CHECKPOINT_BYTES <= 256);
+        let recovery_scan_workspace = frame_count
+            .checked_mul(1024)
+            .and_then(|bytes| {
+                ticket_end
+                    .checked_add(1)
+                    .and_then(|count| count.checked_mul(256))
+                    .and_then(|tickets| bytes.checked_add(tickets))
+            })
+            .and_then(|bytes| bytes.checked_add(64 * 1024))
+            .ok_or_else(|| anyhow::anyhow!("v8 seal recovery workspace overflows"))?;
+
+        let entry_count = usize::try_from(ticket_end)?;
+        let seal_entry_workspace = entry_count
+            .checked_mul(
+                3usize
+                    .checked_mul(std::mem::size_of::<V8SealEntry>())
+                    .and_then(|bytes| bytes.checked_add(V8_ENTRY_BYTES))
+                    .ok_or_else(|| anyhow::anyhow!("v8 seal index workspace overflows"))?,
+            )
+            .ok_or_else(|| anyhow::anyhow!("v8 seal index workspace overflows"))?;
         let ticket_index_bytes = ticket_end
             .checked_mul(u64::try_from(std::mem::size_of::<
                 crate::wal::v8::recovery::WalV8SealTicket,
             >())?)
             .ok_or_else(|| anyhow::anyhow!("v8 seal ticket-index workspace overflows"))?;
-        // The shared estimate includes one encoded sidecar. Strict v8
-        // verification can retain the input sidecar, rebuilt sidecar, and a
-        // canonical re-encoding at once, so reserve the two additional fixed
-        // headers as well as the separately accounted ticket index above.
-        let additional_sidecar_headers = u64::try_from(2 * V8_HEADER_BYTES)?;
+        let sidecar_bytes = Self::encoded_len_for_entry_count(ticket_end)?
+            .checked_add(u64::try_from(2 * V8_HEADER_BYTES)?)
+            .ok_or_else(|| anyhow::anyhow!("v8 seal sidecar workspace overflows"))?;
 
-        shared_scan_and_decode
-            .checked_add(ticket_index_bytes)
-            .and_then(|bytes| bytes.checked_add(additional_sidecar_headers))
+        batch_decode_workspace
+            .checked_add(recovery_scan_workspace)
+            .and_then(|bytes| {
+                u64::try_from(seal_entry_workspace)
+                    .ok()
+                    .and_then(|index_bytes| bytes.checked_add(index_bytes))
+            })
+            .and_then(|bytes| bytes.checked_add(ticket_index_bytes))
+            .and_then(|bytes| bytes.checked_add(sidecar_bytes))
             .ok_or_else(|| anyhow::anyhow!("v8 seal validation workspace overflows"))
     }
 
     /// Bound the temporary memory needed to validate any Active v8 image
-    /// within the configured segment limit. Active images can end in a torn
-    /// partial frame, so callers must reserve from the persisted limit instead
-    /// of passing the current physical file length to `validation_memory_bytes`.
+    /// within the configured segment limit (`flags = 0`).
     pub(crate) fn max_validation_memory_bytes(max_segment_bytes: u64) -> Result<u64> {
+        Self::max_validation_memory_bytes_for_flags(max_segment_bytes, 0)
+    }
+
+    pub(crate) fn max_validation_memory_bytes_for_flags(
+        max_segment_bytes: u64,
+        flags: u16,
+    ) -> Result<u64> {
         let minimum = crate::wal::v8::WAL_V8_HEADER_LEN
             .checked_add(crate::wal::v8::codec::WAL_V8_FRAME_LEN)
             .ok_or_else(|| anyhow::anyhow!("v8 PITR minimum image length overflows"))?;
@@ -1244,13 +1364,10 @@ impl V8Seal {
         );
         let frame_len = u64::try_from(crate::wal::v8::codec::WAL_V8_FRAME_LEN)?;
         let max_sealable_end = max_segment_bytes - max_segment_bytes % frame_len;
-        let maximum_ticket_end = max_sealable_end.saturating_sub(u64::try_from(
-            crate::wal::v8::WAL_V8_HEADER_LEN
-                .checked_add(2 * crate::wal::v8::codec::WAL_V8_FRAME_LEN)
-                .ok_or_else(|| anyhow::anyhow!("v8 PITR ticket bound overflows"))?,
-        )?) / frame_len;
+        let maximum_ticket_end =
+            u64::try_from(v8_max_entry_count_for_flags(max_sealable_end, flags)?)?;
 
-        Self::validation_memory_bytes(max_sealable_end, maximum_ticket_end)
+        Self::validation_memory_bytes_for_flags(max_sealable_end, maximum_ticket_end, flags)
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
@@ -1322,6 +1439,11 @@ impl V8Seal {
             output[offset + 24..offset + 32].copy_from_slice(&entry.recorded_at.secs.to_be_bytes());
             output[offset + 32..offset + 36]
                 .copy_from_slice(&entry.recorded_at.nanos.to_be_bytes());
+            if let Some(packed_index) = entry.packed_record_index {
+                output[offset + 36] = 1;
+                output[offset + 37] = 0;
+                output[offset + 38..offset + 40].copy_from_slice(&packed_index.to_be_bytes());
+            }
             offset += V8_ENTRY_BYTES;
         }
         let index_crc = crc32fast::hash(&output[V8_HEADER_BYTES..]);
@@ -1333,9 +1455,12 @@ impl V8Seal {
     }
 
     pub(crate) fn decode(bytes: &[u8], max_segment_bytes: u64) -> Result<Self> {
-        let max_sidecar_bytes = Self::max_encoded_len(max_segment_bytes)?;
+        let max_possible_sidecar_bytes = Self::max_encoded_len_for_flags(
+            max_segment_bytes,
+            crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
+        )?;
         ensure!(
-            bytes.len() <= max_sidecar_bytes,
+            bytes.len() <= max_possible_sidecar_bytes,
             "v8 PITR seal exceeds the persisted segment sidecar limit"
         );
         ensure!(bytes.len() >= V8_HEADER_BYTES, "v8 PITR seal is truncated");
@@ -1358,6 +1483,11 @@ impl V8Seal {
             header_flags & !crate::wal::v8::codec::WAL_V8_HEADER_KNOWN_FLAGS == 0,
             "unknown v8 PITR seal WAL header flags"
         );
+        let max_sidecar_bytes = Self::max_encoded_len_for_flags(max_segment_bytes, header_flags)?;
+        ensure!(
+            bytes.len() <= max_sidecar_bytes,
+            "v8 PITR seal exceeds the persisted segment sidecar limit"
+        );
         ensure!(
             bytes[57..64].iter().all(|byte| *byte == 0),
             "nonzero v8 PITR seal reserved field"
@@ -1367,7 +1497,7 @@ impl V8Seal {
             "v8 PITR seal header checksum mismatch"
         );
 
-        let max_entry_count = v8_max_entry_count(max_segment_bytes)?;
+        let max_entry_count = v8_max_entry_count_for_flags(max_segment_bytes, header_flags)?;
         let count = usize::try_from(u64::from_be_bytes(bytes[280..288].try_into()?))?;
         ensure!(
             count <= max_entry_count,
@@ -1439,7 +1569,7 @@ impl V8Seal {
             "v8 PITR sealed image exceeds the persisted segment limit"
         );
         ensure!(
-            count <= v8_max_entry_count(boundary.sealed_end)?,
+            count <= v8_max_entry_count_for_flags(boundary.sealed_end, header_flags)?,
             "v8 PITR seal entry count exceeds its sealed image capacity"
         );
 
@@ -1449,21 +1579,41 @@ impl V8Seal {
             .map_err(|error| anyhow::anyhow!("reserve v8 PITR seal entries: {error}"))?;
         let mut offset = V8_HEADER_BYTES;
         for _ in 0..count {
+            let packed_record_index = match bytes[offset + 36] {
+                0 => {
+                    ensure!(
+                        bytes[offset + 37..offset + 40]
+                            .iter()
+                            .all(|byte| *byte == 0),
+                        "nonzero v8 PITR seal index reserved field"
+                    );
+                    None
+                }
+                1 => {
+                    ensure!(
+                        bytes[offset + 37] == 0,
+                        "nonzero v8 PITR seal index reserved field"
+                    );
+                    ensure!(
+                        header.supports_packed_data(),
+                        "v8 PITR seal packed record index requires PACKED_DATA header flag"
+                    );
+                    Some(u16::from_be_bytes(
+                        bytes[offset + 38..offset + 40].try_into()?,
+                    ))
+                }
+                _ => anyhow::bail!("invalid v8 PITR seal index packed marker"),
+            };
             entries.push(V8SealEntry {
                 ticket: u64::from_be_bytes(bytes[offset..offset + 8].try_into()?),
                 first_data_offset: u64::from_be_bytes(bytes[offset + 8..offset + 16].try_into()?),
+                packed_record_index,
                 commit_ts: u64::from_be_bytes(bytes[offset + 16..offset + 24].try_into()?),
                 recorded_at: RecordedAt {
                     secs: i64::from_be_bytes(bytes[offset + 24..offset + 32].try_into()?),
                     nanos: u32::from_be_bytes(bytes[offset + 32..offset + 36].try_into()?),
                 },
             });
-            ensure!(
-                bytes[offset + 36..offset + 40]
-                    .iter()
-                    .all(|byte| *byte == 0),
-                "nonzero v8 PITR seal index reserved field"
-            );
             offset += V8_ENTRY_BYTES;
         }
         ensure!(
@@ -1523,7 +1673,8 @@ impl V8Seal {
             "v8 PITR seal index count differs from its terminal ticket"
         );
         ensure!(
-            self.entries.len() <= v8_max_entry_count(self.boundary.sealed_end)?,
+            self.entries.len()
+                <= v8_max_entry_count_for_flags(self.boundary.sealed_end, self.header.flags)?,
             "v8 PITR seal index exceeds its sealed image capacity"
         );
         ensure!(
@@ -1547,7 +1698,8 @@ impl V8Seal {
             .sealed_end
             .checked_sub(WAL_V8_FRAME_LEN as u64)
             .ok_or_else(|| anyhow::anyhow!("v8 PITR terminal offset underflows"))?;
-        let mut previous_offset = None;
+        let mut previous_offset: Option<u64> = None;
+        let mut previous_packed_index: Option<u16> = None;
         let mut previous_commit_ts = 0;
         let mut previous_recorded_at = None;
         for (index, entry) in self.entries.iter().enumerate() {
@@ -1564,10 +1716,49 @@ impl V8Seal {
                     && entry.first_data_offset < terminal_offset,
                 "v8 PITR seal DATA index offset is invalid"
             );
-            ensure!(
-                previous_offset.is_none_or(|previous| previous < entry.first_data_offset),
-                "v8 PITR seal DATA index offsets are not increasing"
-            );
+            if !self.header.supports_packed_data() {
+                ensure!(
+                    entry.packed_record_index.is_none(),
+                    "v8 PITR seal packed record index requires PACKED_DATA header flag"
+                );
+            }
+            if let Some(packed_index) = entry.packed_record_index {
+                ensure!(
+                    usize::from(packed_index)
+                        < crate::wal::v8::codec::WAL_V8_PACKED_MAX_RECORDS_PER_FRAME,
+                    "v8 PITR seal packed record index out of bounds"
+                );
+            }
+            match previous_offset {
+                None => ensure!(
+                    matches!(entry.packed_record_index, None | Some(0)),
+                    "v8 PITR seal first packed record index must be zero"
+                ),
+                Some(prev_offset) if entry.first_data_offset == prev_offset => {
+                    let prev_idx = previous_packed_index
+                        .context("v8 PITR seal repeats offset for non-packed entry")?;
+                    let cur_idx = entry
+                        .packed_record_index
+                        .context("v8 PITR seal mixes packed and non-packed entries at offset")?;
+                    ensure!(
+                        cur_idx == prev_idx.saturating_add(1),
+                        "v8 PITR seal packed record indices are not contiguous"
+                    );
+                }
+                Some(prev_offset) if entry.first_data_offset > prev_offset => {
+                    if let Some(prev_idx) = previous_packed_index {
+                        ensure!(
+                            prev_idx >= 1,
+                            "v8 PITR seal packed page must contain at least two records"
+                        );
+                    }
+                    ensure!(
+                        matches!(entry.packed_record_index, None | Some(0)),
+                        "v8 PITR seal new packed page must start at record index zero"
+                    );
+                }
+                Some(_) => anyhow::bail!("v8 PITR seal DATA index offsets are decreasing"),
+            }
             ensure!(
                 entry.commit_ts > previous_commit_ts,
                 "v8 PITR seal commit timestamps are not increasing"
@@ -1581,8 +1772,15 @@ impl V8Seal {
                 "v8 PITR seal recorded times are decreasing"
             );
             previous_offset = Some(entry.first_data_offset);
+            previous_packed_index = entry.packed_record_index;
             previous_commit_ts = entry.commit_ts;
             previous_recorded_at = Some(entry.recorded_at);
+        }
+        if let Some(last_idx) = previous_packed_index {
+            ensure!(
+                last_idx >= 1,
+                "v8 PITR seal packed page must contain at least two records"
+            );
         }
         match self.header.predecessor {
             ChainAnchor::Genesis { archive_epoch_id } => ensure!(
@@ -1703,6 +1901,7 @@ impl V8Seal {
             ensure!(
                 entry.ticket == expected_ticket
                     && ticket.first_data_offset == entry.first_data_offset
+                    && ticket.packed_record_index == entry.packed_record_index
                     && ticket.commit_ts == entry.commit_ts
                     && ticket.recorded_at == entry.recorded_at,
                 "v8 PITR WAL batches or seal index differ from the sidecar"
@@ -1777,10 +1976,6 @@ pub(crate) fn build_v8_seal_from_reader<R: Read + Seek>(
         .context("read v8 PITR WAL immutable header")?;
     let header = WalV8Header::decode(&header_bytes)?;
     ensure!(
-        !header.supports_packed_data(),
-        "v8 PACKED_DATA sealing is not supported yet"
-    );
-    ensure!(
         header.encode()?.as_slice() == header_bytes,
         "v8 PITR WAL header is not canonical"
     );
@@ -1834,6 +2029,7 @@ pub(crate) fn build_v8_seal_from_reader<R: Read + Seek>(
         entries.push(V8SealEntry {
             ticket: u64::try_from(ticket)?,
             first_data_offset: metadata.first_data_offset,
+            packed_record_index: metadata.packed_record_index,
             commit_ts: metadata.commit_ts,
             recorded_at: metadata.recorded_at,
         });
@@ -2617,6 +2813,7 @@ mod tests {
             entries: vec![V8SealEntry {
                 ticket: 0,
                 first_data_offset,
+                packed_record_index: None,
                 commit_ts: batch.commit_ts,
                 recorded_at: batch.recorded_at,
             }],
@@ -3475,6 +3672,7 @@ mod tests {
         seal.entries.push(V8SealEntry {
             ticket: 0,
             first_data_offset: 2 * crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64,
+            packed_record_index: None,
             commit_ts: 7,
             recorded_at: RecordedAt {
                 secs: -7,
@@ -3484,7 +3682,7 @@ mod tests {
 
         let mut bytes = seal.encode()?;
         assert_eq!(V8Seal::decode(&bytes, seal.boundary.sealed_end)?, seal);
-        bytes[V8_HEADER_BYTES + 36] = 1;
+        bytes[V8_HEADER_BYTES + 37] = 1;
         let index_crc = crc32fast::hash(&bytes[V8_HEADER_BYTES..]);
         bytes[312..316].copy_from_slice(&index_crc.to_be_bytes());
         let header_crc = crc32fast::hash(&bytes[8..316]);
@@ -3662,6 +3860,544 @@ mod tests {
         mismatched.header.flags = flag;
         mismatched.boundary.active.wal_header_flags = 0;
         assert!(mismatched.encode().is_err());
+
+        Ok(())
+    }
+
+    fn encode_v8_test_record(
+        ticket: u64,
+        commit_ts: u64,
+    ) -> Result<(Vec<u8>, WalBatch, crate::wal::v8::digest::WalV8Digest)> {
+        let batch = WalBatch {
+            commit_ts,
+            recorded_at: RecordedAt {
+                secs: 1_700_000_000 + i64::try_from(commit_ts)?,
+                nanos: 250_000,
+            },
+            entries: vec![crate::pitr::WalEntry::Put {
+                key: format!("pk-{ticket}").into_bytes(),
+                value: format!("pv-{ticket}-{}", "z".repeat(48)).into_bytes(),
+            }],
+        };
+        let encoded_v5 = crate::pitr::encode_v5_batch(&batch, crate::pitr::LIVE_WAL_V5_LIMITS)?;
+        let data_len = usize::try_from(u32::from_be_bytes(encoded_v5[24..28].try_into()?))?;
+        let entries = &encoded_v5
+            [crate::pitr::WAL_V5_BATCH_HEADER_LEN..crate::pitr::WAL_V5_BATCH_HEADER_LEN + data_len];
+        let logical_header = crate::wal::v8::codec::WalV8LogicalBatchHeader {
+            segment_ticket: ticket,
+            commit_ts,
+            recorded_at_secs: batch.recorded_at.secs,
+            recorded_at_nanos: batch.recorded_at.nanos,
+            entry_count: u32::try_from(batch.entries.len())?,
+        }
+        .encode(entries, crate::pitr::LIVE_WAL_V5_LIMITS)?;
+        let mut logical_bytes = Vec::with_capacity(logical_header.len() + entries.len());
+        logical_bytes.extend_from_slice(&logical_header);
+        logical_bytes.extend_from_slice(entries);
+        let mut entry_hasher =
+            crate::wal::v8::digest::WalV8EntryHasher::new(u64::try_from(entries.len())?);
+        entry_hasher.update(entries)?;
+        let entry_digest = entry_hasher.finish()?;
+        let batch_digest = crate::wal::v8::digest::batch_digest(&logical_header, &entry_digest);
+        Ok((logical_bytes, batch, batch_digest))
+    }
+
+    #[test]
+    fn minimal_one_packed_frame_two_tickets_seal_verify_and_decode() -> Result<()> {
+        use crate::wal::v8::{
+            WAL_V8_HEADER_LEN,
+            codec::{
+                WAL_V8_FRAME_LEN, WAL_V8_HEADER_FLAG_PACKED_DATA, WalV8Frontier, WalV8Header,
+                decode_frame_structural, encode_frontier_successor,
+                encode_generation_zero_frontier, encode_packed_data_frame, frame_record_digest,
+            },
+            digest,
+        };
+
+        let header_len = WAL_V8_HEADER_LEN as u64;
+        let frame_len = WAL_V8_FRAME_LEN as u64;
+        let header = WalV8Header {
+            timeline_id: crate::pitr::TimelineId([0x41; 16]),
+            archive_epoch_id: crate::pitr::ArchiveEpochId([0x42; 16]),
+            segment_id: crate::pitr::SegmentId(7),
+            predecessor: ChainAnchor::Genesis {
+                archive_epoch_id: crate::pitr::ArchiveEpochId([0x42; 16]),
+            },
+            incarnation: [0x43; 16],
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+        };
+        let phys = header.physical_digest()?;
+        let p0 = header.initial_prefix_digest()?;
+        let f0_bytes = encode_generation_zero_frontier(phys, p0)?;
+        let f0 = WalV8Frontier::decode_body(
+            &decode_frame_structural(&f0_bytes, header_len, &phys, &p0)?.body,
+        )?;
+        let f0_digest = frame_record_digest(&f0_bytes)?;
+
+        let (r0, b0, d0) = encode_v8_test_record(0, 10)?;
+        let (r1, b1, d1) = encode_v8_test_record(1, 20)?;
+        let p1 = digest::advance_prefix(&p0, 0, u64::try_from(r0.len())?, &d0);
+        let p2 = digest::advance_prefix(&p1, 1, u64::try_from(r1.len())?, &d1);
+
+        let packed_off = header_len + frame_len;
+        let packed_frame = encode_packed_data_frame(phys, p0, packed_off, 0, &[&r0, &r1])?;
+        let f1_off = packed_off + frame_len;
+        let f1 = WalV8Frontier {
+            generation: 1,
+            ticket_end: 2,
+            durable_end: f1_off,
+            last_commit_ts: 20,
+            prefix_digest: p2,
+            previous_frontier_offset: header_len,
+            previous_frontier_digest: f0_digest,
+        };
+        let f1_bytes = encode_frontier_successor(f1, f0, header_len, &f0_digest, f1_off, phys, p0)?;
+
+        let mut wal = Vec::new();
+        wal.extend_from_slice(&header.encode()?);
+        wal.extend_from_slice(&f0_bytes);
+        wal.extend_from_slice(&packed_frame);
+        wal.extend_from_slice(&f1_bytes);
+        let sealed_end = u64::try_from(wal.len())?;
+
+        // Flag-aware bounds accept 2 tickets in 1 DATA frame; flags = 0 rejects it.
+        assert!(
+            V8Seal::validation_memory_bytes_for_flags(
+                sealed_end,
+                2,
+                WAL_V8_HEADER_FLAG_PACKED_DATA
+            )
+            .is_ok()
+        );
+        assert!(V8Seal::validation_memory_bytes_for_flags(sealed_end, 2, 0).is_err());
+        assert!(
+            V8Seal::max_encoded_len_for_flags(sealed_end, WAL_V8_HEADER_FLAG_PACKED_DATA)?
+                > V8Seal::max_encoded_len_for_flags(sealed_end, 0)?
+        );
+
+        let active = ActiveBoundary {
+            timeline_id: header.timeline_id.0,
+            archive_epoch_id: header.archive_epoch_id.0,
+            segment_id: header.segment_id.0,
+            incarnation: header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: header.flags,
+            ticket_end: 2,
+            durable_end: f1_off,
+            last_commit_ts: 20,
+            prefix_digest: p2,
+        };
+        let (seal, encoded) = build_v8_seal_from_reader(
+            &mut std::io::Cursor::new(&wal),
+            sealed_end,
+            active,
+            header.predecessor,
+        )?;
+        assert_eq!(seal.entries.len(), 2);
+        assert_eq!(seal.entries[0].first_data_offset, packed_off);
+        assert_eq!(seal.entries[0].packed_record_index, Some(0));
+        assert_eq!(seal.entries[1].first_data_offset, packed_off);
+        assert_eq!(seal.entries[1].packed_record_index, Some(1));
+
+        let decoded = V8Seal::decode(&encoded, sealed_end)?;
+        assert_eq!(decoded, seal);
+        decoded.verify_wal(&wal)?;
+        assert_eq!(
+            decoded.decode_wal_batches(&wal, crate::pitr::LIVE_WAL_V5_LIMITS)?,
+            vec![b0, b1]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_data_and_packed_data_seal_round_trips_and_decodes() -> Result<()> {
+        use crate::wal::v8::{
+            WAL_V8_HEADER_LEN,
+            codec::{
+                WAL_V8_FRAME_LEN, WAL_V8_HEADER_FLAG_PACKED_DATA, WalV8DataFragmentHeader,
+                WalV8Frontier, WalV8Header, decode_frame_structural, encode_data_frame,
+                encode_frontier_successor, encode_generation_zero_frontier,
+                encode_packed_data_frame, frame_record_digest,
+            },
+            digest,
+        };
+
+        let header_len = WAL_V8_HEADER_LEN as u64;
+        let frame_len = WAL_V8_FRAME_LEN as u64;
+        let header = WalV8Header {
+            timeline_id: crate::pitr::TimelineId([0x51; 16]),
+            archive_epoch_id: crate::pitr::ArchiveEpochId([0x52; 16]),
+            segment_id: crate::pitr::SegmentId(9),
+            predecessor: ChainAnchor::Genesis {
+                archive_epoch_id: crate::pitr::ArchiveEpochId([0x52; 16]),
+            },
+            incarnation: [0x53; 16],
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+        };
+        let phys = header.physical_digest()?;
+        let p0 = header.initial_prefix_digest()?;
+        let f0_bytes = encode_generation_zero_frontier(phys, p0)?;
+        let f0 = WalV8Frontier::decode_body(
+            &decode_frame_structural(&f0_bytes, header_len, &phys, &p0)?.body,
+        )?;
+        let f0_digest = frame_record_digest(&f0_bytes)?;
+
+        let (r0, b0, d0) = encode_v8_test_record(0, 1)?;
+        let (r1, b1, d1) = encode_v8_test_record(1, 2)?;
+        let (r2, b2, d2) = encode_v8_test_record(2, 3)?;
+        let (r3, b3, d3) = encode_v8_test_record(3, 4)?;
+        let mut p = p0;
+        p = digest::advance_prefix(&p, 0, u64::try_from(r0.len())?, &d0);
+        p = digest::advance_prefix(&p, 1, u64::try_from(r1.len())?, &d1);
+        p = digest::advance_prefix(&p, 2, u64::try_from(r2.len())?, &d2);
+        p = digest::advance_prefix(&p, 3, u64::try_from(r3.len())?, &d3);
+
+        let data_off = header_len + frame_len;
+        let data_body = WalV8DataFragmentHeader {
+            segment_ticket: 0,
+            fragment_index: 0,
+            fragment_count: 1,
+            batch_bytes: u64::try_from(r0.len())?,
+        }
+        .encode_body(&r0)?;
+        let data_frame = encode_data_frame(phys, p0, data_off, &data_body)?;
+
+        let packed_off = data_off + frame_len;
+        let packed_frame = encode_packed_data_frame(phys, p0, packed_off, 1, &[&r1, &r2, &r3])?;
+
+        let f1_off = packed_off + frame_len;
+        let f1 = WalV8Frontier {
+            generation: 1,
+            ticket_end: 4,
+            durable_end: f1_off,
+            last_commit_ts: 4,
+            prefix_digest: p,
+            previous_frontier_offset: header_len,
+            previous_frontier_digest: f0_digest,
+        };
+        let f1_bytes = encode_frontier_successor(f1, f0, header_len, &f0_digest, f1_off, phys, p0)?;
+
+        let mut wal = Vec::new();
+        wal.extend_from_slice(&header.encode()?);
+        wal.extend_from_slice(&f0_bytes);
+        wal.extend_from_slice(&data_frame);
+        wal.extend_from_slice(&packed_frame);
+        wal.extend_from_slice(&f1_bytes);
+        let sealed_end = u64::try_from(wal.len())?;
+
+        let active = ActiveBoundary {
+            timeline_id: header.timeline_id.0,
+            archive_epoch_id: header.archive_epoch_id.0,
+            segment_id: header.segment_id.0,
+            incarnation: header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: header.flags,
+            ticket_end: 4,
+            durable_end: f1_off,
+            last_commit_ts: 4,
+            prefix_digest: p,
+        };
+        let (seal, encoded) = build_v8_seal_from_reader(
+            &mut std::io::Cursor::new(&wal),
+            sealed_end,
+            active,
+            header.predecessor,
+        )?;
+        assert_eq!(seal.entries.len(), 4);
+        assert_eq!(seal.entries[0].packed_record_index, None);
+        assert_eq!(seal.entries[1].packed_record_index, Some(0));
+        assert_eq!(seal.entries[2].packed_record_index, Some(1));
+        assert_eq!(seal.entries[3].packed_record_index, Some(2));
+        let decoded = V8Seal::decode(&encoded, sealed_end)?;
+        decoded.verify_wal(&wal)?;
+        assert_eq!(
+            decoded.decode_wal_batches(&wal, crate::pitr::LIVE_WAL_V5_LIMITS)?,
+            vec![b0, b1, b2, b3]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn v8_seal_rejects_invalid_packed_record_indices() -> Result<()> {
+        let (_, mut base) = v8_one_batch_fixture()?;
+        let frame_len = crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64;
+        let data_off = crate::wal::v8::WAL_V8_HEADER_LEN as u64 + frame_len;
+        let flag = crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+
+        // Some(0) on flags = 0 seal must fail.
+        let mut unflagged_packed = base.clone();
+        unflagged_packed.entries[0].packed_record_index = Some(0);
+        assert!(unflagged_packed.encode().is_err());
+
+        // Singleton packed page at EOF must fail.
+        base.header.flags = flag;
+        base.boundary.active.wal_header_flags = flag;
+        let mut singleton = base.clone();
+        singleton.entries[0].packed_record_index = Some(0);
+        assert!(singleton.encode().is_err());
+
+        // Non-consecutive packed indices (0, 2) at same offset must fail.
+        let mut gap = base.clone();
+        gap.boundary.active.ticket_end = 2;
+        gap.boundary.active.last_commit_ts = 2;
+        gap.entries = vec![
+            V8SealEntry {
+                ticket: 0,
+                first_data_offset: data_off,
+                packed_record_index: Some(0),
+                commit_ts: 1,
+                recorded_at: RecordedAt { secs: 1, nanos: 0 },
+            },
+            V8SealEntry {
+                ticket: 1,
+                first_data_offset: data_off,
+                packed_record_index: Some(2),
+                commit_ts: 2,
+                recorded_at: RecordedAt { secs: 2, nanos: 0 },
+            },
+        ];
+        assert!(gap.encode().is_err());
+
+        // Valid 2-entry packed seal with corrupted marker / reserved byte must fail decode.
+        let mut valid = gap;
+        valid.entries[1].packed_record_index = Some(1);
+        let bytes = valid.encode()?;
+        assert_eq!(V8Seal::decode(&bytes, valid.boundary.sealed_end)?, valid);
+
+        let mut bad_marker = bytes.clone();
+        bad_marker[V8_HEADER_BYTES + 36] = 2;
+        let idx_crc = crc32fast::hash(&bad_marker[V8_HEADER_BYTES..]);
+        bad_marker[312..316].copy_from_slice(&idx_crc.to_be_bytes());
+        let hdr_crc = crc32fast::hash(&bad_marker[8..316]);
+        bad_marker[316..320].copy_from_slice(&hdr_crc.to_be_bytes());
+        assert!(V8Seal::decode(&bad_marker, valid.boundary.sealed_end).is_err());
+
+        let mut bad_reserved = bytes;
+        bad_reserved[V8_HEADER_BYTES + 37] = 1;
+        let idx_crc = crc32fast::hash(&bad_reserved[V8_HEADER_BYTES..]);
+        bad_reserved[312..316].copy_from_slice(&idx_crc.to_be_bytes());
+        let hdr_crc = crc32fast::hash(&bad_reserved[8..316]);
+        bad_reserved[316..320].copy_from_slice(&hdr_crc.to_be_bytes());
+        assert!(V8Seal::decode(&bad_reserved, valid.boundary.sealed_end).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn strict_seal_recovery_rejects_packed_data_and_data_exceeding_declared_ticket_end()
+    -> Result<()> {
+        use crate::wal::v8::{
+            WAL_V8_HEADER_LEN,
+            codec::{
+                WAL_V8_FRAME_LEN, WAL_V8_HEADER_FLAG_PACKED_DATA, WalV8DataFragmentHeader,
+                WalV8Frontier, WalV8Header, decode_frame_structural,
+                encode_data_fragment_frame_into, encode_frontier_successor,
+                encode_generation_zero_frontier, encode_packed_data_frame, frame_record_digest,
+            },
+            digest,
+        };
+
+        let header_len = WAL_V8_HEADER_LEN as u64;
+        let frame_len = WAL_V8_FRAME_LEN as u64;
+
+        // 1) PackedData: 2 packed pages x 4 tickets = 8 actual tickets, declared ticket_end = 2.
+        let packed_header = WalV8Header {
+            timeline_id: crate::pitr::TimelineId([0x51; 16]),
+            archive_epoch_id: crate::pitr::ArchiveEpochId([0x52; 16]),
+            segment_id: crate::pitr::SegmentId(11),
+            predecessor: ChainAnchor::Genesis {
+                archive_epoch_id: crate::pitr::ArchiveEpochId([0x52; 16]),
+            },
+            incarnation: [0x53; 16],
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+        };
+        let phys = packed_header.physical_digest()?;
+        let p0 = packed_header.initial_prefix_digest()?;
+        let f0_bytes = encode_generation_zero_frontier(phys, p0)?;
+        let f0 = WalV8Frontier::decode_body(
+            &decode_frame_structural(&f0_bytes, header_len, &phys, &p0)?.body,
+        )?;
+        let f0_digest = frame_record_digest(&f0_bytes)?;
+
+        let mut prev_p = p0;
+        let mut page1_records = Vec::new();
+        for t in 0..4_u64 {
+            let (r, _, d) = encode_v8_test_record(t, (t + 1) * 10)?;
+            prev_p = digest::advance_prefix(&prev_p, t, u64::try_from(r.len())?, &d);
+            page1_records.push(r);
+        }
+        let mut page2_records = Vec::new();
+        for t in 4..8_u64 {
+            let (r, _, d) = encode_v8_test_record(t, (t + 1) * 10)?;
+            prev_p = digest::advance_prefix(&prev_p, t, u64::try_from(r.len())?, &d);
+            page2_records.push(r);
+        }
+        let p1_refs: Vec<&[u8]> = page1_records.iter().map(Vec::as_slice).collect();
+        let p2_refs: Vec<&[u8]> = page2_records.iter().map(Vec::as_slice).collect();
+
+        let page1_off = header_len + frame_len;
+        let page2_off = page1_off + frame_len;
+        let f1_off = page2_off + frame_len;
+        let page1_frame = encode_packed_data_frame(phys, p0, page1_off, 0, &p1_refs)?;
+        let page2_frame = encode_packed_data_frame(phys, p0, page2_off, 4, &p2_refs)?;
+        let f1 = WalV8Frontier {
+            generation: 1,
+            ticket_end: 8,
+            durable_end: f1_off,
+            last_commit_ts: 80,
+            prefix_digest: prev_p,
+            previous_frontier_offset: header_len,
+            previous_frontier_digest: f0_digest,
+        };
+        let f1_bytes = encode_frontier_successor(f1, f0, header_len, &f0_digest, f1_off, phys, p0)?;
+
+        let mut packed_wal = Vec::new();
+        packed_wal.extend_from_slice(&packed_header.encode()?);
+        packed_wal.extend_from_slice(&f0_bytes);
+        packed_wal.extend_from_slice(&page1_frame);
+        packed_wal.extend_from_slice(&page2_frame);
+        packed_wal.extend_from_slice(&f1_bytes);
+        let packed_end = u64::try_from(packed_wal.len())?;
+
+        let low_declared_boundary = ActiveBoundary {
+            timeline_id: packed_header.timeline_id.0,
+            archive_epoch_id: packed_header.archive_epoch_id.0,
+            segment_id: packed_header.segment_id.0,
+            incarnation: packed_header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: packed_header.flags,
+            ticket_end: 2,
+            durable_end: f1_off,
+            last_commit_ts: 80,
+            prefix_digest: prev_p,
+        };
+        let packed_err = build_v8_seal_from_reader(
+            &mut std::io::Cursor::new(&packed_wal),
+            packed_end,
+            low_declared_boundary,
+            packed_header.predecessor,
+        )
+        .expect_err("strict seal must reject packed page exceeding declared ticket_end");
+        assert!(
+            packed_err
+                .to_string()
+                .contains("exceeds expected ticket_end"),
+            "unexpected error: {packed_err:#}"
+        );
+
+        let discovery = discover_v8_frontier_candidates(
+            &mut std::io::Cursor::new(&packed_wal),
+            packed_end,
+            &phys,
+            &p0,
+        )?;
+        let index_err = crate::wal::v8::recovery::select_sealed_candidate_for_index(
+            &mut std::io::Cursor::new(&packed_wal),
+            packed_end,
+            &discovery,
+            &[low_declared_boundary],
+            packed_header.predecessor,
+            crate::pitr::LIVE_WAL_V5_LIMITS,
+        )
+        .err()
+        .expect("strict index recovery must reject packed page exceeding declared ticket_end");
+        assert!(
+            index_err
+                .to_string()
+                .contains("exceeds expected ticket_end"),
+            "unexpected error: {index_err:#}"
+        );
+
+        // 2) Ordinary DATA: 2 DATA frames, declared ticket_end = 1.
+        let data_header = WalV8Header {
+            flags: 0,
+            segment_id: crate::pitr::SegmentId(12),
+            ..packed_header
+        };
+        let d_phys = data_header.physical_digest()?;
+        let d_p0 = data_header.initial_prefix_digest()?;
+        let d_f0_bytes = encode_generation_zero_frontier(d_phys, d_p0)?;
+        let d_f0 = WalV8Frontier::decode_body(
+            &decode_frame_structural(&d_f0_bytes, header_len, &d_phys, &d_p0)?.body,
+        )?;
+        let d_f0_digest = frame_record_digest(&d_f0_bytes)?;
+        let (dr0, _, dd0) = encode_v8_test_record(0, 10)?;
+        let (dr1, _, dd1) = encode_v8_test_record(1, 20)?;
+        let dp1 = digest::advance_prefix(&d_p0, 0, u64::try_from(dr0.len())?, &dd0);
+        let dp2 = digest::advance_prefix(&dp1, 1, u64::try_from(dr1.len())?, &dd1);
+        let d0_off = header_len + frame_len;
+        let d1_off = d0_off + frame_len;
+        let df1_off = d1_off + frame_len;
+        let mut df0_frame = vec![0_u8; WAL_V8_FRAME_LEN];
+        encode_data_fragment_frame_into::<true>(
+            d_phys,
+            d_p0,
+            d0_off,
+            WalV8DataFragmentHeader {
+                segment_ticket: 0,
+                fragment_index: 0,
+                fragment_count: 1,
+                batch_bytes: u64::try_from(dr0.len())?,
+            },
+            &dr0,
+            &mut df0_frame,
+        )?;
+        let mut df1_frame = vec![0_u8; WAL_V8_FRAME_LEN];
+        encode_data_fragment_frame_into::<true>(
+            d_phys,
+            d_p0,
+            d1_off,
+            WalV8DataFragmentHeader {
+                segment_ticket: 1,
+                fragment_index: 0,
+                fragment_count: 1,
+                batch_bytes: u64::try_from(dr1.len())?,
+            },
+            &dr1,
+            &mut df1_frame,
+        )?;
+        let df1 = WalV8Frontier {
+            generation: 1,
+            ticket_end: 2,
+            durable_end: df1_off,
+            last_commit_ts: 20,
+            prefix_digest: dp2,
+            previous_frontier_offset: header_len,
+            previous_frontier_digest: d_f0_digest,
+        };
+        let df1_bytes =
+            encode_frontier_successor(df1, d_f0, header_len, &d_f0_digest, df1_off, d_phys, d_p0)?;
+        let mut data_wal = Vec::new();
+        data_wal.extend_from_slice(&data_header.encode()?);
+        data_wal.extend_from_slice(&d_f0_bytes);
+        data_wal.extend_from_slice(&df0_frame);
+        data_wal.extend_from_slice(&df1_frame);
+        data_wal.extend_from_slice(&df1_bytes);
+        let data_end = u64::try_from(data_wal.len())?;
+
+        let low_data_boundary = ActiveBoundary {
+            timeline_id: data_header.timeline_id.0,
+            archive_epoch_id: data_header.archive_epoch_id.0,
+            segment_id: data_header.segment_id.0,
+            incarnation: data_header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: 0,
+            ticket_end: 1,
+            durable_end: df1_off,
+            last_commit_ts: 20,
+            prefix_digest: dp2,
+        };
+        let data_err = build_v8_seal_from_reader(
+            &mut std::io::Cursor::new(&data_wal),
+            data_end,
+            low_data_boundary,
+            data_header.predecessor,
+        )
+        .expect_err("strict seal must reject DATA ticket exceeding declared ticket_end");
+        assert!(
+            data_err.to_string().contains("exceeds expected ticket_end"),
+            "unexpected error: {data_err:#}"
+        );
 
         Ok(())
     }

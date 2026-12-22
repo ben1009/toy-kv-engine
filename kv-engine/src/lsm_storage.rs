@@ -13110,9 +13110,10 @@ impl LsmStorageInner {
                 let immutable_boundary = obligation
                     .immutable_boundary
                     .ok_or_else(|| anyhow!("sealed v8 predecessor has no immutable boundary"))?;
-                crate::pitr::seal::V8Seal::validation_memory_bytes(
+                crate::pitr::seal::V8Seal::validation_memory_bytes_for_flags(
                     immutable_boundary.sealed_end,
                     immutable_boundary.active.ticket_end,
+                    immutable_boundary.active.wal_header_flags,
                 )?
             }
             PitrWalFormat::Unspecified | PitrWalFormat::V7 => 0,
@@ -13314,14 +13315,16 @@ impl LsmStorageInner {
     fn v8_recovery_validation_memory_bytes(
         max_segment_bytes: u64,
         source_file_len: u64,
+        wal_header_flags: u16,
     ) -> Result<u64> {
         ensure!(
             source_file_len <= crate::wal::MAX_WAL_FILE_SIZE,
             "Active v8 WAL source exceeds the WAL format limit"
         );
 
-        crate::pitr::seal::V8Seal::max_validation_memory_bytes(
+        crate::pitr::seal::V8Seal::max_validation_memory_bytes_for_flags(
             max_segment_bytes.max(source_file_len),
+            wal_header_flags,
         )
     }
 
@@ -13393,8 +13396,17 @@ impl LsmStorageInner {
                 max_segment_bytes
             }
         };
-        let max_seal_preparation_memory_bytes =
-            crate::pitr::seal::V7Seal::max_preparation_memory_bytes(max_segment_bytes)?;
+        let active_v8_header_flags = state
+            .active_boundary
+            .filter(|boundary| boundary.wal_format == crate::pitr::manifest::PitrWalFormat::V8)
+            .map(|boundary| boundary.wal_header_flags);
+        let max_seal_preparation_memory_bytes = match active_v8_header_flags {
+            Some(flags) => crate::pitr::seal::V8Seal::max_preparation_memory_bytes_for_flags(
+                max_segment_bytes,
+                flags,
+            )?,
+            None => crate::pitr::seal::V7Seal::max_preparation_memory_bytes(max_segment_bytes)?,
+        };
         let ordinary_buffer_memory_bytes = max_segment_bytes
             .checked_mul(2)
             .ok_or_else(|| anyhow!("v7 buffer-memory limit overflows"))?
@@ -13411,12 +13423,20 @@ impl LsmStorageInner {
         // A coalesced group can share one terminal FRONTIER across every
         // one-frame DATA batch. Reserve the index for that physical maximum:
         // header + generation zero + DATA frames + one terminal FRONTIER.
-        let max_seal_index_bytes = max_segment_bytes
-            .checked_sub(active_fixed_bytes)
-            .and_then(|bytes| bytes.checked_sub(WAL_V7_FRAME_LEN as u64))
-            .unwrap_or_default()
-            .checked_div(WAL_V7_FRAME_LEN as u64)
-            .unwrap_or_default()
+        // For v8 segments with PACKED_DATA, scale by the per-page record cap.
+        let max_seal_index_entries = match active_v8_header_flags {
+            Some(flags) => u64::try_from(crate::pitr::seal::V8Seal::max_entry_count_for_flags(
+                max_segment_bytes,
+                flags,
+            )?)?,
+            None => max_segment_bytes
+                .checked_sub(active_fixed_bytes)
+                .and_then(|bytes| bytes.checked_sub(WAL_V7_FRAME_LEN as u64))
+                .unwrap_or_default()
+                .checked_div(WAL_V7_FRAME_LEN as u64)
+                .unwrap_or_default(),
+        };
+        let max_seal_index_bytes = max_seal_index_entries
             .checked_mul(std::mem::size_of::<u64>() as u64)
             .ok_or_else(|| anyhow!("v7 seal-index limit overflows"))?;
         let ledger = WalV7ResourceLedger::new_with_maintenance_buffer_reserve(
@@ -15052,6 +15072,7 @@ impl LsmStorageInner {
                             Self::v8_recovery_validation_memory_bytes(
                                 max_segment_bytes,
                                 source_file_len,
+                                header.flags,
                             )?;
                         let (retained_resources, recovery_workspace, _) =
                             Self::reserve_v7_active_recovery_workspace_with_buffer_memory(
@@ -22251,7 +22272,8 @@ impl LsmStorageInner {
                 && header.archive_epoch_id.0 == active_boundary.archive_epoch_id
                 && header.segment_id.0 == segment_id
                 && header.incarnation == active_boundary.incarnation
-                && header.predecessor == predecessor,
+                && header.predecessor == predecessor
+                && header.flags == active_boundary.wal_header_flags,
             "Active v8 WAL header differs from its persisted identity"
         );
         let expected_empty_boundary = crate::pitr::manifest::ActiveBoundary {
@@ -22264,7 +22286,7 @@ impl LsmStorageInner {
             durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: header.initial_prefix_digest()?,
-            wal_header_flags: 0,
+            wal_header_flags: header.flags,
         };
         ensure!(
             empty_boundary == expected_empty_boundary,
@@ -22359,9 +22381,10 @@ impl LsmStorageInner {
                 )
             };
 
-        let preparation_memory = crate::pitr::seal::V8Seal::preparation_memory_bytes(
+        let preparation_memory = crate::pitr::seal::V8Seal::preparation_memory_bytes_for_flags(
             sealed_end,
             active_boundary.ticket_end,
+            header.flags,
         )?;
         let reservation = reservation_owner
             .reserve_maintenance_preparation_resources(
@@ -22415,7 +22438,11 @@ impl LsmStorageInner {
             }
         }
         ensure!(
-            bytes.len() <= crate::pitr::seal::V8Seal::max_encoded_len(max_segment_bytes)?,
+            bytes.len()
+                <= crate::pitr::seal::V8Seal::max_encoded_len_for_flags(
+                    max_segment_bytes,
+                    header.flags,
+                )?,
             "v8 PITR seal sidecar exceeds the persisted segment limit"
         );
 
@@ -26842,17 +26869,33 @@ mod tests {
         let configured_limit = 1 << 20;
         let source_len = configured_limit + crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64 + 17;
         let configured_memory =
-            crate::pitr::seal::V8Seal::max_validation_memory_bytes(configured_limit)?;
-        let source_memory = crate::pitr::seal::V8Seal::max_validation_memory_bytes(source_len)?;
+            crate::pitr::seal::V8Seal::max_validation_memory_bytes_for_flags(configured_limit, 0)?;
+        let source_memory =
+            crate::pitr::seal::V8Seal::max_validation_memory_bytes_for_flags(source_len, 0)?;
+        let packed_source_memory =
+            crate::pitr::seal::V8Seal::max_validation_memory_bytes_for_flags(
+                source_len,
+                crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
+            )?;
         assert!(source_memory > configured_memory);
+        assert!(packed_source_memory > source_memory);
         assert_eq!(
-            LsmStorageInner::v8_recovery_validation_memory_bytes(configured_limit, source_len)?,
+            LsmStorageInner::v8_recovery_validation_memory_bytes(configured_limit, source_len, 0)?,
             source_memory
+        );
+        assert_eq!(
+            LsmStorageInner::v8_recovery_validation_memory_bytes(
+                configured_limit,
+                source_len,
+                crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA,
+            )?,
+            packed_source_memory
         );
         assert!(
             LsmStorageInner::v8_recovery_validation_memory_bytes(
                 configured_limit,
                 crate::wal::MAX_WAL_FILE_SIZE + 1,
+                0,
             )
             .is_err()
         );
@@ -26880,6 +26923,97 @@ mod tests {
             std::fs::metadata(&wal_path)?.len(),
             crate::wal::MAX_WAL_FILE_SIZE + 1
         );
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_packed_data_recovery_workspace_scales_seal_index_and_buffer_reserve() -> anyhow::Result<()>
+    {
+        use crate::pitr::manifest::{
+            ActiveBoundary, PersistedChainAnchor, PersistedPitrConfig, PitrMode, PitrState,
+            PitrWalFormat,
+        };
+        use crate::pitr::seal::V8Seal;
+        use crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+
+        let directory = tempdir()?;
+        let database = directory.path();
+        let max_segment_bytes = 16 * 1024_u64;
+        let config = PersistedPitrConfig {
+            archive_interval_ms: 1000,
+            max_segment_bytes,
+            max_unarchived_bytes: 64 * 1024,
+            max_source_spool_bytes: 64 * 1024,
+        };
+        let make_state = |wal_header_flags: u16| PitrState {
+            mode: PitrMode::Enabled,
+            config: Some(config.clone()),
+            database_timeline_id: Some([1; 16]),
+            archive_epoch_id: Some([2; 16]),
+            next_segment_id: 2,
+            active_segment_id: Some(1),
+            predecessor_anchor: Some(PersistedChainAnchor::Genesis {
+                archive_epoch_id: [2; 16],
+            }),
+            active_boundary: Some(ActiveBoundary {
+                timeline_id: [1; 16],
+                archive_epoch_id: [2; 16],
+                segment_id: 1,
+                incarnation: [3; 16],
+                wal_format: PitrWalFormat::V8,
+                wal_header_flags,
+                ticket_end: 0,
+                durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
+                last_commit_ts: 0,
+                prefix_digest: [4; 32],
+            }),
+            ..PitrState::default()
+        };
+
+        let plain_state = make_state(0);
+        let packed_state = make_state(WAL_V8_HEADER_FLAG_PACKED_DATA);
+        let source_len = 8 * 1024_u64;
+        let (_, plain_workspace, plain_seal_index_bytes) =
+            LsmStorageInner::reserve_v7_active_recovery_workspace_with_buffer_memory(
+                &plain_state,
+                database,
+                1,
+                source_len,
+                source_len,
+                0,
+            )?;
+        let (_, packed_workspace, packed_seal_index_bytes) =
+            LsmStorageInner::reserve_v7_active_recovery_workspace_with_buffer_memory(
+                &packed_state,
+                database,
+                1,
+                source_len,
+                source_len,
+                0,
+            )?;
+
+        let expected_plain_entries =
+            u64::try_from(V8Seal::max_entry_count_for_flags(max_segment_bytes, 0)?)?;
+        let expected_packed_entries = u64::try_from(V8Seal::max_entry_count_for_flags(
+            max_segment_bytes,
+            WAL_V8_HEADER_FLAG_PACKED_DATA,
+        )?)?;
+        assert_eq!(
+            plain_seal_index_bytes,
+            expected_plain_entries * std::mem::size_of::<u64>() as u64
+        );
+        assert_eq!(
+            packed_seal_index_bytes,
+            expected_packed_entries * std::mem::size_of::<u64>() as u64
+        );
+        assert!(packed_seal_index_bytes > plain_seal_index_bytes);
+        // For a 16 KiB packed segment (1 DATA frame), seal index must hold >= 2 tickets.
+        assert!(expected_packed_entries >= 2);
+        assert_eq!(expected_plain_entries, 1);
+        drop(plain_workspace);
+        drop(packed_workspace);
 
         Ok(())
     }
@@ -27223,9 +27357,10 @@ mod tests {
             wal_path.parent().unwrap(),
             successor_image_len,
         )?;
-        let preparation_memory = crate::pitr::seal::V8Seal::preparation_memory_bytes(
+        let preparation_memory = crate::pitr::seal::V8Seal::preparation_memory_bytes_for_flags(
             sealed_end,
             active_boundary.ticket_end,
+            active_boundary.wal_header_flags,
         )?;
         let prepared_resources = image_owner.snapshot();
         assert_eq!(
@@ -30309,8 +30444,11 @@ mod tests {
         source_obligation.state = ObligationState::Sealed;
         source_obligation.successor_segment_id = successor_id;
 
-        let v8_validation_buffer_bytes =
-            V8Seal::validation_memory_bytes(sealed_end, active.ticket_end)?;
+        let v8_validation_buffer_bytes = V8Seal::validation_memory_bytes_for_flags(
+            sealed_end,
+            active.ticket_end,
+            active.wal_header_flags,
+        )?;
         let (retained, validation_workspace, _) =
             LsmStorageInner::reserve_v7_active_recovery_workspace_with_buffer_memory(
                 &successor_state,
@@ -30689,6 +30827,7 @@ mod tests {
             entries: vec![V8SealEntry {
                 ticket: 0,
                 first_data_offset,
+                packed_record_index: None,
                 commit_ts: batch.commit_ts,
                 recorded_at,
             }],
