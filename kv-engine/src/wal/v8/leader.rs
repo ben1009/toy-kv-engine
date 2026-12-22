@@ -48332,29 +48332,51 @@ mod tests {
         let coord_mode_eff = WalV8EffectiveConfig::resolve(&coord_mode_req, &probe, true)?;
         assert!(!coord_mode_eff.deferred_placement);
 
-        // Disabled when extent policy is blocking FallocateOnly.
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Ok(o_direct_probe) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(libc::O_DIRECT)
-            .open(dir.path().join("probe_direct.wal"))
-        {
-            let mut fallocate_req = WalV8RequestedConfig::native_async();
-            fallocate_req.deferred_placement = true;
-            fallocate_req.extent_fallocate_only = true;
-            if let Ok(fallocate_eff) =
-                WalV8EffectiveConfig::resolve(&fallocate_req, &o_direct_probe, true)
-            {
-                assert_eq!(
-                    fallocate_eff.extent_policy,
-                    WalV8ExtentPreparationPolicy::FallocateOnly
-                );
-                assert!(!fallocate_eff.deferred_placement);
-            }
-        }
+        // Explicit extent strategy matrix via resolve_with_test_override.
+        let fallocate_eff = WalV8EffectiveConfig::resolve_with_test_override(
+            &req,
+            &probe,
+            true,
+            Some((
+                WalV8ExtentPreparationStrategy::FallocateOnly,
+                WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES,
+            )),
+        )?;
+        assert_eq!(
+            fallocate_eff.extent_policy,
+            WalV8ExtentPreparationPolicy::FallocateOnly
+        );
+        assert!(!fallocate_eff.deferred_placement);
+
+        let lookahead_fallocate_eff = WalV8EffectiveConfig::resolve_with_test_override(
+            &req,
+            &probe,
+            true,
+            Some((
+                WalV8ExtentPreparationStrategy::LookaheadFallocateOnly,
+                WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES,
+            )),
+        )?;
+        assert_eq!(
+            lookahead_fallocate_eff.extent_policy,
+            WalV8ExtentPreparationPolicy::LookaheadFallocateOnly
+        );
+        assert!(lookahead_fallocate_eff.deferred_placement);
+
+        let point_only_eff = WalV8EffectiveConfig::resolve_with_test_override(
+            &req,
+            &probe,
+            true,
+            Some((
+                WalV8ExtentPreparationStrategy::PointOnlyLookahead,
+                WAL_V8_PRODUCTION_EXTENT_WINDOW_BYTES,
+            )),
+        )?;
+        assert_eq!(
+            point_only_eff.extent_policy,
+            WalV8ExtentPreparationPolicy::PointOnlyLookahead
+        );
+        assert!(point_only_eff.deferred_placement);
 
         Ok(())
     }
