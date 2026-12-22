@@ -1158,6 +1158,27 @@ impl FrontierAllocatorState {
         max_file_size: u64,
         register: impl FnOnce(u64, u64) -> Result<()>,
     ) -> Result<(u64, u64)> {
+        self.try_place_tickets(
+            ticket_start,
+            ticket_count,
+            actual_data_bytes,
+            max_file_size,
+            |start, end| {
+                register(start, end)?;
+                Ok(true)
+            },
+        )?
+        .ok_or_else(|| anyhow::anyhow!("v8 blocking placement unexpectedly returned busy"))
+    }
+
+    fn try_place_tickets(
+        &mut self,
+        ticket_start: u64,
+        ticket_count: u64,
+        actual_data_bytes: u64,
+        max_file_size: u64,
+        register: impl FnOnce(u64, u64) -> Result<bool>,
+    ) -> Result<Option<(u64, u64)>> {
         ensure!(!self.poisoned, "v8 Parallel coordinator is poisoned");
         ensure!(
             ticket_count > 0,
@@ -1210,13 +1231,15 @@ impl FrontierAllocatorState {
             data_end <= max_file_size,
             "v8 physical DATA allocation exceeds the configured segment limit"
         );
-        register(first_data_offset, data_end)?;
+        if !register(first_data_offset, data_end)? {
+            return Ok(None);
+        }
         self.unplaced_ticket_data_bytes.drain(..count);
         self.next_data_offset = data_end;
         self.placed_ticket_end = ticket_end;
         self.unplaced_data_bytes = remaining_unplaced;
         self.debug_assert_invariants();
-        Ok((first_data_offset, data_end))
+        Ok(Some((first_data_offset, data_end)))
     }
 
     fn reserve_frontier_frame(
@@ -2666,7 +2689,7 @@ impl WalV8ParallelCoordinator {
         register: F,
     ) -> Result<Option<(u64, u64)>>
     where
-        F: FnOnce(u64, u64) -> Result<()>,
+        F: FnOnce(u64, u64) -> Result<bool>,
     {
         ensure!(
             ticket_count == 1,
@@ -2680,13 +2703,16 @@ impl WalV8ParallelCoordinator {
             "v8 single-ticket placement actual_data_bytes ({actual_data_bytes}) must match reserved bytes ({:?})",
             alloc.peek_next_unplaced_reservation()
         );
-        let range = alloc.place_tickets(
+        let Some(range) = alloc.try_place_tickets(
             ticket_start,
             ticket_count,
             actual_data_bytes,
             self.inner.max_file_size,
             register,
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         self.inner
             .placed_ticket_end
             .store(alloc.placed_ticket_end, Ordering::Release);
