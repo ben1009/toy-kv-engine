@@ -15459,6 +15459,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     );
                 }
                 ExtentReadiness::BackgroundPending => {
+                    self.deferred_retry_after = None;
                     self.deferred_extent_pending_deadline = Some(now + Duration::from_micros(200));
                     extent_blocked = true;
                     break;
@@ -15542,6 +15543,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                         ready_tickets.push(item);
                     }
                     ExtentReadiness::BackgroundPending => {
+                        self.deferred_retry_after = None;
                         self.deferred_extent_pending_deadline =
                             Some(now + Duration::from_micros(200));
                         self.pending_extent_tickets.push_back(item);
