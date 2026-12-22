@@ -266,6 +266,15 @@ pub(crate) fn required_source_objects(
             bytes: Some(segment.wal_bytes),
             wal_digest_policy,
         });
+        let seal_bytes = match segment.wal_format_version {
+            crate::wal::format::WAL_FORMAT_VERSION_V8 => Some(
+                crate::pitr::seal::V8Seal::encoded_len_for_entry_count(segment.batch_count)?,
+            ),
+            crate::wal::format::WAL_FORMAT_VERSION_V7 => Some(
+                crate::pitr::seal::V7Seal::encoded_len_for_entry_count(segment.batch_count)?,
+            ),
+            _ => None,
+        };
         objects.push(PitrRestoreSourceObject {
             segment_id: *segment_id,
             kind: ArchiveObjectKind::Seal,
@@ -277,7 +286,7 @@ pub(crate) fn required_source_objects(
                 segment.seal_digest,
             ),
             digest: segment.seal_digest,
-            bytes: None,
+            bytes: seal_bytes,
             wal_digest_policy,
         });
     }

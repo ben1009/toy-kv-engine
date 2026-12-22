@@ -17,7 +17,8 @@ use crate::pitr::manifest::ImmutableBoundary;
 use crate::pitr::{ArchiveEpochId, ChainAnchor, RecordedAt, SegmentAnchor, SegmentId, TimelineId};
 
 const MAGIC: [u8; 4] = *b"PITR";
-const VERSION: u16 = 1;
+const VERSION_V1: u16 = 1;
+const VERSION_V2: u16 = 2;
 const FRAME_HEADER_BYTES: usize = 4 + 2 + 4 + 8 + 4;
 const FRAME_TRAILER_BYTES: usize = 4;
 const RECORD_DIGEST_BYTES: usize = 32;
@@ -277,10 +278,7 @@ impl SegmentMetadata {
     }
 
     fn validate_v8_boundary(&self, boundary: &ImmutableBoundary) -> Result<()> {
-        use crate::wal::v8::{
-            WAL_V8_HEADER_LEN,
-            codec::{WAL_V8_FRAME_LEN, WalV8Header},
-        };
+        use crate::wal::v8::codec::{WAL_V8_FRAME_LEN, WalV8Header};
 
         boundary.validate()?;
         let active = boundary.active;
@@ -309,9 +307,10 @@ impl SegmentMetadata {
             boundary.sealed_end <= crate::wal::MAX_WAL_FILE_SIZE,
             "v8 catalog sealed image exceeds the WAL format limit"
         );
-        let fixed_bytes = (WAL_V8_HEADER_LEN + 2 * WAL_V8_FRAME_LEN) as u64;
-        let max_batch_count =
-            boundary.sealed_end.saturating_sub(fixed_bytes) / WAL_V8_FRAME_LEN as u64;
+        let max_batch_count = u64::try_from(crate::pitr::seal::V8Seal::max_entry_count_for_flags(
+            boundary.sealed_end,
+            active.wal_header_flags,
+        )?)?;
         ensure!(
             self.batch_count <= max_batch_count,
             "v8 catalog batch count exceeds its sealed image capacity"
@@ -536,7 +535,10 @@ pub(crate) fn replay_catalog_with_limits(
             "invalid PITR catalog magic"
         );
         let version = u16::from_be_bytes(input[offset + 4..offset + 6].try_into().unwrap());
-        ensure!(version == VERSION, "unsupported PITR catalog version");
+        ensure!(
+            matches!(version, VERSION_V1 | VERSION_V2),
+            "unsupported PITR catalog version"
+        );
         let payload_len = usize::try_from(u32::from_be_bytes(
             input[offset + 6..offset + 10].try_into().unwrap(),
         ))
@@ -578,6 +580,7 @@ pub(crate) fn replay_catalog_with_limits(
         );
         let record = decode_record(
             payload,
+            version,
             limits.max_snapshot_items,
             limits.max_decoded_state_bytes,
         )?;
@@ -635,12 +638,34 @@ pub(crate) fn replay_catalog_with_limits(
     })
 }
 
+fn record_requires_v2(record: &PitrCatalogRecord) -> bool {
+    let metadata_requires_v2 = |metadata: &SegmentMetadata| {
+        metadata.wal_format_version == crate::wal::format::WAL_FORMAT_VERSION_V8
+            && metadata
+                .immutable_boundary
+                .as_deref()
+                .is_some_and(|boundary| boundary.active.wal_header_flags != 0)
+    };
+    match record {
+        PitrCatalogRecord::CommitSegment { metadata } => metadata_requires_v2(metadata),
+        PitrCatalogRecord::CoverageBreak(_) => false,
+        PitrCatalogRecord::RetentionSnapshot(snapshot) => {
+            snapshot.segments.iter().any(metadata_requires_v2)
+        }
+    }
+}
+
 fn encode_frame(
     sequence: u64,
     record: &PitrCatalogRecord,
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>> {
-    let body = encode_record(record)?;
+    let version = if record_requires_v2(record) {
+        VERSION_V2
+    } else {
+        VERSION_V1
+    };
+    let body = encode_record(record, version)?;
     let mut payload = Vec::with_capacity(1 + body.len() + RECORD_DIGEST_BYTES);
     payload.push(record_tag(record));
     payload.extend_from_slice(&body);
@@ -654,7 +679,7 @@ fn encode_frame(
         .map_err(|_| anyhow::anyhow!("catalog payload exceeds wire format"))?;
     let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + payload.len() + FRAME_TRAILER_BYTES);
     frame.extend_from_slice(&MAGIC);
-    frame.extend_from_slice(&VERSION.to_be_bytes());
+    frame.extend_from_slice(&version.to_be_bytes());
     frame.extend_from_slice(&payload_len.to_be_bytes());
     frame.extend_from_slice(&sequence.to_be_bytes());
     let header_crc = crc32fast::hash(&frame[4..]);
@@ -674,11 +699,13 @@ fn record_tag(record: &PitrCatalogRecord) -> u8 {
     }
 }
 
-fn encode_record(record: &PitrCatalogRecord) -> Result<Vec<u8>> {
+fn encode_record(record: &PitrCatalogRecord, catalog_version: u16) -> Result<Vec<u8>> {
     let mut out = Vec::new();
 
     match record {
-        PitrCatalogRecord::CommitSegment { metadata } => encode_metadata(&mut out, metadata)?,
+        PitrCatalogRecord::CommitSegment { metadata } => {
+            encode_metadata(&mut out, metadata, catalog_version)?;
+        }
         PitrCatalogRecord::CoverageBreak(break_record) => encode_break(&mut out, break_record)?,
         PitrCatalogRecord::RetentionSnapshot(snapshot) => {
             put_bytes(&mut out, &snapshot.repository_id);
@@ -692,7 +719,7 @@ fn encode_record(record: &PitrCatalogRecord) -> Result<Vec<u8>> {
             }
             put_u64(&mut out, snapshot.segments.len() as u64);
             for metadata in &snapshot.segments {
-                encode_metadata(&mut out, metadata)?;
+                encode_metadata(&mut out, metadata, catalog_version)?;
             }
             put_u64(&mut out, snapshot.breaks.len() as u64);
             for break_record in &snapshot.breaks {
@@ -710,6 +737,7 @@ fn encode_record(record: &PitrCatalogRecord) -> Result<Vec<u8>> {
 
 fn decode_record(
     input: &[u8],
+    catalog_version: u16,
     max_snapshot_items: usize,
     max_decoded_state_bytes: usize,
 ) -> Result<PitrCatalogRecord> {
@@ -728,6 +756,7 @@ fn decode_record(
         1 => PitrCatalogRecord::CommitSegment {
             metadata: decode_metadata(
                 record_body,
+                catalog_version,
                 max_decoded_state_bytes.saturating_sub(std::mem::size_of::<PitrCatalogRecord>()),
             )?,
         },
@@ -783,6 +812,7 @@ fn decode_record(
             for _ in 0..segment_count {
                 let (metadata, used) = decode_metadata_prefix(
                     cursor.rest(),
+                    catalog_version,
                     max_decoded_state_bytes.saturating_sub(snapshot_allocation),
                 )?;
                 snapshot_allocation = snapshot_allocation
@@ -1213,7 +1243,11 @@ impl ReplayValidator {
     }
 }
 
-fn encode_metadata(out: &mut Vec<u8>, metadata: &SegmentMetadata) -> Result<()> {
+fn encode_metadata(
+    out: &mut Vec<u8>,
+    metadata: &SegmentMetadata,
+    catalog_version: u16,
+) -> Result<()> {
     metadata.validate()?;
     put_bytes(out, &metadata.key.repository_id);
     put_bytes(out, &metadata.key.timeline_id.0);
@@ -1232,14 +1266,20 @@ fn encode_metadata(out: &mut Vec<u8>, metadata: &SegmentMetadata) -> Result<()> 
     put_bytes(out, &metadata.seal_digest);
     put_bytes(out, &metadata.source_identity);
     if let Some(boundary) = metadata.immutable_boundary.as_deref() {
-        encode_immutable_boundary(out, *boundary);
+        let include_v8_header_flags = catalog_version == VERSION_V2
+            && boundary.active.wal_format == crate::pitr::manifest::PitrWalFormat::V8;
+        encode_immutable_boundary(out, *boundary, include_v8_header_flags)?;
     }
 
     Ok(())
 }
 
-fn decode_metadata(input: &[u8], max_owned_bytes: usize) -> Result<SegmentMetadata> {
-    let (metadata, used) = decode_metadata_prefix(input, max_owned_bytes)?;
+fn decode_metadata(
+    input: &[u8],
+    catalog_version: u16,
+    max_owned_bytes: usize,
+) -> Result<SegmentMetadata> {
+    let (metadata, used) = decode_metadata_prefix(input, catalog_version, max_owned_bytes)?;
     ensure!(used == input.len(), "trailing bytes in segment metadata");
 
     Ok(metadata)
@@ -1247,6 +1287,7 @@ fn decode_metadata(input: &[u8], max_owned_bytes: usize) -> Result<SegmentMetada
 
 fn decode_metadata_prefix(
     input: &[u8],
+    catalog_version: u16,
     max_owned_bytes: usize,
 ) -> Result<(SegmentMetadata, usize)> {
     let mut cursor = Cursor::new(input);
@@ -1278,6 +1319,7 @@ fn decode_metadata_prefix(
             Some(Box::new(decode_immutable_boundary(
                 &mut cursor,
                 crate::pitr::manifest::PitrWalFormat::V7,
+                false,
             )?))
         }
         3 if wal_format_version == crate::wal::format::WAL_FORMAT_VERSION_V8 => {
@@ -1288,6 +1330,7 @@ fn decode_metadata_prefix(
             Some(Box::new(decode_immutable_boundary(
                 &mut cursor,
                 crate::pitr::manifest::PitrWalFormat::V8,
+                catalog_version == VERSION_V2,
             )?))
         }
         _ => bail!("unsupported PITR WAL/seal descriptor"),
@@ -1313,7 +1356,11 @@ fn decode_metadata_prefix(
     Ok((metadata, cursor.position()))
 }
 
-fn encode_immutable_boundary(out: &mut Vec<u8>, boundary: ImmutableBoundary) {
+fn encode_immutable_boundary(
+    out: &mut Vec<u8>,
+    boundary: ImmutableBoundary,
+    include_v8_header_flags: bool,
+) -> Result<()> {
     let active = boundary.active;
     put_bytes(out, &active.timeline_id);
     put_bytes(out, &active.archive_epoch_id);
@@ -1326,29 +1373,56 @@ fn encode_immutable_boundary(out: &mut Vec<u8>, boundary: ImmutableBoundary) {
     put_u64(out, boundary.sealed_end);
     put_bytes(out, &boundary.terminal_frontier_digest);
     put_bytes(out, &boundary.wal_digest);
+    if include_v8_header_flags {
+        put_u16(out, active.wal_header_flags);
+    } else {
+        ensure!(
+            active.wal_header_flags == 0,
+            "v8 header flags require catalog v2 frame"
+        );
+    }
+
+    Ok(())
 }
 
 fn decode_immutable_boundary(
     cursor: &mut Cursor<'_>,
     wal_format: crate::pitr::manifest::PitrWalFormat,
+    include_v8_header_flags: bool,
 ) -> Result<ImmutableBoundary> {
+    let timeline_id = cursor.fixed()?;
+    let archive_epoch_id = cursor.fixed()?;
+    let segment_id = cursor.u64()?;
+    let incarnation = cursor.fixed()?;
+    let ticket_end = cursor.u64()?;
+    let durable_end = cursor.u64()?;
+    let last_commit_ts = cursor.u64()?;
+    let prefix_digest = cursor.fixed()?;
+    let sealed_end = cursor.u64()?;
+    let terminal_frontier_digest = cursor.fixed()?;
+    let wal_digest = cursor.fixed()?;
+    let wal_header_flags = if include_v8_header_flags {
+        cursor.u16()?
+    } else {
+        0
+    };
     let active = crate::pitr::manifest::ActiveBoundary {
-        timeline_id: cursor.fixed()?,
-        archive_epoch_id: cursor.fixed()?,
-        segment_id: cursor.u64()?,
-        incarnation: cursor.fixed()?,
+        timeline_id,
+        archive_epoch_id,
+        segment_id,
+        incarnation,
         wal_format,
-        ticket_end: cursor.u64()?,
-        durable_end: cursor.u64()?,
-        last_commit_ts: cursor.u64()?,
-        prefix_digest: cursor.fixed()?,
-        wal_header_flags: 0,
+        ticket_end,
+        durable_end,
+        last_commit_ts,
+        prefix_digest,
+        wal_header_flags,
     };
     let boundary = ImmutableBoundary {
         active,
-        sealed_end: cursor.u64()?,
-        terminal_frontier_digest: cursor.fixed()?,
-        wal_digest: cursor.fixed()?,
+        sealed_end,
+        terminal_frontier_digest,
+        wal_digest,
     };
     boundary.validate()?;
 
@@ -1934,13 +2008,18 @@ mod tests {
         legacy.seal_format_version = 1;
         legacy.immutable_boundary = None;
         let mut wire_metadata = Vec::new();
-        encode_metadata(&mut wire_metadata, &legacy).unwrap();
+        encode_metadata(&mut wire_metadata, &legacy, VERSION_V1).unwrap();
         let version_offset = 3 * 16 + 8;
         wire_metadata[version_offset..version_offset + 2]
             .copy_from_slice(&metadata.wal_format_version.to_be_bytes());
         wire_metadata[version_offset + 2..version_offset + 4]
             .copy_from_slice(&metadata.seal_format_version.to_be_bytes());
-        encode_immutable_boundary(&mut wire_metadata, *metadata.immutable_boundary.unwrap());
+        encode_immutable_boundary(
+            &mut wire_metadata,
+            *metadata.immutable_boundary.unwrap(),
+            false,
+        )
+        .unwrap();
 
         let baseline = if metadata.batch_count == 0 {
             empty_v7_metadata(1, metadata.predecessor)
@@ -2385,13 +2464,14 @@ mod tests {
             );
 
             let payload = &encoded[FRAME_HEADER_BYTES..encoded.len() - FRAME_TRAILER_BYTES];
-            let error = decode_record(payload, MAX_SNAPSHOT_ITEMS, decoder_base_bytes)
+            let error = decode_record(payload, VERSION_V1, MAX_SNAPSHOT_ITEMS, decoder_base_bytes)
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("metadata allocation exceeds decoded-state limit"));
             assert!(
                 decode_record(
                     payload,
+                    VERSION_V1,
                     MAX_SNAPSHOT_ITEMS,
                     decoder_base_bytes + boundary_bytes
                 )
@@ -2484,5 +2564,122 @@ mod tests {
         let mut input = first_frame;
         input.extend_from_slice(&snapshot_frame);
         assert!(replay_catalog(&input).is_err());
+    }
+
+    #[test]
+    fn v8_packed_data_catalog_v2_round_trips_and_preserves_v1_compat() {
+        use crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+
+        let genesis = ChainAnchor::Genesis {
+            archive_epoch_id: ArchiveEpochId([9; 16]),
+        };
+
+        // 1) flags = 0 V8 CommitSegment stays on VERSION_V1.
+        let plain = v8_metadata(1, genesis);
+        let plain_record = PitrCatalogRecord::CommitSegment {
+            metadata: plain.clone(),
+        };
+        let plain_frame = encode_catalog(std::slice::from_ref(&plain_record)).unwrap();
+        assert_eq!(&plain_frame[4..6], &VERSION_V1.to_be_bytes());
+        let plain_replay = replay_catalog(&plain_frame).unwrap();
+        assert_eq!(plain_replay.records, vec![plain_record.clone()]);
+
+        // 2) PACKED_DATA V8 CommitSegment with 2 tickets in a 16 KiB segment (1 DATA frame) uses
+        //    VERSION_V2 and preserves wal_header_flags.
+        let mut packed = v8_metadata(2, ChainAnchor::Segment(plain.anchor));
+        packed.batch_count = 2;
+        packed.first_commit_ts = Some(20);
+        packed.last_commit_ts = Some(21);
+        let packed_boundary = packed.immutable_boundary.as_deref_mut().unwrap();
+        packed_boundary.active.ticket_end = 2;
+        packed_boundary.active.last_commit_ts = 21;
+        packed_boundary.active.wal_header_flags = WAL_V8_HEADER_FLAG_PACKED_DATA;
+        packed.validate().unwrap();
+        let packed_record = PitrCatalogRecord::CommitSegment {
+            metadata: packed.clone(),
+        };
+        let packed_frame = encode_frame(
+            2,
+            &packed_record,
+            PitrCatalogLimits::default().max_frame_bytes,
+        )
+        .unwrap();
+        assert_eq!(&packed_frame[4..6], &VERSION_V2.to_be_bytes());
+
+        // 3) Mixed V1 + V2 catalog replay works seamlessly.
+        let mut mixed = plain_frame.clone();
+        mixed.extend_from_slice(&packed_frame);
+        let mixed_replay = replay_catalog(&mixed).unwrap();
+        assert_eq!(mixed_replay.sequence, 2);
+        assert_eq!(mixed_replay.records, vec![plain_record, packed_record]);
+
+        // 4) V2 RetentionSnapshot carrying both flags=0 and PACKED_DATA V8 segments.
+        let snapshot = PitrCatalogRecord::RetentionSnapshot(RetentionSnapshot {
+            repository_id: [7; 16],
+            replaced_prefix_high_water: 10,
+            replaced_prefix_digest: [3; 32],
+            chain_starts: Vec::new(),
+            segments: vec![plain.clone(), packed.clone()],
+            breaks: Vec::new(),
+            retention_cutoff: None,
+            oldest_advertised_commit_ts: Some(10),
+            backup_catalog_high_water: 0,
+            backup_catalog_digest: [0; 32],
+        });
+        let snapshot_bytes = encode_catalog(std::slice::from_ref(&snapshot)).unwrap();
+        assert_eq!(&snapshot_bytes[4..6], &VERSION_V2.to_be_bytes());
+        let snapshot_replay = replay_catalog(&snapshot_bytes).unwrap();
+        assert_eq!(snapshot_replay.records, vec![snapshot]);
+
+        // 5) Unknown catalog version (3) is rejected with the expected error.
+        let mut bad_version = plain_frame;
+        bad_version[4..6].copy_from_slice(&3_u16.to_be_bytes());
+        let hdr_crc = crc32fast::hash(&bad_version[4..18]);
+        bad_version[18..22].copy_from_slice(&hdr_crc.to_be_bytes());
+        let err = replay_catalog(&bad_version).unwrap_err().to_string();
+        assert!(
+            err.contains("unsupported PITR catalog version"),
+            "unexpected error: {err}"
+        );
+
+        // 6) Unknown wal_header_flags bit in a V2 frame is rejected on decode.
+        let mut invalid_flags = packed.clone();
+        invalid_flags
+            .immutable_boundary
+            .as_deref_mut()
+            .unwrap()
+            .active
+            .wal_header_flags = 0x8000;
+        let mut raw_body = Vec::new();
+        raw_body.push(1);
+        put_bytes(&mut raw_body, &invalid_flags.key.repository_id);
+        put_bytes(&mut raw_body, &invalid_flags.key.timeline_id.0);
+        put_bytes(&mut raw_body, &invalid_flags.key.archive_epoch_id.0);
+        put_u64(&mut raw_body, invalid_flags.key.segment_id.0);
+        put_u16(&mut raw_body, invalid_flags.wal_format_version);
+        put_u16(&mut raw_body, invalid_flags.seal_format_version);
+        encode_anchor(&mut raw_body, &invalid_flags.anchor);
+        encode_chain_anchor(&mut raw_body, &invalid_flags.predecessor);
+        put_optional_u64(&mut raw_body, invalid_flags.first_commit_ts);
+        put_optional_u64(&mut raw_body, invalid_flags.last_commit_ts);
+        put_u64(&mut raw_body, invalid_flags.batch_count);
+        put_u64(&mut raw_body, invalid_flags.logical_bytes);
+        put_u64(&mut raw_body, invalid_flags.wal_bytes);
+        put_bytes(&mut raw_body, &invalid_flags.wal_digest);
+        put_bytes(&mut raw_body, &invalid_flags.seal_digest);
+        put_bytes(&mut raw_body, &invalid_flags.source_identity);
+        let b = *invalid_flags.immutable_boundary.as_deref().unwrap();
+        encode_immutable_boundary(&mut raw_body, b, true).unwrap();
+        let digest: [u8; 32] = Sha256::digest(&raw_body).into();
+        raw_body.extend_from_slice(&digest);
+        assert!(
+            decode_record(
+                &raw_body,
+                VERSION_V2,
+                MAX_SNAPSHOT_ITEMS,
+                PitrCatalogLimits::default().max_decoded_state_bytes,
+            )
+            .is_err()
+        );
     }
 }
