@@ -7,7 +7,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     error::Error,
     ffi::OsStr,
     fmt,
@@ -277,7 +277,7 @@ impl Error for WalV8LeaderCapacityError {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct WalV8LeaderCommit {
     pub(crate) ticket: u64,
-    pub(crate) first_data_offset: u64,
+    pub(crate) first_data_offset: Option<u64>,
     pub(crate) frontier: WalV8Frontier,
     pub(crate) frontier_offset: u64,
     pub(crate) frontier_digest: [u8; 32],
@@ -6215,8 +6215,6 @@ struct WalV8SubmissionState {
     next_ticket: u64,
     next_file_offset: Option<u64>,
     pending: BTreeMap<u64, PendingV8DataWrite>,
-    deferred_placement:
-        Option<super::placement::WalV8DeferredPlacementQueue<WalV8DeferredDataBuffer>>,
     frontier_offsets: BTreeSet<u64>,
     submit_any_ready_ticket: bool,
     packing: bool,
@@ -8903,6 +8901,14 @@ struct WalV8ParallelIo {
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
     deferred_placement: bool,
+    deferred_incoming: Option<
+        Arc<
+            crossbeam_queue::SegQueue<
+                super::placement::DeferredDataTicket<WalV8DeferredDataBuffer>,
+            >,
+        >,
+    >,
+    worker_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(feature = "bench")]
     profile: arc_swap::ArcSwapOption<crate::mem_table::WriteProfile>,
     #[cfg(feature = "bench")]
@@ -8972,6 +8978,13 @@ struct WalV8ParallelIoConfig {
     #[cfg(feature = "bench")]
     point_direct_frame_enabled: bool,
     deferred_placement: bool,
+    deferred_incoming: Option<
+        Arc<
+            crossbeam_queue::SegQueue<
+                super::placement::DeferredDataTicket<WalV8DeferredDataBuffer>,
+            >,
+        >,
+    >,
     #[cfg(test)]
     worker_group_limit: Option<usize>,
 }
@@ -9028,6 +9041,15 @@ impl WalV8ParallelIo {
             !direct_completion_enabled || coordinator.progress_cursor_enabled(),
             "Cursor direct completion requires Cursor progress mode"
         );
+        ensure!(
+            !config.deferred_placement || worker_durability_factory.is_some(),
+            "v8 deferred placement requires Worker durability handler"
+        );
+        ensure!(
+            !config.deferred_placement || config.deferred_incoming.is_some(),
+            "v8 deferred placement requires an incoming ticket queue"
+        );
+        let deferred_incoming = config.deferred_incoming;
         let pending_frontier_offsets = Arc::new(crossbeam_queue::SegQueue::new());
         let frames_ready = Arc::new(Condvar::new());
 
@@ -9040,6 +9062,7 @@ impl WalV8ParallelIo {
 
         #[cfg(test)]
         let completion_reap_hook: WalV8SharedCompletionReapHook = Arc::new(Mutex::new(None));
+        let mut worker_wake: Option<Arc<dyn Fn() + Send + Sync>> = None;
         let (data_backend, progress, completion_events, direct_completions, completion_thread) =
             match config.data_backend {
                 WalV8DataBackendKind::SoloDirect => {
@@ -9111,10 +9134,12 @@ impl WalV8ParallelIo {
                             move |progress| factory(progress, offsets, ready_cv),
                             group_limit,
                         )?;
-                        coordinator.set_embedded_worker_wake(worker.wake_handle());
+                        let wake_handle = worker.wake_handle();
+                        coordinator.set_embedded_worker_wake(Arc::clone(&wake_handle));
                         if let Some(preallocator) = extent_preallocator.as_ref() {
-                            preallocator.set_embedded_worker_wake(worker.wake_handle());
+                            preallocator.set_embedded_worker_wake(Arc::clone(&wake_handle));
                         }
+                        worker_wake = Some(wake_handle);
                         (worker, None)
                     } else if direct_completion_enabled {
                         // Each queued group covers at least one distinct admitted ticket.
@@ -9283,12 +9308,6 @@ impl WalV8ParallelIo {
                 next_ticket: first_ticket,
                 next_file_offset: None,
                 pending: BTreeMap::new(),
-                deferred_placement: config.deferred_placement.then(|| {
-                    super::placement::WalV8DeferredPlacementQueue::new(
-                        first_ticket,
-                        coordinator.completion_queue_capacity(),
-                    )
-                }),
                 frontier_offsets: BTreeSet::new(),
                 submit_any_ready_ticket,
                 packing: false,
@@ -9313,6 +9332,8 @@ impl WalV8ParallelIo {
             #[cfg(feature = "bench")]
             point_direct_frame_enabled: config.point_direct_frame_enabled,
             deferred_placement: config.deferred_placement,
+            deferred_incoming,
+            worker_wake,
             #[cfg(feature = "bench")]
             profile: arc_swap::ArcSwapOption::empty(),
             #[cfg(feature = "bench")]
@@ -10022,6 +10043,14 @@ impl WalV8ParallelIo {
             offset.is_multiple_of(FRAME_LEN_U64),
             "v8 FRONTIER worker offset is not frame aligned"
         );
+        if self.deferred_placement {
+            self.pending_frontier_offsets.push(offset);
+            if let Some(wake) = &self.worker_wake {
+                wake();
+            }
+            self.frames_ready.notify_all();
+            return Ok(());
+        }
         let mut submission = self.submission.lock();
         self.absorb_pending_frontier_offsets(&mut submission)?;
         ensure!(
@@ -10097,92 +10126,21 @@ impl WalV8ParallelIo {
         write_class: WalV8WriteClass,
         frame_ready_at: Option<Instant>,
     ) -> Result<()> {
-        let initial_prefix_digest = self.coordinator.initial_prefix_digest();
-        let preallocator = self
-            .extent_preallocator
-            .as_deref()
-            .filter(|preallocator| preallocator.strategy.is_point_only());
-
-        // Enqueue once under `self.submission`.
-        {
-            let mut submission = self.submission.lock();
-            let queue = submission
-                .deferred_placement
-                .as_mut()
-                .context("v8 deferred placement queue is not enabled")?;
-            queue.enqueue(super::placement::DeferredDataTicket {
-                ticket,
-                payload_crcs,
-                frames: WalV8DeferredDataBuffer {
-                    buffer,
-                    write_class,
-                    frame_ready_at,
-                },
-            })?;
-        }
-
-        // Drain contiguous ready tickets in bounded passes, yielding if the
-        // coordinator allocator lock is temporarily contended.
-        loop {
-            let mut placed = Vec::new();
-            let outcome = {
-                let mut submission = self.submission.lock();
-                let queue = submission
-                    .deferred_placement
-                    .as_mut()
-                    .context("v8 deferred placement queue is not enabled")?;
-                let out = queue.drain_contiguous_nonblocking(
-                    &self.coordinator,
-                    &initial_prefix_digest,
-                    DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET,
-                    |_ticket, frames, start, end| {
-                        if let Some(preallocator) = preallocator {
-                            preallocator.register_data_range(
-                                start,
-                                end,
-                                frames.write_class,
-                                end - start,
-                            )?;
-                        }
-                        Ok(())
-                    },
-                    |item| {
-                        placed.push(item);
-                        Ok(())
-                    },
-                );
-                match out {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        self.coordinator.poison();
-                        return Err(error);
-                    }
-                }
-            };
-
-            for item in placed {
-                if let Err(error) = self.publish_data(
-                    item.ticket,
-                    item.first_data_offset,
-                    item.frames.buffer,
-                    item.frames.frame_ready_at,
-                ) {
-                    self.coordinator.poison();
-                    return Err(error).context("submit v8 deferred placed DATA frames");
-                }
-            }
-
-            if outcome.busy {
-                if self.coordinator.is_poisoned() {
-                    anyhow::bail!("v8 Parallel coordinator is poisoned during deferred placement");
-                }
-                std::thread::yield_now();
-                continue;
-            }
-            if outcome.budget_exhausted {
-                continue;
-            }
-            break;
+        let incoming = self
+            .deferred_incoming
+            .as_ref()
+            .context("v8 deferred placement incoming queue is not enabled")?;
+        incoming.push(super::placement::DeferredDataTicket {
+            ticket,
+            payload_crcs,
+            frames: WalV8DeferredDataBuffer {
+                buffer,
+                write_class,
+                frame_ready_at,
+            },
+        });
+        if let Some(wake) = &self.worker_wake {
+            wake();
         }
         Ok(())
     }
@@ -13607,6 +13565,19 @@ struct WalV8WorkerDurabilityHandler {
     dsync_mode: bool,
     data_writev_max_iovecs: usize,
     durability_ready_data_drain_cap: Option<usize>,
+    deferred_incoming: Option<
+        Arc<
+            crossbeam_queue::SegQueue<
+                super::placement::DeferredDataTicket<WalV8DeferredDataBuffer>,
+            >,
+        >,
+    >,
+    deferred_queue: Option<super::placement::WalV8DeferredPlacementQueue<WalV8DeferredDataBuffer>>,
+    pending_extent_tickets: VecDeque<super::placement::PlacedDataTicket<WalV8DeferredDataBuffer>>,
+    deferred_frontier_offsets: BTreeSet<u64>,
+    next_deferred_file_offset: Option<u64>,
+    deferred_retry_after: Option<Instant>,
+    deferred_extent_pending_deadline: Option<Instant>,
     #[cfg(feature = "bench")]
     durability_counters: Arc<WorkerDurabilityCounters>,
 }
@@ -13681,6 +13652,13 @@ impl WalV8WorkerDurabilityHandler {
             dsync_mode: false,
             data_writev_max_iovecs: 1,
             durability_ready_data_drain_cap: None,
+            deferred_incoming: None,
+            deferred_queue: None,
+            pending_extent_tickets: VecDeque::new(),
+            deferred_frontier_offsets: BTreeSet::new(),
+            next_deferred_file_offset: None,
+            deferred_retry_after: None,
+            deferred_extent_pending_deadline: None,
             #[cfg(feature = "bench")]
             durability_counters: Arc::new(WorkerDurabilityCounters::default()),
         }
@@ -13816,9 +13794,29 @@ impl WalV8WorkerDurabilityHandler {
         Ok(())
     }
 
+    fn enable_deferred_placement(
+        &mut self,
+        incoming: Arc<
+            crossbeam_queue::SegQueue<
+                super::placement::DeferredDataTicket<WalV8DeferredDataBuffer>,
+            >,
+        >,
+        initial_ticket: u64,
+        queue_capacity: usize,
+    ) {
+        self.deferred_incoming = Some(incoming);
+        self.deferred_queue = Some(super::placement::WalV8DeferredPlacementQueue::new(
+            initial_ticket,
+            queue_capacity,
+        ));
+    }
+
     fn poison_and_wake(&mut self) {
         self.state_machine.poison();
         self.pending_data_completions.clear();
+        self.pending_extent_tickets.clear();
+        self.deferred_retry_after = None;
+        self.deferred_extent_pending_deadline = None;
         if let Some(local) = self.worker_local.as_mut() {
             local.poison();
         }
@@ -15242,7 +15240,15 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
     }
 
     fn next_durability_deadline(&self) -> Option<Instant> {
-        self.state_machine.next_durability_deadline()
+        let mut deadline = self.state_machine.next_durability_deadline();
+        if let Some(retry) = self.deferred_retry_after {
+            deadline = Some(deadline.map_or(retry, |current| current.min(retry)));
+        }
+        if let Some(extent_deadline) = self.deferred_extent_pending_deadline {
+            deadline =
+                Some(deadline.map_or(extent_deadline, |current| current.min(extent_deadline)));
+        }
+        deadline
     }
 
     fn max_active_durability_ops(&self) -> usize {
@@ -15250,7 +15256,292 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
     }
 
     fn durability_is_idle(&self) -> bool {
-        self.pending_data_completions.is_empty() && self.state_machine.durability_is_idle()
+        self.pending_data_completions.is_empty()
+            && self.state_machine.durability_is_idle()
+            && (self.is_durability_poisoned() || !self.has_pending_deferred_data())
+    }
+
+    fn has_pending_deferred_data(&self) -> bool {
+        self.deferred_incoming
+            .as_ref()
+            .is_some_and(|queue| !queue.is_empty())
+            || self
+                .deferred_queue
+                .as_ref()
+                .is_some_and(|queue| !queue.is_empty())
+            || !self.pending_extent_tickets.is_empty()
+    }
+
+    fn poll_deferred_data_groups(
+        &mut self,
+        max_groups: usize,
+        now: Instant,
+    ) -> Result<(Vec<WriteGroup<WalV8DataBuffer>>, bool)> {
+        if max_groups == 0 || self.is_durability_poisoned() {
+            return Ok((
+                Vec::new(),
+                self.has_pending_deferred_data() && !self.is_durability_poisoned(),
+            ));
+        }
+        let (Some(incoming), Some(queue)) = (
+            self.deferred_incoming.as_ref(),
+            self.deferred_queue.as_mut(),
+        ) else {
+            return Ok((Vec::new(), false));
+        };
+
+        while let Some(offset) = self.pending_frontier_offsets.pop() {
+            self.deferred_frontier_offsets.insert(offset);
+        }
+        while let Some(ticket) = incoming.pop() {
+            if let Err(error) = queue.enqueue(ticket) {
+                self.state_machine.coordinator.poison();
+                self.poison_and_wake();
+                return Err(error);
+            }
+        }
+
+        let mut ready_tickets =
+            Vec::<super::placement::PlacedDataTicket<WalV8DeferredDataBuffer>>::new();
+        let mut extent_blocked = false;
+        while let Some(front) = self.pending_extent_tickets.front() {
+            if ready_tickets.len() >= DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET {
+                break;
+            }
+            let readiness = match try_check_extent_prepared_and_consume_credit_with(
+                &self.extent_preallocator,
+                #[cfg(feature = "bench")]
+                &self.extent_preparation,
+                front.first_data_offset,
+                front.data_end,
+            ) {
+                Ok(readiness) => readiness,
+                Err(error) => {
+                    self.state_machine.coordinator.poison();
+                    self.poison_and_wake();
+                    return Err(error);
+                }
+            };
+            match readiness {
+                ExtentReadiness::Ready => {
+                    self.deferred_extent_pending_deadline = None;
+                    if let Some(preallocator) = &self.extent_preallocator {
+                        preallocator.maybe_queue_proactive_lookahead(front.data_end);
+                    }
+                    ready_tickets.push(
+                        self.pending_extent_tickets
+                            .pop_front()
+                            .expect("front existed"),
+                    );
+                }
+                ExtentReadiness::BackgroundPending => {
+                    if self
+                        .deferred_extent_pending_deadline
+                        .is_some_and(|deadline| now >= deadline)
+                    {
+                        if let Err(error) = prepare_extent_fallback_with(
+                            &self.extent_preallocator,
+                            #[cfg(feature = "bench")]
+                            &self.extent_preparation,
+                            front.first_data_offset,
+                            front.data_end,
+                        ) {
+                            self.state_machine.coordinator.poison();
+                            self.poison_and_wake();
+                            return Err(error);
+                        }
+                        self.deferred_extent_pending_deadline = None;
+                        ready_tickets.push(
+                            self.pending_extent_tickets
+                                .pop_front()
+                                .expect("front existed"),
+                        );
+                    } else {
+                        self.deferred_extent_pending_deadline
+                            .get_or_insert(now + Duration::from_micros(200));
+                        extent_blocked = true;
+                        break;
+                    }
+                }
+                ExtentReadiness::NeedsPreparation => {
+                    if let Err(error) = prepare_extent_fallback_with(
+                        &self.extent_preallocator,
+                        #[cfg(feature = "bench")]
+                        &self.extent_preparation,
+                        front.first_data_offset,
+                        front.data_end,
+                    ) {
+                        self.state_machine.coordinator.poison();
+                        self.poison_and_wake();
+                        return Err(error);
+                    }
+                    self.deferred_extent_pending_deadline = None;
+                    ready_tickets.push(
+                        self.pending_extent_tickets
+                            .pop_front()
+                            .expect("front existed"),
+                    );
+                }
+            }
+        }
+
+        let mut budget_exhausted = false;
+        if !extent_blocked
+            && self.pending_extent_tickets.is_empty()
+            && ready_tickets.len() < DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET
+        {
+            let budget = DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET - ready_tickets.len();
+            let preallocator = self
+                .extent_preallocator
+                .as_deref()
+                .filter(|preallocator| preallocator.strategy.is_point_only());
+            let mut newly_placed = Vec::new();
+            let outcome = match queue.drain_contiguous_nonblocking(
+                &self.state_machine.coordinator,
+                &self.initial_prefix_digest,
+                budget,
+                |_ticket, frames, start, end| {
+                    if let Some(preallocator) = preallocator {
+                        preallocator.register_data_range(
+                            start,
+                            end,
+                            frames.write_class,
+                            end - start,
+                        )?;
+                    }
+                    Ok(())
+                },
+                |item| {
+                    newly_placed.push(item);
+                    Ok(())
+                },
+            ) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    self.state_machine.coordinator.poison();
+                    self.poison_and_wake();
+                    return Err(error);
+                }
+            };
+            budget_exhausted = outcome.budget_exhausted;
+            if outcome.busy {
+                self.deferred_retry_after =
+                    Some(now + self.state_machine.coordinator_retry_budget());
+            } else {
+                self.deferred_retry_after = None;
+            }
+
+            let mut iter = newly_placed.into_iter();
+            while let Some(item) = iter.next() {
+                let readiness = match try_check_extent_prepared_and_consume_credit_with(
+                    &self.extent_preallocator,
+                    #[cfg(feature = "bench")]
+                    &self.extent_preparation,
+                    item.first_data_offset,
+                    item.data_end,
+                ) {
+                    Ok(readiness) => readiness,
+                    Err(error) => {
+                        self.state_machine.coordinator.poison();
+                        self.poison_and_wake();
+                        return Err(error);
+                    }
+                };
+                match readiness {
+                    ExtentReadiness::Ready => {
+                        self.deferred_extent_pending_deadline = None;
+                        if let Some(preallocator) = &self.extent_preallocator {
+                            preallocator.maybe_queue_proactive_lookahead(item.data_end);
+                        }
+                        ready_tickets.push(item);
+                    }
+                    ExtentReadiness::BackgroundPending => {
+                        self.deferred_extent_pending_deadline
+                            .get_or_insert(now + Duration::from_micros(200));
+                        self.pending_extent_tickets.push_back(item);
+                        self.pending_extent_tickets.extend(iter);
+                        break;
+                    }
+                    ExtentReadiness::NeedsPreparation => {
+                        if let Err(error) = prepare_extent_fallback_with(
+                            &self.extent_preallocator,
+                            #[cfg(feature = "bench")]
+                            &self.extent_preparation,
+                            item.first_data_offset,
+                            item.data_end,
+                        ) {
+                            self.state_machine.coordinator.poison();
+                            self.poison_and_wake();
+                            return Err(error);
+                        }
+                        self.deferred_extent_pending_deadline = None;
+                        ready_tickets.push(item);
+                    }
+                }
+            }
+        }
+
+        if ready_tickets.is_empty() {
+            return Ok((
+                Vec::new(),
+                budget_exhausted && self.pending_extent_tickets.is_empty(),
+            ));
+        }
+
+        while let Some(offset) = self.pending_frontier_offsets.pop() {
+            self.deferred_frontier_offsets.insert(offset);
+        }
+        let first_ticket = ready_tickets[0].ticket;
+        let last_ticket_end = ready_tickets
+            .last()
+            .expect("ready_tickets is non-empty")
+            .ticket
+            .checked_add(1)
+            .context("v8 deferred worker group ticket_end overflows")?;
+        let allocation_start = self
+            .next_deferred_file_offset
+            .unwrap_or(ready_tickets[0].first_data_offset);
+        let allocation_end = ready_tickets
+            .last()
+            .expect("ready_tickets is non-empty")
+            .data_end;
+        let frontier_offsets: Vec<u64> = self
+            .deferred_frontier_offsets
+            .range(..allocation_end)
+            .copied()
+            .collect();
+        for &offset in &frontier_offsets {
+            ensure!(
+                offset >= allocation_start,
+                "v8 deferred FRONTIER offset {offset} precedes allocation start {allocation_start}"
+            );
+            self.deferred_frontier_offsets.remove(&offset);
+        }
+        let mut writes = WriteGroupBuffers::with_capacity(ready_tickets.len());
+        for item in ready_tickets {
+            let write_len = item.frames.buffer.len();
+            writes.push(WriteBuffer::new(
+                item.frames.buffer,
+                item.first_data_offset,
+                write_len,
+            ));
+        }
+        let group = if frontier_offsets.is_empty() {
+            WriteGroup::new(first_ticket..last_ticket_end, writes)
+        } else {
+            WriteGroup::new_with_frontiers(
+                first_ticket..last_ticket_end,
+                writes,
+                allocation_start..allocation_end,
+                &frontier_offsets,
+            )
+        }
+        .map_err(|error| {
+            anyhow::anyhow!("build v8 worker-placed deferred DATA group: {error:?}")
+        })?;
+        self.next_deferred_file_offset = Some(allocation_end);
+        let has_more_work = budget_exhausted && self.pending_extent_tickets.is_empty();
+        Ok((vec![group], has_more_work))
     }
 
     fn is_durability_poisoned(&self) -> bool {
@@ -15498,6 +15789,9 @@ impl WalV8FrameJob<'_> {
     /// Assigned offsets are protected against speculative tail truncation.
     /// A ready extent stays ready through DATA submission.
     pub(crate) fn pending_extent(&self) -> Option<PendingExtent> {
+        if self.writer.io.deferred_placement || self.assignment.is_deferred() {
+            return None;
+        }
         let io = &self.writer.io;
         let end = self
             .assignment
@@ -15796,6 +16090,10 @@ impl WalV8FrameJob<'_> {
                 frame_ready_at,
             )
         } else {
+            ensure!(
+                !self.assignment.is_deferred(),
+                "v8 immediate DATA publish received deferred assignment"
+            );
             self.writer.io.publish_data_with_expected_range(
                 ticket,
                 self.assignment.first_data_offset,
@@ -16634,6 +16932,10 @@ impl WalV8LeaderWriter {
         });
         #[cfg(feature = "bench")]
         requested.validate_worker_window(worker_durability_enabled)?;
+        let deferred_incoming = effective_config
+            .deferred_placement
+            .then(|| Arc::new(crossbeam_queue::SegQueue::new()));
+        let deferred_incoming_for_handler = deferred_incoming.clone();
         let worker_durability_factory: Option<WalV8WorkerDurabilityFactory> =
             if worker_durability_enabled {
                 if requested.worker_durability_state_mode
@@ -16643,6 +16945,8 @@ impl WalV8LeaderWriter {
                 }
                 self.coordinator.enable_segment_driver();
                 let coordinator_for_handler = self.coordinator.clone();
+                let coordinator_for_handler_queue_cap =
+                    self.coordinator.completion_queue_capacity();
                 let extent_preallocator_for_handler = extent_preallocator.clone();
                 #[cfg(feature = "bench")]
                 let extent_preparation_for_handler = _extent_preparation.clone();
@@ -16749,6 +17053,13 @@ impl WalV8LeaderWriter {
                         handler.data_writev_max_iovecs = worker_data_writev_max_iovecs.max(1);
                         handler.durability_ready_data_drain_cap =
                             worker_durability_ready_data_drain_cap;
+                        if let Some(incoming) = deferred_incoming_for_handler {
+                            handler.enable_deferred_placement(
+                                incoming,
+                                initial_ticket,
+                                coordinator_for_handler_queue_cap,
+                            );
+                        }
                         handler
                     },
                 ))
@@ -16774,6 +17085,7 @@ impl WalV8LeaderWriter {
                 #[cfg(feature = "bench")]
                 point_direct_frame_enabled: effective_config.point_direct_frame_enabled,
                 deferred_placement: effective_config.deferred_placement,
+                deferred_incoming,
                 #[cfg(test)]
                 worker_group_limit,
             },
@@ -17342,7 +17654,7 @@ impl WalV8LeaderWriter {
         for completion in producer_completions {
             commits.push(WalV8LeaderCommit {
                 ticket: completion.assignment.segment_ticket,
-                first_data_offset: completion.assignment.first_data_offset,
+                first_data_offset: Some(completion.assignment.first_data_offset),
                 frontier,
                 frontier_offset,
                 frontier_digest,
@@ -17919,7 +18231,7 @@ impl WalV8ParallelWriter {
         let frontier = self.frontier.lock();
         let commit = WalV8LeaderCommit {
             ticket: assignment.segment_ticket,
-            first_data_offset: assignment.first_data_offset,
+            first_data_offset: assignment.placed_first_data_offset(),
             frontier: frontier.frontier,
             frontier_offset: frontier.offset,
             frontier_digest: frontier.digest,
@@ -18167,28 +18479,9 @@ impl WalV8ParallelWriter {
             .as_deref()
             .filter(|preallocator| preallocator.strategy.is_point_only());
         if self.io.deferred_placement {
-            let mut outcomes = Vec::with_capacity(items.len());
-            let mut rotation_required = false;
-            for item in items {
-                if rotation_required {
-                    outcomes.push(Err(anyhow::Error::new(
-                        WalV8LeaderCapacityError::RotationRequired,
-                    )));
-                    continue;
-                }
-                let result = self
-                    .coordinator
-                    .admit_deferred_with_credit(item.plan, Some(item.credit));
-                if result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|err| err.downcast_ref::<WalV8LeaderCapacityError>().is_some())
-                {
-                    rotation_required = true;
-                }
-                outcomes.push(result);
-            }
-            return Ok(outcomes);
+            return self
+                .coordinator
+                .admit_deferred_point_batch_with_credits(items);
         }
         self.coordinator
             .admit_point_batch_with_credits(items, |start, end| {
@@ -25862,7 +26155,7 @@ mod tests {
                 commit_ts,
                 batch.recorded_at,
             )?;
-            assert_eq!(commit.first_data_offset, previous_frontier_end);
+            assert_eq!(commit.first_data_offset, Some(previous_frontier_end));
             previous_frontier_end = commit.frontier_offset + FRAME_LEN_U64;
 
             let (prepared_end, pending_release_bytes) = {
@@ -26120,7 +26413,7 @@ mod tests {
 
         assert_eq!(
             second.first_data_offset,
-            first.frontier_offset + FRAME_LEN_U64,
+            Some(first.frontier_offset + FRAME_LEN_U64),
             "the second ticket follows the first embedded FRONTIER"
         );
         {
@@ -48112,6 +48405,220 @@ mod tests {
             );
         }
         reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deferred_placement_crash_recovery_without_graceful_close() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            target_sst_size: 64 * 1024 * 1024,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let mut req = WalV8RequestedConfig::native_async();
+        req.deferred_placement = true;
+        let crash_db = dir.path().join("crash_db");
+        with_v8_requested_config_for_test(req, || -> Result<()> {
+            let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts.clone(),
+                crate::wal::WalIoMode::Parallel,
+            )?;
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo.clone(),
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: Duration::from_secs(60),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 4 * 1024 * 1024,
+                    max_source_spool_bytes: 4 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()?;
+            let is_transient = |err: &anyhow::Error| {
+                let msg = format!("{err:#}");
+                msg.contains("commit admission is stopped at a PITR barrier")
+                    || msg.contains("v8 WAL segment rotation required before retrying batch")
+            };
+            let initial_memtable = engine.inner.state.load().memtable.clone();
+
+            rt.block_on(async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                let mut tasks = Vec::new();
+                for i in 0..32_usize {
+                    let eng = engine.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let key = format!("dp-crash-pt-{i:03}").into_bytes();
+                        let val = vec![b'c'; 512];
+                        loop {
+                            match eng.put_async(&key, &val).await {
+                                Ok(()) => return Ok::<_, anyhow::Error>(()),
+                                Err(e)
+                                    if is_transient(&e)
+                                        && tokio::time::Instant::now() < deadline =>
+                                {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }));
+                }
+                for task in tasks {
+                    task.await??;
+                }
+
+                let batch_val = vec![b'x'; 5 * 1024];
+                loop {
+                    let ops = [
+                        crate::lsm_storage::WriteBatchRecord::Put(
+                            b"dp-crash-batch-0".as_slice(),
+                            &batch_val,
+                        ),
+                        crate::lsm_storage::WriteBatchRecord::Put(
+                            b"dp-crash-batch-1".as_slice(),
+                            &batch_val,
+                        ),
+                    ];
+                    match engine.write_batch_async(&ops).await {
+                        Ok(()) => break,
+                        Err(e) if is_transient(&e) && tokio::time::Instant::now() < deadline => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+
+                let big_val = vec![b'z'; 20 * 1024];
+                for j in 0..24_usize {
+                    let key = format!("dp-crash-rot-{j:03}").into_bytes();
+                    loop {
+                        match engine.put_async(&key, &big_val).await {
+                            Ok(()) => break,
+                            Err(e)
+                                if is_transient(&e) && tokio::time::Instant::now() < deadline =>
+                            {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            })?;
+
+            assert!(
+                !Arc::ptr_eq(&engine.inner.state.load().memtable, &initial_memtable),
+                "expected at least one PITR segment rotation before crash drop"
+            );
+            // Simulate ungraceful crash: snapshot the live DB directory WITHOUT calling
+            // close/close_async while the engine is still running.
+            fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+                std::fs::create_dir_all(dst)?;
+                for entry in std::fs::read_dir(src)? {
+                    let entry = entry?;
+                    let file_type = entry.file_type()?;
+                    let target = dst.join(entry.file_name());
+                    if file_type.is_dir() {
+                        copy_dir_all(&entry.path(), &target)?;
+                    } else {
+                        std::fs::copy(entry.path(), target)?;
+                    }
+                }
+                Ok(())
+            }
+            copy_dir_all(&db, &crash_db)?;
+            drop(engine);
+            drop(rt);
+            Ok(())
+        })?;
+
+        let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+            &crash_db,
+            opts,
+            crate::wal::WalIoMode::Parallel,
+        )?;
+        for i in 0..32_usize {
+            let key = format!("dp-crash-pt-{i:03}").into_bytes();
+            assert_eq!(
+                reopened.get(&key)?.as_deref(),
+                Some(vec![b'c'; 512].as_slice())
+            );
+        }
+        assert_eq!(
+            reopened.get(b"dp-crash-batch-0")?.as_deref(),
+            Some(vec![b'x'; 5 * 1024].as_slice())
+        );
+        assert_eq!(
+            reopened.get(b"dp-crash-batch-1")?.as_deref(),
+            Some(vec![b'x'; 5 * 1024].as_slice())
+        );
+        for j in 0..24_usize {
+            let key = format!("dp-crash-rot-{j:03}").into_bytes();
+            assert_eq!(
+                reopened.get(&key)?.as_deref(),
+                Some(vec![b'z'; 20 * 1024].as_slice())
+            );
+        }
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deferred_placement_pending_extent_returns_none() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dp-pending-extent.wal");
+        let installed = install_empty(&path, header())?;
+        let limit = 64 * 1024;
+        let window = 4 * FRAME_LEN_U64;
+        let mut req = WalV8RequestedConfig::native_async();
+        req.deferred_placement = true;
+        let (writer, _quota, _extent) = match with_v8_requested_config_for_test(req, || {
+            open_extent_accounted_parallel_writer_with_lookahead(
+                &path,
+                &installed,
+                limit,
+                limit + FIXED_IMAGE_TEST_BYTES + window + FRAME_LEN_U64,
+                window,
+                true,
+            )
+        }) {
+            Ok(v) => v,
+            Err(e)
+                if std::env::var_os("TOYKV_REQUIRE_IO_URING").is_none()
+                    && is_io_uring_unavailable_error(&e) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let owner = WalV8ParallelOwner::open(writer)?;
+        let input = batch(10);
+        let mut scratch = WalV8PointAdmissionScratch::new(owner.preflight_batch_with_write_class(
+            &input,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?);
+        owner.prepare_point_admission_resources(&mut scratch)?;
+        let job = owner.admit_prepared_point_batch(scratch, input.commit_ts, input.recorded_at)?;
+        assert!(job.assignment().is_deferred());
+        assert_eq!(job.assignment().placed_first_data_offset(), None);
+        assert!(
+            job.pending_extent().is_none(),
+            "deferred placement must not report a producer-side pending_extent from offset 0"
+        );
+        let ticket = job.assignment().segment_ticket;
+        job.finish()?;
+        owner.wait_durable(ticket)?;
         Ok(())
     }
 }

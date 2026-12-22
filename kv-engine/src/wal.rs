@@ -3841,15 +3841,16 @@ impl Wal {
             crate::mem_table::AdmissionSubstage::WalFinishAdmission,
         );
         let assignment = job.assignment();
-        let data_end = assignment
-            .first_data_offset
-            .checked_add(u64::try_from(job.frame_buffer_bytes())?)
-            .context("v8 Parallel DATA allocation end overflows after admission")?;
         self.next_ticket
             .fetch_max(writer.admitted_ticket_end(), Ordering::Release);
-        self.alloc_offset.fetch_max(data_end, Ordering::Release);
-        self.preallocated_size
-            .fetch_max(data_end, Ordering::Release);
+        if let Some(first_data_offset) = assignment.placed_first_data_offset() {
+            let data_end = first_data_offset
+                .checked_add(u64::try_from(job.frame_buffer_bytes())?)
+                .context("v8 Parallel DATA allocation end overflows after admission")?;
+            self.alloc_offset.fetch_max(data_end, Ordering::Release);
+            self.preallocated_size
+                .fetch_max(data_end, Ordering::Release);
+        }
         // `pitr_reserved_end` is V5-only; V7/V8 track physical/logical bounds in
         // their own coordinators and resource ledgers.
         #[cfg(feature = "bench")]

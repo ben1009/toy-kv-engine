@@ -34,6 +34,18 @@ pub(crate) struct WalV8BatchAssignment {
     pub(crate) initial_prefix_digest: digest::WalV8Digest,
 }
 
+impl WalV8BatchAssignment {
+    #[inline]
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.first_data_offset == 0
+    }
+
+    #[inline]
+    pub(crate) fn placed_first_data_offset(&self) -> Option<u64> {
+        (self.first_data_offset != 0).then_some(self.first_data_offset)
+    }
+}
+
 /// Checked sizes that the runtime must reserve before assigning a ticket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct WalV8AdmissionPlan {
