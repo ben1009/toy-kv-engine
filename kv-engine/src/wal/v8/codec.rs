@@ -26,12 +26,34 @@ pub(crate) const WAL_V8_FRAME_BODY_CAPACITY: usize = WAL_V8_FRAME_LEN - WAL_V8_F
 pub(crate) const WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY: usize =
     WAL_V8_FRAME_BODY_CAPACITY - WAL_V8_DATA_FRAGMENT_HEADER_LEN;
 
+/// Required V8 segment header feature flags (bytes `6..8`, big-endian).
+/// Older readers reject any nonzero flag before recovery or file mutation.
+pub(crate) const WAL_V8_HEADER_FLAG_PACKED_DATA: u16 = 0x0001;
+pub(crate) const WAL_V8_HEADER_KNOWN_FLAGS: u16 = WAL_V8_HEADER_FLAG_PACKED_DATA;
+
+pub(crate) const WAL_V8_PACKED_HEADER_LEN: usize = 16;
+pub(crate) const WAL_V8_PACKED_MIN_RECORDS_PER_FRAME: usize = 2;
+pub(crate) const WAL_V8_PACKED_MAX_RECORDS_PER_FRAME: usize = 64;
+pub(crate) const WAL_V8_PACKED_OFFSET_ENTRY_LEN: usize = 2;
+pub(crate) const WAL_V8_PACKED_MIN_BODY_LEN: usize = WAL_V8_PACKED_HEADER_LEN
+    + WAL_V8_PACKED_OFFSET_ENTRY_LEN * (WAL_V8_PACKED_MIN_RECORDS_PER_FRAME + 1)
+    + WAL_V8_PACKED_MIN_RECORDS_PER_FRAME * (WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1);
+pub(crate) const WAL_V8_PACKED_MAX_RECORD_BYTES: usize = WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY;
+const _: () = assert!(
+    WAL_V8_PACKED_MAX_RECORD_BYTES
+        <= WAL_V8_FRAME_BODY_CAPACITY
+            - WAL_V8_PACKED_HEADER_LEN
+            - WAL_V8_PACKED_OFFSET_ENTRY_LEN * (WAL_V8_PACKED_MIN_RECORDS_PER_FRAME + 1)
+);
+const _: () = assert!(WAL_V8_PACKED_MAX_RECORD_BYTES <= WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY);
+
 const WAL_V8_MIN_LOGICAL_BATCH_LEN: u64 = WAL_V8_LOGICAL_BATCH_HEADER_LEN as u64 + 1;
 const WAL_V8_MAX_LOGICAL_BATCH_LEN: u64 = u32::MAX as u64 + WAL_V8_LOGICAL_BATCH_HEADER_LEN as u64;
 const WAL_V8_FRAME_MAGIC: [u8; 8] = *b"TKVW8FR1";
 const WAL_V8_FRAME_VERSION: u16 = 1;
 const WAL_V8_FRAME_KIND_DATA: u16 = 1;
 const WAL_V8_FRAME_KIND_FRONTIER: u16 = 2;
+const WAL_V8_FRAME_KIND_PACKED_DATA: u16 = 3;
 
 /// Count DATA frames needed for a complete logical batch, including its header.
 pub(crate) fn data_fragment_count(batch_bytes: u64) -> Option<u32> {
@@ -53,12 +75,21 @@ pub(crate) struct WalV8Header {
     pub(crate) segment_id: SegmentId,
     pub(crate) predecessor: ChainAnchor,
     pub(crate) incarnation: [u8; 16],
+    pub(crate) flags: u16,
 }
 
 impl WalV8Header {
+    pub(crate) const fn supports_packed_data(self) -> bool {
+        self.flags & WAL_V8_HEADER_FLAG_PACKED_DATA != 0
+    }
+
     /// Encode the complete fixed-size v8 WAL header.
     pub(crate) fn encode(self) -> Result<[u8; WAL_V8_HEADER_LEN]> {
         ensure!(self.incarnation != [0; 16], "v8 WAL incarnation is empty");
+        ensure!(
+            self.flags & !WAL_V8_HEADER_KNOWN_FLAGS == 0,
+            "unknown v8 WAL flags"
+        );
 
         let mut output = encode_v5_file_header(WalV5Header {
             wal_format_version: WAL_V5_VERSION,
@@ -68,6 +99,7 @@ impl WalV8Header {
             predecessor: self.predecessor,
         })?;
         output[4..6].copy_from_slice(&WAL_FORMAT_VERSION_V8.to_be_bytes());
+        output[6..8].copy_from_slice(&self.flags.to_be_bytes());
         output[128..144].copy_from_slice(&self.incarnation);
         let header_crc = crc32fast::hash(&output[..144]);
         output[144..148].copy_from_slice(&header_crc.to_be_bytes());
@@ -87,8 +119,9 @@ impl WalV8Header {
             u16::from_be_bytes(input[4..6].try_into()?) == WAL_FORMAT_VERSION_V8,
             "invalid v8 WAL version"
         );
+        let flags = u16::from_be_bytes(input[6..8].try_into()?);
         ensure!(
-            u16::from_be_bytes(input[6..8].try_into()?) == 0,
+            flags & !WAL_V8_HEADER_KNOWN_FLAGS == 0,
             "unknown v8 WAL flags"
         );
         ensure!(
@@ -111,10 +144,11 @@ impl WalV8Header {
         ensure!(incarnation != [0; 16], "v8 WAL incarnation is empty");
 
         // Validate shared PITR segment identity fields without allowing the v5
-        // decoder to interpret the v8 version or incarnation layout.
+        // decoder to interpret the v8 version, feature flags, or incarnation layout.
         let mut v5_projection = [0_u8; WAL_V5_HEADER_LEN];
         v5_projection[..128].copy_from_slice(&input[..128]);
         v5_projection[4..6].copy_from_slice(&WAL_V5_VERSION.to_be_bytes());
+        v5_projection[6..8].copy_from_slice(&[0, 0]);
         let projected_header_crc = crc32fast::hash(&v5_projection[..128]);
         v5_projection[128..132].copy_from_slice(&projected_header_crc.to_be_bytes());
         let identity = decode_v5_file_header(&v5_projection)?;
@@ -125,6 +159,7 @@ impl WalV8Header {
             segment_id: identity.segment_id,
             predecessor: identity.predecessor,
             incarnation,
+            flags,
         })
     }
 
@@ -148,6 +183,7 @@ impl WalV8Header {
 pub(crate) enum WalV8FrameKind {
     Data,
     Frontier,
+    PackedData,
 }
 
 impl WalV8FrameKind {
@@ -155,6 +191,7 @@ impl WalV8FrameKind {
         match value {
             WAL_V8_FRAME_KIND_DATA => Ok(Self::Data),
             WAL_V8_FRAME_KIND_FRONTIER => Ok(Self::Frontier),
+            WAL_V8_FRAME_KIND_PACKED_DATA => Ok(Self::PackedData),
             _ => anyhow::bail!("unknown v8 WAL frame kind {value}"),
         }
     }
@@ -163,6 +200,7 @@ impl WalV8FrameKind {
         match self {
             Self::Data => WAL_V8_FRAME_KIND_DATA,
             Self::Frontier => WAL_V8_FRAME_KIND_FRONTIER,
+            Self::PackedData => WAL_V8_FRAME_KIND_PACKED_DATA,
         }
     }
 
@@ -176,6 +214,10 @@ impl WalV8FrameKind {
             Self::Frontier => ensure!(
                 body_len == WAL_V8_FRONTIER_BODY_LEN,
                 "invalid v8 FRONTIER frame body length"
+            ),
+            Self::PackedData => ensure!(
+                (WAL_V8_PACKED_MIN_BODY_LEN..=WAL_V8_FRAME_BODY_CAPACITY).contains(&body_len),
+                "invalid v8 PACKED_DATA frame body length"
             ),
         }
 
@@ -212,10 +254,242 @@ impl WalV8FrameKind {
                     )?;
                 }
             }
+            Self::PackedData => {
+                ensure!(
+                    !is_generation_zero_slot,
+                    "v8 generation-zero slot must contain a FRONTIER frame"
+                );
+                WalV8PackedDataHeader::decode_body(body)?;
+            }
         }
 
         Ok(())
     }
+}
+
+/// Frame-local metadata for a RFC 040 `PACKED_DATA` (`kind = 3`) frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct WalV8PackedDataHeader {
+    pub(crate) first_segment_ticket: u64,
+    pub(crate) record_count: u16,
+    pub(crate) total_payload_bytes: u32,
+}
+
+/// Zero-copy view over a validated `PACKED_DATA` frame body providing O(1)
+/// record slicing via its `u16` offset directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct WalV8PackedDataView<'a> {
+    header: WalV8PackedDataHeader,
+    body: &'a [u8],
+}
+
+impl<'a> WalV8PackedDataView<'a> {
+    pub(crate) const fn header(&self) -> WalV8PackedDataHeader {
+        self.header
+    }
+
+    pub(crate) fn record_count(&self) -> usize {
+        usize::from(self.header.record_count)
+    }
+
+    pub(crate) fn record(&self, index: usize) -> Result<&'a [u8]> {
+        ensure!(
+            index < self.record_count(),
+            "v8 PACKED_DATA record index {index} out of bounds"
+        );
+        let dir_offset = WAL_V8_PACKED_HEADER_LEN + index * WAL_V8_PACKED_OFFSET_ENTRY_LEN;
+        let start = usize::from(u16::from_be_bytes(
+            self.body[dir_offset..dir_offset + 2].try_into()?,
+        ));
+        let end = usize::from(u16::from_be_bytes(
+            self.body[dir_offset + 2..dir_offset + 4].try_into()?,
+        ));
+
+        Ok(&self.body[start..end])
+    }
+}
+
+impl WalV8PackedDataHeader {
+    pub(crate) fn decode_body(body: &[u8]) -> Result<WalV8PackedDataView<'_>> {
+        ensure!(
+            (WAL_V8_PACKED_MIN_BODY_LEN..=WAL_V8_FRAME_BODY_CAPACITY).contains(&body.len()),
+            "invalid v8 PACKED_DATA frame body length"
+        );
+        let first_segment_ticket = u64::from_be_bytes(body[0..8].try_into()?);
+        let record_count = u16::from_be_bytes(body[8..10].try_into()?);
+        let reserved = u16::from_be_bytes(body[10..12].try_into()?);
+        let total_payload_bytes = u32::from_be_bytes(body[12..16].try_into()?);
+
+        let count = usize::from(record_count);
+        ensure!(
+            (WAL_V8_PACKED_MIN_RECORDS_PER_FRAME..=WAL_V8_PACKED_MAX_RECORDS_PER_FRAME)
+                .contains(&count),
+            "v8 PACKED_DATA record count {count} out of range"
+        );
+        ensure!(reserved == 0, "nonzero v8 PACKED_DATA reserved field");
+        ensure!(
+            first_segment_ticket
+                .checked_add(u64::from(record_count))
+                .is_some(),
+            "v8 PACKED_DATA ticket range overflows"
+        );
+
+        let dir_end = WAL_V8_PACKED_HEADER_LEN
+            .checked_add((count + 1) * WAL_V8_PACKED_OFFSET_ENTRY_LEN)
+            .context("v8 PACKED_DATA directory length overflows")?;
+        ensure!(
+            dir_end <= body.len(),
+            "v8 PACKED_DATA offset directory exceeds body"
+        );
+
+        let read_offset = |idx: usize| -> Result<usize> {
+            let off = WAL_V8_PACKED_HEADER_LEN + idx * WAL_V8_PACKED_OFFSET_ENTRY_LEN;
+            Ok(usize::from(u16::from_be_bytes(
+                body[off..off + 2].try_into()?,
+            )))
+        };
+
+        let first_offset = read_offset(0)?;
+        ensure!(
+            first_offset == dir_end,
+            "v8 PACKED_DATA first offset does not match directory end"
+        );
+        let mut prev = first_offset;
+        for idx in 1..=count {
+            let next = read_offset(idx)?;
+            ensure!(
+                next > prev && next <= body.len(),
+                "v8 PACKED_DATA offset directory is not strictly increasing"
+            );
+            let record_len = next - prev;
+            ensure!(
+                (WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1..=WAL_V8_PACKED_MAX_RECORD_BYTES)
+                    .contains(&record_len),
+                "v8 PACKED_DATA record length {record_len} out of bounds"
+            );
+            prev = next;
+        }
+        ensure!(
+            prev == body.len(),
+            "v8 PACKED_DATA final offset does not match body length"
+        );
+        ensure!(
+            prev - first_offset == usize::try_from(total_payload_bytes)?,
+            "v8 PACKED_DATA total_payload_bytes mismatch"
+        );
+
+        Ok(WalV8PackedDataView {
+            header: Self {
+                first_segment_ticket,
+                record_count,
+                total_payload_bytes,
+            },
+            body,
+        })
+    }
+}
+
+/// Encode a `PACKED_DATA` (`kind = 3`) frame containing 2..=64 complete logical
+/// batch records for strictly contiguous tickets starting at `first_segment_ticket`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn encode_packed_data_frame(
+    physical_header_digest: [u8; 32],
+    initial_prefix_digest: digest::WalV8Digest,
+    frame_offset: u64,
+    first_segment_ticket: u64,
+    records: &[&[u8]],
+) -> Result<[u8; WAL_V8_FRAME_LEN]> {
+    let mut output = [0_u8; WAL_V8_FRAME_LEN];
+    encode_packed_data_frame_into::<true>(
+        physical_header_digest,
+        initial_prefix_digest,
+        frame_offset,
+        first_segment_ticket,
+        records,
+        &mut output,
+    )?;
+
+    Ok(output)
+}
+
+/// Encode a `PACKED_DATA` (`kind = 3`) frame directly into a caller-owned
+/// 4 KiB buffer. With `CLEAR_OUTPUT` false, the caller must supply a zeroed frame.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn encode_packed_data_frame_into<const CLEAR_OUTPUT: bool>(
+    physical_header_digest: [u8; 32],
+    initial_prefix_digest: digest::WalV8Digest,
+    frame_offset: u64,
+    first_segment_ticket: u64,
+    records: &[&[u8]],
+    output: &mut [u8],
+) -> Result<()> {
+    let count = records.len();
+    ensure!(
+        (WAL_V8_PACKED_MIN_RECORDS_PER_FRAME..=WAL_V8_PACKED_MAX_RECORDS_PER_FRAME)
+            .contains(&count),
+        "v8 PACKED_DATA record count {count} out of range"
+    );
+    let record_count = u16::try_from(count)?;
+    ensure!(
+        first_segment_ticket
+            .checked_add(u64::from(record_count))
+            .is_some(),
+        "v8 PACKED_DATA ticket range overflows"
+    );
+
+    let dir_end = WAL_V8_PACKED_HEADER_LEN
+        .checked_add((count + 1) * WAL_V8_PACKED_OFFSET_ENTRY_LEN)
+        .context("v8 PACKED_DATA directory length overflows")?;
+    let mut total_payload_bytes = 0_usize;
+    for record in records {
+        ensure!(
+            record.len() > WAL_V8_LOGICAL_BATCH_HEADER_LEN
+                && record.len() <= WAL_V8_PACKED_MAX_RECORD_BYTES,
+            "v8 PACKED_DATA record length {} out of bounds",
+            record.len()
+        );
+        total_payload_bytes = total_payload_bytes
+            .checked_add(record.len())
+            .context("v8 PACKED_DATA payload length overflows")?;
+    }
+    let body_len = dir_end
+        .checked_add(total_payload_bytes)
+        .context("v8 PACKED_DATA body length overflows")?;
+    ensure!(
+        body_len <= WAL_V8_FRAME_BODY_CAPACITY,
+        "v8 PACKED_DATA frame exceeds body capacity"
+    );
+    let total_payload_u32 = u32::try_from(total_payload_bytes)?;
+
+    encode_frame_into::<CLEAR_OUTPUT, _>(
+        WalV8FrameKind::PackedData,
+        physical_header_digest,
+        initial_prefix_digest,
+        frame_offset,
+        body_len,
+        output,
+        |body| {
+            body[0..8].copy_from_slice(&first_segment_ticket.to_be_bytes());
+            body[8..10].copy_from_slice(&record_count.to_be_bytes());
+            body[10..12].copy_from_slice(&0_u16.to_be_bytes());
+            body[12..16].copy_from_slice(&total_payload_u32.to_be_bytes());
+
+            let mut cursor = dir_end;
+            let mut dir_pos = WAL_V8_PACKED_HEADER_LEN;
+            body[dir_pos..dir_pos + 2].copy_from_slice(&u16::try_from(cursor)?.to_be_bytes());
+            dir_pos += 2;
+
+            for record in records {
+                let next = cursor + record.len();
+                body[cursor..next].copy_from_slice(record);
+                body[dir_pos..dir_pos + 2].copy_from_slice(&u16::try_from(next)?.to_be_bytes());
+                cursor = next;
+                dir_pos += 2;
+            }
+
+            Ok(())
+        },
+    )
 }
 
 /// Frame-local metadata for one fragment of a logical v8 batch.
@@ -936,6 +1210,21 @@ fn frame_crc(frame: &[u8]) -> u32 {
     crc.finalize()
 }
 
+/// Compute `frame_crc` from the 60-byte header prefix (`frame[..60]`) and a
+/// precomputed CRC over `frame[64..4096]`, preserving exclusion of bytes `60..64`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn frame_crc_with_payload_crc(header_prefix: &[u8; 60], payload_crc: u32) -> u32 {
+    let mut header = crc32fast::Hasher::new();
+    header.update(header_prefix);
+    let payload = crc32fast::Hasher::new_with_initial_len(
+        payload_crc,
+        (WAL_V8_FRAME_LEN - WAL_V8_FRAME_HEADER_LEN) as u64,
+    );
+    header.combine(&payload);
+
+    header.finalize()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1005,6 +1294,7 @@ mod tests {
                 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d,
                 0x3e, 0x3f,
             ],
+            flags: 0,
         }
     }
 
@@ -1327,6 +1617,174 @@ mod tests {
         assert!(decode_frame_structural(&f0_corrupt, 4096, &physical_digest, &p0).is_err());
         assert!(decode_frame_structural(&f0_bytes, 8192, &physical_digest, &p0).is_err());
         assert!(decode_frame_structural(&f0_bytes, 4096, &[0; 32], &p0).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn v8_header_flags_round_trip_and_bind_digests() -> Result<()> {
+        let base = golden_header();
+        assert!(!base.supports_packed_data());
+        let base_bytes = base.encode()?;
+        assert_eq!(&base_bytes[6..8], &[0, 0]);
+        assert_eq!(WalV8Header::decode(&base_bytes)?, base);
+
+        let packed = WalV8Header {
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            ..base
+        };
+        assert!(packed.supports_packed_data());
+        let packed_bytes = packed.encode()?;
+        assert_eq!(
+            &packed_bytes[6..8],
+            &WAL_V8_HEADER_FLAG_PACKED_DATA.to_be_bytes()
+        );
+        assert_eq!(WalV8Header::decode(&packed_bytes)?, packed);
+        assert_ne!(packed.physical_digest()?, base.physical_digest()?);
+        assert_ne!(
+            packed.initial_prefix_digest()?,
+            base.initial_prefix_digest()?
+        );
+
+        let unknown = WalV8Header {
+            flags: 0x0002,
+            ..base
+        };
+        assert!(unknown.encode().is_err());
+        let mut unknown_bytes = base_bytes;
+        unknown_bytes[6..8].copy_from_slice(&0x0002_u16.to_be_bytes());
+        let crc = crc32fast::hash(&unknown_bytes[..144]);
+        unknown_bytes[144..148].copy_from_slice(&crc.to_be_bytes());
+        assert!(WalV8Header::decode(&unknown_bytes).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn packed_data_frame_round_trips_and_combines_crc() -> Result<()> {
+        let header = WalV8Header {
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            ..golden_header()
+        };
+        let physical_digest = header.physical_digest()?;
+        let p0 = header.initial_prefix_digest()?;
+
+        // 2 minimal records
+        let r0 = vec![0xA1_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1];
+        let r1 = vec![0xB2_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + 17];
+        let frame2 = encode_packed_data_frame(physical_digest, p0, 8192, 10, &[&r0, &r1])?;
+        let decoded2 = decode_frame_structural(&frame2, 8192, &physical_digest, &p0)?;
+        assert_eq!(decoded2.kind, WalV8FrameKind::PackedData);
+        let view2 = WalV8PackedDataHeader::decode_body(&decoded2.body)?;
+        assert_eq!(view2.header().first_segment_ticket, 10);
+        assert_eq!(view2.record_count(), 2);
+        assert_eq!(view2.record(0)?, r0.as_slice());
+        assert_eq!(view2.record(1)?, r1.as_slice());
+        assert!(view2.record(2).is_err());
+
+        // Verify frame_crc_with_payload_crc matches frame_crc bit-for-bit.
+        let header_prefix: &[u8; 60] = frame2[..60].try_into()?;
+        let payload_crc = crc32fast::hash(&frame2[WAL_V8_FRAME_HEADER_LEN..]);
+        assert_eq!(
+            frame_crc(&frame2),
+            frame_crc_with_payload_crc(header_prefix, payload_crc)
+        );
+        assert_eq!(
+            u32::from_be_bytes(frame2[60..64].try_into()?),
+            frame_crc_with_payload_crc(header_prefix, payload_crc)
+        );
+
+        // 3 x 1 KiB records (typical point-write density)
+        let k0 = vec![0x11_u8; 1110];
+        let k1 = vec![0x22_u8; 1110];
+        let k2 = vec![0x33_u8; 1110];
+        let frame3 = encode_packed_data_frame(physical_digest, p0, 12_288, 20, &[&k0, &k1, &k2])?;
+        let decoded3 = decode_frame_structural(&frame3, 12_288, &physical_digest, &p0)?;
+        let view3 = WalV8PackedDataHeader::decode_body(&decoded3.body)?;
+        assert_eq!(view3.record_count(), 3);
+        assert_eq!(view3.record(0)?, k0.as_slice());
+        assert_eq!(view3.record(1)?, k1.as_slice());
+        assert_eq!(view3.record(2)?, k2.as_slice());
+
+        // 64 small records (maximum record_count per frame)
+        let small = vec![0x55_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1];
+        let refs: Vec<&[u8]> = vec![small.as_slice(); WAL_V8_PACKED_MAX_RECORDS_PER_FRAME];
+        let frame64 = encode_packed_data_frame(physical_digest, p0, 16_384, 100, &refs)?;
+        let decoded64 = decode_frame_structural(&frame64, 16_384, &physical_digest, &p0)?;
+        let view64 = WalV8PackedDataHeader::decode_body(&decoded64.body)?;
+        assert_eq!(view64.record_count(), WAL_V8_PACKED_MAX_RECORDS_PER_FRAME);
+        for idx in 0..WAL_V8_PACKED_MAX_RECORDS_PER_FRAME {
+            assert_eq!(view64.record(idx)?, small.as_slice());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn packed_data_rejects_invalid_layouts_and_corruption() -> Result<()> {
+        let header = WalV8Header {
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            ..golden_header()
+        };
+        let physical_digest = header.physical_digest()?;
+        let p0 = header.initial_prefix_digest()?;
+        let r0 = vec![0xA1_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1];
+        let r1 = vec![0xB2_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1];
+        let too_short = vec![0xC3_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN];
+        let too_long = vec![0xD4_u8; WAL_V8_PACKED_MAX_RECORD_BYTES + 1];
+
+        // record_count 0, 1, 65
+        assert!(encode_packed_data_frame(physical_digest, p0, 8192, 0, &[]).is_err());
+        assert!(encode_packed_data_frame(physical_digest, p0, 8192, 0, &[&r0]).is_err());
+        let refs65: Vec<&[u8]> = vec![r0.as_slice(); WAL_V8_PACKED_MAX_RECORDS_PER_FRAME + 1];
+        assert!(encode_packed_data_frame(physical_digest, p0, 8192, 0, &refs65).is_err());
+
+        // record too short / too long / generation-zero slot
+        assert!(
+            encode_packed_data_frame(physical_digest, p0, 8192, 0, &[&too_short, &r1]).is_err()
+        );
+        assert!(encode_packed_data_frame(physical_digest, p0, 8192, 0, &[&too_long, &r1]).is_err());
+        assert!(encode_packed_data_frame(physical_digest, p0, 4096, 0, &[&r0, &r1]).is_err());
+
+        let valid = encode_packed_data_frame(physical_digest, p0, 8192, 5, &[&r0, &r1])?;
+        let decoded = decode_frame_structural(&valid, 8192, &physical_digest, &p0)?;
+
+        // Nonzero reserved field
+        let mut bad_reserved = decoded.body.clone();
+        bad_reserved[10] = 1;
+        assert!(WalV8PackedDataHeader::decode_body(&bad_reserved).is_err());
+
+        // Wrong offsets[0]
+        let mut bad_first_off = decoded.body.clone();
+        bad_first_off[16..18].copy_from_slice(&20_u16.to_be_bytes());
+        assert!(WalV8PackedDataHeader::decode_body(&bad_first_off).is_err());
+
+        // Non-monotonic offsets
+        let mut bad_order = decoded.body.clone();
+        bad_order[18..20].copy_from_slice(&22_u16.to_be_bytes());
+        assert!(WalV8PackedDataHeader::decode_body(&bad_order).is_err());
+
+        // Wrong final offset
+        let mut bad_last_off = decoded.body.clone();
+        let len = bad_last_off.len() as u16;
+        bad_last_off[20..22].copy_from_slice(&(len - 1).to_be_bytes());
+        assert!(WalV8PackedDataHeader::decode_body(&bad_last_off).is_err());
+
+        // total_payload_bytes mismatch
+        let mut bad_total = decoded.body.clone();
+        let total = u32::from_be_bytes(bad_total[12..16].try_into()?);
+        bad_total[12..16].copy_from_slice(&(total + 1).to_be_bytes());
+        assert!(WalV8PackedDataHeader::decode_body(&bad_total).is_err());
+
+        // Nonzero tail padding
+        let mut bad_pad = valid;
+        bad_pad[WAL_V8_FRAME_LEN - 1] = 1;
+        assert!(decode_frame_structural(&bad_pad, 8192, &physical_digest, &p0).is_err());
+
+        // Bad frame CRC
+        let mut bad_crc = valid;
+        bad_crc[60] ^= 1;
+        assert!(decode_frame_structural(&bad_crc, 8192, &physical_digest, &p0).is_err());
 
         Ok(())
     }

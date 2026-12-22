@@ -1276,6 +1276,7 @@ mod tests {
             durable_end: WAL_V7_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: header.digest().unwrap(),
+            wal_header_flags: 0,
         };
         let installed = recover_and_install_active(
             &wal_path,

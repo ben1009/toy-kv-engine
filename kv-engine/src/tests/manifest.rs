@@ -145,6 +145,7 @@ fn source_manifest_snapshot_retains_pending_migration_under_version_10() {
         durable_end: 4096,
         last_commit_ts: 0,
         prefix_digest: [5; 32],
+        wal_header_flags: 0,
     };
     let mut pending = legacy_pitr_sealing_state();
     pending

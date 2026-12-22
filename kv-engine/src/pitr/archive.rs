@@ -1109,6 +1109,7 @@ mod tests {
             segment_id: key.segment_id,
             predecessor,
             incarnation: [5; 16],
+            flags: 0,
         };
         let header_bytes = header.encode().unwrap();
         let physical_header_digest = header.physical_digest().unwrap();
@@ -1131,6 +1132,7 @@ mod tests {
                     durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
                     last_commit_ts: 0,
                     prefix_digest,
+                    wal_header_flags: 0,
                 },
                 sealed_end: wal.len() as u64,
                 terminal_frontier_digest: frame_record_digest(&generation_zero).unwrap(),
@@ -1199,6 +1201,7 @@ mod tests {
             segment_id: key.segment_id,
             predecessor,
             incarnation: [6; 16],
+            flags: 0,
         };
         let header_bytes = header.encode().unwrap();
         let physical_header_digest = header.physical_digest().unwrap();
@@ -1313,6 +1316,7 @@ mod tests {
                 durable_end: frontier_offset,
                 last_commit_ts: batch.commit_ts,
                 prefix_digest,
+                wal_header_flags: 0,
             },
             sealed_end: u64::try_from(wal.len()).unwrap(),
             terminal_frontier_digest,
@@ -1467,6 +1471,7 @@ mod tests {
             durable_end: previous_offset,
             last_commit_ts: batches.last().map_or(0, |batch| batch.commit_ts),
             prefix_digest: prefix.finalize().into(),
+            wal_header_flags: 0,
         };
         let (seal, seal_bytes) =
             crate::pitr::seal::build_v7_seal(&wal, active, predecessor).unwrap();

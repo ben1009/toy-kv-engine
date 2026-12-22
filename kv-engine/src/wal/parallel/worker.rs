@@ -6113,6 +6113,7 @@ mod tests {
             segment_id: SegmentId(7),
             predecessor: ChainAnchor::Genesis { archive_epoch_id },
             incarnation: [0x44; 16],
+            flags: 0,
         };
         let coordinator = WalV8ParallelCoordinator::new(
             header,

@@ -141,6 +141,7 @@ pub(crate) fn create_empty_active_image(
         segment_id: header.segment_id.0,
         incarnation: header.incarnation,
         wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+        wal_header_flags: header.flags,
         ticket_end: 0,
         durable_end: frame_offset,
         last_commit_ts: 0,
@@ -926,6 +927,7 @@ mod tests {
             segment_id: SegmentId(3),
             predecessor: ChainAnchor::Genesis { archive_epoch_id },
             incarnation: [4; 16],
+            flags: 0,
         }
     }
 

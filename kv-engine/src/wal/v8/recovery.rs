@@ -732,6 +732,13 @@ fn select_active_candidate_inner<R: Read + Seek>(
                 last_recorded_at = Some(batch.recorded_at);
                 cursor = batch_end;
             }
+            WalV8FrameKind::PackedData => {
+                stopped_at = Some((
+                    frame_offset,
+                    "v8 PACKED_DATA recovery is not enabled yet".into(),
+                ));
+                break;
+            }
             WalV8FrameKind::Frontier => {
                 let frontier = match WalV8Frontier::decode_body(&frame.body) {
                     Ok(frontier) => frontier,
@@ -938,6 +945,7 @@ fn select_active_candidate_inner<R: Read + Seek>(
         segment_id: header.segment_id.0,
         incarnation: header.incarnation,
         wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+        wal_header_flags: header.flags,
         ticket_end: candidate.frontier.ticket_end,
         durable_end: candidate.frontier.durable_end,
         last_commit_ts: candidate.frontier.last_commit_ts,
@@ -1404,6 +1412,7 @@ mod tests {
             segment_id: SegmentId(7),
             predecessor: crate::pitr::ChainAnchor::Genesis { archive_epoch_id },
             incarnation: [0x44; 16],
+            flags: 0,
         }
     }
 
@@ -1597,6 +1606,7 @@ mod tests {
             durable_end: frontier.durable_end,
             last_commit_ts: frontier.last_commit_ts,
             prefix_digest: frontier.prefix_digest,
+            wal_header_flags: 0,
         }
     }
 

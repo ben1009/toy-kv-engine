@@ -356,6 +356,7 @@ pub(crate) fn create_empty_active_image(
         durable_end: frame_offset,
         last_commit_ts: 0,
         prefix_digest: header_digest,
+        wal_header_flags: 0,
     };
 
     Ok(WalV7InstalledRecovery {
@@ -1847,6 +1848,7 @@ mod tests {
                 durable_end: data_end,
                 last_commit_ts: batch.commit_ts,
                 prefix_digest,
+                wal_header_flags: 0,
             },
         ))
     }
@@ -2844,6 +2846,7 @@ mod tests {
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
             prefix_digest: header_digest,
+            wal_header_flags: 0,
         };
         let selection = active_selection(&path, anchor)?;
 

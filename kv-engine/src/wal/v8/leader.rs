@@ -17193,6 +17193,7 @@ impl WalV8LeaderWriter {
             segment_id: self.header.segment_id.0,
             incarnation: self.header.incarnation,
             wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: self.header.flags,
             ticket_end: 0,
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
@@ -20536,6 +20537,7 @@ impl WalV8ParallelWriter {
             segment_id: self.header.segment_id.0,
             incarnation: self.header.incarnation,
             wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: self.header.flags,
             ticket_end: 0,
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
@@ -22758,6 +22760,7 @@ mod tests {
             segment_id: SegmentId(7),
             predecessor: ChainAnchor::Genesis { archive_epoch_id },
             incarnation: [0x44; 16],
+            flags: 0,
         }
     }
 
@@ -24370,6 +24373,7 @@ mod tests {
             durable_end: frontier.durable_end,
             last_commit_ts: frontier.last_commit_ts,
             prefix_digest: frontier.prefix_digest,
+            wal_header_flags: 0,
         }
     }
 

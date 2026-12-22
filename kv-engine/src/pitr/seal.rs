@@ -858,6 +858,7 @@ impl V7Seal {
             durable_end: u64::from_be_bytes(bytes[160..168].try_into()?),
             last_commit_ts: u64::from_be_bytes(bytes[168..176].try_into()?),
             prefix_digest: bytes[176..208].try_into()?,
+            wal_header_flags: 0,
         };
         let boundary = ImmutableBoundary {
             active,
@@ -1266,7 +1267,12 @@ impl V8Seal {
         output[..8].copy_from_slice(V8_MAGIC);
         output[8..10].copy_from_slice(&V8_VERSION.to_be_bytes());
         output[10..12].copy_from_slice(&(V8_HEADER_BYTES as u16).to_be_bytes());
+        ensure!(
+            self.header.flags & !crate::wal::v8::codec::WAL_V8_HEADER_KNOWN_FLAGS == 0,
+            "unknown v8 PITR seal WAL header flags"
+        );
         output[12..14].copy_from_slice(&crate::wal::format::WAL_FORMAT_VERSION_V8.to_be_bytes());
+        output[14..16].copy_from_slice(&self.header.flags.to_be_bytes());
         output[16..32].copy_from_slice(&self.header.timeline_id.0);
         output[32..48].copy_from_slice(&self.header.archive_epoch_id.0);
         output[48..56].copy_from_slice(&self.header.segment_id.0.to_be_bytes());
@@ -1347,9 +1353,13 @@ impl V8Seal {
                 == crate::wal::format::WAL_FORMAT_VERSION_V8,
             "invalid v8 PITR seal WAL format"
         );
+        let header_flags = u16::from_be_bytes(bytes[14..16].try_into()?);
         ensure!(
-            bytes[14..16].iter().all(|byte| *byte == 0)
-                && bytes[57..64].iter().all(|byte| *byte == 0),
+            header_flags & !crate::wal::v8::codec::WAL_V8_HEADER_KNOWN_FLAGS == 0,
+            "unknown v8 PITR seal WAL header flags"
+        );
+        ensure!(
+            bytes[57..64].iter().all(|byte| *byte == 0),
             "nonzero v8 PITR seal reserved field"
         );
         ensure!(
@@ -1404,6 +1414,7 @@ impl V8Seal {
             segment_id,
             predecessor,
             incarnation: bytes[136..152].try_into()?,
+            flags: header_flags,
         };
         let active = ActiveBoundary {
             timeline_id: timeline_id.0,
@@ -1411,6 +1422,7 @@ impl V8Seal {
             segment_id: segment_id.0,
             incarnation: header.incarnation,
             wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: header_flags,
             ticket_end: u64::from_be_bytes(bytes[152..160].try_into()?),
             durable_end: u64::from_be_bytes(bytes[160..168].try_into()?),
             last_commit_ts: u64::from_be_bytes(bytes[168..176].try_into()?),
@@ -2421,6 +2433,7 @@ mod tests {
             },
             last_commit_ts: batches.last().map_or(0, |(commit_ts, _)| *commit_ts),
             prefix_digest: logical_hasher.finalize().into(),
+            wal_header_flags: 0,
         };
 
         Ok((image, header, active))
@@ -2434,6 +2447,7 @@ mod tests {
             segment_id: crate::pitr::SegmentId(3),
             predecessor: ChainAnchor::Genesis { archive_epoch_id },
             incarnation: [4; 16],
+            flags: 0,
         };
         let boundary = ImmutableBoundary {
             active: ActiveBoundary {
@@ -2446,6 +2460,7 @@ mod tests {
                 durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
                 last_commit_ts: 0,
                 prefix_digest: header.initial_prefix_digest()?,
+                wal_header_flags: 0,
             },
             sealed_end: (crate::wal::v8::WAL_V8_HEADER_LEN
                 + crate::wal::v8::codec::WAL_V8_FRAME_LEN) as u64,
@@ -2477,6 +2492,7 @@ mod tests {
             segment_id: crate::pitr::SegmentId(3),
             predecessor: ChainAnchor::Genesis { archive_epoch_id },
             incarnation: [4; 16],
+            flags: 0,
         };
         let header_bytes = header.encode()?;
         let physical_header_digest = header.physical_digest()?;
@@ -2587,6 +2603,7 @@ mod tests {
                     durable_end: terminal_offset,
                     last_commit_ts: batch.commit_ts,
                     prefix_digest,
+                    wal_header_flags: 0,
                 },
                 sealed_end,
                 terminal_frontier_digest: frame_record_digest(&terminal_frame)?,
@@ -3608,6 +3625,33 @@ mod tests {
                 nanos: 500_000_000,
             })
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn v8_seal_header_flags_round_trip_and_reject_unknown() -> Result<()> {
+        let (_, mut seal) = v8_one_batch_fixture()?;
+        let zero_encoded = seal.encode()?;
+        assert_eq!(&zero_encoded[14..16], &[0, 0]);
+        let decoded_zero = V8Seal::decode(&zero_encoded, seal.boundary.sealed_end)?;
+        assert_eq!(decoded_zero.header.flags, 0);
+        assert_eq!(decoded_zero.boundary.active.wal_header_flags, 0);
+
+        let flag = crate::wal::v8::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+        seal.header.flags = flag;
+        seal.boundary.active.wal_header_flags = flag;
+        let flagged_encoded = seal.encode()?;
+        assert_eq!(&flagged_encoded[14..16], &flag.to_be_bytes());
+        let decoded_flagged = V8Seal::decode(&flagged_encoded, seal.boundary.sealed_end)?;
+        assert_eq!(decoded_flagged.header.flags, flag);
+        assert_eq!(decoded_flagged.boundary.active.wal_header_flags, flag);
+
+        let mut unknown_encoded = zero_encoded;
+        unknown_encoded[14..16].copy_from_slice(&0x0002_u16.to_be_bytes());
+        let header_crc = crc32fast::hash(&unknown_encoded[8..316]);
+        unknown_encoded[316..320].copy_from_slice(&header_crc.to_be_bytes());
+        assert!(V8Seal::decode(&unknown_encoded, seal.boundary.sealed_end).is_err());
 
         Ok(())
     }

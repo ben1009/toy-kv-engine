@@ -739,6 +739,7 @@ mod tests {
             segment_id: SegmentId(segment_id),
             predecessor: ChainAnchor::Genesis { archive_epoch_id },
             incarnation: [incarnation_byte; 16],
+            flags: 0,
         }
     }
 
