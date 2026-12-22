@@ -1,6 +1,6 @@
 # RFC 040 — V8 4 KiB WAL Page Packing
 
-Status: Proposed (M0 Design)
+Status: Proposed (M0 Design — Revised after PR #817 Review)
 
 Baseline: Frozen PR #813 / PR #815 production defaults (`a0cb5bf9` / `d5ac7eaa`: `NativeAsync`, `W=512`, `P=4`, `PointOnlyLookahead`, `writev=16`, `drain_cap=Some(0)` on `io_uring`)
 
@@ -48,31 +48,63 @@ Current kind=1 (DATA) frame (4,096 B on disk):
 ~2,898 B  zero padding  <-- ~71% wasted!
 ```
 
-Because `PointOnlyLookahead` also zero-initializes each allocated extent (`+4,096 B` before the O_DIRECT DATA write), every 1 KiB point put drives **~8.3 KiB** of device writes on `c128_point` / `c512_point` — more than **7×** `batch64`'s `1.12 KiB/op`.
+### Write-Amplification Decomposition & Idealized Target
 
-### Expected Impact
+Total device writes reported by `/proc/diskstats` combine five distinct contributors:
 
-Packing multiple contiguous tickets into a single 4,096-byte page cuts both DATA writes **and** `PointOnlyLookahead` zero-initialization writes proportionally to the packing factor `k`:
+1. **WAL `DATA` frames** (`4,096 B` per single-entry point put today).
+2. **`PointOnlyLookahead` extent zero-initialization** (`+4,096 B` per allocated frame before the `O_DIRECT` `DATA` write).
+3. **WAL `FRONTIER` frames** (`4,096 B` per durability cycle, amortized over group size).
+4. **SST flushes** (memtable rotation and L0 writes).
+5. **Filesystem metadata / ext4 journal writes** (extent tree updates, inode size updates).
 
-- **1 KiB point puts (`k = 3`)**: `~8.3 KiB/op → ~2.8–3.0 KiB/op` (**~3×** lower write amplification), **3×** fewer DATA SQEs and `writev` iovecs, and **~3×** fewer segment rotations.
-- **Small point puts (64–256 B values)**: `k = 10–30+` tickets/page, cutting write amplification by an order of magnitude.
+Page packing directly targets **(1) `DATA` frames** and **(2) `PointOnlyLookahead` zero-initialization**, and indirectly lowers (5) by reducing physical segment growth rate.
+
+- **Idealized target for 1 KiB point puts (`k = 3` tickets/page)**: up to **~3×** reduction in WAL `DATA` bytes and `PointOnlyLookahead` zero-init bytes (`~8 KiB/op → ~2.7 KiB/op` for those two contributors alone; total device `bytes_per_op` will also reflect `FRONTIER`, SST, and ext4 journal overhead and must be measured in M5).
+- **Physical frames vs DATA SQEs**: packing `k` tickets into 1 page reduces physical `DATA` frames and `writev` iovecs by up to `k×`, but does **not** guarantee a `3×` reduction in `DATA` SQEs because `writev=16` already coalesces consecutive frames into fewer SQEs. Actual SQE impact will be measured in M5.
+- **Small point puts (64–256 B values)**: higher packing density (`k = 10–30+` tickets/page).
 - **Solo puts (`C1`, `k = 1`)** and **multi-fragment batches (`Batch64`)**: unchanged `kind = 1` wire format with zero extra framing overhead or waiting.
 
-## 2. Wire Format Specification (`WAL_V8_FRAME_KIND_PACKED_DATA = 3`)
+## 2. Wire Format Specification & Compatibility
 
 ### Unchanged Invariants
 
-This RFC intentionally leaves the following V8 guarantees **100% unchanged**:
+This RFC leaves the following V8 guarantees **100% unchanged**:
 
 - `WAL_FORMAT_VERSION_V8 = 8` (no new segment format version required)
 - `WAL_V8_FRAME_LEN = 4096` (all frames remain 4 KiB aligned for `O_DIRECT`)
 - Common 64-byte frame header (`TKVW8FR1`, version `1`, `physical_header_digest`, `frame_offset`, `body_len`, `frame_crc` over all 4,096 bytes)
 - `WalV8LogicalBatchHeader` (48 B) and canonical entry stream encoding
 - `WalV8Frontier` (`kind = 2`) layout and ordered chain verification
-- RFC 026 composable BLAKE3 prefix digest:
-  `P_{t+1} = LINK(P_t, B_t, t, commit_ts_t)`
+- RFC 026 composable BLAKE3 prefix digest (`kv-engine/src/wal/v8/digest.rs:232`):
 
-### New Frame Kind
+  ```text
+  P_{t+1} = advance_prefix(P_t, ticket, logical_batch_len, batch_digest)
+  ```
+
+  where `batch_digest` commits to `WalV8LogicalBatchHeader` (including `commit_ts` and `recorded_at`) and `entry_digest`.
+
+### Required Segment Header Feature Flag (Fail-Closed Compatibility)
+
+Introducing `kind = 3` (`PackedData`) alone is **not** fail-closed on older binaries:
+
+- `recovery.rs:545–548` stops prefix scanning upon encountering a frame decode error (`"unknown v8 WAL frame kind 3"`).
+- `recovery.rs:791–810` then allows recovery to select an earlier valid `FRONTIER` candidate and rebuild the Active WAL.
+- If ACKed `PackedData` writes are not yet covered by a Manifest Hard Anchor, an older binary could silently roll back past them and lose acknowledged data.
+
+To guarantee fail-closed behavior **before** any recovery scan or file modification, this RFC adds a required feature flag in the V8 Segment Header (`bytes 6..8`, `flags: u16`):
+
+```rust
+pub(crate) const WAL_V8_HEADER_FLAG_PACKED_DATA: u16 = 0x0001;
+```
+
+- Existing `codec.rs:90–93` **already rejects any nonzero header flags** (`"unknown v8 WAL flags"`). Any older binary opening a segment with `WAL_V8_HEADER_FLAG_PACKED_DATA` fails closed immediately during header validation.
+- **Immutability**: header flags are fixed when a new V8 segment is created and must **never** be mutated in place on an existing segment.
+- **Rollout & downgrade semantics**:
+  - Existing V8 segments (`flags == 0`) contain only `kind = 1` and `kind = 2` and recover identically.
+  - Setting `TOYKV_WAL_V8_PAGE_PACKING=0` only stops creating **new** segments with `WAL_V8_HEADER_FLAG_PACKED_DATA`; it does **not** make a database that already contains a `PACKED_DATA`-flagged segment safe to downgrade to an older binary.
+
+### New Frame Kind (`WAL_V8_FRAME_KIND_PACKED_DATA = 3`)
 
 Add one frame kind constant in `kv-engine/src/wal/v8/codec.rs`:
 
@@ -90,7 +122,7 @@ pub(crate) enum WalV8FrameKind {
 
 ### Coexistence Rules
 
-`kind = 1` (`Data`) and `kind = 3` (`PackedData`) coexist freely within the same V8 segment:
+Within a `WAL_V8_HEADER_FLAG_PACKED_DATA`-flagged segment, `kind = 1` (`Data`) and `kind = 3` (`PackedData`) coexist freely:
 
 | Case | Frame Kind | Rationale |
 | --- | --- | --- |
@@ -98,26 +130,26 @@ pub(crate) enum WalV8FrameKind {
 | `k >= 2` contiguous complete single-frame batches fitting in `4,032 B` | `kind = 3` (`PackedData`) | Eliminates per-ticket zero padding |
 | Multi-fragment batch (`Batch64`) or record exceeding `WAL_V8_PACKED_MAX_RECORD_BYTES` | `kind = 1` (`Data`) | Preserves full `Batch64` throughput (`1.28M KV/s`, `1.12 KiB/op`) |
 
-### Backward & Forward Compatibility
-
-- Existing V8 segments containing only `kind = 1` and `kind = 2` recover identically without migration.
-- Older binaries fail closed upon encountering `kind = 3` (`"unknown v8 WAL frame kind 3"`).
-- Initial rollout is gated behind `TOYKV_WAL_V8_PAGE_PACKING=0|1` (default `0` until Z3 A/B qualification passes).
+Segments **without** `WAL_V8_HEADER_FLAG_PACKED_DATA` forbid `kind = 3` (`PackedData`) during both encoding and recovery.
 
 ### Exact `PackedData` Body Layout (`body_len <= 4,032 B`)
 
+To support true **O(1)** slicing of any record without prefix summation over preceding lengths, `PackedData` uses a `u16` offset directory relative to the start of the frame body:
+
 ```text
-Offset  Size (B)           Field
-------  -----------------  ------------------------------------------------------
-0       8                  first_segment_ticket: u64 (big-endian)
-8       2                  record_count: u16 (2..=MAX_PACKED_RECORDS_PER_FRAME, e.g. 64)
-10      2                  reserved: u16 (must be 0)
-12      4                  total_payload_bytes: u32 (sum of record_lens[])
-16      4 * record_count   record_lens: [u32; record_count] (big-endian)
-16+4k   total_payload      records[0..record_count], each a complete:
-                             [48 B WalV8LogicalBatchHeader | canonical entry_stream]
-                           for strictly contiguous ticket (first_segment_ticket + i)
-..      padding            zero bytes through frame byte 4,096 (covered by frame_crc)
+Offset       Size (B)            Field
+-----------  ------------------  ---------------------------------------------------------
+0            8                   first_segment_ticket: u64 (big-endian)
+8            2                   record_count: u16 (2..=WAL_V8_PACKED_MAX_RECORDS_PER_FRAME)
+10           2                   reserved: u16 (must be 0)
+12           4                   total_payload_bytes: u32 (records byte length)
+16           2 * (record_count+1) record_offsets: [u16; record_count + 1] (big-endian)
+                                   offsets relative to frame body start (0..=4032)
+16+2*(k+1)   total_payload_bytes records[0..record_count], where record i occupies:
+                                   body[record_offsets[i]..record_offsets[i + 1]]
+                                   each a complete [48 B WalV8LogicalBatchHeader | entries]
+                                   for strictly contiguous ticket (first_segment_ticket + i)
+body_len     padding             zero bytes through frame byte 4,096 (covered by frame_crc)
 ```
 
 Constants:
@@ -126,94 +158,142 @@ Constants:
 pub(crate) const WAL_V8_PACKED_HEADER_LEN: usize = 16;
 pub(crate) const WAL_V8_PACKED_MAX_RECORDS_PER_FRAME: usize = 64;
 pub(crate) const WAL_V8_PACKED_MIN_RECORDS_PER_FRAME: usize = 2;
-pub(crate) const WAL_V8_PACKED_MAX_RECORD_BYTES: usize =
-    WAL_V8_FRAME_BODY_CAPACITY - WAL_V8_PACKED_HEADER_LEN - 4 * WAL_V8_PACKED_MIN_RECORDS_PER_FRAME;
+pub(crate) const WAL_V8_PACKED_OFFSET_ENTRY_LEN: usize = 2; // u16
+pub(crate) const WAL_V8_PACKED_MAX_RECORD_BYTES: usize = WAL_V8_FRAME_BODY_CAPACITY
+    - WAL_V8_PACKED_HEADER_LEN
+    - WAL_V8_PACKED_OFFSET_ENTRY_LEN * (WAL_V8_PACKED_MIN_RECORDS_PER_FRAME + 1);
 ```
 
 **Capacity verification (3 × 1 KiB point puts)**:
 
 ```text
-16 B (packed header) + 3 * 4 B (record_lens directory) + 3 * 1,110 B (records)
-= 16 + 12 + 3,330
-= 3,358 B <= 4,032 B   (674 B headroom)
+16 B (packed header) + (3 + 1) * 2 B (u16 offset directory) + 3 * 1,110 B (records)
+= 16 + 8 + 3,330
+= 3,354 B <= 4,032 B   (678 B headroom)
 ```
 
 **Structural validation rules**:
 
-1. `record_count` must be in `2..=WAL_V8_PACKED_MAX_RECORDS_PER_FRAME`.
-2. `reserved` must be `0`.
-3. `WAL_V8_PACKED_HEADER_LEN + 4 * record_count + total_payload_bytes == body_len <= WAL_V8_FRAME_BODY_CAPACITY`.
-4. Each `record_lens[i]` must be `>= WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1` (minimum valid logical batch).
-5. `sum(record_lens) == total_payload_bytes` (checked arithmetic).
-6. For each record `i` in `0..record_count`, `WalV8LogicalBatchHeader::decode` must validate `segment_ticket == first_segment_ticket + i`, `batch_bytes == record_lens[i]`, entry-stream CRC, and header CRC.
-7. All remaining frame bytes `[64 + body_len .. 4096]` must be zero and covered by `frame_crc`.
-8. `PackedData` frames are forbidden at generation-zero slot `offset = 4096` (reserved for generation-zero `FRONTIER`).
+1. Segment header must carry `WAL_V8_HEADER_FLAG_PACKED_DATA`.
+2. `record_count` must be in `2..=WAL_V8_PACKED_MAX_RECORDS_PER_FRAME`.
+3. `reserved` must be `0`.
+4. `dir_end = 16 + 2 * (record_count + 1)` must equal `record_offsets[0]`.
+5. `record_offsets` must be strictly increasing, with `record_offsets[record_count] == body_len <= WAL_V8_FRAME_BODY_CAPACITY`.
+6. `record_offsets[record_count] - record_offsets[0] == total_payload_bytes`.
+7. For every `i` in `0..record_count`, `record_len = record_offsets[i + 1] - record_offsets[i]` must be `>= WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1`.
+8. For every `i` in `0..record_count`, `WalV8LogicalBatchHeader::decode` must validate `segment_ticket == first_segment_ticket + i`, `batch_bytes == record_len`, entry-stream CRC, and header CRC.
+9. All remaining frame bytes `[64 + body_len .. 4096]` must be zero and covered by `frame_crc`.
+10. `PackedData` frames are forbidden at generation-zero slot `offset = 4096` (reserved for generation-zero `FRONTIER`).
 
-## 3. Architecture & Pipeline Design (Worker-Side Contiguous-Ticket Packing)
+## 3. Three-Cursor Deferred Physical Allocator & Indivisible Persistence Unit
 
 ### Why Worker-Side Deferred-Offset Packing (Not Admission-Time Packing)
 
 | Approach | Low Concurrency (`C1`) | High Concurrency (`C128`/`C512`) | Ordering & Recovery |
 | --- | --- | --- | --- |
 | **Admission-time packing** | Must either wait on a timer (adds latency) or flush solo immediately (misses packing) | Forces serialization/copying inside `write_lock`, reintroducing the sequencer bottleneck | Simple fixed offsets, high contention |
-| **Worker-side deferred-offset packing (selected)** | **Zero wait**: if only `k = 1` ticket is ready, emit `kind = 1` immediately | Naturally packs all contiguous ready tickets arriving during prior I/O (`k = 3+`) | Preserves parallel encoding, ordered BLAKE3 folding, and `ticket_prefix` submission |
+| **Worker-side deferred-offset packing (selected)** | **Zero wait**: if only `k = 1` ticket is ready, emit `kind = 1` immediately | Naturally packs contiguous ready tickets arriving during prior I/O | Preserves parallel encoding, ordered BLAKE3 folding, and `ticket_prefix` submission |
 
-### Producer Path (Parallel, Outside `write_lock`)
+### Three Separated Cursors & Single Physical Allocator
 
-1. **Credit & permit acquisition**: unchanged (`AsyncResourceCredit` + `P=4` preparation permit).
-2. **Inside `write_lock` (admission)**:
-   - Assign strictly monotonic `commit_ts`, `recorded_at`, and `segment_ticket = T`.
-   - Reserve **worst-case** physical spool and segment-limit quota:
-     - Packable single-frame batch: reserve `1 * 4,096 B` (`4 KiB`).
-     - Multi-fragment batch (`Batch64`): reserve `fragment_count * 4,096 B`.
-   - **Deferred physical offset**: for page-packing-enabled writers, admission does **not** bind `first_data_offset` (`first_data_offset` is assigned by the worker immediately before SQE submission).
-3. **Outside `write_lock` (parallel on Tokio task)**:
-   - **Packable small batch** (`logical_batch_bytes <= WAL_V8_PACKED_MAX_RECORD_BYTES`): encode `[48 B WalV8LogicalBatchHeader | canonical entry_stream]` into a compact pooled buffer (instead of allocating a 4 KiB `DirectBuf`), computing `entry_stream_crc` and BLAKE3 `batch_digest` in one pass.
-   - **Multi-fragment batch (`Batch64`)**: encode payload frames in parallel into 4 KiB `DirectBuf`s as today, and precompute per-frame `payload_crc = crc32(frame[64..4096])` on the producer thread. When the worker later assigns `frame_offset`, it stamps the 64-byte header and computes `header_crc.combine(payload_crc)` in **O(1)** (`~15 ns`) via `crc32fast::Hasher::combine`, avoiding any payload reread on the worker thread.
+Today, `parallel.rs:5696` assigns each ticket's physical DATA offset during admission, and `FRONTIER` reservation (`parallel.rs:3789–3807`) shares `alloc.next_data_offset` and sets `preceding_ticket_end: alloc.next_ticket` under the implicit invariant that every admitted ticket already has a fixed physical offset.
 
-### Worker Path (`io_uring` Worker, Single-Threaded)
+With deferred offset assignment, that invariant no longer holds. This RFC explicitly separates **three monotonic cursors**:
 
-1. **Bounded ticket-indexed reorder buffer**:
-   - Fixed capacity `W = 512` (matches `DEFAULT_NATIVE_ASYNC_INFLIGHT_TICKETS`), O(1) slot indexing by `ticket % capacity`, zero heap growth.
-   - Producers push encoded tickets `[T]` to the worker; out-of-order arrivals park in their ticket slot until `next_pack_ticket` catches up.
+| Cursor | Meaning | Owner |
+| --- | --- | --- |
+| `admitted_ticket_end` | Tickets that have completed logical admission (`commit_ts`, `recorded_at`, `segment_ticket`) and hold worst-case reservations | Coordinator (`alloc`) |
+| `placed_ticket_end` | Tickets that have been assigned physical `DATA` offsets (`kind = 1` or `kind = 3`) in the single physical allocator | Single Physical Allocator (Worker / Coordinator) |
+| `durable_ticket_end` | Tickets covered by a durable `FRONTIER` + `fsync` | Coordinator / `WorkerLocalDurabilityState` |
+
+Ordering invariant:
+
+```text
+0 <= durable_ticket_end <= placed_ticket_end <= admitted_ticket_end
+```
+
+**Single Physical Allocator invariant**:
+
+- Both `DATA` (`kind = 1`, `kind = 3`) and `FRONTIER` (`kind = 2`) frames **must** obtain physical offsets from the **same** physical allocator (`next_physical_offset`).
+- `WalV8FrontierReservation.preceding_ticket_end` and `reserved_frontier_floor` (`parallel.rs:3789–3807`) **must** be derived from **`placed_ticket_end`**, never `admitted_ticket_end`. Only tickets `< placed_ticket_end` occupy physical offsets strictly below the newly reserved `FRONTIER` frame; deriving the floor from `admitted_ticket_end` could produce physical holes, invalid frontier floors, or durability stalls.
+- All tickets in `[placed_ticket_end .. admitted_ticket_end)` are still unplaced in producer encoding or the reorder buffer and will be placed **after** the reserved `FRONTIER` frame.
+
+### Packed Page = Indivisible Persistence Unit
+
+A `PackedData` frame containing tickets `[T .. T+k)` is an **indivisible unit** across placement, I/O, durability, recovery, and failure handling:
+
+1. **Atomic completion**: when the single `DATA` CQE for a `PackedData` frame succeeds, all `k` tickets `[T .. T+k)` are marked complete together in `WorkerLocalDurabilityState`.
+2. **No interior durability boundary**: neither `FRONTIER.ticket_end` nor any Manifest Hard Anchor may fall strictly inside `[T + 1 .. T + k - 1]`. This aligns with `validate_frontier_prefix()`, which forbids a physical boundary from splitting a subsequent ticket.
+3. **Atomic recovery commit**: `verify_prefix()` must validate the entire `PackedData` frame (frame CRC, directory, and all `k` logical headers/entry CRCs/monotonicity checks) before committing any of its `k` `PrefixCheckpoint`s or advancing `expected_ticket`.
+4. **Atomic failure/poison**: any frame CRC error, short write, or `DATA` CQE failure on a `PackedData` frame poisons/fails **all `k`** tickets covered by that frame.
+
+### Producer & Worker Pipeline
+
+**Producer path (parallel, outside `write_lock`)**:
+
+1. Credit & permit acquisition: unchanged (`AsyncResourceCredit` + `P = 4` preparation permit).
+2. Inside `write_lock`: assign strictly monotonic `commit_ts`, `recorded_at`, `segment_ticket = T`, and acquire worst-case 6-class reservations (Section 4). Do **not** bind `first_data_offset`.
+3. Outside `write_lock` (parallel on Tokio task):
+   - **Packable small batch** (`logical_batch_bytes <= WAL_V8_PACKED_MAX_RECORD_BYTES`): encode `[48 B WalV8LogicalBatchHeader | canonical entry_stream]` into a compact pooled buffer while computing `entry_stream_crc` and BLAKE3 `batch_digest` in one pass.
+   - **Multi-fragment batch (`Batch64`)**: encode payload frames in parallel into 4 KiB `DirectBuf`s as today, and precompute per-frame `payload_crc = crc32(frame[64..4096])` so the worker can stamp `frame_offset` and combine `header_crc.combine(payload_crc)` via `crc32fast::Hasher::combine`. *(No latency figure is assumed here; **M3** must include a microbenchmark comparing `crc32fast::combine` vs full-frame CRC on multi-fragment batches.)*
+
+**Worker path (`io_uring` worker, single-threaded)**:
+
+1. **Dynamic bounded reorder buffer**:
+   - Capacity is derived from the **effective `max_inflight_tickets` (`W`)** of the writer (not hardcoded to `512`), indexed by `ticket % capacity` with zero steady-state heap growth.
 2. **Greedy contiguous-ticket packing**:
-   - Starting at `next_pack_ticket`, scan consecutive ready slots:
-     - If the slot holds a **packable** record: greedily accumulate consecutive packable tickets `[T .. T+k)` as long as `k <= WAL_V8_PACKED_MAX_RECORDS_PER_FRAME` and `16 + 4*k + sum(record_lens) <= 4,032`.
+   - Starting at `placed_ticket_end`, scan consecutive ready slots:
+     - If the slot holds a packable record: greedily accumulate consecutive packable tickets `[T .. T+k)` while `k <= WAL_V8_PACKED_MAX_RECORDS_PER_FRAME` and `16 + 2 * (k + 1) + sum(record_lens) <= 4,032`.
        - If **`k == 1`**: emit a standard `kind = 1` (`Data`) frame immediately (**zero-wait `C1` guarantee** — never wait or arm a timer to fill a page).
-       - If **`k >= 2`**: assemble a `kind = 3` (`PackedData`) frame into a pooled 4 KiB `DirectBuf`, stamp `next_physical_offset`, compute `frame_crc`, advance `next_physical_offset += 4096`, and stage for `io_uring` submission (`writev=16` continues to coalesce consecutive packed/unpacked frames).
-     - If the slot holds a **multi-fragment** batch: assign contiguous `fragment_count * 4,096 B` starting at `next_physical_offset`, stamp `frame_offset` + O(1) `crc32fast::combine` on each frame header, advance `next_physical_offset += fragment_count * 4096`, and submit.
+       - If **`k >= 2`**: assemble a `kind = 3` (`PackedData`) frame in a pooled 4 KiB `DirectBuf`, allocate `next_physical_offset` from the single physical allocator, advance `placed_ticket_end += k` and `next_physical_offset += 4096`, and stage for `io_uring` submission (`writev=16` continues to coalesce consecutive frames).
+     - If the slot holds a multi-fragment batch: allocate `fragment_count * 4,096 B` from the single physical allocator, stamp `frame_offset` + `crc32fast::combine` on each frame header, advance `placed_ticket_end += 1` and `next_physical_offset += fragment_count * 4096`, and stage for submission.
 3. **Extent preparation (`PointOnlyLookahead`)**:
-   - The worker knows the exact `next_physical_offset` before SQE submission and coordinates with `WalV8ExtentPreallocator`.
-   - Because physical offset advances ~3× slower for 1 KiB point writes, `PointOnlyLookahead` prepares and zero-initializes ~3× fewer extents per logical write.
-4. **Quota & segment-limit reclamation**:
-   - Worst-case 1-frame reservation at admission guarantees `max_file_size` and `source_spool_bytes` can never be exceeded even if every ticket emits solo.
-   - When `k >= 2` tickets pack into 1 frame, `(k - 1) * 4,096 B` of reserved file-size and source-spool budget is reclaimed upon packing/retirement, extending segment lifetime by **~3×** on point-heavy workloads.
-5. **Durability (`WorkerLocalDurabilityState`)**:
-   - One DATA SQE/CQE represents the entire range `[T .. T+k)`.
-   - On CQE completion, mark all `k` tickets complete in `WorkerLocalDurabilityState`, fold BLAKE3 `P_t` across `T .. T+k` in order, emit `FRONTIER` + `fsync` (`drain_cap=Some(0)`), and publish `durable_ticket_end` to wake all `k` waiting futures.
+   - The worker coordinates with `WalV8ExtentPreallocator` using the exact `next_physical_offset` before SQE submission.
 
-## 4. Crash Recovery, Seal, Archive, and PITR
+## 4. PITR Seal Index Refactoring & 6-Class Resource Quota Model
 
-- **`WalV8FrontierDiscovery` (`kv-engine/src/wal/v8/recovery.rs`)**: **unchanged**. Still scans 4 KiB aligned slots for `kind = 2` (`FRONTIER`) headers.
-- **`verify_prefix` (`recovery.rs`)**: add a `WalV8FrameKind::PackedData` branch:
-  1. Decode and validate the 16-byte packed header and `[u32; record_count]` directory.
-  2. Verify `first_segment_ticket == expected_ticket`.
-  3. Slice each record `i` in `0..record_count`, decode and validate `WalV8LogicalBatchHeader` with `segment_ticket == expected_ticket + i`, validate entry-stream CRC, enforce `commit_ts` / `recorded_at` monotonicity, append a `PrefixCheckpoint` / `WalV8SealTicket` per ticket, and fold the RFC 026 BLAKE3 prefix digest `P_t`.
-  4. Advance `cursor += 4096` and `expected_ticket += record_count`.
-- **`WalV8SealTicket` & `decode_batch_at` (`recovery.rs`, `pitr/seal.rs`, `pitr/archive.rs`)**:
-  - Extend `WalV8SealTicket` with `packed_record_index: Option<u16>`.
-  - Keep `first_data_offset` / `data_end` pointing to the enclosing 4 KiB frame (`[offset, offset + 4096)`).
-  - When `packed_record_index == Some(idx)`, `decode_batch_at` reads the single 4 KiB frame, validates the packed header and directory, and slices record `idx` in **O(1)** without materializing the full segment.
-- **Torn-write & fail-closed guarantees**:
-  - Each `PackedData` frame is a single 4 KiB `O_DIRECT` write protected by `frame_crc` and covered by a subsequent `FRONTIER` + `fsync`.
-  - Any torn write, header mismatch, length-directory error, or non-contiguous ticket rejects the candidate and falls back to the prior valid `FRONTIER` on Active recovery; sealed and archive objects remain strictly fail-closed.
+### PITR Seal Index, Archive, and Restore Refactoring
+
+Two existing assumptions in `kv-engine/src/pitr/seal.rs` break when multiple tickets share one 4 KiB `first_data_offset`:
+
+1. `v8_max_entry_count()` assumes at most **1 ticket per 4 KiB `DATA` frame**.
+2. `seal.rs:1555` enforces **strictly increasing** `first_data_offset` (`previous < entry.first_data_offset`).
+
+Therefore, supporting `PackedData` requires changes across `recovery.rs`, `pitr/seal.rs`, `pitr/archive.rs`, and `pitr/restore.rs` (not just an in-memory field):
+
+- **Versioned on-disk `V8SealEntry`**:
+  - Extend the persisted `V8SealEntry` format with a version bump / feature flag so entries carry `packed_record_index: Option<u16>` (`None` for `kind = 1`, `Some(0..record_count)` for `kind = 3`).
+  - Existing V8 seal sidecars decode with `packed_record_index = None` (backward compatible).
+- **Updated `v8_max_entry_count()`**:
+  - For segments without `WAL_V8_HEADER_FLAG_PACKED_DATA`: keep the existing 1-ticket-per-frame bound.
+  - For segments with `WAL_V8_HEADER_FLAG_PACKED_DATA`: raise the bound to reflect `WAL_V8_PACKED_MAX_RECORDS_PER_FRAME` tickets per data frame.
+- **Lexicographic offset monotonicity (`seal.rs:1555`)**:
+  - Replace strict `previous_offset < entry.first_data_offset` with lexicographic ordering on `(entry.first_data_offset, entry.packed_record_index)`:
+    - If `entry.first_data_offset == previous.first_data_offset`, both entries must have `Some(idx)` with `idx == prev_idx + 1` and belong to the same `PackedData` page.
+    - If `entry.first_data_offset > previous.first_data_offset`, any previous packed page must be complete and the new entry starts at `None` or `Some(0)`.
+- **Archive / Restore / Replay**:
+  - Update `pitr/archive.rs` and `pitr/restore.rs` to validate and preserve repeated `first_data_offset` entries with increasing `packed_record_index`.
+  - Update `decode_batch_at` (`recovery.rs`) to read the enclosing 4 KiB frame and slice record `idx` directly via the `u16` offset directory in O(1).
+
+### 6-Class Resource Quota Accounting (`resource.rs:188–219`)
+
+Because `resource.rs:188–219` currently charges **both** `DATA` space and one worst-case `FRONTIER` frame per batch at admission, packing **cannot** simply subtract `(k - 1) * 4,096 B` from a single undifferentiated counter. All six resource classes must be tracked independently:
+
+| # | Resource Class | Charged at Admission | On Packing (`k` tickets → 1 frame) | On `DATA` CQE | On `FRONTIER` Durable / Retire |
+| --- | --- | --- | --- | --- | --- |
+| 1 | **Ticket Credit (`W`)** | `1` credit per ticket | Unchanged (`k` credits remain held) | Unchanged | All `k` credits released together |
+| 2 | **Buffer Memory Quota** (`buffer_memory_bytes`) | Compact encoded buffer (packable) or `fragment_count * 4 KiB` `DirectBuf` (batch) | Temporary pooled 4 KiB `DirectBuf` held for assembled packed frame; compact buffers freed after copy | Packed / batch `DirectBuf` released | — |
+| 3 | **`DATA` Physical Space** (`max_file_size` / `logical_wal_bytes`) | Worst-case `1 * 4 KiB` (packable) or `fragment_count * 4 KiB` (batch) | Reclaim `(k - 1) * 4 KiB` of unused `DATA` reservation when `k >= 2` | Physical bytes consumed | — |
+| 4 | **`FRONTIER` Physical Space** (`marker_source_bytes`) | `1 * 4 KiB` worst-case per batch (separate from `DATA`) | **Unchanged** (still governed by `FRONTIER` reservation/cycle, not `DATA` packing) | Unchanged | Released when `FRONTIER` is written and durable |
+| 5 | **Source Spool Quota** (`source_spool_bytes`) | `round_up(DATA) + marker_source_bytes` (rounded to `source_allocation_unit`) | Reclaim `round_up(DATA)` delta for packed unused `DATA` frames; keep `extent_slack` and `marker_source_bytes` distinct | Unchanged | Release `marker_source_bytes` on durable publication; release `extent_slack` on consumption or `reclaim_tail()` |
+| 6 | **Seal Index Quota** | `1` entry per ticket (sized against packed-aware `v8_max_entry_count()`) | Unchanged (`k` seal entries still exist for `k` tickets) | Unchanged | Released upon segment seal / retirement |
 
 ## 5. Risks, Edge Cases & Diagnostics
 
-- **Head-of-line (HoL) reorder delay**: if an earlier ticket `T` (for example, a slow `Batch` encode) lags behind ready `Point` tickets `T+1, T+2`, the reorder buffer holds `T+1, T+2` until `T` arrives. This matches existing `ticket_prefix` submission ordering and naturally creates packing opportunities when `T` completes.
-- **Mixed `Point` + `Batch` workloads (`mixed`)**: packable point tickets before/after a multi-fragment batch pack cleanly among themselves; a multi-fragment batch simply acts as a packing boundary.
-- **Segment rotation**: before rotating and sealing a segment, drain the reorder buffer through the final admitted ticket so no encoded ticket is stranded across segment boundaries.
-- **Poison / error unwind**: if any ticket fails encoding or a DATA CQE returns an error, poison the coordinator and fail/release every pending ticket in the reorder buffer and every ticket covered by the failed packed frame.
+- **Head-of-line (HoL) reorder delay**: if an earlier ticket `T` (e.g., a slow `Batch` encode) lags behind ready `Point` tickets `T+1, T+2`, the reorder buffer holds `T+1, T+2` until `T` arrives. This matches existing `ticket_prefix` submission ordering and naturally creates packing opportunities when `T` completes.
+- **Mixed `Point` + `Batch` workloads (`mixed`)**: packable point tickets before/after a multi-fragment batch pack cleanly among themselves; a multi-fragment batch acts as a packing boundary.
+- **Segment rotation**: before rotating and sealing a segment, drain the reorder buffer through `admitted_ticket_end` so no encoded ticket is stranded across segment boundaries.
+- **Poison / error unwind**: if any ticket fails encoding or a `DATA` CQE returns an error, poison the coordinator and fail/release every pending ticket in the reorder buffer and all `k` tickets covered by the failed packed frame.
 - **Bench-only diagnostics** (`#[cfg(feature = "bench")]`):
   - `packed_frames_count`: number of `kind = 3` frames emitted
   - `packed_tickets_count`: total tickets carried inside `kind = 3` frames
@@ -226,21 +306,28 @@ pub(crate) const WAL_V8_PACKED_MAX_RECORD_BYTES: usize =
   - No artificial coalescing timers or sleep loops.
   - No changes to V4/V7 WAL formats or `Caller` durability defaults.
 
-## 6. Staged Implementation & Qualification Plan
+## 6. Revised Staged Implementation Roadmap (M0 → M6)
 
-- **P0 — Codec & Recovery**:
-  - Add `WalV8FrameKind::PackedData` (`kind = 3`) encode/decode and structural validation in `codec.rs`.
-  - Extend `recovery.rs` (`verify_prefix`, `WalV8SealTicket`, `decode_batch_at`) and verify `pitr/seal.rs` / `pitr/archive.rs` compatibility.
-  - Add unit, corruption/fuzz, and PITR seal/archive/restore round-trip tests (including mixed `kind = 1` + `kind = 3` segments).
-- **P1 — Worker Packing & Deferred Offset Pipeline**:
-  - Implement opt-in `TOYKV_WAL_V8_PAGE_PACKING=1` (default `0`) under eligible `NativeAsync` V8 Parallel WALs.
-  - Add deferred physical offset assignment, bounded ticket-indexed reorder buffer (`W=512`), O(1) `crc32fast::combine` for multi-fragment batches, worst-case quota reservation with reclaim-on-pack, and bench-only diagnostics.
-  - Add crash-recovery, rotation, poison/unwind, and failpoint tests (`failpoint_*`).
-- **P2 — Z3 Single-SSD A/B Qualification**:
-  - Run unprofiled Release (`--release --no-default-features`) A/B (`packing=0` vs `packing=1`) across `C1`, `C8`, `C16`, `C128`, `C256`, `C512`, `Batch64`, `Mixed`, `Rotation C256`, plus small-value (`128 B` / `256 B`) point puts.
-  - **Acceptance gates**:
-    - `C1`: no throughput/latency regression (verifies zero-wait `k = 1` path).
-    - `Batch64`: TPS within `±2%` and `bytes_per_op` remains `~1,146 B/op`.
-    - `C128` / `C512`: device `bytes_per_op` reduced **≥ 2.0×** (target `~2.8–3.2 KiB/op` for 1 KiB puts) with meaningful TPS gain and flat or lower `CPU/put`.
-- **P3 — Default Promotion**:
-  - Promote `page_packing` to default on eligible `NativeAsync` V8 Parallel WALs while retaining `TOYKV_WAL_V8_PAGE_PACKING=0` as an explicit rollback control.
+To isolate protocol/allocator correctness from packing performance tuning, **M3** validates the deferred physical allocator with **1 ticket per page** before **M4** enables multi-ticket packing:
+
+- **M0 — Design Revision (this RFC)**:
+  - Freeze header feature flag, `u16` offset directory, 3-cursor single physical allocator, packed-page indivisibility invariants, versioned `V8SealEntry`, and 6-class quota model.
+- **M1 — `PackedData` Codec & Segment Header Feature Flag**:
+  - Add `WAL_V8_HEADER_FLAG_PACKED_DATA` (`0x0001`) and `WalV8FrameKind::PackedData` (`kind = 3`) with `u16` offset directory encode/decode/validation in `codec.rs`.
+  - Add unit and corruption/fuzz tests verifying older-flag fail-closed rejection and structural boundary checks.
+- **M2 — Recovery, Seal, Archive, and Restore**:
+  - Extend `recovery.rs` (`verify_prefix` indivisible page commit, `decode_batch_at` O(1) slice via `u16` directory).
+  - Add versioned `V8SealEntry`, updated `v8_max_entry_count()`, lexicographic `(first_data_offset, packed_record_index)` validation, and `pitr/archive.rs` + `pitr/restore.rs` support + Seal Index quota updates.
+  - Add mixed `kind = 1` + `kind = 3` recovery, fallback, and PITR seal/archive/restore round-trip tests.
+- **M3 — Deferred Physical Allocator + 6-Class Quota Accounting (1 Ticket/Page Only)**:
+  - Implement the three cursors (`admitted_ticket_end`, `placed_ticket_end`, `durable_ticket_end`), single physical allocator shared by `DATA` and `FRONTIER`, and 6-class quota accounting while keeping **1 ticket per page**.
+  - Run a microbenchmark comparing `crc32fast::Hasher::combine` vs full-frame CRC on multi-fragment batches.
+  - Qualify Crash Recovery, Rotation, `SourceSpoolLimit` reclamation, and Quota Pressure tests before enabling packing.
+- **M4 — Worker-Side Multi-Ticket Packing (`TOYKV_WAL_V8_PAGE_PACKING=1`)**:
+  - Enable `kind = 3` packing in the worker with an effective-`W`-sized reorder buffer, greedy contiguous-ticket packing (`k = 1` zero-wait solo fast path), indivisible CQE/poison/rotation drain, failpoint tests (`failpoint_*`), and bench-only diagnostics.
+- **M5 — GCP Z3 Single-SSD Unprofiled A/B Qualification**:
+  - Run Release (`--release --no-default-features`) A/B (`packing=0` vs `packing=1`) across `C1`, `C8`, `C16`, `C128`, `C256`, `C512`, `Batch64`, `Mixed`, `Rotation C256`, plus small-value (`128 B` / `256 B`) point puts.
+  - Measure device write amplification decomposed across `DATA`, zero-init, `FRONTIER`, SST, and ext4 journal, plus actual `DATA` SQEs under `writev=16`.
+  - **Acceptance gates**: `C1` no throughput/latency regression; `Batch64` within `±2%` and `~1,146 B/op`; `C128`/`C512` significant `bytes_per_op` reduction with meaningful TPS gain and flat or lower `CPU/put`.
+- **M6 — Production Default Promotion**:
+  - Promote `page_packing` to default for new eligible `NativeAsync` V8 segments, keeping `TOYKV_WAL_V8_PAGE_PACKING=0` to stop emitting new `PACKED_DATA`-flagged segments (while documenting that databases already containing `PACKED_DATA` segments cannot downgrade to older binaries).
