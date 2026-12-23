@@ -1992,6 +1992,10 @@ pub(crate) struct LsmStorageInner {
     #[cfg(test)]
     pub(crate) v8_successor_live_seal_reuse_count: AtomicUsize,
     #[cfg(test)]
+    pub(crate) v8_seal_incremental_hit_count: AtomicUsize,
+    #[cfg(test)]
+    pub(crate) v8_seal_incremental_fallback_count: AtomicUsize,
+    #[cfg(test)]
     point_buffer_preallocation_test_override: AtomicBool,
     path: PathBuf,
     /// Held from before manifest replay through Active V7/V8 installation, then
@@ -16032,6 +16036,10 @@ impl LsmStorageInner {
             #[cfg(test)]
             v8_successor_live_seal_reuse_count: AtomicUsize::new(0),
             #[cfg(test)]
+            v8_seal_incremental_hit_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            v8_seal_incremental_fallback_count: AtomicUsize::new(0),
+            #[cfg(test)]
             point_buffer_preallocation_test_override: AtomicBool::new(false),
             path: plan.path,
             wal_v7_open_lock: Mutex::new(plan.wal_v7_open_lock),
@@ -22799,6 +22807,9 @@ impl LsmStorageInner {
                 )
             };
 
+        // Stop the background incremental seal worker and release its memory
+        // reservations BEFORE reserving the dedicated maintenance workspace.
+        let incremental_seal = memtable.take_v8_incremental_seal_state();
         let preparation_memory = crate::pitr::seal::V8Seal::preparation_memory_bytes_for_flags(
             sealed_end,
             active_boundary.ticket_end,
@@ -22819,12 +22830,47 @@ impl LsmStorageInner {
             physical_len >= sealed_end,
             "Active v8 WAL is shorter than its persisted terminal FRONTIER"
         );
-        let (seal, bytes) = crate::pitr::seal::build_v8_seal_from_reader(
-            &mut wal,
-            sealed_end,
-            active_boundary,
-            predecessor,
-        )?;
+        let (seal, bytes) = match incremental_seal {
+            Some(inc)
+                if inc.wal_dev == metadata.dev()
+                    && inc.wal_ino == metadata.ino()
+                    && inc.state.header() == header =>
+            {
+                match inc
+                    .state
+                    .finish(&mut wal, sealed_end, active_boundary, predecessor)
+                {
+                    Ok(pair) => {
+                        #[cfg(test)]
+                        self.v8_seal_incremental_hit_count
+                            .fetch_add(1, Ordering::Relaxed);
+                        pair
+                    }
+                    Err(_) => {
+                        #[cfg(test)]
+                        self.v8_seal_incremental_fallback_count
+                            .fetch_add(1, Ordering::Relaxed);
+                        crate::pitr::seal::build_v8_seal_from_reader(
+                            &mut wal,
+                            sealed_end,
+                            active_boundary,
+                            predecessor,
+                        )?
+                    }
+                }
+            }
+            _ => {
+                #[cfg(test)]
+                self.v8_seal_incremental_fallback_count
+                    .fetch_add(1, Ordering::Relaxed);
+                crate::pitr::seal::build_v8_seal_from_reader(
+                    &mut wal,
+                    sealed_end,
+                    active_boundary,
+                    predecessor,
+                )?
+            }
+        };
         if let Some(obligation) = obligation {
             ensure!(
                 obligation.logical_length == seal.boundary.sealed_end
@@ -27896,6 +27942,10 @@ mod tests {
             .wal_v8_reservation_owner()
             .ok_or_else(|| anyhow::anyhow!("active v8 WAL has no resource owner"))?;
         let image_owner = owner.image_owner();
+        // Stop any background incremental seal worker before snapshotting
+        // baseline buffer-memory reservations so the assertion measures only
+        // the seal preparation reservation itself.
+        let _ = source.take_v8_incremental_seal_state();
         let baseline_resources = image_owner.snapshot();
         let sequencer = engine.inner.mvcc.as_ref().unwrap();
         sequencer.stop_commit_admission_and_capture()?;
@@ -28016,6 +28066,14 @@ mod tests {
             engine.pitr_manifest_state.lock().obligations[&segment_id].state,
             ObligationState::Sealing
         );
+        assert!(
+            engine
+                .inner
+                .v8_seal_incremental_fallback_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1,
+            "absent incremental seal state must fall back to full builder"
+        );
 
         drop(active_memtable_guard);
         drop(state_lock);
@@ -28055,6 +28113,22 @@ mod tests {
             after,
             before + 1,
             "live v8 rotation must reuse the verified installed seal"
+        );
+        assert!(
+            engine
+                .inner
+                .v8_seal_incremental_hit_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1,
+            "live v8 rotation must hit the incremental seal worker when enabled"
+        );
+        assert_eq!(
+            engine
+                .inner
+                .v8_seal_incremental_fallback_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "live v8 rotation should not fall back on a healthy segment"
         );
 
         engine.put(b"k3", b"v3")?;
