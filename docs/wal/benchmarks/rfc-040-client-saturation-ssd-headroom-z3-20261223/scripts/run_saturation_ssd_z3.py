@@ -434,7 +434,7 @@ def summarize_wal_run(entry: dict, payload: dict, disk_delta: dict[str, int], wa
                 "commit_buffers": commit_buffers,
                 "avg_group_size": round(commit_buffers / commit_groups, 2) if commit_groups > 0 else None,
                 "commit_bytes": commit_bytes,
-                "wal_bytes_per_op": round(commit_bytes / ops, 1) if ops > 0 else None,
+                "wal_bytes_per_op": round(commit_bytes / commit_buffers, 1) if commit_buffers > 0 else None,
                 "v8_inflight_tickets_max": wp.get("v8_inflight_tickets_max"),
                 "v8_inflight_occupancy_mean": round(occ_sum / occ_samples, 2) if occ_samples > 0 else None,
                 "native_credit_wait_us_mean": round(credit_ns / credit_cnt / 1000.0, 2) if credit_cnt > 0 else None,
@@ -728,7 +728,7 @@ def run_suite() -> None:
             row = summarize_wal_run(entry, payload, delta, wall_s, peak_rss_kib, thread_stats)
             diag_rows.append(row)
             print(
-                f"[diag {len(diag_rows)}/6] {run_id}: tps={row['tps']:.1f} wal_worker={row['wal_io_worker_cpu_pct']}% tokio_sum={row['tokio_worker_cpu_sum_pct']}% tokio_max={row['tokio_worker_cpu_max_pct']}% grp={row['avg_group_size']} fsync_us={row['worker_avg_fsync_us']}",
+                f"[diag {len(diag_rows)}/6] {run_id}: tps={row['tps']:.1f} wal_worker={row['wal_io_worker_cpu_pct']}% tokio_sum={row['tokio_worker_cpu_sum_pct']}% tokio_max={row['tokio_worker_cpu_max_pct']}% grp={row['avg_group_size']} fsync_us={row['fdatasync_us_mean']}",
                 flush=True,
             )
             if db_dir.exists():

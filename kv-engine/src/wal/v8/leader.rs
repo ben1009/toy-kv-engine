@@ -50516,8 +50516,11 @@ mod tests {
                             }
                             let key = format!("diag-rot-{j:03}").into_bytes();
                             loop {
+                                let remaining = deadline
+                                    .checked_duration_since(tokio::time::Instant::now())
+                                    .context("diag rotation exceeded deadline")?;
                                 match tokio::time::timeout(
-                                    Duration::from_secs(15),
+                                    remaining.min(Duration::from_secs(15)),
                                     engine.put_async(&key, &rot_val),
                                 )
                                 .await
@@ -50534,6 +50537,10 @@ mod tests {
                                 }
                             }
                         }
+                        assert_eq!(
+                            engine.active_v8_header_flags(),
+                            Some(super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA)
+                        );
                     }
                     let mut tasks = Vec::new();
                     let burst_count = if page_packing { 128_usize } else { 32_usize };
