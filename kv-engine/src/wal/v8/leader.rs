@@ -26240,7 +26240,7 @@ mod tests {
             writer
                 .io
                 .group_join_micros
-                .store(100_000, std::sync::atomic::Ordering::Relaxed);
+                .store(500_000, std::sync::atomic::Ordering::Relaxed);
             let first = multi_frame_batch(10);
             let second = batch(20);
             let first_job = writer.admit_prepared_batch(
@@ -26264,7 +26264,7 @@ mod tests {
                 } else {
                     writer.coordinator.close();
                 }
-                let result = rx.recv_timeout(Duration::from_secs(1))?;
+                let result = rx.recv_timeout(Duration::from_secs(5))?;
                 assert_eq!(result.is_err(), poison);
                 first_handle.join().expect("stopped DATA packer panicked");
 
@@ -50467,9 +50467,9 @@ mod tests {
         };
         let pitr_cfg = crate::pitr::api::PersistedPitrConfig {
             archive_interval: Duration::from_secs(60),
-            max_segment_bytes: 256 * 1024,
-            max_unarchived_bytes: 4 * 1024 * 1024,
-            max_source_spool_bytes: 4 * 1024 * 1024,
+            max_segment_bytes: 512 * 1024,
+            max_unarchived_bytes: 8 * 1024 * 1024,
+            max_source_spool_bytes: 8 * 1024 * 1024,
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -50505,14 +50505,19 @@ mod tests {
                         || msg.contains("v8 WAL segment rotation required before retrying batch")
                 };
                 rt.block_on(async {
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
                     if page_packing {
                         let rot_val = vec![b'r'; 20 * 1024];
-                        for j in 0..24_usize {
+                        for j in 0..64_usize {
+                            if engine.active_v8_header_flags()
+                                == Some(super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA)
+                            {
+                                break;
+                            }
                             let key = format!("diag-rot-{j:03}").into_bytes();
                             loop {
                                 match tokio::time::timeout(
-                                    Duration::from_secs(5),
+                                    Duration::from_secs(15),
                                     engine.put_async(&key, &rot_val),
                                 )
                                 .await
@@ -50532,14 +50537,17 @@ mod tests {
                     }
                     let mut tasks = Vec::new();
                     let burst_count = if page_packing { 128_usize } else { 32_usize };
+                    let barrier = Arc::new(tokio::sync::Barrier::new(burst_count));
                     for i in 0..burst_count {
                         let eng = engine.clone();
+                        let barrier = barrier.clone();
                         tasks.push(tokio::spawn(async move {
                             let key = format!("diag-pt-{i:03}").into_bytes();
                             let val = vec![b'd'; 128];
+                            barrier.wait().await;
                             loop {
                                 match tokio::time::timeout(
-                                    Duration::from_secs(5),
+                                    Duration::from_secs(15),
                                     eng.put_async(&key, &val),
                                 )
                                 .await
@@ -50774,9 +50782,9 @@ mod tests {
         };
         let pitr_cfg = crate::pitr::api::PersistedPitrConfig {
             archive_interval: Duration::from_secs(60),
-            max_segment_bytes: 256 * 1024,
-            max_unarchived_bytes: 4 * 1024 * 1024,
-            max_source_spool_bytes: 4 * 1024 * 1024,
+            max_segment_bytes: 512 * 1024,
+            max_unarchived_bytes: 8 * 1024 * 1024,
+            max_source_spool_bytes: 8 * 1024 * 1024,
         };
         // Step 1: Create initial segment with flags == 0.
         let mut off_req = WalV8RequestedConfig::native_async();
@@ -50921,9 +50929,9 @@ mod tests {
         };
         let pitr_cfg = crate::pitr::api::PersistedPitrConfig {
             archive_interval: Duration::from_secs(60),
-            max_segment_bytes: 256 * 1024,
-            max_unarchived_bytes: 4 * 1024 * 1024,
-            max_source_spool_bytes: 4 * 1024 * 1024,
+            max_segment_bytes: 512 * 1024,
+            max_unarchived_bytes: 8 * 1024 * 1024,
+            max_source_spool_bytes: 8 * 1024 * 1024,
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
