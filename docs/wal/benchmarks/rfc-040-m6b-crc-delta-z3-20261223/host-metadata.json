@@ -1,0 +1,45 @@
+{
+  "timestamp_utc": "2026-12-23T04:22:25.027942+00:00",
+  "kernel": "7.0.0-1022-gcp",
+  "machine": "x86_64",
+  "mount_source": "/dev/nvme1n1",
+  "nvme_device": "nvme1n1",
+  "cpu_count": 16,
+  "old_sha": "d8fd08ac6bbacf2fd612234519ac043ee179c8c4",
+  "new_sha": "8db8e6cd59bbe894edc2b4a2e2f24e7af9dbda6b",
+  "arm_specs": {
+    "arm_a": {
+      "sha": "8db8e6cd59bbe894edc2b4a2e2f24e7af9dbda6b",
+      "bin_key": "new",
+      "env": {}
+    },
+    "arm_b": {
+      "sha": "d8fd08ac6bbacf2fd612234519ac043ee179c8c4",
+      "bin_key": "old",
+      "env": {
+        "TOYKV_WAL_V8_DEFERRED_PLACEMENT": "1"
+      }
+    },
+    "arm_c": {
+      "sha": "8db8e6cd59bbe894edc2b4a2e2f24e7af9dbda6b",
+      "bin_key": "new",
+      "env": {
+        "TOYKV_WAL_V8_DEFERRED_PLACEMENT": "1"
+      }
+    },
+    "arm_d": {
+      "sha": "8db8e6cd59bbe894edc2b4a2e2f24e7af9dbda6b",
+      "bin_key": "new",
+      "env": {
+        "TOYKV_WAL_V8_DEFERRED_PLACEMENT": "1",
+        "TOYKV_WAL_V8_PAGE_PACKING": "1"
+      }
+    }
+  },
+  "arm_labels": {
+    "arm_a": "Production default (zero-env, new binary)",
+    "arm_b": "Old CRC combine + Deferred Placement",
+    "arm_c": "New CRC delta + Deferred Placement",
+    "arm_d": "New CRC delta + Deferred Placement + 4 KiB Page Packing"
+  }
+}
