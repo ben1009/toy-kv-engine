@@ -427,8 +427,6 @@ def write_outputs(out_dir: Path, plan: list[dict], rows: list[dict], *, failed: 
 
 def run_suite() -> None:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    BIN_DIR.mkdir(parents=True, exist_ok=True)
-    DB_ROOT.mkdir(parents=True, exist_ok=True)
 
     # Invalidate any prior completion status before setup or execution begins.
     (RESULTS_DIR / "summary.json").unlink(missing_ok=True)
@@ -452,6 +450,8 @@ def run_suite() -> None:
     error_msg: str | None = None
 
     try:
+        BIN_DIR.mkdir(parents=True, exist_ok=True)
+        DB_ROOT.mkdir(parents=True, exist_ok=True)
         mount_src, nvme_dev = detect_single_nvme()
 
         if not (REPO_DIR / ".git").is_dir():
@@ -585,7 +585,9 @@ def run_suite() -> None:
                 )
 
             payload = extract_json_stdout(stdout_txt)
-            (run_dir / "result.json").write_text(json.dumps(payload, indent=2) + "\n")
+            result_path = run_dir / "result.json"
+            result_path.write_text(json.dumps(payload, indent=2) + "\n")
+            result_sha256 = sha256_file(result_path)
 
             meta = {
                 "run_id": run_id,
@@ -593,6 +595,7 @@ def run_suite() -> None:
                 "arm": arm,
                 "cell": entry["cell"],
                 "binary_sha256": live_sha,
+                "result_sha256": result_sha256,
                 "exit_code": rc,
                 "wall_s": wall_s,
                 "peak_rss_kib": peak_rss_kib,
@@ -676,6 +679,12 @@ def recompute(results_dir: Path, out_dir: Path) -> None:
             raise RuntimeError(f"{run_id}: binary_sha256 mismatch")
         if (meta.get("toykv_env") or {}) != spec["env"]:
             raise RuntimeError(f"{run_id}: toykv_env mismatch")
+        if "result_sha256" in meta:
+            actual_result_sha = sha256_file(run_dir / "result.json")
+            if actual_result_sha != meta["result_sha256"]:
+                raise RuntimeError(
+                    f"{run_id}: result_sha256 mismatch: {actual_result_sha} != {meta['result_sha256']}"
+                )
         validate_payload(entry, payload)
         row = summarize_metrics(
             entry, payload, meta["disk_delta"], float(meta["wall_s"]), int(meta["peak_rss_kib"])
