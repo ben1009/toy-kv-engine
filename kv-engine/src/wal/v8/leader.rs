@@ -14095,6 +14095,7 @@ impl WalV8WorkerDurabilityHandler {
         );
         #[cfg(feature = "bench")]
         let worker_local_for_trace = self.worker_local.as_ref();
+        let worker_local_for_retire = self.worker_local.as_ref();
         #[cfg(feature = "bench")]
         let mut cycle_trace_published: Option<(
             Instant,
@@ -14137,6 +14138,10 @@ impl WalV8WorkerDurabilityHandler {
                 false,
                 #[cfg(feature = "bench")]
                 None,
+                |ticket| {
+                    worker_local_for_retire
+                        .is_some_and(|local| local.is_ticket_data_reclaimed(ticket))
+                },
                 || {
                     if let Some(hook) = before_off_lock_retire_hook.lock().take() {
                         hook();
@@ -14152,6 +14157,10 @@ impl WalV8WorkerDurabilityHandler {
                 false,
                 #[cfg(feature = "bench")]
                 None,
+                |ticket| {
+                    worker_local_for_retire
+                        .is_some_and(|local| local.is_ticket_data_reclaimed(ticket))
+                },
             )?;
             #[cfg(feature = "bench")]
             if let Some(started) = retire_res_started {
@@ -20677,6 +20686,7 @@ impl WalV8ParallelWriter {
                 sample,
                 #[cfg(feature = "bench")]
                 self.profile.load_full().as_deref(),
+                |_| false,
                 || {
                     if let Some(hook) = self.before_off_lock_resource_retire_hook.lock().take() {
                         hook();
@@ -20694,6 +20704,7 @@ impl WalV8ParallelWriter {
                 sample,
                 #[cfg(feature = "bench")]
                 self.profile.load_full().as_deref(),
+                |_| false,
             )
         }
     }
@@ -20705,6 +20716,7 @@ impl WalV8ParallelWriter {
         ticket_end: u64,
         sample: bool,
         #[cfg(feature = "bench")] profile: Option<&crate::mem_table::WriteProfile>,
+        is_ticket_data_reclaimed: impl Fn(u64) -> bool,
     ) -> Result<WalV8RetirementObservation> {
         Self::retire_frontier_resources_from_inner(
             has_reservation_owner,
@@ -20714,10 +20726,12 @@ impl WalV8ParallelWriter {
             sample,
             #[cfg(feature = "bench")]
             profile,
+            is_ticket_data_reclaimed,
             || {},
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn retire_frontier_resources_from_inner<G>(
         has_reservation_owner: bool,
         ticket_resources: &Mutex<BTreeMap<u64, WalV8TicketResources>>,
@@ -20725,6 +20739,7 @@ impl WalV8ParallelWriter {
         ticket_end: u64,
         sample: bool,
         #[cfg(feature = "bench")] profile: Option<&crate::mem_table::WriteProfile>,
+        is_ticket_data_reclaimed: impl Fn(u64) -> bool,
         on_before_retire: impl FnOnce() -> G,
     ) -> Result<WalV8RetirementObservation> {
         #[cfg(not(feature = "bench"))]
@@ -20744,7 +20759,7 @@ impl WalV8ParallelWriter {
             return Ok(WalV8RetirementObservation::default());
         }
         let mut extracted =
-            smallvec::SmallVec::<[WalV7OwnedBatchReservation; 16]>::with_capacity(expected);
+            smallvec::SmallVec::<[(WalV7OwnedBatchReservation, bool); 16]>::with_capacity(expected);
         #[cfg(feature = "bench")]
         let lock_wait_started = sample.then(Instant::now);
         #[cfg(feature = "bench")]
@@ -20783,12 +20798,12 @@ impl WalV8ParallelWriter {
         );
         #[cfg(feature = "bench")]
         let remove_started = sample.then(digest::thread_cpu_time_ns);
-        for (_ticket, entry) in resources.range_mut(first_ticket..ticket_end) {
+        for (ticket, entry) in resources.range_mut(first_ticket..ticket_end) {
             let reservation = entry
                 .reservation
                 .take()
                 .context("v8 Parallel resource reservation disappeared")?;
-            extracted.push(reservation);
+            extracted.push((reservation, is_ticket_data_reclaimed(*ticket)));
         }
         #[cfg(feature = "bench")]
         let remove_cpu_ns = remove_started
@@ -20808,11 +20823,13 @@ impl WalV8ParallelWriter {
 
         #[cfg(feature = "bench")]
         let finish_started = sample.then(digest::thread_cpu_time_ns);
-        let (counts, result) = WalV7OwnedBatchReservation::retire_durable_batch(
+        let (counts, result) = WalV7OwnedBatchReservation::retire_durable_batch_with_data_credits(
             extracted
                 .into_iter()
                 .enumerate()
-                .map(|(index, reservation)| (reservation, index > 0)),
+                .map(|(index, (reservation, release_unused_data))| {
+                    (reservation, index > 0, release_unused_data)
+                }),
         );
         #[cfg(feature = "bench")]
         let finish_cpu_ns = finish_started
@@ -34488,6 +34505,7 @@ mod tests {
             false,
             #[cfg(feature = "bench")]
             writer.profile.load_full().as_deref(),
+            |_| false,
             || {
                 hook_ran = true;
                 let resources = writer
@@ -49711,6 +49729,190 @@ mod tests {
             packed_frames > 0,
             "expected at least one PackedData frame on disk"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn page_packing_tight_quota_sustained_writes_rotation_and_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let crash_db = dir.path().join("crash-db");
+        let repo = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let mut req = WalV8RequestedConfig::native_async();
+        req.page_packing = true;
+        with_v8_requested_config_for_test(req, || -> Result<()> {
+            let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts.clone(),
+                crate::wal::WalIoMode::Parallel,
+            )?;
+            // Tight source-spool and unarchived quotas: sustained writes across
+            // rotations rely on packed DATA credit reclamation as well as
+            // archiving to avoid premature quota wedges.
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: Duration::from_secs(60),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 1024 * 1024,
+                    max_source_spool_bytes: 2 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()?;
+            let is_transient = |err: &anyhow::Error| {
+                let msg = format!("{err:#}");
+                msg.contains("commit admission is stopped at a PITR barrier")
+                    || msg.contains("v8 WAL segment rotation required before retrying batch")
+            };
+            let initial_memtable = engine.inner.state.load().memtable.clone();
+
+            rt.block_on(async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+                // Force rotation so the active segment carries PACKED_DATA.
+                let rot_val = vec![b'q'; 16 * 1024];
+                for j in 0..16_usize {
+                    let key = format!("tq-rot-{j:03}").into_bytes();
+                    loop {
+                        match engine.put_async(&key, &rot_val).await {
+                            Ok(()) => break,
+                            Err(e)
+                                if is_transient(&e) && tokio::time::Instant::now() < deadline =>
+                            {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                assert!(
+                    !Arc::ptr_eq(&engine.inner.state.load().memtable, &initial_memtable),
+                    "expected tight-quota rotation to install a PACKED_DATA-flagged successor"
+                );
+
+                // Sustained burst of 512 small concurrent puts under tight quota.
+                let mut tasks = Vec::new();
+                for i in 0..512_usize {
+                    let eng = engine.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let key = format!("tq-pt-{i:04}").into_bytes();
+                        let val = vec![b't'; 128];
+                        loop {
+                            match eng.put_async(&key, &val).await {
+                                Ok(()) => return Ok::<_, anyhow::Error>(()),
+                                Err(e)
+                                    if is_transient(&e)
+                                        && tokio::time::Instant::now() < deadline =>
+                                {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }));
+                }
+                for task in tasks {
+                    task.await??;
+                }
+                Ok::<_, anyhow::Error>(())
+            })?;
+
+            fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+                std::fs::create_dir_all(dst)?;
+                for entry in std::fs::read_dir(src)? {
+                    let entry = entry?;
+                    let target = dst.join(entry.file_name());
+                    if entry.file_type()?.is_dir() {
+                        copy_dir_all(&entry.path(), &target)?;
+                    } else {
+                        std::fs::copy(entry.path(), target)?;
+                    }
+                }
+                Ok(())
+            }
+            copy_dir_all(&db, &crash_db)?;
+            rt.block_on(engine.close_async())?;
+            drop(engine);
+            Ok(())
+        })?;
+
+        let mut saw_flagged_segment = false;
+        let mut packed_frames = 0_usize;
+        for entry in std::fs::read_dir(&db)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("wal") {
+                continue;
+            }
+            let bytes = std::fs::read(&path)?;
+            if bytes.len() < WAL_V8_HEADER_LEN {
+                continue;
+            }
+            let Ok(header) = super::super::codec::WalV8Header::decode(&bytes[..WAL_V8_HEADER_LEN])
+            else {
+                continue;
+            };
+            if header.supports_packed_data() {
+                saw_flagged_segment = true;
+                let phys = header.physical_digest()?;
+                let p0 = header.initial_prefix_digest()?;
+                let mut offset = WAL_V8_HEADER_LEN;
+                while offset + WAL_V8_FRAME_LEN <= bytes.len() {
+                    let frame = &bytes[offset..offset + WAL_V8_FRAME_LEN];
+                    if frame.iter().all(|&b| b == 0) {
+                        break;
+                    }
+                    let decoded = super::super::codec::decode_frame_structural(
+                        frame,
+                        offset as u64,
+                        &phys,
+                        &p0,
+                    )?;
+                    if decoded.kind == super::super::codec::WalV8FrameKind::PackedData {
+                        packed_frames += 1;
+                    }
+                    offset += WAL_V8_FRAME_LEN;
+                }
+            }
+        }
+        assert!(
+            saw_flagged_segment,
+            "expected at least one PACKED_DATA-flagged segment"
+        );
+        assert!(
+            packed_frames > 0,
+            "expected at least one PackedData frame on disk"
+        );
+
+        for reopen_path in [&crash_db, &db] {
+            let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                reopen_path,
+                opts.clone(),
+                crate::wal::WalIoMode::Parallel,
+            )?;
+            for j in 0..16_usize {
+                let key = format!("tq-rot-{j:03}").into_bytes();
+                assert_eq!(
+                    reopened.get(&key)?.as_deref(),
+                    Some(vec![b'q'; 16 * 1024].as_slice())
+                );
+            }
+            for i in 0..512_usize {
+                let key = format!("tq-pt-{i:04}").into_bytes();
+                assert_eq!(
+                    reopened.get(&key)?.as_deref(),
+                    Some(vec![b't'; 128].as_slice())
+                );
+            }
+            reopened.close()?;
+        }
         Ok(())
     }
 }
