@@ -13690,9 +13690,12 @@ struct WorkerDurabilityCounters {
     packed_tickets: AtomicU64,
     solo_deferred_data_frames: AtomicU64,
     deferred_hol_blocked_polls: AtomicU64,
+    deferred_hol_blocked_wall_ns: AtomicU64,
     deferred_extent_pending_stalls: AtomicU64,
     deferred_allocator_busy_retries: AtomicU64,
+    deferred_placement_cpu_ns: AtomicU64,
     deferred_stamp_cpu_ns: AtomicU64,
+    packed_encode_cpu_ns: AtomicU64,
 }
 
 struct WalV8WorkerDurabilityHandler {
@@ -13761,6 +13764,8 @@ struct WalV8WorkerDurabilityHandler {
     next_deferred_file_offset: Option<u64>,
     deferred_retry_after: Option<Instant>,
     deferred_extent_pending_deadline: Option<Instant>,
+    #[cfg(feature = "bench")]
+    deferred_hol_blocked_since: Option<Instant>,
     #[cfg(feature = "bench")]
     durability_counters: Arc<WorkerDurabilityCounters>,
 }
@@ -13843,6 +13848,8 @@ impl WalV8WorkerDurabilityHandler {
             next_deferred_file_offset: None,
             deferred_retry_after: None,
             deferred_extent_pending_deadline: None,
+            #[cfg(feature = "bench")]
+            deferred_hol_blocked_since: None,
             #[cfg(feature = "bench")]
             durability_counters: Arc::new(WorkerDurabilityCounters::default()),
         }
@@ -15576,7 +15583,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 .filter(|preallocator| preallocator.strategy.is_point_only());
             let mut newly_placed = Vec::new();
             #[cfg(feature = "bench")]
-            let stamp_cpu_started = digest::thread_cpu_time_ns();
+            let drain_cpu_started = digest::thread_cpu_time_ns();
             let drain_result = if self.deferred_page_packing {
                 queue.drain_contiguous_packed_nonblocking(
                     &self.state_machine.coordinator,
@@ -15652,18 +15659,43 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             };
             #[cfg(feature = "bench")]
             {
-                let stamp_cpu_ns = digest::thread_cpu_time_ns().saturating_sub(stamp_cpu_started);
+                let total_drain_cpu_ns =
+                    digest::thread_cpu_time_ns().saturating_sub(drain_cpu_started);
+                let placement_cpu_ns = total_drain_cpu_ns.saturating_sub(
+                    outcome
+                        .stamp_cpu_ns
+                        .saturating_add(outcome.packed_encode_cpu_ns),
+                );
+                self.durability_counters
+                    .deferred_placement_cpu_ns
+                    .fetch_add(placement_cpu_ns, Ordering::Relaxed);
                 self.durability_counters
                     .deferred_stamp_cpu_ns
-                    .fetch_add(stamp_cpu_ns, Ordering::Relaxed);
+                    .fetch_add(outcome.stamp_cpu_ns, Ordering::Relaxed);
+                self.durability_counters
+                    .packed_encode_cpu_ns
+                    .fetch_add(outcome.packed_encode_cpu_ns, Ordering::Relaxed);
                 if outcome.busy {
                     self.durability_counters
                         .deferred_allocator_busy_retries
                         .fetch_add(1, Ordering::Relaxed);
-                } else if outcome.placed_count == 0 && !queue.is_empty() {
+                }
+                if (outcome.placed_count > 0 || !outcome.head_missing)
+                    && let Some(since) = self.deferred_hol_blocked_since.take()
+                {
+                    let wall_ns = now
+                        .saturating_duration_since(since)
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64;
+                    self.durability_counters
+                        .deferred_hol_blocked_wall_ns
+                        .fetch_add(wall_ns, Ordering::Relaxed);
+                }
+                if outcome.head_missing {
                     self.durability_counters
                         .deferred_hol_blocked_polls
                         .fetch_add(1, Ordering::Relaxed);
+                    self.deferred_hol_blocked_since.get_or_insert(now);
                 }
                 for item in &newly_placed {
                     let ticket_count = item.ticket_end.saturating_sub(item.ticket_start);
@@ -16646,9 +16678,13 @@ impl WalV8LeaderWriter {
             worker_packed_tickets: 0,
             worker_solo_deferred_data_frames: 0,
             worker_deferred_hol_blocked_polls: 0,
+            worker_deferred_hol_blocked_wall_ns: 0,
             worker_deferred_extent_pending_stalls: 0,
             worker_deferred_allocator_busy_retries: 0,
+            worker_deferred_placement_cpu_ns: 0,
             worker_deferred_stamp_cpu_ns: 0,
+            worker_packed_encode_cpu_ns: 0,
+            worker_v8_header_flags: 0,
             worker_critical_path_enabled: false,
             worker_critical_path_snapshot: None,
             dedicated_durability_diagnostics_enabled: false,
@@ -18252,6 +18288,10 @@ impl WalV8ParallelWriter {
             .worker_durability_counters
             .deferred_hol_blocked_polls
             .load(Ordering::Relaxed);
+        diagnostics.worker_deferred_hol_blocked_wall_ns = self
+            .worker_durability_counters
+            .deferred_hol_blocked_wall_ns
+            .load(Ordering::Relaxed);
         diagnostics.worker_deferred_extent_pending_stalls = self
             .worker_durability_counters
             .deferred_extent_pending_stalls
@@ -18260,10 +18300,19 @@ impl WalV8ParallelWriter {
             .worker_durability_counters
             .deferred_allocator_busy_retries
             .load(Ordering::Relaxed);
+        diagnostics.worker_deferred_placement_cpu_ns = self
+            .worker_durability_counters
+            .deferred_placement_cpu_ns
+            .load(Ordering::Relaxed);
         diagnostics.worker_deferred_stamp_cpu_ns = self
             .worker_durability_counters
             .deferred_stamp_cpu_ns
             .load(Ordering::Relaxed);
+        diagnostics.worker_packed_encode_cpu_ns = self
+            .worker_durability_counters
+            .packed_encode_cpu_ns
+            .load(Ordering::Relaxed);
+        diagnostics.worker_v8_header_flags = self.header.flags;
         diagnostics.worker_critical_path_enabled =
             self.effective_config.worker_critical_path_enabled;
         diagnostics.worker_critical_path_snapshot = self

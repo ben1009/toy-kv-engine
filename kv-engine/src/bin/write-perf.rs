@@ -3130,9 +3130,13 @@ struct WalIoDiagnosticsRecord {
     worker_packed_tickets: u64,
     worker_solo_deferred_data_frames: u64,
     worker_deferred_hol_blocked_polls: u64,
+    worker_deferred_hol_blocked_wall_ns: u64,
     worker_deferred_extent_pending_stalls: u64,
     worker_deferred_allocator_busy_retries: u64,
+    worker_deferred_placement_cpu_ns: u64,
     worker_deferred_stamp_cpu_ns: u64,
+    worker_packed_encode_cpu_ns: u64,
+    worker_v8_header_flags: u16,
     worker_critical_path_enabled: bool,
     #[cfg(feature = "bench")]
     #[serde(skip)]
@@ -3358,11 +3362,15 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
             worker_packed_tickets: diagnostics.worker_packed_tickets,
             worker_solo_deferred_data_frames: diagnostics.worker_solo_deferred_data_frames,
             worker_deferred_hol_blocked_polls: diagnostics.worker_deferred_hol_blocked_polls,
+            worker_deferred_hol_blocked_wall_ns: diagnostics.worker_deferred_hol_blocked_wall_ns,
             worker_deferred_extent_pending_stalls: diagnostics
                 .worker_deferred_extent_pending_stalls,
             worker_deferred_allocator_busy_retries: diagnostics
                 .worker_deferred_allocator_busy_retries,
+            worker_deferred_placement_cpu_ns: diagnostics.worker_deferred_placement_cpu_ns,
             worker_deferred_stamp_cpu_ns: diagnostics.worker_deferred_stamp_cpu_ns,
+            worker_packed_encode_cpu_ns: diagnostics.worker_packed_encode_cpu_ns,
+            worker_v8_header_flags: diagnostics.worker_v8_header_flags,
             worker_critical_path_enabled: diagnostics.worker_critical_path_enabled,
             worker_critical_path_snapshot: diagnostics.worker_critical_path_snapshot,
             dedicated_durability_diagnostics_enabled: diagnostics
@@ -15573,9 +15581,13 @@ mod tests {
                         worker_packed_tickets: 0,
                         worker_solo_deferred_data_frames: 0,
                         worker_deferred_hol_blocked_polls: 0,
+                        worker_deferred_hol_blocked_wall_ns: 0,
                         worker_deferred_extent_pending_stalls: 0,
                         worker_deferred_allocator_busy_retries: 0,
+                        worker_deferred_placement_cpu_ns: 0,
                         worker_deferred_stamp_cpu_ns: 0,
+                        worker_packed_encode_cpu_ns: 0,
+                        worker_v8_header_flags: 0,
                         worker_critical_path_enabled: false,
                         #[cfg(feature = "bench")]
                         worker_critical_path_snapshot: None,
@@ -15684,9 +15696,13 @@ mod tests {
                         worker_packed_tickets: 0,
                         worker_solo_deferred_data_frames: 0,
                         worker_deferred_hol_blocked_polls: 0,
+                        worker_deferred_hol_blocked_wall_ns: 0,
                         worker_deferred_extent_pending_stalls: 0,
                         worker_deferred_allocator_busy_retries: 0,
+                        worker_deferred_placement_cpu_ns: 0,
                         worker_deferred_stamp_cpu_ns: 0,
+                        worker_packed_encode_cpu_ns: 0,
+                        worker_v8_header_flags: 0,
                         worker_critical_path_enabled: false,
                         #[cfg(feature = "bench")]
                         worker_critical_path_snapshot: None,
