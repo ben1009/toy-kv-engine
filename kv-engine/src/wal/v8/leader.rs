@@ -1825,8 +1825,8 @@ pub(crate) fn probe_directory_supports_o_direct(dir: &std::path::Path) -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let probe_path = dir.join(format!(".v8-odirect-probe.{}.{seq}", std::process::id()));
         match std::fs::OpenOptions::new()
             .read(true)
@@ -1841,8 +1841,8 @@ pub(crate) fn probe_directory_supports_o_direct(dir: &std::path::Path) -> bool {
             }
             Err(_) => {
                 // Treat EINVAL/EOPNOTSUPP/ENOSYS and any probe failure conservatively
-                // as no O_DIRECT so new headers stay flags == 0.
-                let _ = std::fs::remove_file(&probe_path);
+                // as no O_DIRECT so new headers stay flags == 0. Do not remove probe_path
+                // on failure (e.g. EEXIST must not delete a file we did not create).
                 false
             }
         }
@@ -1949,6 +1949,24 @@ pub(crate) fn v8_new_segment_header_flags(
         wal_io_mode,
         &req,
         dir,
+    ))
+}
+
+/// Returns the conservative maximum V8 segment header feature flags allowed by
+/// the requested configuration, independent of runtime `O_DIRECT` probing.
+/// Used for resource-ledger headroom so a transient probe failure cannot
+/// under-provision capacity relative to a later rotation.
+pub(crate) fn v8_max_possible_segment_header_flags(
+    wal_io_mode: crate::wal::WalIoMode,
+) -> Result<u16> {
+    if wal_io_mode != crate::wal::WalIoMode::Parallel {
+        return Ok(0);
+    }
+    let req = WalV8RequestedConfig::from_environment()?;
+    Ok(v8_new_segment_header_flags_for_requested_with_direct_io(
+        wal_io_mode,
+        &req,
+        true,
     ))
 }
 
