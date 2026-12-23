@@ -55,11 +55,11 @@
 
 ## Integrity & Cleanup Verification
 
-- Archive: `rfc040-m6b-crc-delta-z3-results.tar.gz` (SHA-256 `518ef20bbe65279930f0d095611f143e493a65f0c22c8d7daffaad59f506f6b3`, verified `OK` locally)
+- Archive: `rfc040-m6b-crc-delta-z3-results.tar.gz` (SHA-256 `518ef20bbe65279930f0d095611f143e493a65f0c22c8d7daffaad59f506f6b3`, verified `OK` locally). Both the archive and the extracted per-run `runs/<run_id>/{run-metadata.json,result.json}` files are retained locally outside this git repository (omitted from git due to size).
 - `summary.json`: `complete: true`, `planned_runs: 48`, `completed_runs: 48`
 - `remote-exit.json`: `failed: false`, `runs_started: 48`, `error: null`
 - `builds.json`:
   - `old` binary SHA-256 `347cc36087acbca7df9ce4a6438f7f0c7eea0eab4f27744f8ee680c714b3d72c` (build `51.67s`)
   - `new` binary SHA-256 `d5abbea0eb00a4b3a7de02c55dd2a3d4638e7313e0eb86f2b1ec92e651647694` (build `34.3s`)
-- `python3 scripts/run_m6b_crc_delta_z3.py --recompute <extracted_dir> <out_dir>`: `48/48`, exact diff `0` on `runs.csv` and `summary.json`
+- `python3 scripts/run_m6b_crc_delta_z3.py --recompute <extracted_dir> <out_dir>`: `48/48`, exact diff `0` on `runs.csv` and `summary.json` (requires the retained local archive above; repository files alone do not include `runs/`).
 - All 5 temporary GCP resources destroyed via `terraform destroy` and verified `[]` across `instances`, `disks`, `firewall-rules`, `networks`, `subnets`, and `routes`.

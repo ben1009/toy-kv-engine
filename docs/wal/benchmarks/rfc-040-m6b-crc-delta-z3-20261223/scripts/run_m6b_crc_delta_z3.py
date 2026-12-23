@@ -333,6 +333,28 @@ def summarize_metrics(
     }
 
 
+def validate_payload(entry: dict, payload: dict) -> None:
+    run_id = entry["run_id"]
+    expected_workload = entry["bench"].replace("-", "_")
+    if payload.get("workload") != expected_workload:
+        raise RuntimeError(
+            f"{run_id}: workload mismatch: {payload.get('workload')} != {expected_workload}"
+        )
+    if int(payload["result"]["ops"]) != int(entry["num"]):
+        raise RuntimeError(f"{run_id}: ops mismatch")
+    params = payload.get("params") or {}
+    checks = (
+        ("threads", entry["threads"]),
+        ("value_size", entry["value_size"]),
+        ("batch_size", entry["batch_size"]),
+        ("wal_format_version", 8),
+        ("wal_io_mode", "parallel"),
+    )
+    for key, expected in checks:
+        if params.get(key) != expected:
+            raise RuntimeError(f"{run_id}: params.{key} mismatch: {params.get(key)} != {expected}")
+
+
 def write_outputs(out_dir: Path, plan: list[dict], rows: list[dict], *, failed: bool) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     if rows:
@@ -404,68 +426,87 @@ def write_outputs(out_dir: Path, plan: list[dict], rows: list[dict], *, failed: 
 
 
 def run_suite() -> None:
-    mount_src, nvme_dev = detect_single_nvme()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     DB_ROOT.mkdir(parents=True, exist_ok=True)
 
-    if not (REPO_DIR / ".git").is_dir():
-        run_cmd(["git", "clone", "--depth", "1", REPO_URL, str(REPO_DIR)])
-
-    cargo_env = os.environ.copy()
-    cargo_env["CARGO_HOME"] = str(Path.home() / ".cargo")
-    cargo_env["RUSTUP_HOME"] = str(Path.home() / ".rustup")
-    cargo_env["PATH"] = f"{Path.home() / '.cargo' / 'bin'}:{cargo_env.get('PATH', '')}"
-
-    target_dir = WORK_DIR / "target-formal"
-    build_env = {**cargo_env, "CARGO_TARGET_DIR": str(target_dir)}
-    old_bin, old_sha_hex, old_build_s = build_formal_binary("old-no-default", OLD_SHA, target_dir, build_env)
-    new_bin, new_sha_hex, new_build_s = build_formal_binary("new-no-default", NEW_SHA, target_dir, build_env)
-
-    # Flush post-build pagecache before run 1.
-    run_cmd(["sync"])
-    verify_device_idle(nvme_dev)
-
-    bins = {
-        "old": (old_bin, old_sha_hex),
-        "new": (new_bin, new_sha_hex),
-    }
-
-    builds = {
-        "old_sha": OLD_SHA,
-        "old_bin": str(old_bin),
-        "old_bin_sha256": old_sha_hex,
-        "old_build_s": old_build_s,
-        "new_sha": NEW_SHA,
-        "new_bin": str(new_bin),
-        "new_bin_sha256": new_sha_hex,
-        "new_build_s": new_build_s,
-    }
-    (RESULTS_DIR / "builds.json").write_text(json.dumps(builds, indent=2) + "\n")
-
-    host_meta = {
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "kernel": platform.release(),
-        "machine": platform.machine(),
-        "mount_source": mount_src,
-        "nvme_device": nvme_dev,
-        "cpu_count": os.cpu_count(),
-        "old_sha": OLD_SHA,
-        "new_sha": NEW_SHA,
-        "arm_specs": ARM_SPECS,
-        "arm_labels": ARM_LABELS,
-    }
-    (RESULTS_DIR / "host-metadata.json").write_text(json.dumps(host_meta, indent=2) + "\n")
+    # Invalidate any prior completion status before setup or execution begins.
+    (RESULTS_DIR / "summary.json").unlink(missing_ok=True)
+    (RESULTS_DIR / "runs.csv").unlink(missing_ok=True)
+    (RESULTS_DIR / "remote-exit.json").write_text(
+        json.dumps(
+            {
+                "failed": True,
+                "runs_started": 0,
+                "error": "in_progress",
+            },
+            indent=2,
+        )
+        + "\n"
+    )
 
     plan = build_plan()
-    (RESULTS_DIR / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
-
     rows: list[dict] = []
     runs_started = 0
     failed = False
     error_msg: str | None = None
 
     try:
+        mount_src, nvme_dev = detect_single_nvme()
+
+        if not (REPO_DIR / ".git").is_dir():
+            run_cmd(["git", "clone", "--depth", "1", REPO_URL, str(REPO_DIR)])
+
+        cargo_env = os.environ.copy()
+        cargo_env["CARGO_HOME"] = str(Path.home() / ".cargo")
+        cargo_env["RUSTUP_HOME"] = str(Path.home() / ".rustup")
+        cargo_env["PATH"] = f"{Path.home() / '.cargo' / 'bin'}:{cargo_env.get('PATH', '')}"
+
+        target_dir = WORK_DIR / "target-formal"
+        build_env = {**cargo_env, "CARGO_TARGET_DIR": str(target_dir)}
+        old_bin, old_sha_hex, old_build_s = build_formal_binary(
+            "old-no-default", OLD_SHA, target_dir, build_env
+        )
+        new_bin, new_sha_hex, new_build_s = build_formal_binary(
+            "new-no-default", NEW_SHA, target_dir, build_env
+        )
+
+        # Flush post-build pagecache before run 1.
+        run_cmd(["sync"])
+        verify_device_idle(nvme_dev)
+
+        bins = {
+            "old": (old_bin, old_sha_hex),
+            "new": (new_bin, new_sha_hex),
+        }
+
+        builds = {
+            "old_sha": OLD_SHA,
+            "old_bin": str(old_bin),
+            "old_bin_sha256": old_sha_hex,
+            "old_build_s": old_build_s,
+            "new_sha": NEW_SHA,
+            "new_bin": str(new_bin),
+            "new_bin_sha256": new_sha_hex,
+            "new_build_s": new_build_s,
+        }
+        (RESULTS_DIR / "builds.json").write_text(json.dumps(builds, indent=2) + "\n")
+
+        host_meta = {
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "kernel": platform.release(),
+            "machine": platform.machine(),
+            "mount_source": mount_src,
+            "nvme_device": nvme_dev,
+            "cpu_count": os.cpu_count(),
+            "old_sha": OLD_SHA,
+            "new_sha": NEW_SHA,
+            "arm_specs": ARM_SPECS,
+            "arm_labels": ARM_LABELS,
+        }
+        (RESULTS_DIR / "host-metadata.json").write_text(json.dumps(host_meta, indent=2) + "\n")
+        (RESULTS_DIR / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
+
         for entry in plan:
             run_id = entry["run_id"]
             arm = entry["arm"]
@@ -561,6 +602,7 @@ def run_suite() -> None:
             }
             (run_dir / "run-metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
 
+            validate_payload(entry, payload)
             row = summarize_metrics(entry, payload, delta, wall_s, peak_rss_kib)
             expected_flags = 1 if arm == "arm_d" else 0
             if row["v8_header_flags"] != expected_flags:
@@ -576,6 +618,7 @@ def run_suite() -> None:
 
             if db_dir.exists():
                 shutil.rmtree(db_dir)
+            run_cmd(["sync"])
     except BaseException as exc:
         failed = True
         error_msg = str(exc) or type(exc).__name__
@@ -603,6 +646,9 @@ def run_suite() -> None:
 
 def recompute(results_dir: Path, out_dir: Path) -> None:
     plan = json.loads((results_dir / "plan.json").read_text())
+    expected_plan = build_plan()
+    if plan != expected_plan:
+        raise RuntimeError("plan.json does not match build_plan()")
     builds = json.loads((results_dir / "builds.json").read_text())
     remote_exit = json.loads((results_dir / "remote-exit.json").read_text())
     if remote_exit.get("failed") is not False:
@@ -630,13 +676,16 @@ def recompute(results_dir: Path, out_dir: Path) -> None:
             raise RuntimeError(f"{run_id}: binary_sha256 mismatch")
         if (meta.get("toykv_env") or {}) != spec["env"]:
             raise RuntimeError(f"{run_id}: toykv_env mismatch")
-        if int(payload["result"]["ops"]) != int(entry["num"]):
-            raise RuntimeError(f"{run_id}: ops mismatch")
-        rows.append(
-            summarize_metrics(
-                entry, payload, meta["disk_delta"], float(meta["wall_s"]), int(meta["peak_rss_kib"])
-            )
+        validate_payload(entry, payload)
+        row = summarize_metrics(
+            entry, payload, meta["disk_delta"], float(meta["wall_s"]), int(meta["peak_rss_kib"])
         )
+        expected_flags = 1 if entry["arm"] == "arm_d" else 0
+        if row["v8_header_flags"] != expected_flags:
+            raise RuntimeError(
+                f"{run_id}: unexpected v8_header_flags={row['v8_header_flags']} expected={expected_flags}"
+            )
+        rows.append(row)
 
     write_outputs(out_dir, plan, rows, failed=False)
     print(f"Recomputed {len(rows)}/{len(plan)} runs -> {out_dir}")
