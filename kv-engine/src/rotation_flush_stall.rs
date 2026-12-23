@@ -42,6 +42,11 @@ pub struct RotationEventSnapshot {
     pub install_successor_ns: u64,
     pub seal_total_ns: u64,
     pub archive_ns: u64,
+    pub incremental_seal_hit: bool,
+    pub incremental_seal_background_scanned_bytes: u64,
+    pub incremental_seal_rotation_tail_bytes: u64,
+    pub incremental_seal_quota_pause_count: u64,
+    pub incremental_seal_fallback_reason: &'static str,
 }
 
 /// RAII guard that removes an active span on drop and folds its clipped

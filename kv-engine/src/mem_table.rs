@@ -5604,9 +5604,9 @@ impl MemTable {
     #[cfg(target_os = "linux")]
     pub(crate) fn take_v8_incremental_seal_state(
         &self,
-    ) -> Option<crate::pitr::seal::CompletedV8IncrementalSeal> {
+    ) -> Option<crate::pitr::seal::V8IncrementalSealOutcome> {
         let mut worker = self.v8_incremental_seal.lock().take()?;
-        worker.stop_and_take()
+        Some(worker.stop_and_take())
     }
 
     pub(crate) fn quiesce_v8_wal_extent_preparation(&self) {

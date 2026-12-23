@@ -1697,6 +1697,11 @@ struct RotationEventRecord {
     install_successor_full_ms: f64,
     seal_total_full_ms: f64,
     archive_clipped_ms: f64,
+    incremental_seal_hit: bool,
+    incremental_seal_background_scanned_bytes: u64,
+    incremental_seal_rotation_tail_bytes: u64,
+    incremental_seal_quota_pause_count: u64,
+    incremental_seal_fallback_reason: String,
 }
 
 #[cfg(feature = "bench")]
@@ -1712,6 +1717,11 @@ impl From<kv_engine_wrapper::RotationEventSnapshot> for RotationEventRecord {
             install_successor_full_ms: e.install_successor_ns as f64 / 1e6,
             seal_total_full_ms: e.seal_total_ns as f64 / 1e6,
             archive_clipped_ms: e.archive_ns as f64 / 1e6,
+            incremental_seal_hit: e.incremental_seal_hit,
+            incremental_seal_background_scanned_bytes: e.incremental_seal_background_scanned_bytes,
+            incremental_seal_rotation_tail_bytes: e.incremental_seal_rotation_tail_bytes,
+            incremental_seal_quota_pause_count: e.incremental_seal_quota_pause_count,
+            incremental_seal_fallback_reason: e.incremental_seal_fallback_reason.to_owned(),
         }
     }
 }

@@ -203,6 +203,7 @@ pub(crate) struct PreparedV8PitrSeal<'guard> {
     existing_sidecar_file: Option<File>,
     installed_identity: Option<InstalledV8FileIdentity>,
     installed: bool,
+    incremental_seal_metrics: crate::pitr::seal::V8IncrementalSealRotationMetrics,
     _lifecycle_guards: std::marker::PhantomData<&'guard ()>,
 }
 
@@ -7594,6 +7595,8 @@ impl KvEngine {
         );
 
         let seal_digest: [u8; 32] = sha2::Sha256::digest(prepared.encoded_bytes()).into();
+        #[cfg(feature = "bench")]
+        let _incremental_seal_metrics = prepared.incremental_seal_metrics;
         let seal_anchor = SegmentAnchor {
             segment_id: SegmentId(active_segment_id),
             wal_digest: immutable_boundary.wal_digest,
@@ -7877,6 +7880,14 @@ impl KvEngine {
                 seal_total_ns: u64::try_from(_seal_total_start.elapsed().as_nanos())
                     .unwrap_or(u64::MAX),
                 archive_ns: 0,
+                incremental_seal_hit: _incremental_seal_metrics.used_incremental,
+                incremental_seal_background_scanned_bytes: _incremental_seal_metrics
+                    .background_scanned_bytes,
+                incremental_seal_rotation_tail_bytes: _incremental_seal_metrics.rotation_tail_bytes,
+                incremental_seal_quota_pause_count: _incremental_seal_metrics.quota_pause_count,
+                incremental_seal_fallback_reason: _incremental_seal_metrics
+                    .fallback_reason
+                    .as_str(),
             },
             _seal_total_start,
         );
@@ -22807,9 +22818,11 @@ impl LsmStorageInner {
                 )
             };
 
-        // Stop the background incremental seal worker and release its memory
-        // reservations BEFORE reserving the dedicated maintenance workspace.
-        let incremental_seal = memtable.take_v8_incremental_seal_state();
+        // Stop the background incremental seal worker, keeping its
+        // non-maintenance buffer reservations alive until rotation acquires its
+        // dedicated maintenance reservation so there is no uncharged handoff
+        // window.
+        let mut incremental_outcome = memtable.take_v8_incremental_seal_state();
         let preparation_memory = crate::pitr::seal::V8Seal::preparation_memory_bytes_for_flags(
             sealed_end,
             active_boundary.ticket_end,
@@ -22824,51 +22837,152 @@ impl LsmStorageInner {
                 },
             )?
             .ok_or_else(|| anyhow!("v8 seal reservation was unexpectedly empty"))?;
+        if let Some(outcome) = incremental_outcome.as_mut()
+            && let Some(inc) = outcome.completed.as_mut()
+        {
+            // Rotation's maintenance reservation now covers the full seal
+            // workspace; release the background non-maintenance reservations so
+            // memory is not double-counted across the rest of preparation.
+            inc.reservations.clear();
+        }
 
         let physical_len = wal.metadata()?.len();
         ensure!(
             physical_len >= sealed_end,
             "Active v8 WAL is shorter than its persisted terminal FRONTIER"
         );
-        let (seal, bytes) = match incremental_seal {
-            Some(inc)
-                if inc.wal_dev == metadata.dev()
-                    && inc.wal_ino == metadata.ino()
-                    && inc.state.header() == header =>
-            {
-                match inc
-                    .state
-                    .finish(&mut wal, sealed_end, active_boundary, predecessor)
-                {
-                    Ok(pair) => {
-                        #[cfg(test)]
-                        self.v8_seal_incremental_hit_count
-                            .fetch_add(1, Ordering::Relaxed);
-                        pair
-                    }
-                    Err(_) => {
-                        #[cfg(test)]
-                        self.v8_seal_incremental_fallback_count
-                            .fetch_add(1, Ordering::Relaxed);
-                        crate::pitr::seal::build_v8_seal_from_reader(
-                            &mut wal,
-                            sealed_end,
-                            active_boundary,
-                            predecessor,
-                        )?
-                    }
-                }
-            }
-            _ => {
+        let (seal, bytes, incremental_seal_metrics) = match incremental_outcome {
+            None => {
                 #[cfg(test)]
                 self.v8_seal_incremental_fallback_count
                     .fetch_add(1, Ordering::Relaxed);
-                crate::pitr::seal::build_v8_seal_from_reader(
+                let (seal, bytes) = crate::pitr::seal::build_v8_seal_from_reader(
                     &mut wal,
                     sealed_end,
                     active_boundary,
                     predecessor,
-                )?
+                )?;
+                (
+                    seal,
+                    bytes,
+                    crate::pitr::seal::V8IncrementalSealRotationMetrics {
+                        used_incremental: false,
+                        background_scanned_bytes: 0,
+                        rotation_tail_bytes: sealed_end,
+                        quota_pause_count: 0,
+                        fallback_reason:
+                            crate::pitr::seal::V8IncrementalSealFallbackReason::DisabledOrMissing,
+                    },
+                )
+            }
+            Some(outcome) => {
+                let background_scanned_bytes = outcome.background_scanned_bytes;
+                let quota_pause_count = outcome.quota_pause_count;
+                match outcome.completed {
+                    None => {
+                        #[cfg(test)]
+                        self.v8_seal_incremental_fallback_count
+                            .fetch_add(1, Ordering::Relaxed);
+                        let (seal, bytes) = crate::pitr::seal::build_v8_seal_from_reader(
+                            &mut wal,
+                            sealed_end,
+                            active_boundary,
+                            predecessor,
+                        )?;
+                        let fallback_reason = if outcome.worker_failed {
+                            crate::pitr::seal::V8IncrementalSealFallbackReason::WorkerError
+                        } else {
+                            crate::pitr::seal::V8IncrementalSealFallbackReason::DisabledOrMissing
+                        };
+                        (
+                            seal,
+                            bytes,
+                            crate::pitr::seal::V8IncrementalSealRotationMetrics {
+                                used_incremental: false,
+                                background_scanned_bytes,
+                                rotation_tail_bytes: sealed_end,
+                                quota_pause_count,
+                                fallback_reason,
+                            },
+                        )
+                    }
+                    Some(inc)
+                        if inc.wal_dev == metadata.dev()
+                            && inc.wal_ino == metadata.ino()
+                            && inc.state.header() == header =>
+                    {
+                        let cursor_before_finish = inc.state.cursor();
+                        match inc
+                            .state
+                            .finish(&mut wal, sealed_end, active_boundary, predecessor)
+                        {
+                            Ok((seal, bytes)) => {
+                                #[cfg(test)]
+                                self.v8_seal_incremental_hit_count
+                                    .fetch_add(1, Ordering::Relaxed);
+                                (
+                                    seal,
+                                    bytes,
+                                    crate::pitr::seal::V8IncrementalSealRotationMetrics {
+                                        used_incremental: true,
+                                        background_scanned_bytes,
+                                        rotation_tail_bytes: sealed_end
+                                            .saturating_sub(cursor_before_finish),
+                                        quota_pause_count,
+                                        fallback_reason:
+                                            crate::pitr::seal::V8IncrementalSealFallbackReason::None,
+                                    },
+                                )
+                            }
+                            Err(_) => {
+                                #[cfg(test)]
+                                self.v8_seal_incremental_fallback_count
+                                    .fetch_add(1, Ordering::Relaxed);
+                                let (seal, bytes) = crate::pitr::seal::build_v8_seal_from_reader(
+                                    &mut wal,
+                                    sealed_end,
+                                    active_boundary,
+                                    predecessor,
+                                )?;
+                                (
+                                    seal,
+                                    bytes,
+                                    crate::pitr::seal::V8IncrementalSealRotationMetrics {
+                                        used_incremental: false,
+                                        background_scanned_bytes,
+                                        rotation_tail_bytes: sealed_end,
+                                        quota_pause_count,
+                                        fallback_reason:
+                                            crate::pitr::seal::V8IncrementalSealFallbackReason::FinishError,
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Some(_inc) => {
+                        #[cfg(test)]
+                        self.v8_seal_incremental_fallback_count
+                            .fetch_add(1, Ordering::Relaxed);
+                        let (seal, bytes) = crate::pitr::seal::build_v8_seal_from_reader(
+                            &mut wal,
+                            sealed_end,
+                            active_boundary,
+                            predecessor,
+                        )?;
+                        (
+                            seal,
+                            bytes,
+                            crate::pitr::seal::V8IncrementalSealRotationMetrics {
+                                used_incremental: false,
+                                background_scanned_bytes,
+                                rotation_tail_bytes: sealed_end,
+                                quota_pause_count,
+                                fallback_reason:
+                                    crate::pitr::seal::V8IncrementalSealFallbackReason::IdentityMismatch,
+                            },
+                        )
+                    }
+                }
             }
         };
         if let Some(obligation) = obligation {
@@ -22926,6 +23040,7 @@ impl LsmStorageInner {
             existing_sidecar_file,
             installed_identity: None,
             installed: false,
+            incremental_seal_metrics,
             _lifecycle_guards: std::marker::PhantomData,
         })
     }

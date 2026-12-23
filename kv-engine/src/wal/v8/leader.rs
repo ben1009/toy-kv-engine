@@ -20,15 +20,12 @@ use std::{
     },
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
-
-#[cfg(any(test, feature = "bench"))]
-use std::sync::atomic::AtomicU64;
 
 #[cfg(test)]
 use std::os::unix::fs::OpenOptionsExt;
