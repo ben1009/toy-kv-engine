@@ -13,7 +13,6 @@ import hashlib
 import json
 import os
 import platform
-import resource
 import shutil
 import statistics
 import subprocess
@@ -216,7 +215,7 @@ def compute_thread_stats(
         by_comm[comm] = by_comm.get(comm, 0.0) + pct
         if "wal-io-worker" in comm:
             wal_worker_pct += pct
-        elif comm.startswith("tokio-runtime-w"):
+        elif comm.startswith(("tokio-rt-worker", "tokio-runtime-w")):
             tokio_pcts.append(pct)
         elif ("v8-ext" + "en") in comm:
             extent_pct += pct
@@ -251,7 +250,6 @@ def run_cmd_with_rusage(
     stderr_path: Path,
     sample_threads: bool = False,
 ) -> tuple[int, int, float, dict]:
-    rusage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
     t_start = time.monotonic()
     with stdout_path.open("w") as out_f, stderr_path.open("w") as err_f:
         proc = subprocess.Popen(
@@ -267,7 +265,7 @@ def run_cmd_with_rusage(
             s1 = None
             target_start = t_start + 0.25
             target_end = t_start + 0.85
-            while proc.poll() is None:
+            while Path(f"/proc/{proc.pid}").exists():
                 now = time.monotonic()
                 if s0 is None and now >= target_start:
                     cand = snapshot_proc_threads(proc.pid)
@@ -287,11 +285,12 @@ def run_cmd_with_rusage(
                 t_stats = compute_thread_stats(s0, s1)
             else:
                 t_stats = {"sample_ok": False, "pid": proc.pid, "got_s0": s0 is not None, "got_s1": s1 is not None}
-        rc = proc.wait()
+        _, status, ru = os.wait4(proc.pid, 0)
+        rc = os.waitstatus_to_exitcode(status)
+        proc.returncode = rc
     wall_s = round(time.monotonic() - t_start, 4)
-    rusage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    peak_rss_kib = max(rusage_after.ru_maxrss, rusage_before.ru_maxrss)
-    return rc, int(peak_rss_kib), wall_s, t_stats
+    peak_rss_kib = int(ru.ru_maxrss)
+    return rc, peak_rss_kib, wall_s, t_stats
 
 
 def extract_json_stdout(text: str) -> dict:

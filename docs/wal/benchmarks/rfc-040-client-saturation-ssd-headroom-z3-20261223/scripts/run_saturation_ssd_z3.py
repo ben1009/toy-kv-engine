@@ -178,18 +178,18 @@ def compute_thread_cpu_pct(
             pct = ((ticks_after - ticks_before) / clk_tck) / dt_s * 100.0
             by_comm.setdefault(comm, []).append(pct)
 
-    def sum_prefix(prefix: str) -> float | None:
+    def sum_prefix(prefix: str | tuple[str, ...]) -> float | None:
         vals = [v for k, vs in by_comm.items() if k.startswith(prefix) for v in vs]
         return round(sum(vals), 2) if vals else None
 
-    def max_prefix(prefix: str) -> float | None:
+    def max_prefix(prefix: str | tuple[str, ...]) -> float | None:
         vals = [v for k, vs in by_comm.items() if k.startswith(prefix) for v in vs]
         return round(max(vals), 2) if vals else None
 
     return {
         "wal_io_worker_cpu_pct": max_prefix("wal-io-worker"),
-        "tokio_worker_cpu_sum_pct": sum_prefix("tokio-runtime-w"),
-        "tokio_worker_cpu_max_pct": max_prefix("tokio-runtime-w"),
+        "tokio_worker_cpu_sum_pct": sum_prefix(("tokio-rt-worker", "tokio-runtime-w")),
+        "tokio_worker_cpu_max_pct": max_prefix(("tokio-rt-worker", "tokio-runtime-w")),
         "extent_lookahead_cpu_pct": sum_prefix("toy-kv-v8-ext" + "en"),
         "all_threads_cpu_sum_pct": round(sum(v for vs in by_comm.values() for v in vs), 2),
         "raw_by_comm": {k: [round(x, 1) for x in sorted(vs, reverse=True)] for k, vs in sorted(by_comm.items())},
