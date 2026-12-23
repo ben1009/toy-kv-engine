@@ -1682,21 +1682,29 @@ fn worker_max_inflight_fsyncs_from_value(value: Option<&std::ffi::OsStr>) -> Res
     Ok(parsed)
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum WalV8ToggleConfig {
+    #[default]
+    Default,
+    Disabled,
+    Enabled,
+}
+
 const ENV_WAL_V8_DEFERRED_PLACEMENT: &str = "TOYKV_WAL_V8_DEFERRED_PLACEMENT";
 const ENV_WAL_V8_PAGE_PACKING: &str = "TOYKV_WAL_V8_PAGE_PACKING";
 const DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET: usize = 32;
 
-fn deferred_placement_from_value(value: Option<&std::ffi::OsStr>) -> Result<bool> {
+fn deferred_placement_from_value(value: Option<&std::ffi::OsStr>) -> Result<WalV8ToggleConfig> {
     let Some(raw) = value else {
-        return Ok(false);
+        return Ok(WalV8ToggleConfig::Default);
     };
     let text = raw
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("{ENV_WAL_V8_DEFERRED_PLACEMENT} must be valid UTF-8"))?;
     if text == "1" || text.eq_ignore_ascii_case("true") {
-        Ok(true)
+        Ok(WalV8ToggleConfig::Enabled)
     } else if text == "0" || text.eq_ignore_ascii_case("false") {
-        Ok(false)
+        Ok(WalV8ToggleConfig::Disabled)
     } else {
         anyhow::bail!(
             "invalid {ENV_WAL_V8_DEFERRED_PLACEMENT}={text}; expected 0, 1, false, or true"
@@ -1704,55 +1712,262 @@ fn deferred_placement_from_value(value: Option<&std::ffi::OsStr>) -> Result<bool
     }
 }
 
-fn deferred_placement_from_environment() -> Result<bool> {
+fn deferred_placement_from_environment() -> Result<WalV8ToggleConfig> {
     deferred_placement_from_value(std::env::var_os(ENV_WAL_V8_DEFERRED_PLACEMENT).as_deref())
 }
 
-fn page_packing_from_value(value: Option<&std::ffi::OsStr>) -> Result<bool> {
+fn page_packing_from_value(value: Option<&std::ffi::OsStr>) -> Result<WalV8ToggleConfig> {
     let Some(raw) = value else {
-        return Ok(false);
+        return Ok(WalV8ToggleConfig::Default);
     };
     let text = raw
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("{ENV_WAL_V8_PAGE_PACKING} must be valid UTF-8"))?;
     if text == "1" || text.eq_ignore_ascii_case("true") {
-        Ok(true)
+        Ok(WalV8ToggleConfig::Enabled)
     } else if text == "0" || text.eq_ignore_ascii_case("false") {
-        Ok(false)
+        Ok(WalV8ToggleConfig::Disabled)
     } else {
         anyhow::bail!("invalid {ENV_WAL_V8_PAGE_PACKING}={text}; expected 0, 1, false, or true");
     }
 }
 
-fn page_packing_from_environment() -> Result<bool> {
+fn page_packing_from_environment() -> Result<WalV8ToggleConfig> {
     page_packing_from_value(std::env::var_os(ENV_WAL_V8_PAGE_PACKING).as_deref())
 }
 
-/// Returns the V8 segment header feature flags for an already-resolved requested config.
-pub(crate) fn v8_new_segment_header_flags_for_requested(
+#[cfg(test)]
+thread_local! {
+    static WAL_V8_TEST_O_DIRECT_OVERRIDE: std::cell::Cell<Option<bool>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
+static WAL_V8_TEST_O_DIRECT_DIR_OVERRIDES: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<std::path::PathBuf, bool>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn test_o_direct_probe_override() -> Option<bool> {
+    WAL_V8_TEST_O_DIRECT_OVERRIDE.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn test_o_direct_probe_override_for_path(path: &std::path::Path) -> Option<bool> {
+    if let Some(val) = test_o_direct_probe_override() {
+        return Some(val);
+    }
+    let dir = path.parent().unwrap_or(path);
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    WAL_V8_TEST_O_DIRECT_DIR_OVERRIDES
+        .lock()
+        .get(&canonical)
+        .copied()
+}
+
+#[cfg(test)]
+pub(crate) fn with_v8_o_direct_probe_override_for_test<T>(
+    supported: bool,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            WAL_V8_TEST_O_DIRECT_OVERRIDE.with(|current| current.set(self.0));
+        }
+    }
+    let previous = WAL_V8_TEST_O_DIRECT_OVERRIDE.with(|current| current.replace(Some(supported)));
+    let _guard = Guard(previous);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_v8_o_direct_probe_override_for_dir_test<T>(
+    dir: &std::path::Path,
+    supported: bool,
+    f: impl FnOnce() -> T,
+) -> T {
+    let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    struct Guard {
+        key: std::path::PathBuf,
+        prev: Option<bool>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut map = WAL_V8_TEST_O_DIRECT_DIR_OVERRIDES.lock();
+            if let Some(prev) = self.prev {
+                map.insert(self.key.clone(), prev);
+            } else {
+                map.remove(&self.key);
+            }
+        }
+    }
+    let prev = WAL_V8_TEST_O_DIRECT_DIR_OVERRIDES
+        .lock()
+        .insert(key.clone(), supported);
+    let _guard = Guard { key, prev };
+    f()
+}
+
+/// Probes whether creating and opening a file with `O_DIRECT` succeeds in `dir`.
+pub(crate) fn probe_directory_supports_o_direct(dir: &std::path::Path) -> bool {
+    #[cfg(test)]
+    {
+        if let Some(override_val) = test_o_direct_probe_override() {
+            return override_val;
+        }
+        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if let Some(&override_val) = WAL_V8_TEST_O_DIRECT_DIR_OVERRIDES.lock().get(&canonical) {
+            return override_val;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let probe_path = dir.join(format!(".v8-odirect-probe.{}.{seq}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&probe_path)
+        {
+            Ok(_file) => {
+                let _ = std::fs::remove_file(&probe_path);
+                true
+            }
+            Err(_) => {
+                // Treat EINVAL/EOPNOTSUPP/ENOSYS and any probe failure conservatively
+                // as no O_DIRECT so new headers stay flags == 0. Do not remove probe_path
+                // on failure (e.g. EEXIST must not delete a file we did not create).
+                false
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+fn resolve_deferred_and_packing_flags(
+    requested: &WalV8RequestedConfig,
+    extent_supported: bool,
+    o_direct_worker: bool,
+    effective_frontier_mode: WalV8FrontierWriteMode,
+) -> (bool, bool) {
+    let base_eligible = requested.worker_durability_enabled
+        && requested.worker_durability_state_mode == WalV8WorkerDurabilityStateMode::WorkerLocal
+        && requested.data_backend == WalV8DataBackendKind::Worker
+        && requested.progress_mode == WalV8ProgressMode::Cursor
+        && extent_supported;
+    let direct_io_eligible =
+        o_direct_worker && effective_frontier_mode == WalV8FrontierWriteMode::Direct;
+
+    let deferred_placement = match (requested.deferred_placement, requested.page_packing) {
+        (WalV8ToggleConfig::Disabled, _) => false,
+        (WalV8ToggleConfig::Enabled, _)
+        | (WalV8ToggleConfig::Default, WalV8ToggleConfig::Enabled) => base_eligible,
+        (WalV8ToggleConfig::Default, WalV8ToggleConfig::Default | WalV8ToggleConfig::Disabled) => {
+            base_eligible && direct_io_eligible
+        }
+    };
+    let page_packing = match requested.page_packing {
+        WalV8ToggleConfig::Disabled => false,
+        WalV8ToggleConfig::Enabled => deferred_placement,
+        WalV8ToggleConfig::Default => deferred_placement && direct_io_eligible,
+    };
+    (deferred_placement, page_packing)
+}
+
+/// Returns the V8 segment header feature flags for an already-resolved requested config
+/// and a known `O_DIRECT` capability.
+pub(crate) fn v8_new_segment_header_flags_for_requested_with_direct_io(
     wal_io_mode: crate::wal::WalIoMode,
     req: &WalV8RequestedConfig,
+    o_direct_supported: bool,
 ) -> u16 {
-    if wal_io_mode == crate::wal::WalIoMode::Parallel
-        && req.page_packing
-        && req.worker_durability_enabled
-        && req.worker_durability_state_mode == WalV8WorkerDurabilityStateMode::WorkerLocal
-        && req.data_backend == WalV8DataBackendKind::Worker
-        && req.progress_mode == WalV8ProgressMode::Cursor
-    {
+    if wal_io_mode != crate::wal::WalIoMode::Parallel {
+        return 0;
+    }
+    let effective_frontier_mode =
+        if req.frontier_mode == WalV8FrontierWriteMode::Buffered || !o_direct_supported {
+            WalV8FrontierWriteMode::Buffered
+        } else {
+            WalV8FrontierWriteMode::Direct
+        };
+    #[cfg(feature = "bench")]
+    let extent_supported = !matches!(
+        req.extent_preparation,
+        Some(WalV8BenchExtentOverride::Mode(
+            WalExtentPreparationMode::SlidingFallocate
+                | WalExtentPreparationMode::Fallocate
+                | WalExtentPreparationMode::Initialize,
+            _,
+        ))
+    );
+    #[cfg(not(feature = "bench"))]
+    let extent_supported = true;
+    let (_deferred, page_packing) = resolve_deferred_and_packing_flags(
+        req,
+        extent_supported,
+        o_direct_supported,
+        effective_frontier_mode,
+    );
+    if page_packing {
         super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA
     } else {
         0
     }
 }
 
+/// Returns the V8 segment header feature flags for an already-resolved requested config.
+pub(crate) fn v8_new_segment_header_flags_for_requested(
+    wal_io_mode: crate::wal::WalIoMode,
+    req: &WalV8RequestedConfig,
+    dir: &std::path::Path,
+) -> u16 {
+    let o_direct_supported =
+        wal_io_mode == crate::wal::WalIoMode::Parallel && probe_directory_supports_o_direct(dir);
+    v8_new_segment_header_flags_for_requested_with_direct_io(wal_io_mode, req, o_direct_supported)
+}
+
 /// Returns the V8 segment header feature flags to stamp on newly created segments.
-pub(crate) fn v8_new_segment_header_flags(wal_io_mode: crate::wal::WalIoMode) -> Result<u16> {
+pub(crate) fn v8_new_segment_header_flags(
+    wal_io_mode: crate::wal::WalIoMode,
+    dir: &std::path::Path,
+) -> Result<u16> {
     if wal_io_mode != crate::wal::WalIoMode::Parallel {
         return Ok(0);
     }
     let req = WalV8RequestedConfig::from_environment()?;
-    Ok(v8_new_segment_header_flags_for_requested(wal_io_mode, &req))
+    Ok(v8_new_segment_header_flags_for_requested(
+        wal_io_mode,
+        &req,
+        dir,
+    ))
+}
+
+/// Returns the conservative maximum V8 segment header feature flags allowed by
+/// the requested configuration, independent of runtime `O_DIRECT` probing.
+/// Used for resource-ledger headroom so a transient probe failure cannot
+/// under-provision capacity relative to a later rotation.
+pub(crate) fn v8_max_possible_segment_header_flags(
+    wal_io_mode: crate::wal::WalIoMode,
+) -> Result<u16> {
+    if wal_io_mode != crate::wal::WalIoMode::Parallel {
+        return Ok(0);
+    }
+    let req = WalV8RequestedConfig::from_environment()?;
+    Ok(v8_new_segment_header_flags_for_requested_with_direct_io(
+        wal_io_mode,
+        &req,
+        true,
+    ))
 }
 
 const WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV: &str = "TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS";
@@ -2186,8 +2401,8 @@ pub(crate) struct WalV8RequestedConfig {
     pub(crate) solo_direct_serial_point: bool,
     pub(crate) segment_durability_driver_enabled: bool,
     pub(crate) worker_durability_enabled: bool,
-    pub(crate) deferred_placement: bool,
-    pub(crate) page_packing: bool,
+    pub(crate) deferred_placement: WalV8ToggleConfig,
+    pub(crate) page_packing: WalV8ToggleConfig,
     #[cfg(feature = "bench")]
     progress_counters_enabled: bool,
     #[cfg(feature = "bench")]
@@ -2265,8 +2480,8 @@ impl WalV8RequestedConfig {
             solo_direct_serial_point: false,
             segment_durability_driver_enabled: false,
             worker_durability_enabled: false,
-            deferred_placement: false,
-            page_packing: false,
+            deferred_placement: WalV8ToggleConfig::Default,
+            page_packing: WalV8ToggleConfig::Default,
             #[cfg(feature = "bench")]
             progress_counters_enabled: false,
             #[cfg(feature = "bench")]
@@ -2479,6 +2694,11 @@ impl WalV8RequestedConfig {
         } else {
             base.page_packing
         };
+        ensure!(
+            !(deferred_placement == WalV8ToggleConfig::Disabled
+                && page_packing == WalV8ToggleConfig::Enabled),
+            "{ENV_WAL_V8_PAGE_PACKING}=1 cannot be combined with {ENV_WAL_V8_DEFERRED_PLACEMENT}=0"
+        );
         #[cfg(feature = "bench")]
         let point_direct_frame_enabled = point_direct_frame_from_environment()?;
         let mut eligibility_base = base;
@@ -3044,14 +3264,12 @@ impl WalV8EffectiveConfig {
             WalV8ExtentPreparationPolicy::OneShotFallocate
             | WalV8ExtentPreparationPolicy::OneShotInitialize => false,
         };
-        let deferred_placement = (requested.deferred_placement || requested.page_packing)
-            && requested.worker_durability_enabled
-            && requested.worker_durability_state_mode
-                == WalV8WorkerDurabilityStateMode::WorkerLocal
-            && requested.data_backend == WalV8DataBackendKind::Worker
-            && requested.progress_mode == WalV8ProgressMode::Cursor
-            && deferred_placement_extent_supported;
-        let page_packing = requested.page_packing && deferred_placement;
+        let (deferred_placement, page_packing) = resolve_deferred_and_packing_flags(
+            requested,
+            deferred_placement_extent_supported,
+            o_direct_worker,
+            frontier_mode,
+        );
 
         Ok(Self {
             profile: requested.profile,
@@ -42343,6 +42561,9 @@ mod tests {
         requested.worker_durability_enabled = true;
         requested.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::WorkerLocal;
         requested.worker_coordinator_retry_mode = WalV8WorkerCoordinatorRetryMode::EventDriven;
+        // Keep immediate placement so producer 2 advances (next_ticket, next_data_offset)
+        // at admission time before pausing in the dual-cursor window.
+        requested.deferred_placement = WalV8ToggleConfig::Disabled;
 
         let owner = match open_parallel_with_worker_durability(&path, &installed, requested) {
             Ok(owner) => Arc::new(owner),
@@ -46123,6 +46344,8 @@ mod tests {
             owner.effective_config.frontier_mode,
             WalV8FrontierWriteMode::Buffered
         );
+        assert!(!owner.effective_config.deferred_placement);
+        assert!(!owner.effective_config.page_packing);
 
         const TOTAL: u64 = 4;
         let mut tickets = Vec::new();
@@ -48591,30 +48814,45 @@ mod tests {
     fn deferred_placement_config_parsing_and_eligibility() -> Result<()> {
         use std::ffi::OsStr;
 
-        assert!(!deferred_placement_from_value(None)?);
-        assert!(!deferred_placement_from_value(Some(OsStr::new("0")))?);
-        assert!(!deferred_placement_from_value(Some(OsStr::new("false")))?);
-        assert!(deferred_placement_from_value(Some(OsStr::new("1")))?);
-        assert!(deferred_placement_from_value(Some(OsStr::new("TRUE")))?);
+        assert_eq!(
+            deferred_placement_from_value(None)?,
+            WalV8ToggleConfig::Default
+        );
+        assert_eq!(
+            deferred_placement_from_value(Some(OsStr::new("0")))?,
+            WalV8ToggleConfig::Disabled
+        );
+        assert_eq!(
+            deferred_placement_from_value(Some(OsStr::new("false")))?,
+            WalV8ToggleConfig::Disabled
+        );
+        assert_eq!(
+            deferred_placement_from_value(Some(OsStr::new("1")))?,
+            WalV8ToggleConfig::Enabled
+        );
+        assert_eq!(
+            deferred_placement_from_value(Some(OsStr::new("TRUE")))?,
+            WalV8ToggleConfig::Enabled
+        );
         assert!(deferred_placement_from_value(Some(OsStr::new("maybe"))).is_err());
 
         let dir = tempfile::tempdir()?;
         let probe = std::fs::File::create(dir.path().join("probe.wal"))?;
         let mut req = WalV8RequestedConfig::native_async();
-        assert!(!req.deferred_placement);
-        req.deferred_placement = true;
+        assert_eq!(req.deferred_placement, WalV8ToggleConfig::Default);
+        req.deferred_placement = WalV8ToggleConfig::Enabled;
         let effective = WalV8EffectiveConfig::resolve(&req, &probe, true)?;
         assert!(effective.deferred_placement);
 
         // Disabled when worker durability is off.
         let mut caller_req = WalV8RequestedConfig::candidate();
-        caller_req.deferred_placement = true;
+        caller_req.deferred_placement = WalV8ToggleConfig::Enabled;
         let caller_eff = WalV8EffectiveConfig::resolve(&caller_req, &probe, true)?;
         assert!(!caller_eff.deferred_placement);
 
         // Disabled when worker durability state mode is not WorkerLocal.
         let mut coord_mode_req = WalV8RequestedConfig::native_async();
-        coord_mode_req.deferred_placement = true;
+        coord_mode_req.deferred_placement = WalV8ToggleConfig::Enabled;
         coord_mode_req.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::Coordinator;
         let coord_mode_eff = WalV8EffectiveConfig::resolve(&coord_mode_req, &probe, true)?;
         assert!(!coord_mode_eff.deferred_placement);
@@ -48681,7 +48919,7 @@ mod tests {
             ..crate::lsm_storage::LsmStorageOptions::default_for_test()
         };
         let mut req = WalV8RequestedConfig::native_async();
-        req.deferred_placement = true;
+        req.deferred_placement = WalV8ToggleConfig::Enabled;
         with_v8_requested_config_for_test(req, || -> Result<()> {
             let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
                 &db,
@@ -48853,7 +49091,7 @@ mod tests {
             ..crate::lsm_storage::LsmStorageOptions::default_for_test()
         };
         let mut req = WalV8RequestedConfig::native_async();
-        req.deferred_placement = true;
+        req.deferred_placement = WalV8ToggleConfig::Enabled;
         let crash_db = dir.path().join("crash_db");
         with_v8_requested_config_for_test(req, || -> Result<()> {
             let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
@@ -49019,7 +49257,7 @@ mod tests {
         let limit = 64 * 1024;
         let window = 4 * FRAME_LEN_U64;
         let mut req = WalV8RequestedConfig::native_async();
-        req.deferred_placement = true;
+        req.deferred_placement = WalV8ToggleConfig::Enabled;
         let (writer, _quota, _extent) = match with_v8_requested_config_for_test(req, || {
             open_extent_accounted_parallel_writer_with_lookahead(
                 &path,
@@ -49154,7 +49392,7 @@ mod tests {
         let window = 4 * FRAME_LEN_U64;
         let max_file_size = limit;
         let mut req = WalV8RequestedConfig::native_async();
-        req.deferred_placement = true;
+        req.deferred_placement = WalV8ToggleConfig::Enabled;
         let (_writer, _quota, preallocator) = match with_v8_requested_config_for_test(req, || {
             open_extent_accounted_parallel_writer_with_lookahead(
                 &path,
@@ -49288,7 +49526,7 @@ mod tests {
         let window = 4 * FRAME_LEN_U64;
         let max_file_size = limit;
         let mut req = WalV8RequestedConfig::native_async();
-        req.deferred_placement = true;
+        req.deferred_placement = WalV8ToggleConfig::Enabled;
         let (_writer, _quota, preallocator) = match with_v8_requested_config_for_test(req, || {
             open_extent_accounted_parallel_writer_with_lookahead(
                 &path,
@@ -49309,7 +49547,7 @@ mod tests {
             Err(e) => return Err(e),
         };
         let mut point_only_req = WalV8RequestedConfig::native_async();
-        point_only_req.deferred_placement = true;
+        point_only_req.deferred_placement = WalV8ToggleConfig::Enabled;
         let probe = std::fs::File::open(&path)?;
         let eff = WalV8EffectiveConfig::resolve(&point_only_req, &probe, true)?;
         if eff.extent_policy == WalV8ExtentPreparationPolicy::PointOnlyLookahead {
@@ -49455,32 +49693,129 @@ mod tests {
     fn page_packing_config_parsing_and_eligibility() -> Result<()> {
         use std::ffi::OsStr;
 
-        assert!(!page_packing_from_value(None)?);
-        assert!(!page_packing_from_value(Some(OsStr::new("0")))?);
-        assert!(!page_packing_from_value(Some(OsStr::new("false")))?);
-        assert!(page_packing_from_value(Some(OsStr::new("1")))?);
-        assert!(page_packing_from_value(Some(OsStr::new("TRUE")))?);
+        assert_eq!(page_packing_from_value(None)?, WalV8ToggleConfig::Default);
+        assert_eq!(
+            page_packing_from_value(Some(OsStr::new("0")))?,
+            WalV8ToggleConfig::Disabled
+        );
+        assert_eq!(
+            page_packing_from_value(Some(OsStr::new("false")))?,
+            WalV8ToggleConfig::Disabled
+        );
+        assert_eq!(
+            page_packing_from_value(Some(OsStr::new("1")))?,
+            WalV8ToggleConfig::Enabled
+        );
+        assert_eq!(
+            page_packing_from_value(Some(OsStr::new("TRUE")))?,
+            WalV8ToggleConfig::Enabled
+        );
         assert!(page_packing_from_value(Some(OsStr::new("invalid"))).is_err());
 
         let dir = tempfile::tempdir()?;
         let probe = std::fs::File::create(dir.path().join("probe_pack.wal"))?;
 
-        // Default is off.
+        // M7 default: eligible Native Async defaults to Default (deferred + packing on O_DIRECT,
+        // disabled on non-O_DIRECT / Buffered fallback).
         let default_req = WalV8RequestedConfig::native_async();
-        assert!(!default_req.page_packing);
-        let default_eff = WalV8EffectiveConfig::resolve(&default_req, &probe, true)?;
-        assert!(!default_eff.page_packing);
+        assert_eq!(default_req.deferred_placement, WalV8ToggleConfig::Default);
+        assert_eq!(default_req.page_packing, WalV8ToggleConfig::Default);
+        let default_buffered_eff = WalV8EffectiveConfig::resolve(&default_req, &probe, true)?;
+        assert!(!default_buffered_eff.deferred_placement);
+        assert!(!default_buffered_eff.page_packing);
 
-        // Enabling page_packing enables deferred_placement as well.
+        // Explicit PAGE_PACKING=0 keeps deferred placement enabled on O_DIRECT while clearing flag.
+        let mut packing_off_req = WalV8RequestedConfig::native_async();
+        packing_off_req.page_packing = WalV8ToggleConfig::Disabled;
+        with_v8_requested_config_for_test(packing_off_req, || -> Result<()> {
+            assert_eq!(
+                v8_new_segment_header_flags(crate::wal::WalIoMode::Parallel, dir.path())?,
+                0
+            );
+            Ok(())
+        })?;
+        assert!(!WalV8EffectiveConfig::resolve(&packing_off_req, &probe, true)?.page_packing);
+
+        // Explicit DEFERRED_PLACEMENT=0 disables both deferred placement and packing.
+        let mut deferred_off_req = WalV8RequestedConfig::native_async();
+        deferred_off_req.deferred_placement = WalV8ToggleConfig::Disabled;
+        let deferred_off_eff = WalV8EffectiveConfig::resolve(&deferred_off_req, &probe, true)?;
+        assert!(!deferred_off_eff.deferred_placement);
+        assert!(!deferred_off_eff.page_packing);
+        with_v8_requested_config_for_test(deferred_off_req, || -> Result<()> {
+            assert_eq!(
+                v8_new_segment_header_flags(crate::wal::WalIoMode::Parallel, dir.path())?,
+                0
+            );
+            Ok(())
+        })?;
+
+        // Default/Default under Buffered fallback (o_direct_supported = false) keeps flags == 0.
+        assert_eq!(
+            v8_new_segment_header_flags_for_requested_with_direct_io(
+                crate::wal::WalIoMode::Parallel,
+                &default_req,
+                false,
+            ),
+            0
+        );
+
+        // Caller, Legacy, and Buffered FRONTIER do not get PACKED_DATA flags by default.
+        for ineligible_req in [
+            WalV8RequestedConfig::candidate(),
+            WalV8RequestedConfig::legacy(),
+            {
+                let mut r = WalV8RequestedConfig::native_async();
+                r.frontier_mode = WalV8FrontierWriteMode::Buffered;
+                r
+            },
+        ] {
+            let eff = WalV8EffectiveConfig::resolve(&ineligible_req, &probe, true)?;
+            assert!(!eff.deferred_placement);
+            assert!(!eff.page_packing);
+            assert_eq!(
+                v8_new_segment_header_flags_for_requested_with_direct_io(
+                    crate::wal::WalIoMode::Parallel,
+                    &ineligible_req,
+                    true,
+                ),
+                0
+            );
+        }
+
+        // Enabling page_packing enables deferred_placement as well, even on Buffered fallback
+        // or Buffered FRONTIER (consistent between effective config and header flags).
         let mut req = WalV8RequestedConfig::native_async();
-        req.page_packing = true;
+        req.page_packing = WalV8ToggleConfig::Enabled;
         let eff = WalV8EffectiveConfig::resolve(&req, &probe, true)?;
         assert!(eff.deferred_placement);
         assert!(eff.page_packing);
+        assert_eq!(
+            v8_new_segment_header_flags_for_requested_with_direct_io(
+                crate::wal::WalIoMode::Parallel,
+                &req,
+                false,
+            ),
+            super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA
+        );
+        let mut buffered_explicit_req = req;
+        buffered_explicit_req.frontier_mode = WalV8FrontierWriteMode::Buffered;
+        let buffered_explicit_eff =
+            WalV8EffectiveConfig::resolve(&buffered_explicit_req, &probe, true)?;
+        assert!(buffered_explicit_eff.deferred_placement);
+        assert!(buffered_explicit_eff.page_packing);
+        assert_eq!(
+            v8_new_segment_header_flags_for_requested_with_direct_io(
+                crate::wal::WalIoMode::Parallel,
+                &buffered_explicit_req,
+                true,
+            ),
+            super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA
+        );
 
         // Disabled when worker durability state mode is not WorkerLocal.
         let mut coord_req = WalV8RequestedConfig::native_async();
-        coord_req.page_packing = true;
+        coord_req.page_packing = WalV8ToggleConfig::Enabled;
         coord_req.worker_durability_state_mode = WalV8WorkerDurabilityStateMode::Coordinator;
         let coord_eff = WalV8EffectiveConfig::resolve(&coord_req, &probe, true)?;
         assert!(!coord_eff.page_packing);
@@ -49499,25 +49834,65 @@ mod tests {
         assert!(!fallocate_eff.page_packing);
         assert!(!fallocate_eff.deferred_placement);
 
-        // Header flag helper returns PACKED_DATA iff eligible on Parallel WAL.
-        with_v8_requested_config_for_test(req, || -> Result<()> {
-            assert_eq!(
-                v8_new_segment_header_flags(crate::wal::WalIoMode::Parallel)?,
-                super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA
-            );
-            assert_eq!(
-                v8_new_segment_header_flags(crate::wal::WalIoMode::Leader)?,
-                0
-            );
-            Ok(())
+        // Header flag helper returns PACKED_DATA iff eligible on Parallel WAL with O_DIRECT.
+        with_v8_o_direct_probe_override_for_test(true, || -> Result<()> {
+            with_v8_requested_config_for_test(default_req, || -> Result<()> {
+                assert_eq!(
+                    v8_new_segment_header_flags(crate::wal::WalIoMode::Parallel, dir.path())?,
+                    super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA
+                );
+                assert_eq!(
+                    v8_new_segment_header_flags(crate::wal::WalIoMode::Leader, dir.path())?,
+                    0
+                );
+                Ok(())
+            })?;
+            with_v8_requested_config_for_test(coord_req, || -> Result<()> {
+                assert_eq!(
+                    v8_new_segment_header_flags(crate::wal::WalIoMode::Parallel, dir.path())?,
+                    0
+                );
+                Ok(())
+            })
         })?;
-        with_v8_requested_config_for_test(coord_req, || -> Result<()> {
-            assert_eq!(
-                v8_new_segment_header_flags(crate::wal::WalIoMode::Parallel)?,
-                0
-            );
-            Ok(())
+        with_v8_o_direct_probe_override_for_test(false, || -> Result<()> {
+            with_v8_requested_config_for_test(default_req, || -> Result<()> {
+                assert_eq!(
+                    v8_new_segment_header_flags(crate::wal::WalIoMode::Parallel, dir.path())?,
+                    0
+                );
+                Ok(())
+            })
         })?;
+
+        // Validate contradictory env combination rejection on O_DIRECT check as well.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Ok(direct_probe) = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(dir.path().join("probe_pack_direct.wal"))
+            {
+                let default_direct_eff =
+                    WalV8EffectiveConfig::resolve(&default_req, &direct_probe, true)?;
+                assert!(default_direct_eff.deferred_placement);
+                assert!(default_direct_eff.page_packing);
+
+                let packing_off_direct_eff =
+                    WalV8EffectiveConfig::resolve(&packing_off_req, &direct_probe, true)?;
+                assert!(packing_off_direct_eff.deferred_placement);
+                assert!(!packing_off_direct_eff.page_packing);
+
+                let deferred_off_direct_eff =
+                    WalV8EffectiveConfig::resolve(&deferred_off_req, &direct_probe, true)?;
+                assert!(!deferred_off_direct_eff.deferred_placement);
+                assert!(!deferred_off_direct_eff.page_packing);
+            }
+        }
         Ok(())
     }
 
@@ -49533,42 +49908,46 @@ mod tests {
             target_sst_size: 64 * 1024 * 1024,
             ..crate::lsm_storage::LsmStorageOptions::default_for_test()
         };
-        // Open initial segment with page_packing = false (flags == 0).
-        let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
-            &db,
-            opts.clone(),
-            crate::wal::WalIoMode::Parallel,
-        )?;
-        engine.enable_pitr(crate::pitr::api::PitrOptions {
-            repository: repo.clone(),
-            config: crate::pitr::api::PersistedPitrConfig {
-                archive_interval: Duration::from_secs(60),
-                max_segment_bytes: 512 * 1024,
-                max_unarchived_bytes: 4 * 1024 * 1024,
-                max_source_spool_bytes: 4 * 1024 * 1024,
-            },
-            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
-        })?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match engine.put(b"seed", b"value") {
-                Ok(()) => break,
-                Err(e)
-                    if format!("{e:#}")
-                        .contains("commit admission is stopped at a PITR barrier")
-                        && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(5));
+        // Open initial segment with page_packing explicitly disabled (flags == 0).
+        let mut off_req = WalV8RequestedConfig::native_async();
+        off_req.page_packing = WalV8ToggleConfig::Disabled;
+        with_v8_requested_config_for_test(off_req, || -> Result<()> {
+            let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts.clone(),
+                crate::wal::WalIoMode::Parallel,
+            )?;
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo.clone(),
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: Duration::from_secs(60),
+                    max_segment_bytes: 512 * 1024,
+                    max_unarchived_bytes: 4 * 1024 * 1024,
+                    max_source_spool_bytes: 4 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match engine.put(b"seed", b"value") {
+                    Ok(()) => break,
+                    Err(e)
+                        if format!("{e:#}")
+                            .contains("commit admission is stopped at a PITR barrier")
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
             }
-        }
-        engine.close()?;
-        drop(engine);
+            engine.close()?;
+            Ok(())
+        })?;
 
-        // Reopen existing flags == 0 segment with page_packing = true.
+        // Reopen existing flags == 0 segment with page_packing = Enabled.
         let mut req = WalV8RequestedConfig::native_async();
-        req.page_packing = true;
+        req.page_packing = WalV8ToggleConfig::Enabled;
         with_v8_requested_config_for_test(req, || -> Result<()> {
             let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
                 &db,
@@ -49660,7 +50039,7 @@ mod tests {
             ..crate::lsm_storage::LsmStorageOptions::default_for_test()
         };
         let mut req = WalV8RequestedConfig::native_async();
-        req.page_packing = true;
+        req.page_packing = WalV8ToggleConfig::Enabled;
         with_v8_requested_config_for_test(req, || -> Result<()> {
             let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
                 &db,
@@ -49893,7 +50272,7 @@ mod tests {
             ..crate::lsm_storage::LsmStorageOptions::default_for_test()
         };
         let mut req = WalV8RequestedConfig::native_async();
-        req.page_packing = true;
+        req.page_packing = WalV8ToggleConfig::Enabled;
         with_v8_requested_config_for_test(req, || -> Result<()> {
             let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
                 &db,
@@ -50103,7 +50482,12 @@ mod tests {
             let db = dir.path().join(format!("{name}-db"));
             let repo = dir.path().join(format!("{name}-repo"));
             let mut req = WalV8RequestedConfig::native_async();
-            req.page_packing = page_packing;
+            if page_packing {
+                req.page_packing = WalV8ToggleConfig::Enabled;
+            } else {
+                req.deferred_placement = WalV8ToggleConfig::Disabled;
+                req.page_packing = WalV8ToggleConfig::Disabled;
+            }
             with_v8_requested_config_for_test(req, || -> Result<_> {
                 let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
                     &db,
@@ -50208,6 +50592,718 @@ mod tests {
             packed_diag.worker_packed_tickets >= packed_diag.worker_packed_data_frames * 2,
             "expected at least 2 tickets per packed page"
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m7_zero_env_default_emits_packed_data_rotates_and_recovers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            target_sst_size: 64 * 1024 * 1024,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        )?;
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: Duration::from_secs(60),
+                max_segment_bytes: 256 * 1024,
+                max_unarchived_bytes: 4 * 1024 * 1024,
+                max_source_spool_bytes: 4 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        assert_eq!(
+            engine.active_v8_header_flags(),
+            Some(super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA)
+        );
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()?;
+        let is_transient = |err: &anyhow::Error| {
+            let msg = format!("{err:#}");
+            msg.contains("commit admission is stopped at a PITR barrier")
+                || msg.contains("v8 WAL segment rotation required before retrying batch")
+        };
+        let initial_memtable = engine.inner.state.load().memtable.clone();
+
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            let mut tasks = Vec::new();
+            for i in 0..128_usize {
+                let eng = engine.clone();
+                tasks.push(tokio::spawn(async move {
+                    let key = format!("m7-pt-{i:03}").into_bytes();
+                    let val = vec![b'm'; 256];
+                    loop {
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            eng.put_async(&key, &val),
+                        )
+                        .await
+                        .context("m7 zero-env put_async timed out")?
+                        {
+                            Ok(()) => return Ok::<_, anyhow::Error>(()),
+                            Err(e)
+                                if is_transient(&e) && tokio::time::Instant::now() < deadline =>
+                            {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }));
+            }
+            for task in tasks {
+                task.await??;
+            }
+            // Force a rotation and verify successor retains PACKED_DATA.
+            let rot_val = vec![b'r'; 20 * 1024];
+            for j in 0..24_usize {
+                let key = format!("m7-rot-{j:03}").into_bytes();
+                loop {
+                    match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        engine.put_async(&key, &rot_val),
+                    )
+                    .await
+                    .context("m7 zero-env rotation put_async timed out")?
+                    {
+                        Ok(()) => break,
+                        Err(e) if is_transient(&e) && tokio::time::Instant::now() < deadline => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+        assert!(
+            !Arc::ptr_eq(&engine.inner.state.load().memtable, &initial_memtable),
+            "expected rotation under M7 zero-env default"
+        );
+        assert_eq!(
+            engine.active_v8_header_flags(),
+            Some(super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA)
+        );
+        rt.block_on(engine.close_async())?;
+        drop(engine);
+
+        let mut packed_frames = 0_usize;
+        for entry in std::fs::read_dir(&db)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("wal") {
+                continue;
+            }
+            let bytes = std::fs::read(&path)?;
+            if bytes.len() < WAL_V8_HEADER_LEN {
+                continue;
+            }
+            let Ok(header) = super::super::codec::WalV8Header::decode(&bytes[..WAL_V8_HEADER_LEN])
+            else {
+                continue;
+            };
+            assert_eq!(
+                header.flags,
+                super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA
+            );
+            let phys = header.physical_digest()?;
+            let p0 = header.initial_prefix_digest()?;
+            let mut offset = WAL_V8_HEADER_LEN;
+            while offset + WAL_V8_FRAME_LEN <= bytes.len() {
+                let frame = &bytes[offset..offset + WAL_V8_FRAME_LEN];
+                if frame.iter().all(|&b| b == 0) {
+                    break;
+                }
+                let decoded =
+                    super::super::codec::decode_frame_structural(frame, offset as u64, &phys, &p0)?;
+                if decoded.kind == super::super::codec::WalV8FrameKind::PackedData {
+                    packed_frames += 1;
+                }
+                offset += WAL_V8_FRAME_LEN;
+            }
+        }
+        assert!(packed_frames > 0, "expected PackedData frames on disk");
+
+        let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+            &db,
+            opts,
+            crate::wal::WalIoMode::Parallel,
+        )?;
+        for i in 0..128_usize {
+            let key = format!("m7-pt-{i:03}").into_bytes();
+            assert_eq!(
+                reopened.get(&key)?.as_deref(),
+                Some(vec![b'm'; 256].as_slice())
+            );
+        }
+        for j in 0..24_usize {
+            let key = format!("m7-rot-{j:03}").into_bytes();
+            assert_eq!(
+                reopened.get(&key)?.as_deref(),
+                Some(vec![b'r'; 20 * 1024].as_slice())
+            );
+        }
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m7_unflagged_segment_reopened_under_default_upgrades_on_rotation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            target_sst_size: 64 * 1024 * 1024,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let pitr_cfg = crate::pitr::api::PersistedPitrConfig {
+            archive_interval: Duration::from_secs(60),
+            max_segment_bytes: 256 * 1024,
+            max_unarchived_bytes: 4 * 1024 * 1024,
+            max_source_spool_bytes: 4 * 1024 * 1024,
+        };
+        // Step 1: Create initial segment with flags == 0.
+        let mut off_req = WalV8RequestedConfig::native_async();
+        off_req.page_packing = WalV8ToggleConfig::Disabled;
+        with_v8_requested_config_for_test(off_req, || -> Result<()> {
+            let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts.clone(),
+                crate::wal::WalIoMode::Parallel,
+            )?;
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo.clone(),
+                config: pitr_cfg.clone(),
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            assert_eq!(engine.active_v8_header_flags(), Some(0));
+            engine.put(b"seg1-seed", b"v0")?;
+            engine.close()?;
+            Ok(())
+        })?;
+
+        // Step 2: Reopen under M7 zero-env default; active flags stay 0 until rotation.
+        let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        )?;
+        engine.resume_pitr(repo.clone())?;
+        assert_eq!(engine.active_v8_header_flags(), Some(0));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()?;
+        let is_transient = |err: &anyhow::Error| {
+            let msg = format!("{err:#}");
+            msg.contains("commit admission is stopped at a PITR barrier")
+                || msg.contains("v8 WAL segment rotation required before retrying batch")
+        };
+        let initial_memtable = engine.inner.state.load().memtable.clone();
+
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            let rot_val = vec![b'u'; 20 * 1024];
+            for j in 0..24_usize {
+                let key = format!("upg-rot-{j:03}").into_bytes();
+                loop {
+                    match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        engine.put_async(&key, &rot_val),
+                    )
+                    .await
+                    .context("m7 upgrade rotation put_async timed out")?
+                    {
+                        Ok(()) => break,
+                        Err(e) if is_transient(&e) && tokio::time::Instant::now() < deadline => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            assert!(
+                !Arc::ptr_eq(&engine.inner.state.load().memtable, &initial_memtable),
+                "expected rotation to upgrade successor segment to PACKED_DATA"
+            );
+            assert_eq!(
+                engine.active_v8_header_flags(),
+                Some(super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA)
+            );
+            let mut tasks = Vec::new();
+            for i in 0..128_usize {
+                let eng = engine.clone();
+                tasks.push(tokio::spawn(async move {
+                    let key = format!("upg-pt-{i:03}").into_bytes();
+                    loop {
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            eng.put_async(&key, &[b'p'; 256]),
+                        )
+                        .await
+                        .context("m7 upgrade burst put_async timed out")?
+                        {
+                            Ok(()) => return Ok::<_, anyhow::Error>(()),
+                            Err(e)
+                                if is_transient(&e) && tokio::time::Instant::now() < deadline =>
+                            {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }));
+            }
+            for task in tasks {
+                task.await??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+        rt.block_on(engine.close_async())?;
+        drop(engine);
+
+        let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+            &db,
+            opts,
+            crate::wal::WalIoMode::Parallel,
+        )?;
+        assert_eq!(
+            reopened.get(b"seg1-seed")?.as_deref(),
+            Some(b"v0".as_slice())
+        );
+        for j in 0..24_usize {
+            let key = format!("upg-rot-{j:03}").into_bytes();
+            assert_eq!(
+                reopened.get(&key)?.as_deref(),
+                Some(vec![b'u'; 20 * 1024].as_slice())
+            );
+        }
+        for i in 0..128_usize {
+            let key = format!("upg-pt-{i:03}").into_bytes();
+            assert_eq!(
+                reopened.get(&key)?.as_deref(),
+                Some(vec![b'p'; 256].as_slice())
+            );
+        }
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m7_packed_segment_reopened_with_packing_disabled_stops_new_packed_and_rotates_unflagged()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            target_sst_size: 64 * 1024 * 1024,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let pitr_cfg = crate::pitr::api::PersistedPitrConfig {
+            archive_interval: Duration::from_secs(60),
+            max_segment_bytes: 256 * 1024,
+            max_unarchived_bytes: 4 * 1024 * 1024,
+            max_source_spool_bytes: 4 * 1024 * 1024,
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()?;
+        let is_transient = |err: &anyhow::Error| {
+            let msg = format!("{err:#}");
+            msg.contains("commit admission is stopped at a PITR barrier")
+                || msg.contains("v8 WAL segment rotation required before retrying batch")
+        };
+
+        // Step 1: Write packed frames under default M7 config.
+        let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        )?;
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo.clone(),
+            config: pitr_cfg.clone(),
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        assert_eq!(
+            engine.active_v8_header_flags(),
+            Some(super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA)
+        );
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            let mut tasks = Vec::new();
+            for i in 0..128_usize {
+                let eng = engine.clone();
+                tasks.push(tokio::spawn(async move {
+                    let key = format!("rb-pre-{i:03}").into_bytes();
+                    loop {
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            eng.put_async(&key, &[b'a'; 256]),
+                        )
+                        .await
+                        .context("m7 rollback pre put_async timed out")?
+                        {
+                            Ok(()) => return Ok::<_, anyhow::Error>(()),
+                            Err(e)
+                                if is_transient(&e) && tokio::time::Instant::now() < deadline =>
+                            {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }));
+            }
+            for task in tasks {
+                task.await??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+        rt.block_on(engine.close_async())?;
+        drop(engine);
+
+        let count_packed = |dir_path: &Path| -> Result<(usize, usize)> {
+            let mut packed_frames = 0_usize;
+            let mut unflagged_segments = 0_usize;
+            for entry in std::fs::read_dir(dir_path)? {
+                let path = entry?.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("wal") {
+                    continue;
+                }
+                let bytes = std::fs::read(&path)?;
+                if bytes.len() < WAL_V8_HEADER_LEN {
+                    continue;
+                }
+                let Ok(header) =
+                    super::super::codec::WalV8Header::decode(&bytes[..WAL_V8_HEADER_LEN])
+                else {
+                    continue;
+                };
+                if header.flags == 0 {
+                    unflagged_segments += 1;
+                }
+                let phys = header.physical_digest()?;
+                let p0 = header.initial_prefix_digest()?;
+                let mut offset = WAL_V8_HEADER_LEN;
+                while offset + WAL_V8_FRAME_LEN <= bytes.len() {
+                    let frame = &bytes[offset..offset + WAL_V8_FRAME_LEN];
+                    if frame.iter().all(|&b| b == 0) {
+                        break;
+                    }
+                    let decoded = super::super::codec::decode_frame_structural(
+                        frame,
+                        offset as u64,
+                        &phys,
+                        &p0,
+                    )?;
+                    if decoded.kind == super::super::codec::WalV8FrameKind::PackedData {
+                        packed_frames += 1;
+                    }
+                    offset += WAL_V8_FRAME_LEN;
+                }
+            }
+            Ok((packed_frames, unflagged_segments))
+        };
+        let (packed_before, unflagged_before) = count_packed(&db)?;
+        assert!(packed_before > 0);
+        assert_eq!(unflagged_before, 0);
+
+        // Step 2: Reopen with page_packing disabled. Prior segment keeps flags == 1 for
+        // recoverability, stops emitting new PackedData frames, and rotates to flags == 0.
+        let mut off_req = WalV8RequestedConfig::native_async();
+        off_req.page_packing = WalV8ToggleConfig::Disabled;
+        with_v8_requested_config_for_test(off_req, || -> Result<()> {
+            let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts.clone(),
+                crate::wal::WalIoMode::Parallel,
+            )?;
+            engine.resume_pitr(repo.clone())?;
+            assert_eq!(
+                engine.active_v8_header_flags(),
+                Some(super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA)
+            );
+            let initial_memtable = engine.inner.state.load().memtable.clone();
+            rt.block_on(async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                let mut tasks = Vec::new();
+                for i in 0..64_usize {
+                    let eng = engine.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let key = format!("rb-post-{i:03}").into_bytes();
+                        loop {
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                eng.put_async(&key, &[b'b'; 256]),
+                            )
+                            .await
+                            .context("m7 rollback post put_async timed out")?
+                            {
+                                Ok(()) => return Ok::<_, anyhow::Error>(()),
+                                Err(e)
+                                    if is_transient(&e)
+                                        && tokio::time::Instant::now() < deadline =>
+                                {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }));
+                }
+                for task in tasks {
+                    task.await??;
+                }
+                let rot_val = vec![b'z'; 20 * 1024];
+                for j in 0..24_usize {
+                    let key = format!("rb-rot-{j:03}").into_bytes();
+                    loop {
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            engine.put_async(&key, &rot_val),
+                        )
+                        .await
+                        .context("m7 rollback rotation put_async timed out")?
+                        {
+                            Ok(()) => break,
+                            Err(e)
+                                if is_transient(&e) && tokio::time::Instant::now() < deadline =>
+                            {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            })?;
+            assert!(
+                !Arc::ptr_eq(&engine.inner.state.load().memtable, &initial_memtable),
+                "expected rotation to install an unflagged successor"
+            );
+            assert_eq!(engine.active_v8_header_flags(), Some(0));
+            rt.block_on(engine.close_async())?;
+            Ok(())
+        })?;
+
+        let (packed_after, unflagged_after) = count_packed(&db)?;
+        assert_eq!(
+            packed_after, packed_before,
+            "disabling page_packing must not emit additional PackedData frames"
+        );
+        assert!(
+            unflagged_after > 0,
+            "expected rotated successor segment to have flags == 0"
+        );
+
+        let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+            &db,
+            opts,
+            crate::wal::WalIoMode::Parallel,
+        )?;
+        for i in 0..128_usize {
+            let key = format!("rb-pre-{i:03}").into_bytes();
+            assert_eq!(
+                reopened.get(&key)?.as_deref(),
+                Some(vec![b'a'; 256].as_slice())
+            );
+        }
+        for i in 0..64_usize {
+            let key = format!("rb-post-{i:03}").into_bytes();
+            assert_eq!(
+                reopened.get(&key)?.as_deref(),
+                Some(vec![b'b'; 256].as_slice())
+            );
+        }
+        for j in 0..24_usize {
+            let key = format!("rb-rot-{j:03}").into_bytes();
+            assert_eq!(
+                reopened.get(&key)?.as_deref(),
+                Some(vec![b'z'; 20 * 1024].as_slice())
+            );
+        }
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m7_buffered_fallback_zero_env_keeps_flags_zero_and_skips_packing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            target_sst_size: 64 * 1024 * 1024,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        std::fs::create_dir_all(&db)?;
+        with_v8_o_direct_probe_override_for_dir_test(&db, false, || -> Result<()> {
+            let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                &db,
+                opts.clone(),
+                crate::wal::WalIoMode::Parallel,
+            )?;
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: Duration::from_secs(60),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 4 * 1024 * 1024,
+                    max_source_spool_bytes: 4 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            assert_eq!(engine.active_v8_header_flags(), Some(0));
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()?;
+            let is_transient = |err: &anyhow::Error| {
+                let msg = format!("{err:#}");
+                msg.contains("commit admission is stopped at a PITR barrier")
+                    || msg.contains("v8 WAL segment rotation required before retrying batch")
+            };
+            let initial_memtable = engine.inner.state.load().memtable.clone();
+
+            rt.block_on(async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                let mut tasks = Vec::new();
+                for i in 0..32_usize {
+                    let eng = engine.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let key = format!("bf-pt-{i:03}").into_bytes();
+                        loop {
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                eng.put_async(&key, &[b'f'; 256]),
+                            )
+                            .await
+                            .context("m7 buffered fallback burst put_async timed out")?
+                            {
+                                Ok(()) => return Ok::<_, anyhow::Error>(()),
+                                Err(e)
+                                    if is_transient(&e)
+                                        && tokio::time::Instant::now() < deadline =>
+                                {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }));
+                }
+                for task in tasks {
+                    task.await??;
+                }
+                let rot_val = vec![b'w'; 20 * 1024];
+                for j in 0..24_usize {
+                    let key = format!("bf-rot-{j:03}").into_bytes();
+                    loop {
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            engine.put_async(&key, &rot_val),
+                        )
+                        .await
+                        .context("m7 buffered fallback rotation put_async timed out")?
+                        {
+                            Ok(()) => break,
+                            Err(e)
+                                if is_transient(&e) && tokio::time::Instant::now() < deadline =>
+                            {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            })?;
+            assert!(
+                !Arc::ptr_eq(&engine.inner.state.load().memtable, &initial_memtable),
+                "expected rotation under buffered fallback"
+            );
+            assert_eq!(engine.active_v8_header_flags(), Some(0));
+            rt.block_on(engine.close_async())?;
+            Ok(())
+        })?;
+
+        for entry in std::fs::read_dir(&db)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("wal") {
+                continue;
+            }
+            let bytes = std::fs::read(&path)?;
+            if bytes.len() < WAL_V8_HEADER_LEN {
+                continue;
+            }
+            let Ok(header) = super::super::codec::WalV8Header::decode(&bytes[..WAL_V8_HEADER_LEN])
+            else {
+                continue;
+            };
+            assert_eq!(header.flags, 0);
+            let phys = header.physical_digest()?;
+            let p0 = header.initial_prefix_digest()?;
+            let mut offset = WAL_V8_HEADER_LEN;
+            while offset + WAL_V8_FRAME_LEN <= bytes.len() {
+                let frame = &bytes[offset..offset + WAL_V8_FRAME_LEN];
+                if frame.iter().all(|&b| b == 0) {
+                    break;
+                }
+                let decoded =
+                    super::super::codec::decode_frame_structural(frame, offset as u64, &phys, &p0)?;
+                assert_ne!(
+                    decoded.kind,
+                    super::super::codec::WalV8FrameKind::PackedData
+                );
+                offset += WAL_V8_FRAME_LEN;
+            }
+        }
+
+        let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+            &db,
+            opts,
+            crate::wal::WalIoMode::Parallel,
+        )?;
+        for i in 0..32_usize {
+            let key = format!("bf-pt-{i:03}").into_bytes();
+            assert_eq!(
+                reopened.get(&key)?.as_deref(),
+                Some(vec![b'f'; 256].as_slice())
+            );
+        }
+        for j in 0..24_usize {
+            let key = format!("bf-rot-{j:03}").into_bytes();
+            assert_eq!(
+                reopened.get(&key)?.as_deref(),
+                Some(vec![b'w'; 20 * 1024].as_slice())
+            );
+        }
+        reopened.close()?;
         Ok(())
     }
 }

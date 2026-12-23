@@ -5398,6 +5398,12 @@ impl MemTable {
                 &write_file,
                 &installed,
                 |path| {
+                    #[cfg(test)]
+                    if crate::wal::v8::leader::test_o_direct_probe_override_for_path(path)
+                        == Some(false)
+                    {
+                        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                    }
                     OpenOptions::new()
                         .read(true)
                         .write(true)

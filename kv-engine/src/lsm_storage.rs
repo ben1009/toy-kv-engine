@@ -4387,9 +4387,13 @@ impl KvEngine {
             crate::wal::v8::leader::v8_new_segment_header_flags_for_requested(
                 self.inner.wal_io_mode,
                 req,
+                &self.inner.path,
             )
         } else {
-            crate::wal::v8::leader::v8_new_segment_header_flags(self.inner.wal_io_mode)?
+            crate::wal::v8::leader::v8_new_segment_header_flags(
+                self.inner.wal_io_mode,
+                &self.inner.path,
+            )?
         };
         let successor_header = WalV8Header {
             timeline_id: TimelineId(immutable_boundary.active.timeline_id),
@@ -7449,9 +7453,13 @@ impl KvEngine {
             crate::wal::v8::leader::v8_new_segment_header_flags_for_requested(
                 self.inner.wal_io_mode,
                 req,
+                &self.inner.path,
             )
         } else {
-            crate::wal::v8::leader::v8_new_segment_header_flags(self.inner.wal_io_mode)?
+            crate::wal::v8::leader::v8_new_segment_header_flags(
+                self.inner.wal_io_mode,
+                &self.inner.path,
+            )?
         };
         let successor_header = WalV8Header {
             timeline_id: TimelineId(immutable_boundary.active.timeline_id),
@@ -13417,8 +13425,9 @@ impl LsmStorageInner {
                 max_segment_bytes
             }
         };
-        let new_v8_header_flags =
-            crate::wal::v8::leader::v8_new_segment_header_flags(crate::wal::WalIoMode::Parallel)?;
+        let new_v8_header_flags = crate::wal::v8::leader::v8_max_possible_segment_header_flags(
+            crate::wal::WalIoMode::Parallel,
+        )?;
         let active_v8_header_flags = state
             .active_boundary
             .filter(|boundary| boundary.wal_format == crate::pitr::manifest::PitrWalFormat::V8)
@@ -26999,45 +27008,112 @@ mod tests {
         let plain_state = make_state(0);
         let packed_state = make_state(WAL_V8_HEADER_FLAG_PACKED_DATA);
         let source_len = 8 * 1024_u64;
-        let (_, plain_workspace, plain_seal_index_bytes) =
-            LsmStorageInner::reserve_v7_active_recovery_workspace_with_buffer_memory(
-                &plain_state,
-                database,
-                1,
-                source_len,
-                source_len,
-                0,
-            )?;
-        let (_, packed_workspace, packed_seal_index_bytes) =
-            LsmStorageInner::reserve_v7_active_recovery_workspace_with_buffer_memory(
-                &packed_state,
-                database,
-                1,
-                source_len,
-                source_len,
-                0,
-            )?;
-
         let expected_plain_entries =
             u64::try_from(V8Seal::max_entry_count_for_flags(max_segment_bytes, 0)?)?;
         let expected_packed_entries = u64::try_from(V8Seal::max_entry_count_for_flags(
             max_segment_bytes,
             WAL_V8_HEADER_FLAG_PACKED_DATA,
         )?)?;
-        assert_eq!(
-            plain_seal_index_bytes,
-            expected_plain_entries * std::mem::size_of::<u64>() as u64
-        );
-        assert_eq!(
-            packed_seal_index_bytes,
-            expected_packed_entries * std::mem::size_of::<u64>() as u64
-        );
-        assert!(packed_seal_index_bytes > plain_seal_index_bytes);
+
+        // When page packing is disabled for new segments, persisted active boundary
+        // flags alone drive the seal-index reservation.
+        let mut packing_disabled = crate::wal::v8::leader::WalV8RequestedConfig::native_async();
+        packing_disabled.page_packing = crate::wal::v8::leader::WalV8ToggleConfig::Disabled;
+        crate::wal::v8::leader::with_v8_requested_config_for_test(
+            packing_disabled,
+            || -> anyhow::Result<()> {
+                let (_, plain_workspace, plain_seal_index_bytes) =
+                    LsmStorageInner::reserve_v7_active_recovery_workspace_with_buffer_memory(
+                        &plain_state,
+                        database,
+                        1,
+                        source_len,
+                        source_len,
+                        0,
+                    )?;
+                let (_, packed_workspace, packed_seal_index_bytes) =
+                    LsmStorageInner::reserve_v7_active_recovery_workspace_with_buffer_memory(
+                        &packed_state,
+                        database,
+                        1,
+                        source_len,
+                        source_len,
+                        0,
+                    )?;
+                assert_eq!(
+                    plain_seal_index_bytes,
+                    expected_plain_entries * std::mem::size_of::<u64>() as u64
+                );
+                assert_eq!(
+                    packed_seal_index_bytes,
+                    expected_packed_entries * std::mem::size_of::<u64>() as u64
+                );
+                assert!(packed_seal_index_bytes > plain_seal_index_bytes);
+                drop(plain_workspace);
+                drop(packed_workspace);
+                Ok(())
+            },
+        )?;
+
+        // Under M7 default config, a flags == 0 active boundary conservatively
+        // reserves packed seal-index headroom for successor rotation regardless
+        // of runtime O_DIRECT probe outcomes.
+        crate::wal::v8::leader::with_v8_o_direct_probe_override_for_test(
+            true,
+            || -> anyhow::Result<()> {
+                crate::wal::v8::leader::with_v8_requested_config_for_test(
+                    crate::wal::v8::leader::WalV8RequestedConfig::native_async(),
+                    || -> anyhow::Result<()> {
+                        let (_, default_plain_workspace, default_plain_seal_index_bytes) =
+                            LsmStorageInner::reserve_v7_active_recovery_workspace_with_buffer_memory(
+                                &plain_state,
+                                database,
+                                1,
+                                source_len,
+                                source_len,
+                                0,
+                            )?;
+                        assert_eq!(
+                            default_plain_seal_index_bytes,
+                            expected_packed_entries * std::mem::size_of::<u64>() as u64
+                        );
+                        drop(default_plain_workspace);
+                        Ok(())
+                    },
+                )
+            },
+        )?;
+        // Under M7 default config, a flags == 0 active boundary conservatively
+        // reserves packed seal-index headroom regardless of O_DIRECT probe results
+        // so a transient probe failure cannot under-provision a later rotation.
+        crate::wal::v8::leader::with_v8_o_direct_probe_override_for_test(
+            false,
+            || -> anyhow::Result<()> {
+                crate::wal::v8::leader::with_v8_requested_config_for_test(
+                    crate::wal::v8::leader::WalV8RequestedConfig::native_async(),
+                    || -> anyhow::Result<()> {
+                        let (_, buffered_plain_workspace, buffered_plain_seal_index_bytes) =
+                            LsmStorageInner::reserve_v7_active_recovery_workspace_with_buffer_memory(
+                                &plain_state,
+                                database,
+                                1,
+                                source_len,
+                                source_len,
+                                0,
+                            )?;
+                        assert_eq!(
+                            buffered_plain_seal_index_bytes,
+                            expected_packed_entries * std::mem::size_of::<u64>() as u64
+                        );
+                        drop(buffered_plain_workspace);
+                        Ok(())
+                    },
+                )
+            },
+        )?;
         // For a 16 KiB packed segment (1 DATA frame), seal index must hold >= 2 tickets.
         assert!(expected_packed_entries >= 2);
         assert_eq!(expected_plain_entries, 1);
-        drop(plain_workspace);
-        drop(packed_workspace);
 
         Ok(())
     }
