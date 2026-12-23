@@ -1655,6 +1655,8 @@ struct MeasurementResult {
     wal_rotation_retry_wait_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rotation_flush_stall: Option<RotationFlushStallRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wal_pipeline_includes_drain: Option<bool>,
 }
 
 #[derive(Clone, Serialize)]
@@ -1689,12 +1691,12 @@ struct RotationEventRecord {
     segment_id: u64,
     successor_segment_id: u64,
     started_offset_ms: f64,
-    admission_stopped_ms: f64,
-    seal_wait_state_lock_ms: f64,
-    seal_prepare_ms: f64,
-    install_successor_ms: f64,
-    seal_total_ms: f64,
-    archive_ms: f64,
+    admission_stopped_clipped_ms: f64,
+    seal_wait_state_lock_full_ms: f64,
+    seal_prepare_full_ms: f64,
+    install_successor_full_ms: f64,
+    seal_total_full_ms: f64,
+    archive_clipped_ms: f64,
 }
 
 #[cfg(feature = "bench")]
@@ -1704,12 +1706,12 @@ impl From<kv_engine_wrapper::RotationEventSnapshot> for RotationEventRecord {
             segment_id: e.segment_id,
             successor_segment_id: e.successor_segment_id,
             started_offset_ms: e.started_offset_ns as f64 / 1e6,
-            admission_stopped_ms: e.admission_stopped_ns as f64 / 1e6,
-            seal_wait_state_lock_ms: e.seal_wait_state_lock_ns as f64 / 1e6,
-            seal_prepare_ms: e.seal_prepare_ns as f64 / 1e6,
-            install_successor_ms: e.install_successor_ns as f64 / 1e6,
-            seal_total_ms: e.seal_total_ns as f64 / 1e6,
-            archive_ms: e.archive_ns as f64 / 1e6,
+            admission_stopped_clipped_ms: e.admission_stopped_ns as f64 / 1e6,
+            seal_wait_state_lock_full_ms: e.seal_wait_state_lock_ns as f64 / 1e6,
+            seal_prepare_full_ms: e.seal_prepare_ns as f64 / 1e6,
+            install_successor_full_ms: e.install_successor_ns as f64 / 1e6,
+            seal_total_full_ms: e.seal_total_ns as f64 / 1e6,
+            archive_clipped_ms: e.archive_ns as f64 / 1e6,
         }
     }
 }
@@ -7673,6 +7675,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         window_counters,
         rotation_flush_stall,
         wal_pipeline,
+        wal_pipeline_includes_drain,
         wal_v8_digest,
     ) = if cfg.timed_steady {
         use std::sync::atomic::AtomicU8;
@@ -7785,10 +7788,11 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             if !warmup.is_zero() {
                 tokio::time::sleep(warmup).await;
             }
+            let measure_start = Instant::now();
             #[cfg(feature = "bench")]
             let wal_io_start = {
                 engine.reset_write_profile_measurements();
-                engine.reset_rotation_flush_stall_profile();
+                engine.reset_rotation_flush_stall_profile_at(measure_start);
                 engine
                     .benchmark_wal_io_diagnostics()
                     .map(WalIoDiagnosticsRecord::from)
@@ -7797,7 +7801,6 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             // counters are never double-subtracted.
             baseline = collect_counters(&engine)?;
             cpu_start = process_cpu_times();
-            let measure_start = Instant::now();
             phase.store(1, Ordering::Release);
             if !measure.is_zero() {
                 tokio::time::sleep(measure).await;
@@ -7805,10 +7808,12 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             // Freeze window end with O(1) non-blocking calls ONLY so blocking
             // diagnostics (e.g. benchmark_wal_file_usage) never pollute drain time
             // or delay the 30s drain timeout.
-            let window_elapsed = measure_start.elapsed();
+            let measure_end = Instant::now();
+            let window_elapsed = measure_end.duration_since(measure_start);
             let cpu_window_end = process_cpu_times();
+            let counters_end = collect_counters(&engine)?;
             #[cfg(feature = "bench")]
-            engine.freeze_rotation_flush_stall_window();
+            engine.freeze_rotation_flush_stall_window_at(measure_end);
             let stop_start = Instant::now();
             phase.store(2, Ordering::Release);
 
@@ -7830,7 +7835,6 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             .context("timed_steady post-deadline drain timed out")??;
             let drain_elapsed = stop_start.elapsed();
 
-            let counters_end = collect_counters(&engine)?;
             #[cfg(feature = "bench")]
             let rfs_snap = Some(RotationFlushStallRecord::from(
                 engine.rotation_flush_stall_snapshot(),
@@ -7900,6 +7904,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             counters_end,
             rfs_snap,
             wp_snap,
+            Some(true),
             digest_snap,
         )
     } else {
@@ -8011,6 +8016,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             window_counters,
             rfs_snap,
             wp_snap,
+            None,
             digest_snap,
         )
     };
@@ -8075,6 +8081,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             wal_rotation_retry_count,
             wal_rotation_retry_wait_ms,
             rotation_flush_stall,
+            wal_pipeline_includes_drain,
             ..MeasurementResult::default()
         },
         counters,

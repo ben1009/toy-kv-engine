@@ -10358,8 +10358,18 @@ impl KvEngine {
     }
 
     #[cfg(feature = "bench")]
+    pub fn reset_rotation_flush_stall_profile_at(&self, window_start: std::time::Instant) {
+        self.inner.rotation_flush_stall.reset_at(window_start);
+    }
+
+    #[cfg(feature = "bench")]
     pub fn freeze_rotation_flush_stall_window(&self) {
         self.inner.rotation_flush_stall.freeze_window();
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn freeze_rotation_flush_stall_window_at(&self, window_end: std::time::Instant) {
+        self.inner.rotation_flush_stall.freeze_window_at(window_end);
     }
 
     #[cfg(feature = "bench")]
@@ -49894,10 +49904,10 @@ mod tests {
         assert!(ev.seal_total_ns > 0);
         assert!(ev.archive_ns > 0);
 
+        engine.close()?;
         engine.reset_rotation_flush_stall_profile();
         let cleared = engine.rotation_flush_stall_snapshot();
         assert_eq!(cleared, crate::RotationFlushStallSnapshot::default());
-        engine.close()?;
         Ok(())
     }
 }

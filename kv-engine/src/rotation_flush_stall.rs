@@ -264,25 +264,33 @@ impl RotationFlushStallProfile {
         }
     }
 
-    /// Reset accumulated stats and open a fresh measurement window starting now.
+    /// Reset accumulated stats and open a fresh measurement window starting at `window_start`.
     /// Preserves `active_spans` (including any in-progress admission stop) so
     /// spans straddling warmup -> measure are clipped instead of dropped.
-    pub fn reset(&self) {
-        let now = Instant::now();
+    pub fn reset_at(&self, window_start: Instant) {
         let mut state = self.state.lock();
         state.stats = [StallPhaseSnapshot::default(); NUM_STALL_PHASES];
         state.rotation_events.clear();
-        state.window_start = Some(now);
+        state.window_start = Some(window_start);
         state.window_end = None;
+    }
+
+    /// Reset accumulated stats and open a fresh measurement window starting now.
+    pub fn reset(&self) {
+        self.reset_at(Instant::now());
+    }
+
+    /// Freeze the upper bound of the measurement window at `window_end` (O(1), non-blocking).
+    pub fn freeze_window_at(&self, window_end: Instant) {
+        let mut state = self.state.lock();
+        if state.window_end.is_none() {
+            state.window_end = Some(window_end);
+        }
     }
 
     /// Freeze the upper bound of the measurement window at `now` (O(1), non-blocking).
     pub fn freeze_window(&self) {
-        let now = Instant::now();
-        let mut state = self.state.lock();
-        if state.window_end.is_none() {
-            state.window_end = Some(now);
-        }
+        self.freeze_window_at(Instant::now());
     }
 
     /// Snapshot every phase counter, folding ALL still-active spans clipped to
