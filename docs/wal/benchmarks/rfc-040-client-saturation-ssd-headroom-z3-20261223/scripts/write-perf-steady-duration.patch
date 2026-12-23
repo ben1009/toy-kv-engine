@@ -1,0 +1,340 @@
+diff --git a/kv-engine/src/bin/write-perf.rs b/kv-engine/src/bin/write-perf.rs
+index 970eb62a58b8dc787105b141fa4e2e34929338ca..88edab0399a33b725ae1f54fd3907edecbd9602a 100644
+--- a/kv-engine/src/bin/write-perf.rs
++++ b/kv-engine/src/bin/write-perf.rs
+@@ -852,6 +852,7 @@ struct HarnessConfig {
+     clients: usize,
+     warmup_secs: u64,
+     measurement_secs: u64,
++    measurement_secs_explicit: bool,
+     operation_mix: Option<String>,
+     operation_mix_period: usize,
+     scan_limit: usize,
+@@ -984,6 +985,7 @@ impl HarnessConfig {
+             clients: args.clients.unwrap_or(clients),
+             warmup_secs: args.warmup_secs.unwrap_or(warmup_secs),
+             measurement_secs: args.measurement_secs.unwrap_or(measurement_secs),
++            measurement_secs_explicit: args.measurement_secs.is_some(),
+             operation_mix: args.operation_mix,
+             operation_mix_period: args.operation_mix_period.unwrap_or(1000),
+             scan_limit: args.scan_limit.unwrap_or(10),
+@@ -5064,7 +5066,11 @@ fn validate_selected_workloads(cfg: &HarnessConfig, workloads: &[&WorkloadSpec])
+         } else {
+             1
+         };
+-        pitr_workload_limits(cfg, batch_size)?;
++        let timed_async_point =
++            workloads[0].name == "wal_async_point" && cfg.measurement_secs_explicit;
++        if !timed_async_point {
++            pitr_workload_limits(cfg, batch_size)?;
++        }
+     }
+ 
+     if cfg.clone_golden {
+@@ -6940,7 +6946,16 @@ fn enable_pitr_for_workload(
+         "--expected-v8-data-backend requires PITR v8"
+     );
+     let engine = KvEngine::open_with_wal_io_mode(path, options.clone(), cfg.wal_io_mode.into())?;
+-    let (segment, budget) = pitr_workload_limits(cfg, batch_size)?;
++    let (segment, unarchived_budget, spool_budget) = if cfg.measurement_secs_explicit {
++        (
++            512 * 1024 * 1024_u64,
++            16 * 1024 * 1024 * 1024_u64,
++            32 * 1024 * 1024 * 1024_u64,
++        )
++    } else {
++        let (segment, budget) = pitr_workload_limits(cfg, batch_size)?;
++        (segment, budget, budget)
++    };
+     let repository = path.with_extension("pitr-repository");
+     let _ = std::fs::remove_dir_all(&repository);
+     ensure!(
+@@ -6962,8 +6977,8 @@ fn enable_pitr_for_workload(
+                 config: PersistedPitrConfig {
+                     archive_interval: Duration::from_secs(3600),
+                     max_segment_bytes: segment,
+-                    max_unarchived_bytes: budget,
+-                    max_source_spool_bytes: budget,
++                    max_unarchived_bytes: unarchived_budget,
++                    max_source_spool_bytes: spool_budget,
+                 },
+                 runtime: PitrRuntimeOptions::default(),
+             })?,
+@@ -7479,11 +7494,6 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             progress_ring_enabled,
+         ))?;
+     }
+-    #[cfg(feature = "bench")]
+-    let wal_io_start = engine
+-        .benchmark_wal_io_diagnostics()
+-        .map(WalIoDiagnosticsRecord::from);
+-
+     let value = vec![b'x'; cfg.value_size];
+     let num_keys = cfg.num;
+     let concurrency = cfg.threads;
+@@ -7492,57 +7502,183 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+         .enable_all()
+         .build()?;
+ 
+-    let baseline = collect_counters(&engine)?;
+-    let cpu_start = process_cpu_times();
+-    let per_task = num_keys / concurrency;
+-    let remainder = num_keys % concurrency;
+-    let start = Instant::now();
+-    let latency_samples = runtime.block_on(async {
+-        let mut tasks = tokio::task::JoinSet::new();
+-        for t in 0..concurrency {
+-            let eng = Arc::clone(&engine);
+-            let val = value.clone();
+-            let count = per_task + usize::from(t < remainder);
+-            let base = t * per_task + t.min(remainder);
+-            let sample_every = cfg.latency_sample_every;
+-            let retry_pitr_barrier = cfg.pitr;
+-            tasks.spawn(async move {
+-                let mut samples = Vec::new();
+-                for i in 0..count {
+-                    let key_id = base + i;
+-                    let key = format!("k_{key_id:010}");
+-                    let op_start = sample_every
+-                        .filter(|every| key_id.is_multiple_of(*every))
+-                        .map(|_| Instant::now());
++    #[cfg(feature = "bench")]
++    let wal_io_start_slot: Arc<Mutex<Option<WalIoDiagnosticsRecord>>> =
++        Arc::new(Mutex::new(None));
++    let (
++        total_ops,
++        elapsed,
++        latency_samples,
++        baseline,
++        cpu_start,
++        cpu_end,
++        warmup_secs_out,
++        measurement_secs_out,
++    ) = if cfg.measurement_secs_explicit {
++        let measure_secs = cfg.measurement_secs;
++        let warmup_secs = cfg.warmup_secs;
++        let phase = Arc::new(std::sync::atomic::AtomicU8::new(0));
++        let measured_ops = Arc::new(AtomicU64::new(0));
++        let sample_every = cfg.latency_sample_every;
++        let retry_pitr_barrier = cfg.pitr;
++        runtime.block_on(async {
++            let mut tasks = tokio::task::JoinSet::new();
++            for t in 0..concurrency {
++                let eng = Arc::clone(&engine);
++                let val = value.clone();
++                let phase = Arc::clone(&phase);
++                let measured_ops = Arc::clone(&measured_ops);
++                tasks.spawn(async move {
++                    let mut samples = Vec::new();
++                    let mut local_seq: u64 = 0;
++                    let mut local_measured: u64 = 0;
+                     loop {
+-                        match eng.put_async(key.as_bytes(), &val).await {
+-                            Ok(()) => break,
+-                            Err(error)
+-                                if retry_pitr_barrier
+-                                    && is_pitr_admission_barrier_error(&error) =>
+-                            {
+-                                tokio::time::sleep(Duration::from_millis(1)).await;
++                        let cur_phase = phase.load(Ordering::Acquire);
++                        if cur_phase >= 2 {
++                            break;
++                        }
++                        let key_id = (t as u64) * 100_000_000 + local_seq;
++                        local_seq += 1;
++                        let key = format!("k_{key_id:012}");
++                        let op_start = (cur_phase == 1)
++                            .then(|| {
++                                sample_every
++                                    .filter(|every| (local_measured as usize).is_multiple_of(*every))
++                                    .map(|_| Instant::now())
++                            })
++                            .flatten();
++                        loop {
++                            match eng.put_async(key.as_bytes(), &val).await {
++                                Ok(()) => break,
++                                Err(error)
++                                    if retry_pitr_barrier
++                                        && (is_pitr_admission_barrier_error(&error)
++                                            || format!("{error:#}").contains(
++                                                "v8 WAL segment rotation required before retrying batch",
++                                            )) =>
++                                {
++                                    tokio::time::sleep(Duration::from_millis(1)).await;
++                                }
++                                Err(error) => return Err(error),
++                            }
++                        }
++                        if cur_phase == 1 {
++                            local_measured += 1;
++                            if let Some(op_start) = op_start {
++                                samples.push(op_start.elapsed().as_nanos() as u64);
+                             }
+-                            Err(error) => return Err(error),
+                         }
+                     }
+-                    if let Some(op_start) = op_start {
+-                        samples.push(op_start.elapsed().as_nanos() as u64);
+-                    }
+-                }
++                    measured_ops.fetch_add(local_measured, Ordering::Relaxed);
++                    Ok::<_, anyhow::Error>(samples)
++                });
++            }
+ 
+-                Ok::<_, anyhow::Error>(samples)
+-            });
+-        }
+-        let mut all_samples = Vec::new();
+-        while let Some(joined) = tasks.join_next().await {
+-            all_samples.extend(joined.context("async writer task panicked")??);
++            if warmup_secs > 0 {
++                tokio::time::sleep(Duration::from_secs(warmup_secs)).await;
++            }
++            let baseline = collect_counters(&engine)?;
++            let cpu_start = process_cpu_times();
++            #[cfg(feature = "bench")]
++            {
++                *wal_io_start_slot.lock() = engine
++                    .benchmark_wal_io_diagnostics()
++                    .map(WalIoDiagnosticsRecord::from);
++            }
++            let start = Instant::now();
++            phase.store(1, Ordering::Release);
++            tokio::time::sleep(Duration::from_secs(measure_secs)).await;
++            phase.store(2, Ordering::Release);
++
++            let mut all_samples = Vec::new();
++            while let Some(joined) = tasks.join_next().await {
++                all_samples.extend(joined.context("async writer task panicked")??);
++            }
++            let elapsed = start.elapsed();
++            let cpu_end = process_cpu_times();
++            let total_ops = measured_ops.load(Ordering::Relaxed);
++            Ok::<_, anyhow::Error>((
++                total_ops,
++                elapsed,
++                all_samples,
++                baseline,
++                cpu_start,
++                cpu_end,
++                Some(warmup_secs),
++                Some(measure_secs),
++            ))
++        })?
++    } else {
++        let baseline = collect_counters(&engine)?;
++        let cpu_start = process_cpu_times();
++        #[cfg(feature = "bench")]
++        {
++            *wal_io_start_slot.lock() = engine
++                .benchmark_wal_io_diagnostics()
++                .map(WalIoDiagnosticsRecord::from);
+         }
++        let per_task = num_keys / concurrency;
++        let remainder = num_keys % concurrency;
++        let start = Instant::now();
++        let latency_samples = runtime.block_on(async {
++            let mut tasks = tokio::task::JoinSet::new();
++            for t in 0..concurrency {
++                let eng = Arc::clone(&engine);
++                let val = value.clone();
++                let count = per_task + usize::from(t < remainder);
++                let base = t * per_task + t.min(remainder);
++                let sample_every = cfg.latency_sample_every;
++                let retry_pitr_barrier = cfg.pitr;
++                tasks.spawn(async move {
++                    let mut samples = Vec::new();
++                    for i in 0..count {
++                        let key_id = base + i;
++                        let key = format!("k_{key_id:010}");
++                        let op_start = sample_every
++                            .filter(|every| key_id.is_multiple_of(*every))
++                            .map(|_| Instant::now());
++                        loop {
++                            match eng.put_async(key.as_bytes(), &val).await {
++                                Ok(()) => break,
++                                Err(error)
++                                    if retry_pitr_barrier
++                                        && is_pitr_admission_barrier_error(&error) =>
++                                {
++                                    tokio::time::sleep(Duration::from_millis(1)).await;
++                                }
++                                Err(error) => return Err(error),
++                            }
++                        }
++                        if let Some(op_start) = op_start {
++                            samples.push(op_start.elapsed().as_nanos() as u64);
++                        }
++                    }
+ 
+-        Ok::<_, anyhow::Error>(all_samples)
+-    })?;
+-    let elapsed = start.elapsed();
+-    let cpu_end = process_cpu_times();
++                    Ok::<_, anyhow::Error>(samples)
++                });
++            }
++            let mut all_samples = Vec::new();
++            while let Some(joined) = tasks.join_next().await {
++                all_samples.extend(joined.context("async writer task panicked")??);
++            }
++
++            Ok::<_, anyhow::Error>(all_samples)
++        })?;
++        let elapsed = start.elapsed();
++        let cpu_end = process_cpu_times();
++        (
++            num_keys as u64,
++            elapsed,
++            latency_samples,
++            baseline,
++            cpu_start,
++            cpu_end,
++            None,
++            None,
++        )
++    };
++    #[cfg(feature = "bench")]
++    let wal_io_start = wal_io_start_slot.lock().take();
+     let (process_cpu_user_ms, process_cpu_system_ms) = process_cpu_delta(cpu_start, cpu_end);
+     let (voluntary_ctx_switches, involuntary_ctx_switches) =
+         process_ctx_switch_delta(cpu_start, cpu_end);
+@@ -7604,10 +7740,16 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+         "concurrent_async",
+         &options,
+         MeasurementParams {
+-            num: Some(num_keys),
++            num: if measurement_secs_out.is_some() {
++                None
++            } else {
++                Some(num_keys)
++            },
+             value_size: Some(cfg.value_size),
+             threads: Some(concurrency),
+             seed: Some(cfg.seed),
++            warmup_secs: warmup_secs_out,
++            measurement_secs: measurement_secs_out,
+             latency_sample_every: cfg.latency_sample_every,
+             wal_format_version: Some(wal_run_info.format_version),
+             wal_io_mode: Some(wal_run_info.io_mode),
+@@ -7623,8 +7765,8 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+         },
+         MeasurementResult {
+             measure_elapsed_ms: ms(elapsed),
+-            ops: Some(num_keys as u64),
+-            ops_per_sec: Some(rate(num_keys as u64, elapsed)),
++            ops: Some(total_ops),
++            ops_per_sec: Some(rate(total_ops, elapsed)),
+             process_cpu_user_ms,
+             process_cpu_system_ms,
+             voluntary_ctx_switches,
+@@ -7639,7 +7781,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+     );
+     measurement.record.latency = cfg
+         .latency_sample_every
+-        .map(|sample_every| latency_record(sample_every, num_keys as u64, &latency_samples));
++        .map(|sample_every| latency_record(sample_every, total_ops, &latency_samples));
+ 
+     Ok(vec![measurement])
+ }

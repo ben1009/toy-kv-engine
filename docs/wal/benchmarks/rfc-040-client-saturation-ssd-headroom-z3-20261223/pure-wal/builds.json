@@ -1,0 +1,11 @@
+{
+  "pinned_sha": "92e7c9232e29d7c89ce4a85c23ee0aa9e46c8805",
+  "patch_sha256": "836e6332e2dd8f1eeae580ae1ecd8282c442d14bd76ba40b37c7c4e8181db0b7",
+  "max_segment_bytes": 1073741824,
+  "formal_bin": "write-perf-92e7c923-purewal-formal",
+  "formal_sha256": "22df143b919bcf5bae6b294bb9efae06787a4ff3fc24d4cb2bb3afd58f28d470",
+  "formal_build_s": 7.48,
+  "diag_bin": "write-perf-92e7c923-purewal-diag",
+  "diag_sha256": "652e59fe39d5503ffc07658c08b03689595ccaff5e287e95a3b49b29fa3a5885",
+  "diag_build_s": 8.73
+}
