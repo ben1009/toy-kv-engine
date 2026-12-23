@@ -133,6 +133,35 @@ impl PreparedV7PitrSeal<'_> {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InstalledV8FileIdentity {
+    wal_dev: u64,
+    wal_ino: u64,
+    wal_len: u64,
+    seal_dev: u64,
+    seal_ino: u64,
+    seal_len: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedLiveV8InstalledSeal {
+    segment_id: u64,
+    timeline_id: [u8; 16],
+    archive_epoch_id: [u8; 16],
+    boundary: crate::pitr::manifest::ImmutableBoundary,
+    seal_digest: [u8; 32],
+    wal_path: PathBuf,
+    wal_dev: u64,
+    wal_ino: u64,
+    wal_len: u64,
+    seal_path: PathBuf,
+    seal_dev: u64,
+    seal_ino: u64,
+    seal_len: u64,
+}
+
+#[cfg(target_os = "linux")]
 #[must_use = "install only after durable SealStarted and retain all reservations through reclamation"]
 #[allow(dead_code)]
 pub(crate) struct PreparedV8PitrSeal<'guard> {
@@ -144,6 +173,8 @@ pub(crate) struct PreparedV8PitrSeal<'guard> {
     successor_segment_id: u64,
     retained_resources: Arc<crate::wal::v7::admission::WalV7RetainedResources>,
     successor_reservation: Option<crate::wal::v7::admission::WalV7SuccessorReservation>,
+    existing_sidecar_identity: Option<(u64, u64)>,
+    installed_identity: Option<InstalledV8FileIdentity>,
     installed: bool,
     _lifecycle_guards: std::marker::PhantomData<&'guard ()>,
 }
@@ -157,6 +188,29 @@ impl PreparedV8PitrSeal<'_> {
 
     pub(crate) fn encoded_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    pub(crate) fn verified_live_seal(&self) -> Result<VerifiedLiveV8InstalledSeal> {
+        ensure!(self.installed, "v8 PITR seal sidecar was not installed");
+        let identity = self
+            .installed_identity
+            .ok_or_else(|| anyhow!("v8 PITR seal installed file identity is missing"))?;
+        let seal_digest: [u8; 32] = sha2::Sha256::digest(&self.bytes).into();
+        Ok(VerifiedLiveV8InstalledSeal {
+            segment_id: self.seal.header.segment_id.0,
+            timeline_id: self.seal.header.timeline_id.0,
+            archive_epoch_id: self.seal.header.archive_epoch_id.0,
+            boundary: self.seal.boundary,
+            seal_digest,
+            wal_path: self.wal_path.clone(),
+            wal_dev: identity.wal_dev,
+            wal_ino: identity.wal_ino,
+            wal_len: identity.wal_len,
+            seal_path: self.seal_path.clone(),
+            seal_dev: identity.seal_dev,
+            seal_ino: identity.seal_ino,
+            seal_len: identity.seal_len,
+        })
     }
 
     pub(crate) fn into_installed(
@@ -1905,6 +1959,8 @@ pub(crate) struct LsmStorageInner {
     native_write_pause: Mutex<Option<Arc<native_write::NativeWritePause>>>,
     #[cfg(test)]
     pub(crate) v8_exclusive_pending_retries: AtomicUsize,
+    #[cfg(test)]
+    pub(crate) v8_successor_live_seal_reuse_count: AtomicUsize,
     #[cfg(test)]
     point_buffer_preallocation_test_override: AtomicBool,
     path: PathBuf,
@@ -5549,7 +5605,7 @@ impl KvEngine {
                         "sealed v8 successor header differs from its Active boundary"
                     );
                     self.inner
-                        .install_pitr_v8_successor(header, &state_lock, retained_resources)?
+                        .install_pitr_v8_successor(header, &state_lock, retained_resources, None)?
                         .image_owner()
                 }
                 PitrWalFormat::Unspecified | PitrWalFormat::LegacyV5V6 => {
@@ -5621,9 +5677,12 @@ impl KvEngine {
                 .ok_or_else(|| anyhow!("sealed v8 source has no retained resource ledger"))?;
             let mut segments = self.pitr_segments.lock();
             let state_lock = self.inner.state_lock.lock();
-            let successor_owner =
-                self.inner
-                    .install_pitr_v8_successor(header, &state_lock, retained_resources)?;
+            let successor_owner = self.inner.install_pitr_v8_successor(
+                header,
+                &state_lock,
+                retained_resources,
+                None,
+            )?;
             segments
                 .as_mut()
                 .ok_or_else(|| anyhow!("PITR segment manager is not initialized"))?
@@ -7333,9 +7392,12 @@ impl KvEngine {
                 .expect("PITR segment manager was checked above")
                 .retain_v7_reservation_owner(successor_segment_id, successor_owner)?;
         } else if let Some(header) = successor_v8_header {
-            let successor_owner =
-                self.inner
-                    .install_pitr_v8_successor(header, &state_lock, retained_resources)?;
+            let successor_owner = self.inner.install_pitr_v8_successor(
+                header,
+                &state_lock,
+                retained_resources,
+                None,
+            )?;
             segments
                 .as_mut()
                 .expect("PITR segment manager was checked above")
@@ -7684,6 +7746,11 @@ impl KvEngine {
             return Err(error);
         }
         let retained_resources = Arc::clone(&prepared.retained_resources);
+        let verified_live_seal = prepared.verified_live_seal()?;
+        ensure!(
+            verified_live_seal.seal_digest == seal_digest,
+            "verified live v8 seal digest differs from the prepared seal"
+        );
         let (installed_seal, wal_path, seal_path, seal_reservation) = prepared.into_installed()?;
         ensure!(
             installed_seal.boundary == immutable_boundary,
@@ -7755,6 +7822,7 @@ impl KvEngine {
             successor_header,
             &state_lock,
             retained_resources,
+            Some(&verified_live_seal),
         )?;
         #[cfg(feature = "bench")]
         let _install_succ_elapsed = _install_succ_t0.elapsed();
@@ -15932,6 +16000,8 @@ impl LsmStorageInner {
             #[cfg(test)]
             v8_exclusive_pending_retries: AtomicUsize::new(0),
             #[cfg(test)]
+            v8_successor_live_seal_reuse_count: AtomicUsize::new(0),
+            #[cfg(test)]
             point_buffer_preallocation_test_override: AtomicBool::new(false),
             path: plan.path,
             wal_v7_open_lock: Mutex::new(plan.wal_v7_open_lock),
@@ -21978,6 +22048,7 @@ impl LsmStorageInner {
         header: crate::wal::v8::codec::WalV8Header,
         state_lock: &MutexGuard<'_, ()>,
         retained_resources: Arc<crate::wal::v7::admission::WalV7RetainedResources>,
+        verified_live_seal: Option<&VerifiedLiveV8InstalledSeal>,
     ) -> Result<Arc<crate::wal::v8::resource::WalV8ReservationOwner>> {
         use crate::pitr::manifest::{ObligationState, PitrWalFormat};
 
@@ -22065,7 +22136,7 @@ impl LsmStorageInner {
             Self::pitr_segment_of(&current_memtable) == Some(source_segment_id),
             "v8 Sealing source is not the active memtable"
         );
-        let (current_resources, source_seal_bytes) = match obligation.wal_format {
+        let (current_resources, source_seal_digest): (_, [u8; 32]) = match obligation.wal_format {
             PitrWalFormat::V8 => {
                 ensure!(
                     current_memtable.uses_v8_wal()
@@ -22084,16 +22155,91 @@ impl LsmStorageInner {
                 let source_wal_path = current_memtable
                     .wal_path()
                     .ok_or_else(|| anyhow!("v8 Sealing source has no WAL path"))?;
-                let seal = Self::load_v8_sealed_recovery_source(
-                    &self.path,
-                    &state,
-                    source_segment_id,
-                    source_wal_path,
-                )?;
-                current_owner.release_recovery_workspace();
-                (resources, seal.encode()?)
+                let max_segment_bytes = state
+                    .config
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("v8 PITR state has no persisted configuration"))?
+                    .max_segment_bytes;
+                let source_seal_digest = if let Some(verified) = verified_live_seal {
+                    use std::os::unix::fs::MetadataExt;
+
+                    ensure!(
+                        verified.segment_id == source_segment_id
+                            && verified.boundary == immutable_boundary
+                            && state
+                                .timeline_id
+                                .is_none_or(|timeline_id| verified.timeline_id == timeline_id)
+                            && state.archive_epoch_id.is_none_or(|archive_epoch_id| {
+                                verified.archive_epoch_id == archive_epoch_id
+                            })
+                            && verified.boundary.sealed_end <= max_segment_bytes,
+                        "verified live v8 seal identity differs from its Sealed obligation"
+                    );
+                    ensure!(
+                        verified.wal_path == source_wal_path,
+                        "verified live v8 seal WAL path differs from active source WAL"
+                    );
+                    let wal_meta = fs::symlink_metadata(source_wal_path).with_context(|| {
+                        format!(
+                            "inspect sealed v8 WAL {} for live seal reuse",
+                            source_wal_path.display()
+                        )
+                    })?;
+                    ensure!(
+                        wal_meta.file_type().is_file()
+                            && wal_meta.dev() == verified.wal_dev
+                            && wal_meta.ino() == verified.wal_ino
+                            && wal_meta.len() == verified.wal_len
+                            && wal_meta.len() == immutable_boundary.sealed_end,
+                        "sealed v8 WAL identity changed before successor installation"
+                    );
+                    current_owner
+                        .image_owner()
+                        .validate_image(wal_meta.dev(), wal_meta.ino())?;
+
+                    let expected_seal_path =
+                        self.path.join(format!("pitr-{source_segment_id:020}.seal"));
+                    ensure!(
+                        verified.seal_path == expected_seal_path,
+                        "verified live v8 seal sidecar path differs from expected segment sidecar"
+                    );
+                    let seal_meta =
+                        fs::symlink_metadata(&expected_seal_path).with_context(|| {
+                            format!(
+                                "inspect installed v8 seal sidecar {} for live seal reuse",
+                                expected_seal_path.display()
+                            )
+                        })?;
+                    ensure!(
+                        seal_meta.file_type().is_file()
+                            && seal_meta.dev() == verified.seal_dev
+                            && seal_meta.ino() == verified.seal_ino
+                            && seal_meta.len() == verified.seal_len,
+                        "installed v8 seal sidecar identity changed before successor installation"
+                    );
+
+                    current_owner.release_recovery_workspace();
+                    #[cfg(test)]
+                    self.v8_successor_live_seal_reuse_count
+                        .fetch_add(1, Ordering::Relaxed);
+                    verified.seal_digest
+                } else {
+                    let seal = Self::load_v8_sealed_recovery_source(
+                        &self.path,
+                        &state,
+                        source_segment_id,
+                        source_wal_path,
+                    )?;
+                    current_owner.release_recovery_workspace();
+                    sha2::Sha256::digest(&seal.encode()?).into()
+                };
+                (resources, source_seal_digest)
             }
             PitrWalFormat::V7 => {
+                ensure!(
+                    verified_live_seal.is_none(),
+                    "live v8 installed seal cannot be used for a v7 migration source"
+                );
                 ensure!(
                     obligation
                         .migration_successor_boundary
@@ -22125,7 +22271,7 @@ impl LsmStorageInner {
                     source_wal_path,
                     source_header,
                 )?;
-                (resources, seal.encode()?)
+                (resources, sha2::Sha256::digest(&seal.encode()?).into())
             }
             PitrWalFormat::Unspecified | PitrWalFormat::LegacyV5V6 => {
                 anyhow::bail!("v8 successor source format is unsupported")
@@ -22138,7 +22284,7 @@ impl LsmStorageInner {
         let expected_segment_anchor = crate::pitr::SegmentAnchor {
             segment_id: crate::pitr::SegmentId(source_segment_id),
             wal_digest: immutable_boundary.wal_digest,
-            seal_digest: sha2::Sha256::digest(&source_seal_bytes).into(),
+            seal_digest: source_seal_digest,
         };
         let expected_predecessor = crate::pitr::ChainAnchor::Segment(expected_segment_anchor);
         ensure!(
@@ -22629,11 +22775,12 @@ impl LsmStorageInner {
                 "v8 PITR seal differs from its persisted Sealing obligation"
             );
         }
-        if sidecar_exists {
+        let existing_sidecar_identity = if sidecar_exists {
             let mut existing = File::open(&seal_path).with_context(|| {
                 format!("open existing v8 PITR seal sidecar {}", seal_path.display())
             })?;
-            let existing_len = existing.metadata()?.len();
+            let existing_meta = existing.metadata()?;
+            let existing_len = existing_meta.len();
             ensure!(
                 existing_len == u64::try_from(bytes.len())?,
                 "existing v8 PITR seal sidecar length changed during preparation"
@@ -22651,7 +22798,10 @@ impl LsmStorageInner {
                 );
                 offset = end;
             }
-        }
+            Some((existing_meta.dev(), existing_meta.ino()))
+        } else {
+            None
+        };
         ensure!(
             bytes.len()
                 <= crate::pitr::seal::V8Seal::max_encoded_len_for_flags(
@@ -22670,6 +22820,8 @@ impl LsmStorageInner {
             successor_segment_id,
             retained_resources,
             successor_reservation,
+            existing_sidecar_identity,
+            installed_identity: None,
             installed: false,
             _lifecycle_guards: std::marker::PhantomData,
         })
@@ -22762,6 +22914,52 @@ impl LsmStorageInner {
         wal.sync_all()
             .context("sync exact frozen v8 WAL image after durable SealStarted")?;
         crate::pitr::segment::install_pitr_file_no_replace(&prepared.seal_path, &prepared.bytes)?;
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let wal_meta = fs::symlink_metadata(&prepared.wal_path).with_context(|| {
+                format!(
+                    "inspect frozen v8 WAL {} after seal installation",
+                    prepared.wal_path.display()
+                )
+            })?;
+            ensure!(
+                wal_meta.file_type().is_file() && wal_meta.len() == sealed_end,
+                "frozen v8 WAL identity changed after seal installation"
+            );
+            let v8_owner = source_memtable
+                .wal_v8_reservation_owner()
+                .ok_or_else(|| anyhow!("active v8 PITR WAL has no resource reservation owner"))?;
+            v8_owner
+                .image_owner()
+                .validate_image(wal_meta.dev(), wal_meta.ino())?;
+
+            let seal_meta = fs::symlink_metadata(&prepared.seal_path).with_context(|| {
+                format!(
+                    "inspect installed v8 seal sidecar {}",
+                    prepared.seal_path.display()
+                )
+            })?;
+            let expected_seal_len = u64::try_from(prepared.bytes.len())?;
+            ensure!(
+                seal_meta.file_type().is_file() && seal_meta.len() == expected_seal_len,
+                "installed v8 seal sidecar has an invalid type or length"
+            );
+            if let Some((expected_dev, expected_ino)) = prepared.existing_sidecar_identity {
+                ensure!(
+                    seal_meta.dev() == expected_dev && seal_meta.ino() == expected_ino,
+                    "existing v8 seal sidecar inode changed during installation"
+                );
+            }
+            prepared.installed_identity = Some(InstalledV8FileIdentity {
+                wal_dev: wal_meta.dev(),
+                wal_ino: wal_meta.ino(),
+                wal_len: wal_meta.len(),
+                seal_dev: seal_meta.dev(),
+                seal_ino: seal_meta.ino(),
+                seal_len: seal_meta.len(),
+            });
+        }
         prepared.installed = true;
 
         Ok(())
@@ -27739,6 +27937,291 @@ mod tests {
         engine.close()?;
         drop(reservation);
 
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_v8_rotation_reuses_verified_installed_seal_and_recovers() -> anyhow::Result<()> {
+        let directory = tempdir()?;
+        let (options, _segment_id) = active_v8_recovery_test_database(directory.path(), true)?;
+        let database = directory.path().join("db");
+        let engine = KvEngine::open_with_wal_io_mode(
+            &database,
+            options.clone(),
+            crate::wal::WalIoMode::Leader,
+        )?;
+        suspend_pitr_maintenance_for_test(&engine);
+
+        engine.put(b"k1", b"v1")?;
+        engine.put(b"k2", b"v2")?;
+        engine.sync()?;
+
+        let before = engine
+            .inner
+            .v8_successor_live_seal_reuse_count
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let _point = engine.create_recovery_point()?;
+        let after = engine
+            .inner
+            .v8_successor_live_seal_reuse_count
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            after,
+            before + 1,
+            "live v8 rotation must reuse the verified installed seal"
+        );
+
+        engine.put(b"k3", b"v3")?;
+        engine.sync()?;
+        engine.close()?;
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&database, options, crate::wal::WalIoMode::Leader)?;
+        assert_eq!(reopened.get(b"k1")?.as_deref(), Some(&b"v1"[..]));
+        assert_eq!(reopened.get(b"k2")?.as_deref(), Some(&b"v2"[..]));
+        assert_eq!(reopened.get(b"k3")?.as_deref(), Some(&b"v3"[..]));
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_pitr_v8_successor_rejects_tampered_verified_live_seal_and_none_verifies_wal()
+    -> anyhow::Result<()> {
+        use crate::pitr::manifest::{PersistedChainAnchor, PitrManifestRecord};
+        use crate::pitr::{ArchiveEpochId, ChainAnchor, SegmentAnchor, SegmentId, TimelineId};
+        use crate::wal::v8::codec::WalV8Header;
+        use sha2::Digest;
+
+        let directory = tempdir()?;
+        let (options, segment_id) = active_v8_recovery_test_database(directory.path(), true)?;
+        let database = directory.path().join("db");
+        let engine =
+            KvEngine::open_with_wal_io_mode(&database, options, crate::wal::WalIoMode::Leader)?;
+        suspend_pitr_maintenance_for_test(&engine);
+        engine.put(b"live", b"value")?;
+        engine.sync()?;
+
+        let active = engine.inner.state.load().memtable.clone();
+        let owner = active
+            .wal_v8_reservation_owner()
+            .ok_or_else(|| anyhow::anyhow!("active v8 WAL has no owner"))?;
+        let state = engine.pitr_manifest_state.lock().clone();
+        let sequencer = engine.inner.mvcc.as_ref().unwrap();
+        sequencer.stop_commit_admission_and_capture()?;
+        let state_lock = engine.inner.state_lock.lock();
+        let active_memtable_guard = engine.inner.active_memtable_lock.write();
+
+        let mut prepared = engine
+            .inner
+            .prepare_v8_pitr_seal_for_active_wal(&state_lock, &active_memtable_guard)?;
+        let boundary = prepared.boundary();
+        let successor_segment_id = prepared.successor_segment_id;
+        let seal_digest: [u8; 32] = sha2::Sha256::digest(prepared.encoded_bytes()).into();
+        let seal_anchor = SegmentAnchor {
+            segment_id: SegmentId(segment_id),
+            wal_digest: boundary.wal_digest,
+            seal_digest,
+        };
+        let seal_started = PitrManifestRecord::SealStarted {
+            segment_id,
+            successor_segment_id,
+            logical_length: boundary.sealed_end,
+            immutable_boundary: Some(boundary),
+        };
+        let sealing_state = crate::pitr::manifest::replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(state)),
+            seal_started.clone(),
+        ])?;
+        engine.persist_pitr_lifecycle_with_state_guard(
+            std::slice::from_ref(&seal_started),
+            sealing_state.clone(),
+            &state_lock,
+        )?;
+        engine
+            .inner
+            .install_v8_pitr_seal_for_sealing_obligation(&mut prepared)?;
+        let verified = prepared.verified_live_seal()?;
+        let retained_resources = Arc::clone(&prepared.retained_resources);
+        let (installed_seal, wal_path, seal_path, seal_reservation) = prepared.into_installed()?;
+        retained_resources.retain_preparation_reservation(segment_id, seal_reservation)?;
+        let last_record = installed_seal
+            .entries
+            .last()
+            .map(|entry| (entry.commit_ts, entry.recorded_at));
+        let last_recorded_at =
+            last_record.map(
+                |(_, recorded_at)| crate::pitr::manifest::PersistedRecordedAt {
+                    secs: recorded_at.secs,
+                    nanos: recorded_at.nanos,
+                },
+            );
+        let last_commit_anchor = last_record.map(|(commit_ts, recorded_at)| {
+            crate::pitr::manifest::PersistedCommitAnchor {
+                segment_id,
+                commit_ts,
+                recorded_at: crate::pitr::manifest::PersistedRecordedAt {
+                    secs: recorded_at.secs,
+                    nanos: recorded_at.nanos,
+                },
+                entry_digest: crate::pitr::commit_time_entry_digest(
+                    crate::pitr::CommitTimeHighWater {
+                        archive_epoch_id: ArchiveEpochId(boundary.active.archive_epoch_id),
+                        segment_id: SegmentId(segment_id),
+                        commit_ts,
+                        recorded_at,
+                        entry_digest: [0; 32],
+                    },
+                ),
+            }
+        });
+
+        let successor_header = WalV8Header {
+            timeline_id: TimelineId(boundary.active.timeline_id),
+            archive_epoch_id: ArchiveEpochId(boundary.active.archive_epoch_id),
+            segment_id: SegmentId(successor_segment_id),
+            predecessor: ChainAnchor::Segment(seal_anchor),
+            incarnation: [0x5a; 16],
+            flags: 0,
+        };
+        let successor_active_boundary = crate::pitr::manifest::ActiveBoundary {
+            timeline_id: successor_header.timeline_id.0,
+            archive_epoch_id: successor_header.archive_epoch_id.0,
+            segment_id: successor_header.segment_id.0,
+            incarnation: successor_header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            ticket_end: 0,
+            durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
+            last_commit_ts: 0,
+            prefix_digest: successor_header.initial_prefix_digest()?,
+            wal_header_flags: successor_header.flags,
+        };
+        let sealed_record = PitrManifestRecord::SegmentSealed {
+            segment_id,
+            segment_anchor: PersistedChainAnchor::Segment {
+                segment_id,
+                wal_digest: seal_anchor.wal_digest,
+                seal_digest: seal_anchor.seal_digest,
+            },
+            last_recorded_at,
+            last_commit_anchor,
+            successor_active_boundary: Some(successor_active_boundary),
+        };
+        let sealed_state = crate::pitr::manifest::replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(sealing_state)),
+            sealed_record.clone(),
+        ])?;
+        engine.persist_pitr_lifecycle_with_state_guard(
+            std::slice::from_ref(&sealed_record),
+            sealed_state,
+            &state_lock,
+        )?;
+        owner.release_recovery_workspace();
+        drop(active_memtable_guard);
+
+        let mut bad_digest = verified.clone();
+        bad_digest.seal_digest[0] ^= 1;
+        assert!(
+            engine
+                .inner
+                .install_pitr_v8_successor(
+                    successor_header,
+                    &state_lock,
+                    Arc::clone(&retained_resources),
+                    Some(&bad_digest),
+                )
+                .is_err(),
+            "mismatched seal_digest must fail closed"
+        );
+
+        let mut bad_boundary = verified.clone();
+        bad_boundary.boundary.sealed_end = bad_boundary.boundary.sealed_end.saturating_add(1);
+        assert!(
+            engine
+                .inner
+                .install_pitr_v8_successor(
+                    successor_header,
+                    &state_lock,
+                    Arc::clone(&retained_resources),
+                    Some(&bad_boundary),
+                )
+                .is_err(),
+            "mismatched boundary must fail closed"
+        );
+
+        let mut bad_segment = verified.clone();
+        bad_segment.segment_id = bad_segment.segment_id.saturating_add(1);
+        assert!(
+            engine
+                .inner
+                .install_pitr_v8_successor(
+                    successor_header,
+                    &state_lock,
+                    Arc::clone(&retained_resources),
+                    Some(&bad_segment),
+                )
+                .is_err(),
+            "mismatched segment_id must fail closed"
+        );
+
+        let original_seal = std::fs::read(&seal_path)?;
+        std::fs::remove_file(&seal_path)?;
+        assert!(
+            engine
+                .inner
+                .install_pitr_v8_successor(
+                    successor_header,
+                    &state_lock,
+                    Arc::clone(&retained_resources),
+                    Some(&verified),
+                )
+                .is_err(),
+            "missing seal sidecar must fail closed"
+        );
+        std::fs::write(&seal_path, &original_seal)?;
+        assert!(
+            engine
+                .inner
+                .install_pitr_v8_successor(
+                    successor_header,
+                    &state_lock,
+                    Arc::clone(&retained_resources),
+                    Some(&verified),
+                )
+                .is_err(),
+            "replaced seal sidecar inode must fail closed"
+        );
+
+        let mut bad_wal_ino = verified.clone();
+        bad_wal_ino.wal_ino = bad_wal_ino.wal_ino.saturating_add(1);
+        assert!(
+            engine
+                .inner
+                .install_pitr_v8_successor(
+                    successor_header,
+                    &state_lock,
+                    Arc::clone(&retained_resources),
+                    Some(&bad_wal_ino),
+                )
+                .is_err(),
+            "mismatched WAL inode must fail closed"
+        );
+
+        // Crash-recovery path (`None`) must still fully read and reject a corrupted WAL.
+        let mut corrupted_wal = std::fs::read(&wal_path)?;
+        let last = corrupted_wal.len() - 1;
+        corrupted_wal[last] ^= 0xff;
+        std::fs::write(&wal_path, &corrupted_wal)?;
+        assert!(
+            engine
+                .inner
+                .install_pitr_v8_successor(successor_header, &state_lock, retained_resources, None,)
+                .is_err(),
+            "recovery path (None) must reject a corrupted sealed WAL"
+        );
+
+        drop(state_lock);
         Ok(())
     }
 
