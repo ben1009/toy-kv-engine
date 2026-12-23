@@ -577,6 +577,9 @@ impl WorkerLocalDurabilityState {
         let prefix_digest = *self.folded_digests.get(end_offset - 1)?;
         if ticket_start == self.durable_ticket_end && ticket_end == self.ready_ticket_end {
             let (tail_assignment, tail_frame_buffer_bytes) = self.ready_tail?;
+            if tail_frame_buffer_bytes == 0 {
+                return None;
+            }
             return Some(ValidatedReadyPrefix {
                 segment_incarnation: self.segment_incarnation,
                 ticket_start,
@@ -606,6 +609,9 @@ impl WorkerLocalDurabilityState {
             }
         }
         let tail = self.ready_tickets.get(end_offset - 1)?;
+        if tail.frame_buffer_bytes == 0 {
+            return None;
+        }
         Some(ValidatedReadyPrefix {
             segment_incarnation: self.segment_incarnation,
             ticket_start,

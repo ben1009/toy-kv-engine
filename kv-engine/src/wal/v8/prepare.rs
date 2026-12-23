@@ -934,6 +934,14 @@ impl<G: WalV8AdmissionGuard> EncodedWalV8Batch<G> {
         self.frame_buffer_bytes
     }
 
+    pub(crate) fn logical_batch_bytes(&self) -> usize {
+        self.logical_batch_bytes
+    }
+
+    pub(crate) fn fragment_count(&self) -> u32 {
+        self.fragment_count
+    }
+
     /// Finish the physical envelope of a Point frame after its logical digest
     /// has been published to the ordered Coordinator.
     pub(crate) fn finish_point_frame_in_place(&mut self, output: &mut [u8]) -> Result<()> {

@@ -2620,15 +2620,23 @@ impl WalV8ParallelCoordinator {
         F: FnOnce(u64, u64) -> Result<()>,
     {
         ensure!(
-            ticket_count == 1,
-            "v8 M3b placement supports single-ticket placement only"
+            ticket_count >= 1
+                && ticket_count <= super::codec::WAL_V8_PACKED_MAX_RECORDS_PER_FRAME as u64,
+            "v8 placement ticket_count ({ticket_count}) out of range"
         );
         let mut alloc = AllocatorStateGuard::new(&self.inner, self.inner.allocator.lock());
-        ensure!(
-            alloc.peek_next_unplaced_reservation() == Some(actual_data_bytes),
-            "v8 single-ticket placement actual_data_bytes ({actual_data_bytes}) must match reserved bytes ({:?})",
-            alloc.peek_next_unplaced_reservation()
-        );
+        if ticket_count == 1 {
+            ensure!(
+                alloc.peek_next_unplaced_reservation() == Some(actual_data_bytes),
+                "v8 single-ticket placement actual_data_bytes ({actual_data_bytes}) must match reserved bytes ({:?})",
+                alloc.peek_next_unplaced_reservation()
+            );
+        } else {
+            ensure!(
+                actual_data_bytes == FRAME_LEN_U64,
+                "v8 multi-ticket packed placement must allocate exactly one frame ({FRAME_LEN_U64}), got {actual_data_bytes}"
+            );
+        }
         let range = alloc.place_tickets(
             ticket_start,
             ticket_count,
@@ -2642,7 +2650,7 @@ impl WalV8ParallelCoordinator {
         self.inner
             .placed_end_offset
             .fetch_max(alloc.next_data_offset, Ordering::Release);
-        self.inner.admitted_end_offset.fetch_max(
+        self.inner.admitted_end_offset.store(
             alloc
                 .next_data_offset
                 .saturating_add(alloc.unplaced_data_bytes),
@@ -2692,17 +2700,25 @@ impl WalV8ParallelCoordinator {
         F: FnOnce(u64, u64) -> Result<bool>,
     {
         ensure!(
-            ticket_count == 1,
-            "v8 M3b placement supports single-ticket placement only"
+            ticket_count >= 1
+                && ticket_count <= super::codec::WAL_V8_PACKED_MAX_RECORDS_PER_FRAME as u64,
+            "v8 placement ticket_count ({ticket_count}) out of range"
         );
         let Some(mut alloc) = self.try_lock_allocator_for_worker() else {
             return Ok(None);
         };
-        ensure!(
-            alloc.peek_next_unplaced_reservation() == Some(actual_data_bytes),
-            "v8 single-ticket placement actual_data_bytes ({actual_data_bytes}) must match reserved bytes ({:?})",
-            alloc.peek_next_unplaced_reservation()
-        );
+        if ticket_count == 1 {
+            ensure!(
+                alloc.peek_next_unplaced_reservation() == Some(actual_data_bytes),
+                "v8 single-ticket placement actual_data_bytes ({actual_data_bytes}) must match reserved bytes ({:?})",
+                alloc.peek_next_unplaced_reservation()
+            );
+        } else {
+            ensure!(
+                actual_data_bytes == FRAME_LEN_U64,
+                "v8 multi-ticket packed placement must allocate exactly one frame ({FRAME_LEN_U64}), got {actual_data_bytes}"
+            );
+        }
         let Some(range) = alloc.try_place_tickets(
             ticket_start,
             ticket_count,
@@ -2719,7 +2735,7 @@ impl WalV8ParallelCoordinator {
         self.inner
             .placed_end_offset
             .fetch_max(alloc.next_data_offset, Ordering::Release);
-        self.inner.admitted_end_offset.fetch_max(
+        self.inner.admitted_end_offset.store(
             alloc
                 .next_data_offset
                 .saturating_add(alloc.unplaced_data_bytes),
@@ -2746,16 +2762,36 @@ impl WalV8ParallelCoordinator {
         actual_data_bytes: u64,
     ) -> Result<()> {
         ensure!(
-            ticket_count == 1,
-            "v8 M3b progress ring placement supports single-ticket placement only"
+            ticket_count >= 1
+                && ticket_count <= super::codec::WAL_V8_PACKED_MAX_RECORDS_PER_FRAME as u64,
+            "v8 progress ring placement ticket_count ({ticket_count}) out of range"
         );
         if let Some(progress_ring) = &self.inner.progress_ring {
-            let actual_frame_buffer_bytes = usize::try_from(actual_data_bytes)?;
-            progress_ring.update_placed_offset(
-                ticket_start,
-                first_data_offset,
-                actual_frame_buffer_bytes,
-            )?;
+            if ticket_count == 1 {
+                let actual_frame_buffer_bytes = usize::try_from(actual_data_bytes)?;
+                progress_ring.update_placed_offset(
+                    ticket_start,
+                    first_data_offset,
+                    actual_frame_buffer_bytes,
+                )?;
+            } else {
+                ensure!(
+                    actual_data_bytes == FRAME_LEN_U64,
+                    "v8 multi-ticket packed progress ring update requires one frame ({FRAME_LEN_U64}), got {actual_data_bytes}"
+                );
+                for offset in 0..(ticket_count - 1) {
+                    progress_ring.update_placed_offset(
+                        ticket_start + offset,
+                        first_data_offset,
+                        0,
+                    )?;
+                }
+                progress_ring.update_placed_offset(
+                    ticket_start + ticket_count - 1,
+                    first_data_offset,
+                    WAL_V8_FRAME_LEN,
+                )?;
+            }
         }
         Ok(())
     }
@@ -4210,7 +4246,7 @@ impl WalV8ParallelCoordinator {
         self.inner
             .placed_end_offset
             .fetch_max(alloc.next_data_offset, Ordering::Release);
-        self.inner.admitted_end_offset.fetch_max(
+        self.inner.admitted_end_offset.store(
             alloc
                 .next_data_offset
                 .saturating_add(alloc.unplaced_data_bytes),
@@ -4266,7 +4302,7 @@ impl WalV8ParallelCoordinator {
         self.inner
             .placed_end_offset
             .fetch_max(alloc.next_data_offset, Ordering::Release);
-        self.inner.admitted_end_offset.fetch_max(
+        self.inner.admitted_end_offset.store(
             alloc
                 .next_data_offset
                 .saturating_add(alloc.unplaced_data_bytes),
@@ -6287,13 +6323,13 @@ impl WalV8ParallelCoordinator {
                         .fetch_max(data_end, Ordering::Release);
                     self.inner
                         .admitted_end_offset
-                        .fetch_max(data_end, Ordering::Release);
+                        .store(data_end, Ordering::Release);
                     (ticket, next_ticket, assignment, data_end)
                 }
                 SingleAdmissionMode::Deferred => {
                     let (ticket, next_ticket) =
                         alloc.admit_deferred_ticket(data_bytes, self.inner.max_file_size)?;
-                    self.inner.admitted_end_offset.fetch_max(
+                    self.inner.admitted_end_offset.store(
                         alloc
                             .next_data_offset
                             .saturating_add(alloc.unplaced_data_bytes),
@@ -6658,7 +6694,7 @@ impl WalV8ParallelCoordinator {
                 for &data_bytes in item_data_bytes.iter().take(admitted_count) {
                     alloc.unplaced_ticket_data_bytes.push_back(data_bytes);
                 }
-                self.inner.admitted_end_offset.fetch_max(
+                self.inner.admitted_end_offset.store(
                     alloc
                         .next_data_offset
                         .saturating_add(alloc.unplaced_data_bytes),
@@ -6672,7 +6708,7 @@ impl WalV8ParallelCoordinator {
                     .fetch_max(running_offset, Ordering::Release);
                 self.inner
                     .admitted_end_offset
-                    .fetch_max(running_offset, Ordering::Release);
+                    .store(running_offset, Ordering::Release);
             }
             alloc.debug_assert_invariants();
             (base_ticket, next_ticket, base_data_offset, running_offset)
