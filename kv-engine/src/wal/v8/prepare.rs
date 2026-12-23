@@ -1082,7 +1082,7 @@ impl<G: WalV8AdmissionGuard> EncodedWalV8Batch<G> {
             actual_fragment_count == self.fragment_count,
             "v8 DATA fragment count changed after admission"
         );
-        let mut payload_crcs = Vec::with_capacity(usize::try_from(self.fragment_count)?);
+        let mut base_frame_crcs = Vec::with_capacity(usize::try_from(self.fragment_count)?);
         for (index, payload) in logical_batch.chunks(chunk_capacity).enumerate() {
             let fragment_index = u32::try_from(index)?;
             let fragment = codec::WalV8DataFragmentHeader {
@@ -1097,15 +1097,15 @@ impl<G: WalV8AdmissionGuard> EncodedWalV8Batch<G> {
             let output_end = output_start
                 .checked_add(codec::WAL_V8_FRAME_LEN)
                 .context("v8 DATA frame output end overflows")?;
-            let payload_crc = codec::encode_deferred_data_fragment_frame_into::<CLEAR_OUTPUT>(
+            let base_frame_crc = codec::encode_deferred_data_fragment_frame_into::<CLEAR_OUTPUT>(
                 self.assignment.physical_header_digest,
                 fragment,
                 payload,
                 &mut output[output_start..output_end],
             )?;
-            payload_crcs.push(payload_crc);
+            base_frame_crcs.push(base_frame_crc);
         }
-        Ok(payload_crcs)
+        Ok(base_frame_crcs)
     }
 
     fn encode_data_frames<const CLEAR_OUTPUT: bool>(&self, output: &mut [u8]) -> Result<usize> {

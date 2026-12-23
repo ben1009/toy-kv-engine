@@ -2,10 +2,11 @@
 //! (RFC 040 M3b).
 //!
 //! Producers encode DATA frames without assigning `frame_offset` or `frame_crc`
-//! and hand the encoded frames plus per-frame payload CRCs to this queue. The
-//! Worker drains contiguous tickets starting at `next_place_ticket`, allocates
-//! physical offsets non-blockingly from `WalV8ParallelCoordinator`, and stamps
-//! `frame_offset` + `frame_crc` in O(1) via `codec::stamp_deferred_data_frame_offset`.
+//! and hand the encoded frames plus per-frame base frame CRCs (with offset=0)
+//! to this queue. The Worker drains contiguous tickets starting at
+//! `next_place_ticket`, allocates physical offsets non-blockingly from
+//! `WalV8ParallelCoordinator`, and stamps `frame_offset` + `frame_crc` in O(1)
+//! via `codec::stamp_deferred_data_frame_offset`.
 
 use std::ops::DerefMut;
 
@@ -25,7 +26,7 @@ const DATA_RECORD_OFFSET: usize = WAL_V8_FRAME_HEADER_LEN + WAL_V8_DATA_FRAGMENT
 /// Encoded DATA frames awaiting physical offset assignment in ticket order.
 pub(crate) struct DeferredDataTicket<B> {
     pub(crate) ticket: u64,
-    pub(crate) payload_crcs: Vec<u32>,
+    pub(crate) base_frame_crcs: Vec<u32>,
     /// Length of the `[48 B WalV8LogicalBatchHeader | entries]` payload inside
     /// `frames[DATA_RECORD_OFFSET..]` when this ticket is a single-fragment
     /// batch eligible for `PackedData` coalescing.
@@ -122,12 +123,12 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             self.next_place_ticket.saturating_add(capacity)
         );
         ensure!(
-            !item.payload_crcs.is_empty(),
+            !item.base_frame_crcs.is_empty(),
             "deferred placement ticket {} has no frames",
             item.ticket
         );
         let expected_len = item
-            .payload_crcs
+            .base_frame_crcs
             .len()
             .checked_mul(WAL_V8_FRAME_LEN)
             .context("deferred placement frame byte length overflows")?;
@@ -139,7 +140,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
         );
         if let Some(record_len) = item.packable_record_len {
             ensure!(
-                item.payload_crcs.len() == 1 && record_len <= WAL_V8_PACKED_MAX_RECORD_BYTES,
+                item.base_frame_crcs.len() == 1 && record_len <= WAL_V8_PACKED_MAX_RECORD_BYTES,
                 "deferred placement ticket {} has invalid packable_record_len {record_len}",
                 item.ticket
             );
@@ -203,7 +204,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             let frame_count = self.slots[slot_index]
                 .as_ref()
                 .expect("slot just inspected as Some")
-                .payload_crcs
+                .base_frame_crcs
                 .len();
             let actual_data_bytes = u64::try_from(frame_count)?
                 .checked_mul(FRAME_LEN_U64)
@@ -246,7 +247,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             let post_commit_result = (|| -> Result<()> {
                 #[cfg(feature = "bench")]
                 let stamp_started = super::digest::thread_cpu_time_ns();
-                for (frame_idx, &payload_crc) in item.payload_crcs.iter().enumerate() {
+                for (frame_idx, &base_frame_crc) in item.base_frame_crcs.iter().enumerate() {
                     let start = frame_idx * WAL_V8_FRAME_LEN;
                     let end = start + WAL_V8_FRAME_LEN;
                     let frame_offset = first_data_offset
@@ -258,7 +259,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                         .context("deferred placement frame offset overflows")?;
                     codec::stamp_deferred_data_frame_offset(
                         frame_offset,
-                        payload_crc,
+                        base_frame_crc,
                         initial_prefix_digest,
                         &mut item.frames[start..end],
                     )?;
@@ -491,7 +492,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             let frame_count = self.slots[head_slot_index]
                 .as_ref()
                 .expect("slot just inspected as Some")
-                .payload_crcs
+                .base_frame_crcs
                 .len();
             let actual_data_bytes = u64::try_from(frame_count)?
                 .checked_mul(FRAME_LEN_U64)
@@ -535,7 +536,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             let post_commit_result = (|| -> Result<()> {
                 #[cfg(feature = "bench")]
                 let stamp_started = super::digest::thread_cpu_time_ns();
-                for (frame_idx, &payload_crc) in item.payload_crcs.iter().enumerate() {
+                for (frame_idx, &base_frame_crc) in item.base_frame_crcs.iter().enumerate() {
                     let start = frame_idx * WAL_V8_FRAME_LEN;
                     let end = start + WAL_V8_FRAME_LEN;
                     let frame_offset = first_data_offset
@@ -547,7 +548,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                         .context("deferred placement frame offset overflows")?;
                     codec::stamp_deferred_data_frame_offset(
                         frame_offset,
-                        payload_crc,
+                        base_frame_crc,
                         initial_prefix_digest,
                         &mut item.frames[start..end],
                     )?;
@@ -678,7 +679,7 @@ mod tests {
             (count - 1) * WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY + 16
         };
         let mut frames = vec![0_u8; count * WAL_V8_FRAME_LEN];
-        let mut payload_crcs = Vec::with_capacity(count);
+        let mut base_frame_crcs = Vec::with_capacity(count);
         for idx in 0..count {
             let start = idx * WAL_V8_FRAME_LEN;
             let end = start + WAL_V8_FRAME_LEN;
@@ -701,11 +702,11 @@ mod tests {
                 &payload,
                 &mut frames[start..end],
             )?;
-            payload_crcs.push(crc);
+            base_frame_crcs.push(crc);
         }
         Ok(DeferredDataTicket {
             ticket,
-            payload_crcs,
+            base_frame_crcs,
             packable_record_len: None,
             frames,
         })
@@ -1125,7 +1126,7 @@ mod tests {
                 )?;
                 Ok(DeferredDataTicket {
                     ticket,
-                    payload_crcs: vec![crc],
+                    base_frame_crcs: vec![crc],
                     packable_record_len: Some(record_len),
                     frames,
                 })
