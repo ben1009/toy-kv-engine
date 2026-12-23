@@ -837,8 +837,10 @@ pub(crate) fn encode_data_fragment_frame_into<const CLEAR_OUTPUT: bool>(
 
 /// Encode a DATA fragment without assigning `frame_offset` or `frame_crc` yet,
 /// returning the CRC32 over `output[WAL_V8_FRAME_HEADER_LEN..WAL_V8_FRAME_LEN]`
-/// so the Worker can stamp `frame_offset` and finalize `frame_crc` in O(1) via
-/// `stamp_deferred_data_frame_offset`.
+/// Encode a deferred DATA fragment frame leaving `frame_offset` (`48..56`) and
+/// `frame_crc` (`60..64`) zeroed, returning the full 4,092-byte base CRC (with
+/// `frame_offset == 0`) so the Worker can stamp `frame_offset` and finalize
+/// `frame_crc` in O(1) via `base_frame_crc ^ offset_crc_delta(frame_offset)`.
 pub(crate) fn encode_deferred_data_fragment_frame_into<const CLEAR_OUTPUT: bool>(
     physical_header_digest: [u8; 32],
     fragment: WalV8DataFragmentHeader,
@@ -879,20 +881,25 @@ pub(crate) fn encode_deferred_data_fragment_frame_into<const CLEAR_OUTPUT: bool>
     body[16..24].copy_from_slice(&fragment.batch_bytes.to_be_bytes());
     body[WAL_V8_DATA_FRAGMENT_HEADER_LEN..].copy_from_slice(payload);
 
-    Ok(crc32fast::hash(&output[WAL_V8_FRAME_HEADER_LEN..]))
+    Ok(frame_crc(output))
 }
 
 /// Stamp the assigned physical `frame_offset` into a deferred DATA frame and
-/// compute its final `frame_crc` in O(1) using `crc32fast::Hasher::combine`.
+/// compute its final `frame_crc` in O(1) via precomputed GF(2) CRC32 delta
+/// tables (`base_frame_crc ^ offset_crc_delta(frame_offset)`).
 pub(crate) fn stamp_deferred_data_frame_offset(
     frame_offset: u64,
-    payload_crc: u32,
+    base_frame_crc: u32,
     initial_prefix_digest: &digest::WalV8Digest,
     output: &mut [u8],
 ) -> Result<()> {
     ensure!(
         output.len() == WAL_V8_FRAME_LEN,
         "v8 frame output buffer must be exactly one frame"
+    );
+    ensure!(
+        output[48..56] == [0; 8],
+        "deferred DATA frame offset must be zero before stamping"
     );
     validate_frame_offset(frame_offset)?;
     let body_len = usize::try_from(u32::from_be_bytes(output[56..60].try_into()?))?;
@@ -907,8 +914,7 @@ pub(crate) fn stamp_deferred_data_frame_offset(
     )?;
 
     output[48..56].copy_from_slice(&frame_offset.to_be_bytes());
-    let header_prefix: &[u8; 60] = output[..60].try_into()?;
-    let crc = frame_crc_with_payload_crc(header_prefix, payload_crc);
+    let crc = base_frame_crc ^ offset_crc_delta(frame_offset);
     output[60..64].copy_from_slice(&crc.to_be_bytes());
     Ok(())
 }
@@ -1278,6 +1284,118 @@ fn validate_batch_limits(limits: WalV5Limits) -> Result<()> {
     );
 
     Ok(())
+}
+
+const CRC32_REFLECTED_POLY: u32 = 0xEDB8_8320;
+const FRAME_CRC_MSG_LEN: usize = 60 + (WAL_V8_FRAME_LEN - WAL_V8_FRAME_HEADER_LEN);
+const OFFSET_CRC_DELTA_TABLE: [[u32; 256]; 8] = build_offset_crc_delta_table();
+
+const fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0_u32;
+    let mut idx = 0_usize;
+    while vec != 0 {
+        if vec & 1 != 0 {
+            sum ^= mat[idx];
+        }
+        vec >>= 1;
+        idx += 1;
+    }
+    sum
+}
+
+const fn gf2_matrix_square(mat: &[u32; 32]) -> [u32; 32] {
+    let mut out = [0_u32; 32];
+    let mut n = 0_usize;
+    while n < 32 {
+        out[n] = gf2_matrix_times(mat, mat[n]);
+        n += 1;
+    }
+    out
+}
+
+const fn gf2_zero_byte_shift_matrix(mut trailing_bytes: usize) -> [u32; 32] {
+    // 1-bit shift matrix for reflected CRC32.
+    let mut odd = [0_u32; 32];
+    odd[0] = CRC32_REFLECTED_POLY;
+    let mut row = 1_usize;
+    let mut bit = 1_u32;
+    while row < 32 {
+        odd[row] = bit;
+        bit <<= 1;
+        row += 1;
+    }
+    // Square 3 times: 1 bit -> 2 -> 4 -> 8 bits (1 byte).
+    let mut step = gf2_matrix_square(&odd);
+    step = gf2_matrix_square(&step);
+    step = gf2_matrix_square(&step);
+
+    // Identity matrix.
+    let mut result = [0_u32; 32];
+    let mut i = 0_usize;
+    while i < 32 {
+        result[i] = 1_u32 << i;
+        i += 1;
+    }
+    while trailing_bytes > 0 {
+        if trailing_bytes & 1 != 0 {
+            let mut next = [0_u32; 32];
+            let mut col = 0_usize;
+            while col < 32 {
+                next[col] = gf2_matrix_times(&step, result[col]);
+                col += 1;
+            }
+            result = next;
+        }
+        step = gf2_matrix_square(&step);
+        trailing_bytes >>= 1;
+    }
+    result
+}
+
+const fn crc32_single_byte_no_invert(byte: u8) -> u32 {
+    let mut crc = byte as u32;
+    let mut bit = 0;
+    while bit < 8 {
+        crc = if crc & 1 != 0 {
+            (crc >> 1) ^ CRC32_REFLECTED_POLY
+        } else {
+            crc >> 1
+        };
+        bit += 1;
+    }
+    crc
+}
+
+const fn build_offset_crc_delta_table() -> [[u32; 256]; 8] {
+    let mut table = [[0_u32; 256]; 8];
+    let mut i = 0_usize;
+    while i < 8 {
+        // Byte `48 + i` in the 4,092-byte CRC message `frame[0..60] || frame[64..4096]`.
+        let trailing_bytes = FRAME_CRC_MSG_LEN - (48 + i + 1);
+        let shift = gf2_zero_byte_shift_matrix(trailing_bytes);
+        let mut b = 0_usize;
+        while b < 256 {
+            table[i][b] = gf2_matrix_times(&shift, crc32_single_byte_no_invert(b as u8));
+            b += 1;
+        }
+        i += 1;
+    }
+    table
+}
+
+/// Return the linear CRC32 XOR delta produced by replacing the zeroed
+/// `frame_offset` field at `frame[48..56]` with `frame_offset.to_be_bytes()`.
+#[inline]
+pub(crate) fn offset_crc_delta(frame_offset: u64) -> u32 {
+    let bytes = frame_offset.to_be_bytes();
+    OFFSET_CRC_DELTA_TABLE[0][bytes[0] as usize]
+        ^ OFFSET_CRC_DELTA_TABLE[1][bytes[1] as usize]
+        ^ OFFSET_CRC_DELTA_TABLE[2][bytes[2] as usize]
+        ^ OFFSET_CRC_DELTA_TABLE[3][bytes[3] as usize]
+        ^ OFFSET_CRC_DELTA_TABLE[4][bytes[4] as usize]
+        ^ OFFSET_CRC_DELTA_TABLE[5][bytes[5] as usize]
+        ^ OFFSET_CRC_DELTA_TABLE[6][bytes[6] as usize]
+        ^ OFFSET_CRC_DELTA_TABLE[7][bytes[7] as usize]
 }
 
 fn frame_crc(frame: &[u8]) -> u32 {
@@ -1947,6 +2065,122 @@ mod tests {
         )?;
         assert!(stamp_deferred_data_frame_offset(4096, payload_crc, &p0, &mut deferred).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn offset_crc_delta_table_matches_crc32fast_for_all_2048_entries() {
+        let zero_frame = [0_u8; WAL_V8_FRAME_LEN];
+        let zero_crc = frame_crc(&zero_frame);
+        let mut mutated = [0_u8; WAL_V8_FRAME_LEN];
+        for i in 0..8_usize {
+            for b in 0..=255_u8 {
+                mutated[48 + i] = b;
+                let expected = frame_crc(&mutated) ^ zero_crc;
+                assert_eq!(
+                    OFFSET_CRC_DELTA_TABLE[i][b as usize], expected,
+                    "delta mismatch at byte index {i}, value {b}"
+                );
+                mutated[48 + i] = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_crc_delta_stamp_matches_combine_and_direct_across_random_and_boundary_offsets()
+    -> Result<()> {
+        let physical_digest: [u8; 32] = decode_hex(PHYSICAL_HEADER_DIGEST).try_into().unwrap();
+        let p0: [u8; 32] = decode_hex(VALID_P0).try_into().unwrap();
+        let boundary_offsets: [u64; 5] = [
+            (WAL_V8_HEADER_LEN + WAL_V8_FRAME_LEN) as u64,
+            4096 * 256,
+            1_u64 << 30,
+            (1_u64 << 40) + 4096,
+            u64::MAX - (2 * WAL_V8_FRAME_LEN as u64 - 1),
+        ];
+
+        // Deterministic xorshift64 PRNG so the test is reproducible with zero external deps.
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for idx in 0..512_usize {
+            let offset = if idx < boundary_offsets.len() {
+                boundary_offsets[idx]
+            } else {
+                let raw = next_u64() & !(WAL_V8_FRAME_LEN as u64 - 1);
+                raw.max((WAL_V8_HEADER_LEN + WAL_V8_FRAME_LEN) as u64)
+            };
+            let payload_len = WAL_V8_LOGICAL_BATCH_HEADER_LEN
+                + 1
+                + (idx * 37)
+                    % WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY
+                        .saturating_sub(WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1);
+            let mut payload = vec![0_u8; payload_len];
+            for chunk in payload.chunks_mut(8) {
+                let bytes = next_u64().to_le_bytes();
+                let n = chunk.len();
+                chunk.copy_from_slice(&bytes[..n]);
+            }
+            let fragment = WalV8DataFragmentHeader {
+                segment_ticket: u64::try_from(idx)?,
+                fragment_index: 0,
+                fragment_count: 1,
+                batch_bytes: u64::try_from(payload.len())?,
+            };
+
+            let mut direct = vec![0_u8; WAL_V8_FRAME_LEN];
+            encode_data_fragment_frame_into::<true>(
+                physical_digest,
+                p0,
+                offset,
+                fragment,
+                &payload,
+                &mut direct,
+            )?;
+
+            let mut deferred = vec![0_u8; WAL_V8_FRAME_LEN];
+            let base_crc = encode_deferred_data_fragment_frame_into::<true>(
+                physical_digest,
+                fragment,
+                &payload,
+                &mut deferred,
+            )?;
+            let payload_crc = crc32fast::hash(&deferred[WAL_V8_FRAME_HEADER_LEN..]);
+            stamp_deferred_data_frame_offset(offset, base_crc, &p0, &mut deferred)?;
+            assert_eq!(deferred, direct);
+
+            let header_prefix: &[u8; 60] = deferred[..60].try_into()?;
+            let stamped_crc = u32::from_be_bytes(deferred[60..64].try_into()?);
+            assert_eq!(stamped_crc, frame_crc(&deferred));
+            assert_eq!(
+                stamped_crc,
+                frame_crc_with_payload_crc(header_prefix, payload_crc)
+            );
+            let decoded = decode_frame_structural(&deferred, offset, &physical_digest, &p0)?;
+            assert_eq!(decoded.kind, WalV8FrameKind::Data);
+
+            // Double-stamping must fail closed.
+            assert!(
+                stamp_deferred_data_frame_offset(offset, base_crc, &p0, &mut deferred).is_err()
+            );
+
+            // Flipping a bit in any frame region must be rejected.
+            if idx < 8 {
+                for pos in [0_usize, 52, 59, 61, 80, WAL_V8_FRAME_LEN - 1] {
+                    let mut corrupt = deferred.clone();
+                    corrupt[pos] ^= 0x01;
+                    assert!(
+                        decode_frame_structural(&corrupt, offset, &physical_digest, &p0).is_err(),
+                        "corrupt frame at byte {pos} must fail decode"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
