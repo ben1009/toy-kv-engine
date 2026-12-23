@@ -7785,8 +7785,6 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             if !warmup.is_zero() {
                 tokio::time::sleep(warmup).await;
             }
-            baseline = collect_counters(&engine)?;
-            cpu_start = process_cpu_times();
             #[cfg(feature = "bench")]
             let wal_io_start = {
                 engine.reset_write_profile_measurements();
@@ -7795,17 +7793,43 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
                     .benchmark_wal_io_diagnostics()
                     .map(WalIoDiagnosticsRecord::from)
             };
+            // Reset write-profile measurements BEFORE taking baseline so warmup
+            // counters are never double-subtracted.
+            baseline = collect_counters(&engine)?;
+            cpu_start = process_cpu_times();
             let measure_start = Instant::now();
             phase.store(1, Ordering::Release);
             if !measure.is_zero() {
                 tokio::time::sleep(measure).await;
             }
-            // Freeze window end BEFORE joining tasks so CPU, engine counters, WAL profile,
-            // and stall profile strictly match the [measure_start, measure_end] window.
+            // Freeze window end with O(1) non-blocking calls ONLY so blocking
+            // diagnostics (e.g. benchmark_wal_file_usage) never pollute drain time
+            // or delay the 30s drain timeout.
             let window_elapsed = measure_start.elapsed();
+            let cpu_window_end = process_cpu_times();
+            #[cfg(feature = "bench")]
+            engine.freeze_rotation_flush_stall_window();
             let stop_start = Instant::now();
             phase.store(2, Ordering::Release);
-            let cpu_window_end = process_cpu_times();
+
+            let mut agg = TimedPointTaskResult::default();
+            tokio::time::timeout(TIMED_DRAIN_TIMEOUT, async {
+                while let Some(joined) = tasks.join_next().await {
+                    let part = joined.context("async writer task panicked")??;
+                    agg.ops_in_window += part.ops_in_window;
+                    agg.ops_total += part.ops_total;
+                    agg.barrier_retries += part.barrier_retries;
+                    agg.barrier_wait_ns += part.barrier_wait_ns;
+                    agg.rot_retries += part.rot_retries;
+                    agg.rot_wait_ns += part.rot_wait_ns;
+                    agg.samples.extend(part.samples);
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("timed_steady post-deadline drain timed out")??;
+            let drain_elapsed = stop_start.elapsed();
+
             let counters_end = collect_counters(&engine)?;
             #[cfg(feature = "bench")]
             let rfs_snap = Some(RotationFlushStallRecord::from(
@@ -7847,24 +7871,6 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             let digest_snap = wal_v8_digest_record(&engine, wal_run_info);
             #[cfg(not(feature = "bench"))]
             let digest_snap: Option<WalV8DigestRecord> = None;
-
-            let mut agg = TimedPointTaskResult::default();
-            tokio::time::timeout(TIMED_DRAIN_TIMEOUT, async {
-                while let Some(joined) = tasks.join_next().await {
-                    let part = joined.context("async writer task panicked")??;
-                    agg.ops_in_window += part.ops_in_window;
-                    agg.ops_total += part.ops_total;
-                    agg.barrier_retries += part.barrier_retries;
-                    agg.barrier_wait_ns += part.barrier_wait_ns;
-                    agg.rot_retries += part.rot_retries;
-                    agg.rot_wait_ns += part.rot_wait_ns;
-                    agg.samples.extend(part.samples);
-                }
-                Ok::<_, anyhow::Error>(())
-            })
-            .await
-            .context("timed_steady post-deadline drain timed out")??;
-            let drain_elapsed = stop_start.elapsed();
             Ok::<_, anyhow::Error>((
                 window_elapsed,
                 drain_elapsed,
@@ -7984,6 +7990,9 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
         let digest_snap = wal_v8_digest_record(&engine, wal_run_info);
         #[cfg(not(feature = "bench"))]
         let digest_snap: Option<WalV8DigestRecord> = None;
+        if !cfg.pitr {
+            engine.drain_flush()?;
+        }
         let window_counters = collect_counters(&engine)?;
         (
             elapsed,
@@ -8018,9 +8027,6 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
     #[cfg(not(feature = "bench"))]
     let mutex_lock_diagnostics = None;
 
-    if !cfg.pitr {
-        engine.drain_flush()?;
-    }
     let counters = collect_counter_delta(&baseline, &window_counters);
     runtime.block_on(engine.close_async())?;
     cleanup.finalize()?;

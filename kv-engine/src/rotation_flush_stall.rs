@@ -1,49 +1,16 @@
 //! Bench-only attribution counters for PITR barrier, V8 WAL rotation/seal,
 //! archive, and memtable flush stalls.
+//!
+//! Uses a single mutex-guarded state so `reset`, `freeze_window`, `start_phase`,
+//! `Drop`, and `snapshot` are linearizable and every phase (including spans
+//! still in progress at `window_start` or `window_end`) is clipped to the exact
+//! `[window_start, window_end]` intersection.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
 const MAX_ROTATION_EVENTS: usize = 256;
-
-/// Aggregated count, total duration, and maximum duration for a single stall phase.
-#[derive(Debug, Default)]
-pub struct StallPhaseStat {
-    count: AtomicU64,
-    total_ns: AtomicU64,
-    max_ns: AtomicU64,
-}
-
-impl StallPhaseStat {
-    /// Record one observed duration.
-    #[inline]
-    pub fn record(&self, elapsed: Duration) {
-        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.total_ns.fetch_add(ns, Ordering::Relaxed);
-        self.max_ns.fetch_max(ns, Ordering::Relaxed);
-    }
-
-    /// Clear accumulated counters.
-    #[inline]
-    pub fn reset(&self) {
-        self.count.store(0, Ordering::Relaxed);
-        self.total_ns.store(0, Ordering::Relaxed);
-        self.max_ns.store(0, Ordering::Relaxed);
-    }
-
-    /// Capture a point-in-time snapshot.
-    #[inline]
-    pub fn snapshot(&self) -> StallPhaseSnapshot {
-        StallPhaseSnapshot {
-            count: self.count.load(Ordering::Relaxed),
-            total_ns: self.total_ns.load(Ordering::Relaxed),
-            max_ns: self.max_ns.load(Ordering::Relaxed),
-        }
-    }
-}
 
 /// Point-in-time snapshot of a single stall phase.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,6 +18,16 @@ pub struct StallPhaseSnapshot {
     pub count: u64,
     pub total_ns: u64,
     pub max_ns: u64,
+}
+
+impl StallPhaseSnapshot {
+    #[inline]
+    fn add_duration(&mut self, elapsed: Duration) {
+        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.count = self.count.saturating_add(1);
+        self.total_ns = self.total_ns.saturating_add(ns);
+        self.max_ns = self.max_ns.max(ns);
+    }
 }
 
 /// Per-rotation timeline record tying a V8 segment rotation to its phase durations.
@@ -67,205 +44,360 @@ pub struct RotationEventSnapshot {
     pub archive_ns: u64,
 }
 
-macro_rules! define_stall_profile {
-    ($($field:ident),+ $(,)?) => {
-        /// Bench-only profile collecting wall-time breakdowns across PITR barrier,
-        /// V8 WAL rotation/seal, archive, and memtable flush paths.
-        #[derive(Debug, Default)]
-        pub struct RotationFlushStallProfile {
-            $(pub $field: StallPhaseStat,)+
-            window_started_at: Mutex<Option<Instant>>,
-            admission_stopped_at: Mutex<Option<Instant>>,
-            rotation_events: Mutex<Vec<RotationEventSnapshot>>,
-        }
-
-        impl RotationFlushStallProfile {
-            /// Clip `[started, ended]` to the active measurement window (if set)
-            /// and record the overlapping duration into `stat`.
-            #[inline]
-            pub fn record_span(&self, stat: &StallPhaseStat, started: Instant, ended: Instant) {
-                if let Some(elapsed) = self.clip_span(started, ended) {
-                    stat.record(elapsed);
-                }
-            }
-
-            /// Clip `[started, now]` to the active measurement window (if set)
-            /// and record the overlapping duration into `stat`.
-            #[inline]
-            pub fn record_since(&self, stat: &StallPhaseStat, started: Instant) {
-                self.record_span(stat, started, Instant::now());
-            }
-
-            #[inline]
-            fn clip_span(&self, started: Instant, ended: Instant) -> Option<Duration> {
-                let ws = *self.window_started_at.lock();
-                if let Some(ws) = ws {
-                    if ended <= ws {
-                        return None;
-                    }
-                    Some(ended.saturating_duration_since(started.max(ws)))
-                } else {
-                    Some(ended.saturating_duration_since(started))
-                }
-            }
-
-            /// Mark the moment commit admission stopped.
-            #[inline]
-            pub fn begin_admission_stopped(&self) {
-                *self.admission_stopped_at.lock() = Some(Instant::now());
-            }
-
-            /// Record elapsed time since commit admission stopped (if armed),
-            /// clipped to the active measurement window.
-            #[inline]
-            pub fn end_admission_stopped(&self) {
-                let Some(started) = self.admission_stopped_at.lock().take() else {
-                    return;
-                };
-                let now = Instant::now();
-                if let Some(elapsed) = self.clip_span(started, now) {
-                    self.pitr_admission_stopped.record(elapsed);
-                    let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-                    let mut events = self.rotation_events.lock();
-                    if let Some(last) = events.last_mut()
-                        && last.admission_stopped_ns == 0
-                    {
-                        last.admission_stopped_ns = ns;
-                    }
-                }
-            }
-
-            /// Append a per-rotation timeline event (bounded at `MAX_ROTATION_EVENTS`).
-            pub fn record_rotation_event(&self, mut event: RotationEventSnapshot, started: Instant) {
-                let ws = *self.window_started_at.lock();
-                event.started_offset_ns = ws.map_or(0, |ws| {
-                    u64::try_from(started.saturating_duration_since(ws).as_nanos())
-                        .unwrap_or(u64::MAX)
-                });
-                let mut events = self.rotation_events.lock();
-                if events.len() < MAX_ROTATION_EVENTS {
-                    events.push(event);
-                }
-            }
-
-            /// Attach archive duration to the matching rotation event (if recorded).
-            pub fn record_rotation_archive(&self, segment_id: u64, elapsed: Duration) {
-                let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-                let mut events = self.rotation_events.lock();
-                if let Some(ev) = events.iter_mut().rev().find(|e| e.segment_id == segment_id) {
-                    ev.archive_ns = ev.archive_ns.saturating_add(ns);
-                }
-            }
-
-            /// Reset phase counters and start a fresh measurement window.
-            /// Intentionally preserves `admission_stopped_at` so an in-progress
-            /// admission stop straddling warmup -> measure is clipped instead of lost.
-            pub fn reset(&self) {
-                $(self.$field.reset();)+
-                self.rotation_events.lock().clear();
-                *self.window_started_at.lock() = Some(Instant::now());
-            }
-
-            /// Snapshot every phase counter, folding any in-progress admission stop
-            /// (clipped to `[window_started_at, now]`) without clearing the arm flag.
-            pub fn snapshot(&self) -> RotationFlushStallSnapshot {
-                let now = Instant::now();
-                let mut pitr_admission_stopped = self.pitr_admission_stopped.snapshot();
-                let admission_stopped_in_progress_ns = self
-                    .admission_stopped_at
-                    .lock()
-                    .and_then(|started| self.clip_span(started, now))
-                    .map_or(0, |elapsed| {
-                        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-                        pitr_admission_stopped.count =
-                            pitr_admission_stopped.count.saturating_add(1);
-                        pitr_admission_stopped.total_ns =
-                            pitr_admission_stopped.total_ns.saturating_add(ns);
-                        pitr_admission_stopped.max_ns = pitr_admission_stopped.max_ns.max(ns);
-                        ns
-                    });
-                let mut snap = RotationFlushStallSnapshot {
-                    $($field: self.$field.snapshot(),)+
-                    admission_stopped_in_progress_ns,
-                    rotation_events: self.rotation_events.lock().clone(),
-                };
-                snap.pitr_admission_stopped = pitr_admission_stopped;
-                snap
-            }
-        }
-
-        /// Point-in-time snapshot of all rotation/flush/PITR stall phases.
-        #[derive(Clone, Debug, Default, PartialEq, Eq)]
-        pub struct RotationFlushStallSnapshot {
-            $(pub $field: StallPhaseSnapshot,)+
-            pub admission_stopped_in_progress_ns: u64,
-            pub rotation_events: Vec<RotationEventSnapshot>,
-        }
-    };
+/// RAII guard that removes an active span on drop and folds its clipped
+/// duration into the owning [`RotationFlushStallProfile`].
+pub struct PhaseSpanGuard<'a> {
+    profile: &'a RotationFlushStallProfile,
+    token: u64,
 }
 
-define_stall_profile!(
-    pitr_barrier_lock_wait,
-    pitr_admission_stopped,
-    pitr_stop_admission_capture,
-    pitr_reconcile_before_seal,
-    v8_seal_sync_wal,
-    v8_seal_persist_active_boundary,
-    v8_seal_wait_segments_lock,
-    v8_seal_wait_state_lock,
-    v8_seal_wait_active_memtable_lock,
-    v8_seal_prepare,
-    v8_seal_persist_started,
-    v8_seal_install_sidecar,
-    v8_seal_persist_sealed,
-    v8_seal_install_successor,
-    v8_seal_total,
-    pitr_archive_total,
-    flush_wait_state_lock,
-    flush_build_sst,
-    flush_manifest_and_publish,
-    flush_total,
-);
+impl Drop for PhaseSpanGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.profile.finish_token(self.token);
+    }
+}
+
+#[inline]
+fn clip_interval(
+    started: Instant,
+    ended: Instant,
+    window_start: Option<Instant>,
+    window_end: Option<Instant>,
+) -> Option<Duration> {
+    let eff_start = window_start.map_or(started, |ws| started.max(ws));
+    let eff_end = window_end.map_or(ended, |we| ended.min(we));
+    if eff_end > eff_start {
+        Some(eff_end.duration_since(eff_start))
+    } else {
+        None
+    }
+}
+
+/// Identifier for one tracked rotation/flush/PITR stall phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum StallPhaseId {
+    PitrBarrierLockWait = 0,
+    PitrAdmissionStopped = 1,
+    PitrStopAdmissionCapture = 2,
+    PitrReconcileBeforeSeal = 3,
+    V8SealSyncWal = 4,
+    V8SealPersistActiveBoundary = 5,
+    V8SealWaitSegmentsLock = 6,
+    V8SealWaitStateLock = 7,
+    V8SealWaitActiveMemtableLock = 8,
+    V8SealPrepare = 9,
+    V8SealPersistStarted = 10,
+    V8SealInstallSidecar = 11,
+    V8SealPersistSealed = 12,
+    V8SealInstallSuccessor = 13,
+    V8SealTotal = 14,
+    PitrArchiveTotal = 15,
+    FlushWaitStateLock = 16,
+    FlushBuildSst = 17,
+    FlushManifestAndPublish = 18,
+    FlushTotal = 19,
+}
+
+const NUM_STALL_PHASES: usize = 20;
+
+#[derive(Debug, Default)]
+struct StallProfileState {
+    window_start: Option<Instant>,
+    window_end: Option<Instant>,
+    next_token: u64,
+    active_spans: Vec<(u64, StallPhaseId, Instant)>,
+    admission_stopped_token: Option<u64>,
+    stats: [StallPhaseSnapshot; NUM_STALL_PHASES],
+    rotation_events: Vec<RotationEventSnapshot>,
+}
+
+/// Point-in-time snapshot of all rotation/flush/PITR stall phases.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RotationFlushStallSnapshot {
+    pub pitr_barrier_lock_wait: StallPhaseSnapshot,
+    pub pitr_admission_stopped: StallPhaseSnapshot,
+    pub pitr_stop_admission_capture: StallPhaseSnapshot,
+    pub pitr_reconcile_before_seal: StallPhaseSnapshot,
+    pub v8_seal_sync_wal: StallPhaseSnapshot,
+    pub v8_seal_persist_active_boundary: StallPhaseSnapshot,
+    pub v8_seal_wait_segments_lock: StallPhaseSnapshot,
+    pub v8_seal_wait_state_lock: StallPhaseSnapshot,
+    pub v8_seal_wait_active_memtable_lock: StallPhaseSnapshot,
+    pub v8_seal_prepare: StallPhaseSnapshot,
+    pub v8_seal_persist_started: StallPhaseSnapshot,
+    pub v8_seal_install_sidecar: StallPhaseSnapshot,
+    pub v8_seal_persist_sealed: StallPhaseSnapshot,
+    pub v8_seal_install_successor: StallPhaseSnapshot,
+    pub v8_seal_total: StallPhaseSnapshot,
+    pub pitr_archive_total: StallPhaseSnapshot,
+    pub flush_wait_state_lock: StallPhaseSnapshot,
+    pub flush_build_sst: StallPhaseSnapshot,
+    pub flush_manifest_and_publish: StallPhaseSnapshot,
+    pub flush_total: StallPhaseSnapshot,
+    pub admission_stopped_in_progress_ns: u64,
+    pub rotation_events: Vec<RotationEventSnapshot>,
+}
+
+/// Bench-only profile collecting wall-time breakdowns across PITR barrier,
+/// V8 WAL rotation/seal, archive, and memtable flush paths.
+#[derive(Debug, Default)]
+pub struct RotationFlushStallProfile {
+    state: Mutex<StallProfileState>,
+}
+
+impl RotationFlushStallProfile {
+    /// Start tracking an active span for `phase`; the clipped duration is
+    /// recorded when the returned guard is dropped (and folded as in-progress
+    /// if `snapshot()` is called before drop).
+    #[inline]
+    pub fn start_phase(&self, phase: StallPhaseId) -> PhaseSpanGuard<'_> {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        let token = state.next_token;
+        state.next_token = state.next_token.wrapping_add(1);
+        state.active_spans.push((token, phase, now));
+        PhaseSpanGuard {
+            profile: self,
+            token,
+        }
+    }
+
+    #[inline]
+    fn finish_token(&self, token: u64) -> Option<Duration> {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        let idx = state
+            .active_spans
+            .iter()
+            .position(|(t, _, _)| *t == token)?;
+        let (_, phase, started) = state.active_spans.swap_remove(idx);
+        let clipped = clip_interval(started, now, state.window_start, state.window_end);
+        if let Some(elapsed) = clipped {
+            state.stats[phase as usize].add_duration(elapsed);
+        }
+        clipped
+    }
+
+    /// Mark the moment commit admission stopped.
+    #[inline]
+    pub fn begin_admission_stopped(&self) {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        if let Some(old_token) = state.admission_stopped_token.take()
+            && let Some(idx) = state
+                .active_spans
+                .iter()
+                .position(|(t, _, _)| *t == old_token)
+        {
+            let (_, phase, started) = state.active_spans.swap_remove(idx);
+            if let Some(elapsed) = clip_interval(started, now, state.window_start, state.window_end)
+            {
+                state.stats[phase as usize].add_duration(elapsed);
+            }
+        }
+        let token = state.next_token;
+        state.next_token = state.next_token.wrapping_add(1);
+        state
+            .active_spans
+            .push((token, StallPhaseId::PitrAdmissionStopped, now));
+        state.admission_stopped_token = Some(token);
+    }
+
+    /// Record elapsed time since commit admission stopped (if armed),
+    /// clipped to `[window_start, window_end]`.
+    #[inline]
+    pub fn end_admission_stopped(&self) {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        let Some(token) = state.admission_stopped_token.take() else {
+            return;
+        };
+        let Some(idx) = state.active_spans.iter().position(|(t, _, _)| *t == token) else {
+            return;
+        };
+        let (_, phase, started) = state.active_spans.swap_remove(idx);
+        if let Some(elapsed) = clip_interval(started, now, state.window_start, state.window_end) {
+            state.stats[phase as usize].add_duration(elapsed);
+            let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+            if let Some(last) = state.rotation_events.last_mut()
+                && last.admission_stopped_ns == 0
+            {
+                last.admission_stopped_ns = ns;
+            }
+        }
+    }
+
+    /// Append a per-rotation timeline event (bounded at `MAX_ROTATION_EVENTS`).
+    pub fn record_rotation_event(&self, mut event: RotationEventSnapshot, started: Instant) {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        if clip_interval(started, now, state.window_start, state.window_end).is_none() {
+            return;
+        }
+        event.started_offset_ns = state.window_start.map_or(0, |ws| {
+            u64::try_from(started.saturating_duration_since(ws).as_nanos()).unwrap_or(u64::MAX)
+        });
+        if state.rotation_events.len() < MAX_ROTATION_EVENTS {
+            state.rotation_events.push(event);
+        }
+    }
+
+    /// Attach archive duration to the matching rotation event (if recorded),
+    /// clipped to `[window_start, window_end]`.
+    pub fn record_rotation_archive(&self, segment_id: u64, started: Instant) {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        let Some(elapsed) = clip_interval(started, now, state.window_start, state.window_end)
+        else {
+            return;
+        };
+        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        if let Some(ev) = state
+            .rotation_events
+            .iter_mut()
+            .rev()
+            .find(|e| e.segment_id == segment_id)
+        {
+            ev.archive_ns = ev.archive_ns.saturating_add(ns);
+        }
+    }
+
+    /// Reset accumulated stats and open a fresh measurement window starting now.
+    /// Preserves `active_spans` (including any in-progress admission stop) so
+    /// spans straddling warmup -> measure are clipped instead of dropped.
+    pub fn reset(&self) {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        state.stats = [StallPhaseSnapshot::default(); NUM_STALL_PHASES];
+        state.rotation_events.clear();
+        state.window_start = Some(now);
+        state.window_end = None;
+    }
+
+    /// Freeze the upper bound of the measurement window at `now` (O(1), non-blocking).
+    pub fn freeze_window(&self) {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        if state.window_end.is_none() {
+            state.window_end = Some(now);
+        }
+    }
+
+    /// Snapshot every phase counter, folding ALL still-active spans clipped to
+    /// `[window_start, window_end.unwrap_or(now)]` without mutating state.
+    pub fn snapshot(&self) -> RotationFlushStallSnapshot {
+        let now = Instant::now();
+        let state = self.state.lock();
+        let mut stats = state.stats;
+        let effective_end = state.window_end.unwrap_or(now);
+        let mut admission_stopped_in_progress_ns = 0_u64;
+        for &(token, phase, started) in &state.active_spans {
+            if let Some(elapsed) =
+                clip_interval(started, effective_end, state.window_start, state.window_end)
+            {
+                stats[phase as usize].add_duration(elapsed);
+                if state.admission_stopped_token == Some(token) {
+                    admission_stopped_in_progress_ns =
+                        u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+                }
+            }
+        }
+        RotationFlushStallSnapshot {
+            pitr_barrier_lock_wait: stats[StallPhaseId::PitrBarrierLockWait as usize],
+            pitr_admission_stopped: stats[StallPhaseId::PitrAdmissionStopped as usize],
+            pitr_stop_admission_capture: stats[StallPhaseId::PitrStopAdmissionCapture as usize],
+            pitr_reconcile_before_seal: stats[StallPhaseId::PitrReconcileBeforeSeal as usize],
+            v8_seal_sync_wal: stats[StallPhaseId::V8SealSyncWal as usize],
+            v8_seal_persist_active_boundary: stats
+                [StallPhaseId::V8SealPersistActiveBoundary as usize],
+            v8_seal_wait_segments_lock: stats[StallPhaseId::V8SealWaitSegmentsLock as usize],
+            v8_seal_wait_state_lock: stats[StallPhaseId::V8SealWaitStateLock as usize],
+            v8_seal_wait_active_memtable_lock: stats
+                [StallPhaseId::V8SealWaitActiveMemtableLock as usize],
+            v8_seal_prepare: stats[StallPhaseId::V8SealPrepare as usize],
+            v8_seal_persist_started: stats[StallPhaseId::V8SealPersistStarted as usize],
+            v8_seal_install_sidecar: stats[StallPhaseId::V8SealInstallSidecar as usize],
+            v8_seal_persist_sealed: stats[StallPhaseId::V8SealPersistSealed as usize],
+            v8_seal_install_successor: stats[StallPhaseId::V8SealInstallSuccessor as usize],
+            v8_seal_total: stats[StallPhaseId::V8SealTotal as usize],
+            pitr_archive_total: stats[StallPhaseId::PitrArchiveTotal as usize],
+            flush_wait_state_lock: stats[StallPhaseId::FlushWaitStateLock as usize],
+            flush_build_sst: stats[StallPhaseId::FlushBuildSst as usize],
+            flush_manifest_and_publish: stats[StallPhaseId::FlushManifestAndPublish as usize],
+            flush_total: stats[StallPhaseId::FlushTotal as usize],
+            admission_stopped_in_progress_ns,
+            rotation_events: state.rotation_events.clone(),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn reset_preserves_in_progress_admission_stop_and_clips_to_window() {
+    fn in_progress_spans_are_clipped_to_window_start_and_end() {
         let profile = RotationFlushStallProfile::default();
         profile.begin_admission_stopped();
+        let _seal_prepare = profile.start_phase(StallPhaseId::V8SealPrepare);
+        let _flush_build = profile.start_phase(StallPhaseId::FlushBuildSst);
+        let _archive = profile.start_phase(StallPhaseId::PitrArchiveTotal);
         std::thread::sleep(Duration::from_millis(20));
 
-        // Reset starts the window without disarming the in-progress stop.
+        // Reset opens window_start without clearing any active spans.
         profile.reset();
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(25));
+        profile.freeze_window();
+        std::thread::sleep(Duration::from_millis(25));
 
-        let mid = profile.snapshot();
-        assert_eq!(mid.pitr_admission_stopped.count, 1);
-        assert!(mid.admission_stopped_in_progress_ns > 0);
-        // Clipped duration must be strictly less than the full 40 ms elapsed wall time
-        // (allow generous scheduling headroom; just assert > 5 ms and bounded).
-        assert!(mid.admission_stopped_in_progress_ns >= 5_000_000);
+        let snap = profile.snapshot();
+        for (name, stat) in [
+            ("admission", snap.pitr_admission_stopped),
+            ("seal_prepare", snap.v8_seal_prepare),
+            ("flush_build", snap.flush_build_sst),
+            ("archive", snap.pitr_archive_total),
+        ] {
+            assert_eq!(stat.count, 1, "{name} should be counted once");
+            assert!(
+                stat.total_ns >= 10_000_000 && stat.total_ns <= 45_000_000,
+                "{name} expected clipped to ~25ms window, got {}ns",
+                stat.total_ns
+            );
+        }
+        assert!(snap.admission_stopped_in_progress_ns > 0);
 
+        // Dropping/ending after freeze_window keeps the exact frozen duration.
+        drop((_seal_prepare, _flush_build, _archive));
         profile.end_admission_stopped();
         let after = profile.snapshot();
-        assert_eq!(after.pitr_admission_stopped.count, 1);
+        assert_eq!(after.pitr_admission_stopped, snap.pitr_admission_stopped);
+        assert_eq!(after.v8_seal_prepare, snap.v8_seal_prepare);
+        assert_eq!(after.flush_build_sst, snap.flush_build_sst);
+        assert_eq!(after.pitr_archive_total, snap.pitr_archive_total);
         assert_eq!(after.admission_stopped_in_progress_ns, 0);
-        assert!(after.pitr_admission_stopped.total_ns >= mid.admission_stopped_in_progress_ns);
     }
 
     #[test]
-    fn spans_ending_before_window_start_are_ignored() {
+    fn spans_outside_window_contribute_zero() {
         let profile = RotationFlushStallProfile::default();
-        let before_start = Instant::now();
-        let before_end = before_start + Duration::from_millis(1);
-        std::thread::sleep(Duration::from_millis(5));
+        {
+            let _before = profile.start_phase(StallPhaseId::V8SealPrepare);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         profile.reset();
+        std::thread::sleep(Duration::from_millis(5));
+        profile.freeze_window();
+        {
+            let _after = profile.start_phase(StallPhaseId::FlushTotal);
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
-        profile.record_span(&profile.v8_seal_prepare, before_start, before_end);
         let snap = profile.snapshot();
         assert_eq!(snap.v8_seal_prepare.count, 0);
         assert_eq!(snap.v8_seal_prepare.total_ns, 0);
+        assert_eq!(snap.flush_total.count, 0);
+        assert_eq!(snap.flush_total.total_ns, 0);
     }
 }
