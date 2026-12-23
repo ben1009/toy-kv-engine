@@ -255,14 +255,14 @@
       "sync_count": 6440,
       "fdatasync_us_mean": 46.0,
       "frontier_writes": 6440,
-      "worker_data_sqes": null,
-      "worker_fsync_sqes": null,
       "worker_packed_data_frames": 64535,
       "worker_packed_tickets": 188084,
       "worker_solo_deferred_data_frames": 7819,
       "worker_deferred_placement_cpu_ms": 214.45,
       "worker_deferred_stamp_cpu_ms": 3.74,
-      "worker_packed_encode_cpu_ms": 75.53
+      "worker_packed_encode_cpu_ms": 75.53,
+      "worker_data_sqes_submitted": 18517,
+      "worker_fsync_sqe_count": 6440
     },
     {
       "run_id": "02-purewal-diag-c512_1k",
@@ -310,14 +310,14 @@
       "sync_count": 3767,
       "fdatasync_us_mean": 86.84,
       "frontier_writes": 3767,
-      "worker_data_sqes": null,
-      "worker_fsync_sqes": null,
       "worker_packed_data_frames": 87783,
       "worker_packed_tickets": 256185,
       "worker_solo_deferred_data_frames": 394,
       "worker_deferred_placement_cpu_ms": 291.84,
       "worker_deferred_stamp_cpu_ms": 0.19,
-      "worker_packed_encode_cpu_ms": 99.44
+      "worker_packed_encode_cpu_ms": 99.44,
+      "worker_data_sqes_submitted": 9264,
+      "worker_fsync_sqe_count": 3767
     },
     {
       "run_id": "03-purewal-diag-c1024_1k",
@@ -365,14 +365,14 @@
       "sync_count": 5643,
       "fdatasync_us_mean": 50.61,
       "frontier_writes": 5643,
-      "worker_data_sqes": null,
-      "worker_fsync_sqes": null,
       "worker_packed_data_frames": 68832,
       "worker_packed_tickets": 200713,
       "worker_solo_deferred_data_frames": 4617,
       "worker_deferred_placement_cpu_ms": 241.18,
       "worker_deferred_stamp_cpu_ms": 2.27,
-      "worker_packed_encode_cpu_ms": 80.45
+      "worker_packed_encode_cpu_ms": 80.45,
+      "worker_data_sqes_submitted": 15573,
+      "worker_fsync_sqe_count": 5641
     },
     {
       "run_id": "04-purewal-diag-c2048_1k",
@@ -420,14 +420,14 @@
       "sync_count": 6762,
       "fdatasync_us_mean": 40.54,
       "frontier_writes": 6762,
-      "worker_data_sqes": null,
-      "worker_fsync_sqes": null,
       "worker_packed_data_frames": 62641,
       "worker_packed_tickets": 181310,
       "worker_solo_deferred_data_frames": 7081,
       "worker_deferred_placement_cpu_ms": 212.7,
       "worker_deferred_stamp_cpu_ms": 3.41,
-      "worker_packed_encode_cpu_ms": 72.84
+      "worker_packed_encode_cpu_ms": 72.84,
+      "worker_data_sqes_submitted": 20298,
+      "worker_fsync_sqe_count": 6755
     },
     {
       "run_id": "05-purewal-diag-c512_256b",
@@ -475,14 +475,14 @@
       "sync_count": 6571,
       "fdatasync_us_mean": 37.35,
       "frontier_writes": 6571,
-      "worker_data_sqes": null,
-      "worker_fsync_sqes": null,
       "worker_packed_data_frames": 30652,
       "worker_packed_tickets": 273273,
       "worker_solo_deferred_data_frames": 1462,
       "worker_deferred_placement_cpu_ms": 244.64,
       "worker_deferred_stamp_cpu_ms": 0.81,
-      "worker_packed_encode_cpu_ms": 39.06
+      "worker_packed_encode_cpu_ms": 39.06,
+      "worker_data_sqes_submitted": 16053,
+      "worker_fsync_sqe_count": 6571
     },
     {
       "run_id": "06-purewal-diag-c2048_256b",
@@ -530,14 +530,14 @@
       "sync_count": 8215,
       "fdatasync_us_mean": 27.08,
       "frontier_writes": 8215,
-      "worker_data_sqes": null,
-      "worker_fsync_sqes": null,
       "worker_packed_data_frames": 28469,
       "worker_packed_tickets": 183282,
       "worker_solo_deferred_data_frames": 3658,
       "worker_deferred_placement_cpu_ms": 175.98,
       "worker_deferred_stamp_cpu_ms": 1.78,
-      "worker_packed_encode_cpu_ms": 33.31
+      "worker_packed_encode_cpu_ms": 33.31,
+      "worker_data_sqes_submitted": 26828,
+      "worker_fsync_sqe_count": 8204
     }
   ],
   "peak_rss_note": "Omitted: initial Suite 4 runner used RUSAGE_CHILDREN (cumulative child max = 850.59 MiB from prior cargo build); fixed to os.wait4() in scripts/run_pure_wal_sat_z3.py."

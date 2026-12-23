@@ -126,10 +126,18 @@ def verify_device_idle(dev: str, *, quiet_s: float = 1.0, timeout_s: float = 60.
         else:
             quiet_start = None
         prev = cur
+    raise RuntimeError(f"Device {dev} did not become idle within {timeout_s}s")
 
 
 def patch_max_segment_bytes() -> str:
+    head = run_cmd(["git", "rev-parse", "HEAD"], cwd=REPO_DIR, capture=True).stdout.strip()
+    if head != PINNED_SHA:
+        raise RuntimeError(f"Checkout HEAD mismatch: {head} != {PINNED_SHA}")
     wp_path = REPO_DIR / "kv-engine" / "src" / "bin" / "write-perf.rs"
+    dirty = run_cmd(["git", "status", "--porcelain"], cwd=REPO_DIR, capture=True).stdout.splitlines()
+    for line in dirty:
+        if not line.strip().endswith("kv-engine/src/bin/write-perf.rs"):
+            raise RuntimeError(f"Unexpected dirty file in checkout: {line}")
     text = wp_path.read_text()
     old = "512 * 1024 * 1024_u64"
     new = "1024 * 1024 * 1024_u64"
@@ -265,7 +273,8 @@ def run_cmd_with_rusage(
             s1 = None
             target_start = t_start + 0.25
             target_end = t_start + 0.85
-            while Path(f"/proc/{proc.pid}").exists():
+            sample_deadline = t_start + 1.5
+            while time.monotonic() < sample_deadline and os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
                 now = time.monotonic()
                 if s0 is None and now >= target_start:
                     cand = snapshot_proc_threads(proc.pid)
@@ -409,10 +418,13 @@ def summarize_run(entry: dict, payload: dict, disk_delta: dict[str, int], wall_s
         commit_groups = wp.get("commit_groups") or 0
         commit_buffers = wp.get("commit_buffers") or 0
         commit_bytes = wp.get("commit_bytes") or 0
+        wal_io_stable = wp.get("wal_io_stable") is True
         wal_io_s = wp.get("wal_io_start") or {}
         wal_io_e = wp.get("wal_io_end") or {}
 
         def io_delta(k: str):
+            if not wal_io_stable:
+                return None
             a = wal_io_s.get(k)
             b = wal_io_e.get(k)
             if isinstance(a, (int, float)) and isinstance(b, (int, float)):
@@ -445,8 +457,8 @@ def summarize_run(entry: dict, payload: dict, disk_delta: dict[str, int], wall_s
                 "sync_count": sync_cnt,
                 "fdatasync_us_mean": round(fdatasync_ns / sync_cnt / 1000.0, 2) if sync_cnt > 0 else None,
                 "frontier_writes": wp.get("frontier_writes"),
-                "worker_data_sqes": io_delta("worker_data_sqes"),
-                "worker_fsync_sqes": io_delta("worker_fsync_sqes"),
+                "worker_data_sqes_submitted": io_delta("worker_data_sqes_submitted"),
+                "worker_fsync_sqe_count": io_delta("worker_fsync_sqe_count"),
                 "worker_packed_data_frames": io_delta("worker_packed_data_frames"),
                 "worker_packed_tickets": io_delta("worker_packed_tickets"),
                 "worker_solo_deferred_data_frames": io_delta("worker_solo_deferred_data_frames"),

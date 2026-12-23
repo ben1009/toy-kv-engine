@@ -55,16 +55,16 @@ Measured with `--target-sst-size 2147483648 --memtable-limit 8 --warmup-secs 0 -
 
 ### Diagnostic Attribution (`--features bench`, `/proc/<pid>/task` `dt ≈ 0.59s`)
 
-Full data: `pure-wal/diag_runs.csv`. All 6 diagnostic runs reported `wal_io_stable: true`. `tokio_worker_cpu_sum_pct` and `tokio_worker_cpu_max_pct` in `pure-wal/diag_runs.csv` and `pure-wal/summary.json` were recomputed from the raw `run-metadata.json` (`thread_stats.by_comm["tokio-rt-worker"]` and `thread_stats.top_threads`) after fixing the 15-char Linux thread-name prefix match (`tokio-rt-worker` vs `tokio-runtime-w`) in both runner scripts.
+Full data: `pure-wal/diag_runs.csv`. All 6 diagnostic runs reported `wal_io_stable: true`. `tokio_worker_cpu_sum_pct` and `tokio_worker_cpu_max_pct` were recomputed from raw `run-metadata.json` (`thread_stats.by_comm["tokio-rt-worker"]` and `thread_stats.top_threads`) after fixing the 15-char Linux thread-name prefix match (`tokio-rt-worker` vs `tokio-runtime-w`), and `worker_data_sqes_submitted` / `worker_fsync_sqe_count` were recomputed from `wal_io_end - wal_io_start` using the exact emitted counter names in both runner scripts.
 
-| Run | TPS | `wal-io-worker` | `tokio-rt-worker` sum (max/thread) | Extent thread | Avg Group | Occ Mean (`W=512`) | Credit Wait µs | Prep Wait µs | `fdatasync` µs | Syncs | `wal_bpo` | SQE Max |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `c128_1k` | 195,598 | **88.80%** | 565.24% (71.72%) | 6.83% | 30.42 | 75.53 | 0.24 | 78.28 | 46.00 | 6,440 | 1,513.2 | 12 |
-| `c512_1k` | 255,647 | **90.16%** | **683.89% (86.76%)** | 6.80% | **68.13** | **260.89** | 0.24 | 582.80 | 86.84 | **3,767** | **1,409.5** | 7 |
-| `c1024_1k` | 203,960 | **91.90%** | 650.12% (85.09%) | 6.81% | 36.43 | 107.48 | **1,192.58** | 1,176.63 | 50.61 | 5,643 | 1,470.4 | 21 |
-| `c2048_1k` | 185,683 | **91.75%** | 626.94% (79.85%) | 5.10% | 27.93 | 74.76 | **7,114.76** | 1,138.85 | 40.54 | 6,762 | 1,525.6 | 10 |
-| `c512_256b` | 273,722 | **93.81%** | **692.47% (88.69%)** | 1.71% | **41.82** | **103.99** | 0.21 | 802.23 | 37.35 | **6,571** | **479.2** | 8 |
-| `c2048_256b` | 184,568 | **90.37%** | 608.72% (76.73%) | 1.71% | 22.81 | 58.66 | **6,997.02** | 972.65 | 27.08 | 8,215 | 707.5 | 12 |
+| Run | TPS | `wal-io-worker` | `tokio-rt-worker` sum (max/thread) | Extent thread | Avg Group | Occ Mean (`W=512`) | Credit Wait µs | Prep Wait µs | `fdatasync` µs | Syncs | Data SQEs | Fsync SQEs | `wal_bpo` | SQE Max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `c128_1k` | 195,598 | **88.80%** | 565.24% (71.72%) | 6.83% | 30.42 | 75.53 | 0.24 | 78.28 | 46.00 | 6,440 | 18,517 | 6,440 | 1,513.2 | 12 |
+| `c512_1k` | 255,647 | **90.16%** | **683.89% (86.76%)** | 6.80% | **68.13** | **260.89** | 0.24 | 582.80 | 86.84 | **3,767** | **9,264** | **3,767** | **1,409.5** | 7 |
+| `c1024_1k` | 203,960 | **91.90%** | 650.12% (85.09%) | 6.81% | 36.43 | 107.48 | **1,192.58** | 1,176.63 | 50.61 | 5,643 | 15,573 | 5,641 | 1,470.4 | 21 |
+| `c2048_1k` | 185,683 | **91.75%** | 626.94% (79.85%) | 5.10% | 27.93 | 74.76 | **7,114.76** | 1,138.85 | 40.54 | 6,762 | 20,298 | 6,755 | 1,525.6 | 10 |
+| `c512_256b` | 273,722 | **93.81%** | **692.47% (88.69%)** | 1.71% | **41.82** | **103.99** | 0.21 | 802.23 | 37.35 | **6,571** | **16,053** | **6,571** | **479.2** | 8 |
+| `c2048_256b` | 184,568 | **90.37%** | 608.72% (76.73%) | 1.71% | 22.81 | 58.66 | **6,997.02** | 972.65 | 27.08 | 8,215 | 26,828 | 8,204 | 707.5 | 12 |
 
 **Key diagnostic insight**:
 - At `C512`, `wal-io-worker` is already at **`90.2%–93.8%` of a single core** and the 8 Tokio runtime threads average **`85.5%–86.6%` CPU each** (max single thread **`86.8%–88.7%`**).
@@ -89,9 +89,24 @@ Measured with `--target-sst-size 536870912 --memtable-limit 8 --warmup-secs 2 --
 | `c1024_1k` | 32,202.3 | 4,567.6 | 6,843.9 | **5,828,428.4** | 9,738.5 | 2.90 | 1.93 | 191.8 | 1,729.7 |
 | `c2048_1k` | 30,499.1 | 10,037.6 | 12,695.1 | 13,974.0 | 10,258.8 | 2.88 | 2.64 | 191.7 | 1,923.9 |
 
+### Suite 1 Diagnostic Summary (`sustained-10s/diag_runs.csv`, recomputed from raw `result.json` & `run-metadata.json`)
+
+All 6 runs report `wal_io_stable: false` (segment rotation occurred during the run), so `wal_io_end - wal_io_start` worker deltas are intentionally left blank. Notably, `raw_by_comm["tokio-rt-worker"]` shows one thread pinned at `91.3%–99.4%` alongside 8 threads at `20%–36%`.
+
+| Run | TPS | Avg Group | Credit Wait µs | Prep Wait µs | `fdatasync` µs | Syncs | `wal_bpo` | `tokio-rt-worker` sum (max/thread) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01-diag-c128_1k` | 51,154 | 29.91 | 0.22 | 84.63 | 46.14 | 27,966 | 2,480.8 | 251.3% (91.3%) |
+| `02-diag-c512_1k` | 63,956 | 66.39 | 0.20 | 526.34 | 85.77 | 15,144 | 2,214.3 | 320.1% (91.7%) |
+| `03-diag-c1024_1k` | 55,068 | 38.42 | 794.45 | 1,084.73 | 53.07 | 23,251 | 2,364.5 | 379.5% (92.3%) |
+| `04-diag-c2048_1k` | 50,229 | 28.62 | 6,201.44 | 1,492.06 | 41.61 | 29,006 | 2,481.8 | 367.7% (91.3%) |
+| `05-diag-c512_256b` | 72,519 | 36.85 | 0.23 | 844.87 | 32.63 | 47,481 | 735.5 | 275.0% (95.8%) |
+| `06-diag-c2048_256b` | 52,497 | 21.04 | 6,840.80 | 1,344.11 | 26.00 | 51,685 | 1,203.6 | 374.5% (99.4%) |
+
 Notes:
-- In Suite 1 (`sustained-10s/diag_runs.csv`), `wal_io_worker_cpu_pct` was recorded as `0.0%` because `taskset` wrapped `write-perf` and `proc.pid` pointed to `taskset`. That sampling bug was fixed in Suite 4 by using `preexec_fn=os.sched_setaffinity(...)`.
+- **Worker CPU sampling**: In Suite 1 (`sustained-10s/diag_runs.csv`), `wal_io_worker_cpu_pct` was `0.0%` because `taskset` `execve`s in place and the sampled `wal-io-worker` thread had been rotated/replaced across segment rotations (not because `taskset` wrapped `write-perf`).
 - **Measurement-window accounting**: `measure_elapsed_ms` ranged from **`10,233.9 ms` to `16,906.6 ms`** (15/30 runs exceeded 12 s, including all `256B` runs) because `write-perf`'s timed mode includes post-deadline in-flight task drain in `measure_elapsed_ms`. Future sustained-stall attribution runs should record the fixed 10 s measurement window and post-deadline drain duration separately to avoid conflating steady-state throughput with stall recovery time.
+- **Device BW/QD window**: `/proc/diskstats` deltas span the full process lifetime (startup, warmup, measurement, and teardown), so `device_nvme_mib_per_s` and `device_avg_qd` are whole-process averages rather than strictly measurement-window averages.
+- **Warmup inclusion & historical patch**: In Suite 1, `reset_write_profile()` ran before the 2 s warmup, so `wal_pipeline` counters and wait distributions include warmup. `scripts/write-perf-steady-duration.patch` is retained verbatim for reproducibility of this experiment (SHA-256 `34b9d6c8979879942e9f2256fb13c06030560c296b7d02c4afde4a0021f1cffe`); its known harness limitations (unupdated test `HarnessConfig` struct literals, unconditional 512 MiB PITR override scope, and warmup inclusion in `wal_pipeline`) will be addressed in a clean harness for the Rotation/Flush Stall Attribution stage.
 
 ---
 
@@ -116,7 +131,7 @@ Full 30-run table: `sustained-10s/fio_runs.csv`. Key saturation points:
 
 ## Implications and Recommended Next Steps
 
-1. **The single SSD is NOT the bottleneck** (even for `4 KiB` writes, `QD=0.44–0.47` vs `fio` `QD=16` `2.56 GiB/s` / `240K–367K` IOPS; note that `fio` uses a different durability protocol than V8 WAL, so the bandwidth ratio does not translate linearly to a TPS multiplier).
+1. **The single SSD is NOT the bottleneck**: for `4 KiB` writes, raw `fio` peaks at **`1,435.51 MiB/s` / `367,487.5 IOPS` (async, `QD=16`)** and **`935.73 MiB/s` / `239,544.1 IOPS` (`fdatasync`, `QD=16`)**; the **`2,560 MiB/s`** figure is the `16 KiB` / `64 KiB` larger-block ceiling. In Suite 4, `wal` writes reach `245.5–604.6 MiB/s` at `QD=0.44–0.76` (whole-process average). Note that `fio` uses a different durability protocol than V8 WAL, so the bandwidth ratio does not translate linearly to a TPS multiplier.
 2. **Rotation / Flush stall attribution (highest priority)**:
    - Under continuous writes beyond 1 segment, `512 MiB` PITR rotation + flush collapses throughput from `300K → 76.2K TPS` (`-74.6%`, `256B`) and `269.7K → 35.2K TPS` (`-86.9%`, `1 KiB`), with **`~5.8 s` P99.9 stalls**. Break down Seal, Rotation, Flush, PITR barrier, and Admission retry durations to locate the exact source of the multi-second stalls.
 3. **Fix sustained throughput and multi-second tail latency** based on the attribution results.

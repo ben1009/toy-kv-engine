@@ -396,9 +396,31 @@ def summarize_wal_run(entry: dict, payload: dict, disk_delta: dict[str, int], wa
 
     if entry["suite"] == "diag":
         wp = res.get("wal_pipeline") or {}
-        io_diag = wp.get("wal_io_diagnostics") or {}
-        sync_diag = wp.get("wal_sync_diagnostics") or {}
         ts = thread_stats or {}
+        occ_samples = wp.get("v8_inflight_tickets_event_sampled_occupancy_samples") or 0
+        occ_sum = wp.get("v8_inflight_tickets_event_sampled_occupancy_sum") or 0
+        credit_cnt = wp.get("native_async_credit_wait_count") or 0
+        credit_ns = wp.get("native_async_credit_wait_ns") or 0
+        prep_cnt = wp.get("native_preparation_wait_count") or 0
+        prep_ns = wp.get("native_preparation_wait_ns") or 0
+        sync_cnt = wp.get("sync_count") or 0
+        fdatasync_ns = wp.get("fdatasync_ns") or 0
+        commit_groups = wp.get("commit_groups") or 0
+        commit_buffers = wp.get("commit_buffers") or 0
+        commit_bytes = wp.get("commit_bytes") or 0
+        wal_io_stable = wp.get("wal_io_stable") is True
+        wal_io_s = wp.get("wal_io_start") or {}
+        wal_io_e = wp.get("wal_io_end") or {}
+
+        def io_delta(k: str):
+            if not wal_io_stable:
+                return None
+            a = wal_io_s.get(k)
+            b = wal_io_e.get(k)
+            if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                return b - a
+            return None
+
         row.update(
             {
                 "wal_io_worker_cpu_pct": ts.get("wal_io_worker_cpu_pct"),
@@ -406,54 +428,41 @@ def summarize_wal_run(entry: dict, payload: dict, disk_delta: dict[str, int], wa
                 "tokio_worker_cpu_max_pct": ts.get("tokio_worker_cpu_max_pct"),
                 "extent_lookahead_cpu_pct": ts.get("extent_lookahead_cpu_pct"),
                 "all_threads_cpu_sum_pct": ts.get("all_threads_cpu_sum_pct"),
-                "avg_group_size": io_diag.get("worker_avg_group_size") or sync_diag.get("avg_batch_size"),
-                "worker_data_sqes": io_diag.get("worker_data_sqes"),
-                "worker_fsync_sqes": io_diag.get("worker_fsync_sqes"),
-                "worker_packed_data_frames": io_diag.get("worker_packed_data_frames"),
-                "worker_packed_tickets": io_diag.get("worker_packed_tickets"),
-                "worker_solo_deferred_data_frames": io_diag.get("worker_solo_deferred_data_frames"),
+                "wal_io_stable": wp.get("wal_io_stable"),
+                "commit_groups": commit_groups,
+                "commit_solo_groups": wp.get("commit_solo_groups"),
+                "commit_buffers": commit_buffers,
+                "avg_group_size": round(commit_buffers / commit_groups, 2) if commit_groups > 0 else None,
+                "commit_bytes": commit_bytes,
+                "wal_bytes_per_op": round(commit_bytes / ops, 1) if ops > 0 else None,
+                "v8_inflight_tickets_max": wp.get("v8_inflight_tickets_max"),
+                "v8_inflight_occupancy_mean": round(occ_sum / occ_samples, 2) if occ_samples > 0 else None,
+                "native_credit_wait_us_mean": round(credit_ns / credit_cnt / 1000.0, 2) if credit_cnt > 0 else None,
+                "native_prep_wait_us_mean": round(prep_ns / prep_cnt / 1000.0, 2) if prep_cnt > 0 else None,
+                "v8_ticket_window_full_wait_count": wp.get("v8_ticket_window_full_wait_count"),
+                "outstanding_write_sqes_max": wp.get("outstanding_write_sqes_max"),
+                "inflight_groups_max": wp.get("inflight_groups_max"),
+                "sync_count": sync_cnt,
+                "fdatasync_us_mean": round(fdatasync_ns / sync_cnt / 1000.0, 2) if sync_cnt > 0 else None,
+                "frontier_writes": wp.get("frontier_writes"),
+                "worker_data_sqes_submitted": io_delta("worker_data_sqes_submitted"),
+                "worker_fsync_sqe_count": io_delta("worker_fsync_sqe_count"),
+                "worker_packed_data_frames": io_delta("worker_packed_data_frames"),
+                "worker_packed_tickets": io_delta("worker_packed_tickets"),
+                "worker_solo_deferred_data_frames": io_delta("worker_solo_deferred_data_frames"),
                 "worker_deferred_placement_cpu_ms": (
-                    round(io_diag["worker_deferred_placement_cpu_ns"] / 1e6, 2)
-                    if isinstance(io_diag.get("worker_deferred_placement_cpu_ns"), (int, float))
+                    round(io_delta("worker_deferred_placement_cpu_ns") / 1e6, 2)
+                    if io_delta("worker_deferred_placement_cpu_ns") is not None
                     else None
                 ),
                 "worker_deferred_stamp_cpu_ms": (
-                    round(io_diag["worker_deferred_stamp_cpu_ns"] / 1e6, 2)
-                    if isinstance(io_diag.get("worker_deferred_stamp_cpu_ns"), (int, float))
+                    round(io_delta("worker_deferred_stamp_cpu_ns") / 1e6, 2)
+                    if io_delta("worker_deferred_stamp_cpu_ns") is not None
                     else None
                 ),
                 "worker_packed_encode_cpu_ms": (
-                    round(io_diag["worker_packed_encode_cpu_ns"] / 1e6, 2)
-                    if isinstance(io_diag.get("worker_packed_encode_cpu_ns"), (int, float))
-                    else None
-                ),
-                "native_async_credit_wait_us_mean": (
-                    round(
-                        io_diag["native_async_credit_wait_ns"]
-                        / max(1, io_diag["native_async_credit_wait_count"])
-                        / 1000.0,
-                        2,
-                    )
-                    if isinstance(io_diag.get("native_async_credit_wait_ns"), (int, float))
-                    and isinstance(io_diag.get("native_async_credit_wait_count"), (int, float))
-                    and io_diag["native_async_credit_wait_count"] > 0
-                    else None
-                ),
-                "native_async_prep_wait_us_mean": (
-                    round(
-                        io_diag["native_async_prep_permit_wait_ns"]
-                        / max(1, io_diag["native_async_prep_permit_wait_count"])
-                        / 1000.0,
-                        2,
-                    )
-                    if isinstance(io_diag.get("native_async_prep_permit_wait_ns"), (int, float))
-                    and isinstance(io_diag.get("native_async_prep_permit_wait_count"), (int, float))
-                    and io_diag["native_async_prep_permit_wait_count"] > 0
-                    else None
-                ),
-                "worker_avg_fsync_us": (
-                    round(sync_diag["avg_fsync_latency_us"], 2)
-                    if isinstance(sync_diag.get("avg_fsync_latency_us"), (int, float))
+                    round(io_delta("worker_packed_encode_cpu_ns") / 1e6, 2)
+                    if io_delta("worker_packed_encode_cpu_ns") is not None
                     else None
                 ),
             }
