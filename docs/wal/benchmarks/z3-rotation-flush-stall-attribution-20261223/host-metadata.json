@@ -1,0 +1,20 @@
+{
+  "timestamp_utc": "2026-12-23T15:02:54.169055+00:00",
+  "kernel": "7.0.0-1022-gcp",
+  "arch": "x86_64",
+  "cpu_count": 16,
+  "cpu_model": "Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz",
+  "mem_total_kib": "131895676",
+  "mount_point": "/mnt/test-ssd",
+  "mount_source": "/dev/nvme1n1",
+  "block_device": "nvme1n1",
+  "nvme_list": "Node                  Generic               SN                   Model                                    Namespace  Usage                      Format           FW Rev  \n--------------------- --------------------- -------------------- ---------------------------------------- ---------- -------------------------- ---------------- --------\n/dev/nvme0n1          /dev/ng0n1            nvme_card-pd         nvme_card-pd                             0x1          0.00   B /  53.69  GB    512   B +  0 B   2       \n/dev/nvme1n1          /dev/ng1n1            nvme_card0           nvme_card0                               0x1          3.22  TB /   3.22  TB      4 KiB +  0 B   (null)  \n/dev/nvme2n1          /dev/ng2n1            nvme_card1           nvme_card1                               0x1          3.22  TB /   3.22  TB      4 KiB +  0 B   (null)",
+  "mount_opts": "/dev/nvme1n1 ext4   rw,noatime",
+  "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "cargo_version": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+  "pinned_sha": "a0c40349e6ad06fb879ad1a2247d0ec2d9313fa6",
+  "git_head": "a0c40349e6ad06fb879ad1a2247d0ec2d9313fa6",
+  "git_dirty": false,
+  "source_patch_sha256": null,
+  "toykv_env": {}
+}

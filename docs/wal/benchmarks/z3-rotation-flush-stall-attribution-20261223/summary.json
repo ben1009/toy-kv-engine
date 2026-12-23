@@ -1,0 +1,29 @@
+{
+  "complete": true,
+  "planned_runs": 8,
+  "completed_runs": 8,
+  "pinned_sha": "a0c40349e6ad06fb879ad1a2247d0ec2d9313fa6",
+  "segment_bytes": 536870912,
+  "target_sst_size": 536870912,
+  "builds": {
+    "bench": {
+      "path": "/mnt/test-ssd/work/bins/write-perf-a0c40349-rfs-bench",
+      "sha256": "73463e95dbdbcc4a5d3c2fa73ba01b7683c2be8bc173cc2b5521e08c35c06ee3",
+      "build_secs": 0.08,
+      "feature_args": [
+        "--features",
+        "bench"
+      ]
+    },
+    "release": {
+      "path": "/mnt/test-ssd/work/bins/write-perf-a0c40349-rfs-release",
+      "sha256": "a1565fd7720d894801ee65792c4d72c1ca95ae30f03b308a6a5d5eba8451285e",
+      "build_secs": 0.08,
+      "feature_args": [
+        "--no-default-features"
+      ]
+    }
+  },
+  "rotation_events_count": 10,
+  "timestamp_utc": "2026-12-23T15:05:22.998999+00:00"
+}

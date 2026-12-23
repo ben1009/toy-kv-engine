@@ -1,0 +1,82 @@
+[
+  {
+    "index": 1,
+    "run_id": "diag_c512_1k_512m_r1",
+    "suite": "diag",
+    "cell": "c512_1k_512m",
+    "rep": 1,
+    "writers": 512,
+    "value_size": 1024,
+    "build": "bench"
+  },
+  {
+    "index": 2,
+    "run_id": "diag_c512_256b_512m_r1",
+    "suite": "diag",
+    "cell": "c512_256b_512m",
+    "rep": 1,
+    "writers": 512,
+    "value_size": 256,
+    "build": "bench"
+  },
+  {
+    "index": 3,
+    "run_id": "diag_c128_1k_512m_r1",
+    "suite": "diag",
+    "cell": "c128_1k_512m",
+    "rep": 1,
+    "writers": 128,
+    "value_size": 1024,
+    "build": "bench"
+  },
+  {
+    "index": 4,
+    "run_id": "diag_c512_1k_512m_r2",
+    "suite": "diag",
+    "cell": "c512_1k_512m",
+    "rep": 2,
+    "writers": 512,
+    "value_size": 1024,
+    "build": "bench"
+  },
+  {
+    "index": 5,
+    "run_id": "diag_c512_256b_512m_r2",
+    "suite": "diag",
+    "cell": "c512_256b_512m",
+    "rep": 2,
+    "writers": 512,
+    "value_size": 256,
+    "build": "bench"
+  },
+  {
+    "index": 6,
+    "run_id": "diag_c128_1k_512m_r2",
+    "suite": "diag",
+    "cell": "c128_1k_512m",
+    "rep": 2,
+    "writers": 128,
+    "value_size": 1024,
+    "build": "bench"
+  },
+  {
+    "index": 7,
+    "run_id": "formal_c512_1k_512m_r1",
+    "suite": "formal",
+    "cell": "c512_1k_512m",
+    "rep": 1,
+    "writers": 512,
+    "value_size": 1024,
+    "build": "release"
+  },
+  {
+    "index": 8,
+    "run_id": "formal_c512_256b_512m_r1",
+    "suite": "formal",
+    "cell": "c512_256b_512m",
+    "rep": 1,
+    "writers": 512,
+    "value_size": 256,
+    "build": "release"
+  }
+]
