@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -1939,6 +1940,555 @@ impl V8Seal {
         )?;
 
         Ok(batches)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IncrementalV8Checkpoint {
+    data_start: u64,
+    data_end: u64,
+    last_commit_ts: u64,
+    prefix_digest: [u8; 32],
+}
+
+/// Single-pass streaming builder for a strict V8 PITR seal.
+///
+/// Advances incrementally over durable 4 KiB-aligned prefixes, updating the
+/// physical SHA-256 WAL digest, logical prefix chain, and compact seal ticket
+/// index without rescanning already-processed bytes. Committed checkpoints are
+/// drained from the front of the queue whenever a validated `FRONTIER` advances
+/// `last_frontier.ticket_end`.
+pub(crate) struct V8IncrementalSealState {
+    header: WalV8Header,
+    physical_header_digest: [u8; 32],
+    initial_prefix_digest: [u8; 32],
+    wal_hasher: Sha256,
+    cursor: u64,
+    last_frontier: crate::wal::v8::codec::WalV8Frontier,
+    last_frontier_offset: u64,
+    last_frontier_digest: [u8; 32],
+    base_checkpoint_ticket: u64,
+    checkpoints: VecDeque<IncrementalV8Checkpoint>,
+    last_recorded_at: Option<RecordedAt>,
+    entries: Vec<V8SealEntry>,
+    limits: crate::pitr::WalV5Limits,
+    failed: bool,
+}
+
+impl V8IncrementalSealState {
+    pub(crate) fn new<R: Read + Seek>(
+        reader: &mut R,
+        expected_predecessor: ChainAnchor,
+        limits: crate::pitr::WalV5Limits,
+    ) -> Result<Self> {
+        use crate::wal::v8::codec::{
+            WalV8FrameKind, WalV8Frontier, decode_frame_structural,
+            encode_generation_zero_frontier, frame_record_digest,
+        };
+
+        let limits = limits.validate()?;
+        let header_len = crate::wal::v8::WAL_V8_HEADER_LEN as u64;
+        let frame_len = WAL_V8_FRAME_LEN as u64;
+
+        reader
+            .seek(SeekFrom::Start(0))
+            .context("seek v8 WAL header for incremental seal")?;
+        let mut header_bytes = [0_u8; crate::wal::v8::WAL_V8_HEADER_LEN];
+        reader
+            .read_exact(&mut header_bytes)
+            .context("read v8 WAL header for incremental seal")?;
+        let header = WalV8Header::decode(&header_bytes)?;
+        ensure!(
+            header.encode()?.as_slice() == header_bytes,
+            "v8 PITR WAL header is not canonical"
+        );
+        ensure!(
+            header.predecessor == expected_predecessor,
+            "v8 PITR WAL predecessor differs from the manifest"
+        );
+        let physical_header_digest = header.physical_digest()?;
+        let initial_prefix_digest = header.initial_prefix_digest()?;
+
+        let mut gen_zero_bytes = [0_u8; WAL_V8_FRAME_LEN];
+        reader
+            .read_exact(&mut gen_zero_bytes)
+            .context("read v8 generation-zero FRONTIER for incremental seal")?;
+        let gen_zero_frame = decode_frame_structural(
+            &gen_zero_bytes,
+            header_len,
+            &physical_header_digest,
+            &initial_prefix_digest,
+        )?;
+        ensure!(
+            gen_zero_frame.kind == WalV8FrameKind::Frontier,
+            "v8 initial slot is not a FRONTIER"
+        );
+        let gen_zero = WalV8Frontier::decode_body(&gen_zero_frame.body)?;
+        gen_zero.validate_generation_zero(&initial_prefix_digest, header_len)?;
+        let gen_zero_canonical =
+            encode_generation_zero_frontier(physical_header_digest, initial_prefix_digest)?;
+        ensure!(
+            gen_zero_bytes.as_slice() == gen_zero_canonical.as_slice(),
+            "v8 generation-zero FRONTIER is not canonical"
+        );
+        let gen_zero_digest = frame_record_digest(&gen_zero_bytes)?;
+
+        let mut wal_hasher = Sha256::new();
+        wal_hasher.update(header_bytes);
+        wal_hasher.update(gen_zero_bytes);
+
+        let mut checkpoints = VecDeque::new();
+        checkpoints.push_back(IncrementalV8Checkpoint {
+            data_start: header_len,
+            data_end: header_len,
+            last_commit_ts: 0,
+            prefix_digest: initial_prefix_digest,
+        });
+
+        Ok(Self {
+            header,
+            physical_header_digest,
+            initial_prefix_digest,
+            wal_hasher,
+            cursor: header_len + frame_len,
+            last_frontier: gen_zero,
+            last_frontier_offset: header_len,
+            last_frontier_digest: gen_zero_digest,
+            base_checkpoint_ticket: 0,
+            checkpoints,
+            last_recorded_at: None,
+            entries: Vec::new(),
+            limits,
+            failed: false,
+        })
+    }
+
+    pub(crate) fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    pub(crate) fn entry_count(&self) -> u64 {
+        u64::try_from(self.entries.len()).unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn advance_to<R: Read + Seek>(
+        &mut self,
+        reader: &mut R,
+        target_end: u64,
+    ) -> Result<()> {
+        let result = self.advance_to_inner(reader, target_end);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn advance_to_inner<R: Read + Seek>(&mut self, reader: &mut R, target_end: u64) -> Result<()> {
+        use crate::wal::v8::{
+            codec::{
+                WAL_V8_LOGICAL_BATCH_HEADER_LEN, WalV8DataFragmentHeader, WalV8FrameKind,
+                WalV8Frontier, WalV8LogicalBatchHeader, WalV8PackedDataHeader,
+                decode_frame_structural, decode_frontier_successor, frame_record_digest,
+            },
+            digest::{self, WalV8EntryHasher},
+        };
+
+        ensure!(
+            !self.failed,
+            "v8 incremental seal state is poisoned after a previous error"
+        );
+        let frame_len = WAL_V8_FRAME_LEN as u64;
+        ensure!(
+            target_end >= self.cursor,
+            "v8 incremental seal target_end {} precedes cursor {}",
+            target_end,
+            self.cursor
+        );
+        ensure!(
+            target_end.is_multiple_of(frame_len),
+            "v8 incremental seal target_end {target_end} is not frame-aligned"
+        );
+        ensure!(
+            target_end <= crate::wal::MAX_WAL_FILE_SIZE,
+            "v8 incremental seal target_end exceeds the WAL format limit"
+        );
+        if target_end == self.cursor {
+            return Ok(());
+        }
+
+        reader
+            .seek(SeekFrom::Start(self.cursor))
+            .context("seek v8 WAL cursor for incremental seal advance")?;
+        let mut frame_bytes = [0_u8; WAL_V8_FRAME_LEN];
+        let max_batch_len = WAL_V8_LOGICAL_BATCH_HEADER_LEN
+            .checked_add(self.limits.max_batch_data_bytes)
+            .context("v8 maximum logical batch length overflows")?;
+
+        while self.cursor < target_end {
+            let frame_offset = self.cursor;
+            reader
+                .read_exact(&mut frame_bytes)
+                .context("read v8 WAL frame for incremental seal")?;
+            let frame = decode_frame_structural(
+                &frame_bytes,
+                frame_offset,
+                &self.physical_header_digest,
+                &self.initial_prefix_digest,
+            )?;
+
+            match frame.kind {
+                WalV8FrameKind::Data => {
+                    let (first_fragment, first_payload) =
+                        WalV8DataFragmentHeader::decode_body(&frame.body)?;
+                    let expected_ticket = u64::try_from(self.entries.len())?;
+                    ensure!(
+                        first_fragment.segment_ticket == expected_ticket
+                            && first_fragment.fragment_index == 0,
+                        "v8 DATA ticket order or first fragment is invalid"
+                    );
+                    let batch_len = usize::try_from(first_fragment.batch_bytes)?;
+                    ensure!(
+                        batch_len <= max_batch_len && batch_len >= WAL_V8_LOGICAL_BATCH_HEADER_LEN,
+                        "v8 DATA batch exceeds configured byte limit"
+                    );
+                    let frame_count = u64::from(first_fragment.fragment_count);
+                    let batch_end = frame_count
+                        .checked_mul(frame_len)
+                        .and_then(|span| frame_offset.checked_add(span))
+                        .context("v8 DATA batch end overflows")?;
+                    ensure!(
+                        batch_end <= target_end,
+                        "v8 DATA batch extends beyond incremental seal target_end"
+                    );
+
+                    self.wal_hasher.update(frame_bytes);
+                    let mut logical_bytes = Vec::new();
+                    logical_bytes
+                        .try_reserve_exact(batch_len)
+                        .context("reserve v8 logical batch buffer for incremental seal")?;
+                    logical_bytes.extend_from_slice(first_payload);
+
+                    for fragment_index in 1..usize::try_from(first_fragment.fragment_count)? {
+                        let fragment_offset = frame_offset
+                            .checked_add(
+                                u64::try_from(fragment_index)?
+                                    .checked_mul(frame_len)
+                                    .context("v8 fragment offset overflows")?,
+                            )
+                            .context("v8 fragment offset overflows")?;
+                        reader
+                            .read_exact(&mut frame_bytes)
+                            .context("read v8 WAL continuation fragment for incremental seal")?;
+                        let decoded = decode_frame_structural(
+                            &frame_bytes,
+                            fragment_offset,
+                            &self.physical_header_digest,
+                            &self.initial_prefix_digest,
+                        )?;
+                        ensure!(
+                            decoded.kind == WalV8FrameKind::Data,
+                            "v8 DATA batch is interleaved"
+                        );
+                        let (fragment, payload) =
+                            WalV8DataFragmentHeader::decode_body(&decoded.body)?;
+                        ensure!(
+                            fragment.segment_ticket == first_fragment.segment_ticket
+                                && fragment.fragment_index == u32::try_from(fragment_index)?
+                                && fragment.fragment_count == first_fragment.fragment_count
+                                && fragment.batch_bytes == first_fragment.batch_bytes,
+                            "v8 DATA fragments disagree"
+                        );
+                        self.wal_hasher.update(frame_bytes);
+                        logical_bytes.extend_from_slice(payload);
+                    }
+                    ensure!(
+                        logical_bytes.len() == batch_len,
+                        "v8 DATA fragments have an invalid total length"
+                    );
+
+                    let entry_bytes = &logical_bytes[WAL_V8_LOGICAL_BATCH_HEADER_LEN..];
+                    let logical_header = WalV8LogicalBatchHeader::decode(
+                        &logical_bytes[..WAL_V8_LOGICAL_BATCH_HEADER_LEN],
+                        entry_bytes,
+                        first_fragment.segment_ticket,
+                        first_fragment.batch_bytes,
+                        self.limits,
+                    )?;
+                    let recorded_at = RecordedAt {
+                        secs: logical_header.recorded_at_secs,
+                        nanos: logical_header.recorded_at_nanos,
+                    };
+                    let batch = decode_wal_entry_stream(
+                        logical_header.commit_ts,
+                        recorded_at,
+                        logical_header.entry_count,
+                        entry_bytes,
+                        self.limits,
+                    )?;
+                    let previous = *self
+                        .checkpoints
+                        .back()
+                        .context("v8 incremental seal missing previous checkpoint")?;
+                    ensure!(
+                        batch.commit_ts > previous.last_commit_ts
+                            && self
+                                .last_recorded_at
+                                .is_none_or(|prev| batch.recorded_at >= prev),
+                        "v8 commit timestamps or recorded times are out of order"
+                    );
+                    let mut entry_hasher = WalV8EntryHasher::new(u64::try_from(entry_bytes.len())?);
+                    entry_hasher.update(entry_bytes)?;
+                    let entry_digest = entry_hasher.finish()?;
+                    let logical_header_bytes: &[u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN] =
+                        logical_bytes[..WAL_V8_LOGICAL_BATCH_HEADER_LEN].try_into()?;
+                    let batch_digest = digest::batch_digest(logical_header_bytes, &entry_digest);
+                    let prefix_digest = digest::advance_prefix(
+                        &previous.prefix_digest,
+                        expected_ticket,
+                        u64::try_from(batch_len)?,
+                        &batch_digest,
+                    );
+
+                    self.checkpoints.push_back(IncrementalV8Checkpoint {
+                        data_start: frame_offset,
+                        data_end: batch_end,
+                        last_commit_ts: batch.commit_ts,
+                        prefix_digest,
+                    });
+                    self.entries.push(V8SealEntry {
+                        ticket: expected_ticket,
+                        first_data_offset: frame_offset,
+                        packed_record_index: None,
+                        commit_ts: batch.commit_ts,
+                        recorded_at: batch.recorded_at,
+                    });
+                    self.last_recorded_at = Some(batch.recorded_at);
+                    self.cursor = batch_end;
+                }
+                WalV8FrameKind::PackedData => {
+                    ensure!(
+                        self.header.supports_packed_data(),
+                        "v8 PACKED_DATA frame requires PACKED_DATA header flag"
+                    );
+                    let page_end = frame_offset
+                        .checked_add(frame_len)
+                        .context("v8 PACKED_DATA page end overflows")?;
+                    ensure!(
+                        page_end <= target_end,
+                        "v8 PACKED_DATA page extends beyond incremental seal target_end"
+                    );
+                    let view = WalV8PackedDataHeader::decode_body(&frame.body)?;
+                    let expected_ticket = u64::try_from(self.entries.len())?;
+                    ensure!(
+                        view.header().first_segment_ticket == expected_ticket,
+                        "v8 PACKED_DATA ticket order is invalid"
+                    );
+                    let record_count = view.record_count();
+                    let mut page_checkpoints = Vec::with_capacity(record_count);
+                    let mut page_entries = Vec::with_capacity(record_count);
+                    let mut prev_checkpoint = *self
+                        .checkpoints
+                        .back()
+                        .context("v8 incremental seal missing previous checkpoint")?;
+                    let mut prev_recorded_at = self.last_recorded_at;
+
+                    for idx in 0..record_count {
+                        let record = view.record(idx)?;
+                        ensure!(
+                            record.len() <= max_batch_len
+                                && record.len() >= WAL_V8_LOGICAL_BATCH_HEADER_LEN,
+                            "v8 PACKED_DATA record exceeds byte limit"
+                        );
+                        let ticket = expected_ticket
+                            .checked_add(u64::try_from(idx)?)
+                            .context("v8 PACKED_DATA ticket overflows")?;
+                        let entry_bytes = &record[WAL_V8_LOGICAL_BATCH_HEADER_LEN..];
+                        let logical_header = WalV8LogicalBatchHeader::decode(
+                            &record[..WAL_V8_LOGICAL_BATCH_HEADER_LEN],
+                            entry_bytes,
+                            ticket,
+                            u64::try_from(record.len())?,
+                            self.limits,
+                        )?;
+                        let recorded_at = RecordedAt {
+                            secs: logical_header.recorded_at_secs,
+                            nanos: logical_header.recorded_at_nanos,
+                        };
+                        let batch = decode_wal_entry_stream(
+                            logical_header.commit_ts,
+                            recorded_at,
+                            logical_header.entry_count,
+                            entry_bytes,
+                            self.limits,
+                        )?;
+                        ensure!(
+                            batch.commit_ts > prev_checkpoint.last_commit_ts
+                                && prev_recorded_at.is_none_or(|prev| batch.recorded_at >= prev),
+                            "v8 commit timestamps or recorded times are out of order"
+                        );
+                        let mut entry_hasher =
+                            WalV8EntryHasher::new(u64::try_from(entry_bytes.len())?);
+                        entry_hasher.update(entry_bytes)?;
+                        let entry_digest = entry_hasher.finish()?;
+                        let logical_header_bytes: &[u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN] =
+                            record[..WAL_V8_LOGICAL_BATCH_HEADER_LEN].try_into()?;
+                        let batch_digest =
+                            digest::batch_digest(logical_header_bytes, &entry_digest);
+                        let prefix_digest = digest::advance_prefix(
+                            &prev_checkpoint.prefix_digest,
+                            ticket,
+                            u64::try_from(record.len())?,
+                            &batch_digest,
+                        );
+                        let checkpoint = IncrementalV8Checkpoint {
+                            data_start: frame_offset,
+                            data_end: page_end,
+                            last_commit_ts: batch.commit_ts,
+                            prefix_digest,
+                        };
+                        prev_checkpoint = checkpoint;
+                        prev_recorded_at = Some(batch.recorded_at);
+                        page_checkpoints.push(checkpoint);
+                        page_entries.push(V8SealEntry {
+                            ticket,
+                            first_data_offset: frame_offset,
+                            packed_record_index: Some(u16::try_from(idx)?),
+                            commit_ts: batch.commit_ts,
+                            recorded_at: batch.recorded_at,
+                        });
+                    }
+
+                    self.wal_hasher.update(frame_bytes);
+                    self.checkpoints.extend(page_checkpoints);
+                    self.entries.extend(page_entries);
+                    self.last_recorded_at = prev_recorded_at;
+                    self.cursor = page_end;
+                }
+                WalV8FrameKind::Frontier => {
+                    let frontier = WalV8Frontier::decode_body(&frame.body)?;
+                    let frontier_digest = frame_record_digest(&frame_bytes)?;
+                    let rel_ticket_end = frontier
+                        .ticket_end
+                        .checked_sub(self.base_checkpoint_ticket)
+                        .and_then(|value| usize::try_from(value).ok())
+                        .context("v8 FRONTIER ticket_end precedes base checkpoint")?;
+                    let checkpoint = *self
+                        .checkpoints
+                        .get(rel_ticket_end)
+                        .context("v8 FRONTIER ticket end exceeds verified DATA")?;
+                    ensure!(
+                        frontier.last_commit_ts == checkpoint.last_commit_ts
+                            && frontier.prefix_digest == checkpoint.prefix_digest,
+                        "v8 FRONTIER timestamp or logical prefix digest mismatch"
+                    );
+                    let predecessor_end = self
+                        .last_frontier_offset
+                        .checked_add(frame_len)
+                        .context("v8 predecessor frame end overflows")?;
+                    let expected_durable_end = checkpoint.data_end.max(predecessor_end);
+                    if let Some(next_batch) = self.checkpoints.get(rel_ticket_end + 1) {
+                        ensure!(
+                            next_batch.data_start >= frontier.durable_end,
+                            "v8 FRONTIER durable_end splits a later DATA ticket"
+                        );
+                    }
+                    ensure!(
+                        frontier.durable_end == expected_durable_end,
+                        "v8 FRONTIER durable_end does not match its DATA and control prefix"
+                    );
+                    ensure!(
+                        predecessor_end <= frontier.durable_end
+                            && frontier.durable_end <= frame_offset,
+                        "v8 FRONTIER has invalid physical prefix bounds"
+                    );
+                    decode_frontier_successor(
+                        &frame_bytes,
+                        frame_offset,
+                        &self.physical_header_digest,
+                        &self.initial_prefix_digest,
+                        self.last_frontier,
+                        self.last_frontier_offset,
+                        &self.last_frontier_digest,
+                    )?;
+
+                    self.wal_hasher.update(frame_bytes);
+                    self.last_frontier = frontier;
+                    self.last_frontier_offset = frame_offset;
+                    self.last_frontier_digest = frontier_digest;
+                    if rel_ticket_end > 0 {
+                        self.checkpoints.drain(..rel_ticket_end);
+                        self.base_checkpoint_ticket = frontier.ticket_end;
+                    }
+                    self.cursor = frame_offset
+                        .checked_add(frame_len)
+                        .context("v8 FRONTIER frame end overflows")?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn finish<R: Read + Seek>(
+        mut self,
+        reader: &mut R,
+        sealed_end: u64,
+        active: ActiveBoundary,
+        predecessor: ChainAnchor,
+    ) -> Result<(V8Seal, Vec<u8>)> {
+        active.validate()?;
+        let frame_len = WAL_V8_FRAME_LEN as u64;
+        ensure!(
+            sealed_end
+                == active
+                    .durable_end
+                    .checked_add(frame_len)
+                    .context("v8 sealed end overflows")?,
+            "v8 PITR image does not end immediately after its terminal FRONTIER"
+        );
+        ensure!(
+            sealed_end <= crate::wal::MAX_WAL_FILE_SIZE,
+            "v8 PITR sealed image exceeds the WAL format limit"
+        );
+        ensure!(
+            self.header.predecessor == predecessor
+                && active.timeline_id == self.header.timeline_id.0
+                && active.archive_epoch_id == self.header.archive_epoch_id.0
+                && active.segment_id == self.header.segment_id.0
+                && active.incarnation == self.header.incarnation
+                && active.wal_header_flags == self.header.flags,
+            "v8 incremental seal active boundary differs from its header"
+        );
+
+        self.advance_to(reader, sealed_end)?;
+        ensure!(
+            self.cursor == sealed_end
+                && self.last_frontier_offset == active.durable_end
+                && self.last_frontier.ticket_end == active.ticket_end
+                && u64::try_from(self.entries.len())? == active.ticket_end
+                && self.last_frontier.last_commit_ts == active.last_commit_ts
+                && self.last_frontier.prefix_digest == active.prefix_digest,
+            "v8 incremental seal terminal FRONTIER differs from its immutable boundary"
+        );
+
+        let seal = V8Seal {
+            header: self.header,
+            boundary: ImmutableBoundary {
+                active,
+                sealed_end,
+                terminal_frontier_digest: self.last_frontier_digest,
+                wal_digest: self.wal_hasher.finalize().into(),
+            },
+            entries: self.entries,
+        };
+        seal.validate()?;
+        let bytes = seal.encode()?;
+        ensure!(
+            V8Seal::decode(&bytes, sealed_end)? == seal,
+            "v8 PITR seal codec round-trip mismatch"
+        );
+
+        Ok((seal, bytes))
     }
 }
 
@@ -4397,6 +4947,342 @@ mod tests {
         assert!(
             data_err.to_string().contains("exceeds expected ticket_end"),
             "unexpected error: {data_err:#}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_v8_seal_matches_empty_wal_and_rejects_bad_bounds() -> Result<()> {
+        use crate::wal::v8::codec::{WalV8Header, encode_generation_zero_frontier};
+
+        let header = WalV8Header {
+            timeline_id: crate::pitr::TimelineId([0x11; 16]),
+            archive_epoch_id: crate::pitr::ArchiveEpochId([0x22; 16]),
+            segment_id: crate::pitr::SegmentId(7),
+            predecessor: ChainAnchor::Genesis {
+                archive_epoch_id: crate::pitr::ArchiveEpochId([0x22; 16]),
+            },
+            incarnation: [0x33; 16],
+            flags: 0,
+        };
+        let phys = header.physical_digest()?;
+        let p0 = header.initial_prefix_digest()?;
+        let f0_bytes = encode_generation_zero_frontier(phys, p0)?;
+        let mut wal = Vec::new();
+        wal.extend_from_slice(&header.encode()?);
+        wal.extend_from_slice(&f0_bytes);
+        let sealed_end = u64::try_from(wal.len())?;
+        let active = ActiveBoundary {
+            timeline_id: header.timeline_id.0,
+            archive_epoch_id: header.archive_epoch_id.0,
+            segment_id: header.segment_id.0,
+            incarnation: header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: 0,
+            ticket_end: 0,
+            durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
+            last_commit_ts: 0,
+            prefix_digest: p0,
+        };
+        let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
+            &mut std::io::Cursor::new(&wal),
+            sealed_end,
+            active,
+            header.predecessor,
+        )?;
+        let inc = V8IncrementalSealState::new(
+            &mut std::io::Cursor::new(&wal),
+            header.predecessor,
+            crate::pitr::LIVE_WAL_V5_LIMITS,
+        )?;
+        assert_eq!(inc.cursor(), sealed_end);
+        assert_eq!(inc.entry_count(), 0);
+        let (actual_seal, actual_bytes) = inc.finish(
+            &mut std::io::Cursor::new(&wal),
+            sealed_end,
+            active,
+            header.predecessor,
+        )?;
+        assert_eq!(actual_seal, expected_seal);
+        assert_eq!(actual_bytes, expected_bytes);
+
+        // Reject backward or unaligned target_end and poison state.
+        let mut bad_unaligned = V8IncrementalSealState::new(
+            &mut std::io::Cursor::new(&wal),
+            header.predecessor,
+            crate::pitr::LIVE_WAL_V5_LIMITS,
+        )?;
+        assert!(
+            bad_unaligned
+                .advance_to(&mut std::io::Cursor::new(&wal), sealed_end + 1)
+                .is_err()
+        );
+        assert!(
+            bad_unaligned
+                .advance_to(&mut std::io::Cursor::new(&wal), sealed_end)
+                .is_err(),
+            "poisoned incremental state must fail closed on subsequent advance_to"
+        );
+
+        let mut bad_back = V8IncrementalSealState::new(
+            &mut std::io::Cursor::new(&wal),
+            header.predecessor,
+            crate::pitr::LIVE_WAL_V5_LIMITS,
+        )?;
+        assert!(
+            bad_back
+                .advance_to(
+                    &mut std::io::Cursor::new(&wal),
+                    sealed_end - WAL_V8_FRAME_LEN as u64
+                )
+                .is_err()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_v8_seal_matches_mixed_data_fragments_packed_and_frontiers() -> Result<()> {
+        use crate::wal::v8::{
+            codec::{
+                WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY, WAL_V8_HEADER_FLAG_PACKED_DATA,
+                WalV8DataFragmentHeader, WalV8Frontier, WalV8Header, decode_frame_structural,
+                encode_data_fragment_frame_into, encode_frontier_successor,
+                encode_generation_zero_frontier, encode_packed_data_frame, frame_record_digest,
+            },
+            digest,
+        };
+
+        let header_len = crate::wal::v8::WAL_V8_HEADER_LEN as u64;
+        let frame_len = WAL_V8_FRAME_LEN as u64;
+        let header = WalV8Header {
+            timeline_id: crate::pitr::TimelineId([0x41; 16]),
+            archive_epoch_id: crate::pitr::ArchiveEpochId([0x42; 16]),
+            segment_id: crate::pitr::SegmentId(9),
+            predecessor: ChainAnchor::Genesis {
+                archive_epoch_id: crate::pitr::ArchiveEpochId([0x42; 16]),
+            },
+            incarnation: [0x43; 16],
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+        };
+        let phys = header.physical_digest()?;
+        let p0 = header.initial_prefix_digest()?;
+        let f0_bytes = encode_generation_zero_frontier(phys, p0)?;
+        let f0 = WalV8Frontier::decode_body(
+            &decode_frame_structural(&f0_bytes, header_len, &phys, &p0)?.body,
+        )?;
+        let f0_digest = frame_record_digest(&f0_bytes)?;
+
+        // Ticket 0: single-fragment DATA
+        let (r0, _, d0) = encode_v8_test_record(0, 10)?;
+        let p1 = digest::advance_prefix(&p0, 0, u64::try_from(r0.len())?, &d0);
+        let d0_off = header_len + frame_len;
+        let mut d0_frame = vec![0_u8; WAL_V8_FRAME_LEN];
+        encode_data_fragment_frame_into::<true>(
+            phys,
+            p0,
+            d0_off,
+            WalV8DataFragmentHeader {
+                segment_ticket: 0,
+                fragment_index: 0,
+                fragment_count: 1,
+                batch_bytes: u64::try_from(r0.len())?,
+            },
+            &r0,
+            &mut d0_frame,
+        )?;
+
+        // Tickets 1 & 2: PackedData page (2 tickets in 1 frame)
+        let (r1, _, d1) = encode_v8_test_record(1, 20)?;
+        let (r2, _, d2) = encode_v8_test_record(2, 30)?;
+        let p2 = digest::advance_prefix(&p1, 1, u64::try_from(r1.len())?, &d1);
+        let p3 = digest::advance_prefix(&p2, 2, u64::try_from(r2.len())?, &d2);
+        let packed_off = d0_off + frame_len;
+        let packed_frame = encode_packed_data_frame(phys, p0, packed_off, 1, &[&r1, &r2])?;
+
+        // Intermediate FRONTIER F1 covering tickets 0..3
+        let f1_off = packed_off + frame_len;
+        let f1 = WalV8Frontier {
+            generation: 1,
+            ticket_end: 3,
+            durable_end: f1_off,
+            last_commit_ts: 30,
+            prefix_digest: p3,
+            previous_frontier_offset: header_len,
+            previous_frontier_digest: f0_digest,
+        };
+        let f1_bytes = encode_frontier_successor(f1, f0, header_len, &f0_digest, f1_off, phys, p0)?;
+        let f1_digest = frame_record_digest(&f1_bytes)?;
+
+        // Ticket 3: multi-fragment DATA (2 fragments)
+        let big_batch = WalBatch {
+            commit_ts: 40,
+            recorded_at: RecordedAt {
+                secs: 1_700_000_040,
+                nanos: 250_000,
+            },
+            entries: vec![crate::pitr::WalEntry::Put {
+                key: b"big-key".to_vec(),
+                value: vec![b'x'; 5000],
+            }],
+        };
+        let encoded_v5_3 =
+            crate::pitr::encode_v5_batch(&big_batch, crate::pitr::LIVE_WAL_V5_LIMITS)?;
+        let data_len3 = usize::try_from(u32::from_be_bytes(encoded_v5_3[24..28].try_into()?))?;
+        let entry_bytes3 = &encoded_v5_3[crate::pitr::WAL_V5_BATCH_HEADER_LEN
+            ..crate::pitr::WAL_V5_BATCH_HEADER_LEN + data_len3];
+        let lh3 = crate::wal::v8::codec::WalV8LogicalBatchHeader {
+            segment_ticket: 3,
+            commit_ts: 40,
+            recorded_at_secs: big_batch.recorded_at.secs,
+            recorded_at_nanos: big_batch.recorded_at.nanos,
+            entry_count: u32::try_from(big_batch.entries.len())?,
+        }
+        .encode(entry_bytes3, crate::pitr::LIVE_WAL_V5_LIMITS)?;
+        let mut r3 = Vec::with_capacity(lh3.len() + entry_bytes3.len());
+        r3.extend_from_slice(&lh3);
+        r3.extend_from_slice(entry_bytes3);
+        let mut h3 =
+            crate::wal::v8::digest::WalV8EntryHasher::new(u64::try_from(entry_bytes3.len())?);
+        h3.update(entry_bytes3)?;
+        let ed3 = h3.finish()?;
+        let d3 = digest::batch_digest(&lh3, &ed3);
+        let p4 = digest::advance_prefix(&p3, 3, u64::try_from(r3.len())?, &d3);
+
+        let d3_off = f1_off + frame_len;
+        let frag_cap = WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY;
+        let frag_count = r3.len().div_ceil(frag_cap);
+        assert!(frag_count >= 2);
+        let mut d3_frames = Vec::with_capacity(frag_count * WAL_V8_FRAME_LEN);
+        for frag_idx in 0..frag_count {
+            let start = frag_idx * frag_cap;
+            let end = (start + frag_cap).min(r3.len());
+            let mut buf = vec![0_u8; WAL_V8_FRAME_LEN];
+            encode_data_fragment_frame_into::<true>(
+                phys,
+                p0,
+                d3_off + u64::try_from(frag_idx)? * frame_len,
+                WalV8DataFragmentHeader {
+                    segment_ticket: 3,
+                    fragment_index: u32::try_from(frag_idx)?,
+                    fragment_count: u32::try_from(frag_count)?,
+                    batch_bytes: u64::try_from(r3.len())?,
+                },
+                &r3[start..end],
+                &mut buf,
+            )?;
+            d3_frames.extend_from_slice(&buf);
+        }
+
+        // Terminal FRONTIER F2 covering tickets 0..4
+        let f2_off = d3_off + u64::try_from(frag_count)? * frame_len;
+        let f2 = WalV8Frontier {
+            generation: 2,
+            ticket_end: 4,
+            durable_end: f2_off,
+            last_commit_ts: 40,
+            prefix_digest: p4,
+            previous_frontier_offset: f1_off,
+            previous_frontier_digest: f1_digest,
+        };
+        let f2_bytes = encode_frontier_successor(f2, f1, f1_off, &f1_digest, f2_off, phys, p0)?;
+
+        let mut wal = Vec::new();
+        wal.extend_from_slice(&header.encode()?);
+        wal.extend_from_slice(&f0_bytes);
+        wal.extend_from_slice(&d0_frame);
+        wal.extend_from_slice(&packed_frame);
+        wal.extend_from_slice(&f1_bytes);
+        wal.extend_from_slice(&d3_frames);
+        wal.extend_from_slice(&f2_bytes);
+        let sealed_end = u64::try_from(wal.len())?;
+
+        let active = ActiveBoundary {
+            timeline_id: header.timeline_id.0,
+            archive_epoch_id: header.archive_epoch_id.0,
+            segment_id: header.segment_id.0,
+            incarnation: header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: header.flags,
+            ticket_end: 4,
+            durable_end: f2_off,
+            last_commit_ts: 40,
+            prefix_digest: p4,
+        };
+        let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
+            &mut std::io::Cursor::new(&wal),
+            sealed_end,
+            active,
+            header.predecessor,
+        )?;
+
+        // Advance incrementally in multiple steps (single DATA -> Packed -> F1 -> multi-frag DATA
+        // -> finish F2).
+        let mut cursor = std::io::Cursor::new(&wal);
+        let mut inc = V8IncrementalSealState::new(
+            &mut cursor,
+            header.predecessor,
+            crate::pitr::LIVE_WAL_V5_LIMITS,
+        )?;
+        inc.advance_to(&mut cursor, packed_off)?;
+        assert_eq!(inc.entry_count(), 1);
+        inc.advance_to(&mut cursor, f1_off)?;
+        assert_eq!(inc.entry_count(), 3);
+        inc.advance_to(&mut cursor, d3_off)?;
+        assert_eq!(inc.entry_count(), 3);
+        assert_eq!(
+            inc.checkpoints.len(),
+            1,
+            "F1 must trim committed prefix checkpoints"
+        );
+        inc.advance_to(&mut cursor, f2_off)?;
+        assert_eq!(inc.entry_count(), 4);
+        let (actual_seal, actual_bytes) =
+            inc.finish(&mut cursor, sealed_end, active, header.predecessor)?;
+        assert_eq!(actual_seal, expected_seal);
+        assert_eq!(actual_bytes, expected_bytes);
+
+        // Corrupted frame poisons state and fails closed.
+        let mut corrupted = wal.clone();
+        corrupted[usize::try_from(packed_off)? + 200] ^= 0x55;
+        let mut cor_cursor = std::io::Cursor::new(&corrupted);
+        let mut bad_inc = V8IncrementalSealState::new(
+            &mut cor_cursor,
+            header.predecessor,
+            crate::pitr::LIVE_WAL_V5_LIMITS,
+        )?;
+        assert!(bad_inc.advance_to(&mut cor_cursor, f1_off).is_err());
+        assert!(
+            bad_inc
+                .finish(&mut cor_cursor, sealed_end, active, header.predecessor)
+                .is_err()
+        );
+
+        // Unflagged header must reject PACKED_DATA.
+        let unflagged_header = WalV8Header { flags: 0, ..header };
+        let u_phys = unflagged_header.physical_digest()?;
+        let u_p0 = unflagged_header.initial_prefix_digest()?;
+        let u_f0 = encode_generation_zero_frontier(u_phys, u_p0)?;
+        let u_packed =
+            encode_packed_data_frame(u_phys, u_p0, header_len + frame_len, 0, &[&r1, &r2])?;
+        let mut unflagged_wal = Vec::new();
+        unflagged_wal.extend_from_slice(&unflagged_header.encode()?);
+        unflagged_wal.extend_from_slice(&u_f0);
+        unflagged_wal.extend_from_slice(&u_packed);
+        let u_end = u64::try_from(unflagged_wal.len())?;
+        let mut u_cursor = std::io::Cursor::new(&unflagged_wal);
+        let mut u_inc = V8IncrementalSealState::new(
+            &mut u_cursor,
+            unflagged_header.predecessor,
+            crate::pitr::LIVE_WAL_V5_LIMITS,
+        )?;
+        let u_err = u_inc
+            .advance_to(&mut u_cursor, u_end)
+            .expect_err("unflagged header must reject PACKED_DATA");
+        assert!(
+            u_err.to_string().contains("PACKED_DATA header flag"),
+            "unexpected error: {u_err:#}"
         );
 
         Ok(())
