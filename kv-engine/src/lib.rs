@@ -16,6 +16,8 @@ pub mod mvcc;
 pub mod pitr;
 pub mod profiling;
 pub mod range_tombstone;
+#[cfg(feature = "bench")]
+pub mod rotation_flush_stall;
 pub(crate) mod scan_trace;
 pub(crate) mod sync_primitives;
 pub mod table;
@@ -37,6 +39,10 @@ pub use blocking_executor::BlockingExecutorStats;
 pub use future_ext::block_on;
 pub use pitr::api as pitr_api;
 pub use pitr::api::*;
+#[cfg(feature = "bench")]
+pub use rotation_flush_stall::{
+    RotationFlushStallProfile, RotationFlushStallSnapshot, StallPhaseSnapshot, StallPhaseStat,
+};
 
 /// Initialize structured logging via logforth.
 ///
