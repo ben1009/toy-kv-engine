@@ -1946,6 +1946,8 @@ pub(crate) struct LsmStorageInner {
     /// Cumulative write-path profiling counters (persists across memtable freezes).
     pub(crate) write_profile: Arc<crate::mem_table::WriteProfile>,
     #[cfg(feature = "bench")]
+    pub(crate) rotation_flush_stall: Arc<crate::rotation_flush_stall::RotationFlushStallProfile>,
+    #[cfg(feature = "bench")]
     write_batch_profile_log_every: usize,
     #[cfg(feature = "bench")]
     write_batch_profile_log_count: AtomicUsize,
@@ -7372,32 +7374,72 @@ impl KvEngine {
         use crate::pitr::{ArchiveEpochId, SegmentAnchor, SegmentId, TimelineId};
         use crate::wal::v8::codec::WalV8Header;
 
+        #[cfg(feature = "bench")]
+        let _seal_total_start = std::time::Instant::now();
+        #[cfg(feature = "bench")]
+        let _seal_total_guard = self
+            .inner
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealTotal);
+
         let active = self.inner.state.load().memtable.clone();
         ensure!(
             active.uses_v8_wal()
                 && LsmStorageInner::pitr_segment_of(&active) == Some(active_segment_id),
             "v8 sealing source is not the Active PITR WAL"
         );
+        #[cfg(feature = "bench")]
+        let _sync_wal_guard = self
+            .inner
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealSyncWal);
         active.sync_wal()?;
+        #[cfg(feature = "bench")]
+        drop(_sync_wal_guard);
         let source_owner = active
             .wal_v8_reservation_owner()
             .ok_or_else(|| anyhow!("Active v8 sealing source has no reservation owner"))?;
         let boundaries = active.v8_active_boundaries()?;
+        #[cfg(feature = "bench")]
+        let _persist_boundary_guard = self
+            .inner
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealPersistActiveBoundary);
         Self::persist_active_boundary(
             &self.inner,
             &self.pitr_manifest_state,
             &self.pitr_publication_unknown,
             boundaries,
         )?;
+        #[cfg(feature = "bench")]
+        drop(_persist_boundary_guard);
 
         // Segment-manager locks precede the engine manifest lock. Keep both,
         // plus the active-memtable fence, through the durable seal transition.
+        #[cfg(feature = "bench")]
+        let _wait_seg_guard = self
+            .inner
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealWaitSegmentsLock);
         let mut segments = self.pitr_segments.lock();
+        #[cfg(feature = "bench")]
+        drop(_wait_seg_guard);
         ensure!(
             segments.is_some(),
             "v8 sealing requires an initialized PITR segment manager"
         );
+        #[cfg(feature = "bench")]
+        let _wait_state_t0 = std::time::Instant::now();
+        #[cfg(feature = "bench")]
+        let _wait_state_guard = self
+            .inner
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealWaitStateLock);
         let state_lock = self.inner.state_lock.lock();
+        #[cfg(feature = "bench")]
+        let _wait_state_elapsed = _wait_state_t0.elapsed();
+        #[cfg(feature = "bench")]
+        drop(_wait_state_guard);
         let state = self.pitr_manifest_state.lock().clone();
         let existing_obligation = state.obligations.get(&active_segment_id).copied();
         ensure!(
@@ -7417,14 +7459,32 @@ impl KvEngine {
                 }),
             "v8 recovery-point segment identity changed while draining admission"
         );
+        #[cfg(feature = "bench")]
+        let _wait_mt_guard = self
+            .inner
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealWaitActiveMemtableLock);
         let active_memtable_guard = self.inner.active_memtable_lock.write();
+        #[cfg(feature = "bench")]
+        drop(_wait_mt_guard);
         ensure!(
             Arc::ptr_eq(&self.inner.state.load().memtable, &active),
             "v8 sealing source changed before sealing"
         );
+        #[cfg(feature = "bench")]
+        let _prepare_t0 = std::time::Instant::now();
+        #[cfg(feature = "bench")]
+        let _prepare_guard = self
+            .inner
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealPrepare);
         let mut prepared = self
             .inner
             .prepare_v8_pitr_seal_for_active_wal(&state_lock, &active_memtable_guard)?;
+        #[cfg(feature = "bench")]
+        let _prepare_elapsed = _prepare_t0.elapsed();
+        #[cfg(feature = "bench")]
+        drop(_prepare_guard);
         let immutable_boundary = prepared.boundary();
         ensure!(
             immutable_boundary.active.segment_id == active_segment_id
@@ -7585,18 +7645,32 @@ impl KvEngine {
                 PitrManifestRecord::Snapshot(Box::new(state.clone())),
                 seal_started.clone(),
             ])?;
+            #[cfg(feature = "bench")]
+            let _persist_started_guard = self
+                .inner
+                .rotation_flush_stall
+                .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealPersistStarted);
             self.persist_pitr_lifecycle_with_state_guard(
                 std::slice::from_ref(&seal_started),
                 sealing_state.clone(),
                 &state_lock,
             )?;
+            #[cfg(feature = "bench")]
+            drop(_persist_started_guard);
             sealing_state
         };
 
-        if let Err(error) = self
+        #[cfg(feature = "bench")]
+        let _install_sidecar_guard = self
             .inner
-            .install_v8_pitr_seal_for_sealing_obligation(&mut prepared)
-        {
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealInstallSidecar);
+        let install_res = self
+            .inner
+            .install_v8_pitr_seal_for_sealing_obligation(&mut prepared);
+        #[cfg(feature = "bench")]
+        drop(_install_sidecar_guard);
+        if let Err(error) = install_res {
             let sidecar_may_exist = match fs::symlink_metadata(&prepared.seal_path) {
                 Ok(_) => true,
                 Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
@@ -7644,11 +7718,18 @@ impl KvEngine {
         )?;
         sealed_segments
             .retain_v7_reservation_owner(active_segment_id, source_owner.image_owner())?;
+        #[cfg(feature = "bench")]
+        let _persist_sealed_guard = self
+            .inner
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealPersistSealed);
         self.persist_pitr_lifecycle_with_state_guard(
             std::slice::from_ref(&sealed_record),
             sealed_state.clone(),
             &state_lock,
         )?;
+        #[cfg(feature = "bench")]
+        drop(_persist_sealed_guard);
         *self.inner.pitr_active_started_at.lock() = None;
         *segments
             .as_mut()
@@ -7663,11 +7744,40 @@ impl KvEngine {
         // Transfer that bounded reservation to its empty successor's writer.
         source_owner.release_recovery_workspace();
         drop(active_memtable_guard);
+        #[cfg(feature = "bench")]
+        let _install_succ_t0 = std::time::Instant::now();
+        #[cfg(feature = "bench")]
+        let _install_succ_guard = self
+            .inner
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealInstallSuccessor);
         let successor_owner = self.inner.install_pitr_v8_successor(
             successor_header,
             &state_lock,
             retained_resources,
         )?;
+        #[cfg(feature = "bench")]
+        let _install_succ_elapsed = _install_succ_t0.elapsed();
+        #[cfg(feature = "bench")]
+        drop(_install_succ_guard);
+        #[cfg(feature = "bench")]
+        self.inner.rotation_flush_stall.record_rotation_event(
+            crate::rotation_flush_stall::RotationEventSnapshot {
+                segment_id: active_segment_id,
+                successor_segment_id,
+                started_offset_ns: 0,
+                admission_stopped_ns: 0,
+                seal_wait_state_lock_ns: u64::try_from(_wait_state_elapsed.as_nanos())
+                    .unwrap_or(u64::MAX),
+                seal_prepare_ns: u64::try_from(_prepare_elapsed.as_nanos()).unwrap_or(u64::MAX),
+                install_successor_ns: u64::try_from(_install_succ_elapsed.as_nanos())
+                    .unwrap_or(u64::MAX),
+                seal_total_ns: u64::try_from(_seal_total_start.elapsed().as_nanos())
+                    .unwrap_or(u64::MAX),
+                archive_ns: 0,
+            },
+            _seal_total_start,
+        );
         segments
             .as_mut()
             .expect("PITR segment manager was checked above")
@@ -7727,6 +7837,8 @@ impl KvEngine {
                 )?;
             }
             sequencer.resume_commit_admission();
+            #[cfg(feature = "bench")]
+            self.inner.rotation_flush_stall.end_admission_stopped();
             *admission_released_for_archive = true;
         }
 
@@ -7735,12 +7847,26 @@ impl KvEngine {
         #[cfg(feature = "chaos-testing")]
         crate::chaos::failpoint::wal_crash_point("pitr.before_recovery_point_archive");
         check_pitr_cancellation(cancellation)?;
+        #[cfg(feature = "bench")]
+        let _archive_t0 = std::time::Instant::now();
+        #[cfg(feature = "bench")]
+        let _archive_guard = self
+            .inner
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::PitrArchiveTotal);
         let archive = self.archive_pitr_segment_from_paths_cancellable(
             metadata,
             wal_path,
             seal_path,
             cancellation,
         )?;
+        #[cfg(feature = "bench")]
+        {
+            drop(_archive_guard);
+            self.inner
+                .rotation_flush_stall
+                .record_rotation_archive(active_segment_id, _archive_t0);
+        }
         match archive {
             crate::pitr::archiver::ArchiveTransactionOutcome::Committed { .. }
             | crate::pitr::archiver::ArchiveTransactionOutcome::AlreadyCommitted { .. } => {}
@@ -7880,7 +8006,16 @@ impl KvEngine {
             .mvcc
             .as_ref()
             .ok_or_else(|| anyhow!("PITR recovery point requires MVCC"))?;
+        #[cfg(feature = "bench")]
+        let _stop_adm_guard = self
+            .inner
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::PitrStopAdmissionCapture);
         sequencer.stop_commit_admission_and_capture()?;
+        #[cfg(feature = "bench")]
+        drop(_stop_adm_guard);
+        #[cfg(feature = "bench")]
+        self.inner.rotation_flush_stall.begin_admission_stopped();
         let mut admission_released_for_archive = false;
         let result = (|| -> Result<crate::pitr::api::RecoveryPointOutcome> {
             // An earlier boundary that could not finish has to be completed
@@ -7890,7 +8025,14 @@ impl KvEngine {
             // Publish only. Reclaiming the stranded segment's sources here could
             // unlink a WAL that an unflushed memtable still resolves through, so
             // that half waits for the maintenance and resume paths.
+            #[cfg(feature = "bench")]
+            let _reconcile_guard = self
+                .inner
+                .rotation_flush_stall
+                .start_phase(crate::rotation_flush_stall::StallPhaseId::PitrReconcileBeforeSeal);
             state = self.reconcile_durable_archive_obligations_with_reclaim(state, false)?;
+            #[cfg(feature = "bench")]
+            drop(_reconcile_guard);
             // A sealed obligation has no published predecessor yet, so sealing
             // the next segment on top of it would fork the archive chain.
             // Reclaimable ones are already durable in the repository and only
@@ -8260,6 +8402,8 @@ impl KvEngine {
         if durable && resume_admission_on_success && !admission_released_for_archive {
             sequencer.resume_commit_admission();
         }
+        #[cfg(feature = "bench")]
+        self.inner.rotation_flush_stall.end_admission_stopped();
         if !durable && admission_released_for_archive {
             let _ = sequencer.stop_commit_admission_and_capture();
         }
@@ -8334,7 +8478,14 @@ impl KvEngine {
         requested_segment_id: u64,
         rotate_if_nonempty: bool,
     ) -> Result<()> {
+        #[cfg(feature = "bench")]
+        let _barrier_wait_guard = self
+            .inner
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::PitrBarrierLockWait);
         let _barrier = self.pitr_barrier_lock.lock();
+        #[cfg(feature = "bench")]
+        drop(_barrier_wait_guard);
         // Close changes lifecycle under this barrier too. Queued maintenance
         // must not replace the Active WAL or reopen admission after close has
         // established its final boundary.
@@ -10199,6 +10350,33 @@ impl KvEngine {
     #[cfg(feature = "bench")]
     pub fn reset_write_profile(&self) {
         self.inner.write_profile.reset();
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn reset_rotation_flush_stall_profile(&self) {
+        self.inner.rotation_flush_stall.reset();
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn reset_rotation_flush_stall_profile_at(&self, window_start: std::time::Instant) {
+        self.inner.rotation_flush_stall.reset_at(window_start);
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn freeze_rotation_flush_stall_window(&self) {
+        self.inner.rotation_flush_stall.freeze_window();
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn freeze_rotation_flush_stall_window_at(&self, window_end: std::time::Instant) {
+        self.inner.rotation_flush_stall.freeze_window_at(window_end);
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn rotation_flush_stall_snapshot(
+        &self,
+    ) -> crate::rotation_flush_stall::RotationFlushStallSnapshot {
+        self.inner.rotation_flush_stall.snapshot()
     }
 
     #[cfg(feature = "bench")]
@@ -15794,6 +15972,10 @@ impl LsmStorageInner {
             pitr_active_started_at: Mutex::new(pitr_active_started_at),
             background_tasks: Mutex::new(None),
             write_profile: Arc::new(crate::mem_table::WriteProfile::default()),
+            #[cfg(feature = "bench")]
+            rotation_flush_stall: Arc::new(
+                crate::rotation_flush_stall::RotationFlushStallProfile::default(),
+            ),
             #[cfg(feature = "bench")]
             write_batch_profile_log_every: std::env::var("TOYKV_WRITE_BATCH_PROFILE_EVERY")
                 .ok()
@@ -22917,7 +23099,17 @@ impl LsmStorageInner {
 
     /// Force flush the earliest-created immutable memtable to disk
     pub fn force_flush_next_imm_memtable(&self) -> Result<()> {
+        #[cfg(feature = "bench")]
+        let _flush_total_guard = self
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushTotal);
+        #[cfg(feature = "bench")]
+        let _flush_wait_guard = self
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushWaitStateLock);
         let state_lock = self.state_lock.lock();
+        #[cfg(feature = "bench")]
+        drop(_flush_wait_guard);
         // since update state is just create a new one and replace it with the old one,
         // so this is a snapshot, no need to hold the lock for the whole process
         let memtable_to_flush = {
@@ -22967,6 +23159,10 @@ impl LsmStorageInner {
         }
 
         // Build SST with optional vLog support
+        #[cfg(feature = "bench")]
+        let _flush_build_guard = self
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushBuildSst);
         let (sst, vlog_ids) = if let Some(ref vlog) = self.vlog {
             let vlog_file_id = vlog.next_file_id();
             let vs_opts = self
@@ -23030,7 +23226,13 @@ impl LsmStorageInner {
             self.block_cache.backfill(sst_id, blocks);
             (sst, vec![])
         };
+        #[cfg(feature = "bench")]
+        drop(_flush_build_guard);
 
+        #[cfg(feature = "bench")]
+        let _flush_manifest_guard = self
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushManifestAndPublish);
         let flushed_metadata = self.hash_immutable_file_metadata(&[sst_id], &vlog_ids)?;
         let mut next_state = self.state.load().as_ref().clone();
 
@@ -23064,6 +23266,8 @@ impl LsmStorageInner {
 
         // Check if manifest needs snapshotting after flush
         self.maybe_snapshot_manifest(&state_lock)?;
+        #[cfg(feature = "bench")]
+        drop(_flush_manifest_guard);
 
         // WAL GC: once the memtable is durably flushed to SST and recorded in
         // the manifest, the corresponding WAL file is no longer needed for
@@ -49614,6 +49818,96 @@ mod tests {
         assert_eq!(reopened.get(b"u5a-k2")?.as_deref(), Some(b"v2".as_slice()));
         assert_eq!(reopened.get(b"u5a-k3")?.as_deref(), Some(b"v3".as_slice()));
         reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "bench", target_os = "linux"))]
+    #[test]
+    fn rotation_flush_stall_profile_records_v8_rotation_and_flush_and_resets() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            target_sst_size: 128 * 1024,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(60),
+                max_segment_bytes: 256 * 1024,
+                max_unarchived_bytes: 4 * 1024 * 1024,
+                max_source_spool_bytes: 4 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        engine.reset_rotation_flush_stall_profile();
+
+        let val = vec![b'r'; 20 * 1024];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        for i in 0..32_usize {
+            let key = format!("rfs-{i:03}").into_bytes();
+            loop {
+                match engine.put(&key, &val) {
+                    Ok(()) => break,
+                    Err(e)
+                        if (format!("{e:#}")
+                            .contains("commit admission is stopped at a PITR barrier")
+                            || format!("{e:#}").contains(
+                                "v8 WAL segment rotation required before retrying batch",
+                            ))
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        engine.inner.force_flush_next_imm_memtable()?;
+
+        let snap = engine.rotation_flush_stall_snapshot();
+        assert!(
+            snap.pitr_admission_stopped.count > 0,
+            "expected pitr_admission_stopped > 0, got {snap:?}"
+        );
+        assert!(
+            snap.v8_seal_total.count > 0,
+            "expected v8_seal_total > 0, got {snap:?}"
+        );
+        assert!(
+            snap.v8_seal_prepare.count > 0,
+            "expected v8_seal_prepare > 0, got {snap:?}"
+        );
+        assert!(
+            snap.v8_seal_install_successor.count > 0,
+            "expected v8_seal_install_successor > 0, got {snap:?}"
+        );
+        assert!(
+            snap.pitr_archive_total.count > 0,
+            "expected pitr_archive_total > 0, got {snap:?}"
+        );
+        assert!(
+            snap.flush_total.count > 0,
+            "expected flush_total > 0, got {snap:?}"
+        );
+        assert!(
+            !snap.rotation_events.is_empty(),
+            "expected rotation_events non-empty, got {snap:?}"
+        );
+        let ev = snap.rotation_events[0];
+        assert!(ev.successor_segment_id > ev.segment_id);
+        assert!(ev.seal_total_ns > 0);
+        assert!(ev.archive_ns > 0);
+
+        engine.close()?;
+        engine.reset_rotation_flush_stall_profile();
+        let cleared = engine.rotation_flush_stall_snapshot();
+        assert_eq!(cleared, crate::RotationFlushStallSnapshot::default());
         Ok(())
     }
 }
