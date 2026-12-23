@@ -10301,6 +10301,11 @@ impl KvEngine {
     }
 
     #[doc(hidden)]
+    pub fn active_v8_header_flags(&self) -> Option<u16> {
+        self.inner.state.load().memtable.active_v8_header_flags()
+    }
+
+    #[doc(hidden)]
     pub fn v8_native_preparation_permits(&self) -> Option<usize> {
         self.inner
             .mvcc

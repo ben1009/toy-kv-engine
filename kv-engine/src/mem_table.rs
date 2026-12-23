@@ -6722,6 +6722,10 @@ impl MemTable {
         self.wal.as_ref()?.v8_max_inflight_tickets()
     }
 
+    pub(crate) fn active_v8_header_flags(&self) -> Option<u16> {
+        self.wal.as_ref()?.active_v8_header_flags()
+    }
+
     #[cfg(test)]
     pub(crate) fn v8_effective_config_for_test(
         &self,

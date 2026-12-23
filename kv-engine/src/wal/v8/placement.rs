@@ -48,6 +48,13 @@ pub(crate) struct DeferredPlacementDrainOutcome {
     pub(crate) placed_count: usize,
     pub(crate) busy: bool,
     pub(crate) budget_exhausted: bool,
+    /// True when draining stopped with queued out-of-order tickets because
+    /// `next_place_ticket` was missing (including after placing earlier tickets).
+    pub(crate) head_missing: bool,
+    #[cfg(feature = "bench")]
+    pub(crate) stamp_cpu_ns: u64,
+    #[cfg(feature = "bench")]
+    pub(crate) packed_encode_cpu_ns: u64,
 }
 
 /// Bounded, ticket-indexed reorder queue sized dynamically from `max_inflight_tickets`.
@@ -170,6 +177,8 @@ impl<B> WalV8DeferredPlacementQueue<B> {
     {
         let capacity = u64::try_from(self.slots.len())?;
         let mut placed_count = 0_usize;
+        #[cfg(feature = "bench")]
+        let mut stamp_cpu_ns = 0_u64;
 
         while let Some(slot_ticket) = {
             let slot_index = usize::try_from(self.next_place_ticket % capacity)?;
@@ -183,6 +192,11 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                     placed_count,
                     busy: false,
                     budget_exhausted: true,
+                    head_missing: false,
+                    #[cfg(feature = "bench")]
+                    stamp_cpu_ns,
+                    #[cfg(feature = "bench")]
+                    packed_encode_cpu_ns: 0,
                 });
             }
             let slot_index = usize::try_from(self.next_place_ticket % capacity)?;
@@ -212,6 +226,11 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                     placed_count,
                     busy: true,
                     budget_exhausted: false,
+                    head_missing: false,
+                    #[cfg(feature = "bench")]
+                    stamp_cpu_ns,
+                    #[cfg(feature = "bench")]
+                    packed_encode_cpu_ns: 0,
                 });
             };
 
@@ -225,6 +244,8 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             self.buffered -= 1;
 
             let post_commit_result = (|| -> Result<()> {
+                #[cfg(feature = "bench")]
+                let stamp_started = super::digest::thread_cpu_time_ns();
                 for (frame_idx, &payload_crc) in item.payload_crcs.iter().enumerate() {
                     let start = frame_idx * WAL_V8_FRAME_LEN;
                     let end = start + WAL_V8_FRAME_LEN;
@@ -241,6 +262,12 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                         initial_prefix_digest,
                         &mut item.frames[start..end],
                     )?;
+                }
+                #[cfg(feature = "bench")]
+                {
+                    stamp_cpu_ns = stamp_cpu_ns.saturating_add(
+                        super::digest::thread_cpu_time_ns().saturating_sub(stamp_started),
+                    );
                 }
 
                 on_placed(PlacedDataTicket {
@@ -262,6 +289,11 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             placed_count,
             busy: false,
             budget_exhausted: false,
+            head_missing: self.buffered > 0,
+            #[cfg(feature = "bench")]
+            stamp_cpu_ns,
+            #[cfg(feature = "bench")]
+            packed_encode_cpu_ns: 0,
         })
     }
 
@@ -289,6 +321,10 @@ impl<B> WalV8DeferredPlacementQueue<B> {
     {
         let capacity = u64::try_from(self.slots.len())?;
         let mut placed_count = 0_usize;
+        #[cfg(feature = "bench")]
+        let mut stamp_cpu_ns = 0_u64;
+        #[cfg(feature = "bench")]
+        let mut packed_encode_cpu_ns = 0_u64;
 
         while let Some(slot_ticket) = {
             let slot_index = usize::try_from(self.next_place_ticket % capacity)?;
@@ -302,6 +338,11 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                     placed_count,
                     busy: false,
                     budget_exhausted: true,
+                    head_missing: false,
+                    #[cfg(feature = "bench")]
+                    stamp_cpu_ns,
+                    #[cfg(feature = "bench")]
+                    packed_encode_cpu_ns,
                 });
             }
             let remaining_budget = max_tickets - placed_count;
@@ -371,6 +412,11 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                         placed_count,
                         busy: true,
                         budget_exhausted: false,
+                        head_missing: false,
+                        #[cfg(feature = "bench")]
+                        stamp_cpu_ns,
+                        #[cfg(feature = "bench")]
+                        packed_encode_cpu_ns,
                     });
                 };
 
@@ -406,6 +452,8 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                         );
                         records.push(&item.frames[DATA_RECORD_OFFSET..end]);
                     }
+                    #[cfg(feature = "bench")]
+                    let encode_started = super::digest::thread_cpu_time_ns();
                     codec::encode_packed_data_frame_into::<true>(
                         physical_header_digest,
                         *initial_prefix_digest,
@@ -414,6 +462,12 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                         &records,
                         &mut packed_buf[..WAL_V8_FRAME_LEN],
                     )?;
+                    #[cfg(feature = "bench")]
+                    {
+                        packed_encode_cpu_ns = packed_encode_cpu_ns.saturating_add(
+                            super::digest::thread_cpu_time_ns().saturating_sub(encode_started),
+                        );
+                    }
                     drop(records);
                     drop(items);
 
@@ -461,6 +515,11 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                     placed_count,
                     busy: true,
                     budget_exhausted: false,
+                    head_missing: false,
+                    #[cfg(feature = "bench")]
+                    stamp_cpu_ns,
+                    #[cfg(feature = "bench")]
+                    packed_encode_cpu_ns,
                 });
             };
 
@@ -474,6 +533,8 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             self.buffered -= 1;
 
             let post_commit_result = (|| -> Result<()> {
+                #[cfg(feature = "bench")]
+                let stamp_started = super::digest::thread_cpu_time_ns();
                 for (frame_idx, &payload_crc) in item.payload_crcs.iter().enumerate() {
                     let start = frame_idx * WAL_V8_FRAME_LEN;
                     let end = start + WAL_V8_FRAME_LEN;
@@ -490,6 +551,12 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                         initial_prefix_digest,
                         &mut item.frames[start..end],
                     )?;
+                }
+                #[cfg(feature = "bench")]
+                {
+                    stamp_cpu_ns = stamp_cpu_ns.saturating_add(
+                        super::digest::thread_cpu_time_ns().saturating_sub(stamp_started),
+                    );
                 }
 
                 on_placed(PlacedDataTicket {
@@ -511,6 +578,11 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             placed_count,
             busy: false,
             budget_exhausted: false,
+            head_missing: self.buffered > 0,
+            #[cfg(feature = "bench")]
+            stamp_cpu_ns,
+            #[cfg(feature = "bench")]
+            packed_encode_cpu_ns,
         })
     }
 }
@@ -673,14 +745,10 @@ mod tests {
                 Ok(())
             },
         )?;
-        assert_eq!(
-            out,
-            DeferredPlacementDrainOutcome {
-                placed_count: 0,
-                busy: false,
-                budget_exhausted: false,
-            }
-        );
+        assert_eq!(out.placed_count, 0);
+        assert!(!out.busy);
+        assert!(!out.budget_exhausted);
+        assert!(out.head_missing);
         assert_eq!(queue.buffered_len(), 1);
         assert_eq!(coord.placed_ticket_end(), 0);
 
@@ -696,14 +764,10 @@ mod tests {
                 Ok(())
             },
         )?;
-        assert_eq!(
-            out,
-            DeferredPlacementDrainOutcome {
-                placed_count: 1,
-                busy: false,
-                budget_exhausted: true,
-            }
-        );
+        assert_eq!(out.placed_count, 1);
+        assert!(!out.busy);
+        assert!(out.budget_exhausted);
+        assert!(!out.head_missing);
         assert_eq!(queue.buffered_len(), 1);
 
         // Next drain completes ticket 1.
@@ -717,14 +781,10 @@ mod tests {
                 Ok(())
             },
         )?;
-        assert_eq!(
-            out,
-            DeferredPlacementDrainOutcome {
-                placed_count: 1,
-                busy: false,
-                budget_exhausted: false,
-            }
-        );
+        assert_eq!(out.placed_count, 1);
+        assert!(!out.busy);
+        assert!(!out.budget_exhausted);
+        assert!(!out.head_missing);
         assert!(queue.is_empty());
         assert_eq!(placed[0].ticket_start, 0);
         assert_eq!(placed[0].first_data_offset, DATA_START);
@@ -807,14 +867,10 @@ mod tests {
             |_, _, _, _| panic!("register must not run when allocator is busy"),
             |_| panic!("on_placed must not run when allocator is busy"),
         )?;
-        assert_eq!(
-            busy,
-            DeferredPlacementDrainOutcome {
-                placed_count: 0,
-                busy: true,
-                budget_exhausted: false,
-            }
-        );
+        assert_eq!(busy.placed_count, 0);
+        assert!(busy.busy);
+        assert!(!busy.budget_exhausted);
+        assert!(!busy.head_missing);
         assert_eq!(queue.buffered_len(), 1);
         drop(guard);
 
@@ -845,14 +901,10 @@ mod tests {
             |_, _, _, _| Ok(false),
             |_| panic!("on_placed must not run when register returns busy"),
         )?;
-        assert_eq!(
-            busy_register,
-            DeferredPlacementDrainOutcome {
-                placed_count: 0,
-                busy: true,
-                budget_exhausted: false,
-            }
-        );
+        assert_eq!(busy_register.placed_count, 0);
+        assert!(busy_register.busy);
+        assert!(!busy_register.budget_exhausted);
+        assert!(!busy_register.head_missing);
         assert_eq!(queue.buffered_len(), 1);
         assert_eq!(coord.placed_ticket_end(), 0);
         assert_eq!(coord.unplaced_data_bytes(), FRAME_LEN_U64);
@@ -873,14 +925,10 @@ mod tests {
                 Ok(())
             },
         )?;
-        assert_eq!(
-            ok,
-            DeferredPlacementDrainOutcome {
-                placed_count: 1,
-                busy: false,
-                budget_exhausted: false,
-            }
-        );
+        assert_eq!(ok.placed_count, 1);
+        assert!(!ok.busy);
+        assert!(!ok.budget_exhausted);
+        assert!(!ok.head_missing);
         assert!(queue.is_empty());
         assert_eq!(placed.len(), 1);
         assert_eq!(coord.placed_ticket_end(), 1);
@@ -1200,6 +1248,57 @@ mod tests {
             .kind,
             WalV8FrameKind::Data
         );
+        Ok(())
+    }
+
+    #[test]
+    fn drain_reports_head_missing_after_partial_progress() -> Result<()> {
+        let coord = test_coordinator(8)?;
+        let (a0, _g0) = coord.admit_deferred_with_credit(deferred_plan(10, 1), None)?;
+        let (_a1, _g1) = coord.admit_deferred_with_credit(deferred_plan(20, 1), None)?;
+        let (_a2, _g2) = coord.admit_deferred_with_credit(deferred_plan(30, 1), None)?;
+        let phys = a0.physical_header_digest;
+        let p0 = a0.initial_prefix_digest;
+
+        let mut queue = WalV8DeferredPlacementQueue::new(0, 8);
+        queue.enqueue(encode_deferred_ticket(phys, 0, 1)?)?;
+        queue.enqueue(encode_deferred_ticket(phys, 2, 1)?)?;
+
+        let mut placed = Vec::new();
+        let out = queue.drain_contiguous_nonblocking(
+            &coord,
+            &p0,
+            16,
+            |_, _, _, _| Ok(true),
+            |item| {
+                placed.push(item);
+                Ok(())
+            },
+        )?;
+        assert_eq!(out.placed_count, 1);
+        assert!(!out.busy);
+        assert!(!out.budget_exhausted);
+        assert!(
+            out.head_missing,
+            "partial drain followed by missing ticket 1 must report head_missing"
+        );
+        assert_eq!(queue.buffered_len(), 1);
+
+        queue.enqueue(encode_deferred_ticket(phys, 1, 1)?)?;
+        let out = queue.drain_contiguous_nonblocking(
+            &coord,
+            &p0,
+            16,
+            |_, _, _, _| Ok(true),
+            |item| {
+                placed.push(item);
+                Ok(())
+            },
+        )?;
+        assert_eq!(out.placed_count, 2);
+        assert!(!out.head_missing);
+        assert!(queue.is_empty());
+        assert_eq!(placed.len(), 3);
         Ok(())
     }
 }

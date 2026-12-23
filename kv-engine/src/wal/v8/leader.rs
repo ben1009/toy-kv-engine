@@ -13686,6 +13686,16 @@ struct WorkerDurabilityCounters {
     durability_ready_drain_cap_hits: AtomicU64,
     durability_ready_data_groups_drained: AtomicU64,
     durability_ready_data_groups_deferred: AtomicU64,
+    packed_data_frames: AtomicU64,
+    packed_tickets: AtomicU64,
+    solo_deferred_data_frames: AtomicU64,
+    deferred_hol_blocked_polls: AtomicU64,
+    deferred_hol_blocked_wall_ns: AtomicU64,
+    deferred_extent_pending_stalls: AtomicU64,
+    deferred_allocator_busy_retries: AtomicU64,
+    deferred_placement_cpu_ns: AtomicU64,
+    deferred_stamp_cpu_ns: AtomicU64,
+    packed_encode_cpu_ns: AtomicU64,
 }
 
 struct WalV8WorkerDurabilityHandler {
@@ -13754,6 +13764,8 @@ struct WalV8WorkerDurabilityHandler {
     next_deferred_file_offset: Option<u64>,
     deferred_retry_after: Option<Instant>,
     deferred_extent_pending_deadline: Option<Instant>,
+    #[cfg(feature = "bench")]
+    deferred_hol_blocked_since: Option<Instant>,
     #[cfg(feature = "bench")]
     durability_counters: Arc<WorkerDurabilityCounters>,
 }
@@ -13836,6 +13848,8 @@ impl WalV8WorkerDurabilityHandler {
             next_deferred_file_offset: None,
             deferred_retry_after: None,
             deferred_extent_pending_deadline: None,
+            #[cfg(feature = "bench")]
+            deferred_hol_blocked_since: None,
             #[cfg(feature = "bench")]
             durability_counters: Arc::new(WorkerDurabilityCounters::default()),
         }
@@ -15540,6 +15554,10 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     );
                 }
                 ExtentReadiness::BackgroundPending => {
+                    #[cfg(feature = "bench")]
+                    self.durability_counters
+                        .deferred_extent_pending_stalls
+                        .fetch_add(1, Ordering::Relaxed);
                     self.deferred_retry_after = None;
                     self.deferred_extent_pending_deadline = Some(now + Duration::from_micros(200));
                     extent_blocked = true;
@@ -15564,6 +15582,8 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 .as_deref()
                 .filter(|preallocator| preallocator.strategy.is_point_only());
             let mut newly_placed = Vec::new();
+            #[cfg(feature = "bench")]
+            let drain_cpu_started = digest::thread_cpu_time_ns();
             let drain_result = if self.deferred_page_packing {
                 queue.drain_contiguous_packed_nonblocking(
                     &self.state_machine.coordinator,
@@ -15637,6 +15657,63 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     return Err(error);
                 }
             };
+            #[cfg(feature = "bench")]
+            {
+                let total_drain_cpu_ns =
+                    digest::thread_cpu_time_ns().saturating_sub(drain_cpu_started);
+                let placement_cpu_ns = total_drain_cpu_ns.saturating_sub(
+                    outcome
+                        .stamp_cpu_ns
+                        .saturating_add(outcome.packed_encode_cpu_ns),
+                );
+                self.durability_counters
+                    .deferred_placement_cpu_ns
+                    .fetch_add(placement_cpu_ns, Ordering::Relaxed);
+                self.durability_counters
+                    .deferred_stamp_cpu_ns
+                    .fetch_add(outcome.stamp_cpu_ns, Ordering::Relaxed);
+                self.durability_counters
+                    .packed_encode_cpu_ns
+                    .fetch_add(outcome.packed_encode_cpu_ns, Ordering::Relaxed);
+                if outcome.busy {
+                    self.durability_counters
+                        .deferred_allocator_busy_retries
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if (outcome.placed_count > 0 || !outcome.head_missing)
+                    && let Some(since) = self.deferred_hol_blocked_since.take()
+                {
+                    let wall_ns = now
+                        .saturating_duration_since(since)
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64;
+                    self.durability_counters
+                        .deferred_hol_blocked_wall_ns
+                        .fetch_add(wall_ns, Ordering::Relaxed);
+                }
+                if outcome.head_missing {
+                    self.durability_counters
+                        .deferred_hol_blocked_polls
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.deferred_hol_blocked_since.get_or_insert(now);
+                }
+                for item in &newly_placed {
+                    let ticket_count = item.ticket_end.saturating_sub(item.ticket_start);
+                    if ticket_count >= 2 {
+                        self.durability_counters
+                            .packed_data_frames
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.durability_counters
+                            .packed_tickets
+                            .fetch_add(ticket_count, Ordering::Relaxed);
+                    } else {
+                        let frames = (item.frames.buffer.len() / WAL_V8_FRAME_LEN) as u64;
+                        self.durability_counters
+                            .solo_deferred_data_frames
+                            .fetch_add(frames, Ordering::Relaxed);
+                    }
+                }
+            }
             budget_exhausted = outcome.budget_exhausted;
             if outcome.busy {
                 self.deferred_retry_after =
@@ -15670,6 +15747,10 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                         ready_tickets.push(item);
                     }
                     ExtentReadiness::BackgroundPending => {
+                        #[cfg(feature = "bench")]
+                        self.durability_counters
+                            .deferred_extent_pending_stalls
+                            .fetch_add(1, Ordering::Relaxed);
                         self.deferred_retry_after = None;
                         self.deferred_extent_pending_deadline =
                             Some(now + Duration::from_micros(200));
@@ -16593,6 +16674,17 @@ impl WalV8LeaderWriter {
             worker_durability_ready_drain_cap_hits: 0,
             worker_durability_ready_data_groups_drained: 0,
             worker_durability_ready_data_groups_deferred: 0,
+            worker_packed_data_frames: 0,
+            worker_packed_tickets: 0,
+            worker_solo_deferred_data_frames: 0,
+            worker_deferred_hol_blocked_polls: 0,
+            worker_deferred_hol_blocked_wall_ns: 0,
+            worker_deferred_extent_pending_stalls: 0,
+            worker_deferred_allocator_busy_retries: 0,
+            worker_deferred_placement_cpu_ns: 0,
+            worker_deferred_stamp_cpu_ns: 0,
+            worker_packed_encode_cpu_ns: 0,
+            worker_v8_header_flags: 0,
             worker_critical_path_enabled: false,
             worker_critical_path_snapshot: None,
             dedicated_durability_diagnostics_enabled: false,
@@ -18057,6 +18149,10 @@ impl WalV8ParallelWriter {
         self.coordinator.max_inflight_tickets()
     }
 
+    pub(crate) fn header_flags(&self) -> u16 {
+        self.header.flags
+    }
+
     #[cfg(test)]
     pub(crate) fn effective_config(&self) -> WalV8EffectiveConfig {
         self.effective_config
@@ -18176,6 +18272,47 @@ impl WalV8ParallelWriter {
             .worker_durability_counters
             .durability_ready_data_groups_deferred
             .load(Ordering::Relaxed);
+        diagnostics.worker_packed_data_frames = self
+            .worker_durability_counters
+            .packed_data_frames
+            .load(Ordering::Relaxed);
+        diagnostics.worker_packed_tickets = self
+            .worker_durability_counters
+            .packed_tickets
+            .load(Ordering::Relaxed);
+        diagnostics.worker_solo_deferred_data_frames = self
+            .worker_durability_counters
+            .solo_deferred_data_frames
+            .load(Ordering::Relaxed);
+        diagnostics.worker_deferred_hol_blocked_polls = self
+            .worker_durability_counters
+            .deferred_hol_blocked_polls
+            .load(Ordering::Relaxed);
+        diagnostics.worker_deferred_hol_blocked_wall_ns = self
+            .worker_durability_counters
+            .deferred_hol_blocked_wall_ns
+            .load(Ordering::Relaxed);
+        diagnostics.worker_deferred_extent_pending_stalls = self
+            .worker_durability_counters
+            .deferred_extent_pending_stalls
+            .load(Ordering::Relaxed);
+        diagnostics.worker_deferred_allocator_busy_retries = self
+            .worker_durability_counters
+            .deferred_allocator_busy_retries
+            .load(Ordering::Relaxed);
+        diagnostics.worker_deferred_placement_cpu_ns = self
+            .worker_durability_counters
+            .deferred_placement_cpu_ns
+            .load(Ordering::Relaxed);
+        diagnostics.worker_deferred_stamp_cpu_ns = self
+            .worker_durability_counters
+            .deferred_stamp_cpu_ns
+            .load(Ordering::Relaxed);
+        diagnostics.worker_packed_encode_cpu_ns = self
+            .worker_durability_counters
+            .packed_encode_cpu_ns
+            .load(Ordering::Relaxed);
+        diagnostics.worker_v8_header_flags = self.header.flags;
         diagnostics.worker_critical_path_enabled =
             self.effective_config.worker_critical_path_enabled;
         diagnostics.worker_critical_path_snapshot = self
@@ -48754,7 +48891,13 @@ mod tests {
                         let key = format!("dp-crash-pt-{i:03}").into_bytes();
                         let val = vec![b'c'; 512];
                         loop {
-                            match eng.put_async(&key, &val).await {
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                eng.put_async(&key, &val),
+                            )
+                            .await
+                            .context("tight-quota burst put_async timed out")?
+                            {
                                 Ok(()) => return Ok::<_, anyhow::Error>(()),
                                 Err(e)
                                     if is_transient(&e)
@@ -49577,7 +49720,13 @@ mod tests {
                         let key = format!("pp-pt-{i:03}").into_bytes();
                         let val = vec![b'p'; 256];
                         loop {
-                            match eng.put_async(&key, &val).await {
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                eng.put_async(&key, &val),
+                            )
+                            .await
+                            .context("tight-quota burst put_async timed out")?
+                            {
                                 Ok(()) => return Ok::<_, anyhow::Error>(()),
                                 Err(e)
                                     if is_transient(&e)
@@ -49782,7 +49931,13 @@ mod tests {
                 for j in 0..16_usize {
                     let key = format!("tq-rot-{j:03}").into_bytes();
                     loop {
-                        match engine.put_async(&key, &rot_val).await {
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            engine.put_async(&key, &rot_val),
+                        )
+                        .await
+                        .context("tight-quota rotation put_async timed out")?
+                        {
                             Ok(()) => break,
                             Err(e)
                                 if is_transient(&e) && tokio::time::Instant::now() < deadline =>
@@ -49806,7 +49961,13 @@ mod tests {
                         let key = format!("tq-pt-{i:04}").into_bytes();
                         let val = vec![b't'; 128];
                         loop {
-                            match eng.put_async(&key, &val).await {
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                eng.put_async(&key, &val),
+                            )
+                            .await
+                            .context("tight-quota burst put_async timed out")?
+                            {
                                 Ok(()) => return Ok::<_, anyhow::Error>(()),
                                 Err(e)
                                     if is_transient(&e)
@@ -49913,6 +50074,140 @@ mod tests {
             }
             reopened.close()?;
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn page_packing_diagnostics_report_header_flags_and_packing_counters() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let pitr_cfg = crate::pitr::api::PersistedPitrConfig {
+            archive_interval: Duration::from_secs(60),
+            max_segment_bytes: 256 * 1024,
+            max_unarchived_bytes: 4 * 1024 * 1024,
+            max_source_spool_bytes: 4 * 1024 * 1024,
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()?;
+
+        let run_case = |name: &str,
+                        page_packing: bool|
+         -> Result<(u16, crate::wal::WalIoDiagnostics)> {
+            let db = dir.path().join(format!("{name}-db"));
+            let repo = dir.path().join(format!("{name}-repo"));
+            let mut req = WalV8RequestedConfig::native_async();
+            req.page_packing = page_packing;
+            with_v8_requested_config_for_test(req, || -> Result<_> {
+                let engine = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+                    &db,
+                    opts.clone(),
+                    crate::wal::WalIoMode::Parallel,
+                )?;
+                engine.enable_pitr(crate::pitr::api::PitrOptions {
+                    repository: repo,
+                    config: pitr_cfg.clone(),
+                    runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+                })?;
+                let is_transient = |err: &anyhow::Error| {
+                    let msg = format!("{err:#}");
+                    msg.contains("commit admission is stopped at a PITR barrier")
+                        || msg.contains("v8 WAL segment rotation required before retrying batch")
+                };
+                rt.block_on(async {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                    if page_packing {
+                        let rot_val = vec![b'r'; 20 * 1024];
+                        for j in 0..24_usize {
+                            let key = format!("diag-rot-{j:03}").into_bytes();
+                            loop {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    engine.put_async(&key, &rot_val),
+                                )
+                                .await
+                                .context("diag rotation put_async timed out")?
+                                {
+                                    Ok(()) => break,
+                                    Err(e)
+                                        if is_transient(&e)
+                                            && tokio::time::Instant::now() < deadline =>
+                                    {
+                                        tokio::time::sleep(Duration::from_millis(5)).await;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
+                    }
+                    let mut tasks = Vec::new();
+                    let burst_count = if page_packing { 128_usize } else { 32_usize };
+                    for i in 0..burst_count {
+                        let eng = engine.clone();
+                        tasks.push(tokio::spawn(async move {
+                            let key = format!("diag-pt-{i:03}").into_bytes();
+                            let val = vec![b'd'; 128];
+                            loop {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    eng.put_async(&key, &val),
+                                )
+                                .await
+                                .context("diag burst put_async timed out")?
+                                {
+                                    Ok(()) => return Ok::<_, anyhow::Error>(()),
+                                    Err(e)
+                                        if is_transient(&e)
+                                            && tokio::time::Instant::now() < deadline =>
+                                    {
+                                        tokio::time::sleep(Duration::from_millis(5)).await;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }));
+                    }
+                    for task in tasks {
+                        task.await??;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })?;
+                let flags = engine
+                    .active_v8_header_flags()
+                    .context("expected active v8 header flags")?;
+                let diag = engine
+                    .benchmark_wal_io_diagnostics()
+                    .context("expected benchmark_wal_io_diagnostics")?;
+                rt.block_on(engine.close_async())?;
+                Ok((flags, diag))
+            })
+        };
+
+        let (default_flags, default_diag) = run_case("default", false)?;
+        assert_eq!(default_flags, 0);
+        assert_eq!(default_diag.worker_packed_data_frames, 0);
+        assert_eq!(default_diag.worker_packed_tickets, 0);
+        assert_eq!(default_diag.worker_solo_deferred_data_frames, 0);
+
+        let (packed_flags, packed_diag) = run_case("packed", true)?;
+        assert_eq!(
+            packed_flags,
+            super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA
+        );
+        assert!(
+            packed_diag.worker_packed_data_frames > 0,
+            "expected worker_packed_data_frames > 0"
+        );
+        assert!(
+            packed_diag.worker_packed_tickets >= packed_diag.worker_packed_data_frames * 2,
+            "expected at least 2 tickets per packed page"
+        );
         Ok(())
     }
 }

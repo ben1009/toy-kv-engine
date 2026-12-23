@@ -219,6 +219,17 @@ pub struct WalIoDiagnostics {
     /// May include control commands and recount entries deferred across multiple cap hits; this is
     /// not a deduplicated count of DATA groups.
     pub worker_durability_ready_data_groups_deferred: u64,
+    pub worker_packed_data_frames: u64,
+    pub worker_packed_tickets: u64,
+    pub worker_solo_deferred_data_frames: u64,
+    pub worker_deferred_hol_blocked_polls: u64,
+    pub worker_deferred_hol_blocked_wall_ns: u64,
+    pub worker_deferred_extent_pending_stalls: u64,
+    pub worker_deferred_allocator_busy_retries: u64,
+    pub worker_deferred_placement_cpu_ns: u64,
+    pub worker_deferred_stamp_cpu_ns: u64,
+    pub worker_packed_encode_cpu_ns: u64,
+    pub worker_v8_header_flags: u16,
     pub worker_critical_path_enabled: bool,
     pub worker_critical_path_snapshot: Option<Arc<WalWorkerCriticalPathSnapshot>>,
     pub dedicated_durability_diagnostics_enabled: bool,
@@ -3646,6 +3657,12 @@ impl Wal {
         self.v8_parallel
             .as_ref()
             .map(|writer| writer.max_inflight_tickets())
+    }
+
+    pub(crate) fn active_v8_header_flags(&self) -> Option<u16> {
+        self.v8_parallel
+            .as_ref()
+            .map(|writer| writer.header_flags())
     }
 
     #[cfg(test)]
