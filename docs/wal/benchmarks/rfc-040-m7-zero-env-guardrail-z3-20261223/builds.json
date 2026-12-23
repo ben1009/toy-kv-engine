@@ -1,0 +1,7 @@
+{
+  "pinned_sha": "400e254fc6caf293cf61cabf19711210b07bed4f",
+  "bin": "/mnt/test-ssd/work/bins/write-perf-400e254fc6caf293cf61cabf19711210b07bed4f-formal-no-default",
+  "bin_sha256": "be926877461de189b42413364e1f3dafeb72cfd19b64e6f53311d8319964d045",
+  "build_s": 0.0,
+  "features": "--release --no-default-features --locked"
+}

@@ -1,0 +1,25 @@
+{
+  "timestamp_utc": "2026-12-23T08:35:40.657025+00:00",
+  "kernel": "7.0.0-1022-gcp",
+  "machine": "x86_64",
+  "mount_source": "/dev/nvme1n1",
+  "nvme_device": "nvme1n1",
+  "cpu_count": 16,
+  "pinned_sha": "400e254fc6caf293cf61cabf19711210b07bed4f",
+  "arm_specs": {
+    "arm_a": {
+      "env": {
+        "TOYKV_WAL_V8_DEFERRED_PLACEMENT": "0"
+      },
+      "expected_flags": 0
+    },
+    "arm_b": {
+      "env": {},
+      "expected_flags": 1
+    }
+  },
+  "arm_labels": {
+    "arm_a": "Previous production baseline (TOYKV_WAL_V8_DEFERRED_PLACEMENT=0, flags=0)",
+    "arm_b": "Zero-env M7 production default (Deferred + 4 KiB Page Packing + CRC Delta, flags=1)"
+  }
+}
