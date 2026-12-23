@@ -1,0 +1,24 @@
+{
+  "timestamp_utc": "2026-12-23T03:45:53.731246+00:00",
+  "kernel": "7.0.0-1022-gcp",
+  "machine": "x86_64",
+  "mount_source": "/dev/nvme1n1",
+  "nvme_device": "nvme1n1",
+  "cpu_count": 16,
+  "sha": "1ac543d934f53ef13a4d217051e43b4d3bed4b97",
+  "arm_envs": {
+    "arm_a": {},
+    "arm_b": {
+      "TOYKV_WAL_V8_DEFERRED_PLACEMENT": "1"
+    },
+    "arm_c": {
+      "TOYKV_WAL_V8_DEFERRED_PLACEMENT": "1",
+      "TOYKV_WAL_V8_PAGE_PACKING": "1"
+    }
+  },
+  "arm_labels": {
+    "arm_a": "Zero-env production default (NativeAsync, W=512, P=4, PointOnlyLookahead, writev=16, drain_cap=0)",
+    "arm_b": "Deferred Placement (1 ticket/page)",
+    "arm_c": "Deferred Placement + 4 KiB Worker Page Packing"
+  }
+}
