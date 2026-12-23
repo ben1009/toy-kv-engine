@@ -340,9 +340,15 @@ Eligible V8 Parallel WALs (`Candidate` profile, `Worker` DATA backend, `Cursor`
 progress ring with direct completion, `Direct` FRONTIER, and non-blocking extent
 preparation) now default to `NativeAsync` (`WorkerLocal`, `Short`, `EventDriven`
 5 µs retry, `W=512`, `P=4`, `PointOnlyLookahead`, `writev=16`, `drain_cap=Some(0)`
-on `io_uring`), while ineligible configs fall back to `Caller` (`W=32`) and
-`TOYKV_WAL_V8_DURABILITY_MODE=caller|segment` and `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=32`
-remain available for explicit fallback.
+on `io_uring`). On eligible `O_DIRECT` Native Async V8 segments, Deferred Placement
+and 4 KiB Page Packing (with GF(2) CRC32 delta offset stamping) are also enabled
+by default, while Caller, Legacy, `FallocateOnly`, and Buffered fallback paths
+remain unchanged. Existing `flags == 0` segments keep their header and layout
+until rotation. Rollback controls: `TOYKV_WAL_V8_PAGE_PACKING=0`,
+`TOYKV_WAL_V8_DEFERRED_PLACEMENT=0`, `TOYKV_WAL_V8_DURABILITY_MODE=caller|segment`,
+and `TOYKV_WAL_V8_MAX_INFLIGHT_TICKETS=32`. Disabling packing stops new
+`PackedData` frames on subsequent writes/rotations, but existing segments with
+`WAL_V8_HEADER_FLAG_PACKED_DATA` cannot be downgraded to pre-RFC-040 binaries.
 V7/V8 embed DATA/FRONTIER frames with one WAL sync per durability advance.
 V8 uses RFC 026's encode-time BLAKE3 entry digest and fixed-size ordered link.
 Active recovery validates prefixes above hard manifest anchors before fallback
