@@ -10294,7 +10294,7 @@ impl WalV8ParallelIo {
     fn publish_deferred_data(
         &self,
         ticket: u64,
-        payload_crcs: Vec<u32>,
+        base_frame_crcs: Vec<u32>,
         packable_record_len: Option<usize>,
         buffer: WalV8DataBuffer,
         write_class: WalV8WriteClass,
@@ -10306,7 +10306,7 @@ impl WalV8ParallelIo {
             .context("v8 deferred placement incoming queue is not enabled")?;
         incoming.push(super::placement::DeferredDataTicket {
             ticket,
-            payload_crcs,
+            base_frame_crcs,
             packable_record_len,
             frames: WalV8DeferredDataBuffer {
                 buffer,
@@ -16252,7 +16252,7 @@ impl WalV8FrameJob<'_> {
                 profile.record_v8_point_direct_frame_encoded();
             }
         }
-        let mut deferred_payload_crcs = None;
+        let mut deferred_base_frame_crcs = None;
         let mut deferred_packable_record_len = None;
         let data_len = if deferred_placement {
             let logical_bytes = encoded.logical_batch_bytes();
@@ -16266,7 +16266,7 @@ impl WalV8FrameJob<'_> {
             let crcs =
                 encoded.encode_deferred_data_frames_into::<false>(data_buffer.as_mut_slice())?;
             let len = crcs.len() * WAL_V8_FRAME_LEN;
-            deferred_payload_crcs = Some(crcs);
+            deferred_base_frame_crcs = Some(crcs);
             len
         } else if direct_point {
             encoded.frame_buffer_bytes()
@@ -16376,10 +16376,10 @@ impl WalV8FrameJob<'_> {
                 }
             }
         }
-        let write_result = if let Some(payload_crcs) = deferred_payload_crcs {
+        let write_result = if let Some(base_frame_crcs) = deferred_base_frame_crcs {
             self.writer.io.publish_deferred_data(
                 ticket,
-                payload_crcs,
+                base_frame_crcs,
                 deferred_packable_record_len,
                 data_buffer,
                 write_class,
@@ -49120,7 +49120,7 @@ mod tests {
         buf.set_len(WAL_V8_FRAME_LEN);
         incoming.push(super::super::placement::DeferredDataTicket {
             ticket: 1,
-            payload_crcs: vec![0],
+            base_frame_crcs: vec![0],
             packable_record_len: None,
             frames: WalV8DeferredDataBuffer {
                 buffer: WalV8DataBuffer(buf),
@@ -49243,7 +49243,7 @@ mod tests {
         let crcs = encoded.encode_deferred_data_frames_into::<false>(buf.as_mut_slice())?;
         incoming.push(super::super::placement::DeferredDataTicket {
             ticket: assignment.segment_ticket,
-            payload_crcs: crcs,
+            base_frame_crcs: crcs,
             packable_record_len: None,
             frames: WalV8DeferredDataBuffer {
                 buffer: WalV8DataBuffer(buf),
@@ -49414,7 +49414,7 @@ mod tests {
         let crcs = encoded.encode_deferred_data_frames_into::<false>(buf.as_mut_slice())?;
         incoming.push(super::super::placement::DeferredDataTicket {
             ticket: assignment.segment_ticket,
-            payload_crcs: crcs,
+            base_frame_crcs: crcs,
             packable_record_len: None,
             frames: WalV8DeferredDataBuffer {
                 buffer: WalV8DataBuffer(buf),
