@@ -7788,34 +7788,35 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             if !warmup.is_zero() {
                 tokio::time::sleep(warmup).await;
             }
-            let measure_start = Instant::now();
+            // Prepare diagnostics and baseline while writers are still in Warmup.
             #[cfg(feature = "bench")]
             let wal_io_start = {
                 engine.reset_write_profile_measurements();
-                engine.reset_rotation_flush_stall_profile_at(measure_start);
                 engine
                     .benchmark_wal_io_diagnostics()
                     .map(WalIoDiagnosticsRecord::from)
             };
-            // Reset write-profile measurements BEFORE taking baseline so warmup
-            // counters are never double-subtracted.
             baseline = collect_counters(&engine)?;
             cpu_start = process_cpu_times();
+
+            // Open stall window and immediately switch writers into Measure.
+            let measure_start = Instant::now();
+            #[cfg(feature = "bench")]
+            engine.reset_rotation_flush_stall_profile_at(measure_start);
             phase.store(1, Ordering::Release);
             if !measure.is_zero() {
                 tokio::time::sleep(measure).await;
             }
-            // Freeze window end with O(1) non-blocking calls ONLY so blocking
-            // diagnostics (e.g. benchmark_wal_file_usage) never pollute drain time
-            // or delay the 30s drain timeout.
+
+            // Stop new requests first, then freeze the stall window, then sample CPU/counters.
+            phase.store(2, Ordering::Release);
             let measure_end = Instant::now();
             let window_elapsed = measure_end.duration_since(measure_start);
-            let cpu_window_end = process_cpu_times();
-            let counters_end = collect_counters(&engine)?;
             #[cfg(feature = "bench")]
             engine.freeze_rotation_flush_stall_window_at(measure_end);
-            let stop_start = Instant::now();
-            phase.store(2, Ordering::Release);
+            let stop_start = measure_end;
+            let cpu_window_end = process_cpu_times();
+            let counters_end = collect_counters(&engine)?;
 
             let mut agg = TimedPointTaskResult::default();
             tokio::time::timeout(TIMED_DRAIN_TIMEOUT, async {
