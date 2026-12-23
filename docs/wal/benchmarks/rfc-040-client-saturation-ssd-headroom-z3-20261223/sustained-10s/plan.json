@@ -1,0 +1,572 @@
+{
+  "formal": [
+    {
+      "run_id": "001-formal-c128_256b-r1",
+      "suite": "formal",
+      "cell": "c128_256b",
+      "threads": 128,
+      "value_size": 256,
+      "rep": 1,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "002-formal-c256_256b-r1",
+      "suite": "formal",
+      "cell": "c256_256b",
+      "threads": 256,
+      "value_size": 256,
+      "rep": 1,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "003-formal-c512_256b-r1",
+      "suite": "formal",
+      "cell": "c512_256b",
+      "threads": 512,
+      "value_size": 256,
+      "rep": 1,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "004-formal-c1024_256b-r1",
+      "suite": "formal",
+      "cell": "c1024_256b",
+      "threads": 1024,
+      "value_size": 256,
+      "rep": 1,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "005-formal-c2048_256b-r1",
+      "suite": "formal",
+      "cell": "c2048_256b",
+      "threads": 2048,
+      "value_size": 256,
+      "rep": 1,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "006-formal-c128_1k-r1",
+      "suite": "formal",
+      "cell": "c128_1k",
+      "threads": 128,
+      "value_size": 1024,
+      "rep": 1,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "007-formal-c256_1k-r1",
+      "suite": "formal",
+      "cell": "c256_1k",
+      "threads": 256,
+      "value_size": 1024,
+      "rep": 1,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "008-formal-c512_1k-r1",
+      "suite": "formal",
+      "cell": "c512_1k",
+      "threads": 512,
+      "value_size": 1024,
+      "rep": 1,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "009-formal-c1024_1k-r1",
+      "suite": "formal",
+      "cell": "c1024_1k",
+      "threads": 1024,
+      "value_size": 1024,
+      "rep": 1,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "010-formal-c2048_1k-r1",
+      "suite": "formal",
+      "cell": "c2048_1k",
+      "threads": 2048,
+      "value_size": 1024,
+      "rep": 1,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "011-formal-c2048_1k-r2",
+      "suite": "formal",
+      "cell": "c2048_1k",
+      "threads": 2048,
+      "value_size": 1024,
+      "rep": 2,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "012-formal-c1024_1k-r2",
+      "suite": "formal",
+      "cell": "c1024_1k",
+      "threads": 1024,
+      "value_size": 1024,
+      "rep": 2,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "013-formal-c512_1k-r2",
+      "suite": "formal",
+      "cell": "c512_1k",
+      "threads": 512,
+      "value_size": 1024,
+      "rep": 2,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "014-formal-c256_1k-r2",
+      "suite": "formal",
+      "cell": "c256_1k",
+      "threads": 256,
+      "value_size": 1024,
+      "rep": 2,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "015-formal-c128_1k-r2",
+      "suite": "formal",
+      "cell": "c128_1k",
+      "threads": 128,
+      "value_size": 1024,
+      "rep": 2,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "016-formal-c2048_256b-r2",
+      "suite": "formal",
+      "cell": "c2048_256b",
+      "threads": 2048,
+      "value_size": 256,
+      "rep": 2,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "017-formal-c1024_256b-r2",
+      "suite": "formal",
+      "cell": "c1024_256b",
+      "threads": 1024,
+      "value_size": 256,
+      "rep": 2,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "018-formal-c512_256b-r2",
+      "suite": "formal",
+      "cell": "c512_256b",
+      "threads": 512,
+      "value_size": 256,
+      "rep": 2,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "019-formal-c256_256b-r2",
+      "suite": "formal",
+      "cell": "c256_256b",
+      "threads": 256,
+      "value_size": 256,
+      "rep": 2,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "020-formal-c128_256b-r2",
+      "suite": "formal",
+      "cell": "c128_256b",
+      "threads": 128,
+      "value_size": 256,
+      "rep": 2,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "021-formal-c128_256b-r3",
+      "suite": "formal",
+      "cell": "c128_256b",
+      "threads": 128,
+      "value_size": 256,
+      "rep": 3,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "022-formal-c256_256b-r3",
+      "suite": "formal",
+      "cell": "c256_256b",
+      "threads": 256,
+      "value_size": 256,
+      "rep": 3,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "023-formal-c512_256b-r3",
+      "suite": "formal",
+      "cell": "c512_256b",
+      "threads": 512,
+      "value_size": 256,
+      "rep": 3,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "024-formal-c1024_256b-r3",
+      "suite": "formal",
+      "cell": "c1024_256b",
+      "threads": 1024,
+      "value_size": 256,
+      "rep": 3,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "025-formal-c2048_256b-r3",
+      "suite": "formal",
+      "cell": "c2048_256b",
+      "threads": 2048,
+      "value_size": 256,
+      "rep": 3,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "026-formal-c128_1k-r3",
+      "suite": "formal",
+      "cell": "c128_1k",
+      "threads": 128,
+      "value_size": 1024,
+      "rep": 3,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "027-formal-c256_1k-r3",
+      "suite": "formal",
+      "cell": "c256_1k",
+      "threads": 256,
+      "value_size": 1024,
+      "rep": 3,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "028-formal-c512_1k-r3",
+      "suite": "formal",
+      "cell": "c512_1k",
+      "threads": 512,
+      "value_size": 1024,
+      "rep": 3,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "029-formal-c1024_1k-r3",
+      "suite": "formal",
+      "cell": "c1024_1k",
+      "threads": 1024,
+      "value_size": 1024,
+      "rep": 3,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "030-formal-c2048_1k-r3",
+      "suite": "formal",
+      "cell": "c2048_1k",
+      "threads": 2048,
+      "value_size": 1024,
+      "rep": 3,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    }
+  ],
+  "diag": [
+    {
+      "run_id": "01-diag-c128_1k",
+      "suite": "diag",
+      "cell": "c128_1k",
+      "threads": 128,
+      "value_size": 1024,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "02-diag-c512_1k",
+      "suite": "diag",
+      "cell": "c512_1k",
+      "threads": 512,
+      "value_size": 1024,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "03-diag-c1024_1k",
+      "suite": "diag",
+      "cell": "c1024_1k",
+      "threads": 1024,
+      "value_size": 1024,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "04-diag-c2048_1k",
+      "suite": "diag",
+      "cell": "c2048_1k",
+      "threads": 2048,
+      "value_size": 1024,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "05-diag-c512_256b",
+      "suite": "diag",
+      "cell": "c512_256b",
+      "threads": 512,
+      "value_size": 256,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    },
+    {
+      "run_id": "06-diag-c2048_256b",
+      "suite": "diag",
+      "cell": "c2048_256b",
+      "threads": 2048,
+      "value_size": 256,
+      "warmup_secs": 2,
+      "measurement_secs": 10
+    }
+  ],
+  "fio": [
+    {
+      "run_id": "01-fio-4k-async-qd1",
+      "bs": "4k",
+      "mode": "async",
+      "fdatasync": 0,
+      "iodepth": 1
+    },
+    {
+      "run_id": "02-fio-4k-async-qd4",
+      "bs": "4k",
+      "mode": "async",
+      "fdatasync": 0,
+      "iodepth": 4
+    },
+    {
+      "run_id": "03-fio-4k-async-qd16",
+      "bs": "4k",
+      "mode": "async",
+      "fdatasync": 0,
+      "iodepth": 16
+    },
+    {
+      "run_id": "04-fio-4k-async-qd64",
+      "bs": "4k",
+      "mode": "async",
+      "fdatasync": 0,
+      "iodepth": 64
+    },
+    {
+      "run_id": "05-fio-4k-async-qd128",
+      "bs": "4k",
+      "mode": "async",
+      "fdatasync": 0,
+      "iodepth": 128
+    },
+    {
+      "run_id": "06-fio-4k-fdatasync-qd1",
+      "bs": "4k",
+      "mode": "fdatasync",
+      "fdatasync": 1,
+      "iodepth": 1
+    },
+    {
+      "run_id": "07-fio-4k-fdatasync-qd4",
+      "bs": "4k",
+      "mode": "fdatasync",
+      "fdatasync": 1,
+      "iodepth": 4
+    },
+    {
+      "run_id": "08-fio-4k-fdatasync-qd16",
+      "bs": "4k",
+      "mode": "fdatasync",
+      "fdatasync": 1,
+      "iodepth": 16
+    },
+    {
+      "run_id": "09-fio-4k-fdatasync-qd64",
+      "bs": "4k",
+      "mode": "fdatasync",
+      "fdatasync": 1,
+      "iodepth": 64
+    },
+    {
+      "run_id": "10-fio-4k-fdatasync-qd128",
+      "bs": "4k",
+      "mode": "fdatasync",
+      "fdatasync": 1,
+      "iodepth": 128
+    },
+    {
+      "run_id": "11-fio-16k-async-qd1",
+      "bs": "16k",
+      "mode": "async",
+      "fdatasync": 0,
+      "iodepth": 1
+    },
+    {
+      "run_id": "12-fio-16k-async-qd4",
+      "bs": "16k",
+      "mode": "async",
+      "fdatasync": 0,
+      "iodepth": 4
+    },
+    {
+      "run_id": "13-fio-16k-async-qd16",
+      "bs": "16k",
+      "mode": "async",
+      "fdatasync": 0,
+      "iodepth": 16
+    },
+    {
+      "run_id": "14-fio-16k-async-qd64",
+      "bs": "16k",
+      "mode": "async",
+      "fdatasync": 0,
+      "iodepth": 64
+    },
+    {
+      "run_id": "15-fio-16k-async-qd128",
+      "bs": "16k",
+      "mode": "async",
+      "fdatasync": 0,
+      "iodepth": 128
+    },
+    {
+      "run_id": "16-fio-16k-fdatasync-qd1",
+      "bs": "16k",
+      "mode": "fdatasync",
+      "fdatasync": 1,
+      "iodepth": 1
+    },
+    {
+      "run_id": "17-fio-16k-fdatasync-qd4",
+      "bs": "16k",
+      "mode": "fdatasync",
+      "fdatasync": 1,
+      "iodepth": 4
+    },
+    {
+      "run_id": "18-fio-16k-fdatasync-qd16",
+      "bs": "16k",
+      "mode": "fdatasync",
+      "fdatasync": 1,
+      "iodepth": 16
+    },
+    {
+      "run_id": "19-fio-16k-fdatasync-qd64",
+      "bs": "16k",
+      "mode": "fdatasync",
+      "fdatasync": 1,
+      "iodepth": 64
+    },
+    {
+      "run_id": "20-fio-16k-fdatasync-qd128",
+      "bs": "16k",
+      "mode": "fdatasync",
+      "fdatasync": 1,
+      "iodepth": 128
+    },
+    {
+      "run_id": "21-fio-64k-async-qd1",
+      "bs": "64k",
+      "mode": "async",
+      "fdatasync": 0,
+      "iodepth": 1
+    },
+    {
+      "run_id": "22-fio-64k-async-qd4",
+      "bs": "64k",
+      "mode": "async",
+      "fdatasync": 0,
+      "iodepth": 4
+    },
+    {
+      "run_id": "23-fio-64k-async-qd16",
+      "bs": "64k",
+      "mode": "async",
+      "fdatasync": 0,
+      "iodepth": 16
+    },
+    {
+      "run_id": "24-fio-64k-async-qd64",
+      "bs": "64k",
+      "mode": "async",
+      "fdatasync": 0,
+      "iodepth": 64
+    },
+    {
+      "run_id": "25-fio-64k-async-qd128",
+      "bs": "64k",
+      "mode": "async",
+      "fdatasync": 0,
+      "iodepth": 128
+    },
+    {
+      "run_id": "26-fio-64k-fdatasync-qd1",
+      "bs": "64k",
+      "mode": "fdatasync",
+      "fdatasync": 1,
+      "iodepth": 1
+    },
+    {
+      "run_id": "27-fio-64k-fdatasync-qd4",
+      "bs": "64k",
+      "mode": "fdatasync",
+      "fdatasync": 1,
+      "iodepth": 4
+    },
+    {
+      "run_id": "28-fio-64k-fdatasync-qd16",
+      "bs": "64k",
+      "mode": "fdatasync",
+      "fdatasync": 1,
+      "iodepth": 16
+    },
+    {
+      "run_id": "29-fio-64k-fdatasync-qd64",
+      "bs": "64k",
+      "mode": "fdatasync",
+      "fdatasync": 1,
+      "iodepth": 64
+    },
+    {
+      "run_id": "30-fio-64k-fdatasync-qd128",
+      "bs": "64k",
+      "mode": "fdatasync",
+      "fdatasync": 1,
+      "iodepth": 128
+    }
+  ]
+}

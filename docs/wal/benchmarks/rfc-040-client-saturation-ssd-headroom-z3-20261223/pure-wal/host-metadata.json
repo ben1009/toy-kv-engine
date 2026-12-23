@@ -1,0 +1,10 @@
+{
+  "timestamp_utc": "2026-12-23T09:44:35.202661+00:00",
+  "kernel": "7.0.0-1022-gcp",
+  "machine": "x86_64",
+  "mount_source": "/dev/nvme1n1",
+  "nvme_device": "nvme1n1",
+  "cpu_count": 16,
+  "pinned_sha": "92e7c9232e29d7c89ce4a85c23ee0aa9e46c8805",
+  "patch_sha256": "836e6332e2dd8f1eeae580ae1ecd8282c442d14bd76ba40b37c7c4e8181db0b7"
+}

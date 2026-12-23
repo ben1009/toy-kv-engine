@@ -1,0 +1,10 @@
+{
+  "pinned_sha": "92e7c9232e29d7c89ce4a85c23ee0aa9e46c8805",
+  "patch_sha256": "34b9d6c8979879942e9f2256fb13c06030560c296b7d02c4afde4a0021f1cffe",
+  "formal_bin": "write-perf-92e7c923-formal",
+  "formal_sha256": "bd15eaa0793386a9f73f32ae0529da8cf2bf6315997d802a28e4621de066ef46",
+  "formal_build_s": 52.43,
+  "diag_bin": "write-perf-92e7c923-diag",
+  "diag_sha256": "06e4275d319545b2a39a8055e75db9c8bfe5decdb90bde1f952592c21d0def8c",
+  "diag_build_s": 44.44
+}
