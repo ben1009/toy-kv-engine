@@ -4387,9 +4387,13 @@ impl KvEngine {
             crate::wal::v8::leader::v8_new_segment_header_flags_for_requested(
                 self.inner.wal_io_mode,
                 req,
+                &self.inner.path,
             )
         } else {
-            crate::wal::v8::leader::v8_new_segment_header_flags(self.inner.wal_io_mode)?
+            crate::wal::v8::leader::v8_new_segment_header_flags(
+                self.inner.wal_io_mode,
+                &self.inner.path,
+            )?
         };
         let successor_header = WalV8Header {
             timeline_id: TimelineId(immutable_boundary.active.timeline_id),
@@ -7449,9 +7453,13 @@ impl KvEngine {
             crate::wal::v8::leader::v8_new_segment_header_flags_for_requested(
                 self.inner.wal_io_mode,
                 req,
+                &self.inner.path,
             )
         } else {
-            crate::wal::v8::leader::v8_new_segment_header_flags(self.inner.wal_io_mode)?
+            crate::wal::v8::leader::v8_new_segment_header_flags(
+                self.inner.wal_io_mode,
+                &self.inner.path,
+            )?
         };
         let successor_header = WalV8Header {
             timeline_id: TimelineId(immutable_boundary.active.timeline_id),
@@ -13417,8 +13425,10 @@ impl LsmStorageInner {
                 max_segment_bytes
             }
         };
-        let new_v8_header_flags =
-            crate::wal::v8::leader::v8_new_segment_header_flags(crate::wal::WalIoMode::Parallel)?;
+        let new_v8_header_flags = crate::wal::v8::leader::v8_new_segment_header_flags(
+            crate::wal::WalIoMode::Parallel,
+            database_path,
+        )?;
         let active_v8_header_flags = state
             .active_boundary
             .filter(|boundary| boundary.wal_format == crate::pitr::manifest::PitrWalFormat::V8)
@@ -27046,26 +27056,56 @@ mod tests {
             },
         )?;
 
-        // Under M7 default config, even a flags == 0 active boundary reserves
-        // packed seal-index headroom for successor rotation.
-        crate::wal::v8::leader::with_v8_requested_config_for_test(
-            crate::wal::v8::leader::WalV8RequestedConfig::native_async(),
+        // Under M7 default config, a flags == 0 active boundary reserves packed
+        // seal-index headroom for successor rotation only when O_DIRECT is supported.
+        crate::wal::v8::leader::with_v8_o_direct_probe_override_for_test(
+            true,
             || -> anyhow::Result<()> {
-                let (_, default_plain_workspace, default_plain_seal_index_bytes) =
-                    LsmStorageInner::reserve_v7_active_recovery_workspace_with_buffer_memory(
-                        &plain_state,
-                        database,
-                        1,
-                        source_len,
-                        source_len,
-                        0,
-                    )?;
-                assert_eq!(
-                    default_plain_seal_index_bytes,
-                    expected_packed_entries * std::mem::size_of::<u64>() as u64
-                );
-                drop(default_plain_workspace);
-                Ok(())
+                crate::wal::v8::leader::with_v8_requested_config_for_test(
+                    crate::wal::v8::leader::WalV8RequestedConfig::native_async(),
+                    || -> anyhow::Result<()> {
+                        let (_, default_plain_workspace, default_plain_seal_index_bytes) =
+                            LsmStorageInner::reserve_v7_active_recovery_workspace_with_buffer_memory(
+                                &plain_state,
+                                database,
+                                1,
+                                source_len,
+                                source_len,
+                                0,
+                            )?;
+                        assert_eq!(
+                            default_plain_seal_index_bytes,
+                            expected_packed_entries * std::mem::size_of::<u64>() as u64
+                        );
+                        drop(default_plain_workspace);
+                        Ok(())
+                    },
+                )
+            },
+        )?;
+        crate::wal::v8::leader::with_v8_o_direct_probe_override_for_test(
+            false,
+            || -> anyhow::Result<()> {
+                crate::wal::v8::leader::with_v8_requested_config_for_test(
+                    crate::wal::v8::leader::WalV8RequestedConfig::native_async(),
+                    || -> anyhow::Result<()> {
+                        let (_, buffered_plain_workspace, buffered_plain_seal_index_bytes) =
+                            LsmStorageInner::reserve_v7_active_recovery_workspace_with_buffer_memory(
+                                &plain_state,
+                                database,
+                                1,
+                                source_len,
+                                source_len,
+                                0,
+                            )?;
+                        assert_eq!(
+                            buffered_plain_seal_index_bytes,
+                            expected_plain_entries * std::mem::size_of::<u64>() as u64
+                        );
+                        drop(buffered_plain_workspace);
+                        Ok(())
+                    },
+                )
             },
         )?;
         // For a 16 KiB packed segment (1 DATA frame), seal index must hold >= 2 tickets.
