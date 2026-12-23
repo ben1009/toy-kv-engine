@@ -405,6 +405,22 @@ def summarize_run(entry: dict, raw: dict, disk_delta: dict, peak_rss_kib: int, w
     dev_bw_mib_s = round(bytes_written / (1024 * 1024) / wall_s, 2) if wall_s > 0 else None
     dev_avg_qd = round(disk_delta["weighted_io_ms"] / (wall_s * 1000.0), 4) if wall_s > 0 else None
 
+    rotation_event_count = len(stall.get("rotation_events") or [])
+    data_sqes = (
+        None
+        if rotation_event_count > 0
+        else counter_delta(io_start, io_end, "worker_data_sqes_submitted")
+    )
+    if isinstance(data_sqes, int) and data_sqes < 0:
+        data_sqes = None
+    fsync_sqes = (
+        None
+        if rotation_event_count > 0
+        else counter_delta(sync_start, sync_end, "worker_fsync_sqe_count")
+    )
+    if isinstance(fsync_sqes, int) and fsync_sqes < 0:
+        fsync_sqes = None
+
     row = {
         "run_id": entry["run_id"],
         "suite": entry["suite"],
@@ -435,8 +451,8 @@ def summarize_run(entry: dict, raw: dict, disk_delta: dict, peak_rss_kib: int, w
         "wal_commit_groups_incl_drain": wal.get("commit_groups"),
         "wal_bytes_per_op_incl_drain": wal_bytes_per_op,
         "wal_pipeline_includes_drain": res.get("wal_pipeline_includes_drain"),
-        "worker_data_sqes_submitted": counter_delta(io_start, io_end, "worker_data_sqes_submitted"),
-        "worker_fsync_sqe_count": counter_delta(sync_start, sync_end, "worker_fsync_sqe_count"),
+        "worker_data_sqes_submitted": data_sqes,
+        "worker_fsync_sqe_count": fsync_sqes,
         "dev_writes_completed": disk_delta["writes_completed"],
         "dev_bytes_written": bytes_written,
         "dev_bw_mib_s": dev_bw_mib_s,
@@ -448,7 +464,7 @@ def summarize_run(entry: dict, raw: dict, disk_delta: dict, peak_rss_kib: int, w
         "all_threads_cpu_sum_pct": t_stats.get("all_threads_cpu_sum_pct"),
         "drain_elapsed_ms": res.get("drain_elapsed_ms"),
         "admission_stopped_in_progress_ms": stall.get("admission_stopped_in_progress_ms"),
-        "rotation_event_count": len(stall.get("rotation_events") or []),
+        "rotation_event_count": rotation_event_count,
     }
 
     for phase in STALL_PHASE_NAMES:
