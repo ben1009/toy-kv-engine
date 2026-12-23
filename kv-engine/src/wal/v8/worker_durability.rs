@@ -543,6 +543,20 @@ impl WorkerLocalDurabilityState {
         Ok(())
     }
 
+    /// Return whether `ticket` is an interior ticket of a packed `PackedData`
+    /// page whose reserved physical DATA frame was reclaimed (`frame_buffer_bytes == 0`).
+    pub(crate) fn is_ticket_data_reclaimed(&self, ticket: u64) -> bool {
+        let Some(offset) = ticket.checked_sub(self.durable_ticket_end) else {
+            return false;
+        };
+        let Ok(index) = usize::try_from(offset) else {
+            return false;
+        };
+        self.ready_tickets
+            .get(index)
+            .is_some_and(|entry| entry.ticket == ticket && entry.frame_buffer_bytes == 0)
+    }
+
     /// Return an immutable `ValidatedReadyPrefix` for an exact boundary
     /// `ticket_end` within `(durable_ticket_end, ready_ticket_end]`.
     pub(crate) fn validated_ready_prefix_at(
@@ -577,6 +591,9 @@ impl WorkerLocalDurabilityState {
         let prefix_digest = *self.folded_digests.get(end_offset - 1)?;
         if ticket_start == self.durable_ticket_end && ticket_end == self.ready_ticket_end {
             let (tail_assignment, tail_frame_buffer_bytes) = self.ready_tail?;
+            if tail_frame_buffer_bytes == 0 {
+                return None;
+            }
             return Some(ValidatedReadyPrefix {
                 segment_incarnation: self.segment_incarnation,
                 ticket_start,
@@ -606,6 +623,9 @@ impl WorkerLocalDurabilityState {
             }
         }
         let tail = self.ready_tickets.get(end_offset - 1)?;
+        if tail.frame_buffer_bytes == 0 {
+            return None;
+        }
         Some(ValidatedReadyPrefix {
             segment_incarnation: self.segment_incarnation,
             ticket_start,
@@ -1597,6 +1617,117 @@ mod tests {
 
         for guard in &mut guards {
             guard.disarm_after_durable();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_page_interior_ticket_cannot_form_frontier() -> Result<()> {
+        let header = test_header(19, 0x99);
+        let coordinator = coordinator_cursor(8, 0, header)?;
+
+        let mut guards = Vec::new();
+        for seq in 1..=3_u64 {
+            let batch = test_batch(seq);
+            let encoded = admit_and_encode(&batch, &coordinator)?;
+            publish_ready_ticket(&coordinator, &encoded)?;
+            guards.push(encoded);
+        }
+
+        // Mark tickets 0 and 1 as interior tickets of a packed `PackedData` page
+        // (`frame_buffer_bytes == 0`), keeping `WAL_V8_FRAME_LEN` on tail ticket 2.
+        let mut placed_bytes = Vec::new();
+        let mut ticket_digests = Vec::new();
+        for (idx, encoded) in guards.iter().enumerate() {
+            let a = encoded.assignment();
+            let frame_bytes = if idx < 2 {
+                0
+            } else {
+                crate::wal::v8::codec::WAL_V8_FRAME_LEN
+            };
+            placed_bytes.push((a.segment_ticket, frame_bytes));
+            ticket_digests.push(encoded.digest_ready()?);
+        }
+        // Directly construct a `WorkerLocalDurabilityState` fed with the packed
+        // page's `ReadyTicketAccounting` layout via a deferred coordinator.
+        drop(guards);
+
+        let coordinator = coordinator_cursor(8, 0, header)?;
+        coordinator.set_worker_local_execution_mode()?;
+        let mut guards = Vec::new();
+        let mut assignments = Vec::new();
+        for (idx, digest_ready) in ticket_digests.iter().enumerate() {
+            let (assignment, guard) = coordinator.admit_deferred_with_credit(
+                crate::wal::v8::prepare::WalV8AdmissionPlan {
+                    logical_batch_bytes: usize::try_from(digest_ready.logical_batch_bytes)?,
+                    fragment_count: 1,
+                    frame_buffer_bytes: crate::wal::v8::codec::WAL_V8_FRAME_LEN,
+                    commit_ts: (idx as u64 + 1) * 10,
+                    recorded_at: crate::pitr::RecordedAt {
+                        secs: (idx as i64 + 1) * 10,
+                        nanos: 0,
+                    },
+                    write_class: WalV8WriteClass::Point,
+                    #[cfg(feature = "bench")]
+                    operation_count: 1,
+                    holds_preparation_bytes: false,
+                },
+                None,
+            )?;
+            assignments.push(assignment);
+            guards.push(guard);
+        }
+        let _ = coordinator.place_admitted_tickets(
+            0,
+            3,
+            crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64,
+            |_, _| Ok(()),
+        )?;
+        for ((assignment, mut digest_ready), &(_, _)) in assignments
+            .iter()
+            .zip(ticket_digests.iter().copied())
+            .zip(placed_bytes.iter())
+        {
+            digest_ready.segment_incarnation = assignment.segment_incarnation;
+            digest_ready.segment_ticket = assignment.segment_ticket;
+            let _ = coordinator.publish_digest_and_frames_ready_before_data(digest_ready, false)?;
+        }
+
+        let mut local = new_local(&coordinator);
+        local.on_data_group_completed(&coordinator, 0..3)?;
+        local.advance_from_coordinator_ring(&coordinator)?;
+
+        // Interior tickets (0 and 1) must never form a FRONTIER boundary.
+        assert!(local.validated_ready_prefix_at(1).is_none());
+        assert!(local.validated_ready_prefix_at(2).is_none());
+        assert!(local.is_ticket_data_reclaimed(0));
+        assert!(local.is_ticket_data_reclaimed(1));
+        assert!(!local.is_ticket_data_reclaimed(2));
+
+        // The packed page tail (ticket 2, ticket_end = 3) forms a valid FRONTIER
+        // charging exactly one 4 KiB DATA frame across all 3 tickets.
+        let full = local
+            .validated_ready_prefix_at(3)
+            .expect("packed page tail ticket must form a valid FRONTIER");
+        assert_eq!(full.ticket_start, 0);
+        assert_eq!(full.ticket_end, 3);
+        assert_eq!(
+            full.data_bytes,
+            crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64
+        );
+        assert_eq!(
+            full.tail_frame_buffer_bytes,
+            crate::wal::v8::codec::WAL_V8_FRAME_LEN
+        );
+
+        let reservation = coordinator
+            .try_reserve_frontier_with_validated_prefix(full, |_| Ok(()))?
+            .expect("frontier reservation at packed tail must succeed");
+        assert_eq!(reservation.prefix_digest, full.prefix_digest);
+        coordinator.publish_durable_frontier_with_validated_prefix(reservation, full)?;
+        local.on_durable_published(3, full.prefix_digest)?;
+        for mut guard in guards {
+            crate::wal::v8::prepare::WalV8AdmissionGuard::disarm_after_durable(&mut guard);
         }
         Ok(())
     }

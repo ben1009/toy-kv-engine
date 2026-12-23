@@ -4383,6 +4383,14 @@ impl KvEngine {
             incarnation != [0; 16],
             "generated v8 migration successor incarnation is empty"
         );
+        let flags = if let Some(req) = self.inner.wal_v8_requested_config.lock().as_ref() {
+            crate::wal::v8::leader::v8_new_segment_header_flags_for_requested(
+                self.inner.wal_io_mode,
+                req,
+            )
+        } else {
+            crate::wal::v8::leader::v8_new_segment_header_flags(self.inner.wal_io_mode)?
+        };
         let successor_header = WalV8Header {
             timeline_id: TimelineId(immutable_boundary.active.timeline_id),
             archive_epoch_id: ArchiveEpochId(immutable_boundary.active.archive_epoch_id),
@@ -4393,7 +4401,7 @@ impl KvEngine {
                 seal_digest,
             }),
             incarnation,
-            flags: 0,
+            flags,
         };
         let successor_active_boundary = crate::pitr::manifest::ActiveBoundary {
             timeline_id: immutable_boundary.active.timeline_id,
@@ -4405,7 +4413,7 @@ impl KvEngine {
             durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: successor_header.initial_prefix_digest()?,
-            wal_header_flags: 0,
+            wal_header_flags: successor_header.flags,
         };
         drop(prepared);
         drop(active_memtable_guard);
@@ -7212,7 +7220,7 @@ impl KvEngine {
                 durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
                 last_commit_ts: 0,
                 prefix_digest: header.initial_prefix_digest()?,
-                wal_header_flags: 0,
+                wal_header_flags: header.flags,
             };
             ensure!(
                 migration_successor_boundary == Some(boundary),
@@ -7437,13 +7445,21 @@ impl KvEngine {
             incarnation != [0; 16],
             "generated v8 successor incarnation is empty"
         );
+        let flags = if let Some(req) = self.inner.wal_v8_requested_config.lock().as_ref() {
+            crate::wal::v8::leader::v8_new_segment_header_flags_for_requested(
+                self.inner.wal_io_mode,
+                req,
+            )
+        } else {
+            crate::wal::v8::leader::v8_new_segment_header_flags(self.inner.wal_io_mode)?
+        };
         let successor_header = WalV8Header {
             timeline_id: TimelineId(immutable_boundary.active.timeline_id),
             archive_epoch_id: ArchiveEpochId(immutable_boundary.active.archive_epoch_id),
             segment_id: SegmentId(successor_segment_id),
             predecessor: crate::pitr::ChainAnchor::Segment(seal_anchor),
             incarnation,
-            flags: 0,
+            flags,
         };
         let successor_active_boundary = crate::pitr::manifest::ActiveBoundary {
             timeline_id: successor_header.timeline_id.0,
@@ -7455,7 +7471,7 @@ impl KvEngine {
             durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: successor_header.initial_prefix_digest()?,
-            wal_header_flags: 0,
+            wal_header_flags: successor_header.flags,
         };
         let seal = &prepared.seal;
         let repository_id = state
@@ -13396,10 +13412,13 @@ impl LsmStorageInner {
                 max_segment_bytes
             }
         };
+        let new_v8_header_flags =
+            crate::wal::v8::leader::v8_new_segment_header_flags(crate::wal::WalIoMode::Parallel)?;
         let active_v8_header_flags = state
             .active_boundary
             .filter(|boundary| boundary.wal_format == crate::pitr::manifest::PitrWalFormat::V8)
-            .map(|boundary| boundary.wal_header_flags);
+            .map(|boundary| boundary.wal_header_flags | new_v8_header_flags)
+            .or_else(|| (new_v8_header_flags != 0).then_some(new_v8_header_flags));
         let max_seal_preparation_memory_bytes = match active_v8_header_flags {
             Some(flags) => crate::pitr::seal::V8Seal::max_preparation_memory_bytes_for_flags(
                 max_segment_bytes,
@@ -21812,7 +21831,7 @@ impl LsmStorageInner {
             durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: header.initial_prefix_digest()?,
-            wal_header_flags: 0,
+            wal_header_flags: header.flags,
         };
         ensure!(
             obligation.logical_length == immutable_boundary.sealed_end
