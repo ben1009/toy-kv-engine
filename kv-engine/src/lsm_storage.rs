@@ -7378,17 +7378,19 @@ impl KvEngine {
         let _seal_total_start = std::time::Instant::now();
         #[cfg(feature = "bench")]
         struct RecordOnDrop<'a> {
+            profile: &'a crate::rotation_flush_stall::RotationFlushStallProfile,
             stat: &'a crate::rotation_flush_stall::StallPhaseStat,
             started: std::time::Instant,
         }
         #[cfg(feature = "bench")]
         impl Drop for RecordOnDrop<'_> {
             fn drop(&mut self) {
-                self.stat.record(self.started.elapsed());
+                self.profile.record_since(self.stat, self.started);
             }
         }
         #[cfg(feature = "bench")]
         let _seal_total_guard = RecordOnDrop {
+            profile: &self.inner.rotation_flush_stall,
             stat: &self.inner.rotation_flush_stall.v8_seal_total,
             started: _seal_total_start,
         };
@@ -7403,10 +7405,10 @@ impl KvEngine {
         let _sync_wal_t0 = std::time::Instant::now();
         active.sync_wal()?;
         #[cfg(feature = "bench")]
-        self.inner
-            .rotation_flush_stall
-            .v8_seal_sync_wal
-            .record(_sync_wal_t0.elapsed());
+        self.inner.rotation_flush_stall.record_since(
+            &self.inner.rotation_flush_stall.v8_seal_sync_wal,
+            _sync_wal_t0,
+        );
         let source_owner = active
             .wal_v8_reservation_owner()
             .ok_or_else(|| anyhow!("Active v8 sealing source has no reservation owner"))?;
@@ -7420,10 +7422,13 @@ impl KvEngine {
             boundaries,
         )?;
         #[cfg(feature = "bench")]
-        self.inner
-            .rotation_flush_stall
-            .v8_seal_persist_active_boundary
-            .record(_persist_boundary_t0.elapsed());
+        self.inner.rotation_flush_stall.record_since(
+            &self
+                .inner
+                .rotation_flush_stall
+                .v8_seal_persist_active_boundary,
+            _persist_boundary_t0,
+        );
 
         // Segment-manager locks precede the engine manifest lock. Keep both,
         // plus the active-memtable fence, through the durable seal transition.
@@ -7431,10 +7436,10 @@ impl KvEngine {
         let _wait_seg_t0 = std::time::Instant::now();
         let mut segments = self.pitr_segments.lock();
         #[cfg(feature = "bench")]
-        self.inner
-            .rotation_flush_stall
-            .v8_seal_wait_segments_lock
-            .record(_wait_seg_t0.elapsed());
+        self.inner.rotation_flush_stall.record_since(
+            &self.inner.rotation_flush_stall.v8_seal_wait_segments_lock,
+            _wait_seg_t0,
+        );
         ensure!(
             segments.is_some(),
             "v8 sealing requires an initialized PITR segment manager"
@@ -7443,10 +7448,12 @@ impl KvEngine {
         let _wait_state_t0 = std::time::Instant::now();
         let state_lock = self.inner.state_lock.lock();
         #[cfg(feature = "bench")]
-        self.inner
-            .rotation_flush_stall
-            .v8_seal_wait_state_lock
-            .record(_wait_state_t0.elapsed());
+        let _wait_state_elapsed = _wait_state_t0.elapsed();
+        #[cfg(feature = "bench")]
+        self.inner.rotation_flush_stall.record_since(
+            &self.inner.rotation_flush_stall.v8_seal_wait_state_lock,
+            _wait_state_t0,
+        );
         let state = self.pitr_manifest_state.lock().clone();
         let existing_obligation = state.obligations.get(&active_segment_id).copied();
         ensure!(
@@ -7470,10 +7477,13 @@ impl KvEngine {
         let _wait_mt_t0 = std::time::Instant::now();
         let active_memtable_guard = self.inner.active_memtable_lock.write();
         #[cfg(feature = "bench")]
-        self.inner
-            .rotation_flush_stall
-            .v8_seal_wait_active_memtable_lock
-            .record(_wait_mt_t0.elapsed());
+        self.inner.rotation_flush_stall.record_since(
+            &self
+                .inner
+                .rotation_flush_stall
+                .v8_seal_wait_active_memtable_lock,
+            _wait_mt_t0,
+        );
         ensure!(
             Arc::ptr_eq(&self.inner.state.load().memtable, &active),
             "v8 sealing source changed before sealing"
@@ -7484,10 +7494,12 @@ impl KvEngine {
             .inner
             .prepare_v8_pitr_seal_for_active_wal(&state_lock, &active_memtable_guard)?;
         #[cfg(feature = "bench")]
-        self.inner
-            .rotation_flush_stall
-            .v8_seal_prepare
-            .record(_prepare_t0.elapsed());
+        let _prepare_elapsed = _prepare_t0.elapsed();
+        #[cfg(feature = "bench")]
+        self.inner.rotation_flush_stall.record_since(
+            &self.inner.rotation_flush_stall.v8_seal_prepare,
+            _prepare_t0,
+        );
         let immutable_boundary = prepared.boundary();
         ensure!(
             immutable_boundary.active.segment_id == active_segment_id
@@ -7656,10 +7668,10 @@ impl KvEngine {
                 &state_lock,
             )?;
             #[cfg(feature = "bench")]
-            self.inner
-                .rotation_flush_stall
-                .v8_seal_persist_started
-                .record(_persist_started_t0.elapsed());
+            self.inner.rotation_flush_stall.record_since(
+                &self.inner.rotation_flush_stall.v8_seal_persist_started,
+                _persist_started_t0,
+            );
             sealing_state
         };
 
@@ -7669,10 +7681,10 @@ impl KvEngine {
             .inner
             .install_v8_pitr_seal_for_sealing_obligation(&mut prepared);
         #[cfg(feature = "bench")]
-        self.inner
-            .rotation_flush_stall
-            .v8_seal_install_sidecar
-            .record(_install_sidecar_t0.elapsed());
+        self.inner.rotation_flush_stall.record_since(
+            &self.inner.rotation_flush_stall.v8_seal_install_sidecar,
+            _install_sidecar_t0,
+        );
         if let Err(error) = install_res {
             let sidecar_may_exist = match fs::symlink_metadata(&prepared.seal_path) {
                 Ok(_) => true,
@@ -7729,10 +7741,10 @@ impl KvEngine {
             &state_lock,
         )?;
         #[cfg(feature = "bench")]
-        self.inner
-            .rotation_flush_stall
-            .v8_seal_persist_sealed
-            .record(_persist_sealed_t0.elapsed());
+        self.inner.rotation_flush_stall.record_since(
+            &self.inner.rotation_flush_stall.v8_seal_persist_sealed,
+            _persist_sealed_t0,
+        );
         *self.inner.pitr_active_started_at.lock() = None;
         *segments
             .as_mut()
@@ -7755,10 +7767,30 @@ impl KvEngine {
             retained_resources,
         )?;
         #[cfg(feature = "bench")]
-        self.inner
-            .rotation_flush_stall
-            .v8_seal_install_successor
-            .record(_install_succ_t0.elapsed());
+        let _install_succ_elapsed = _install_succ_t0.elapsed();
+        #[cfg(feature = "bench")]
+        self.inner.rotation_flush_stall.record_since(
+            &self.inner.rotation_flush_stall.v8_seal_install_successor,
+            _install_succ_t0,
+        );
+        #[cfg(feature = "bench")]
+        self.inner.rotation_flush_stall.record_rotation_event(
+            crate::rotation_flush_stall::RotationEventSnapshot {
+                segment_id: active_segment_id,
+                successor_segment_id,
+                started_offset_ns: 0,
+                admission_stopped_ns: 0,
+                seal_wait_state_lock_ns: u64::try_from(_wait_state_elapsed.as_nanos())
+                    .unwrap_or(u64::MAX),
+                seal_prepare_ns: u64::try_from(_prepare_elapsed.as_nanos()).unwrap_or(u64::MAX),
+                install_successor_ns: u64::try_from(_install_succ_elapsed.as_nanos())
+                    .unwrap_or(u64::MAX),
+                seal_total_ns: u64::try_from(_seal_total_start.elapsed().as_nanos())
+                    .unwrap_or(u64::MAX),
+                archive_ns: 0,
+            },
+            _seal_total_start,
+        );
         segments
             .as_mut()
             .expect("PITR segment manager was checked above")
@@ -7837,10 +7869,16 @@ impl KvEngine {
             cancellation,
         )?;
         #[cfg(feature = "bench")]
-        self.inner
-            .rotation_flush_stall
-            .pitr_archive_total
-            .record(_archive_t0.elapsed());
+        {
+            let _archive_elapsed = _archive_t0.elapsed();
+            self.inner.rotation_flush_stall.record_since(
+                &self.inner.rotation_flush_stall.pitr_archive_total,
+                _archive_t0,
+            );
+            self.inner
+                .rotation_flush_stall
+                .record_rotation_archive(active_segment_id, _archive_elapsed);
+        }
         match archive {
             crate::pitr::archiver::ArchiveTransactionOutcome::Committed { .. }
             | crate::pitr::archiver::ArchiveTransactionOutcome::AlreadyCommitted { .. } => {}
@@ -7988,10 +8026,11 @@ impl KvEngine {
         #[cfg(feature = "bench")]
         self.inner.rotation_flush_stall.begin_admission_stopped();
         #[cfg(feature = "bench")]
-        self.inner
-            .rotation_flush_stall
-            .pitr_stop_admission_capture
-            .record(_adm_stopped_t0.duration_since(_stop_adm_t0));
+        self.inner.rotation_flush_stall.record_span(
+            &self.inner.rotation_flush_stall.pitr_stop_admission_capture,
+            _stop_adm_t0,
+            _adm_stopped_t0,
+        );
         let mut admission_released_for_archive = false;
         let result = (|| -> Result<crate::pitr::api::RecoveryPointOutcome> {
             // An earlier boundary that could not finish has to be completed
@@ -8005,10 +8044,10 @@ impl KvEngine {
             let _reconcile_t0 = std::time::Instant::now();
             state = self.reconcile_durable_archive_obligations_with_reclaim(state, false)?;
             #[cfg(feature = "bench")]
-            self.inner
-                .rotation_flush_stall
-                .pitr_reconcile_before_seal
-                .record(_reconcile_t0.elapsed());
+            self.inner.rotation_flush_stall.record_since(
+                &self.inner.rotation_flush_stall.pitr_reconcile_before_seal,
+                _reconcile_t0,
+            );
             // A sealed obligation has no published predecessor yet, so sealing
             // the next segment on top of it would fork the archive chain.
             // Reclaimable ones are already durable in the repository and only
@@ -8458,10 +8497,10 @@ impl KvEngine {
         let _barrier_wait_t0 = std::time::Instant::now();
         let _barrier = self.pitr_barrier_lock.lock();
         #[cfg(feature = "bench")]
-        self.inner
-            .rotation_flush_stall
-            .pitr_barrier_lock_wait
-            .record(_barrier_wait_t0.elapsed());
+        self.inner.rotation_flush_stall.record_since(
+            &self.inner.rotation_flush_stall.pitr_barrier_lock_wait,
+            _barrier_wait_t0,
+        );
         // Close changes lifecycle under this barrier too. Queued maintenance
         // must not replace the Active WAL or reopen admission after close has
         // established its final boundary.
@@ -23062,17 +23101,19 @@ impl LsmStorageInner {
     pub fn force_flush_next_imm_memtable(&self) -> Result<()> {
         #[cfg(feature = "bench")]
         struct RecordOnDrop<'a> {
+            profile: &'a crate::rotation_flush_stall::RotationFlushStallProfile,
             stat: &'a crate::rotation_flush_stall::StallPhaseStat,
             started: std::time::Instant,
         }
         #[cfg(feature = "bench")]
         impl Drop for RecordOnDrop<'_> {
             fn drop(&mut self) {
-                self.stat.record(self.started.elapsed());
+                self.profile.record_since(self.stat, self.started);
             }
         }
         #[cfg(feature = "bench")]
         let _flush_total_guard = RecordOnDrop {
+            profile: &self.rotation_flush_stall,
             stat: &self.rotation_flush_stall.flush_total,
             started: std::time::Instant::now(),
         };
@@ -23080,9 +23121,10 @@ impl LsmStorageInner {
         let _flush_wait_t0 = std::time::Instant::now();
         let state_lock = self.state_lock.lock();
         #[cfg(feature = "bench")]
-        self.rotation_flush_stall
-            .flush_wait_state_lock
-            .record(_flush_wait_t0.elapsed());
+        self.rotation_flush_stall.record_since(
+            &self.rotation_flush_stall.flush_wait_state_lock,
+            _flush_wait_t0,
+        );
         // since update state is just create a new one and replace it with the old one,
         // so this is a snapshot, no need to hold the lock for the whole process
         let memtable_to_flush = {
@@ -23199,8 +23241,7 @@ impl LsmStorageInner {
         };
         #[cfg(feature = "bench")]
         self.rotation_flush_stall
-            .flush_build_sst
-            .record(_flush_build_t0.elapsed());
+            .record_since(&self.rotation_flush_stall.flush_build_sst, _flush_build_t0);
 
         #[cfg(feature = "bench")]
         let _flush_manifest_t0 = std::time::Instant::now();
@@ -23238,9 +23279,10 @@ impl LsmStorageInner {
         // Check if manifest needs snapshotting after flush
         self.maybe_snapshot_manifest(&state_lock)?;
         #[cfg(feature = "bench")]
-        self.rotation_flush_stall
-            .flush_manifest_and_publish
-            .record(_flush_manifest_t0.elapsed());
+        self.rotation_flush_stall.record_since(
+            &self.rotation_flush_stall.flush_manifest_and_publish,
+            _flush_manifest_t0,
+        );
 
         // WAL GC: once the memtable is durably flushed to SST and recorded in
         // the manifest, the corresponding WAL file is no longer needed for
@@ -49868,6 +49910,14 @@ mod tests {
             snap.flush_total.count > 0,
             "expected flush_total > 0, got {snap:?}"
         );
+        assert!(
+            !snap.rotation_events.is_empty(),
+            "expected rotation_events non-empty, got {snap:?}"
+        );
+        let ev = snap.rotation_events[0];
+        assert!(ev.successor_segment_id > ev.segment_id);
+        assert!(ev.seal_total_ns > 0);
+        assert!(ev.archive_ns > 0);
 
         engine.reset_rotation_flush_stall_profile();
         let cleared = engine.rotation_flush_stall_snapshot();

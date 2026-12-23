@@ -41,7 +41,8 @@ pub use pitr::api as pitr_api;
 pub use pitr::api::*;
 #[cfg(feature = "bench")]
 pub use rotation_flush_stall::{
-    RotationFlushStallProfile, RotationFlushStallSnapshot, StallPhaseSnapshot, StallPhaseStat,
+    RotationEventSnapshot, RotationFlushStallProfile, RotationFlushStallSnapshot,
+    StallPhaseSnapshot, StallPhaseStat,
 };
 
 /// Initialize structured logging via logforth.
