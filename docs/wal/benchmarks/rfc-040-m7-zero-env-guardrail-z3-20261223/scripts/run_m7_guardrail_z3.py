@@ -7,7 +7,7 @@ Arms (single formal Release binary at PINNED_SHA, --no-default-features):
 
 Matrix (64 formal runs):
   - 54 guardrail runs: 9 cells x 2 arms x 3 interleaved reps (AB, BA, AB)
-  - 10 extended batch64_long runs: 5 interleaved reps (AB, BA, AB, BA, AB), num=3,200,000
+  - 10 extended batch64_long runs: 5 interleaved reps (AB, BA, AB, BA, AB), num=768,000
 """
 
 from __future__ import annotations
@@ -121,6 +121,9 @@ def build_formal_binary(target_dir: Path, cargo_env: dict[str, str]) -> tuple[Pa
     head = run_cmd(["git", "rev-parse", "HEAD"], cwd=REPO_DIR, capture=True).stdout.strip()
     if head != PINNED_SHA:
         raise RuntimeError(f"HEAD mismatch: {head} != {PINNED_SHA}")
+    dirty = run_cmd(["git", "status", "--porcelain"], cwd=REPO_DIR, capture=True).stdout.strip()
+    if dirty:
+        raise RuntimeError(f"Build checkout is not clean at {PINNED_SHA}:\n{dirty}")
 
     t0 = time.time()
     run_cmd(
@@ -755,6 +758,8 @@ def recompute(results_dir: Path, out_dir: Path) -> None:
             )
         rows.append(row)
 
+    if out_dir.resolve() == results_dir.resolve():
+        raise RuntimeError("out_dir must differ from results_dir")
     write_outputs(out_dir, plan, rows, failed=False)
     print(f"Recomputed {len(rows)}/{len(plan)} runs -> {out_dir}")
 

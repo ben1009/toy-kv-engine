@@ -39,7 +39,14 @@
 | `batch64_long` (`num=768,000`) | `arm_a` | `1209.65, 1227.78, 1237.91, 1186.47, 1245.66` | 1,221.49 | 1,227.78 | 1,245.66 | `0/5` |
 | `batch64_long` (`num=768,000`) | `arm_b` | `1320.21, 1273.66, 1300.43, 1275.12, 1335.25` | 1,300.93 | 1,300.43 | 1,335.25 | `0/5` |
 
-Both `batch64` (`97.38%`) and `batch64_long` (`98.39%`) clear the ≥97% throughput target with lower CPU/put and **0/8 P99.9 spikes > 2 ms** (the isolated 6.685 ms spike observed once in M6b did not recur).
+Both `batch64` (`97.38%`) and `batch64_long` (`98.39%`) clear the operational ≥97% throughput guardrail with lower CPU/put and **0/8 P99.9 spikes > 2 ms** (the isolated 6.685 ms spike observed once in M6b did not recur). Note that `batch64_long` (`num=768,000`, ~0.62 s measurement / ~0.91 s wall per run across 5 reps) is an extended-repetition check bounded by the 1 GiB PITR single-segment WAL limit, not a long-duration soak test, so tail-latency conclusions should not be over-generalized beyond this window.
+
+## Peak RSS Trade-offs (3-rep / 5-rep means)
+
+- `c512_point_256b`: `157.8 → 198.1 MiB` (`+25.5%`) — higher in-flight ticket residency at +35.6% TPS
+- `c128_point_256b`: `181.6 → 210.3 MiB` (`+15.8%`)
+- `c512_point_1k`: `207.1 → 221.8 MiB` (`+7.1%`)
+- `batch64`: `795.9 → 795.9 MiB` (flat); `batch64_long`: `948.8 → 948.8 MiB` (flat)
 
 > **Device NVMe metric note**: `device_nvme_mib_per_s` and `bytes_per_op` are derived from device-level `/proc/diskstats` (`sectors_written * 512`) over process `wall_s`, so they include filesystem metadata/journal writes.
 
@@ -53,4 +60,4 @@ Both `batch64` (`97.38%`) and `batch64_long` (`98.39%`) clear the ≥97% through
 
 ## Conclusion
 
-**RFC 040 acceptance criteria are met.** Zero-env M7 production defaults (`NativeAsync`, `W=512`, `P=4`, `PointOnlyLookahead`, `writev=16`, `drain_cap=0`, Deferred Placement + 4 KiB Page Packing + GF(2) CRC32 Delta) win 8/8 non-batch cells (`3/3` paired reps each), cut high-concurrency write amplification by 60%–86%, keep `batch64` at `97.38%` / `batch64_long` at `98.39%` with lower CPU/put and zero P99.9 spikes > 2 ms.
+Zero-env M7 production defaults (`NativeAsync`, `W=512`, `P=4`, `PointOnlyLookahead`, `writev=16`, `drain_cap=0`, Deferred Placement + 4 KiB Page Packing + GF(2) CRC32 Delta) win 8/8 non-batch cells (`24/24` paired reps) and cut high-concurrency write amplification by 60%–86%. For Batch64, `batch64` (`−2.62%`, `97.38%` of baseline) falls slightly outside RFC 040's original M5 `±2%` target, while `batch64_long` (`−1.61%`, `98.39%`) is within `±2%`; both satisfy the operational M6b/M7 guardrail target (`≥97%` of baseline) accepted in review to close RFC 040 and freeze production defaults.
