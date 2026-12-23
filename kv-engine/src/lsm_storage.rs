@@ -133,32 +133,59 @@ impl PreparedV7PitrSeal<'_> {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct InstalledV8FileIdentity {
+    wal_file: File,
     wal_dev: u64,
     wal_ino: u64,
     wal_len: u64,
+    seal_file: File,
     seal_dev: u64,
     seal_ino: u64,
     seal_len: u64,
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct VerifiedLiveV8InstalledSeal {
     segment_id: u64,
     timeline_id: [u8; 16],
     archive_epoch_id: [u8; 16],
     boundary: crate::pitr::manifest::ImmutableBoundary,
     seal_digest: [u8; 32],
+    wal_file: File,
     wal_path: PathBuf,
     wal_dev: u64,
     wal_ino: u64,
     wal_len: u64,
+    seal_file: File,
     seal_path: PathBuf,
     seal_dev: u64,
     seal_ino: u64,
     seal_len: u64,
+}
+
+#[cfg(all(target_os = "linux", test))]
+impl VerifiedLiveV8InstalledSeal {
+    fn try_clone_for_test(&self) -> Result<Self> {
+        Ok(Self {
+            segment_id: self.segment_id,
+            timeline_id: self.timeline_id,
+            archive_epoch_id: self.archive_epoch_id,
+            boundary: self.boundary,
+            seal_digest: self.seal_digest,
+            wal_file: self.wal_file.try_clone()?,
+            wal_path: self.wal_path.clone(),
+            wal_dev: self.wal_dev,
+            wal_ino: self.wal_ino,
+            wal_len: self.wal_len,
+            seal_file: self.seal_file.try_clone()?,
+            seal_path: self.seal_path.clone(),
+            seal_dev: self.seal_dev,
+            seal_ino: self.seal_ino,
+            seal_len: self.seal_len,
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -173,7 +200,7 @@ pub(crate) struct PreparedV8PitrSeal<'guard> {
     successor_segment_id: u64,
     retained_resources: Arc<crate::wal::v7::admission::WalV7RetainedResources>,
     successor_reservation: Option<crate::wal::v7::admission::WalV7SuccessorReservation>,
-    existing_sidecar_identity: Option<(u64, u64)>,
+    existing_sidecar_file: Option<File>,
     installed_identity: Option<InstalledV8FileIdentity>,
     installed: bool,
     _lifecycle_guards: std::marker::PhantomData<&'guard ()>,
@@ -190,10 +217,11 @@ impl PreparedV8PitrSeal<'_> {
         &self.bytes
     }
 
-    pub(crate) fn verified_live_seal(&self) -> Result<VerifiedLiveV8InstalledSeal> {
+    pub(crate) fn take_verified_live_seal(&mut self) -> Result<VerifiedLiveV8InstalledSeal> {
         ensure!(self.installed, "v8 PITR seal sidecar was not installed");
         let identity = self
             .installed_identity
+            .take()
             .ok_or_else(|| anyhow!("v8 PITR seal installed file identity is missing"))?;
         let seal_digest: [u8; 32] = sha2::Sha256::digest(&self.bytes).into();
         Ok(VerifiedLiveV8InstalledSeal {
@@ -202,10 +230,12 @@ impl PreparedV8PitrSeal<'_> {
             archive_epoch_id: self.seal.header.archive_epoch_id.0,
             boundary: self.seal.boundary,
             seal_digest,
+            wal_file: identity.wal_file,
             wal_path: self.wal_path.clone(),
             wal_dev: identity.wal_dev,
             wal_ino: identity.wal_ino,
             wal_len: identity.wal_len,
+            seal_file: identity.seal_file,
             seal_path: self.seal_path.clone(),
             seal_dev: identity.seal_dev,
             seal_ino: identity.seal_ino,
@@ -7746,7 +7776,7 @@ impl KvEngine {
             return Err(error);
         }
         let retained_resources = Arc::clone(&prepared.retained_resources);
-        let verified_live_seal = prepared.verified_live_seal()?;
+        let verified_live_seal = prepared.take_verified_live_seal()?;
         ensure!(
             verified_live_seal.seal_digest == seal_digest,
             "verified live v8 seal digest differs from the prepared seal"
@@ -22179,6 +22209,19 @@ impl LsmStorageInner {
                         verified.wal_path == source_wal_path,
                         "verified live v8 seal WAL path differs from active source WAL"
                     );
+                    // Fast-path immutability preconditions: commit admission is
+                    // stopped, `state_lock` is held continuously from seal
+                    // preparation through successor installation, the source WAL
+                    // extent preparation worker was quiesced before truncation,
+                    // and `verified.wal_file` / `verified.seal_file` pin both
+                    // inodes in the kernel VFS so neither can be recycled after
+                    // an unlink.
+                    let wal_fd_meta = verified.wal_file.metadata().with_context(|| {
+                        format!(
+                            "inspect pinned sealed v8 WAL FD for {}",
+                            source_wal_path.display()
+                        )
+                    })?;
                     let wal_meta = fs::symlink_metadata(source_wal_path).with_context(|| {
                         format!(
                             "inspect sealed v8 WAL {} for live seal reuse",
@@ -22186,7 +22229,11 @@ impl LsmStorageInner {
                         )
                     })?;
                     ensure!(
-                        wal_meta.file_type().is_file()
+                        wal_fd_meta.file_type().is_file()
+                            && wal_meta.file_type().is_file()
+                            && wal_fd_meta.dev() == verified.wal_dev
+                            && wal_fd_meta.ino() == verified.wal_ino
+                            && wal_fd_meta.len() == verified.wal_len
                             && wal_meta.dev() == verified.wal_dev
                             && wal_meta.ino() == verified.wal_ino
                             && wal_meta.len() == verified.wal_len
@@ -22195,7 +22242,7 @@ impl LsmStorageInner {
                     );
                     current_owner
                         .image_owner()
-                        .validate_image(wal_meta.dev(), wal_meta.ino())?;
+                        .validate_image(wal_fd_meta.dev(), wal_fd_meta.ino())?;
 
                     let expected_seal_path =
                         self.path.join(format!("pitr-{source_segment_id:020}.seal"));
@@ -22203,6 +22250,12 @@ impl LsmStorageInner {
                         verified.seal_path == expected_seal_path,
                         "verified live v8 seal sidecar path differs from expected segment sidecar"
                     );
+                    let seal_fd_meta = verified.seal_file.metadata().with_context(|| {
+                        format!(
+                            "inspect pinned installed v8 seal sidecar FD for {}",
+                            expected_seal_path.display()
+                        )
+                    })?;
                     let seal_meta =
                         fs::symlink_metadata(&expected_seal_path).with_context(|| {
                             format!(
@@ -22211,7 +22264,11 @@ impl LsmStorageInner {
                             )
                         })?;
                     ensure!(
-                        seal_meta.file_type().is_file()
+                        seal_fd_meta.file_type().is_file()
+                            && seal_meta.file_type().is_file()
+                            && seal_fd_meta.dev() == verified.seal_dev
+                            && seal_fd_meta.ino() == verified.seal_ino
+                            && seal_fd_meta.len() == verified.seal_len
                             && seal_meta.dev() == verified.seal_dev
                             && seal_meta.ino() == verified.seal_ino
                             && seal_meta.len() == verified.seal_len,
@@ -22775,7 +22832,7 @@ impl LsmStorageInner {
                 "v8 PITR seal differs from its persisted Sealing obligation"
             );
         }
-        let existing_sidecar_identity = if sidecar_exists {
+        let existing_sidecar_file = if sidecar_exists {
             let mut existing = File::open(&seal_path).with_context(|| {
                 format!("open existing v8 PITR seal sidecar {}", seal_path.display())
             })?;
@@ -22798,7 +22855,7 @@ impl LsmStorageInner {
                 );
                 offset = end;
             }
-            Some((existing_meta.dev(), existing_meta.ino()))
+            Some(existing)
         } else {
             None
         };
@@ -22820,7 +22877,7 @@ impl LsmStorageInner {
             successor_segment_id,
             retained_resources,
             successor_reservation,
-            existing_sidecar_identity,
+            existing_sidecar_file,
             installed_identity: None,
             installed: false,
             _lifecycle_guards: std::marker::PhantomData,
@@ -22917,14 +22974,25 @@ impl LsmStorageInner {
         {
             use std::os::unix::fs::MetadataExt;
 
-            let wal_meta = fs::symlink_metadata(&prepared.wal_path).with_context(|| {
+            let wal_fd_meta = wal.metadata().with_context(|| {
+                format!(
+                    "inspect frozen v8 WAL FD {} after seal installation",
+                    prepared.wal_path.display()
+                )
+            })?;
+            let wal_path_meta = fs::symlink_metadata(&prepared.wal_path).with_context(|| {
                 format!(
                     "inspect frozen v8 WAL {} after seal installation",
                     prepared.wal_path.display()
                 )
             })?;
             ensure!(
-                wal_meta.file_type().is_file() && wal_meta.len() == sealed_end,
+                wal_fd_meta.file_type().is_file()
+                    && wal_path_meta.file_type().is_file()
+                    && wal_fd_meta.dev() == wal_path_meta.dev()
+                    && wal_fd_meta.ino() == wal_path_meta.ino()
+                    && wal_fd_meta.len() == sealed_end
+                    && wal_path_meta.len() == sealed_end,
                 "frozen v8 WAL identity changed after seal installation"
             );
             let v8_owner = source_memtable
@@ -22932,9 +23000,25 @@ impl LsmStorageInner {
                 .ok_or_else(|| anyhow!("active v8 PITR WAL has no resource reservation owner"))?;
             v8_owner
                 .image_owner()
-                .validate_image(wal_meta.dev(), wal_meta.ino())?;
+                .validate_image(wal_fd_meta.dev(), wal_fd_meta.ino())?;
 
-            let seal_meta = fs::symlink_metadata(&prepared.seal_path).with_context(|| {
+            let seal_file = if let Some(existing_file) = prepared.existing_sidecar_file.take() {
+                existing_file
+            } else {
+                File::open(&prepared.seal_path).with_context(|| {
+                    format!(
+                        "open installed v8 seal sidecar {} to pin its inode",
+                        prepared.seal_path.display()
+                    )
+                })?
+            };
+            let seal_fd_meta = seal_file.metadata().with_context(|| {
+                format!(
+                    "inspect installed v8 seal sidecar FD {}",
+                    prepared.seal_path.display()
+                )
+            })?;
+            let seal_path_meta = fs::symlink_metadata(&prepared.seal_path).with_context(|| {
                 format!(
                     "inspect installed v8 seal sidecar {}",
                     prepared.seal_path.display()
@@ -22942,22 +23026,23 @@ impl LsmStorageInner {
             })?;
             let expected_seal_len = u64::try_from(prepared.bytes.len())?;
             ensure!(
-                seal_meta.file_type().is_file() && seal_meta.len() == expected_seal_len,
-                "installed v8 seal sidecar has an invalid type or length"
+                seal_fd_meta.file_type().is_file()
+                    && seal_path_meta.file_type().is_file()
+                    && seal_fd_meta.dev() == seal_path_meta.dev()
+                    && seal_fd_meta.ino() == seal_path_meta.ino()
+                    && seal_fd_meta.len() == expected_seal_len
+                    && seal_path_meta.len() == expected_seal_len,
+                "installed v8 seal sidecar identity changed during installation"
             );
-            if let Some((expected_dev, expected_ino)) = prepared.existing_sidecar_identity {
-                ensure!(
-                    seal_meta.dev() == expected_dev && seal_meta.ino() == expected_ino,
-                    "existing v8 seal sidecar inode changed during installation"
-                );
-            }
             prepared.installed_identity = Some(InstalledV8FileIdentity {
-                wal_dev: wal_meta.dev(),
-                wal_ino: wal_meta.ino(),
-                wal_len: wal_meta.len(),
-                seal_dev: seal_meta.dev(),
-                seal_ino: seal_meta.ino(),
-                seal_len: seal_meta.len(),
+                wal_file: wal,
+                wal_dev: wal_fd_meta.dev(),
+                wal_ino: wal_fd_meta.ino(),
+                wal_len: wal_fd_meta.len(),
+                seal_file,
+                seal_dev: seal_fd_meta.dev(),
+                seal_ino: seal_fd_meta.ino(),
+                seal_len: seal_fd_meta.len(),
             });
         }
         prepared.installed = true;
@@ -28042,7 +28127,7 @@ mod tests {
         engine
             .inner
             .install_v8_pitr_seal_for_sealing_obligation(&mut prepared)?;
-        let verified = prepared.verified_live_seal()?;
+        let verified = prepared.take_verified_live_seal()?;
         let retained_resources = Arc::clone(&prepared.retained_resources);
         let (installed_seal, wal_path, seal_path, seal_reservation) = prepared.into_installed()?;
         retained_resources.retain_preparation_reservation(segment_id, seal_reservation)?;
@@ -28120,7 +28205,7 @@ mod tests {
         owner.release_recovery_workspace();
         drop(active_memtable_guard);
 
-        let mut bad_digest = verified.clone();
+        let mut bad_digest = verified.try_clone_for_test()?;
         bad_digest.seal_digest[0] ^= 1;
         assert!(
             engine
@@ -28135,7 +28220,7 @@ mod tests {
             "mismatched seal_digest must fail closed"
         );
 
-        let mut bad_boundary = verified.clone();
+        let mut bad_boundary = verified.try_clone_for_test()?;
         bad_boundary.boundary.sealed_end = bad_boundary.boundary.sealed_end.saturating_add(1);
         assert!(
             engine
@@ -28150,7 +28235,7 @@ mod tests {
             "mismatched boundary must fail closed"
         );
 
-        let mut bad_segment = verified.clone();
+        let mut bad_segment = verified.try_clone_for_test()?;
         bad_segment.segment_id = bad_segment.segment_id.saturating_add(1);
         assert!(
             engine
@@ -28180,6 +28265,15 @@ mod tests {
             "missing seal sidecar must fail closed"
         );
         std::fs::write(&seal_path, &original_seal)?;
+        {
+            use std::os::unix::fs::MetadataExt;
+            let replaced_meta = std::fs::symlink_metadata(&seal_path)?;
+            assert_ne!(
+                replaced_meta.ino(),
+                verified.seal_ino,
+                "pinned seal FD must prevent inode reuse after unlink and recreate"
+            );
+        }
         assert!(
             engine
                 .inner
@@ -28193,7 +28287,7 @@ mod tests {
             "replaced seal sidecar inode must fail closed"
         );
 
-        let mut bad_wal_ino = verified.clone();
+        let mut bad_wal_ino = verified.try_clone_for_test()?;
         bad_wal_ino.wal_ino = bad_wal_ino.wal_ino.saturating_add(1);
         assert!(
             engine
