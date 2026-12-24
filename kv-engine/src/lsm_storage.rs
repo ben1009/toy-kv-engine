@@ -445,11 +445,28 @@ impl std::error::Error for ActiveBoundaryNotPublished {
 #[cfg(target_os = "linux")]
 struct PitrArchiverSlotGuard<'a> {
     slot: &'a Mutex<Option<crate::pitr::archiver::PitrArchiver>>,
+    in_flight: &'a AtomicBool,
     archiver: Option<crate::pitr::archiver::PitrArchiver>,
 }
 
 #[cfg(target_os = "linux")]
-impl PitrArchiverSlotGuard<'_> {
+impl<'a> PitrArchiverSlotGuard<'a> {
+    fn take(
+        slot: &'a Mutex<Option<crate::pitr::archiver::PitrArchiver>>,
+        in_flight: &'a AtomicBool,
+    ) -> Result<Self> {
+        let mut guard = slot.lock();
+        let archiver = guard
+            .take()
+            .ok_or_else(|| anyhow!("PITR archiver is not attached"))?;
+        in_flight.store(true, Ordering::Release);
+        Ok(Self {
+            slot,
+            in_flight,
+            archiver: Some(archiver),
+        })
+    }
+
     fn archiver_mut(&mut self) -> &mut crate::pitr::archiver::PitrArchiver {
         self.archiver
             .as_mut()
@@ -460,8 +477,8 @@ impl PitrArchiverSlotGuard<'_> {
 #[cfg(target_os = "linux")]
 impl Drop for PitrArchiverSlotGuard<'_> {
     fn drop(&mut self) {
+        let mut slot = self.slot.lock();
         if let Some(archiver) = self.archiver.take() {
-            let mut slot = self.slot.lock();
             // Only fill a slot that is still empty. Another transition may have
             // installed a fresh archiver while this call had the old one out -
             // `resume_pitr` installs one bound to the repository it was handed,
@@ -472,6 +489,7 @@ impl Drop for PitrArchiverSlotGuard<'_> {
                 *slot = Some(archiver);
             }
         }
+        self.in_flight.store(false, Ordering::Release);
     }
 }
 
@@ -2535,13 +2553,35 @@ struct PendingV8ArchiveItem {
 }
 
 #[cfg(target_os = "linux")]
+struct V8ArchiveQueuePermit {
+    shared: Arc<(Mutex<PitrBackgroundArchiveState>, parking_lot::Condvar)>,
+    consumed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for V8ArchiveQueuePermit {
+    fn drop(&mut self) {
+        if self.consumed {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock();
+        state.reserved_permits = state.reserved_permits.saturating_sub(1);
+        cvar.notify_all();
+    }
+}
+
+#[cfg(target_os = "linux")]
 struct PitrBackgroundArchiveState {
     queue: std::collections::VecDeque<PendingV8ArchiveItem>,
     in_flight_segment_id: Option<u64>,
+    reserved_permits: usize,
     max_queue_len: usize,
     stop: bool,
     #[cfg(test)]
-    pause_before_archive: bool,
+    pause_inside_archive: bool,
+    #[cfg(test)]
+    paused_inside_archive: bool,
     #[cfg(test)]
     archive_started_count: u64,
     #[cfg(test)]
@@ -2564,10 +2604,13 @@ impl PitrBackgroundArchiveWorker {
                 Mutex::new(PitrBackgroundArchiveState {
                     queue: std::collections::VecDeque::new(),
                     in_flight_segment_id: None,
+                    reserved_permits: 0,
                     max_queue_len: max_queue_len.max(1),
                     stop: false,
                     #[cfg(test)]
-                    pause_before_archive: false,
+                    pause_inside_archive: false,
+                    #[cfg(test)]
+                    paused_inside_archive: false,
                     #[cfg(test)]
                     archive_started_count: 0,
                     #[cfg(test)]
@@ -2579,13 +2622,18 @@ impl PitrBackgroundArchiveWorker {
         }
     }
 
+    fn used_slots(state: &PitrBackgroundArchiveState) -> usize {
+        state
+            .queue
+            .len()
+            .saturating_add(usize::from(state.in_flight_segment_id.is_some()))
+            .saturating_add(state.reserved_permits)
+    }
+
+    #[cfg(test)]
     fn pending_count(&self) -> usize {
         let state = self.shared.0.lock();
         state.queue.len() + usize::from(state.in_flight_segment_id.is_some())
-    }
-
-    fn max_queue_len(&self) -> usize {
-        self.shared.0.lock().max_queue_len
     }
 
     fn contains_segment(&self, segment_id: u64) -> bool {
@@ -2594,52 +2642,71 @@ impl PitrBackgroundArchiveWorker {
             || state.queue.iter().any(|item| item.segment_id == segment_id)
     }
 
-    fn wait_for_capacity(&self, timeout: Duration) -> bool {
+    fn acquire_permit(&self, timeout: Duration) -> Option<V8ArchiveQueuePermit> {
         let deadline = std::time::Instant::now() + timeout;
         let (lock, cvar) = &*self.shared;
         let mut state = lock.lock();
-        while !state.stop
-            && state.queue.len() + usize::from(state.in_flight_segment_id.is_some())
-                >= state.max_queue_len
-        {
+        while !state.stop && Self::used_slots(&state) >= state.max_queue_len {
             if cvar.wait_until(&mut state, deadline).timed_out() {
                 break;
             }
         }
-        state.stop
-            || state.queue.len() + usize::from(state.in_flight_segment_id.is_some())
-                < state.max_queue_len
+        if state.stop || Self::used_slots(&state) >= state.max_queue_len {
+            return None;
+        }
+        state.reserved_permits = state.reserved_permits.saturating_add(1);
+        Some(V8ArchiveQueuePermit {
+            shared: Arc::clone(&self.shared),
+            consumed: false,
+        })
     }
 
-    fn enqueue(
+    fn enqueue_with_permit(
         &self,
         engine: std::sync::Weak<KvEngine>,
+        mut permit: V8ArchiveQueuePermit,
         item: PendingV8ArchiveItem,
     ) -> Result<usize> {
         let (lock, cvar) = &*self.shared;
-        let depth = {
+        let item_seg_id = item.segment_id;
+        let (depth, inserted) = {
             let mut state = lock.lock();
             if state.stop {
                 anyhow::bail!("PITR background archive worker is shutting down");
             }
-            if state.in_flight_segment_id != Some(item.segment_id)
-                && !state.queue.iter().any(|q| q.segment_id == item.segment_id)
-            {
+            state.reserved_permits = state.reserved_permits.saturating_sub(1);
+            permit.consumed = true;
+            let already_present = state.in_flight_segment_id == Some(item_seg_id)
+                || state.queue.iter().any(|q| q.segment_id == item_seg_id);
+            if !already_present {
                 state.queue.push_back(item);
             }
             let depth = state.queue.len() + usize::from(state.in_flight_segment_id.is_some());
             cvar.notify_all();
-            depth
+            (depth, !already_present)
         };
 
         let mut handle_guard = self.handle.lock();
         if handle_guard.is_none() {
             let shared = Arc::clone(&self.shared);
-            let thread = std::thread::Builder::new()
+            let spawn_result = std::thread::Builder::new()
                 .name("v8-pitr-archive".into())
-                .spawn(move || run_v8_background_archive_worker(shared, engine))
-                .context("spawn v8 PITR background archive worker")?;
-            *handle_guard = Some(thread);
+                .spawn(move || run_v8_background_archive_worker(shared, engine));
+            match spawn_result {
+                Ok(thread) => *handle_guard = Some(thread),
+                Err(error) => {
+                    if inserted {
+                        let mut state = lock.lock();
+                        if let Some(pos) =
+                            state.queue.iter().position(|q| q.segment_id == item_seg_id)
+                        {
+                            state.queue.remove(pos);
+                        }
+                        cvar.notify_all();
+                    }
+                    return Err(error).context("spawn v8 PITR background archive worker");
+                }
+            }
         }
 
         Ok(depth)
@@ -2668,6 +2735,22 @@ impl PitrBackgroundArchiveWorker {
     }
 
     #[cfg(test)]
+    fn maybe_pause_inside_archive_for_test(&self, segment_id: u64) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock();
+        if state.in_flight_segment_id != Some(segment_id) || !state.pause_inside_archive {
+            return;
+        }
+        state.paused_inside_archive = true;
+        cvar.notify_all();
+        while state.pause_inside_archive && !state.stop {
+            cvar.wait(&mut state);
+        }
+        state.paused_inside_archive = false;
+        cvar.notify_all();
+    }
+
+    #[cfg(test)]
     fn set_max_queue_len_for_test(&self, max_queue_len: usize) {
         let (lock, cvar) = &*self.shared;
         lock.lock().max_queue_len = max_queue_len.max(1);
@@ -2675,23 +2758,29 @@ impl PitrBackgroundArchiveWorker {
     }
 
     #[cfg(test)]
-    fn set_pause_before_archive_for_test(&self, pause: bool) {
+    fn set_pause_inside_archive_for_test(&self, pause: bool) {
         let (lock, cvar) = &*self.shared;
-        lock.lock().pause_before_archive = pause;
+        lock.lock().pause_inside_archive = pause;
         cvar.notify_all();
     }
 
     #[cfg(test)]
-    fn wait_until_in_flight_for_test(&self, segment_id: u64, timeout: Duration) -> bool {
+    fn wait_until_paused_inside_archive_for_test(
+        &self,
+        segment_id: u64,
+        timeout: Duration,
+    ) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         let (lock, cvar) = &*self.shared;
         let mut state = lock.lock();
-        while !state.stop && state.in_flight_segment_id != Some(segment_id) {
+        while !state.stop
+            && !(state.in_flight_segment_id == Some(segment_id) && state.paused_inside_archive)
+        {
             if cvar.wait_until(&mut state, deadline).timed_out() {
                 break;
             }
         }
-        state.in_flight_segment_id == Some(segment_id)
+        state.in_flight_segment_id == Some(segment_id) && state.paused_inside_archive
     }
 
     #[cfg(test)]
@@ -2748,14 +2837,6 @@ fn run_v8_background_archive_worker(
         #[cfg(test)]
         {
             let mut state = lock.lock();
-            while state.pause_before_archive && !state.stop {
-                cvar.wait(&mut state);
-            }
-            if state.stop {
-                state.in_flight_segment_id = None;
-                cvar.notify_all();
-                return;
-            }
             state.archive_started_count = state.archive_started_count.saturating_add(1);
             cvar.notify_all();
         }
@@ -2764,17 +2845,22 @@ fn run_v8_background_archive_worker(
         // concurrent V8 rotations (which hold only `pitr_barrier_lock`) proceed
         // without blocking on this archive. Lock order is strictly
         // `pitr_barrier_lock` (outer) -> `pitr_archive_lock` (inner).
-        let archive_result = {
+        let (archive_result, blocked_on_uncertain) = {
             let _archive_guard = engine.pitr_archive_lock.lock();
-            let still_open_and_sealed = engine.inner.lifecycle.ensure_open().is_ok()
-                && engine
-                    .pitr_manifest_state
-                    .lock()
-                    .obligations
-                    .get(&item.segment_id)
-                    .is_some_and(|o| o.state == crate::pitr::manifest::ObligationState::Sealed);
-            if !still_open_and_sealed {
-                None
+            let manifest_state = engine.pitr_manifest_state.lock().clone();
+            let still_open = engine.inner.lifecycle.ensure_open().is_ok();
+            let still_sealed = manifest_state
+                .obligations
+                .get(&item.segment_id)
+                .is_some_and(|o| o.state == crate::pitr::manifest::ObligationState::Sealed);
+            if !still_open || !still_sealed {
+                (None, false)
+            } else if manifest_state.mode == crate::pitr::manifest::PitrMode::PublicationUncertain
+                || engine.pitr_publication_unknown.load(Ordering::Acquire)
+            {
+                // Preserve strict ordering: pause behind any uncertain head
+                // transition rather than archiving later segments past it.
+                (None, true)
             } else {
                 #[cfg(feature = "bench")]
                 let _archive_t0 = std::time::Instant::now();
@@ -2797,9 +2883,22 @@ fn run_v8_background_archive_worker(
                         .rotation_flush_stall
                         .record_rotation_archive(item.segment_id, _archive_t0);
                 }
-                Some(result)
+                (Some(result), false)
             }
         };
+
+        if blocked_on_uncertain {
+            let mut state = lock.lock();
+            state.in_flight_segment_id = None;
+            if !state.stop {
+                state.queue.push_front(item);
+                cvar.notify_all();
+                let _ = cvar.wait_for(&mut state, RETRY_BACKOFF);
+            } else {
+                cvar.notify_all();
+            }
+            continue;
+        }
 
         let Some(archive_result) = archive_result else {
             let mut state = lock.lock();
@@ -2906,6 +3005,9 @@ fn run_v8_background_archive_worker(
                                             .unwrap_or_default(),
                                         kind: crate::pitr::api::PitrArchiveErrorKind::Unavailable,
                                     });
+                                // Keep the item at the head of the queue so
+                                // durable obligations are re-driven in order.
+                                requeue = true;
                             }
                         }
                     }
@@ -2934,6 +3036,7 @@ fn run_v8_background_archive_worker(
                                     .unwrap_or_default(),
                                 kind: crate::pitr::api::PitrArchiveErrorKind::Unavailable,
                             });
+                        requeue = true;
                     }
                     Ok(crate::pitr::archiver::ArchiveTransactionOutcome::PublicationUnknown {
                         fsync_error,
@@ -2958,6 +3061,7 @@ fn run_v8_background_archive_worker(
                                     .unwrap_or_default(),
                                 kind: crate::pitr::api::PitrArchiveErrorKind::Unavailable,
                             });
+                        requeue = true;
                     }
                     Ok(
                         crate::pitr::archiver::ArchiveTransactionOutcome::RateLimited { .. }
@@ -3145,6 +3249,8 @@ pub struct KvEngine {
     pitr_segments: Mutex<Option<crate::pitr::segment::PitrSegmentManager>>,
     #[cfg(target_os = "linux")]
     pitr_archiver: Mutex<Option<crate::pitr::archiver::PitrArchiver>>,
+    #[cfg(target_os = "linux")]
+    pitr_archive_in_flight: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     pitr_repository_path: Mutex<Option<std::path::PathBuf>>,
     #[cfg(target_os = "linux")]
@@ -3554,6 +3660,8 @@ impl KvEngine {
             pitr_segments: Mutex::new(None),
             #[cfg(target_os = "linux")]
             pitr_archiver: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            pitr_archive_in_flight: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             pitr_repository_path: Mutex::new(None),
             #[cfg(target_os = "linux")]
@@ -9069,6 +9177,7 @@ impl KvEngine {
     #[cfg(target_os = "linux")]
     pub(crate) fn reconcile_pitr_obligations_for_source_spool_wait(&self) -> Result<()> {
         let _barrier = self.pitr_barrier_lock.lock();
+        let _archive_guard = self.pitr_archive_lock.lock();
         let mut state = self.pitr_manifest_state.lock().clone();
         if !matches!(
             state.mode,
@@ -9123,6 +9232,11 @@ impl KvEngine {
     }
 
     #[cfg(target_os = "linux")]
+    fn has_pitr_archiver_attached(&self) -> bool {
+        self.pitr_archiver.lock().is_some() || self.pitr_archive_in_flight.load(Ordering::Acquire)
+    }
+
+    #[cfg(target_os = "linux")]
     fn run_pitr_maintenance_background(
         &self,
         requested_segment_id: u64,
@@ -9132,18 +9246,40 @@ impl KvEngine {
             return self.run_pitr_maintenance_inner(requested_segment_id, rotate_if_nonempty);
         }
 
-        // Apply bounded queue backpressure OUTSIDE `pitr_barrier_lock` so
-        // writers and synchronous recovery points are never stalled behind a
-        // waiting maintenance task.
-        let mut backpressure_wait_ns: u64 = 0;
-        let max_queue = self.pitr_archive_worker.max_queue_len();
-        if self.pitr_archive_worker.pending_count() >= max_queue {
-            let wait_t0 = std::time::Instant::now();
-            let _ = self
-                .pitr_archive_worker
-                .wait_for_capacity(Duration::from_secs(30));
-            backpressure_wait_ns = u64::try_from(wait_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        }
+        let _ = self.rotate_v8_active_segment_async(
+            None,
+            Some(requested_segment_id),
+            rotate_if_nonempty,
+        )?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rotate_v8_active_segment_async(
+        &self,
+        expected_memtable: Option<&Arc<MemTable>>,
+        requested_segment_id: Option<u64>,
+        rotate_if_nonempty: bool,
+    ) -> Result<bool> {
+        // Reserve a strict queue permit OUTSIDE `pitr_barrier_lock` before
+        // sealing so the queue bound can never be bypassed on timeout and
+        // writers/recovery points are never stalled behind a waiting rotator.
+        let wait_t0 = std::time::Instant::now();
+        let permit = match self
+            .pitr_archive_worker
+            .acquire_permit(Duration::from_secs(30))
+        {
+            Some(permit) => permit,
+            None => {
+                if self.inner.lifecycle.ensure_open().is_err() {
+                    return Ok(false);
+                }
+                anyhow::bail!(
+                    "PITR background archive queue is full after waiting 30s; retry after pending archives drain"
+                );
+            }
+        };
+        let backpressure_wait_ns = u64::try_from(wait_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         #[cfg(feature = "bench")]
         let _barrier_wait_guard = self
@@ -9159,21 +9295,28 @@ impl KvEngine {
         if state.mode == crate::pitr::manifest::PitrMode::PublicationUncertain
             || self.pitr_v8_pending_resume.lock().is_some()
         {
-            drop(_barrier);
-            return self.run_pitr_maintenance_inner(requested_segment_id, rotate_if_nonempty);
+            if let Some(seg_id) = requested_segment_id {
+                drop(_barrier);
+                drop(permit);
+                self.run_pitr_maintenance_inner(seg_id, rotate_if_nonempty)?;
+                return Ok(true);
+            }
+            anyhow::bail!(
+                "v8 PITR capacity rotation cannot proceed while PITR recovery is pending"
+            );
         }
         if state.mode != crate::pitr::manifest::PitrMode::Enabled
-            || state.active_segment_id != Some(requested_segment_id)
-            || self.pitr_archiver.lock().is_none()
+            || requested_segment_id.is_some_and(|id| state.active_segment_id != Some(id))
+            || !self.has_pitr_archiver_attached()
         {
-            return Ok(());
+            return Ok(false);
         }
         if state
             .obligations
             .values()
             .any(|obligation| obligation.state == crate::pitr::manifest::ObligationState::Sealing)
         {
-            return Ok(());
+            return Ok(false);
         }
         ensure!(
             !self.pitr_publication_unknown.load(Ordering::Acquire),
@@ -9185,12 +9328,15 @@ impl KvEngine {
             .as_ref()
             .is_some_and(|sequencer| sequencer.commit_admission_is_open())
         {
-            return Ok(());
+            return Ok(false);
         }
 
         let active_memtable = self.inner.state.load().memtable.clone();
+        if expected_memtable.is_some_and(|expected| !Arc::ptr_eq(&active_memtable, expected)) {
+            return Ok(false);
+        }
         if !active_memtable.uses_v8_wal() || active_memtable.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         if !rotate_if_nonempty {
             let timer_due = state.config.as_ref().is_some_and(|config| {
@@ -9209,7 +9355,7 @@ impl KvEngine {
                     || active_memtable.pitr_rotation_needed()
             });
             if !timer_due && !size_due {
-                return Ok(());
+                return Ok(false);
             }
         }
 
@@ -9242,15 +9388,7 @@ impl KvEngine {
             .ok_or_else(|| anyhow!("PITR state has no active segment"))?;
         let successor_segment_id = state.next_segment_id;
 
-        let prepared = match self.seal_rotate_v8_active_wal(active_segment_id, successor_segment_id)
-        {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                // Keep admission closed if seal/install left the boundary
-                // fenced; otherwise let normal recovery handle it.
-                return Err(error);
-            }
-        };
+        let prepared = self.seal_rotate_v8_active_wal(active_segment_id, successor_segment_id)?;
 
         // Record the sealed segment in `pitr_segments` so unarchived-byte
         // accounting stays accurate before the background archive runs.
@@ -9276,8 +9414,9 @@ impl KvEngine {
             .get()
             .cloned()
             .ok_or_else(|| anyhow!("PITR engine owner is not installed"))?;
-        let queue_depth = self.pitr_archive_worker.enqueue(
+        let queue_depth = self.pitr_archive_worker.enqueue_with_permit(
             weak_engine,
+            permit,
             PendingV8ArchiveItem {
                 segment_id: prepared.active_segment_id,
                 successor_segment_id: prepared.successor_segment_id,
@@ -9300,7 +9439,7 @@ impl KvEngine {
         #[cfg(not(feature = "bench"))]
         let _ = (queue_depth, backpressure_wait_ns);
 
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(target_os = "linux")]
@@ -9560,6 +9699,7 @@ impl KvEngine {
             #[cfg(feature = "chaos-testing")]
             crate::chaos::failpoint::fail_point!("pitr.v7_forced_freeze_before_barrier");
             let _barrier = self.pitr_barrier_lock.lock();
+            let _archive_guard = self.pitr_archive_lock.lock();
             if !allow_lifecycle_closing {
                 self.inner.lifecycle.ensure_open()?;
             }
@@ -9708,8 +9848,10 @@ impl KvEngine {
     pub fn close_pitr(&self) -> Result<crate::pitr::api::PitrCloseOutcome> {
         let operation_guard = self.pitr_operation_lock.lock();
         let barrier = self.pitr_barrier_lock.lock();
+        let archive_guard = self.pitr_archive_lock.lock();
         if self.inner.lifecycle.ensure_open().is_err() {
             let final_point = *self.pitr_close_point.lock();
+            drop(archive_guard);
             drop(barrier);
             drop(operation_guard);
             self.close_storage()?;
@@ -10055,15 +10197,8 @@ impl KvEngine {
         wal_path: impl AsRef<std::path::Path>,
         seal_path: impl AsRef<std::path::Path>,
     ) -> Result<crate::pitr::archiver::ArchiveTransactionOutcome> {
-        let mut archiver = PitrArchiverSlotGuard {
-            slot: &self.pitr_archiver,
-            archiver: Some(
-                self.pitr_archiver
-                    .lock()
-                    .take()
-                    .ok_or_else(|| anyhow!("PITR archiver is not attached"))?,
-            ),
-        };
+        let mut archiver =
+            PitrArchiverSlotGuard::take(&self.pitr_archiver, &self.pitr_archive_in_flight)?;
 
         archiver.archiver_mut().archive_segment_from_paths(
             metadata,
@@ -10084,15 +10219,14 @@ impl KvEngine {
         // Same contract as the non-cancellable sibling: the archiver leaves its
         // slot for the duration of the call and the guard returns it, so an
         // unwind cannot leave the slot empty.
-        let mut archiver = PitrArchiverSlotGuard {
-            slot: &self.pitr_archiver,
-            archiver: Some(
-                self.pitr_archiver
-                    .lock()
-                    .take()
-                    .ok_or_else(|| anyhow!("PITR archiver is not attached"))?,
-            ),
-        };
+        let segment_id = metadata.anchor.segment_id.0;
+        let mut archiver =
+            PitrArchiverSlotGuard::take(&self.pitr_archiver, &self.pitr_archive_in_flight)?;
+        #[cfg(test)]
+        self.pitr_archive_worker
+            .maybe_pause_inside_archive_for_test(segment_id);
+        #[cfg(not(test))]
+        let _ = segment_id;
 
         match cancellation {
             Some(cancellation) => archiver
@@ -10120,6 +10254,7 @@ impl KvEngine {
         use_hard_links: bool,
     ) -> Result<crate::backup::BackupInfo> {
         let _barrier = self.pitr_barrier_lock.lock();
+        let _archive_guard = self.pitr_archive_lock.lock();
 
         self.publish_pitr_base_locked(repository, use_hard_links)
     }
@@ -10439,6 +10574,7 @@ impl KvEngine {
         check_pitr_cancellation(cancellation)?;
         let _operation_guard = self.pitr_operation_lock.lock();
         let _barrier = self.pitr_barrier_lock.lock();
+        let _archive_guard = self.pitr_archive_lock.lock();
         if self.pitr_manifest_state.lock().mode != crate::pitr::manifest::PitrMode::Enabled {
             return Ok(None);
         }
@@ -11986,6 +12122,8 @@ impl KvEngine {
             pitr_segments: Mutex::new(None),
             #[cfg(target_os = "linux")]
             pitr_archiver: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            pitr_archive_in_flight: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             pitr_repository_path: Mutex::new(None),
             #[cfg(target_os = "linux")]
@@ -21081,6 +21219,31 @@ impl LsmStorageInner {
 
         let active = self.state.load();
         if Arc::ptr_eq(&active.memtable, expected_memtable) {
+            if active.memtable.uses_v8_wal() {
+                drop(active);
+                #[cfg(target_os = "linux")]
+                {
+                    let engine = self
+                        .weak_engine
+                        .get()
+                        .and_then(std::sync::Weak::upgrade)
+                        .ok_or_else(|| anyhow!("PITR engine owner is not installed"))?;
+                    if v8_async_archive_enabled_from_env() && !allow_lifecycle_closing {
+                        let _ = engine
+                            .rotate_v8_active_segment_async(Some(expected_memtable), None, true)
+                            .context("failed to asynchronously rotate full v8 active WAL")?;
+                    } else {
+                        let seg_id = LsmStorageInner::pitr_segment_of(expected_memtable)
+                            .ok_or_else(|| anyhow!("Active v8 WAL has no segment identity"))?;
+                        engine
+                            .run_pitr_maintenance(seg_id)
+                            .context("failed to rotate full v8 active WAL")?;
+                    }
+                    return Ok(());
+                }
+                #[cfg(not(target_os = "linux"))]
+                anyhow::bail!("v8 PITR WAL rotation requires Linux");
+            }
             drop(active);
             self.prepare_forced_memtable_freeze(Some(expected_memtable), allow_lifecycle_closing)
                 .context("failed to establish a PITR boundary before WAL rotation")?;
@@ -29049,19 +29212,39 @@ mod tests {
         suspend_pitr_maintenance_for_test(&engine);
         engine
             .pitr_archive_worker
-            .set_pause_before_archive_for_test(true);
+            .set_pause_inside_archive_for_test(true);
 
         engine.put(b"s0-k", b"s0-v")?;
         engine.sync()?;
 
-        // Rotate seg0 -> seg1 while background archive worker is paused.
+        // Rotate seg0 -> seg1 and wait until PitrArchiverSlotGuard actually
+        // holds the archiver OUT of its slot and holds `pitr_archive_lock`.
         engine.run_pitr_maintenance_background(seg0, true)?;
         assert!(
             engine
                 .pitr_archive_worker
-                .wait_until_in_flight_for_test(seg0, Duration::from_secs(5)),
-            "seg0 should be picked up as in-flight by the background archive worker"
+                .wait_until_paused_inside_archive_for_test(seg0, Duration::from_secs(5)),
+            "seg0 should pause inside real archive I/O after borrowing the archiver"
         );
+        assert!(
+            engine.pitr_archiver.lock().is_none(),
+            "archiver slot must be empty while PitrArchiverSlotGuard holds it"
+        );
+        assert!(
+            engine
+                .pitr_archive_in_flight
+                .load(std::sync::atomic::Ordering::Acquire),
+            "pitr_archive_in_flight must be true while archiver is borrowed"
+        );
+        assert!(
+            engine.has_pitr_archiver_attached(),
+            "has_pitr_archiver_attached must stay true while archiver is busy"
+        );
+        assert!(
+            engine.pitr_archive_lock.try_lock().is_none(),
+            "pitr_archive_lock must be held during real archive I/O"
+        );
+
         let seg1 = engine
             .pitr_manifest_state
             .lock()
@@ -29073,7 +29256,8 @@ mod tests {
             ObligationState::Sealed
         );
 
-        // Write to seg1 and rotate seg1 -> seg2 WHILE seg0 is STILL paused in-flight!
+        // 2nd background rotation (seg1 -> seg2) MUST complete while seg0's
+        // archiver slot is borrowed inside PitrArchiverSlotGuard.
         engine.put(b"s1-k", b"s1-v")?;
         engine.sync()?;
         engine.run_pitr_maintenance_background(seg1, true)?;
@@ -29085,7 +29269,24 @@ mod tests {
         assert_eq!(
             seg2,
             seg1 + 1,
-            "second rotation must complete without waiting for seg0's archive"
+            "second background rotation must complete while seg0's archiver is busy"
+        );
+
+        // Capacity-triggered rotation (seg2 -> seg3) MUST also complete while
+        // seg0's archiver slot is still borrowed!
+        engine.put(b"s2-k", b"s2-v")?;
+        engine.sync()?;
+        let active_mt = engine.inner.state.load().memtable.clone();
+        assert!(engine.rotate_v8_active_segment_async(Some(&active_mt), None, true)?);
+        let seg3 = engine
+            .pitr_manifest_state
+            .lock()
+            .active_segment_id
+            .expect("active seg3");
+        assert_eq!(
+            seg3,
+            seg2 + 1,
+            "capacity rotation must complete while seg0's archiver is busy"
         );
         assert_eq!(
             engine.pitr_manifest_state.lock().obligations[&seg0].state,
@@ -29095,25 +29296,29 @@ mod tests {
             engine.pitr_manifest_state.lock().obligations[&seg1].state,
             ObligationState::Sealed
         );
-        assert_eq!(engine.pitr_archive_worker.pending_count(), 2);
+        assert_eq!(
+            engine.pitr_manifest_state.lock().obligations[&seg2].state,
+            ObligationState::Sealed
+        );
+        assert_eq!(engine.pitr_archive_worker.pending_count(), 3);
 
-        engine.put(b"s2-k", b"s2-v")?;
+        engine.put(b"s3-k", b"s3-v")?;
         engine.sync()?;
 
-        // Unpause archive worker and verify both seg0 and seg1 archive in
-        // strict ascending order.
+        // Unpause archive worker and verify all three sealed segments archive
+        // in strict ascending order.
         engine
             .pitr_archive_worker
-            .set_pause_before_archive_for_test(false);
+            .set_pause_inside_archive_for_test(false);
         assert!(
             engine
                 .pitr_archive_worker
                 .wait_until_idle_for_test(Duration::from_secs(10)),
-            "background archive worker should drain both sealed segments"
+            "background archive worker should drain all three sealed segments"
         );
         assert_eq!(
             engine.pitr_archive_worker.archived_order_for_test(),
-            vec![seg0, seg1]
+            vec![seg0, seg1, seg2]
         );
         let committed = engine
             .pitr_archiver
@@ -29123,6 +29328,7 @@ mod tests {
             .committed_segment_ids()?;
         assert!(committed.contains(&seg0));
         assert!(committed.contains(&seg1));
+        assert!(committed.contains(&seg2));
 
         engine.close()?;
         let reopened =
@@ -29130,6 +29336,7 @@ mod tests {
         assert_eq!(reopened.get(b"s0-k")?.as_deref(), Some(&b"s0-v"[..]));
         assert_eq!(reopened.get(b"s1-k")?.as_deref(), Some(&b"s1-v"[..]));
         assert_eq!(reopened.get(b"s2-k")?.as_deref(), Some(&b"s2-v"[..]));
+        assert_eq!(reopened.get(b"s3-k")?.as_deref(), Some(&b"s3-v"[..]));
         reopened.close()?;
         Ok(())
     }
@@ -29149,7 +29356,7 @@ mod tests {
         engine.pitr_archive_worker.set_max_queue_len_for_test(1);
         engine
             .pitr_archive_worker
-            .set_pause_before_archive_for_test(true);
+            .set_pause_inside_archive_for_test(true);
 
         engine.put(b"bp-0", b"v0")?;
         engine.sync()?;
@@ -29157,13 +29364,15 @@ mod tests {
         assert!(
             engine
                 .pitr_archive_worker
-                .wait_until_in_flight_for_test(seg0, Duration::from_secs(5))
+                .wait_until_paused_inside_archive_for_test(seg0, Duration::from_secs(5))
         );
         assert_eq!(engine.pitr_archive_worker.pending_count(), 1);
         assert!(
-            !engine
+            engine
                 .pitr_archive_worker
-                .wait_for_capacity(Duration::from_millis(25))
+                .acquire_permit(Duration::from_millis(25))
+                .is_none(),
+            "queue permit must be refused while queue is at max_queue_len"
         );
 
         let seg1 = engine
@@ -29179,7 +29388,7 @@ mod tests {
         let unpause_worker = Arc::clone(&engine.pitr_archive_worker);
         let unpause_handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
-            unpause_worker.set_pause_before_archive_for_test(false);
+            unpause_worker.set_pause_inside_archive_for_test(false);
         });
         let outcome = engine.create_recovery_point()?;
         unpause_handle.join().expect("unpause thread panicked");
@@ -29217,7 +29426,7 @@ mod tests {
         suspend_pitr_maintenance_for_test(&engine);
         engine
             .pitr_archive_worker
-            .set_pause_before_archive_for_test(true);
+            .set_pause_inside_archive_for_test(true);
 
         engine.put(b"close-0", b"v0")?;
         engine.sync()?;
@@ -29225,12 +29434,24 @@ mod tests {
         assert!(
             engine
                 .pitr_archive_worker
-                .wait_until_in_flight_for_test(seg0, Duration::from_secs(5))
+                .wait_until_paused_inside_archive_for_test(seg0, Duration::from_secs(5))
         );
+
+        let seg1 = engine
+            .pitr_manifest_state
+            .lock()
+            .active_segment_id
+            .expect("active seg1");
         engine.put(b"close-1", b"v1")?;
         engine.sync()?;
+        engine.run_pitr_maintenance_background(seg1, true)?;
+        assert_eq!(engine.pitr_archive_worker.pending_count(), 2);
 
-        // Close must stop & join the paused worker cleanly without deadlocking.
+        engine.put(b"close-2", b"v2")?;
+        engine.sync()?;
+
+        // Close must stop & join the paused worker cleanly without deadlocking,
+        // leaving both sealed segments durable in MANIFEST for resume recovery.
         engine.close()?;
         assert!(engine.pitr_archive_worker.handle.lock().is_none());
 
@@ -29242,6 +29463,7 @@ mod tests {
         ));
         assert_eq!(reopened.get(b"close-0")?.as_deref(), Some(&b"v0"[..]));
         assert_eq!(reopened.get(b"close-1")?.as_deref(), Some(&b"v1"[..]));
+        assert_eq!(reopened.get(b"close-2")?.as_deref(), Some(&b"v2"[..]));
         reopened.close()?;
         Ok(())
     }
