@@ -1,0 +1,8 @@
+{
+  "failed": true,
+  "runs_started": 9,
+  "planned_runs": 18,
+  "completed_runs": 8,
+  "error": "Run formal_c512_1k_512m_a_r3 failed with rc=1: Error: v8 source-spool capacity is exhausted\n\nCaused by:\n    v7 source spool limit exceeded\n",
+  "timestamp_utc": "2026-12-24T08:25:26.652690+00:00"
+}
