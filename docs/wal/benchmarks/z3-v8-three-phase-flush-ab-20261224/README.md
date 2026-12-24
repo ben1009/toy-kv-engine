@@ -9,7 +9,7 @@ Same-host counterbalanced A/B on a single GCP Z3 NVMe Local SSD (`512 MiB` PITR 
 
 ## Executive Summary
 
-Three-phase memtable flush decoupling (**RFS4**) succeeded in removing `state_lock` serialization from memtable flushes — cutting **`flush_wait_state_lock` max from `5,525.6 ms` (RFS3 in PR #847) to `0.0 ms` (10s diag) / `1.371 ms` (30s `1 KiB`) / `22.307 ms` (30s `256 B`)**, and moving file hashing and file/directory sync out of Phase 3 (`flush_manifest_and_publish` dropped from `610.9 ms` to `0.603 ms`, reflecting the moved Hash/Sync work rather than Manifest serialization itself getting ~1,013× faster) — **but `C512 / 1 KiB` throughput stayed flat at `~94.0K TPS` (+0.13%) and Max latency rose from `6,328.3 ms` to `8,201.5 ms` (+29.6%)**.
+Three-phase memtable flush decoupling (**RFS4**) succeeded in removing `state_lock` serialization from memtable flushes — cutting **`flush_wait_state_lock` max from `5,525.6 ms` (RFS3 in PR #846 `docs/wal/benchmarks/z3-v8-async-archive-ab-20261224/`) to `0.0 ms` (10s diag) / `1.371 ms` (30s `1 KiB`) / `22.307 ms` (30s `256 B`)**, and moving file hashing and file/directory sync out of Phase 3 (`flush_manifest_and_publish` dropped from `610.9 ms` to `0.603 ms`, reflecting the moved Hash/Sync work rather than Manifest serialization itself getting ~1,013× faster) — **but `C512 / 1 KiB` throughput stayed flat at `~94.0K TPS` (+0.13%) and Max latency rose from `6,328.3 ms` to `8,201.5 ms` (+29.6%)**.
 
 The diagnostic and 30-second sustained suites directly explain why (note: formal completed only 2 counterbalanced pairs, `n=2`, and the 30s sustained runs are single RFS4 runs, so these results are not yet sufficient to prove SSD saturation or long-term archive stability):
 
@@ -24,7 +24,7 @@ The diagnostic and 30-second sustained suites directly explain why (note: formal
    - Aggregate NVMe write bandwidth climbed **`423.8 → 520.4 MiB/s` (+22.8%)**, average queue depth nearly doubled (**`20.24 → 36.75`, +81.6%**), and peak RSS grew **`4,408.1 → 5,201.6 MiB` (+18.0%)**.
 3. **`C512 / 256 B` (10s, zero flushes) showed slight gains with no regression**:
    - Formal TPS rose **`245,388.8 → 249,021.7` (+1.48%, 2/2 wins)**, P99.9 dropped **`46.244 → 27.232 ms` (−41.1%)**, and Max stayed flat (**`154.3 → 155.9 ms`**, +1.1%).
-   - In the 30-second sustained `256 B` run, once memtable flushes began (`t ≈ 7.9–15.9 s`), TPS dropped from `~249K` to **`174,471.2`** and Max jumped from `~139 ms` to **`7,128.9 ms`** (`flush_lock` max `7,006.7 ms`).
+   - In the 30-second sustained `256 B` run (whole 30 s run average: **`174,471.2` TPS**, no separate post-flush window TPS was recorded), memtable flushes fired (`4` SST builds, `5,235.7 ms` total) and Max latency reached **`7,128.9 ms`** (`flush_lock` max `7,006.7 ms`).
 4. **Archive queue stayed bounded under 30s sustained writes, aided by `flush_lock` pauses**:
    - `sustained30_c512_1k_512m_b_r1`: `9` rotations, archive `3.37–3.58 s` per `512 MiB` segment, queue depth stayed at **`1–3/4`** (never hit `4/4`). Inter-rotation gaps widened to `4.7–5.8 s` during `flush_lock` stalls (`2.8s → 8.6s`, `17.0s → 21.7s`, `21.7s → 27.3s`), giving `v8-pitr-archive` time to drain.
    - `sustained30_c512_256b_512m_b_r1`: `7` rotations, archive `4.08–4.54 s` per `512 MiB` segment, queue depth stayed at **`1–2/4`**, with a **`7.9 s` inter-rotation gap** (`7.9s → 15.9s`) coinciding with the first flush storm.
@@ -60,9 +60,9 @@ The 6-run diagnostic/sustained suite was launched in a separate runner (`run_rfs
 
 `diag_c512_1k_512m_a_r1` failed at `wall=13.1351s` with `Error: v8 source-spool capacity is exhausted — Caused by: v7 source spool limit exceeded`.
 
-### Comparison to RFS3 PR #847 Diagnostic Baseline (`C512 / 1 KiB`, 10s)
+### Comparison to RFS3 PR #846 Diagnostic Baseline (`docs/wal/benchmarks/z3-v8-async-archive-ab-20261224/`, `C512 / 1 KiB`, 10s)
 
-| Metric | RFS3 (`PR #847` `diag_c512_1k_512m_b_r1`) | RFS4 (`diag_c512_1k_512m_b_r1`) | Effect |
+| Metric | RFS3 (`PR #846` `z3-v8-async-archive-ab-20261224` `diag_c512_1k_512m_b_r1`) | RFS4 (`diag_c512_1k_512m_b_r1`) | Effect |
 | --- | ---: | ---: | --- |
 | `flush_wait_state_lock` max | 5,525.6 ms | **0.000 ms** | Eliminated |
 | `flush_wait_flush_lock` max | N/A | **5,502.3 ms** (514 waits) | Stall relocated to `flush_lock` |

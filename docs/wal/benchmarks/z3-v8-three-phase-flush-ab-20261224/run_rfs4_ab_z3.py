@@ -379,8 +379,6 @@ def summarize_run(entry: dict, raw: dict, disk_delta: dict, peak_rss_kib: int, w
     wal = res.get("wal_pipeline") or {}
     io_start = wal.get("wal_io_start") or {}
     io_end = wal.get("wal_io_end") or {}
-    sync_start = wal.get("wal_sync_start") or {}
-    sync_end = wal.get("wal_sync_end") or {}
     stall = res.get("rotation_flush_stall") or {}
 
     elapsed_ms = res.get("measure_elapsed_ms")
@@ -398,18 +396,19 @@ def summarize_run(entry: dict, raw: dict, disk_delta: dict, peak_rss_kib: int, w
     dev_bw_mib_s = round(bytes_written / (1024 * 1024) / wall_s, 2) if wall_s > 0 else None
     dev_avg_qd = round(disk_delta["weighted_io_ms"] / (wall_s * 1000.0), 4) if wall_s > 0 else None
 
-    rotation_event_count = len(stall.get("rotation_events") or [])
+    rotation_events = stall.get("rotation_events")
+    rotation_event_count = len(rotation_events) if rotation_events is not None else None
     data_sqes = (
         None
-        if rotation_event_count > 0
+        if rotation_event_count is None or rotation_event_count > 0
         else counter_delta(io_start, io_end, "worker_data_sqes_submitted")
     )
     if isinstance(data_sqes, int) and data_sqes < 0:
         data_sqes = None
     fsync_sqes = (
         None
-        if rotation_event_count > 0
-        else counter_delta(sync_start, sync_end, "worker_fsync_sqe_count")
+        if rotation_event_count is None or rotation_event_count > 0
+        else counter_delta(io_start, io_end, "worker_fsync_sqe_count")
     )
     if isinstance(fsync_sqes, int) and fsync_sqes < 0:
         fsync_sqes = None
