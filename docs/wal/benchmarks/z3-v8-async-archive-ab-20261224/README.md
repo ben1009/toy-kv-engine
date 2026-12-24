@@ -9,7 +9,7 @@ Same-host counterbalanced A/B on a single GCP Z3 NVMe Local SSD (`512 MiB` PITR 
 
 ## Executive Summary
 
-Decoupling V8 background archiving from WAL rotation (**RFS3**) eliminated serialized archive stalls on subsequent rotations (`archive_backpressure_wait_ms <= 0.0005 ms` on every async enqueue), delivering **+28.15% TPS (3/3 paired wins)** and **−90.86% Max latency** on `C512 / 256 B`, while exposing **memtable flush / `state_lock` serialization + concurrent archive contention** as the remaining bottleneck on `C512 / 1 KiB`.
+Decoupling V8 background archiving from WAL rotation (**RFS3**) eliminated serialized archive stalls on subsequent rotations (`archive_backpressure_wait_ms <= 0.0005 ms` on every async enqueue), delivering **+28.15% TPS (3/3 paired wins)** and **−90.86% Max latency** on `C512 / 256 B` — though **`C512 / 256 B` P99.9 regressed +308.2% across all 3 reps (`6.542 ms → 26.701 ms`)** alongside +6.2% P99 — while exposing **memtable flush / `state_lock` serialization + concurrent archive contention** as the remaining bottleneck on `C512 / 1 KiB`.
 
 ### Formal Throughput & Latency (12 runs, `--no-default-features`, 3 interleaved counterbalanced reps)
 
@@ -18,7 +18,7 @@ Decoupling V8 background archiving from WAL rotation (**RFS3**) eliminated seria
 | `C512 / 1 KiB` | A (OFF) | 92,883.4 | 89,453 / 95,000 / 94,197 | — | 4.099 | 2,236.2 | 6,011.2 | 4,208.1 | 397.3 | 4,105.3 |
 | `C512 / 1 KiB` | B (ON) | 92,821.6 | 90,339 / 91,068 / 97,057 | −0.07% (2/3) | 5.722 | **205.6** (−90.8%) | 6,449.8 (+7.3%) | **786.4** (−81.3%) | **419.6** (+5.6%) | 4,342.6 (+5.8%) |
 | `C512 / 256 B` | A (OFF) | 193,245.6 | 192,214 / 194,708 / 192,815 | — | 3.894 | 6.542 | 1,718.7 | 713.3 | 259.3 | 2,953.9 |
-| `C512 / 256 B` | B (ON) | **247,637.4** | 245,494 / 250,480 / 246,938 | **+28.15% (3/3)** | 4.136 | 26.701 | **157.1** (−90.9%) | **2.0** (−99.7%) | **334.0** (+28.8%) | 3,255.5 (+10.2%) |
+| `C512 / 256 B` | B (ON) | **247,637.4** | 245,494 / 250,480 / 246,938 | **+28.15% (3/3)** | 4.136 (+6.2%) | 26.701 (+308.2%) | **157.1** (−90.9%) | **2.0** (−99.7%) | **334.0** (+28.8%) | 3,255.5 (+10.2%) |
 
 ### Key Diagnostic Findings (`--features bench`, 4 runs)
 
@@ -31,14 +31,15 @@ Decoupling V8 background archiving from WAL rotation (**RFS3**) eliminated seria
 
 1. **RFS3 decoupling worked as designed on both workloads**:
    - All 5 Arm B rotations in the diagnostic suite set `archive_async_enqueued=True` with `archive_backpressure_wait_ms` between `0.000352 ms` and `0.000498 ms`.
-   - On `C512 / 256 B`, zero memtable flushes fired inside the 10-second window. Arm B completed 3 rotations (`t = 1,338 ms`, `4,521 ms`, `7,908 ms`; queue depth `1 → 2 → 2`), eliminated the `~1.7 s` rotation/archive tail stall (**Max `1,718.7 ms → 157.1 ms`**, **Drain `713.3 ms → 2.0 ms`**), and raised mean formal TPS by **+28.15%** (`193.2K → 247.6K`, 3/3 paired wins).
+   - On `C512 / 256 B`, zero memtable flushes fired inside the 10-second window. Arm B completed 3 rotations (`t = 1,338 ms`, `4,521 ms`, `7,908 ms`; queue depth `1 → 2 → 2`), eliminated the `~1.7 s` rotation/archive tail stall (**Max `1,718.7 ms → 157.1 ms`**, **Drain `713.3 ms → 2.0 ms`**), and raised mean formal TPS by **+28.15%** (`193.2K → 247.6K`, 3/3 paired wins). **Caveat — P99.9 regression across all 3 reps**: `C512 / 256 B` P99.9 rose **+308.2%** (`6.542 ms → 26.701 ms`; per-rep: `5.530 → 32.893 ms`, `6.498 → 37.728 ms`, `7.598 → 9.481 ms`) alongside +6.2% P99 (`3.894 → 4.136 ms`), reflecting increased concurrent background archive + foreground write pressure even without memtable flushes.
    - On `C512 / 1 KiB`, `P99.9` dropped **−90.8%** (`2,236.2 ms → 205.6 ms`) and `Drain` dropped **−81.3%** (`4,208.1 ms → 786.4 ms`).
 2. **Why `C512 / 1 KiB` stayed flat at `92.8K` TPS with `6.45 s` Max latency**:
    - `diag_c512_1k_512m_b_r1` triggered **3 SST builds (`4,454.8 ms` total, `1.55 s` max)** plus **2 manifest/publish calls (`610.9 ms` total)** vs only **1 SST build (`1,510.2 ms`)** and **1 manifest/publish (`95.3 ms`)** in Arm A.
-   - All 512 client tasks stalled behind `state_lock` for up to **`5,525.6 ms`** (`flush_wait_state_lock_max_ms`, vs `1,605.5 ms` in Arm A), matching the observed `6,339.7 ms` Max latency.
+   - `diag_c512_1k_512m_b_r1` recorded `514` `flush_wait_state_lock` wait events (up to **`5,525.6 ms`** max wait, vs `1,605.5 ms` in Arm A), matching the observed `6,339.7 ms` Max latency; this event count alone does not prove all 512 distinct clients blocked simultaneously.
    - Simultaneously, `v8-pitr-archive` consumed **`67.79–72.45%`** CPU on `C512 / 1 KiB` Arm B (`71.38%` in diag) while archiving `512 MiB` segments sequentially at ~`144 MiB/s` (`3,543.7 ms` clipped).
    - `diag_c512_1k_512m_b_r1` also reached `archive_queue_depth_at_enqueue = 3` (one slot below `max_queue_len = 4`) at `t = 2,780 ms` (only `1,645 ms` after the previous rotation).
-   - **Next bottleneck to investigate for `1 KiB` sustained writes**: (a) memtable flush / `state_lock` blocking during SST construction & manifest publication, and (b) single-threaded archive throughput (~`144 MiB/s`, ~`71%` CPU) under concurrent flush I/O.
+   - **Sustained-capacity caveat**: this **10-second measurement window cannot prove sustained Archive throughput**. Because the archive queue already reached `3/4` at `t = 2.78 s` on `1 KiB`, a longer `30–60 s` sustained-write run (after RFS4 flush decoupling) is required to determine whether the archive queue stabilizes or grows continuously and whether SSD bandwidth, queue depth, and latency approach device limits.
+   - **Next bottleneck to investigate for `1 KiB` sustained writes**: (a) **RFS4** — 3-phase memtable flush decoupling so SST construction, vLog writes, hashing, and file sync run outside `state_lock`, and (b) single-threaded archive throughput (~`144 MiB/s`, ~`71%` CPU) under concurrent flush I/O.
 
 ## Rotation Event Timeline (Diagnostic Suite)
 
