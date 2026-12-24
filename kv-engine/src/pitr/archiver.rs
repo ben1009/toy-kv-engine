@@ -293,15 +293,25 @@ impl PitrArchiver {
                 Err(error) => Err(error),
             };
         }
+        let outcome = self.commit_and_persist_catalog(metadata, &prepared)?;
+        #[cfg(feature = "bench")]
+        drop(_stage_guard);
+
+        Ok(outcome)
+    }
+
+    fn commit_and_persist_catalog(
+        &mut self,
+        metadata: SegmentMetadata,
+        prepared: &crate::pitr::archive::PreparedArchiveObjects,
+    ) -> Result<ArchiveTransactionOutcome> {
         let previous_catalog = self.catalog.clone();
         let expected = metadata.clone();
-        let publication = self.catalog.commit_segment(metadata, &prepared)?;
+        let publication = self.catalog.commit_segment(metadata, prepared)?;
 
         if matches!(publication, ArchivePublicationOutcome::Committed { .. })
             && let Err(error) = self.persist_catalog()
         {
-            #[cfg(feature = "bench")]
-            drop(_stage_guard);
             let sequence = match publication {
                 ArchivePublicationOutcome::Committed { sequence } => sequence,
                 ArchivePublicationOutcome::AlreadyCommitted { .. } => unreachable!(),
@@ -321,8 +331,6 @@ impl PitrArchiver {
                 }),
             };
         }
-        #[cfg(feature = "bench")]
-        drop(_stage_guard);
 
         Ok(match publication {
             ArchivePublicationOutcome::Committed { sequence } => {
@@ -380,6 +388,23 @@ impl PitrArchiver {
         >,
     ) -> Result<ArchiveTransactionOutcome> {
         check_archive_cancellation(cancellation)?;
+        let skip_v8_wal_verify = metadata.wal_format_version
+            == crate::wal::format::WAL_FORMAT_VERSION_V8
+            && verified_live_v8.is_some_and(|v| {
+                v.wal_digest == metadata.wal_digest && v.seal_digest == metadata.seal_digest
+            });
+        if skip_v8_wal_verify {
+            return self.archive_verified_v8_streaming(
+                metadata,
+                wal_path.as_ref(),
+                seal_path.as_ref(),
+                now,
+                cancellation,
+                #[cfg(feature = "bench")]
+                stall_profile,
+            );
+        }
+
         #[cfg(feature = "bench")]
         let _read_guard = stall_profile.map(|profile| {
             profile.start_phase(crate::rotation_flush_stall::StallPhaseId::ArchiveReadSource)
@@ -426,12 +451,6 @@ impl PitrArchiver {
         #[cfg(feature = "bench")]
         drop(_read_guard);
 
-        let skip_v8_wal_verify = metadata.wal_format_version
-            == crate::wal::format::WAL_FORMAT_VERSION_V8
-            && verified_live_v8.is_some_and(|v| {
-                v.wal_digest == metadata.wal_digest && v.seal_digest == metadata.seal_digest
-            });
-
         self.archive_segment_inner_with_options(
             metadata,
             &wal,
@@ -440,10 +459,149 @@ impl PitrArchiver {
             1,
             cancellation,
             true,
-            skip_v8_wal_verify,
+            false,
             #[cfg(feature = "bench")]
             stall_profile,
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn archive_verified_v8_streaming(
+        &mut self,
+        metadata: SegmentMetadata,
+        wal_path: &std::path::Path,
+        seal_path: &std::path::Path,
+        now: Instant,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+        #[cfg(feature = "bench")] stall_profile: Option<
+            &crate::rotation_flush_stall::RotationFlushStallProfile,
+        >,
+    ) -> Result<ArchiveTransactionOutcome> {
+        #[cfg(feature = "bench")]
+        let _read_guard = stall_profile.map(|profile| {
+            profile.start_phase(crate::rotation_flush_stall::StallPhaseId::ArchiveReadSource)
+        });
+        let seal_read_chunk = usize::try_from(self.limiter.burst_bytes()).unwrap_or(usize::MAX);
+        let seal = match read_source_object(
+            seal_path,
+            0,
+            metadata.seal_digest,
+            crate::pitr::archive::SourceObjectDigest::WholeObject,
+            seal_read_chunk,
+            &self.limiter,
+            &self.priority,
+            now,
+            cancellation,
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return match error.downcast::<ArchiveThrottleWait>() {
+                    Ok(wait) => Ok(ArchiveTransactionOutcome::RateLimited { wait: wait.0 }),
+                    Err(error) => Err(error),
+                };
+            }
+        };
+        #[cfg(feature = "bench")]
+        drop(_read_guard);
+
+        let _repository_lock = self.stager.lock_exclusive()?;
+        #[cfg(feature = "bench")]
+        let _verify_guard = stall_profile.map(|profile| {
+            profile.start_phase(crate::rotation_flush_stall::StallPhaseId::ArchiveVerifyObjects)
+        });
+        let prepared = self
+            .catalog
+            .prepare_v8_streaming_objects(&metadata, &seal)?;
+        #[cfg(feature = "bench")]
+        drop(_verify_guard);
+
+        let wal_chunk_bytes = usize::try_from(
+            self.limiter
+                .burst_bytes()
+                .checked_div(2)
+                .unwrap_or(1)
+                .max(1),
+        )
+        .unwrap_or(usize::MAX)
+        .min(4 * 1024 * 1024);
+        let seal_chunk_bytes =
+            usize::try_from(self.limiter.burst_bytes().max(1)).unwrap_or(usize::MAX);
+        let mut completed_wal_chunks = 0_u64;
+        let mut completed_seal_chunks = 0_u64;
+        let chunk_now = std::cell::Cell::new(now);
+        if *self.priority.lock() == crate::pitr::api::ArchiveIoPriority::Background {
+            std::thread::yield_now();
+        }
+
+        #[cfg(feature = "bench")]
+        let _stage_guard = stall_profile.map(|profile| {
+            profile.start_phase(crate::rotation_flush_stall::StallPhaseId::ArchiveStageAndSync)
+        });
+        let publish_result = self.stager.publish_streaming_wal_and_seal(
+            &prepared,
+            wal_path,
+            &seal,
+            wal_chunk_bytes,
+            seal_chunk_bytes,
+            Some(&self.priority),
+            |bytes| {
+                check_archive_cancellation(cancellation)?;
+                let charge = bytes
+                    .checked_mul(2)
+                    .and_then(NonZeroU64::new)
+                    .ok_or_else(|| anyhow::anyhow!("archive WAL chunk is empty"))?;
+                loop {
+                    match self.limiter.try_grant(charge, chunk_now.get())? {
+                        Duration::ZERO => break,
+                        wait if completed_wal_chunks == 0 => {
+                            return Err(anyhow::Error::new(ArchiveThrottleWait(wait)));
+                        }
+                        wait => {
+                            wait_for_archive_tokens(wait, cancellation)?;
+                            chunk_now.set(Instant::now());
+                        }
+                    }
+                }
+                completed_wal_chunks = completed_wal_chunks.saturating_add(1);
+
+                Ok(())
+            },
+            |bytes| {
+                check_archive_cancellation(cancellation)?;
+                let charge = NonZeroU64::new(bytes)
+                    .ok_or_else(|| anyhow::anyhow!("archive seal chunk is empty"))?;
+                loop {
+                    match self.limiter.try_grant(charge, chunk_now.get())? {
+                        Duration::ZERO => break,
+                        wait if completed_seal_chunks == 0 => {
+                            return Err(anyhow::Error::new(ArchiveThrottleWait(wait)));
+                        }
+                        wait => {
+                            wait_for_archive_tokens(wait, cancellation)?;
+                            chunk_now.set(Instant::now());
+                        }
+                    }
+                }
+                completed_seal_chunks = completed_seal_chunks.saturating_add(1);
+
+                Ok(())
+            },
+        );
+        if let Err(error) = publish_result {
+            #[cfg(feature = "bench")]
+            drop(_stage_guard);
+            return match error.downcast::<ArchiveThrottleWait>() {
+                Ok(wait) => Ok(ArchiveTransactionOutcome::RateLimited { wait: wait.0 }),
+                Err(error) => Err(error),
+            };
+        }
+
+        let outcome = self.commit_and_persist_catalog(metadata, &prepared)?;
+        #[cfg(feature = "bench")]
+        drop(_stage_guard);
+
+        Ok(outcome)
     }
 
     pub(crate) fn catalog_bytes(&self) -> &[u8] {
@@ -1448,7 +1606,8 @@ mod tests {
         )
         .unwrap();
 
-        // Tampered on-disk WAL bytes must still be rejected by read_source_object SHA-256.
+        // Tampered on-disk WAL bytes must be rejected before sync/rename, leaving
+        // no final WAL object or leftover staging temp file in the archive dir.
         let mut bad_wal = wal.clone();
         bad_wal[0] ^= 0xff;
         std::fs::write(&wal_path, &bad_wal).unwrap();
@@ -1466,6 +1625,17 @@ mod tests {
                 )
                 .is_err()
         );
+        let archive_wal_dir = repo.join("wal");
+        if archive_wal_dir.exists() {
+            let entries: Vec<_> = std::fs::read_dir(&archive_wal_dir)
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+            assert!(
+                entries.is_empty(),
+                "tampered streaming archive must not leave staged or final files: {entries:?}"
+            );
+        }
         std::fs::write(&wal_path, &wal).unwrap();
 
         // Tampered on-disk seal bytes must also be rejected by read_source_object SHA-256.
@@ -1517,8 +1687,26 @@ mod tests {
                 .is_err()
         );
 
-        // Restoring valid bytes succeeds with the verified live V8 fast path.
+        // Restoring valid bytes succeeds with the verified live V8 streaming fast path.
         std::fs::write(&wal_path, &wal).unwrap();
+        assert!(matches!(
+            archiver
+                .archive_segment_from_paths_with_options(
+                    meta.clone(),
+                    &wal_path,
+                    &seal_path,
+                    Instant::now(),
+                    None,
+                    Some(verified),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .unwrap(),
+            ArchiveTransactionOutcome::Committed { sequence: 1 }
+        ));
+
+        // Retrying the same verified live V8 segment is idempotent via streaming
+        // verification of the existing archive object.
         assert!(matches!(
             archiver
                 .archive_segment_from_paths_with_options(
@@ -1532,7 +1720,7 @@ mod tests {
                     None,
                 )
                 .unwrap(),
-            ArchiveTransactionOutcome::Committed { sequence: 1 }
+            ArchiveTransactionOutcome::AlreadyCommitted { sequence: 1 }
         ));
     }
 }

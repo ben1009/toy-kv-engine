@@ -1,7 +1,15 @@
-use std::{collections::HashMap, mem, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufWriter, Write},
+    mem,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail};
 use bytes::BufMut;
+use sha2::Digest;
 
 use super::{
     BlockMeta, FileObject, SsTable, SsTableTtlMetadata,
@@ -20,10 +28,165 @@ use crate::{
 
 type BuiltSstWithOptionalChecksum = (SsTable, Vec<Arc<Block>>, Option<[u8; 32]>);
 
+const STREAMING_SST_WRITE_BUF_BYTES: usize = 256 * 1024;
+#[cfg(target_os = "linux")]
+const SST_SYNC_FILE_RANGE_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn hint_async_writeback(fd: std::os::unix::io::RawFd, offset: u64, nbytes: u64) {
+    if nbytes == 0 {
+        return;
+    }
+    let (Ok(offset), Ok(nbytes)) = (
+        libc::off64_t::try_from(offset),
+        libc::off64_t::try_from(nbytes),
+    ) else {
+        return;
+    };
+    // Advisory writeback hint; `sync_all()` remains the durability barrier.
+    // SAFETY: `fd` is owned by the caller's live `File` handle for the syscall.
+    let _ = unsafe { libc::sync_file_range(fd, offset, nbytes, libc::SYNC_FILE_RANGE_WRITE) };
+}
+
+struct StreamingSstWriter {
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    hasher: Option<sha2::Sha256>,
+    bytes_written: usize,
+    #[cfg(target_os = "linux")]
+    synced_range_offset: u64,
+    committed: bool,
+}
+
+impl StreamingSstWriter {
+    fn create(path: PathBuf, compute_checksum: bool) -> Result<Self> {
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .with_context(|| format!("failed to create streaming SST {}", path.display()))?;
+
+        Ok(Self {
+            path,
+            writer: Some(BufWriter::with_capacity(
+                STREAMING_SST_WRITE_BUF_BYTES,
+                file,
+            )),
+            hasher: compute_checksum.then(sha2::Sha256::new),
+            bytes_written: 0,
+            #[cfg(target_os = "linux")]
+            synced_range_offset: 0,
+            committed: false,
+        })
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        if let Some(ref mut hasher) = self.hasher {
+            hasher.update(bytes);
+        }
+        let writer = self
+            .writer
+            .as_mut()
+            .expect("streaming SST writer active before finish");
+        writer.write_all(bytes)?;
+        self.bytes_written = self
+            .bytes_written
+            .checked_add(bytes.len())
+            .context("streaming SST size overflow")?;
+        #[cfg(target_os = "linux")]
+        {
+            let written = self.bytes_written as u64;
+            let pending = written.saturating_sub(self.synced_range_offset);
+            if pending >= SST_SYNC_FILE_RANGE_CHUNK_BYTES {
+                writer.flush()?;
+                use std::os::unix::io::AsRawFd;
+                hint_async_writeback(
+                    writer.get_ref().as_raw_fd(),
+                    self.synced_range_offset,
+                    pending,
+                );
+                self.synced_range_offset = written;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn finish(
+        mut self,
+        #[cfg(feature = "bench")] stall_profile: Option<
+            &crate::rotation_flush_stall::RotationFlushStallProfile,
+        >,
+    ) -> Result<(FileObject, Option<[u8; 32]>)> {
+        let mut writer = self
+            .writer
+            .take()
+            .expect("streaming SST writer active before finish");
+        writer.flush()?;
+        let file = writer
+            .into_inner()
+            .map_err(|err| anyhow::anyhow!("failed to flush streaming SST buffer: {err}"))?;
+        {
+            #[cfg(feature = "bench")]
+            let _sync_guard = stall_profile.map(|profile| {
+                profile.start_phase(crate::rotation_flush_stall::StallPhaseId::FlushSyncSst)
+            });
+            file.sync_all()?;
+        }
+        drop(file);
+        let file_obj = FileObject::open(&self.path)?;
+        anyhow::ensure!(
+            file_obj.size() == self.bytes_written as u64,
+            "streaming SST file size mismatch: expected {}, got {}",
+            self.bytes_written,
+            file_obj.size()
+        );
+        self.committed = true;
+        let checksum = self.hasher.take().map(|h| h.finalize().into());
+
+        Ok((file_obj, checksum))
+    }
+}
+
+impl Drop for StreamingSstWriter {
+    fn drop(&mut self) {
+        if !self.committed {
+            drop(self.writer.take());
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+enum SstDataSink {
+    InMemory(Vec<u8>),
+    Streaming(StreamingSstWriter),
+}
+
+impl SstDataSink {
+    fn len(&self) -> usize {
+        match self {
+            Self::InMemory(buf) => buf.len(),
+            Self::Streaming(writer) => writer.bytes_written,
+        }
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        match self {
+            Self::InMemory(buf) => {
+                buf.extend_from_slice(bytes);
+                Ok(())
+            }
+            Self::Streaming(writer) => writer.write_all(bytes),
+        }
+    }
+}
+
 /// Builds an SSTable from key-value pairs.
 pub struct SsTableBuilder {
     builder: BlockBuilder,
-    data: Vec<u8>,
+    sink: SstDataSink,
     key_hashes: Vec<u32>,
     pub(crate) meta: Vec<BlockMeta>,
     block_size: usize,
@@ -68,29 +231,29 @@ pub struct SsTableBuilder {
 impl SsTableBuilder {
     /// Create a builder based on target block size.
     pub fn new(block_size: usize) -> Self {
-        Self {
-            builder: BlockBuilder::new(block_size),
-            data: Vec::new(),
-            meta: Vec::new(),
+        Self::with_sink(
             block_size,
-            key_hashes: Vec::new(),
-            vlog_builder: None,
-            vlog_options: ValueSeparationOptions::default(),
-            referenced_vlog_ids: Vec::new(),
-            has_data: false,
-            collected_blocks: Vec::new(),
-            collect_blocks: false,
-            max_ts: 0,
-            user_key_buf: Vec::new(),
-            prefix_bloom_options: None,
-            prefix_hash_sets: HashMap::new(),
-            range_tombstones: Vec::new(),
-            min_ttl_expire_ts: u64::MAX,
-            max_ttl_expire_ts: 0,
-            has_non_ttl_entries: false,
-            ttl_entry_count: 0,
-            total_entry_count: 0,
-        }
+            SstDataSink::InMemory(Vec::new()),
+            None,
+            ValueSeparationOptions::default(),
+        )
+    }
+
+    /// Create a builder that streams encoded SST blocks directly to `path` with
+    /// incremental SHA-256 hashing and periodic Linux `sync_file_range` hints.
+    pub fn new_streaming(
+        block_size: usize,
+        path: impl AsRef<Path>,
+        compute_checksum: bool,
+    ) -> Result<Self> {
+        let writer = StreamingSstWriter::create(path.as_ref().to_path_buf(), compute_checksum)?;
+
+        Ok(Self::with_sink(
+            block_size,
+            SstDataSink::Streaming(writer),
+            None,
+            ValueSeparationOptions::default(),
+        ))
     }
 
     /// Create a builder with vLog support for value separation.
@@ -99,17 +262,52 @@ impl SsTableBuilder {
         vlog_builder: ValueLogBuilder,
         vlog_options: ValueSeparationOptions,
     ) -> Self {
-        let file_id = vlog_builder.file_id();
+        Self::with_sink(
+            block_size,
+            SstDataSink::InMemory(Vec::new()),
+            Some(vlog_builder),
+            vlog_options,
+        )
+    }
+
+    /// Create a streaming builder with vLog support for value separation.
+    pub fn new_with_vlog_streaming(
+        block_size: usize,
+        vlog_builder: ValueLogBuilder,
+        vlog_options: ValueSeparationOptions,
+        path: impl AsRef<Path>,
+        compute_checksum: bool,
+    ) -> Result<Self> {
+        let writer = StreamingSstWriter::create(path.as_ref().to_path_buf(), compute_checksum)?;
+
+        Ok(Self::with_sink(
+            block_size,
+            SstDataSink::Streaming(writer),
+            Some(vlog_builder),
+            vlog_options,
+        ))
+    }
+
+    fn with_sink(
+        block_size: usize,
+        sink: SstDataSink,
+        vlog_builder: Option<ValueLogBuilder>,
+        vlog_options: ValueSeparationOptions,
+    ) -> Self {
+        let referenced_vlog_ids = vlog_builder
+            .as_ref()
+            .map(|vb| vec![vb.file_id()])
+            .unwrap_or_default();
 
         Self {
             builder: BlockBuilder::new(block_size),
-            data: Vec::new(),
+            sink,
             meta: Vec::new(),
             block_size,
             key_hashes: Vec::new(),
-            vlog_builder: Some(vlog_builder),
+            vlog_builder,
             vlog_options,
-            referenced_vlog_ids: vec![file_id],
+            referenced_vlog_ids,
             has_data: false,
             collected_blocks: Vec::new(),
             collect_blocks: false,
@@ -319,13 +517,13 @@ impl SsTableBuilder {
             };
 
             let meta = BlockMeta {
-                offset: self.data.len(),
+                offset: self.sink.len(),
                 first_key,
                 last_key,
             };
             self.meta.push(meta);
 
-            self.data.extend(data);
+            self.sink.write_all(&data)?;
             if !self.builder.add(key, value)? {
                 bail!(
                     "key-value entry exceeds maximum block size and cannot be stored: \
@@ -385,7 +583,7 @@ impl SsTableBuilder {
     /// Since the data blocks contain much more data than meta blocks, just return the size of data
     /// blocks here.
     pub fn estimated_size(&self) -> usize {
-        self.data.len()
+        self.sink.len()
     }
 
     /// Returns the vLog file IDs referenced by entries in this SST.
@@ -590,11 +788,10 @@ impl SsTableBuilder {
         // Build prefix bloom filters before consuming self.builder.
         let prefix_bloom_set = self.build_prefix_blooms();
 
-        let mut buf = self.data;
         if self.has_data {
             let last_idx = self.builder.num_entries().saturating_sub(1);
             let meta = BlockMeta {
-                offset: buf.len(),
+                offset: self.sink.len(),
                 first_key: KeyBytes::from_bytes(self.builder.key_at(0)),
                 last_key: KeyBytes::from_bytes(self.builder.key_at(last_idx)),
             };
@@ -608,25 +805,31 @@ impl SsTableBuilder {
             } else {
                 final_block.encode()?
             };
-            buf.extend(data);
+            self.sink.write_all(&data)?;
         }
 
-        let meta_offset = u32::try_from(buf.len()).context("meta offset exceeds u32::MAX")?;
+        let base_offset = self.sink.len();
+        let meta_offset = u32::try_from(base_offset).context("meta offset exceeds u32::MAX")?;
+        let mut trailer = Vec::new();
         if self.has_data {
-            BlockMeta::encode_block_meta(&self.meta, &mut buf);
+            BlockMeta::encode_block_meta(&self.meta, &mut trailer);
         }
-        buf.put_u32(meta_offset);
+        trailer.put_u32(meta_offset);
 
-        let bloom_offset = buf.len();
+        let bloom_offset = base_offset
+            .checked_add(trailer.len())
+            .context("bloom offset overflow")?;
         let b: usize = bloom::Bloom::bloom_bits_per_key(self.key_hashes.len(), 0.01);
         let bloom = Bloom::build_from_key_hashes(self.key_hashes.as_slice(), b);
-        bloom.encode(&mut buf);
-        buf.put_u32(u32::try_from(bloom_offset).context("bloom offset exceeds u32::MAX")?);
+        bloom.encode(&mut trailer);
+        trailer.put_u32(u32::try_from(bloom_offset).context("bloom offset exceeds u32::MAX")?);
 
         // Write prefix bloom section if present (v3+).
         let prefix_bloom_offset = if let Some(ref prefix_set) = prefix_bloom_set {
-            let off = buf.len();
-            Self::encode_prefix_bloom_section(prefix_set, &mut buf)?;
+            let off = base_offset
+                .checked_add(trailer.len())
+                .context("prefix bloom offset overflow")?;
+            Self::encode_prefix_bloom_section(prefix_set, &mut trailer)?;
             Some(u32::try_from(off).context("prefix bloom offset exceeds u32::MAX")?)
         } else {
             None
@@ -635,9 +838,11 @@ impl SsTableBuilder {
         // Write range-tombstone block if present (v4).
         let has_range_tombstones = !self.range_tombstones.is_empty();
         let range_tombstone_offset = if has_range_tombstones {
-            let off =
-                u32::try_from(buf.len()).context("range tombstone offset exceeds u32::MAX")?;
-            RangeTombstoneFragment::encode_block(&self.range_tombstones, &mut buf);
+            let off = base_offset
+                .checked_add(trailer.len())
+                .context("range tombstone offset overflow")?;
+            let off = u32::try_from(off).context("range tombstone offset exceeds u32::MAX")?;
+            RangeTombstoneFragment::encode_block(&self.range_tombstones, &mut trailer);
             Some(off)
         } else {
             None
@@ -655,47 +860,68 @@ impl SsTableBuilder {
             } else {
                 super::SST_FOOTER_VERSION_V7
             };
-            buf.put_u32(u32::try_from(bloom_offset).context("bloom offset exceeds u32::MAX")?);
-            buf.put_u32(prefix_bloom_offset.unwrap_or(0));
-            buf.put_u32(range_tombstone_offset.unwrap_or(0));
+            trailer.put_u32(u32::try_from(bloom_offset).context("bloom offset exceeds u32::MAX")?);
+            trailer.put_u32(prefix_bloom_offset.unwrap_or(0));
+            trailer.put_u32(range_tombstone_offset.unwrap_or(0));
             if has_ttl {
-                buf.put_u64(self.min_ttl_expire_ts);
-                buf.put_u64(self.max_ttl_expire_ts);
-                buf.put_u8(if self.has_non_ttl_entries || has_range_tombstones {
+                trailer.put_u64(self.min_ttl_expire_ts);
+                trailer.put_u64(self.max_ttl_expire_ts);
+                trailer.put_u8(if self.has_non_ttl_entries || has_range_tombstones {
                     1
                 } else {
                     0
                 });
-                buf.put_u64(self.ttl_entry_count);
-                buf.put_u64(self.total_entry_count);
+                trailer.put_u64(self.ttl_entry_count);
+                trailer.put_u64(self.total_entry_count);
             }
-            buf.put_u64(self.max_ts);
-            buf.put_u32(super::SST_MVCC_MAGIC);
-            buf.put_u8(version);
+            trailer.put_u64(self.max_ts);
+            trailer.put_u32(super::SST_MVCC_MAGIC);
+            trailer.put_u8(version);
         } else if prefix_bloom_offset.is_some() {
             // Write v6 footer with prefix bloom section.
-            buf.put_u32(prefix_bloom_offset.unwrap());
-            buf.put_u64(self.max_ts);
-            buf.put_u32(super::SST_MVCC_MAGIC);
-            buf.put_u8(super::SST_FOOTER_VERSION_V6);
+            trailer.put_u32(prefix_bloom_offset.unwrap());
+            trailer.put_u64(self.max_ts);
+            trailer.put_u32(super::SST_MVCC_MAGIC);
+            trailer.put_u8(super::SST_FOOTER_VERSION_V6);
         } else {
             // Write v5 footer (stable whole-key bloom, no prefix bloom, no range tombstones).
-            buf.put_u64(self.max_ts);
-            buf.put_u32(super::SST_MVCC_MAGIC);
-            buf.put_u8(super::SST_FOOTER_VERSION_V5);
+            trailer.put_u64(self.max_ts);
+            trailer.put_u32(super::SST_MVCC_MAGIC);
+            trailer.put_u8(super::SST_FOOTER_VERSION_V5);
         }
 
-        let checksum = if compute_checksum {
-            use sha2::Digest;
-            #[cfg(feature = "bench")]
-            let _hash_guard = stall_profile.map(|profile| {
-                profile.start_phase(crate::rotation_flush_stall::StallPhaseId::FlushHashSst)
-            });
-            Some(sha2::Sha256::digest(&buf).into())
-        } else {
-            None
+        self.sink.write_all(&trailer)?;
+        let (file, checksum) = match self.sink {
+            SstDataSink::InMemory(buf) => {
+                let checksum = if compute_checksum {
+                    #[cfg(feature = "bench")]
+                    let _hash_guard = stall_profile.map(|profile| {
+                        profile.start_phase(crate::rotation_flush_stall::StallPhaseId::FlushHashSst)
+                    });
+                    Some(sha2::Sha256::digest(&buf).into())
+                } else {
+                    None
+                };
+                let file = FileObject::create(path.as_ref(), buf)?;
+                (file, checksum)
+            }
+            SstDataSink::Streaming(writer) => {
+                anyhow::ensure!(
+                    writer.path == path.as_ref(),
+                    "streaming SST output path mismatch: opened {}, building {}",
+                    writer.path.display(),
+                    path.as_ref().display()
+                );
+                anyhow::ensure!(
+                    writer.hasher.is_some() || !compute_checksum,
+                    "streaming SST checksum requested but hasher was not enabled"
+                );
+                writer.finish(
+                    #[cfg(feature = "bench")]
+                    stall_profile,
+                )?
+            }
         };
-        let file = FileObject::create(path.as_ref(), buf)?;
 
         if self.collect_blocks && self.has_data {
             debug_assert_eq!(
@@ -785,6 +1011,116 @@ mod tests {
         )?;
         assert_eq!(sst.file.size(), on_disk.file_size);
         assert_eq!(checksum, on_disk.file_checksum);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_builder_matches_in_memory_bytes_and_sha256() -> Result<()> {
+        use crate::{
+            lsm_storage::PrefixBloomOptions,
+            range_tombstone::RangeTombstoneFragment,
+            vlog::{KvKind, encode_ttl_value},
+        };
+
+        let dir = tempfile::tempdir()?;
+        let mem_path = dir.path().join("mem.sst");
+        let stream_path = dir.path().join("stream.sst");
+        let prefix_opts = PrefixBloomOptions {
+            enabled: true,
+            prefix_lengths: vec![2, 4],
+            false_positive_rate: 0.01,
+        };
+
+        let mut mem_builder = SsTableBuilder::new(256);
+        mem_builder.set_collect_blocks(true);
+        mem_builder.set_prefix_bloom_options(Some(prefix_opts.clone()));
+
+        let mut stream_builder = SsTableBuilder::new_streaming(256, &stream_path, true)?;
+        stream_builder.set_collect_blocks(true);
+        stream_builder.set_prefix_bloom_options(Some(prefix_opts));
+
+        for i in 0..128_u32 {
+            let key = format!("pfx-{i:04}");
+            let key_slice = KeySlice::for_testing_from_slice_no_ts(key.as_bytes());
+            if i % 5 == 0 {
+                let val = encode_ttl_value(
+                    KvKind::TtlInline,
+                    1_700_000_000 + u64::from(i),
+                    format!("ttl-val-{i:04}-payload-0123456789").as_bytes(),
+                );
+                mem_builder.add_with_ttl(key_slice, &val)?;
+                stream_builder.add_with_ttl(key_slice, &val)?;
+            } else {
+                let val = format!("val-{i:04}-payload-0123456789abcdef");
+                mem_builder.add(key_slice, val.as_bytes())?;
+                stream_builder.add(key_slice, val.as_bytes())?;
+            }
+        }
+
+        let range_tombstones = vec![RangeTombstoneFragment {
+            start: bytes::Bytes::from_static(b"pfx-0010"),
+            end: bytes::Bytes::from_static(b"pfx-0020"),
+            covering_ts: vec![7],
+        }];
+        mem_builder.add_range_tombstones(range_tombstones.clone());
+        stream_builder.add_range_tombstones(range_tombstones);
+
+        assert_eq!(
+            mem_builder.estimated_size(),
+            stream_builder.estimated_size()
+        );
+
+        let (mem_sst, mem_blocks, mem_checksum) =
+            mem_builder.build_with_backfill_and_checksum(1, None, &mem_path)?;
+        let (stream_sst, stream_blocks, stream_checksum) =
+            stream_builder.build_with_backfill_and_checksum(1, None, &stream_path)?;
+
+        let mem_bytes = std::fs::read(&mem_path)?;
+        let stream_bytes = std::fs::read(&stream_path)?;
+        assert_eq!(mem_bytes, stream_bytes);
+        assert_eq!(mem_sst.file.size(), stream_sst.file.size());
+        assert_eq!(mem_checksum, stream_checksum);
+        assert_eq!(mem_blocks.len(), stream_blocks.len());
+
+        let on_disk = crate::checkpoint::hash_immutable_file(
+            crate::manifest::ImmutableFileKind::Sst,
+            1,
+            &stream_path,
+        )?;
+        assert_eq!(stream_checksum, on_disk.file_checksum);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_builder_cleans_up_partial_file_on_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        let dropped_path = dir.path().join("dropped.sst");
+        {
+            let mut builder = SsTableBuilder::new_streaming(128, &dropped_path, true)?;
+            for i in 0..32_u32 {
+                let key = format!("k-{i:04}");
+                let val = format!("v-{i:04}-payload-0123456789");
+                builder.add(
+                    KeySlice::for_testing_from_slice_no_ts(key.as_bytes()),
+                    val.as_bytes(),
+                )?;
+            }
+            assert!(dropped_path.exists());
+        }
+        assert!(
+            !dropped_path.exists(),
+            "dropping an unfinished streaming SST builder must remove the partial file"
+        );
+
+        let empty_path = dir.path().join("empty.sst");
+        let empty_builder = SsTableBuilder::new_streaming(128, &empty_path, true)?;
+        assert!(empty_path.exists());
+        assert!(empty_builder.build(1, None, &empty_path).is_err());
+        assert!(
+            !empty_path.exists(),
+            "failing to build an empty streaming SST must remove the partial file"
+        );
         Ok(())
     }
 }

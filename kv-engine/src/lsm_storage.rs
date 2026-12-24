@@ -25494,6 +25494,7 @@ impl LsmStorageInner {
             vlog_ids: Vec::new(),
             keep_pinned: false,
         };
+        let sst_path = self.path_of_sst(sst_id);
         let (sst, vlog_ids, sst_checksum) = if let Some(ref vlog) = self.vlog {
             let vlog_file_id = vlog.next_file_id();
             let vs_opts = self
@@ -25507,18 +25508,29 @@ impl LsmStorageInner {
                 vlog_file_id,
                 vs_opts.clone(),
             )?;
-            let mut builder =
-                SsTableBuilder::new_with_vlog(self.options.block_size, vlog_builder, vs_opts);
+            let mut builder = SsTableBuilder::new_with_vlog_streaming(
+                self.options.block_size,
+                vlog_builder,
+                vs_opts,
+                &sst_path,
+                true,
+            )?;
             builder.set_collect_blocks(self.options.enable_cache_backfill);
             builder.set_prefix_bloom_options(Some(self.options.prefix_bloom.clone()));
-            memtable_to_flush.flush(&mut builder)?;
+            {
+                #[cfg(feature = "bench")]
+                let _flush_encode_guard = self
+                    .rotation_flush_stall
+                    .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushEncodeSst);
+                memtable_to_flush.flush(&mut builder)?;
+            }
             let vlog_ids = builder.vlog_file_ids().to_vec();
             // Extract vLog index entries before build_with_backfill() consumes the builder
             let vlog_index_entries = builder.take_vlog_entries();
             let (sst, blocks, sst_checksum) = builder.build_with_backfill_and_checksum_profiled(
                 sst_id,
                 Some(self.block_cache.clone()),
-                self.path_of_sst(sst_id),
+                &sst_path,
                 #[cfg(feature = "bench")]
                 Some(&self.rotation_flush_stall),
             )?;
@@ -25555,14 +25567,21 @@ impl LsmStorageInner {
             }
             (sst, vlog_ids, sst_checksum)
         } else {
-            let mut builder = SsTableBuilder::new(self.options.block_size);
+            let mut builder =
+                SsTableBuilder::new_streaming(self.options.block_size, &sst_path, true)?;
             builder.set_collect_blocks(self.options.enable_cache_backfill);
             builder.set_prefix_bloom_options(Some(self.options.prefix_bloom.clone()));
-            memtable_to_flush.flush(&mut builder)?;
+            {
+                #[cfg(feature = "bench")]
+                let _flush_encode_guard = self
+                    .rotation_flush_stall
+                    .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushEncodeSst);
+                memtable_to_flush.flush(&mut builder)?;
+            }
             let (sst, blocks, sst_checksum) = builder.build_with_backfill_and_checksum_profiled(
                 sst_id,
                 Some(self.block_cache.clone()),
-                self.path_of_sst(sst_id),
+                &sst_path,
                 #[cfg(feature = "bench")]
                 Some(&self.rotation_flush_stall),
             )?;

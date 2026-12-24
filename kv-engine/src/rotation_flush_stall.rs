@@ -113,9 +113,11 @@ pub enum StallPhaseId {
     ArchiveReadSource = 24,
     ArchiveVerifyObjects = 25,
     ArchiveStageAndSync = 26,
+    FlushEncodeSst = 27,
+    FlushSyncSst = 28,
 }
 
-const NUM_STALL_PHASES: usize = 27;
+const NUM_STALL_PHASES: usize = 29;
 
 #[derive(Debug, Default)]
 struct StallProfileState {
@@ -153,6 +155,8 @@ pub struct RotationFlushStallSnapshot {
     pub flush_manifest_and_publish: StallPhaseSnapshot,
     pub flush_total: StallPhaseSnapshot,
     pub flush_hash_sst: StallPhaseSnapshot,
+    pub flush_encode_sst: StallPhaseSnapshot,
+    pub flush_sync_sst: StallPhaseSnapshot,
     pub flush_drop_memtable: StallPhaseSnapshot,
     pub flush_pitr_reclaim: StallPhaseSnapshot,
     pub archive_read_source: StallPhaseSnapshot,
@@ -381,6 +385,8 @@ impl RotationFlushStallProfile {
             flush_manifest_and_publish: stats[StallPhaseId::FlushManifestAndPublish as usize],
             flush_total: stats[StallPhaseId::FlushTotal as usize],
             flush_hash_sst: stats[StallPhaseId::FlushHashSst as usize],
+            flush_encode_sst: stats[StallPhaseId::FlushEncodeSst as usize],
+            flush_sync_sst: stats[StallPhaseId::FlushSyncSst as usize],
             flush_drop_memtable: stats[StallPhaseId::FlushDropMemtable as usize],
             flush_pitr_reclaim: stats[StallPhaseId::FlushPitrReclaim as usize],
             archive_read_source: stats[StallPhaseId::ArchiveReadSource as usize],
