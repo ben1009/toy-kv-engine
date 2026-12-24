@@ -2861,51 +2861,65 @@ impl V8IncrementalSealWorker {
                     if let Some(st) = state.as_mut() {
                         match st.advance_up_to_budget(&mut wal_file, target, Self::CHUNK_BYTES) {
                             Ok(()) => {
-                                background_scanned_bytes =
+                                let new_scanned_bytes =
                                     st.cursor().saturating_sub(initial_cursor);
-                                {
-                                    let mut guard = lock.lock();
-                                    guard.background_scanned_bytes = background_scanned_bytes;
-                                    cvar.notify_all();
-                                }
                                 let actual_resident = st.estimated_memory_bytes();
                                 let resident_growth =
                                     actual_resident.saturating_sub(resident_reserved_bytes);
-                                if resident_growth > 0
-                                    && let Some(mut scratch) = scratch_reservation.take()
-                                {
+                                if resident_growth > 0 {
+                                    let Some(mut scratch) = scratch_reservation.take() else {
+                                        worker_failed = true;
+                                        state = None;
+                                        break;
+                                    };
                                     if scratch_needed >= resident_growth {
                                         // Atomically release decode scratch +
                                         // reallocation peak while keeping exact
                                         // resident growth charged with zero gap.
-                                        let _ = scratch.shrink_buffer_memory(resident_growth);
+                                        if scratch.shrink_buffer_memory(resident_growth).is_err() {
+                                            drop(scratch);
+                                            worker_failed = true;
+                                            state = None;
+                                            break;
+                                        }
                                         resident_reservations.push(scratch);
                                         resident_reserved_bytes = resident_reserved_bytes
                                             .saturating_add(resident_growth);
                                     } else {
-                                        resident_reservations.push(scratch);
-                                        resident_reserved_bytes =
-                                            resident_reserved_bytes.saturating_add(scratch_needed);
                                         let extra =
                                             resident_growth.saturating_sub(scratch_needed);
-                                        if let Ok(Some(res)) = image_owner
-                                            .reserve_preparation_resources(
-                                                crate::wal::v7::admission::WalV7ResourceCharge {
-                                                    buffer_memory_bytes: extra,
-                                                    ..crate::wal::v7::admission::WalV7ResourceCharge::default()
-                                                },
-                                            )
-                                        {
-                                            resident_reservations.push(res);
-                                            resident_reserved_bytes =
-                                                resident_reserved_bytes.saturating_add(extra);
+                                        match image_owner.reserve_preparation_resources(
+                                            crate::wal::v7::admission::WalV7ResourceCharge {
+                                                buffer_memory_bytes: extra,
+                                                ..crate::wal::v7::admission::WalV7ResourceCharge::default()
+                                            },
+                                        ) {
+                                            Ok(Some(res)) => {
+                                                resident_reservations.push(scratch);
+                                                resident_reservations.push(res);
+                                                resident_reserved_bytes = resident_reserved_bytes
+                                                    .saturating_add(resident_growth);
+                                            }
+                                            Ok(None) | Err(_) => {
+                                                // Never retain under-charged resident
+                                                // state; drop state and let rotation
+                                                // fall back to full seal building.
+                                                drop(scratch);
+                                                worker_failed = true;
+                                                state = None;
+                                                break;
+                                            }
                                         }
                                     }
                                 }
                                 // Any remaining scratch_reservation is dropped
                                 // here, returning decode scratch to foreground
-                                // writers immediately.
+                                // writers BEFORE publishing scanned progress.
                                 drop(scratch_reservation);
+                                background_scanned_bytes = new_scanned_bytes;
+                                let mut guard = lock.lock();
+                                guard.background_scanned_bytes = background_scanned_bytes;
+                                cvar.notify_all();
                             }
                             Err(_) => {
                                 // Poisoned/invalid incremental state: drop and let
@@ -6485,10 +6499,10 @@ mod tests {
         let completed = outcome
             .completed
             .expect("completed state should remain valid");
-        assert!(
-            charged_after <= completed.state.estimated_memory_bytes(),
-            "charged resident memory ({charged_after}) should not exceed actual resident state ({})",
-            completed.state.estimated_memory_bytes()
+        assert_eq!(
+            charged_after,
+            completed.state.estimated_memory_bytes(),
+            "charged resident memory must exactly match actual resident state"
         );
         drop(completed);
         drop(fg_res);
