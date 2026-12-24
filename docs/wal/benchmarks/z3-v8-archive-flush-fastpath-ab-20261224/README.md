@@ -14,7 +14,7 @@ Single-pass live V8 archiving, in-memory SST SHA-256, and background `MemTableDr
 1. **`v8-pitr-archive` single-core CPU saturation broken**:
    - Formal `C512 / 1 KiB` archive CPU dropped **`94.91% → 38.58%` (−59.3%)**; P99.9 fell **`281.545 → 115.741 ms` (−58.9%)**, Max fell **`2,104.2 → 1,793.3 ms` (−14.8%)**, Drain fell **`67.0 → 4.0 ms` (−94.0%)**, TPS rose **`150,467.6 → 155,906.0` (+3.6%)**, and NVMe BW climbed **`596.5 → 698.5 MiB/s` (+17.1%)**.
    - Per-segment archive time fell **−65% to −74%**: `3,474.6 ms → 1,104.4–1,401.5 ms` (`1 KiB`) and `4,666.1 ms → 1,183.4–1,323.6 ms` (`256 B`).
-   - Across all **`34`** rotation events, `archive_queue_depth_at_enqueue` stayed **`1/4`** (`bp_wait_max = 0.0007 ms`).
+   - Across all **`27` Arm B (RFS6)** rotation events, `archive_queue_depth_at_enqueue` stayed **`1/4`** (`bp_wait_max = 0.0007 ms`), down from `2–3/4` (`1 KiB`) and `1–2/4` (`256 B`) across the `7` Arm A (RFS5) events.
 2. **Large 30s sustained gains** (single RFS6 runs vs RFS5 PR #852 `docs/wal/benchmarks/z3-v8-single-flight-flush-ab-20261224/`):
    - `C512 / 1 KiB` (30s): **`114,404.4 → 160,333.0 TPS` (+40.1%)**, P99.9 **`391.2 → 97.0 ms` (−75.2%)**, Max **`2,179.1 → 1,757.6 ms` (−19.3%)**, `arch_cpu` **`92.91% → 43.35%`**, NVMe BW **`556.3 → 813.9 MiB/s` (+46.3%)**.
    - `C512 / 256 B` (30s): **`181,558.5 → 198,821.5 TPS` (+9.5%)**, Max **`1,809.7 → 1,516.9 ms` (−16.2%)**, `arch_cpu` **`88.43% → 22.45%` (−74.6%)**, `state_lock` max **`181.2 → 0.0 ms`**.
@@ -23,9 +23,10 @@ Single-pass live V8 archiving, in-memory SST SHA-256, and background `MemTableDr
    - `flush_total - flush_build_sst` collapsed from `4.27 s` (`1 KiB`) / `7.80 s` (`256 B`) in RFS5 to **`44 ms` / `16 ms`**.
    - `v8_seal_persist_active_boundary` max dropped **`376.6 → 27.9 ms`** (`1 KiB`) and **`781.5 → 0.27 ms`** (`256 B`).
 4. **`C512 / 256 B` (10s formal, zero flushes)**: TPS shifted **`249,373.9 → 241,550.2` (−3.1%)** alongside higher NVMe overlap (`QD 13.86 → 22.91`, `BW 340.6 → 377.6 MiB/s`) as faster archive writes overlapped more aggressively inside the 10s window; P99.9 improved **`43.584 → 39.118 ms` (−10.2%)**, Max flat (`149.8 → 148.0 ms`).
-5. **Software SHA-256 is now the single clearest remaining CPU cost**:
-   - `archive_read_source` takes **`~711–765 ms` per `512 MiB` segment** (~60% of archive time).
-   - `flush_hash_sst` takes **`~266 ms` per `512 MiB` SST** (`3,460.5 ms` across 13 SSTs in 30s `1 KiB`, ~14% of `flush_build_sst`).
+5. **Remaining bottlenecks point beyond `sha2` `asm` (SHA-NI is already active via `cpufeatures`)**:
+   - `sha2 = "0.10"` already dispatches to SHA-NI on x86_64 (`flush_hash_sst` at `~266 ms` for `~380 MiB` `1 KiB` SSTs ≈ `1.4–1.5 GiB/s`, consistent with Sapphire Rapids SHA-NI rather than software SHA-256).
+   - Non-hash `flush_build_sst` accounts for **`~86%`** (`~1,667 ms` avg) of the `1,933 ms` per-SST flush time (`25.13 s` / `84%` duty cycle across 13 flushes in 30s `1 KiB`).
+   - `archive_read_source` takes **`~711–765 ms` per `512 MiB` segment** (~60% of archive time), roughly half of which is likely the `512 MiB` `Vec<u8>` allocation / page-fault / copy overhead beyond SHA-NI hashing itself.
 
 ### Formal Throughput & Latency (12 completed runs, `--no-default-features`, 3 complete counterbalanced pairs)
 
@@ -107,8 +108,9 @@ Note: every row had `incremental_seal_hit=True`, `incremental_seal_quota_pause_c
 
 ## Recommended Next Steps (RFS7)
 
-1. **Enable `sha2` hardware acceleration (`asm` / SHA-NI)**: `archive_read_source` (~`711–765 ms` per `512 MiB` segment, ~60% of archive time) and `flush_hash_sst` (~`160–266 ms` per `512 MiB` SST, `3.46 s` across 13 SSTs in 30s `1 KiB`) are both directly bound by software SHA-256.
-2. **Watch archive I/O pacing on short `256 B` bursts**: the 10s formal `C512 / 256 B` cell showed −3.1% TPS alongside higher NVMe overlap (`QD 13.86 → 22.91`, `BW 340.6 → 377.6 MiB/s`) as faster archive writes overlapped more aggressively; evaluate `sync_file_range` / writeback pacing if reducing foreground P99 matters.
+1. **Break down and stream non-hash `flush_build_sst`**: `13` flushes consumed `25.13 s` (`84%` single-core duty cycle) in 30s `1 KiB`; excluding `flush_hash_sst` (`~266 ms`, `14%`), `~1,667 ms` (`86%`) per SST goes to encoding + writing + `sync_all`. Streaming SST block writes with incremental SHA-256 avoids allocating and flushing a single `512 MiB` buffer.
+2. **Stream live V8 archiving with a fixed 4–8 MiB buffer**: `sha2 = "0.10"` already dispatches to SHA-NI via `cpufeatures`, so `archive_read_source` (`711–765 ms` / `512 MiB`) includes substantial `Vec<u8>` allocation/page-fault/copy overhead. Streaming read → SHA-256 update → staging write (deleting the staging file on digest mismatch) can cut both archive latency and ~`512 MiB` peak RSS.
+3. **Add `sync_file_range(SYNC_FILE_RANGE_WRITE)` writeback pacing (16–32 MiB)**: faster archiving raised NVMe QD by `+53%–+65%` (`32.6 → 49.7`, `13.9 → 22.9`), coinciding with `C512 / 256 B` 10s formal −3.1% TPS and higher P99 (`3.96 → 6.00 ms` on `256 B`, `7.10 → 9.05 ms` on `1 KiB`). Paced writeback during streaming SST/archive writes should smooth dirty-page bursts.
 
 ## Environment & Methodology
 
