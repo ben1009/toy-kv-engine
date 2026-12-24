@@ -92,6 +92,128 @@ impl LsmStorageInner {
         self.selects_parallel_wal_io() && self.mvcc.is_some() && !self.options.serializable
     }
 
+    /// Async V8 source-spool wait shared by Point Put, Batch, Range, and
+    /// Transaction paths. Never holds a blocking-pool slot, WAL credit,
+    /// preparation permit, or active memtable lease across `.await`.
+    pub(crate) async fn wait_for_v8_source_spool_capacity_async(
+        self: &Arc<Self>,
+        error: anyhow::Error,
+        memtable: &Arc<crate::mem_table::MemTable>,
+        generation: u64,
+        allow_lifecycle_closing: bool,
+        admission: Option<&Arc<AdmissionGuard>>,
+    ) -> Result<()> {
+        let Some(v8_owner) = memtable.wal_v8_reservation_owner() else {
+            return Err(error);
+        };
+        let image_owner = v8_owner.image_owner();
+        let work_generation = image_owner.source_spool_work_generation();
+        if !self.state.load().imm_memtables.is_empty() {
+            if self
+                .background_flush_running
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                self.request_background_flush_for_source_spool_pressure();
+            } else {
+                let flush_inner = Arc::clone(self);
+                let flush_owner = Arc::clone(&image_owner);
+                let flush_admission = admission.cloned();
+                self.blocking
+                    .run_result_with_reserved_capacity(move || {
+                        let _admission = flush_admission;
+                        while !flush_inner.state.load().imm_memtables.is_empty()
+                            && !flush_owner.source_spool_generation_changed(generation)
+                        {
+                            flush_inner.flush_immutable_for_source_spool_pressure()?;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await
+                    .context(
+                        "failed to flush an immutable memtable under v8 source-spool pressure",
+                    )?;
+            }
+        }
+        if !image_owner.source_spool_generation_changed(generation) {
+            if let Some(bg_error) = self.v8_source_spool_background_error() {
+                return Err(error.context(bg_error));
+            }
+            if !self.v8_source_spool_wait_has_releaser(&image_owner) {
+                if image_owner.source_spool_generation_changed(generation) {
+                    return Ok(());
+                }
+                return Err(error.context("v8 source-spool capacity is exhausted"));
+            }
+            if let Err(maint_err) = self.try_queue_pitr_maintenance_after_write()
+                && !self.v8_has_active_releaser_without_maintenance(&image_owner)
+            {
+                return Err(error.context(format!(
+                    "failed to queue PITR maintenance under v8 source-spool pressure: {maint_err:#}"
+                )));
+            }
+            let closing = self.lifecycle.close_notify();
+            if !image_owner
+                .wait_for_source_spool_change_async_while(
+                    generation,
+                    work_generation,
+                    closing,
+                    || {
+                        self.lifecycle.ensure_open().is_ok()
+                            && self.v8_source_spool_background_error().is_none()
+                    },
+                )
+                .await
+            {
+                if let Some(bg_error) = self.v8_source_spool_background_error() {
+                    return Err(error.context(bg_error));
+                }
+                if !allow_lifecycle_closing {
+                    self.lifecycle.ensure_open()?;
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let close_inner = Arc::clone(self);
+                    let engine = close_inner
+                        .weak_engine
+                        .get()
+                        .and_then(std::sync::Weak::upgrade)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "engine handle is unavailable for source-spool recovery"
+                            )
+                        })?;
+                    let close_owner = Arc::clone(&image_owner);
+                    let quota_reclaimed = self
+                        .blocking
+                        .run_result_with_reserved_capacity(move || {
+                            while !close_inner.state.load().imm_memtables.is_empty() {
+                                close_inner
+                                    .flush_immutable_for_source_spool_pressure()
+                                    .context(
+                                        "failed to flush immutable memtables during close-time source-spool recovery",
+                                    )?;
+                            }
+                            engine.reconcile_pitr_obligations_for_source_spool_wait()?;
+                            Ok::<_, anyhow::Error>(close_owner.wait_for_source_spool_change_for(
+                                generation,
+                                std::time::Duration::from_secs(1),
+                            ))
+                        })
+                        .await
+                        .context(
+                            "failed to reconcile PITR obligations while close drained an admitted transaction",
+                        )?;
+                    if !quota_reclaimed {
+                        return Err(error.context(
+                            "source-spool capacity was not reclaimed while close drained the admitted transaction",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn write_point_put_native_v8(
         self: &Arc<Self>,
         mvcc: &Arc<LsmMvccInner>,
@@ -321,57 +443,16 @@ impl LsmStorageInner {
                 NativeV8PointAttempt::RetryableOrErr(error, memtable) => {
                     if let Some(generation) =
                         crate::wal::Wal::v7_source_spool_wait_generation(&error)
-                        && let Some(v8_owner) = memtable.wal_v8_reservation_owner()
+                        && memtable.wal_v8_reservation_owner().is_some()
                     {
-                        let image_owner = v8_owner.image_owner();
-                        let work_generation = image_owner.source_spool_work_generation();
-                        if !self.state.load().imm_memtables.is_empty() {
-                            if self
-                                .background_flush_running
-                                .load(std::sync::atomic::Ordering::Acquire)
-                            {
-                                self.request_background_flush_for_source_spool_pressure();
-                            } else {
-                                let flush_inner = Arc::clone(self);
-                                let flush_admission = Arc::clone(admission);
-                                self.blocking
-                                    .run_result_with_reserved_capacity(move || {
-                                        let _admission = flush_admission;
-                                        flush_inner.flush_immutable_for_source_spool_pressure()
-                                    })
-                                    .await
-                                    .context(
-                                        "failed to flush an immutable memtable under v8 source-spool pressure",
-                                    )?;
-                            }
-                        }
-                        if !image_owner.source_spool_generation_changed(generation) {
-                            if let Some(bg_error) = self.v8_source_spool_background_error() {
-                                return Err(error.context(bg_error));
-                            }
-                            if !self.v8_source_spool_wait_has_releaser(&image_owner) {
-                                return Err(error.context("v8 source-spool capacity is exhausted"));
-                            }
-                            let _ = self.try_queue_pitr_maintenance_after_write();
-                            let closing = self.lifecycle.close_notify();
-                            if !image_owner
-                                .wait_for_source_spool_change_async_while(
-                                    generation,
-                                    work_generation,
-                                    closing,
-                                    || {
-                                        self.lifecycle.ensure_open().is_ok()
-                                            && self.v8_source_spool_background_error().is_none()
-                                    },
-                                )
-                                .await
-                            {
-                                self.lifecycle.ensure_open()?;
-                                if let Some(bg_error) = self.v8_source_spool_background_error() {
-                                    return Err(error.context(bg_error));
-                                }
-                            }
-                        }
+                        self.wait_for_v8_source_spool_capacity_async(
+                            error,
+                            &memtable,
+                            generation,
+                            false,
+                            Some(admission),
+                        )
+                        .await?;
                         continue;
                     }
                     let v7_capacity = crate::wal::Wal::is_v7_capacity_retry_error(&error);
@@ -602,6 +683,20 @@ impl LsmStorageInner {
                         }
                         NativeV8BatchAttempt::RetryCredit => continue,
                         NativeV8BatchAttempt::CapacityRetry(error, err_memtable) => {
+                            if let Some(generation) =
+                                crate::wal::Wal::v7_source_spool_wait_generation(&error)
+                                && err_memtable.wal_v8_reservation_owner().is_some()
+                            {
+                                self.wait_for_v8_source_spool_capacity_async(
+                                    error,
+                                    &err_memtable,
+                                    generation,
+                                    false,
+                                    Some(&admission),
+                                )
+                                .await?;
+                                continue;
+                            }
                             let inner = Arc::clone(self);
                             let rotation_admission = Arc::clone(&admission);
                             v8_batch_retries = self
@@ -968,6 +1063,20 @@ impl LsmStorageInner {
                 }
                 NativeV8BatchAttempt::RetryCredit => continue,
                 NativeV8BatchAttempt::CapacityRetry(error, err_memtable) => {
+                    if let Some(generation) =
+                        crate::wal::Wal::v7_source_spool_wait_generation(&error)
+                        && err_memtable.wal_v8_reservation_owner().is_some()
+                    {
+                        self.wait_for_v8_source_spool_capacity_async(
+                            error,
+                            &err_memtable,
+                            generation,
+                            false,
+                            Some(&admission),
+                        )
+                        .await?;
+                        continue;
+                    }
                     let inner = Arc::clone(self);
                     let rotation_admission = Arc::clone(&admission);
                     v8_range_retries = self
@@ -6202,7 +6311,15 @@ mod tests {
             return;
         };
         let payload = vec![0x42_u8; 4096];
-        engine.put_async(b"seed", &payload).await.unwrap();
+        // Write enough real data into seg0 so flushing imm0 reclaims enough
+        // source spool for all 8 concurrent writers WITHOUT manually releasing
+        // the artificial holds.
+        for i in 0..16usize {
+            engine
+                .put_async(format!("seed-{i:02}").as_bytes(), &payload)
+                .await
+                .unwrap();
+        }
         let seg0 = engine
             .pitr_manifest_state
             .lock()
@@ -6265,14 +6382,13 @@ mod tests {
             "8 concurrent source-spool waiters must coalesce into one background flush"
         );
 
+        // Release ONLY the Phase 2 pause — keep `holds` held so recovery
+        // proves real flush/reclamation freed the source spool.
         pause.release();
-        for (id, bytes) in holds {
-            active_owner.release_extent_slack(id, bytes).unwrap();
-        }
         for (i, handle) in handles.into_iter().enumerate() {
             let res = tokio::time::timeout(Duration::from_secs(10), handle)
                 .await
-                .expect("waiter must finish after flush and spool release")
+                .expect("waiter must finish purely from real flush reclamation")
                 .unwrap();
             res.unwrap_or_else(|e| panic!("writer {i} failed: {e:#}"));
             assert_eq!(
@@ -6282,6 +6398,9 @@ mod tests {
                     .as_deref(),
                 Some(payload.as_slice())
             );
+        }
+        for (id, bytes) in holds {
+            active_owner.release_extent_slack(id, bytes).unwrap();
         }
         engine.close_async().await.unwrap();
     }
@@ -6298,7 +6417,12 @@ mod tests {
             .set_pause_inside_archive_for_test(true);
 
         let payload = vec![0x33_u8; 4096];
-        engine.put_async(b"arch-seed", &payload).await.unwrap();
+        for i in 0..8usize {
+            engine
+                .put_async(format!("arch-seed-{i:02}").as_bytes(), &payload)
+                .await
+                .unwrap();
+        }
         let seg0 = engine
             .pitr_manifest_state
             .lock()
@@ -6339,21 +6463,23 @@ mod tests {
             "put_async must wait instead of failing prematurely while archive is in flight"
         );
 
+        // Unpause archive WITHOUT releasing `holds` so recovery proves real
+        // archive reclamation released the source spool.
         engine
             .pitr_archive_worker
             .set_pause_inside_archive_for_test(false);
-        for (id, bytes) in holds {
-            active_owner.release_extent_slack(id, bytes).unwrap();
-        }
         tokio::time::timeout(Duration::from_secs(10), put_task)
             .await
-            .expect("put_async must complete after archive resumes")
+            .expect("put_async must complete purely from real archive reclamation")
             .unwrap()
             .unwrap();
         assert_eq!(
             engine.get(b"wait-on-archive").unwrap().as_deref(),
             Some(payload.as_slice())
         );
+        for (id, bytes) in holds {
+            active_owner.release_extent_slack(id, bytes).unwrap();
+        }
         engine.close_async().await.unwrap();
     }
 
@@ -6389,7 +6515,7 @@ mod tests {
         let active_owner = active_memtable
             .wal_v8_reservation_owner()
             .expect("active V8 owner");
-        let holds = fill_v8_source_spool_for_test(&active_owner);
+        let _holds = fill_v8_source_spool_for_test(&active_owner);
 
         // 1. Cancellation releases credits cleanly.
         let cancelled = tokio::spawn({
@@ -6427,23 +6553,233 @@ mod tests {
         );
         *engine.inner.last_background_flush_error.lock() = None;
 
-        // 3. Engine close wakes parked waiter promptly without hanging.
+        // 3. Unrecoverable PITR publication-unknown error wakes parked waiter immediately even
+        //    while the archive worker is NOT idle.
+        assert!(!engine.pitr_archive_worker.is_idle());
+        let unrec_waiter = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let value = payload.clone();
+            async move { engine.put_async(b"unrec-wake", &value).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        engine
+            .pitr_publication_unknown
+            .store(true, std::sync::atomic::Ordering::Release);
+        active_owner
+            .image_owner()
+            .notify_source_spool_work_finished();
+        let unrec_err = tokio::time::timeout(Duration::from_secs(5), unrec_waiter)
+            .await
+            .expect("unrecoverable error must wake parked waiter even while archive is busy")
+            .unwrap()
+            .expect_err("waiter must fail on unrecoverable PITR state");
+        assert!(
+            format!("{unrec_err:#}").contains("reopen required"),
+            "unexpected error: {unrec_err:#}"
+        );
+        engine
+            .pitr_publication_unknown
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        // 4. Engine close wakes parked waiter promptly WITHOUT releasing holds.
         let close_waiter = tokio::spawn({
             let engine = Arc::clone(&engine);
             let value = payload.clone();
             async move { engine.put_async(b"close-wake", &value).await }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        for (id, bytes) in holds {
-            let _ = active_owner.release_extent_slack(id, bytes);
-        }
         let close_res = tokio::time::timeout(Duration::from_secs(10), engine.close_async())
             .await
-            .expect("close_async must not hang while a waiter is parked");
-        let _ = tokio::time::timeout(Duration::from_secs(5), close_waiter)
+            .expect("close_async must not hang while a waiter is parked with holds still active");
+        let close_waiter_res = tokio::time::timeout(Duration::from_secs(5), close_waiter)
             .await
-            .expect("close_async must wake parked waiter");
+            .expect("close_async must wake parked waiter")
+            .unwrap();
+        assert!(
+            close_waiter_res.is_err(),
+            "parked waiter must fail promptly on engine close without releasing holds"
+        );
         close_res.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v8_rfs5_rotation_fail_safe_resume_reopens_pre_seal_and_keeps_closed_post_seal() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(engine) = open_v8_pitr_spool_engine_for_rfs5(dir.path(), 8) else {
+            return;
+        };
+        let payload = vec![0x66_u8; 4096];
+        engine.put_async(b"rot-seed", &payload).await.unwrap();
+        let active_memtable = engine.inner.state.load().memtable.clone();
+        let active_owner = active_memtable
+            .wal_v8_reservation_owner()
+            .expect("active V8 owner");
+        let seg0 = engine
+            .pitr_manifest_state
+            .lock()
+            .active_segment_id
+            .expect("active seg0");
+        let sequencer = engine.inner.mvcc.as_ref().expect("mvcc").as_ref();
+
+        // Pre-seal state must allow resuming commit admission.
+        assert!(engine.can_resume_v8_commit_admission_after_rotation_error(
+            seg0,
+            &active_memtable,
+            sequencer
+        ));
+
+        // Simulated post-`SegmentSealed` state (manifest active_segment_id
+        // advanced to successor while installed memtable is still seg0) must
+        // keep commit admission CLOSED.
+        let saved_active = {
+            let mut st = engine.pitr_manifest_state.lock();
+            let prev = st.active_segment_id;
+            st.active_segment_id = Some(seg0 + 1);
+            prev
+        };
+        assert!(
+            !engine.can_resume_v8_commit_admission_after_rotation_error(
+                seg0,
+                &active_memtable,
+                sequencer
+            ),
+            "must keep commit admission closed once manifest active_segment_id advanced"
+        );
+        engine.pitr_manifest_state.lock().active_segment_id = saved_active;
+
+        // Real pre-`SealStarted` rotation failure under full source spool must
+        // return Err AND leave commit admission open.
+        let holds = fill_v8_source_spool_for_test(&active_owner);
+        let rot_err = engine
+            .rotate_v8_active_segment_async(Some(&active_memtable), None, true)
+            .expect_err("rotation must fail under exhausted source spool");
+        assert!(
+            format!("{rot_err:#}").contains("source spool")
+                || format!("{rot_err:#}").contains("SourceSpoolLimit"),
+            "unexpected rotation error: {rot_err:#}"
+        );
+        assert!(
+            sequencer.commit_admission_is_open(),
+            "pre-seal rotation failure must reopen commit admission"
+        );
+
+        for (id, bytes) in holds {
+            active_owner.release_extent_slack(id, bytes).unwrap();
+        }
+        engine.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_rfs5_max_blocking_one_batch_range_and_txn_do_not_deadlock() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let Some(engine) = open_v8_pitr_spool_engine_for_rfs5(dir.path(), 8) else {
+                return;
+            };
+            let payload = vec![0x55_u8; 4096];
+            for i in 0..16usize {
+                engine
+                    .put_async(format!("mb-seed-{i:02}").as_bytes(), &payload)
+                    .await
+                    .unwrap();
+            }
+            let seg0 = engine
+                .pitr_manifest_state
+                .lock()
+                .active_segment_id
+                .expect("active seg0");
+            engine.run_pitr_maintenance_background(seg0, true).unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                until(|| engine.inner.state.load().imm_memtables.len() == 1),
+            )
+            .await
+            .expect("rotation must leave one immutable memtable");
+            engine.wait_for_pitr_benchmark_maintenance().unwrap();
+
+            let imm_id = engine.inner.state.load().imm_memtables[0].id();
+            let pause = crate::lsm_storage::FlushPhase2Pause::new(Some(imm_id));
+            *engine.inner.flush_phase2_pause.lock() = Some(Arc::clone(&pause));
+
+            let active_owner = engine
+                .inner
+                .state
+                .load()
+                .memtable
+                .wal_v8_reservation_owner()
+                .expect("active V8 owner");
+            let holds = fill_v8_source_spool_for_test(&active_owner);
+
+            let batch_handle = tokio::spawn({
+                let engine = Arc::clone(&engine);
+                let value = payload.clone();
+                async move {
+                    engine
+                        .write_batch_async(&[WriteBatchRecord::Put(
+                            b"mb-batch".as_slice(),
+                            value.as_slice(),
+                        )])
+                        .await
+                }
+            });
+            let range_handle = tokio::spawn({
+                let engine = Arc::clone(&engine);
+                async move { engine.delete_range_async(b"mb-del-a", b"mb-del-z").await }
+            });
+            let txn = engine.new_txn_async().unwrap();
+            txn.put(b"mb-txn", &payload).unwrap();
+            let txn_commit = txn.commit_async();
+            drop(txn);
+            let txn_handle = tokio::spawn(txn_commit);
+
+            let paused_id = std::thread::spawn({
+                let pause = Arc::clone(&pause);
+                move || pause.wait_until_paused(Duration::from_secs(5))
+            })
+            .join()
+            .unwrap();
+            assert_eq!(paused_id, Some(imm_id));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Release only Phase 2; real flush reclamation must unblock all three.
+            pause.release();
+            tokio::time::timeout(Duration::from_secs(10), batch_handle)
+                .await
+                .expect("write_batch_async must not deadlock with max_blocking=1")
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), range_handle)
+                .await
+                .expect("delete_range_async must not deadlock with max_blocking=1")
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), txn_handle)
+                .await
+                .expect("txn commit_async must not deadlock with max_blocking=1")
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(
+                engine.get(b"mb-batch").unwrap().as_deref(),
+                Some(payload.as_slice())
+            );
+            assert_eq!(
+                engine.get(b"mb-txn").unwrap().as_deref(),
+                Some(payload.as_slice())
+            );
+            for (id, bytes) in holds {
+                active_owner.release_extent_slack(id, bytes).unwrap();
+            }
+            engine.close_async().await.unwrap();
+        });
     }
 
     #[cfg(all(target_os = "linux", feature = "chaos-testing"))]

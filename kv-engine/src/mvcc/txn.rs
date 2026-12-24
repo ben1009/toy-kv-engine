@@ -1050,24 +1050,14 @@ pub(crate) async fn wait_for_v7_source_spool_capacity(
 ) -> Result<()> {
     let active_memtable = inner.state.load().memtable.clone();
     if active_memtable.uses_v8_wal() {
-        return blocking
-            .run_result_with_reserved_capacity(move || {
-                let mut retries = 0;
-
-                if allow_lifecycle_closing {
-                    inner.retry_after_capacity_error_admitted(
-                        source_spool_error,
-                        &active_memtable,
-                        &mut retries,
-                    )
-                } else {
-                    inner.retry_after_capacity_error(
-                        source_spool_error,
-                        &active_memtable,
-                        &mut retries,
-                    )
-                }
-            })
+        return inner
+            .wait_for_v8_source_spool_capacity_async(
+                source_spool_error,
+                &active_memtable,
+                generation,
+                allow_lifecycle_closing,
+                None,
+            )
             .await;
     }
     let owner = active_memtable

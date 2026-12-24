@@ -2269,13 +2269,13 @@ impl LsmStorageInner {
         })
     }
 
-    pub(crate) fn trigger_flush(&self) -> Result<()> {
+    pub(crate) fn trigger_flush_checked(&self) -> Result<bool> {
         let state = self.state.load_full();
         if state.imm_memtables.len() + 1 > self.options.num_memtable_limit {
-            self.force_flush_next_imm_memtable()?;
+            return self.force_flush_next_imm_memtable_checked();
         }
 
-        Ok(())
+        Ok(false)
     }
 }
 
