@@ -521,8 +521,6 @@ impl PitrArchiver {
             .unwrap_or(usize::MAX)
             .min(4 * 1024 * 1024);
         let seal_chunk_bytes = usize::try_from(burst_bytes.max(1)).unwrap_or(usize::MAX);
-        let completed_wal_chunks = std::cell::Cell::new(0_u64);
-        let mut completed_seal_chunks = 0_u64;
         let chunk_now = std::cell::Cell::new(now.max(Instant::now()));
         if *self.priority.lock() == crate::pitr::api::ArchiveIoPriority::Background {
             std::thread::yield_now();
@@ -532,6 +530,11 @@ impl PitrArchiver {
         let _stage_guard = stall_profile.map(|profile| {
             profile.start_phase(crate::rotation_flush_stall::StallPhaseId::ArchiveStageAndSync)
         });
+        // `read_source_object(seal_path, ...)` already enforces the initial
+        // chunk-0 `RateLimited` check before any I/O. Once the seal has been
+        // read, wait locally on limiter refills instead of returning
+        // `ArchiveThrottleWait` (which would restart and re-read the seal,
+        // livelocking when `seal.len() >= burst_bytes`).
         let publish_result = self.stager.publish_streaming_wal_and_seal(
             &prepared,
             wal_path,
@@ -555,9 +558,6 @@ impl PitrArchiver {
                     loop {
                         match self.limiter.try_grant(charge, chunk_now.get())? {
                             Duration::ZERO => break,
-                            wait if completed_wal_chunks.get() == 0 => {
-                                return Err(anyhow::Error::new(ArchiveThrottleWait(wait)));
-                            }
                             wait => {
                                 wait_for_archive_tokens(wait, cancellation)?;
                                 chunk_now.set(Instant::now());
@@ -565,7 +565,6 @@ impl PitrArchiver {
                         }
                     }
                 }
-                completed_wal_chunks.set(completed_wal_chunks.get().saturating_add(1));
 
                 Ok(())
             },
@@ -576,16 +575,12 @@ impl PitrArchiver {
                 loop {
                     match self.limiter.try_grant(charge, chunk_now.get())? {
                         Duration::ZERO => break,
-                        wait if completed_wal_chunks.get() == 0 => {
-                            return Err(anyhow::Error::new(ArchiveThrottleWait(wait)));
-                        }
                         wait => {
                             wait_for_archive_tokens(wait, cancellation)?;
                             chunk_now.set(Instant::now());
                         }
                     }
                 }
-                completed_wal_chunks.set(completed_wal_chunks.get().saturating_add(1));
 
                 Ok(())
             },
@@ -596,16 +591,12 @@ impl PitrArchiver {
                 loop {
                     match self.limiter.try_grant(charge, chunk_now.get())? {
                         Duration::ZERO => break,
-                        wait if completed_seal_chunks == 0 => {
-                            return Err(anyhow::Error::new(ArchiveThrottleWait(wait)));
-                        }
                         wait => {
                             wait_for_archive_tokens(wait, cancellation)?;
                             chunk_now.set(Instant::now());
                         }
                     }
                 }
-                completed_seal_chunks = completed_seal_chunks.saturating_add(1);
 
                 Ok(())
             },
@@ -1763,31 +1754,34 @@ mod tests {
                 .is_err()
         );
 
-        // `burst_bytes == 1` must succeed by splitting read and write grants
-        // instead of charging `2 > burst_bytes`.
+        // `burst_bytes == 1` with a finite rate limit must exercise the copy
+        // path (`grants_needed == 2`) without livelocking on `RateLimited`.
+        let tiny_repo = root.path().join("tiny-repo");
+        std::fs::create_dir_all(&tiny_repo).unwrap();
         let mut tiny_burst_archiver = PitrArchiver::new(
-            &repo,
+            &tiny_repo,
             ArchiveLimiterOptions {
-                bytes_per_second: None,
+                bytes_per_second: NonZeroU64::new(1_000_000_000),
                 burst_bytes: NonZeroU64::new(1).unwrap(),
             },
             Instant::now(),
         )
         .unwrap();
+        let tiny_outcome = tiny_burst_archiver
+            .archive_segment_from_paths_with_options(
+                meta,
+                &wal_path,
+                &seal_path,
+                Instant::now(),
+                None,
+                Some(verified),
+                #[cfg(feature = "bench")]
+                None,
+            )
+            .unwrap();
         assert!(matches!(
-            tiny_burst_archiver
-                .archive_segment_from_paths_with_options(
-                    meta,
-                    &wal_path,
-                    &seal_path,
-                    Instant::now(),
-                    None,
-                    Some(verified),
-                    #[cfg(feature = "bench")]
-                    None,
-                )
-                .unwrap(),
-            ArchiveTransactionOutcome::AlreadyCommitted { sequence: 1 }
+            tiny_outcome,
+            ArchiveTransactionOutcome::Committed { sequence: 1 }
         ));
     }
 }
