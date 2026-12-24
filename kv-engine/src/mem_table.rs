@@ -7067,13 +7067,18 @@ impl MemTable {
     /// shutting down the engine. WAL data remains available for recovery;
     /// legacy WAL paths keep their existing close behavior.
     pub(crate) fn close_parallel_wal(&self) -> Result<()> {
-        if let Some(wal) = &self.wal
+        let wal_result = if let Some(wal) = &self.wal
             && wal.is_parallel()
         {
-            wal.close()?;
+            wal.close()
+        } else {
+            Ok(())
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self.take_v8_incremental_seal_state();
         }
-
-        Ok(())
+        wal_result
     }
 
     #[cfg(test)]

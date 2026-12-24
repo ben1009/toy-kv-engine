@@ -28229,22 +28229,41 @@ mod tests {
             before + 1,
             "live v8 rotation must reuse the verified installed seal"
         );
-        assert!(
-            engine
-                .inner
-                .v8_seal_incremental_hit_count
-                .load(std::sync::atomic::Ordering::Relaxed)
-                >= 1,
-            "live v8 rotation must hit the incremental seal worker when enabled"
-        );
-        assert_eq!(
-            engine
-                .inner
-                .v8_seal_incremental_fallback_count
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "live v8 rotation should not fall back on a healthy segment"
-        );
+        if crate::pitr::seal::v8_incremental_seal_enabled_from_env() {
+            assert!(
+                engine
+                    .inner
+                    .v8_seal_incremental_hit_count
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    >= 1,
+                "live v8 rotation must hit the incremental seal worker when enabled"
+            );
+            assert_eq!(
+                engine
+                    .inner
+                    .v8_seal_incremental_fallback_count
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "live v8 rotation should not fall back on a healthy segment"
+            );
+        } else {
+            assert_eq!(
+                engine
+                    .inner
+                    .v8_seal_incremental_hit_count
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "live v8 rotation must not hit incremental seal when disabled"
+            );
+            assert!(
+                engine
+                    .inner
+                    .v8_seal_incremental_fallback_count
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    >= 1,
+                "live v8 rotation must fall back to full builder when incremental seal is disabled"
+            );
+        }
 
         engine.put(b"k3", b"v3")?;
         engine.sync()?;
