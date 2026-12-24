@@ -50211,16 +50211,30 @@ mod tests {
                 std::fs::create_dir_all(dst)?;
                 for entry in std::fs::read_dir(src)? {
                     let entry = entry?;
+                    let file_type = match entry.file_type() {
+                        Ok(file_type) => file_type,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    };
                     let target = dst.join(entry.file_name());
-                    if entry.file_type()?.is_dir() {
+                    if file_type.is_dir() {
                         copy_dir_all(&entry.path(), &target)?;
-                    } else {
-                        std::fs::copy(entry.path(), target)?;
+                    } else if let Err(err) = std::fs::copy(entry.path(), target)
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(err.into());
                     }
                 }
                 Ok(())
             }
+            // Quiesce background flush and PITR archive/reclaim before
+            // snapshotting the live directory so transient files aren't
+            // unlinked mid-copy. The active WAL stays open for crash recovery.
+            drop(engine.inner.flush_lock.lock());
+            engine.wait_for_pitr_benchmark_maintenance()?;
+            let flush_guard = engine.inner.flush_lock.lock();
             copy_dir_all(&db, &crash_db)?;
+            drop(flush_guard);
             rt.block_on(engine.close_async())?;
             drop(engine);
             Ok(())
@@ -50418,16 +50432,30 @@ mod tests {
                 std::fs::create_dir_all(dst)?;
                 for entry in std::fs::read_dir(src)? {
                     let entry = entry?;
+                    let file_type = match entry.file_type() {
+                        Ok(file_type) => file_type,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    };
                     let target = dst.join(entry.file_name());
-                    if entry.file_type()?.is_dir() {
+                    if file_type.is_dir() {
                         copy_dir_all(&entry.path(), &target)?;
-                    } else {
-                        std::fs::copy(entry.path(), target)?;
+                    } else if let Err(err) = std::fs::copy(entry.path(), target)
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(err.into());
                     }
                 }
                 Ok(())
             }
+            // Quiesce background flush and PITR archive/reclaim before
+            // snapshotting the live directory so transient files aren't
+            // unlinked mid-copy. The active WAL stays open for crash recovery.
+            drop(engine.inner.flush_lock.lock());
+            engine.wait_for_pitr_benchmark_maintenance()?;
+            let flush_guard = engine.inner.flush_lock.lock();
             copy_dir_all(&db, &crash_db)?;
+            drop(flush_guard);
             rt.block_on(engine.close_async())?;
             drop(engine);
             Ok(())
