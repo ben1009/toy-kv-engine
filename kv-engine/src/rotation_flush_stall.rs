@@ -107,9 +107,15 @@ pub enum StallPhaseId {
     FlushManifestAndPublish = 18,
     FlushTotal = 19,
     FlushWaitFlushLock = 20,
+    FlushHashSst = 21,
+    FlushDropMemtable = 22,
+    FlushPitrReclaim = 23,
+    ArchiveReadSource = 24,
+    ArchiveVerifyObjects = 25,
+    ArchiveStageAndSync = 26,
 }
 
-const NUM_STALL_PHASES: usize = 21;
+const NUM_STALL_PHASES: usize = 27;
 
 #[derive(Debug, Default)]
 struct StallProfileState {
@@ -146,6 +152,12 @@ pub struct RotationFlushStallSnapshot {
     pub flush_build_sst: StallPhaseSnapshot,
     pub flush_manifest_and_publish: StallPhaseSnapshot,
     pub flush_total: StallPhaseSnapshot,
+    pub flush_hash_sst: StallPhaseSnapshot,
+    pub flush_drop_memtable: StallPhaseSnapshot,
+    pub flush_pitr_reclaim: StallPhaseSnapshot,
+    pub archive_read_source: StallPhaseSnapshot,
+    pub archive_verify_objects: StallPhaseSnapshot,
+    pub archive_stage_and_sync: StallPhaseSnapshot,
     pub admission_stopped_in_progress_ns: u64,
     pub rotation_events: Vec<RotationEventSnapshot>,
 }
@@ -368,6 +380,12 @@ impl RotationFlushStallProfile {
             flush_build_sst: stats[StallPhaseId::FlushBuildSst as usize],
             flush_manifest_and_publish: stats[StallPhaseId::FlushManifestAndPublish as usize],
             flush_total: stats[StallPhaseId::FlushTotal as usize],
+            flush_hash_sst: stats[StallPhaseId::FlushHashSst as usize],
+            flush_drop_memtable: stats[StallPhaseId::FlushDropMemtable as usize],
+            flush_pitr_reclaim: stats[StallPhaseId::FlushPitrReclaim as usize],
+            archive_read_source: stats[StallPhaseId::ArchiveReadSource as usize],
+            archive_verify_objects: stats[StallPhaseId::ArchiveVerifyObjects as usize],
+            archive_stage_and_sync: stats[StallPhaseId::ArchiveStageAndSync as usize],
             admission_stopped_in_progress_ns,
             rotation_events: state.rotation_events.clone(),
         }

@@ -4797,7 +4797,9 @@ impl ImmutableRangeTombstoneSet {
 }
 
 /// A basic mem-table based on crossbeam-skiplist.
-///
+pub(crate) type MemTableAsyncDropTx =
+    std::sync::Weak<crossbeam_channel::Sender<Arc<SkipMap<Bytes, Bytes>>>>;
+
 /// A basic memtable implementation. It will be incrementally extended in other modules.
 pub struct MemTable {
     map: Arc<SkipMap<Bytes, Bytes>>,
@@ -4843,6 +4845,22 @@ pub struct MemTable {
     /// replaced after construction (e.g., to share the engine-level profile).
     write_profile: arc_swap::ArcSwap<WriteProfile>,
     recovered_recorded_at: Option<crate::pitr::RecordedAt>,
+    async_drop_tx: OnceLock<MemTableAsyncDropTx>,
+}
+
+impl Drop for MemTable {
+    fn drop(&mut self) {
+        if let Some(tx) = self.async_drop_tx.get().and_then(std::sync::Weak::upgrade) {
+            let map = std::mem::replace(&mut self.map, Arc::new(SkipMap::new()));
+            if let Err(
+                crossbeam_channel::TrySendError::Full(map)
+                | crossbeam_channel::TrySendError::Disconnected(map),
+            ) = tx.try_send(map)
+            {
+                drop(map);
+            }
+        }
+    }
 }
 
 /// Create a bound of `Bytes` from a bound of `&[u8]`.
@@ -4855,6 +4873,14 @@ pub(crate) fn map_bound(bound: Bound<&[u8]>) -> Bound<Bytes> {
 }
 
 impl MemTable {
+    /// Register the background drop channel used by [`Drop`] so whichever
+    /// thread releases the final `Arc<MemTable>` (flush worker or a foreground
+    /// reader holding an old `Arc<LsmStorageState>`) offloads the `SkipMap`
+    /// node deallocation off the critical path.
+    pub(crate) fn arm_async_map_drop(&self, tx: MemTableAsyncDropTx) {
+        let _ = self.async_drop_tx.set(tx);
+    }
+
     /// Create a new mem-table. `id` is the sst_id when flushing this memtable to SST.
     /// When `vlog_enabled` is true, values are stored with a [`KvKind`] prefix byte.
     pub fn create(id: usize, vlog_enabled: bool) -> Self {
@@ -4881,6 +4907,7 @@ impl MemTable {
             immutable_range_tombstones: OnceLock::new(),
             write_profile: arc_swap::ArcSwap::new(Arc::new(WriteProfile::default())),
             recovered_recorded_at: None,
+            async_drop_tx: OnceLock::new(),
         }
     }
 

@@ -18,6 +18,8 @@ use crate::{
     },
 };
 
+type BuiltSstWithOptionalChecksum = (SsTable, Vec<Arc<Block>>, Option<[u8; 32]>);
+
 /// Builds an SSTable from key-value pairs.
 pub struct SsTableBuilder {
     builder: BlockBuilder,
@@ -498,11 +500,83 @@ impl SsTableBuilder {
     /// The returned blocks can be inserted into the block cache via
     /// [`BlockCache::backfill`] to warm the cache after flush or compaction.
     pub fn build_with_backfill(
-        mut self,
+        self,
         id: usize,
         block_cache: Option<Arc<BlockCache>>,
         path: impl AsRef<Path>,
     ) -> Result<(SsTable, Vec<Arc<Block>>)> {
+        let (sst, blocks, _) = self.build_with_backfill_inner(
+            id,
+            block_cache,
+            path,
+            false,
+            #[cfg(feature = "bench")]
+            None,
+        )?;
+
+        Ok((sst, blocks))
+    }
+
+    /// Builds the SSTable, computes its SHA-256 checksum in memory while the
+    /// encoded buffer is still hot (avoiding a post-write 512 MiB re-read),
+    /// writes it to `path`, and returns `(sst, backfill_blocks, sha256)`.
+    pub fn build_with_backfill_and_checksum(
+        self,
+        id: usize,
+        block_cache: Option<Arc<BlockCache>>,
+        path: impl AsRef<Path>,
+    ) -> Result<(SsTable, Vec<Arc<Block>>, [u8; 32])> {
+        let (sst, blocks, checksum) = self.build_with_backfill_inner(
+            id,
+            block_cache,
+            path,
+            true,
+            #[cfg(feature = "bench")]
+            None,
+        )?;
+
+        Ok((
+            sst,
+            blocks,
+            checksum.expect("checksum requested in build_with_backfill_and_checksum"),
+        ))
+    }
+
+    pub(crate) fn build_with_backfill_and_checksum_profiled(
+        self,
+        id: usize,
+        block_cache: Option<Arc<BlockCache>>,
+        path: impl AsRef<Path>,
+        #[cfg(feature = "bench")] stall_profile: Option<
+            &crate::rotation_flush_stall::RotationFlushStallProfile,
+        >,
+    ) -> Result<(SsTable, Vec<Arc<Block>>, [u8; 32])> {
+        let (sst, blocks, checksum) = self.build_with_backfill_inner(
+            id,
+            block_cache,
+            path,
+            true,
+            #[cfg(feature = "bench")]
+            stall_profile,
+        )?;
+
+        Ok((
+            sst,
+            blocks,
+            checksum.expect("checksum requested in build_with_backfill_and_checksum_profiled"),
+        ))
+    }
+
+    fn build_with_backfill_inner(
+        mut self,
+        id: usize,
+        block_cache: Option<Arc<BlockCache>>,
+        path: impl AsRef<Path>,
+        compute_checksum: bool,
+        #[cfg(feature = "bench")] stall_profile: Option<
+            &crate::rotation_flush_stall::RotationFlushStallProfile,
+        >,
+    ) -> Result<BuiltSstWithOptionalChecksum> {
         anyhow::ensure!(
             self.has_data || !self.range_tombstones.is_empty(),
             "cannot build an SST with no point data or range tombstones"
@@ -611,6 +685,16 @@ impl SsTableBuilder {
             buf.put_u8(super::SST_FOOTER_VERSION_V5);
         }
 
+        let checksum = if compute_checksum {
+            use sha2::Digest;
+            #[cfg(feature = "bench")]
+            let _hash_guard = stall_profile.map(|profile| {
+                profile.start_phase(crate::rotation_flush_stall::StallPhaseId::FlushHashSst)
+            });
+            Some(sha2::Sha256::digest(&buf).into())
+        } else {
+            None
+        };
         let file = FileObject::create(path.as_ref(), buf)?;
 
         if self.collect_blocks && self.has_data {
@@ -666,11 +750,41 @@ impl SsTableBuilder {
             mvcc_gc_stats_cache: std::sync::OnceLock::new(),
         };
 
-        Ok((sst, self.collected_blocks))
+        Ok((sst, self.collected_blocks, checksum))
     }
 
     #[cfg(test)]
     pub(crate) fn build_for_test(self, path: impl AsRef<Path>) -> Result<SsTable> {
         self.build(0, None, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key::KeySlice;
+
+    #[test]
+    fn build_with_backfill_and_checksum_matches_file_sha256() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("00001.sst");
+        let mut builder = SsTableBuilder::new(4096);
+        for i in 0..32_u32 {
+            let key = format!("k-{i:04}");
+            let val = format!("v-{i:04}-payload");
+            builder.add(
+                KeySlice::for_testing_from_slice_no_ts(key.as_bytes()),
+                val.as_bytes(),
+            )?;
+        }
+        let (sst, _, checksum) = builder.build_with_backfill_and_checksum(1, None, &path)?;
+        let on_disk = crate::checkpoint::hash_immutable_file(
+            crate::manifest::ImmutableFileKind::Sst,
+            1,
+            &path,
+        )?;
+        assert_eq!(sst.file.size(), on_disk.file_size);
+        assert_eq!(checksum, on_disk.file_checksum);
+        Ok(())
     }
 }

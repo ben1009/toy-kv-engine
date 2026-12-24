@@ -2063,6 +2063,9 @@ pub(crate) struct LsmStorageInner {
     /// state publish). Lock ordering invariant: `flush_lock` (outer) ->
     /// `state_lock` (inner).
     pub(crate) flush_lock: Mutex<()>,
+    /// Lazily spawned background thread that deallocates flushed memtable
+    /// `SkipMap` nodes off `state_lock` and `flush_lock`.
+    memtable_drop_worker: MemTableDropWorker,
     /// Synchronous writers hold read guards; native async writers own leases.
     /// Exclusive operations stop both admissions and drain every writer before
     /// swapping, flushing or conditionally rewriting the active memtable.
@@ -2720,6 +2723,62 @@ fn v8_async_archive_max_queue_from_env() -> usize {
         .map_or(DEFAULT_V8_ASYNC_ARCHIVE_MAX_QUEUE, |n| n.max(1))
 }
 
+type MemTableSkipMap = Arc<crossbeam_skiplist::SkipMap<Bytes, Bytes>>;
+type MemTableDropHandle = (
+    Arc<crossbeam_channel::Sender<MemTableSkipMap>>,
+    std::thread::JoinHandle<()>,
+);
+
+#[derive(Default)]
+struct MemTableDropWorkerState {
+    stopped: bool,
+    worker: Option<MemTableDropHandle>,
+}
+
+/// Background worker that deallocates flushed memtable `SkipMap` nodes off
+/// `state_lock` and `flush_lock` so large (e.g. 512 MiB / 256 B) memtables do
+/// not stall the single flush worker between flushes.
+#[derive(Default)]
+struct MemTableDropWorker {
+    state: Mutex<MemTableDropWorkerState>,
+}
+
+impl MemTableDropWorker {
+    fn sender(&self) -> Option<std::sync::Weak<crossbeam_channel::Sender<MemTableSkipMap>>> {
+        const QUEUE_CAPACITY: usize = 16;
+        let mut guard = self.state.lock();
+        if guard.stopped {
+            return None;
+        }
+        if guard.worker.is_none() {
+            let (tx, rx) = crossbeam_channel::bounded::<MemTableSkipMap>(QUEUE_CAPACITY);
+            let tx = Arc::new(tx);
+            let handle = std::thread::Builder::new()
+                .name("memtable-drop".to_string())
+                .spawn(move || {
+                    while let Ok(map) = rx.recv() {
+                        drop(map);
+                    }
+                })
+                .ok()?;
+            guard.worker = Some((tx, handle));
+        }
+        guard.worker.as_ref().map(|(tx, _)| Arc::downgrade(tx))
+    }
+
+    fn shutdown(&self) {
+        let worker = {
+            let mut guard = self.state.lock();
+            guard.stopped = true;
+            guard.worker.take()
+        };
+        if let Some((tx, handle)) = worker {
+            drop(tx);
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 struct PendingV8ArchiveItem {
     segment_id: u64,
@@ -2729,6 +2788,7 @@ struct PendingV8ArchiveItem {
     source_reservation_owner: Arc<crate::wal::v7::admission::WalV7ReservationOwner>,
     wal_path: PathBuf,
     seal_path: PathBuf,
+    verified_live_v8: Option<crate::pitr::archiver::VerifiedLiveV8ArchiveDigests>,
 }
 
 #[cfg(target_os = "linux")]
@@ -3124,6 +3184,7 @@ fn run_v8_background_archive_worker(
                             &item.wal_path,
                             &item.seal_path,
                             None,
+                            item.verified_live_v8,
                         );
                         #[cfg(feature = "bench")]
                         {
@@ -3965,6 +4026,9 @@ impl KvEngine {
                 "versioned WAL close barrier failed before storage shutdown: {barrier_error:#}; storage close also failed"
             ))),
         };
+        // Drain asynchronously queued flushed memtable deallocations before
+        // returning from close so shutdown leaves no background drop thread.
+        inner.memtable_drop_worker.shutdown();
         // A close waiter may reopen immediately after observing completion.
         // Transfer ownership before publishing CLOSED and waking those callers.
         inner.wal_v7_open_lock.lock().take();
@@ -9060,6 +9124,7 @@ impl KvEngine {
             wal_path,
             seal_path,
             cancellation,
+            None,
         )?;
         #[cfg(feature = "bench")]
         {
@@ -9485,6 +9550,7 @@ impl KvEngine {
                 &wal_path,
                 &seal_path,
                 cancellation,
+                None,
             )?;
             match archive {
                 crate::pitr::archiver::ArchiveTransactionOutcome::Committed { .. }
@@ -10018,6 +10084,10 @@ impl KvEngine {
                 segment_id: prepared.active_segment_id,
                 successor_segment_id: prepared.successor_segment_id,
                 logical_length: prepared.logical_length,
+                verified_live_v8: Some(crate::pitr::archiver::VerifiedLiveV8ArchiveDigests {
+                    wal_digest: prepared.metadata.wal_digest,
+                    seal_digest: prepared.metadata.seal_digest,
+                }),
                 metadata: prepared.metadata,
                 source_reservation_owner: Arc::clone(&prepared.source_reservation_owner),
                 wal_path: prepared.wal_path,
@@ -10814,6 +10884,7 @@ impl KvEngine {
         wal_path: impl AsRef<std::path::Path>,
         seal_path: impl AsRef<std::path::Path>,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
+        verified_live_v8: Option<crate::pitr::archiver::VerifiedLiveV8ArchiveDigests>,
     ) -> Result<crate::pitr::archiver::ArchiveTransactionOutcome> {
         // Same contract as the non-cancellable sibling: the archiver leaves its
         // slot for the duration of the call and the guard returns it, so an
@@ -10827,23 +10898,18 @@ impl KvEngine {
         #[cfg(not(test))]
         let _ = segment_id;
 
-        match cancellation {
-            Some(cancellation) => archiver
-                .archiver_mut()
-                .archive_segment_from_paths_cancellable(
-                    metadata,
-                    wal_path,
-                    seal_path,
-                    std::time::Instant::now(),
-                    Some(cancellation),
-                ),
-            None => archiver.archiver_mut().archive_segment_from_paths(
+        archiver
+            .archiver_mut()
+            .archive_segment_from_paths_with_options(
                 metadata,
                 wal_path,
                 seal_path,
                 std::time::Instant::now(),
-            ),
-        }
+                cancellation,
+                verified_live_v8,
+                #[cfg(feature = "bench")]
+                Some(&self.inner.rotation_flush_stall),
+            )
     }
 
     #[cfg(target_os = "linux")]
@@ -17511,6 +17577,7 @@ impl LsmStorageInner {
             state: ArcSwap::from_pointee(plan.state),
             state_lock: Mutex::new(()),
             flush_lock: Mutex::new(()),
+            memtable_drop_worker: MemTableDropWorker::default(),
             active_memtable_lock: ActiveMemtableGate::default(),
             #[cfg(test)]
             native_write_pause: Mutex::new(None),
@@ -25282,6 +25349,17 @@ impl LsmStorageInner {
         Ok(())
     }
 
+    fn drop_flushed_memtable(&self, memtable: Arc<MemTable>) {
+        if let Some(tx) = self.memtable_drop_worker.sender() {
+            memtable.arm_async_map_drop(tx);
+        }
+        #[cfg(feature = "bench")]
+        let _drop_guard = self
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushDropMemtable);
+        drop(memtable);
+    }
+
     pub(crate) fn force_flush_next_imm_memtable_checked(&self) -> Result<bool> {
         struct InFlightVlogPinGuard<'a> {
             vlog: Option<&'a ValueLog>,
@@ -25416,7 +25494,7 @@ impl LsmStorageInner {
             vlog_ids: Vec::new(),
             keep_pinned: false,
         };
-        let (sst, vlog_ids) = if let Some(ref vlog) = self.vlog {
+        let (sst, vlog_ids, sst_checksum) = if let Some(ref vlog) = self.vlog {
             let vlog_file_id = vlog.next_file_id();
             let vs_opts = self
                 .options
@@ -25437,10 +25515,12 @@ impl LsmStorageInner {
             let vlog_ids = builder.vlog_file_ids().to_vec();
             // Extract vLog index entries before build_with_backfill() consumes the builder
             let vlog_index_entries = builder.take_vlog_entries();
-            let (sst, blocks) = builder.build_with_backfill(
+            let (sst, blocks, sst_checksum) = builder.build_with_backfill_and_checksum_profiled(
                 sst_id,
                 Some(self.block_cache.clone()),
                 self.path_of_sst(sst_id),
+                #[cfg(feature = "bench")]
+                Some(&self.rotation_flush_stall),
             )?;
             self.block_cache.backfill(sst_id, blocks);
 
@@ -25473,23 +25553,38 @@ impl LsmStorageInner {
             if let std::result::Result::Ok(dir) = std::fs::File::open(&vlog.path) {
                 let _ = dir.sync_all();
             }
-            (sst, vlog_ids)
+            (sst, vlog_ids, sst_checksum)
         } else {
             let mut builder = SsTableBuilder::new(self.options.block_size);
             builder.set_collect_blocks(self.options.enable_cache_backfill);
             builder.set_prefix_bloom_options(Some(self.options.prefix_bloom.clone()));
             memtable_to_flush.flush(&mut builder)?;
-            let (sst, blocks) = builder.build_with_backfill(
+            let (sst, blocks, sst_checksum) = builder.build_with_backfill_and_checksum_profiled(
                 sst_id,
                 Some(self.block_cache.clone()),
                 self.path_of_sst(sst_id),
+                #[cfg(feature = "bench")]
+                Some(&self.rotation_flush_stall),
             )?;
             self.block_cache.backfill(sst_id, blocks);
-            (sst, vec![])
+            (sst, vec![], sst_checksum)
         };
 
         self.sync_dir()?;
-        let flushed_metadata = self.hash_immutable_file_metadata(&[sst_id], &vlog_ids)?;
+        let mut flushed_metadata = Vec::with_capacity(1 + vlog_ids.len());
+        flushed_metadata.push(crate::manifest::ImmutableFileMetadata {
+            kind: crate::manifest::ImmutableFileKind::Sst,
+            file_id: sst_id as u64,
+            file_size: sst.file.size(),
+            file_checksum: sst_checksum,
+        });
+        if !vlog_ids.is_empty() {
+            #[cfg(feature = "bench")]
+            let _flush_hash_guard = self
+                .rotation_flush_stall
+                .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushHashSst);
+            flushed_metadata.extend(self.hash_immutable_file_metadata(&[], &vlog_ids)?);
+        }
         #[cfg(feature = "bench")]
         drop(_flush_build_guard);
 
@@ -25602,13 +25697,19 @@ impl LsmStorageInner {
         // the manifest, the corresponding WAL file is no longer needed for
         // recovery. Remove it on a best-effort basis.
         //
-        // Drop the memtable first to release the WAL file handle (the MemTable
-        // owns the Wal which holds a BufWriter<File>). This prevents sharing
-        // violations on Windows and ensures space is reclaimed promptly on Unix.
-        drop(memtable_to_flush);
+        // Arm async SkipMap deallocation before releasing locks so whichever
+        // thread drops the last `Arc<MemTable>` (flush worker or a foreground
+        // reader holding an old `Arc<LsmStorageState>`) offloads node freeing.
+        if let Some(tx) = self.memtable_drop_worker.sender() {
+            memtable_to_flush.arm_async_map_drop(tx);
+        }
 
         #[cfg(target_os = "linux")]
         if let Some(segment_id) = pitr_segment_id {
+            #[cfg(feature = "bench")]
+            let _flush_pitr_reclaim_guard = self
+                .rotation_flush_stall
+                .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushPitrReclaim);
             let pitr_state = self.pitr_state.lock().clone();
             if !pitr_state
                 .obligations
@@ -25617,6 +25718,9 @@ impl LsmStorageInner {
                     obligation.state == crate::pitr::manifest::ObligationState::Reclaimable
                 })
             {
+                drop(state_lock);
+                drop(flush_lock);
+                self.drop_flushed_memtable(memtable_to_flush);
                 return Ok(true);
             }
             // Capture this epoch's recovered ledger before publication. Flush
@@ -25669,6 +25773,7 @@ impl LsmStorageInner {
                 // the time we reach the manager.
                 drop(state_lock);
                 drop(flush_lock);
+                self.drop_flushed_memtable(memtable_to_flush);
                 #[cfg(feature = "chaos-testing")]
                 crate::chaos::failpoint::fail_point!("pitr.after_reclamation_before_bookkeeping");
                 engine.record_segment_bookkeeping(|segments| {
@@ -25689,12 +25794,20 @@ impl LsmStorageInner {
 
                     Ok(())
                 })?;
+            } else {
+                drop(state_lock);
+                drop(flush_lock);
+                self.drop_flushed_memtable(memtable_to_flush);
             }
             return Ok(true);
         }
 
         drop(state_lock);
         drop(flush_lock);
+        // Drop the memtable outside both locks so the WAL file handle is
+        // released before `remove_file` while `SkipMap` deallocation runs off
+        // the flush worker even if the queue is full.
+        self.drop_flushed_memtable(memtable_to_flush);
 
         if self.options.enable_wal
             && !is_pitr_segment_wal
@@ -53497,5 +53610,20 @@ mod tests {
         let cleared = engine.rotation_flush_stall_snapshot();
         assert_eq!(cleared, crate::RotationFlushStallSnapshot::default());
         Ok(())
+    }
+
+    #[test]
+    fn memtable_drop_worker_does_not_respawn_after_shutdown() {
+        let worker = super::MemTableDropWorker::default();
+        let tx = worker
+            .sender()
+            .expect("worker should start before shutdown");
+        assert!(tx.upgrade().is_some());
+        worker.shutdown();
+        assert!(tx.upgrade().is_none(), "shutdown must drop sender");
+        assert!(
+            worker.sender().is_none(),
+            "sender() must not respawn after shutdown"
+        );
     }
 }

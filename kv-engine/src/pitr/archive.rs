@@ -416,19 +416,34 @@ impl ArchiveObjectStager {
         seal: &[u8],
         chunk_bytes: usize,
         priority: Option<&parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
-        mut before_chunk: impl FnMut(u64) -> anyhow::Result<()>,
+        before_chunk: impl FnMut(u64) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(chunk_bytes > 0, "archive chunk size is zero");
-        anyhow::ensure!(
-            prepared.wal_bytes == wal.len() as u64 && prepared.seal_bytes == seal.len() as u64,
-            "prepared archive object length mismatch"
-        );
         anyhow::ensure!(
             prepared.wal_digest_policy.digest(wal)?.as_slice()
                 == prepared.segment_metadata.wal_digest
                 && SourceObjectDigest::WholeObject.digest(seal)?.as_slice()
                     == prepared.segment_metadata.seal_digest,
             "prepared archive object digest mismatch"
+        );
+        self.publish_chunked_preverified(prepared, wal, seal, chunk_bytes, priority, before_chunk)
+    }
+
+    /// Same as [`Self::publish_chunked`], for callers that already verified the
+    /// exact `wal` and `seal` byte slices against `prepared.segment_metadata`
+    /// in the same call.
+    pub(crate) fn publish_chunked_preverified(
+        &self,
+        prepared: &PreparedArchiveObjects,
+        wal: &[u8],
+        seal: &[u8],
+        chunk_bytes: usize,
+        priority: Option<&parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
+        mut before_chunk: impl FnMut(u64) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(chunk_bytes > 0, "archive chunk size is zero");
+        anyhow::ensure!(
+            prepared.wal_bytes == wal.len() as u64 && prepared.seal_bytes == seal.len() as u64,
+            "prepared archive object length mismatch"
         );
         publish_one_chunked(
             &self.wal_dir,
@@ -753,12 +768,6 @@ impl PitrArchiveCatalog {
         wal: &[u8],
         seal: &[u8],
     ) -> anyhow::Result<PreparedArchiveObjects> {
-        metadata.validate()?;
-        anyhow::ensure!(!seal.is_empty(), "archived seal must be nonempty");
-        anyhow::ensure!(
-            metadata.wal_bytes == wal.len() as u64,
-            "archived WAL length mismatch"
-        );
         let wal_digest_policy = SourceObjectDigest::for_wal_format(metadata.wal_format_version)?;
         anyhow::ensure!(
             wal_digest_policy.digest(wal)?.as_slice() == metadata.wal_digest,
@@ -768,12 +777,40 @@ impl PitrArchiveCatalog {
             Sha256::digest(seal).as_slice() == metadata.seal_digest,
             "archived seal digest mismatch"
         );
+        self.prepare_objects_from_verified_sources(metadata, wal, seal, false)
+    }
+
+    /// Prepare archive objects from `wal` and `seal` slices whose SHA-256
+    /// digests were already verified against `metadata` in the same call.
+    ///
+    /// When `skip_v8_wal_verify` is `true`, the V8 seal sidecar is still
+    /// decoded and bound to `metadata` (digest, boundary, header identity,
+    /// commit range), without re-scanning the entire WAL image to rebuild the
+    /// seal a second time.
+    pub(crate) fn prepare_objects_from_verified_sources(
+        &self,
+        metadata: &SegmentMetadata,
+        wal: &[u8],
+        seal: &[u8],
+        skip_v8_wal_verify: bool,
+    ) -> anyhow::Result<PreparedArchiveObjects> {
+        metadata.validate()?;
+        anyhow::ensure!(!seal.is_empty(), "archived seal must be nonempty");
+        anyhow::ensure!(
+            metadata.wal_bytes == wal.len() as u64,
+            "archived WAL length mismatch"
+        );
+        let wal_digest_policy = SourceObjectDigest::for_wal_format(metadata.wal_format_version)?;
         match metadata.wal_format_version {
             crate::wal::format::WAL_FORMAT_VERSION_V7 => {
                 verify_v7_archive_objects(metadata, wal, seal)?;
             }
             crate::wal::format::WAL_FORMAT_VERSION_V8 => {
-                verify_v8_archive_objects(metadata, wal, seal)?;
+                if skip_v8_wal_verify {
+                    decode_v8_archive_seal(metadata, seal)?;
+                } else {
+                    verify_v8_archive_objects(metadata, wal, seal)?;
+                }
             }
             _ => {}
         }

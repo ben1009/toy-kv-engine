@@ -1,6 +1,16 @@
 //! PITR archive transaction orchestration.
 #![allow(dead_code)]
 
+/// Digests produced by an in-process live V8 seal transition that allow the
+/// background archive worker to skip re-scanning every WAL frame once
+/// `read_source_object` has re-verified the exact SHA-256 digests on disk.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedLiveV8ArchiveDigests {
+    pub(crate) wal_digest: [u8; 32],
+    pub(crate) seal_digest: [u8; 32],
+}
+
 #[cfg(target_os = "linux")]
 use std::{
     num::NonZeroU64,
@@ -182,8 +192,52 @@ impl PitrArchiver {
         io_operations_per_chunk: usize,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<ArchiveTransactionOutcome> {
+        self.archive_segment_inner_with_options(
+            metadata,
+            wal,
+            seal,
+            now,
+            io_operations_per_chunk,
+            cancellation,
+            false,
+            false,
+            #[cfg(feature = "bench")]
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn archive_segment_inner_with_options(
+        &mut self,
+        metadata: SegmentMetadata,
+        wal: &[u8],
+        seal: &[u8],
+        now: Instant,
+        io_operations_per_chunk: usize,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+        sources_preverified: bool,
+        skip_v8_wal_verify: bool,
+        #[cfg(feature = "bench")] stall_profile: Option<
+            &crate::rotation_flush_stall::RotationFlushStallProfile,
+        >,
+    ) -> Result<ArchiveTransactionOutcome> {
         let _repository_lock = self.stager.lock_exclusive()?;
-        let prepared = self.catalog.prepare_objects(&metadata, wal, seal)?;
+        #[cfg(feature = "bench")]
+        let _verify_guard = stall_profile.map(|profile| {
+            profile.start_phase(crate::rotation_flush_stall::StallPhaseId::ArchiveVerifyObjects)
+        });
+        let prepared = if sources_preverified {
+            self.catalog.prepare_objects_from_verified_sources(
+                &metadata,
+                wal,
+                seal,
+                skip_v8_wal_verify,
+            )?
+        } else {
+            self.catalog.prepare_objects(&metadata, wal, seal)?
+        };
+        #[cfg(feature = "bench")]
+        drop(_verify_guard);
         let chunk_bytes = usize::try_from(
             self.limiter
                 .burst_bytes()
@@ -198,7 +252,11 @@ impl PitrArchiver {
         if *self.priority.lock() == crate::pitr::api::ArchiveIoPriority::Background {
             std::thread::yield_now();
         }
-        let publish_result = self.stager.publish_chunked(
+        #[cfg(feature = "bench")]
+        let _stage_guard = stall_profile.map(|profile| {
+            profile.start_phase(crate::rotation_flush_stall::StallPhaseId::ArchiveStageAndSync)
+        });
+        let publish_result = self.stager.publish_chunked_preverified(
             &prepared,
             wal,
             seal,
@@ -228,6 +286,8 @@ impl PitrArchiver {
             },
         );
         if let Err(error) = publish_result {
+            #[cfg(feature = "bench")]
+            drop(_stage_guard);
             return match error.downcast::<ArchiveThrottleWait>() {
                 Ok(wait) => Ok(ArchiveTransactionOutcome::RateLimited { wait: wait.0 }),
                 Err(error) => Err(error),
@@ -240,6 +300,8 @@ impl PitrArchiver {
         if matches!(publication, ArchivePublicationOutcome::Committed { .. })
             && let Err(error) = self.persist_catalog()
         {
+            #[cfg(feature = "bench")]
+            drop(_stage_guard);
             let sequence = match publication {
                 ArchivePublicationOutcome::Committed { sequence } => sequence,
                 ArchivePublicationOutcome::AlreadyCommitted { .. } => unreachable!(),
@@ -259,6 +321,8 @@ impl PitrArchiver {
                 }),
             };
         }
+        #[cfg(feature = "bench")]
+        drop(_stage_guard);
 
         Ok(match publication {
             ArchivePublicationOutcome::Committed { sequence } => {
@@ -289,7 +353,37 @@ impl PitrArchiver {
         now: Instant,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<ArchiveTransactionOutcome> {
+        self.archive_segment_from_paths_with_options(
+            metadata,
+            wal_path,
+            seal_path,
+            now,
+            cancellation,
+            None,
+            #[cfg(feature = "bench")]
+            None,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn archive_segment_from_paths_with_options(
+        &mut self,
+        metadata: SegmentMetadata,
+        wal_path: impl AsRef<std::path::Path>,
+        seal_path: impl AsRef<std::path::Path>,
+        now: Instant,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+        verified_live_v8: Option<VerifiedLiveV8ArchiveDigests>,
+        #[cfg(feature = "bench")] stall_profile: Option<
+            &crate::rotation_flush_stall::RotationFlushStallProfile,
+        >,
+    ) -> Result<ArchiveTransactionOutcome> {
         check_archive_cancellation(cancellation)?;
+        #[cfg(feature = "bench")]
+        let _read_guard = stall_profile.map(|profile| {
+            profile.start_phase(crate::rotation_flush_stall::StallPhaseId::ArchiveReadSource)
+        });
         let chunk_bytes = usize::try_from(self.limiter.burst_bytes()).unwrap_or(usize::MAX);
         let wal = match read_source_object(
             wal_path.as_ref(),
@@ -329,8 +423,27 @@ impl PitrArchiver {
                 };
             }
         };
+        #[cfg(feature = "bench")]
+        drop(_read_guard);
 
-        self.archive_segment_inner(metadata, &wal, &seal, now, 1, cancellation)
+        let skip_v8_wal_verify = metadata.wal_format_version
+            == crate::wal::format::WAL_FORMAT_VERSION_V8
+            && verified_live_v8.is_some_and(|v| {
+                v.wal_digest == metadata.wal_digest && v.seal_digest == metadata.seal_digest
+            });
+
+        self.archive_segment_inner_with_options(
+            metadata,
+            &wal,
+            &seal,
+            now,
+            1,
+            cancellation,
+            true,
+            skip_v8_wal_verify,
+            #[cfg(feature = "bench")]
+            stall_profile,
+        )
     }
 
     pub(crate) fn catalog_bytes(&self) -> &[u8] {
@@ -1232,5 +1345,194 @@ mod tests {
             ArchiveTransactionOutcome::AlreadyCommitted { sequence: 1 }
         ));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn archive_segment_verified_live_v8_rejects_tampered_wal() {
+        use crate::wal::v8::codec::{
+            WalV8Header, encode_generation_zero_frontier, frame_record_digest,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let key = SegmentKey {
+            repository_id: [0x40; 16],
+            timeline_id: TimelineId([0x41; 16]),
+            archive_epoch_id: ArchiveEpochId([0x42; 16]),
+            segment_id: SegmentId(7),
+        };
+        let predecessor = ChainAnchor::Genesis {
+            archive_epoch_id: key.archive_epoch_id,
+        };
+        let header = WalV8Header {
+            timeline_id: key.timeline_id,
+            archive_epoch_id: key.archive_epoch_id,
+            segment_id: key.segment_id,
+            predecessor,
+            incarnation: [0x43; 16],
+            flags: 0,
+        };
+        let header_bytes = header.encode().unwrap();
+        let physical_header_digest = header.physical_digest().unwrap();
+        let prefix_digest = header.initial_prefix_digest().unwrap();
+        let generation_zero =
+            encode_generation_zero_frontier(physical_header_digest, prefix_digest).unwrap();
+        let mut wal = header_bytes.to_vec();
+        wal.extend_from_slice(&generation_zero);
+        let wal_digest: [u8; 32] = Sha256::digest(&wal).into();
+        let seal = crate::pitr::seal::V8Seal {
+            header,
+            boundary: crate::pitr::manifest::ImmutableBoundary {
+                active: crate::pitr::manifest::ActiveBoundary {
+                    timeline_id: key.timeline_id.0,
+                    archive_epoch_id: key.archive_epoch_id.0,
+                    segment_id: key.segment_id.0,
+                    incarnation: header.incarnation,
+                    wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+                    ticket_end: 0,
+                    durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
+                    last_commit_ts: 0,
+                    prefix_digest,
+                    wal_header_flags: 0,
+                },
+                sealed_end: wal.len() as u64,
+                terminal_frontier_digest: frame_record_digest(&generation_zero).unwrap(),
+                wal_digest,
+            },
+            entries: Vec::new(),
+        };
+        let seal_bytes = seal.encode().unwrap();
+        let seal_digest: [u8; 32] = Sha256::digest(&seal_bytes).into();
+        let mut source_identity = Sha256::new();
+        source_identity.update(wal_digest);
+        source_identity.update(seal_digest);
+        let meta = SegmentMetadata {
+            key,
+            wal_format_version: crate::wal::format::WAL_FORMAT_VERSION_V8,
+            seal_format_version: 3,
+            immutable_boundary: Some(Box::new(seal.boundary)),
+            anchor: SegmentAnchor {
+                segment_id: key.segment_id,
+                wal_digest,
+                seal_digest,
+            },
+            predecessor,
+            first_commit_ts: None,
+            last_commit_ts: None,
+            batch_count: 0,
+            logical_bytes: wal.len() as u64,
+            wal_bytes: wal.len() as u64,
+            wal_digest,
+            seal_digest,
+            source_identity: source_identity.finalize().into(),
+        };
+
+        let wal_path = root.path().join("00007.wal");
+        let seal_path = root.path().join("00007.seal");
+        std::fs::write(&wal_path, &wal).unwrap();
+        std::fs::write(&seal_path, &seal_bytes).unwrap();
+
+        let verified = VerifiedLiveV8ArchiveDigests {
+            wal_digest,
+            seal_digest,
+        };
+        let mut archiver = PitrArchiver::new(
+            &repo,
+            ArchiveLimiterOptions {
+                bytes_per_second: None,
+                burst_bytes: NonZeroU64::new(64 * 1024).unwrap(),
+            },
+            Instant::now(),
+        )
+        .unwrap();
+
+        // Tampered on-disk WAL bytes must still be rejected by read_source_object SHA-256.
+        let mut bad_wal = wal.clone();
+        bad_wal[0] ^= 0xff;
+        std::fs::write(&wal_path, &bad_wal).unwrap();
+        assert!(
+            archiver
+                .archive_segment_from_paths_with_options(
+                    meta.clone(),
+                    &wal_path,
+                    &seal_path,
+                    Instant::now(),
+                    None,
+                    Some(verified),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .is_err()
+        );
+        std::fs::write(&wal_path, &wal).unwrap();
+
+        // Tampered on-disk seal bytes must also be rejected by read_source_object SHA-256.
+        let mut bad_seal = seal_bytes.clone();
+        bad_seal[0] ^= 0xff;
+        std::fs::write(&seal_path, &bad_seal).unwrap();
+        assert!(
+            archiver
+                .archive_segment_from_paths_with_options(
+                    meta.clone(),
+                    &wal_path,
+                    &seal_path,
+                    Instant::now(),
+                    None,
+                    Some(verified),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .is_err()
+        );
+        std::fs::write(&seal_path, &seal_bytes).unwrap();
+
+        // Mismatched verified_live_v8 digests must fall back to full verify_wal()
+        // and reject a WAL whose SHA-256 matches metadata but contains a corrupt frame.
+        let mut corrupt_frame_wal = wal.clone();
+        let last_idx = corrupt_frame_wal.len() - 1;
+        corrupt_frame_wal[last_idx] ^= 0xff;
+        let corrupt_wal_digest: [u8; 32] = Sha256::digest(&corrupt_frame_wal).into();
+        let mut corrupt_source_identity = Sha256::new();
+        corrupt_source_identity.update(corrupt_wal_digest);
+        corrupt_source_identity.update(seal_digest);
+        let mut corrupt_meta = meta.clone();
+        corrupt_meta.wal_digest = corrupt_wal_digest;
+        corrupt_meta.anchor.wal_digest = corrupt_wal_digest;
+        corrupt_meta.source_identity = corrupt_source_identity.finalize().into();
+        std::fs::write(&wal_path, &corrupt_frame_wal).unwrap();
+        assert!(
+            archiver
+                .archive_segment_from_paths_with_options(
+                    corrupt_meta,
+                    &wal_path,
+                    &seal_path,
+                    Instant::now(),
+                    None,
+                    Some(verified),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .is_err()
+        );
+
+        // Restoring valid bytes succeeds with the verified live V8 fast path.
+        std::fs::write(&wal_path, &wal).unwrap();
+        assert!(matches!(
+            archiver
+                .archive_segment_from_paths_with_options(
+                    meta,
+                    &wal_path,
+                    &seal_path,
+                    Instant::now(),
+                    None,
+                    Some(verified),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .unwrap(),
+            ArchiveTransactionOutcome::Committed { sequence: 1 }
+        ));
     }
 }
