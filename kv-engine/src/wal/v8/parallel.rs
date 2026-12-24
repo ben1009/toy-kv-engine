@@ -183,6 +183,7 @@ struct DurabilityStateGuard<'a> {
     credit_lock: Option<loom::sync::MutexGuard<'a, ()>>,
     state: Option<MutexGuard<'a, CoordinatorState>>,
     post_drop_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    post_drop_frames_ready: Option<Arc<Condvar>>,
     lock_timer: Option<MutexLockTimer>,
 }
 
@@ -211,6 +212,7 @@ impl<'a> DurabilityStateGuard<'a> {
             credit_lock: None,
             state: Some(state),
             post_drop_wake: None,
+            post_drop_frames_ready: None,
             lock_timer: None,
         }
     }
@@ -225,6 +227,7 @@ impl<'a> DurabilityStateGuard<'a> {
             credit_lock: None,
             state: Some(state),
             post_drop_wake: None,
+            post_drop_frames_ready: None,
             lock_timer: Some(lock_timer),
         }
     }
@@ -365,6 +368,9 @@ impl Drop for DurabilityStateGuard<'_> {
         }
         if let Some(wake) = self.post_drop_wake.take() {
             wake();
+        }
+        if let Some(condvar) = self.post_drop_frames_ready.take() {
+            condvar.notify_all();
         }
         self.inner.notify_worker_retry_if_interested();
     }
@@ -597,6 +603,7 @@ struct CoordinatorInner {
     progress_token_sender: Option<Sender<()>>,
     progress_token_receiver: Mutex<Option<Receiver<()>>>,
     embedded_worker_wake: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    frames_ready_condvar: std::sync::OnceLock<Arc<Condvar>>,
     event_driven_worker_retry: AtomicBool,
     worker_retry_interest: AtomicBool,
     worker_retry_notified: AtomicBool,
@@ -2497,6 +2504,7 @@ impl WalV8ParallelCoordinator {
                 progress_token_sender,
                 progress_token_receiver: Mutex::new(progress_token_receiver),
                 embedded_worker_wake: std::sync::OnceLock::new(),
+                frames_ready_condvar: std::sync::OnceLock::new(),
                 event_driven_worker_retry: AtomicBool::new(false),
                 worker_retry_interest: AtomicBool::new(false),
                 worker_retry_notified: AtomicBool::new(false),
@@ -4978,6 +4986,9 @@ impl WalV8ParallelCoordinator {
         }
         drop(state);
         self.signal_progress_token();
+        if let Some(condvar) = self.inner.frames_ready_condvar.get() {
+            condvar.notify_all();
+        }
     }
 
     /// Poison the admission window after an uncertain write, marker, or sync.
@@ -5026,6 +5037,10 @@ impl WalV8ParallelCoordinator {
         if self.is_poisoned() {
             wake();
         }
+    }
+
+    pub(crate) fn set_frames_ready_condvar(&self, condvar: Arc<Condvar>) {
+        let _ = self.inner.frames_ready_condvar.set(condvar);
     }
 
     pub(crate) fn set_event_driven_worker_retry(&self, enabled: bool) {
@@ -8274,6 +8289,9 @@ fn poison_locked(inner: &CoordinatorInner, state: &mut DurabilityStateGuard<'_>)
         notify_terminal_followers(inner, state, true);
         if let Some(wake) = inner.embedded_worker_wake.get() {
             state.post_drop_wake = Some(Arc::clone(wake));
+        }
+        if let Some(condvar) = inner.frames_ready_condvar.get() {
+            state.post_drop_frames_ready = Some(Arc::clone(condvar));
         }
     }
 }

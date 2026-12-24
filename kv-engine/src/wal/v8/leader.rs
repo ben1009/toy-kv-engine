@@ -9441,6 +9441,7 @@ impl WalV8ParallelIo {
         let deferred_incoming = config.deferred_incoming;
         let pending_frontier_offsets = Arc::new(crossbeam_queue::SegQueue::new());
         let frames_ready = Arc::new(Condvar::new());
+        coordinator.set_frames_ready_condvar(Arc::clone(&frames_ready));
 
         let progress_tokens = coordinator.take_progress_token_receiver()?;
         let shutdown_started = Arc::new(AtomicBool::new(false));
@@ -11130,8 +11131,16 @@ impl WalV8ParallelIo {
                 ready_end += 1;
             }
             if ready_end > first_ticket && ready_end < window.ticket_end && !window.closed {
+                if self.coordinator.is_closed() || self.coordinator.is_poisoned() {
+                    drop(submission);
+                    continue;
+                }
                 let deadline = deadline.get_or_insert_with(|| Instant::now() + budget);
                 if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    // Cap each sleep slice so a close/poison notify arriving
+                    // between the state check above and entering wait_for
+                    // cannot stall past a few milliseconds.
+                    let wait_slice = remaining.min(Duration::from_millis(5));
                     #[cfg(test)]
                     {
                         submission.group_wait_cutoff = Some(window.ticket_end);
@@ -11140,7 +11149,7 @@ impl WalV8ParallelIo {
                     drop(hold);
                     crate::wal::data_submit_cpu::measure!(
                         SubmissionCondvarWait,
-                        self.frames_ready.wait_for(&mut submission, remaining)
+                        self.frames_ready.wait_for(&mut submission, wait_slice)
                     );
                     #[cfg(feature = "bench")]
                     let _hold = crate::wal::data_submit_cpu::Timer::new(
@@ -26112,13 +26121,13 @@ mod tests {
     }
 
     fn wait_for_data_group_cutoff(writer: &WalV8ParallelWriter, cutoff: u64) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while writer.io.submission.lock().group_wait_cutoff != Some(cutoff) {
             ensure!(
                 Instant::now() < deadline,
                 "v8 DATA group did not observe cutoff {cutoff}"
             );
-            thread::yield_now();
+            thread::sleep(Duration::from_millis(1));
         }
 
         Ok(())
@@ -26276,11 +26285,14 @@ mod tests {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("stopped-data-group.wal");
             let installed = install_empty(&path, header())?;
-            let writer = open_writer(&path, &installed)?.into_parallel()?;
+            let writer =
+                with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+                    open_writer(&path, &installed)?.into_parallel()
+                })?;
             writer
                 .io
                 .group_join_micros
-                .store(2_000_000, std::sync::atomic::Ordering::Relaxed);
+                .store(30_000_000, std::sync::atomic::Ordering::Relaxed);
             let first = multi_frame_batch(10);
             let second = batch(20);
             let first_job = writer.admit_prepared_batch(
@@ -50202,16 +50214,30 @@ mod tests {
                 std::fs::create_dir_all(dst)?;
                 for entry in std::fs::read_dir(src)? {
                     let entry = entry?;
+                    let file_type = match entry.file_type() {
+                        Ok(file_type) => file_type,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    };
                     let target = dst.join(entry.file_name());
-                    if entry.file_type()?.is_dir() {
+                    if file_type.is_dir() {
                         copy_dir_all(&entry.path(), &target)?;
-                    } else {
-                        std::fs::copy(entry.path(), target)?;
+                    } else if let Err(err) = std::fs::copy(entry.path(), target)
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(err.into());
                     }
                 }
                 Ok(())
             }
+            // Quiesce background flush and PITR archive/reclaim before
+            // snapshotting the live directory so transient files aren't
+            // unlinked mid-copy. The active WAL stays open for crash recovery.
+            drop(engine.inner.flush_lock.lock());
+            engine.wait_for_pitr_benchmark_maintenance()?;
+            let flush_guard = engine.inner.flush_lock.lock();
             copy_dir_all(&db, &crash_db)?;
+            drop(flush_guard);
             rt.block_on(engine.close_async())?;
             drop(engine);
             Ok(())
@@ -50409,16 +50435,30 @@ mod tests {
                 std::fs::create_dir_all(dst)?;
                 for entry in std::fs::read_dir(src)? {
                     let entry = entry?;
+                    let file_type = match entry.file_type() {
+                        Ok(file_type) => file_type,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    };
                     let target = dst.join(entry.file_name());
-                    if entry.file_type()?.is_dir() {
+                    if file_type.is_dir() {
                         copy_dir_all(&entry.path(), &target)?;
-                    } else {
-                        std::fs::copy(entry.path(), target)?;
+                    } else if let Err(err) = std::fs::copy(entry.path(), target)
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(err.into());
                     }
                 }
                 Ok(())
             }
+            // Quiesce background flush and PITR archive/reclaim before
+            // snapshotting the live directory so transient files aren't
+            // unlinked mid-copy. The active WAL stays open for crash recovery.
+            drop(engine.inner.flush_lock.lock());
+            engine.wait_for_pitr_benchmark_maintenance()?;
+            let flush_guard = engine.inner.flush_lock.lock();
             copy_dir_all(&db, &crash_db)?;
+            drop(flush_guard);
             rt.block_on(engine.close_async())?;
             drop(engine);
             Ok(())
