@@ -2481,6 +2481,18 @@ impl Wal {
         self.poisoned.load(Ordering::Acquire)
     }
 
+    pub(crate) fn v8_durable_seal_end(&self) -> Option<Arc<AtomicU64>> {
+        if !self.is_v8() {
+            return None;
+        }
+        if let Some(writer) = &self.v8_parallel {
+            return Some(writer.durable_seal_end());
+        }
+        self.v8_leader
+            .as_ref()
+            .map(|leader| leader.lock().durable_seal_end())
+    }
+
     /// Return the recovered v8 writer's current manifest boundaries after its
     /// synchronous commit barrier has completed.
     pub(crate) fn v8_active_boundaries(

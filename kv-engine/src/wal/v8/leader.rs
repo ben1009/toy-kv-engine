@@ -20,15 +20,12 @@ use std::{
     },
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
-
-#[cfg(any(test, feature = "bench"))]
-use std::sync::atomic::AtomicU64;
 
 #[cfg(test)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -308,6 +305,7 @@ pub(crate) struct WalV8LeaderWriter {
     frontier: WalV8Frontier,
     frontier_offset: u64,
     frontier_digest: [u8; 32],
+    durable_seal_end: Arc<AtomicU64>,
     max_file_size: u64,
     installed_dev: u64,
     installed_ino: u64,
@@ -358,6 +356,7 @@ pub(crate) struct WalV8ParallelWriter {
     io: Arc<WalV8ParallelIo>,
     reservation_owner: Option<Arc<WalV8ReservationOwner>>,
     frontier: Arc<Mutex<WalV8ParallelFrontier>>,
+    durable_seal_end: Arc<AtomicU64>,
     ticket_resources: Arc<Mutex<BTreeMap<u64, WalV8TicketResources>>>,
     max_file_size: u64,
     installed_dev: u64,
@@ -13233,6 +13232,15 @@ fn coalesce_budget_from_last_sync(last_sync_latency: Option<Duration>) -> Durati
     }
 }
 
+#[inline]
+fn safe_incremental_seal_end(durable_end: u64, frontier_offset: u64) -> u64 {
+    if durable_end == frontier_offset {
+        frontier_offset.saturating_add(WAL_V8_FRAME_LEN as u64)
+    } else {
+        durable_end
+    }
+}
+
 struct WalV8WorkerDurabilityConfig {
     coordinator: WalV8ParallelCoordinator,
     pending_frontier_offsets: Arc<crossbeam_queue::SegQueue<u64>>,
@@ -13927,6 +13935,7 @@ struct WalV8WorkerDurabilityHandler {
     progress: Arc<crate::wal::parallel_worker::WalSyncProgress>,
     ticket_resources: Arc<Mutex<BTreeMap<u64, WalV8TicketResources>>>,
     frontier: Arc<Mutex<WalV8ParallelFrontier>>,
+    durable_seal_end: Arc<AtomicU64>,
     has_reservation_owner: bool,
     physical_header_digest: [u8; 32],
     initial_prefix_digest: digest::WalV8Digest,
@@ -14014,6 +14023,7 @@ impl WalV8WorkerDurabilityHandler {
             progress: config.progress,
             ticket_resources: config.ticket_resources,
             frontier: config.frontier,
+            durable_seal_end: Arc::new(AtomicU64::new(0)),
             has_reservation_owner: config.has_reservation_owner,
             physical_header_digest: config.physical_header_digest,
             initial_prefix_digest: config.initial_prefix_digest,
@@ -14660,6 +14670,13 @@ impl WalV8WorkerDurabilityHandler {
             previous.frontier = cycle.frontier;
             previous.offset = cycle.reservation.frame_offset;
             previous.digest = cycle.frontier_digest;
+            self.durable_seal_end.fetch_max(
+                safe_incremental_seal_end(
+                    cycle.frontier.durable_end,
+                    cycle.reservation.frame_offset,
+                ),
+                Ordering::Release,
+            );
             if let Some(latency) = durability_latency {
                 previous.last_sync_latency = Some(latency);
             }
@@ -16965,6 +16982,10 @@ impl WalV8LeaderWriter {
             frontier: installed.frontier,
             frontier_offset: installed.frontier_offset,
             frontier_digest: installed.frontier_digest,
+            durable_seal_end: Arc::new(AtomicU64::new(safe_incremental_seal_end(
+                installed.frontier.durable_end,
+                installed.frontier_offset,
+            ))),
             max_file_size,
             installed_dev: installed.installed_dev,
             installed_ino: installed.installed_ino,
@@ -17527,6 +17548,7 @@ impl WalV8LeaderWriter {
                 #[cfg(all(feature = "bench", test))]
                 let sync_fdatasync_fail_once_for_handler =
                     Arc::clone(&worker_sync_fdatasync_fail_once);
+                let durable_seal_end_for_handler = Arc::clone(&self.durable_seal_end);
                 #[cfg(all(feature = "bench", test))]
                 let sync_fdatasync_calls_for_handler = Arc::clone(&worker_sync_fdatasync_calls);
                 Some(Box::new(
@@ -17576,6 +17598,7 @@ impl WalV8LeaderWriter {
                             .with_sync_fdatasync_fail_once(sync_fdatasync_fail_once_for_handler)
                             .with_sync_fdatasync_calls(sync_fdatasync_calls_for_handler);
                         let mut handler = Box::new(handler);
+                        handler.durable_seal_end = durable_seal_end_for_handler;
                         handler.set_worker_durability_state_mode(worker_durability_state_mode);
                         handler.data_writev_max_iovecs = worker_data_writev_max_iovecs.max(1);
                         handler.durability_ready_data_drain_cap =
@@ -17657,6 +17680,7 @@ impl WalV8LeaderWriter {
             io,
             reservation_owner: self.reservation_owner,
             frontier,
+            durable_seal_end: Arc::clone(&self.durable_seal_end),
             ticket_resources,
             max_file_size: self.max_file_size,
             installed_dev: self.installed_dev,
@@ -18159,6 +18183,10 @@ impl WalV8LeaderWriter {
         self.frontier = frontier;
         self.frontier_offset = frontier_offset;
         self.frontier_digest = frontier_digest;
+        self.durable_seal_end.fetch_max(
+            safe_incremental_seal_end(frontier.durable_end, frontier_offset),
+            Ordering::Release,
+        );
         for completion in &mut producer_completions {
             completion.encoded.disarm_after_durable();
         }
@@ -18212,6 +18240,10 @@ impl WalV8LeaderWriter {
         self.frontier_offset
             .checked_add(FRAME_LEN_U64)
             .context("v8 Active WAL image length overflows")
+    }
+
+    pub(crate) fn durable_seal_end(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.durable_seal_end)
     }
 
     pub(crate) fn active_boundaries(
@@ -20928,6 +20960,10 @@ impl WalV8ParallelWriter {
         previous.frontier = cycle.frontier;
         previous.offset = cycle.reservation.frame_offset;
         previous.digest = cycle.frontier_digest;
+        self.durable_seal_end.fetch_max(
+            safe_incremental_seal_end(cycle.frontier.durable_end, cycle.reservation.frame_offset),
+            Ordering::Release,
+        );
         cycle.cycle_guard.complete();
         Ok(DurabilityPublishOutcome {
             #[cfg(feature = "bench")]
@@ -21636,6 +21672,10 @@ impl WalV8ParallelWriter {
         if let Some(preallocator) = &self.io.extent_preallocator {
             preallocator.set_quiesce_hook_for_test(hook);
         }
+    }
+
+    pub(crate) fn durable_seal_end(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.durable_seal_end)
     }
 
     pub(crate) fn active_boundaries(

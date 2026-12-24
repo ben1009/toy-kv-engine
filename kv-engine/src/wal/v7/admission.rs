@@ -1166,6 +1166,21 @@ impl WalV7OwnedPreparationReservation {
 
         self.owner.ledger.release_buffer_memory(reservation)
     }
+
+    /// Atomically shrink the temporary-memory charge on this reservation down
+    /// to `keep_buffer_memory_bytes`, releasing any excess back to the ledger.
+    pub(crate) fn shrink_buffer_memory(
+        &mut self,
+        keep_buffer_memory_bytes: u64,
+    ) -> Result<(), WalV7ReservationError> {
+        let Some(reservation) = self.reservation.as_mut() else {
+            return Ok(());
+        };
+
+        self.owner
+            .ledger
+            .shrink_buffer_memory(reservation, keep_buffer_memory_bytes)
+    }
 }
 
 fn release_retired_reservations(state: &mut WalV7ReservationOwnerState) -> bool {
@@ -1401,6 +1416,57 @@ impl WalV7ResourceLedger {
         };
         let retained = WalV7ResourceCharge {
             buffer_memory_bytes: 0,
+            ..issued_charge
+        };
+        let next = state
+            .charged
+            .checked_sub(retired)
+            .ok_or(WalV7ReservationError::AccountingUnderflow)?;
+
+        if retained.is_empty() {
+            state.reservations.remove(&reservation.id);
+            reservation.active = false;
+        } else {
+            state.reservations.insert(reservation.id, retained);
+        }
+        state.charged = next;
+        reservation.charge = retained;
+
+        Ok(())
+    }
+
+    /// Atomically reduce a reservation's buffer-memory charge down to
+    /// `keep_buffer_memory_bytes`, releasing the excess immediately.
+    pub(crate) fn shrink_buffer_memory(
+        &self,
+        reservation: &mut WalV7Reservation,
+        keep_buffer_memory_bytes: u64,
+    ) -> Result<(), WalV7ReservationError> {
+        if !Arc::ptr_eq(&reservation.ledger, &self.inner) {
+            return Err(WalV7ReservationError::ForeignReservation);
+        }
+        let (_ledger_lock_timer, mut state) =
+            mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedger);
+        let issued_charge = state
+            .reservations
+            .get(&reservation.id)
+            .copied()
+            .ok_or(WalV7ReservationError::UnknownReservation)?;
+        if issued_charge != reservation.charge {
+            return Err(WalV7ReservationError::ReservationMismatch);
+        }
+        if keep_buffer_memory_bytes >= issued_charge.buffer_memory_bytes {
+            return Ok(());
+        }
+        let release_bytes = issued_charge
+            .buffer_memory_bytes
+            .saturating_sub(keep_buffer_memory_bytes);
+        let retired = WalV7ResourceCharge {
+            buffer_memory_bytes: release_bytes,
+            ..WalV7ResourceCharge::default()
+        };
+        let retained = WalV7ResourceCharge {
+            buffer_memory_bytes: keep_buffer_memory_bytes,
             ..issued_charge
         };
         let next = state

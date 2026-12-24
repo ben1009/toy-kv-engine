@@ -4811,6 +4811,8 @@ pub struct MemTable {
     wal_v8_source: bool,
     /// Owns the recovered v8 image's persistent spool and workspace charges.
     wal_v8_reservation_owner: Option<Arc<crate::wal::v8::resource::WalV8ReservationOwner>>,
+    #[cfg(target_os = "linux")]
+    v8_incremental_seal: Mutex<Option<crate::pitr::seal::V8IncrementalSealWorker>>,
     /// Physical length and ticket count of a read-only sealed v8 source.
     wal_v8_sealed_boundary: Option<crate::pitr::manifest::ImmutableBoundary>,
     /// Terminal cursor retained while a durable Sealing source is recovered
@@ -4863,6 +4865,8 @@ impl MemTable {
             wal_v7_source: false,
             wal_v8_source: false,
             wal_v8_reservation_owner: None,
+            #[cfg(target_os = "linux")]
+            v8_incremental_seal: Mutex::new(None),
             wal_v8_sealed_boundary: None,
             wal_v7_sealing_frontier: None,
             wal_v7_reservation_owner: None,
@@ -5425,7 +5429,23 @@ impl MemTable {
                 &installed,
             )?,
         });
-        ret.wal_v8_reservation_owner = reservation_owner;
+        ret.wal_v8_reservation_owner = reservation_owner.clone();
+        if crate::pitr::seal::v8_incremental_seal_enabled_from_env()
+            && let (Some(owner), Some(durable_seal_end)) = (
+                reservation_owner,
+                ret.wal.as_ref().and_then(Wal::v8_durable_seal_end),
+            )
+            && let std::result::Result::Ok(worker) =
+                crate::pitr::seal::V8IncrementalSealWorker::spawn(
+                    path.clone(),
+                    installed.selection.header.predecessor,
+                    crate::pitr::LIVE_WAL_V5_LIMITS,
+                    durable_seal_end,
+                    owner,
+                )
+        {
+            *ret.v8_incremental_seal.lock() = Some(worker);
+        }
         ret.wal_path = Some(path);
         ret.last_ticket
             .store(installed.next_ticket, std::sync::atomic::Ordering::Release);
@@ -5579,6 +5599,14 @@ impl MemTable {
         &self,
     ) -> Option<Arc<crate::wal::v8::resource::WalV8ReservationOwner>> {
         self.wal_v8_reservation_owner.clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_v8_incremental_seal_state(
+        &self,
+    ) -> Option<crate::pitr::seal::V8IncrementalSealOutcome> {
+        let mut worker = self.v8_incremental_seal.lock().take()?;
+        Some(worker.stop_and_take())
     }
 
     pub(crate) fn quiesce_v8_wal_extent_preparation(&self) {
@@ -7039,13 +7067,18 @@ impl MemTable {
     /// shutting down the engine. WAL data remains available for recovery;
     /// legacy WAL paths keep their existing close behavior.
     pub(crate) fn close_parallel_wal(&self) -> Result<()> {
-        if let Some(wal) = &self.wal
+        let wal_result = if let Some(wal) = &self.wal
             && wal.is_parallel()
         {
-            wal.close()?;
+            wal.close()
+        } else {
+            Ok(())
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self.take_v8_incremental_seal_state();
         }
-
-        Ok(())
+        wal_result
     }
 
     #[cfg(test)]
