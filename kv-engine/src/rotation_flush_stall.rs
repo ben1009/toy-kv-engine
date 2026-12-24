@@ -206,6 +206,19 @@ impl RotationFlushStallProfile {
         clipped
     }
 
+    /// Fold an accumulated sub-phase duration (for example, lock-free streaming
+    /// SHA-256 hashing folded once at SST finish) into `phase`, clipped to the
+    /// active measurement window.
+    #[inline]
+    pub fn record_phase_duration(&self, phase: StallPhaseId, elapsed: Duration) {
+        let now = Instant::now();
+        let started = now.checked_sub(elapsed).unwrap_or(now);
+        let mut state = self.state.lock();
+        if let Some(clipped) = clip_interval(started, now, state.window_start, state.window_end) {
+            state.stats[phase as usize].add_duration(clipped);
+        }
+    }
+
     /// Mark the moment commit admission stopped.
     #[inline]
     pub fn begin_admission_stopped(&self) {

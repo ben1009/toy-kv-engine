@@ -54,6 +54,8 @@ struct StreamingSstWriter {
     writer: Option<BufWriter<File>>,
     hasher: Option<sha2::Sha256>,
     bytes_written: usize,
+    #[cfg(feature = "bench")]
+    hash_ns: u64,
     #[cfg(target_os = "linux")]
     synced_range_offset: u64,
     committed: bool,
@@ -76,6 +78,8 @@ impl StreamingSstWriter {
             )),
             hasher: compute_checksum.then(sha2::Sha256::new),
             bytes_written: 0,
+            #[cfg(feature = "bench")]
+            hash_ns: 0,
             #[cfg(target_os = "linux")]
             synced_range_offset: 0,
             committed: false,
@@ -84,7 +88,14 @@ impl StreamingSstWriter {
 
     fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
         if let Some(ref mut hasher) = self.hasher {
+            #[cfg(feature = "bench")]
+            let hash_started = std::time::Instant::now();
             hasher.update(bytes);
+            #[cfg(feature = "bench")]
+            {
+                let elapsed = u64::try_from(hash_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.hash_ns = self.hash_ns.saturating_add(elapsed);
+            }
         }
         let writer = self
             .writer
@@ -144,7 +155,26 @@ impl StreamingSstWriter {
             file_obj.size()
         );
         self.committed = true;
-        let checksum = self.hasher.take().map(|h| h.finalize().into());
+        let checksum = self.hasher.take().map(|h| {
+            #[cfg(feature = "bench")]
+            let hash_started = std::time::Instant::now();
+            let digest: [u8; 32] = h.finalize().into();
+            #[cfg(feature = "bench")]
+            {
+                let elapsed = u64::try_from(hash_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.hash_ns = self.hash_ns.saturating_add(elapsed);
+            }
+            digest
+        });
+        #[cfg(feature = "bench")]
+        if self.hash_ns > 0
+            && let Some(profile) = stall_profile
+        {
+            profile.record_phase_duration(
+                crate::rotation_flush_stall::StallPhaseId::FlushHashSst,
+                std::time::Duration::from_nanos(self.hash_ns),
+            );
+        }
 
         Ok((file_obj, checksum))
     }

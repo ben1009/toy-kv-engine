@@ -516,20 +516,14 @@ impl PitrArchiver {
         #[cfg(feature = "bench")]
         drop(_verify_guard);
 
-        let wal_chunk_bytes = usize::try_from(
-            self.limiter
-                .burst_bytes()
-                .checked_div(2)
-                .unwrap_or(1)
-                .max(1),
-        )
-        .unwrap_or(usize::MAX)
-        .min(4 * 1024 * 1024);
-        let seal_chunk_bytes =
-            usize::try_from(self.limiter.burst_bytes().max(1)).unwrap_or(usize::MAX);
-        let mut completed_wal_chunks = 0_u64;
+        let burst_bytes = self.limiter.burst_bytes();
+        let wal_chunk_bytes = usize::try_from(burst_bytes.checked_div(2).unwrap_or(1).max(1))
+            .unwrap_or(usize::MAX)
+            .min(4 * 1024 * 1024);
+        let seal_chunk_bytes = usize::try_from(burst_bytes.max(1)).unwrap_or(usize::MAX);
+        let completed_wal_chunks = std::cell::Cell::new(0_u64);
         let mut completed_seal_chunks = 0_u64;
-        let chunk_now = std::cell::Cell::new(now);
+        let chunk_now = std::cell::Cell::new(now.max(Instant::now()));
         if *self.priority.lock() == crate::pitr::api::ArchiveIoPriority::Background {
             std::thread::yield_now();
         }
@@ -547,14 +541,42 @@ impl PitrArchiver {
             Some(&self.priority),
             |bytes| {
                 check_archive_cancellation(cancellation)?;
-                let charge = bytes
-                    .checked_mul(2)
-                    .and_then(NonZeroU64::new)
+                let grants_needed = if burst_bytes < 2 { 2 } else { 1 };
+                let grant_bytes = if burst_bytes < 2 {
+                    bytes
+                } else {
+                    bytes
+                        .checked_mul(2)
+                        .ok_or_else(|| anyhow::anyhow!("archive WAL chunk charge overflow"))?
+                };
+                let charge = NonZeroU64::new(grant_bytes)
                     .ok_or_else(|| anyhow::anyhow!("archive WAL chunk is empty"))?;
+                for _ in 0..grants_needed {
+                    loop {
+                        match self.limiter.try_grant(charge, chunk_now.get())? {
+                            Duration::ZERO => break,
+                            wait if completed_wal_chunks.get() == 0 => {
+                                return Err(anyhow::Error::new(ArchiveThrottleWait(wait)));
+                            }
+                            wait => {
+                                wait_for_archive_tokens(wait, cancellation)?;
+                                chunk_now.set(Instant::now());
+                            }
+                        }
+                    }
+                }
+                completed_wal_chunks.set(completed_wal_chunks.get().saturating_add(1));
+
+                Ok(())
+            },
+            |bytes| {
+                check_archive_cancellation(cancellation)?;
+                let charge = NonZeroU64::new(bytes)
+                    .ok_or_else(|| anyhow::anyhow!("archive WAL verification chunk is empty"))?;
                 loop {
                     match self.limiter.try_grant(charge, chunk_now.get())? {
                         Duration::ZERO => break,
-                        wait if completed_wal_chunks == 0 => {
+                        wait if completed_wal_chunks.get() == 0 => {
                             return Err(anyhow::Error::new(ArchiveThrottleWait(wait)));
                         }
                         wait => {
@@ -563,7 +585,7 @@ impl PitrArchiver {
                         }
                     }
                 }
-                completed_wal_chunks = completed_wal_chunks.saturating_add(1);
+                completed_wal_chunks.set(completed_wal_chunks.get().saturating_add(1));
 
                 Ok(())
             },
@@ -1709,6 +1731,51 @@ mod tests {
         // verification of the existing archive object.
         assert!(matches!(
             archiver
+                .archive_segment_from_paths_with_options(
+                    meta.clone(),
+                    &wal_path,
+                    &seal_path,
+                    Instant::now(),
+                    None,
+                    Some(verified),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .unwrap(),
+            ArchiveTransactionOutcome::AlreadyCommitted { sequence: 1 }
+        ));
+
+        // Cancelling a retry of an already-archived object aborts before
+        // streaming the entire existing file.
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        assert!(
+            archiver
+                .archive_segment_from_paths_with_options(
+                    meta.clone(),
+                    &wal_path,
+                    &seal_path,
+                    Instant::now(),
+                    Some(&cancelled),
+                    Some(verified),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .is_err()
+        );
+
+        // `burst_bytes == 1` must succeed by splitting read and write grants
+        // instead of charging `2 > burst_bytes`.
+        let mut tiny_burst_archiver = PitrArchiver::new(
+            &repo,
+            ArchiveLimiterOptions {
+                bytes_per_second: None,
+                burst_bytes: NonZeroU64::new(1).unwrap(),
+            },
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(matches!(
+            tiny_burst_archiver
                 .archive_segment_from_paths_with_options(
                     meta,
                     &wal_path,

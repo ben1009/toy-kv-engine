@@ -470,6 +470,10 @@ impl ArchiveObjectStager {
     /// archive staging file using a fixed buffer (at most 4 MiB) and periodic
     /// `sync_file_range(SYNC_FILE_RANGE_WRITE)` hints, verifying its exact
     /// length and SHA-256 digest before `sync_all()` + `renameat2`.
+    ///
+    /// When the final WAL object already exists, `before_existing_wal_chunk` is
+    /// invoked before each verified read slice so callers can enforce
+    /// cancellation and charge read-only tokens instead of copy (read+write) tokens.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_streaming_wal_and_seal(
         &self,
@@ -480,6 +484,7 @@ impl ArchiveObjectStager {
         seal_chunk_bytes: usize,
         priority: Option<&parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
         mut before_wal_chunk: impl FnMut(u64) -> anyhow::Result<()>,
+        mut before_existing_wal_chunk: impl FnMut(u64) -> anyhow::Result<()>,
         mut before_seal_chunk: impl FnMut(u64) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -503,6 +508,7 @@ impl ArchiveObjectStager {
             wal_chunk_bytes,
             priority,
             &mut before_wal_chunk,
+            &mut before_existing_wal_chunk,
         )?;
         publish_one_chunked(
             &self.wal_dir,
@@ -572,29 +578,36 @@ fn verify_existing_streaming_object(
     file: &File,
     expected_bytes: u64,
     expected_digest: [u8; 32],
+    chunk_bytes: usize,
     priority: Option<&parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
+    before_chunk: &mut impl FnMut(u64) -> anyhow::Result<()>,
     context: &str,
 ) -> anyhow::Result<()> {
+    let actual_bytes = file.metadata()?.len();
+    anyhow::ensure!(actual_bytes == expected_bytes, "{context}");
+
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
-    let mut reader = file.take(expected_bytes.saturating_add(1));
-    let mut total = 0_u64;
+    let mut reader = file;
+    let mut remaining = expected_bytes;
+    let max_slice = (chunk_bytes as u64).max(1).min(buffer.len() as u64);
 
-    loop {
+    while remaining > 0 {
+        let amount = remaining.min(max_slice);
+        before_chunk(amount)?;
         if priority.is_some_and(|priority| {
             *priority.lock() == crate::pitr::api::ArchiveIoPriority::Background
         }) {
             std::thread::yield_now();
         }
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        total = total.saturating_add(read as u64);
+        let slice = &mut buffer[..amount as usize];
+        reader.read_exact(slice)?;
+        hasher.update(&*slice);
+        remaining -= amount;
     }
 
-    anyhow::ensure!(total == expected_bytes, "{context}");
+    let mut trailing = [0_u8; 1];
+    anyhow::ensure!(reader.read(&mut trailing)? == 0, "{context}");
     let actual_digest: [u8; 32] = hasher.finalize().into();
     anyhow::ensure!(actual_digest == expected_digest, "{context}");
 
@@ -612,6 +625,7 @@ fn publish_one_streaming_file(
     chunk_bytes: usize,
     priority: Option<&parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
     before_chunk: &mut impl FnMut(u64) -> anyhow::Result<()>,
+    before_existing_chunk: &mut impl FnMut(u64) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let final_name = CString::new(name)?;
     if let Ok(existing) = open_existing(directory, &final_name) {
@@ -619,15 +633,11 @@ fn publish_one_streaming_file(
             &existing,
             expected_bytes,
             expected_digest,
+            chunk_bytes,
             priority,
+            before_existing_chunk,
             "existing archive object identity mismatch",
         )?;
-        let mut remaining = expected_bytes;
-        while remaining > 0 {
-            let amount = remaining.min(chunk_bytes as u64);
-            before_chunk(amount)?;
-            remaining -= amount;
-        }
 
         return Ok(());
     }
@@ -715,11 +725,14 @@ fn publish_one_streaming_file(
                 return Err(error.into());
             }
             let existing = open_existing(directory, &final_name)?;
+            let mut no_charge = |_| Ok(());
             verify_existing_streaming_object(
                 &existing,
                 expected_bytes,
                 expected_digest,
+                chunk_bytes,
                 priority,
+                &mut no_charge,
                 "concurrent archive object identity mismatch",
             )?;
         } else {
@@ -740,10 +753,14 @@ fn publish_one_streaming_file(
         if !temp_consumed {
             // SAFETY: directory is open and temp_name is a live C string.
             let unlink = unsafe { libc::unlinkat(directory.as_raw_fd(), temp_name.as_ptr(), 0) };
-            if unlink != 0 && result.is_ok() {
-                return Err(std::io::Error::last_os_error().into());
+            if result.is_ok() {
+                if unlink != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                sync_fd(directory)?;
+            } else {
+                let _ = sync_fd(directory);
             }
-            sync_fd(directory)?;
         }
     }
 
