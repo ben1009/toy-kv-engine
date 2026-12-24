@@ -26285,7 +26285,10 @@ mod tests {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("stopped-data-group.wal");
             let installed = install_empty(&path, header())?;
-            let writer = open_writer(&path, &installed)?.into_parallel()?;
+            let writer =
+                with_v8_requested_config_for_test(WalV8RequestedConfig::candidate(), || {
+                    open_writer(&path, &installed)?.into_parallel()
+                })?;
             writer
                 .io
                 .group_join_micros

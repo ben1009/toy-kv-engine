@@ -34900,13 +34900,19 @@ mod tests {
         assert!(!source_wal_path.exists());
         assert!(!source_wal_path.with_extension("seal").exists());
         assert!(owner.snapshot().source_spool_bytes < before);
-        assert!(
-            !reopened
-                .pitr_manifest_state
-                .lock()
-                .obligations
-                .contains_key(&source_segment_id)
-        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened
+            .pitr_manifest_state
+            .lock()
+            .obligations
+            .contains_key(&source_segment_id)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background PITR maintenance did not finish clearing reclaimed obligation {source_segment_id}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(
             reopened.get(b"v8-key")?,
             Some(bytes::Bytes::from_static(b"v"))
