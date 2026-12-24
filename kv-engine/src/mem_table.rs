@@ -4855,6 +4855,14 @@ pub(crate) fn map_bound(bound: Bound<&[u8]>) -> Bound<Bytes> {
 }
 
 impl MemTable {
+    /// Consume this memtable, synchronously dropping its WAL handle,
+    /// incremental seal worker, and reservation owners while returning the
+    /// underlying [`SkipMap`] so the caller can deallocate its nodes on a
+    /// background drop worker off `state_lock` / `flush_lock`.
+    pub(crate) fn into_map_for_async_drop(self) -> Arc<SkipMap<Bytes, Bytes>> {
+        self.map
+    }
+
     /// Create a new mem-table. `id` is the sst_id when flushing this memtable to SST.
     /// When `vlog_enabled` is true, values are stored with a [`KvKind`] prefix byte.
     pub fn create(id: usize, vlog_enabled: bool) -> Self {

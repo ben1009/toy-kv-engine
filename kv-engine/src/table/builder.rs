@@ -498,11 +498,25 @@ impl SsTableBuilder {
     /// The returned blocks can be inserted into the block cache via
     /// [`BlockCache::backfill`] to warm the cache after flush or compaction.
     pub fn build_with_backfill(
-        mut self,
+        self,
         id: usize,
         block_cache: Option<Arc<BlockCache>>,
         path: impl AsRef<Path>,
     ) -> Result<(SsTable, Vec<Arc<Block>>)> {
+        let (sst, blocks, _) = self.build_with_backfill_and_checksum(id, block_cache, path)?;
+
+        Ok((sst, blocks))
+    }
+
+    /// Builds the SSTable, computes its SHA-256 checksum in memory while the
+    /// encoded buffer is still hot (avoiding a post-write 512 MiB re-read),
+    /// writes it to `path`, and returns `(sst, backfill_blocks, sha256)`.
+    pub fn build_with_backfill_and_checksum(
+        mut self,
+        id: usize,
+        block_cache: Option<Arc<BlockCache>>,
+        path: impl AsRef<Path>,
+    ) -> Result<(SsTable, Vec<Arc<Block>>, [u8; 32])> {
         anyhow::ensure!(
             self.has_data || !self.range_tombstones.is_empty(),
             "cannot build an SST with no point data or range tombstones"
@@ -611,6 +625,8 @@ impl SsTableBuilder {
             buf.put_u8(super::SST_FOOTER_VERSION_V5);
         }
 
+        use sha2::Digest;
+        let checksum: [u8; 32] = sha2::Sha256::digest(&buf).into();
         let file = FileObject::create(path.as_ref(), buf)?;
 
         if self.collect_blocks && self.has_data {
@@ -666,11 +682,41 @@ impl SsTableBuilder {
             mvcc_gc_stats_cache: std::sync::OnceLock::new(),
         };
 
-        Ok((sst, self.collected_blocks))
+        Ok((sst, self.collected_blocks, checksum))
     }
 
     #[cfg(test)]
     pub(crate) fn build_for_test(self, path: impl AsRef<Path>) -> Result<SsTable> {
         self.build(0, None, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key::KeySlice;
+
+    #[test]
+    fn build_with_backfill_and_checksum_matches_file_sha256() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("00001.sst");
+        let mut builder = SsTableBuilder::new(4096);
+        for i in 0..32_u32 {
+            let key = format!("k-{i:04}");
+            let val = format!("v-{i:04}-payload");
+            builder.add(
+                KeySlice::for_testing_from_slice_no_ts(key.as_bytes()),
+                val.as_bytes(),
+            )?;
+        }
+        let (sst, _, checksum) = builder.build_with_backfill_and_checksum(1, None, &path)?;
+        let on_disk = crate::checkpoint::hash_immutable_file(
+            crate::manifest::ImmutableFileKind::Sst,
+            1,
+            &path,
+        )?;
+        assert_eq!(sst.file.size(), on_disk.file_size);
+        assert_eq!(checksum, on_disk.file_checksum);
+        Ok(())
     }
 }
