@@ -521,6 +521,10 @@ def main() -> int:
     args = parser.parse_args()
     sha = args.sha.strip()
 
+    if RESULTS_DIR.exists() and any(RESULTS_DIR.iterdir()):
+        raise RuntimeError(
+            f"Refusing to reuse non-empty results directory: {RESULTS_DIR}"
+        )
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     DB_ROOT.mkdir(parents=True, exist_ok=True)
