@@ -13,10 +13,10 @@ Background incremental V8 seal building (`v8-inc-seal`) **eliminated multi-secon
 
 | Cell (`512 MiB` Segment) | Arm | `seal_prepare_full_ms` | `seal_total_full_ms` | Background Scanned | Rotation Tail | Quota Pauses |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `C512 / 1 KiB` | A (OFF, 3 rot) | 2,052.4–2,154.6 | 2,081.6–2,185.9 | 0 B | 534.4–536.9 MiB | 0 |
-| `C512 / 1 KiB` | B (ON, 2 rot) | **15.6–24.8** | **44.7–53.1** | **536.86 MiB (100.00%)** | **0 B** | **0** |
-| `C512 / 256 B` | A (OFF, 2 rot) | 2,723.5–2,772.4 | 2,789.9–2,842.9 | 0 B | 536.0–536.9 MiB | 0 |
-| `C512 / 256 B` | B (ON, 2 rot) | **48.9–64.0** | **111.9–132.8** | **535.69–536.86 MiB (99.94–100.00%)** | **0–323.6 KiB** | **0** |
+| `C512 / 1 KiB` | A (OFF, 3 rot) | 2,052.4–2,154.6 | 2,081.6–2,185.9 | 0 B | 509.6–512.0 MiB | 0 |
+| `C512 / 1 KiB` | B (ON, 2 rot) | **15.6–24.8** | **44.7–53.1** | **511.99 MiB (100.00%)** | **0 B** | **0** |
+| `C512 / 256 B` | A (OFF, 2 rot) | 2,723.5–2,772.4 | 2,789.9–2,842.9 | 0 B | 511.1–512.0 MiB | 0 |
+| `C512 / 256 B` | B (ON, 2 rot) | **48.9–64.0** | **111.9–132.8** | **510.87–511.99 MiB (99.94–100.00%)** | **0–316.0 KiB** | **0** |
 
 ### Formal Throughput & Latency (12 runs, `--no-default-features`, 3 interleaved counterbalanced reps)
 
@@ -30,7 +30,7 @@ Background incremental V8 seal building (`v8-inc-seal`) **eliminated multi-secon
 ### Key Observation: Next Bottleneck Is Clearly RFS3 (Archive Decoupling)
 
 - On `C512 / 1 KiB` Arm B, `seal_prepare_full_ms` dropped from **`~2.1 s` to `15.6–24.8 ms`**, yet `Max` latency increased from **`4,307.6 ms` → `6,097.0 ms`** and peak RSS rose from **`2,204 MiB` → `4,126 MiB`**.
-- `rotation_events.csv` shows `archive_clipped_ms` takes **`3.13–3.48 s` (`1 KiB`)** and **`3.91–4.50 s` (`256 B`)** per segment. With the 2.1 s `seal_prepare` pause removed, writers fill successor segments faster than PITR archiving drains completed segments, shifting the tail stall to the serialized archive pipeline.
+- `rotation_events.csv` shows `archive_clipped_ms` takes **at least `3.13–3.48 s` (`1 KiB`)** and **`3.91–4.50 s` (`256 B`)** per segment inside the 10-second measurement window (window-clipped lower bounds, not full unclipped archive durations). With the 2.1 s `seal_prepare` pause removed, writers fill successor segments faster than PITR archiving drains completed segments, shifting the tail stall to the serialized archive pipeline.
 - This directly confirms **RFS3 (decoupling Archive from Rotation)** as the next optimization step.
 
 ## Environment & Methodology
@@ -42,7 +42,8 @@ Background incremental V8 seal building (`v8-inc-seal`) **eliminated multi-secon
   `--bench wal_async_point --threads 512 --value-size <V> --pitr --pitr-format v8 --wal --wal-io-mode parallel --compaction none --memtable-limit 8 --tokio-threads 8 --pitr-max-segment-bytes 536870912 --target-sst-size 536870912 --timed-steady --warmup-secs 2 --measurement-secs 10 --latency-sample-every 10 --output json`
 - **Accounting notes**:
   - `cpu_us_per_op` is blank in `runs.csv` because this `--timed-steady` build mode did not emit that field.
-  - `v8_inc_seal_cpu_pct` reported `0.0%` during the single 7.5 s `/proc/<pid>/task` sampling interval because the `v8-inc-seal` thread exits/re-spawns per rotation and is lightweight relative to the 100 ms polling window.
+  - `v8_inc_seal_cpu_pct` reported `0.0%` in the `/proc/<pid>/task` snapshot solely because the per-segment `v8-inc-seal` thread exits and respawns across rotations between the two snapshot timestamps (`t0+3s` and `t0+10.5s`); this does **not** prove zero CPU overhead from incremental scanning.
+  - `archive_clipped_ms` is clipped to the 10-second measurement window and is therefore a lower bound on full archive duration for events spanning the window boundary.
   - Per-segment WAL SQE counter deltas are omitted whenever `rotation_event_count > 0` because counters reset on segment rotation.
 
 ## Full Run Matrix (12 Formal + 4 Diagnostic, Counterbalanced)
