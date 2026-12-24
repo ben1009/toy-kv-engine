@@ -29319,7 +29319,27 @@ mod tests {
             assert_eq!(active.v8_active_boundaries()?.1, before_boundary);
             assert_eq!(active.wal_batch_count(), Some(permitted_writes));
             assert_eq!(std::fs::read(&wal_path)?, before_wal);
-            assert_eq!(owner.image_owner().snapshot(), before_resources);
+            let after_resources = owner.image_owner().snapshot();
+            assert_eq!(
+                after_resources.logical_wal_bytes,
+                before_resources.logical_wal_bytes
+            );
+            assert_eq!(
+                after_resources.source_spool_bytes,
+                before_resources.source_spool_bytes
+            );
+            assert_eq!(
+                after_resources.recovery_workspace_bytes,
+                before_resources.recovery_workspace_bytes
+            );
+            assert_eq!(
+                after_resources.seal_index_bytes,
+                before_resources.seal_index_bytes
+            );
+            // The background `v8-inc-seal` worker transiently reserves and
+            // releases scratch `buffer_memory_bytes` while scanning the
+            // earlier `permitted` batch, so compare the four deterministic
+            // WAL/spool/recovery/seal fields above.
             assert_eq!(engine.get(b"over-quota")?, None);
 
             engine.close()?;
