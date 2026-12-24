@@ -47,6 +47,9 @@ pub struct RotationEventSnapshot {
     pub incremental_seal_rotation_tail_bytes: u64,
     pub incremental_seal_quota_pause_count: u64,
     pub incremental_seal_fallback_reason: &'static str,
+    pub archive_async_enqueued: bool,
+    pub archive_queue_depth_at_enqueue: u64,
+    pub archive_backpressure_wait_ns: u64,
 }
 
 /// RAII guard that removes an active span on drop and folds its clipped
@@ -266,6 +269,28 @@ impl RotationFlushStallProfile {
             .find(|e| e.segment_id == segment_id)
         {
             ev.archive_ns = ev.archive_ns.saturating_add(ns);
+        }
+    }
+
+    /// Annotate the latest rotation event for `segment_id` with asynchronous
+    /// archive enqueue metadata.
+    pub fn annotate_last_rotation_archive_enqueue(
+        &self,
+        segment_id: u64,
+        enqueued: bool,
+        queue_depth: u64,
+        backpressure_wait_ns: u64,
+    ) {
+        let mut state = self.state.lock();
+        if let Some(ev) = state
+            .rotation_events
+            .iter_mut()
+            .rev()
+            .find(|e| e.segment_id == segment_id)
+        {
+            ev.archive_async_enqueued = enqueued;
+            ev.archive_queue_depth_at_enqueue = queue_depth;
+            ev.archive_backpressure_wait_ns = backpressure_wait_ns;
         }
     }
 
