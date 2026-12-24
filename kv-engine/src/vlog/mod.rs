@@ -531,6 +531,12 @@ pub struct ValueLog {
     /// vLog files pinned by an in-flight checkpoint. Physical deletion is
     /// deferred until the checkpoint has copied or linked the selected files.
     checkpoint_pins: Mutex<VlogFilePins>,
+    /// vLog files written by an in-flight memtable flush before its
+    /// `ManifestRecord::FlushV3` commits. Protects uncommitted outputs from
+    /// orphan cleanup / deferred deletion without registering them in
+    /// `references` (where concurrent GC rewrites would diverge from manifest
+    /// replay).
+    in_flight_flush_pins: Mutex<AHashMap<u32, usize>>,
     /// Per-file GC locks to prevent concurrent GC on the same file.
     /// Shared across all GarbageCollector instances.
     gc_locks: Mutex<AHashSet<u32>>,
@@ -646,6 +652,7 @@ impl ValueLog {
             pending_deletions: Mutex::new(Vec::new()),
             pending_retirements: Mutex::new(Vec::new()),
             checkpoint_pins: Mutex::new(VlogFilePins::default()),
+            in_flight_flush_pins: Mutex::new(AHashMap::new()),
             gc_locks: Mutex::new(AHashSet::new()),
             gc_entries_rewritten: AtomicU64::new(0),
             gc_bytes_rewritten: AtomicU64::new(0),
@@ -857,6 +864,39 @@ impl ValueLog {
 
     pub(crate) fn is_file_pinned_for_checkpoint(&self, file_id: u32) -> bool {
         self.checkpoint_pins.lock().is_file_pinned(file_id)
+    }
+
+    /// Pin newly written vLog files for an in-flight flush before its manifest
+    /// record commits so orphan cleanup and deferred reclamation leave them
+    /// intact without exposing the uncommitted SST to GC reference rewrites.
+    pub(crate) fn pin_in_flight_files(&self, file_ids: &[u32]) {
+        if file_ids.is_empty() {
+            return;
+        }
+        let mut pins = self.in_flight_flush_pins.lock();
+        for &id in file_ids {
+            *pins.entry(id).or_insert(0) += 1;
+        }
+    }
+
+    /// Release pins acquired by [`Self::pin_in_flight_files`].
+    pub(crate) fn unpin_in_flight_files(&self, file_ids: &[u32]) {
+        if file_ids.is_empty() {
+            return;
+        }
+        let mut pins = self.in_flight_flush_pins.lock();
+        for &id in file_ids {
+            if let Some(count) = pins.get_mut(&id) {
+                *count -= 1;
+                if *count == 0 {
+                    pins.remove(&id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn is_file_pinned_in_flight(&self, file_id: u32) -> bool {
+        self.in_flight_flush_pins.lock().contains_key(&file_id)
     }
 
     /// Remove a vLog file from disk and the reader cache.
@@ -1098,7 +1138,9 @@ impl ValueLog {
         {
             return Ok(false);
         }
-        if self.is_file_pinned_for_checkpoint(entry.file_id) {
+        if self.is_file_pinned_for_checkpoint(entry.file_id)
+            || self.is_file_pinned_in_flight(entry.file_id)
+        {
             return Ok(false);
         }
         self.remove_file(entry.file_id)?;
@@ -1119,6 +1161,7 @@ impl ValueLog {
             };
             if !preserve.contains(&file_id)
                 && !self.is_file_pinned_for_checkpoint(file_id)
+                && !self.is_file_pinned_in_flight(file_id)
                 && self
                     .get_ssts_referencing(file_id)
                     .unwrap_or_default()

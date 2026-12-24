@@ -1982,7 +1982,7 @@ impl Manifest {
         Ok(())
     }
 
-    fn mark_durability_uncertain(&self) {
+    pub(crate) fn mark_durability_uncertain(&self) {
         self.durability_uncertain.store(true, Ordering::Release);
     }
 
