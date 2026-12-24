@@ -2072,6 +2072,8 @@ pub(crate) struct LsmStorageInner {
     #[cfg(test)]
     flush_phase2_pause: Mutex<Option<Arc<FlushPhase2Pause>>>,
     #[cfg(test)]
+    flush_entry_count: AtomicUsize,
+    #[cfg(test)]
     pub(crate) v8_exclusive_pending_retries: AtomicUsize,
     #[cfg(test)]
     pub(crate) v8_successor_live_seal_reuse_count: AtomicUsize,
@@ -17308,6 +17310,8 @@ impl LsmStorageInner {
             #[cfg(test)]
             flush_phase2_pause: Mutex::new(None),
             #[cfg(test)]
+            flush_entry_count: AtomicUsize::new(0),
+            #[cfg(test)]
             v8_exclusive_pending_retries: AtomicUsize::new(0),
             #[cfg(test)]
             v8_successor_live_seal_reuse_count: AtomicUsize::new(0),
@@ -24890,6 +24894,9 @@ impl LsmStorageInner {
             .rotation_flush_stall
             .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushTotal);
 
+        #[cfg(test)]
+        self.flush_entry_count.fetch_add(1, Ordering::Release);
+
         // Single ordered flush gate: prevents duplicate flush of the same
         // immutable memtable and preserves FIFO SST publication order without
         // holding `state_lock` across SST build, hashing, and I/O.
@@ -24977,6 +24984,14 @@ impl LsmStorageInner {
         };
         #[cfg(not(target_os = "linux"))]
         let _ = pitr_segment_id_opt;
+
+        // Refuse new SST/vLog writes while a prior FlushV3 append may already
+        // be durable so a retry cannot overwrite the SST path or allocate an
+        // undeclared vLog file.
+        self.manifest
+            .as_ref()
+            .expect("manifest initialized")
+            .ensure_durability_certain()?;
 
         #[cfg(feature = "bench")]
         let _flush_build_guard = self
@@ -25111,11 +25126,37 @@ impl LsmStorageInner {
         next_state.merge_immutable_file_metadata(flushed_metadata.clone())?;
         next_state.refresh_sst_stats();
 
+        let manifest = self.manifest.as_ref().expect("manifest initialized");
+        let length_before = manifest.current_length()?;
         let manifest_record = ManifestRecord::FlushV3(sst_id, vlog_ids.clone(), flushed_metadata);
-        self.manifest
-            .as_ref()
-            .expect("manifest initialized")
-            .add_record(&state_lock, manifest_record)?;
+        if let Err(error) =
+            manifest.add_records(&state_lock, std::slice::from_ref(&manifest_record))
+        {
+            match manifest
+                .revalidate_appended_records(std::slice::from_ref(&manifest_record), length_before)
+            {
+                Ok(true) => {
+                    // The record is already present on disk despite the
+                    // write/sync error. Register formal vLog refs and publish
+                    // state so runtime stays aligned with manifest replay, then
+                    // return the original error.
+                    if let Some(ref vlog) = self.vlog
+                        && !vlog_ids.is_empty()
+                    {
+                        vlog.register_sst_references(sst_id, &vlog_ids);
+                    }
+                    self.state.store(Arc::new(next_state));
+                    drop(in_flight_vlog_pin_guard);
+                    return Err(error);
+                }
+                Ok(false) => return Err(error),
+                Err(reval_error) => {
+                    return Err(error.context(format!(
+                        "manifest FlushV3 revalidation failed: {reval_error:#}"
+                    )));
+                }
+            }
+        }
         if let Some(ref vlog) = self.vlog
             && !vlog_ids.is_empty()
         {
@@ -30134,9 +30175,30 @@ mod tests {
 
         // Second flush must serialize on `flush_lock` and must NOT publish imm1
         // ahead of imm0.
+        assert!(
+            engine.inner.flush_lock.try_lock().is_none(),
+            "flush_lock must remain held by Thread A while paused in Phase 2"
+        );
+        let entry_before = engine
+            .inner
+            .flush_entry_count
+            .load(std::sync::atomic::Ordering::Acquire);
         let flush_b_inner = Arc::clone(&engine.inner);
         let flush_b = std::thread::spawn(move || flush_b_inner.force_flush_next_imm_memtable());
-        std::thread::sleep(Duration::from_millis(50));
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while engine
+            .inner
+            .flush_entry_count
+            .load(std::sync::atomic::Ordering::Acquire)
+            <= entry_before
+        {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "Thread B did not enter force_flush_next_imm_memtable"
+            );
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
         {
             let state = engine.inner.state.load();
             assert!(
