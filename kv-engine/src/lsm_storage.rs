@@ -24872,18 +24872,15 @@ impl LsmStorageInner {
     ///   (dropping both `state_lock` and `flush_lock` before segment bookkeeping or non-PITR WAL
     ///   unlink).
     pub fn force_flush_next_imm_memtable(&self) -> Result<()> {
-        struct FlushVlogRefGuard<'a> {
+        struct InFlightVlogPinGuard<'a> {
             vlog: Option<&'a ValueLog>,
-            sst_id: usize,
-            committed: bool,
+            vlog_ids: Vec<u32>,
         }
 
-        impl Drop for FlushVlogRefGuard<'_> {
+        impl Drop for InFlightVlogPinGuard<'_> {
             fn drop(&mut self) {
-                if !self.committed
-                    && let Some(vlog) = self.vlog
-                {
-                    vlog.unregister_sst_references(self.sst_id);
+                if let Some(vlog) = self.vlog {
+                    vlog.unpin_in_flight_files(&self.vlog_ids);
                 }
             }
         }
@@ -24896,7 +24893,13 @@ impl LsmStorageInner {
         // Single ordered flush gate: prevents duplicate flush of the same
         // immutable memtable and preserves FIFO SST publication order without
         // holding `state_lock` across SST build, hashing, and I/O.
+        #[cfg(feature = "bench")]
+        let _flush_lock_wait_guard = self
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushWaitFlushLock);
         let flush_lock = self.flush_lock.lock();
+        #[cfg(feature = "bench")]
+        drop(_flush_lock_wait_guard);
 
         // Phase 1: briefly hold `state_lock` to select the oldest immutable
         // memtable (or pop an empty one).
@@ -24975,19 +24978,13 @@ impl LsmStorageInner {
         #[cfg(not(target_os = "linux"))]
         let _ = pitr_segment_id_opt;
 
-        #[cfg(test)]
-        if let Some(pause) = self.flush_phase2_pause.lock().clone() {
-            pause.on_phase2(sst_id);
-        }
-
         #[cfg(feature = "bench")]
         let _flush_build_guard = self
             .rotation_flush_stall
             .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushBuildSst);
-        let mut vlog_ref_guard = FlushVlogRefGuard {
+        let mut in_flight_vlog_pin_guard = InFlightVlogPinGuard {
             vlog: None,
-            sst_id,
-            committed: false,
+            vlog_ids: Vec::new(),
         };
         let (sst, vlog_ids) = if let Some(ref vlog) = self.vlog {
             let vlog_file_id = vlog.next_file_id();
@@ -25022,11 +25019,17 @@ impl LsmStorageInner {
                 crate::chaos::failpoint::fail_point!("vlog.after_append_before_index_publish");
             }
 
-            // Register vLog references with RAII rollback if Phase 2 or Phase 3
-            // fails before `ManifestRecord::FlushV3` is committed.
+            // Pin uncommitted vLog outputs against orphan cleanup and deferred
+            // deletion WITHOUT registering `sst_id` in `VlogReferences` yet.
+            // Formal registration happens in Phase 3 after `ManifestRecord::FlushV3`
+            // commits so concurrent GC rewrites cannot diverge from manifest replay.
             if !vlog_ids.is_empty() {
-                vlog.register_sst_references(sst_id, &vlog_ids);
-                vlog_ref_guard.vlog = Some(vlog.as_ref());
+                let mut unique_ids = vlog_ids.clone();
+                unique_ids.sort_unstable();
+                unique_ids.dedup();
+                vlog.pin_in_flight_files(&unique_ids);
+                in_flight_vlog_pin_guard.vlog = Some(vlog.as_ref());
+                in_flight_vlog_pin_guard.vlog_ids = unique_ids;
             }
             // Persist the vLog index for faster GC
             if !vlog_index_entries.is_empty()
@@ -25060,14 +25063,19 @@ impl LsmStorageInner {
         #[cfg(feature = "bench")]
         drop(_flush_build_guard);
 
+        #[cfg(test)]
+        if let Some(pause) = self.flush_phase2_pause.lock().clone() {
+            pause.on_phase2(sst_id);
+        }
+
         #[cfg(feature = "chaos-testing")]
         {
             crate::chaos::failpoint::fail_point!("flush.after_sst_sync_before_manifest");
         }
 
         // Phase 3: briefly re-acquire `state_lock` to validate the oldest
-        // immutable memtable, commit the manifest record, publish state, and
-        // finish PITR source reclamation.
+        // immutable memtable, commit the manifest record, register formal vLog
+        // references, publish state, and finish PITR source reclamation.
         #[cfg(feature = "bench")]
         let _flush_wait_guard = self
             .rotation_flush_stall
@@ -25103,13 +25111,18 @@ impl LsmStorageInner {
         next_state.merge_immutable_file_metadata(flushed_metadata.clone())?;
         next_state.refresh_sst_stats();
 
-        let manifest_record = ManifestRecord::FlushV3(sst_id, vlog_ids, flushed_metadata);
+        let manifest_record = ManifestRecord::FlushV3(sst_id, vlog_ids.clone(), flushed_metadata);
         self.manifest
             .as_ref()
             .expect("manifest initialized")
             .add_record(&state_lock, manifest_record)?;
-        vlog_ref_guard.committed = true;
+        if let Some(ref vlog) = self.vlog
+            && !vlog_ids.is_empty()
+        {
+            vlog.register_sst_references(sst_id, &vlog_ids);
+        }
         self.state.store(Arc::new(next_state));
+        drop(in_flight_vlog_pin_guard);
 
         // Check if manifest needs snapshotting after flush
         self.maybe_snapshot_manifest(&state_lock)?;
@@ -30244,6 +30257,126 @@ mod tests {
             KvEngine::open_with_wal_io_mode(&database, options, crate::wal::WalIoMode::Leader)?;
         assert_eq!(reopened.get(b"k0")?.as_deref(), Some(&b"v0"[..]));
         assert_eq!(reopened.get(b"k1")?.as_deref(), Some(&b"v1"[..]));
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn flush_phase2_concurrent_vlog_gc_preserves_reference_consistency_on_reopen()
+    -> anyhow::Result<()> {
+        use std::collections::HashSet;
+        use std::time::Duration;
+
+        struct PauseReleaseGuard(Arc<super::FlushPhase2Pause>);
+        impl Drop for PauseReleaseGuard {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        let directory = tempdir()?;
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            compaction_options: super::CompactionOptions::NoCompaction,
+            value_separation: Some(crate::vlog::ValueSeparationOptions {
+                enabled: true,
+                min_value_size: 64,
+                gc_threshold_ratio: 0.0,
+                ..Default::default()
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = KvEngine::open(directory.path(), options.clone())?;
+        let vlog = engine.inner.vlog.as_ref().expect("vLog must be enabled");
+
+        let val_stale_v1 = vec![b'a'; 256];
+        let val_live = vec![b'b'; 256];
+        let val_stale_v2 = vec![b'c'; 256];
+        let val_new = vec![b'd'; 256];
+
+        // Flush sst0 with k_stale (v1) and k_live into vlog0.
+        engine.put(b"k_stale", &val_stale_v1)?;
+        engine.put(b"k_live", &val_live)?;
+        {
+            let lock = engine.inner.state_lock.lock();
+            engine.inner.force_freeze_memtable(&lock)?;
+        }
+        engine.inner.force_flush_next_imm_memtable()?;
+
+        // Overwrite k_stale (v2) and insert k_new into imm1.
+        engine.put(b"k_stale", &val_stale_v2)?;
+        engine.put(b"k_new", &val_new)?;
+        let imm1_id = engine.inner.state.load().memtable.id();
+        {
+            let lock = engine.inner.state_lock.lock();
+            engine.inner.force_freeze_memtable(&lock)?;
+        }
+
+        let pause = super::FlushPhase2Pause::new(Some(imm1_id));
+        let _release_guard = PauseReleaseGuard(Arc::clone(&pause));
+        *engine.inner.flush_phase2_pause.lock() = Some(Arc::clone(&pause));
+
+        let flush_inner = Arc::clone(&engine.inner);
+        let flush_handle = std::thread::spawn(move || flush_inner.force_flush_next_imm_memtable());
+
+        assert_eq!(
+            pause.wait_until_paused(Duration::from_secs(5)),
+            Some(imm1_id),
+            "imm1 flush must pause in Phase 2 after building and pinning vLog outputs"
+        );
+        assert!(
+            vlog.get_sst_references(imm1_id).is_none(),
+            "uncommitted SST references must not be registered before Manifest commit"
+        );
+        assert_eq!(
+            vlog.cleanup_orphan_vlog_files(&HashSet::new())?,
+            0,
+            "in-flight flush pins must protect uncommitted vLog files from orphan cleanup"
+        );
+
+        // Concurrent vLog GC while imm1 is paused in Phase 2 must NOT mutate
+        // imm1's uncommitted reference set.
+        let gc = crate::vlog::gc::GarbageCollector::new(vlog, &engine.inner, 0.0);
+        let gc_results = gc.gc_all()?;
+        assert!(
+            !gc_results.is_empty(),
+            "expected GC to compact stale vlog0 while imm1 is paused in Phase 2"
+        );
+        assert!(
+            vlog.get_sst_references(imm1_id).is_none(),
+            "GC must not attach rewritten vLog files to uncommitted imm1"
+        );
+
+        pause.release();
+        *engine.inner.flush_phase2_pause.lock() = None;
+        flush_handle.join().expect("flush thread panicked")?;
+
+        let mut runtime_refs = vlog
+            .get_sst_references(imm1_id)
+            .expect("committed imm1 must have registered vLog references");
+        assert!(!runtime_refs.is_empty());
+        runtime_refs.sort_unstable();
+
+        engine.close()?;
+        let reopened = KvEngine::open(directory.path(), options)?;
+        let reopened_vlog = reopened.inner.vlog.as_ref().expect("vLog must be enabled");
+        let mut reopened_refs = reopened_vlog
+            .get_sst_references(imm1_id)
+            .expect("reopened imm1 must replay vLog references from manifest");
+        reopened_refs.sort_unstable();
+        assert_eq!(
+            reopened_refs, runtime_refs,
+            "runtime vLog references for imm1 must match manifest replay on reopen"
+        );
+        assert_eq!(
+            reopened.get(b"k_stale")?.as_deref(),
+            Some(val_stale_v2.as_slice())
+        );
+        assert_eq!(
+            reopened.get(b"k_live")?.as_deref(),
+            Some(val_live.as_slice())
+        );
+        assert_eq!(reopened.get(b"k_new")?.as_deref(), Some(val_new.as_slice()));
         reopened.close()?;
         Ok(())
     }

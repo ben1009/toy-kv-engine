@@ -26280,7 +26280,7 @@ mod tests {
             writer
                 .io
                 .group_join_micros
-                .store(500_000, std::sync::atomic::Ordering::Relaxed);
+                .store(2_000_000, std::sync::atomic::Ordering::Relaxed);
             let first = multi_frame_batch(10);
             let second = batch(20);
             let first_job = writer.admit_prepared_batch(

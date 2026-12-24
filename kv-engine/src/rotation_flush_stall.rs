@@ -106,9 +106,10 @@ pub enum StallPhaseId {
     FlushBuildSst = 17,
     FlushManifestAndPublish = 18,
     FlushTotal = 19,
+    FlushWaitFlushLock = 20,
 }
 
-const NUM_STALL_PHASES: usize = 20;
+const NUM_STALL_PHASES: usize = 21;
 
 #[derive(Debug, Default)]
 struct StallProfileState {
@@ -141,6 +142,7 @@ pub struct RotationFlushStallSnapshot {
     pub v8_seal_total: StallPhaseSnapshot,
     pub pitr_archive_total: StallPhaseSnapshot,
     pub flush_wait_state_lock: StallPhaseSnapshot,
+    pub flush_wait_flush_lock: StallPhaseSnapshot,
     pub flush_build_sst: StallPhaseSnapshot,
     pub flush_manifest_and_publish: StallPhaseSnapshot,
     pub flush_total: StallPhaseSnapshot,
@@ -362,6 +364,7 @@ impl RotationFlushStallProfile {
             v8_seal_total: stats[StallPhaseId::V8SealTotal as usize],
             pitr_archive_total: stats[StallPhaseId::PitrArchiveTotal as usize],
             flush_wait_state_lock: stats[StallPhaseId::FlushWaitStateLock as usize],
+            flush_wait_flush_lock: stats[StallPhaseId::FlushWaitFlushLock as usize],
             flush_build_sst: stats[StallPhaseId::FlushBuildSst as usize],
             flush_manifest_and_publish: stats[StallPhaseId::FlushManifestAndPublish as usize],
             flush_total: stats[StallPhaseId::FlushTotal as usize],
