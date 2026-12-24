@@ -24879,11 +24879,14 @@ impl LsmStorageInner {
         struct InFlightVlogPinGuard<'a> {
             vlog: Option<&'a ValueLog>,
             vlog_ids: Vec<u32>,
+            keep_pinned: bool,
         }
 
         impl Drop for InFlightVlogPinGuard<'_> {
             fn drop(&mut self) {
-                if let Some(vlog) = self.vlog {
+                if !self.keep_pinned
+                    && let Some(vlog) = self.vlog
+                {
                     vlog.unpin_in_flight_files(&self.vlog_ids);
                 }
             }
@@ -25000,6 +25003,7 @@ impl LsmStorageInner {
         let mut in_flight_vlog_pin_guard = InFlightVlogPinGuard {
             vlog: None,
             vlog_ids: Vec::new(),
+            keep_pinned: false,
         };
         let (sst, vlog_ids) = if let Some(ref vlog) = self.vlog {
             let vlog_file_id = vlog.next_file_id();
@@ -25136,21 +25140,30 @@ impl LsmStorageInner {
                 .revalidate_appended_records(std::slice::from_ref(&manifest_record), length_before)
             {
                 Ok(true) => {
-                    // The record is already present on disk despite the
-                    // write/sync error. Register formal vLog refs and publish
-                    // state so runtime stays aligned with manifest replay, then
-                    // return the original error.
-                    if let Some(ref vlog) = self.vlog
-                        && !vlog_ids.is_empty()
-                    {
-                        vlog.register_sst_references(sst_id, &vlog_ids);
-                    }
-                    self.state.store(Arc::new(next_state));
-                    drop(in_flight_vlog_pin_guard);
+                    // The complete FlushV3 record is present on disk, but
+                    // durability is uncertain (e.g. failure before or during
+                    // fsync). Fail closed: latch durability uncertain so no
+                    // later mutation, Phase-2 retry, or WAL reclamation can
+                    // proceed, keep imm_memtable unpublished, and retain the
+                    // in-flight vLog pins until reopen reconciles state.
+                    manifest.mark_durability_uncertain();
+                    in_flight_vlog_pin_guard.keep_pinned = true;
+                    return Err(error.context(
+                        "manifest FlushV3 append is present but durability is uncertain; reopen required",
+                    ));
+                }
+                Ok(false) => {
+                    // Confirmed absent or safely truncated + synced back to
+                    // `length_before`; leave state/refs untouched and release
+                    // the in-flight vLog pins on drop so callers may retry.
                     return Err(error);
                 }
-                Ok(false) => return Err(error),
                 Err(reval_error) => {
+                    // Cannot determine manifest state (e.g. shrink or failed
+                    // truncation/sync). Fail closed to prevent subsequent
+                    // appends from corrupting the manifest further.
+                    manifest.mark_durability_uncertain();
+                    in_flight_vlog_pin_guard.keep_pinned = true;
                     return Err(error.context(format!(
                         "manifest FlushV3 revalidation failed: {reval_error:#}"
                     )));
@@ -30365,7 +30378,19 @@ mod tests {
         }
         engine.inner.force_flush_next_imm_memtable()?;
 
-        // Overwrite k_stale (v2) and insert k_new into imm1.
+        // Run an initial GC pass so live entries are rewritten into an
+        // existing vLog file (vlog_gc) and CAS-inserted as ValuePointers into
+        // the active memtable. When imm1 is flushed below, it will reference
+        // BOTH that existing vLog file and its newly created vLog file.
+        let initial_gc = crate::vlog::gc::GarbageCollector::new(vlog, &engine.inner, 0.0);
+        let initial_gc_results = initial_gc.gc_all()?;
+        assert!(
+            !initial_gc_results.is_empty(),
+            "expected initial GC pass to rewrite sst0 entries into an existing vLog file"
+        );
+
+        // Overwrite k_stale (v2) and insert k_new into imm1 alongside the
+        // GC-rewritten ValuePointer(s) already in the active memtable.
         engine.put(b"k_stale", &val_stale_v2)?;
         engine.put(b"k_new", &val_new)?;
         let imm1_id = engine.inner.state.load().memtable.id();
@@ -30416,7 +30441,10 @@ mod tests {
         let mut runtime_refs = vlog
             .get_sst_references(imm1_id)
             .expect("committed imm1 must have registered vLog references");
-        assert!(!runtime_refs.is_empty());
+        assert!(
+            runtime_refs.len() >= 2,
+            "expected imm1 to reference both an existing GC vLog file and a new vLog file, got {runtime_refs:?}"
+        );
         runtime_refs.sort_unstable();
 
         engine.close()?;
@@ -30439,6 +30467,175 @@ mod tests {
             Some(val_live.as_slice())
         );
         assert_eq!(reopened.get(b"k_new")?.as_deref(), Some(val_new.as_slice()));
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn flush_phase3_manifest_sync_failure_marks_durability_uncertain_and_blocks_retry()
+    -> anyhow::Result<()> {
+        use std::collections::HashSet;
+
+        fn count_vlog_files(dir: &std::path::Path) -> usize {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("vlog"))
+                .count()
+        }
+
+        let directory = tempdir()?;
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            compaction_options: super::CompactionOptions::NoCompaction,
+            value_separation: Some(crate::vlog::ValueSeparationOptions {
+                enabled: true,
+                min_value_size: 64,
+                gc_threshold_ratio: 0.0,
+                ..Default::default()
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = KvEngine::open(directory.path(), options.clone())?;
+        let vlog = engine.inner.vlog.as_ref().expect("vLog must be enabled");
+        let val = vec![b'x'; 256];
+        engine.put(b"k0", &val)?;
+        let imm0_id = engine.inner.state.load().memtable.id();
+        {
+            let lock = engine.inner.state_lock.lock();
+            engine.inner.force_freeze_memtable(&lock)?;
+        }
+
+        crate::manifest::set_manifest_sync_failure(&directory.path().join("MANIFEST"));
+        let err = engine
+            .inner
+            .force_flush_next_imm_memtable()
+            .expect_err("manifest sync failure must fail the flush");
+        assert!(
+            format!("{err:#}").contains("durability is uncertain"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            engine
+                .inner
+                .manifest
+                .as_ref()
+                .expect("manifest initialized")
+                .ensure_durability_certain()
+                .is_err(),
+            "manifest must be latched durability uncertain"
+        );
+        assert_eq!(
+            engine.inner.state.load().imm_memtables.len(),
+            1,
+            "imm0 must stay unpublished when FlushV3 durability is uncertain"
+        );
+        assert!(
+            vlog.get_sst_references(imm0_id).is_none(),
+            "imm0 must not register formal vLog refs when FlushV3 durability is uncertain"
+        );
+        assert_eq!(
+            vlog.cleanup_orphan_vlog_files(&HashSet::new())?,
+            0,
+            "uncertain flush vLog output must remain pinned against orphan cleanup"
+        );
+
+        let vlog_count_before = count_vlog_files(&vlog.path);
+        assert!(
+            engine.inner.force_flush_next_imm_memtable().is_err(),
+            "retry after durability-uncertain FlushV3 must fail closed"
+        );
+        assert_eq!(
+            count_vlog_files(&vlog.path),
+            vlog_count_before,
+            "Phase 2 must not allocate a new vLog file when manifest durability is uncertain"
+        );
+
+        drop(engine);
+        let reopened = KvEngine::open(directory.path(), options)?;
+        assert_eq!(reopened.get(b"k0")?.as_deref(), Some(val.as_slice()));
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "chaos-testing")]
+    #[test]
+    fn failpoint_flush_phase3_manifest_after_append_before_sync_marks_uncertain()
+    -> anyhow::Result<()> {
+        use std::collections::HashSet;
+
+        struct FailpointCleanup(&'static str);
+        impl Drop for FailpointCleanup {
+            fn drop(&mut self) {
+                fail::remove(self.0);
+            }
+        }
+
+        fn count_vlog_files(dir: &std::path::Path) -> usize {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("vlog"))
+                .count()
+        }
+
+        let directory = tempdir()?;
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            compaction_options: super::CompactionOptions::NoCompaction,
+            value_separation: Some(crate::vlog::ValueSeparationOptions {
+                enabled: true,
+                min_value_size: 64,
+                gc_threshold_ratio: 0.0,
+                ..Default::default()
+            }),
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = KvEngine::open(directory.path(), options.clone())?;
+        let vlog = engine.inner.vlog.as_ref().expect("vLog must be enabled");
+        let val = vec![b'y'; 256];
+        engine.put(b"k0", &val)?;
+        let imm0_id = engine.inner.state.load().memtable.id();
+        {
+            let lock = engine.inner.state_lock.lock();
+            engine.inner.force_freeze_memtable(&lock)?;
+        }
+
+        // Fail after append and before `sync_locked_file()`, so `add_records`
+        // itself has NOT yet latched `durability_uncertain`.
+        fail::cfg("manifest.after_append_before_sync", "1*return")
+            .map_err(|e| anyhow::anyhow!("failed to configure failpoint: {e}"))?;
+        let _cleanup = FailpointCleanup("manifest.after_append_before_sync");
+
+        let err = engine
+            .inner
+            .force_flush_next_imm_memtable()
+            .expect_err("after_append_before_sync failpoint must fail the flush");
+        assert!(
+            format!("{err:#}").contains("durability is uncertain"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            engine
+                .inner
+                .manifest
+                .as_ref()
+                .expect("manifest initialized")
+                .ensure_durability_certain()
+                .is_err(),
+            "Ok(true) revalidation branch must latch durability uncertain even when the error occurred before sync_locked_file"
+        );
+        assert_eq!(engine.inner.state.load().imm_memtables.len(), 1);
+        assert!(vlog.get_sst_references(imm0_id).is_none());
+        assert_eq!(vlog.cleanup_orphan_vlog_files(&HashSet::new())?, 0);
+
+        let vlog_count_before = count_vlog_files(&vlog.path);
+        assert!(engine.inner.force_flush_next_imm_memtable().is_err());
+        assert_eq!(count_vlog_files(&vlog.path), vlog_count_before);
+
+        drop(engine);
+        let reopened = KvEngine::open(directory.path(), options)?;
+        assert_eq!(reopened.get(b"k0")?.as_deref(), Some(val.as_slice()));
         reopened.close()?;
         Ok(())
     }
