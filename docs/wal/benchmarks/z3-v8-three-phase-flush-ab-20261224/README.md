@@ -9,12 +9,12 @@ Same-host counterbalanced A/B on a single GCP Z3 NVMe Local SSD (`512 MiB` PITR 
 
 ## Executive Summary
 
-Three-phase memtable flush decoupling (**RFS4**) succeeded in removing `state_lock` serialization from memtable flushes — cutting **`flush_wait_state_lock` max from `5,525.6 ms` (RFS3 in PR #847) to `0.0 ms` (10s diag) / `1.371 ms` (30s `1 KiB`) / `22.307 ms` (30s `256 B`)**, and **`flush_manifest_and_publish` total from `610.9 ms` to `0.603 ms`** — **but `C512 / 1 KiB` throughput stayed flat at `~94.0K TPS` (+0.13%) and Max latency rose from `6,328.3 ms` to `8,201.5 ms` (+29.6%)**.
+Three-phase memtable flush decoupling (**RFS4**) succeeded in removing `state_lock` serialization from memtable flushes — cutting **`flush_wait_state_lock` max from `5,525.6 ms` (RFS3 in PR #847) to `0.0 ms` (10s diag) / `1.371 ms` (30s `1 KiB`) / `22.307 ms` (30s `256 B`)**, and moving file hashing and file/directory sync out of Phase 3 (`flush_manifest_and_publish` dropped from `610.9 ms` to `0.603 ms`, reflecting the moved Hash/Sync work rather than Manifest serialization itself getting ~1,013× faster) — **but `C512 / 1 KiB` throughput stayed flat at `~94.0K TPS` (+0.13%) and Max latency rose from `6,328.3 ms` to `8,201.5 ms` (+29.6%)**.
 
-The diagnostic and 30-second sustained suites directly explain why:
+The diagnostic and 30-second sustained suites directly explain why (note: formal completed only 2 counterbalanced pairs, `n=2`, and the 30s sustained runs are single RFS4 runs, so these results are not yet sufficient to prove SSD saturation or long-term archive stability):
 
 1. **The `5.5–8.2 s` tail stall shifted directly onto `flush_lock` (thundering herd)**:
-   - Under `C512`, when `SourceSpoolLimit` triggers, **all ~512 concurrent writers** call `flush_immutable_for_source_spool_pressure()` (`kv-engine/src/lsm_storage/native_write.rs:706`, `kv-engine/src/lsm_storage.rs:21529`), which enters `force_flush_next_imm_memtable()` and blocks on `self.flush_lock.lock()` (`kv-engine/src/lsm_storage.rs:24910`).
+   - Under `C512`, when `SourceSpoolLimit` triggers on V8 Point Put, writers enter `kv-engine/src/lsm_storage/native_write.rs:321–350`, call `retry_after_capacity_error_admitted()`, and dispatch `flush_immutable_for_source_spool_pressure()` (`kv-engine/src/lsm_storage.rs:21412`, `21529`), which enters `force_flush_next_imm_memtable()` and blocks on `self.flush_lock.lock()` (`kv-engine/src/lsm_storage.rs:24910`).
    - Each writer that acquires `flush_lock` builds the next pending immutable memtable before returning, causing back-to-back ~`1.4–2.1 s` SST builds and queueing all 512 writers behind one lock:
      - `diag_c512_1k_512m_b_r1` (10s): `514` `flush_wait_flush_lock` waits, **`5,502.3 ms` max**, `3` SST builds (`5,027.1 ms` total, `1,862.6 ms` max), `0.0 ms` `state_lock` max.
      - `sustained30_c512_1k_512m_b_r1` (30s): `1,026` waits (two waves of ~512 writers), **`8,139.6 ms` max**, `8` SST builds (`14,365.1 ms` total, `2,066.6 ms` max), `1.371 ms` `state_lock` max.
@@ -66,7 +66,7 @@ The 6-run diagnostic/sustained suite was launched in a separate runner (`run_rfs
 | --- | ---: | ---: | --- |
 | `flush_wait_state_lock` max | 5,525.6 ms | **0.000 ms** | Eliminated |
 | `flush_wait_flush_lock` max | N/A | **5,502.3 ms** (514 waits) | Stall relocated to `flush_lock` |
-| `flush_manifest_and_publish` total | 610.9 ms (2 calls) | **0.603 ms** (2 calls) | **~1,013× faster** |
+| `flush_manifest_and_publish` total | 610.9 ms (2 calls, incl. Hash/Sync) | **0.603 ms** (2 calls, excl. Hash/Sync) | Hash/Sync moved to Phase 2 |
 | `flush_build_sst` total | 4,454.8 ms (3 calls) | 5,027.1 ms (3 calls) | Slightly slower under archive contention |
 | `v8-pitr-archive` CPU | 71.38% | **94.95%** | Single archive core saturated |
 
@@ -120,7 +120,7 @@ Note: every row had `incremental_seal_hit=True`, `incremental_seal_quota_pause_c
 ## Recommended Next Steps
 
 1. **Fix the P1 `v8 source-spool capacity is exhausted` premature failure (`kv-engine/src/lsm_storage.rs:21419`)** — wait for the in-flight background archive worker when sealed segments are still pending reclamation instead of immediately failing after `imm_memtables` drains.
-2. **Eliminate the `flush_lock` thundering herd (`kv-engine/src/lsm_storage/native_write.rs:706`, `kv-engine/src/lsm_storage.rs:21529`, `kv-engine/src/lsm_storage.rs:24910`)** — coalesce concurrent `SourceSpoolLimit` flush triggers onto a single-flight flush request/waiter so 512 writers do not serialize through multiple consecutive ~`1.4–2.1 s` SST builds.
+2. **Eliminate the `flush_lock` thundering herd (`kv-engine/src/lsm_storage/native_write.rs:321–350`, `kv-engine/src/lsm_storage.rs:21412`, `21529`, `24910`)** — coalesce concurrent `SourceSpoolLimit` flush triggers onto a single-flight background flush worker so writers asynchronously wait for quota release instead of serializing through `flush_lock`.
 3. **Address single-threaded `v8-pitr-archive` CPU saturation** (`92–95%` on `1 KiB`, `85.6%` on 30s `256 B`) before attempting to raise sustained `1 KiB` throughput past `~100K TPS` or re-running a longer sustained test without `flush_lock` throttling.
 
 ## Environment & Methodology
