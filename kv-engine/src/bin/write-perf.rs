@@ -1702,6 +1702,9 @@ struct RotationEventRecord {
     incremental_seal_rotation_tail_bytes: u64,
     incremental_seal_quota_pause_count: u64,
     incremental_seal_fallback_reason: String,
+    archive_async_enqueued: bool,
+    archive_queue_depth_at_enqueue: u64,
+    archive_backpressure_wait_ms: f64,
 }
 
 #[cfg(feature = "bench")]
@@ -1722,6 +1725,9 @@ impl From<kv_engine_wrapper::RotationEventSnapshot> for RotationEventRecord {
             incremental_seal_rotation_tail_bytes: e.incremental_seal_rotation_tail_bytes,
             incremental_seal_quota_pause_count: e.incremental_seal_quota_pause_count,
             incremental_seal_fallback_reason: e.incremental_seal_fallback_reason.to_owned(),
+            archive_async_enqueued: e.archive_async_enqueued,
+            archive_queue_depth_at_enqueue: e.archive_queue_depth_at_enqueue,
+            archive_backpressure_wait_ms: e.archive_backpressure_wait_ns as f64 / 1e6,
         }
     }
 }
