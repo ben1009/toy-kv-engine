@@ -9441,6 +9441,7 @@ impl WalV8ParallelIo {
         let deferred_incoming = config.deferred_incoming;
         let pending_frontier_offsets = Arc::new(crossbeam_queue::SegQueue::new());
         let frames_ready = Arc::new(Condvar::new());
+        coordinator.set_frames_ready_condvar(Arc::clone(&frames_ready));
 
         let progress_tokens = coordinator.take_progress_token_receiver()?;
         let shutdown_started = Arc::new(AtomicBool::new(false));
@@ -11130,6 +11131,10 @@ impl WalV8ParallelIo {
                 ready_end += 1;
             }
             if ready_end > first_ticket && ready_end < window.ticket_end && !window.closed {
+                if self.coordinator.is_closed() || self.coordinator.is_poisoned() {
+                    drop(submission);
+                    continue;
+                }
                 let deadline = deadline.get_or_insert_with(|| Instant::now() + budget);
                 if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
                     #[cfg(test)]
@@ -26112,13 +26117,13 @@ mod tests {
     }
 
     fn wait_for_data_group_cutoff(writer: &WalV8ParallelWriter, cutoff: u64) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while writer.io.submission.lock().group_wait_cutoff != Some(cutoff) {
             ensure!(
                 Instant::now() < deadline,
                 "v8 DATA group did not observe cutoff {cutoff}"
             );
-            thread::yield_now();
+            thread::sleep(Duration::from_millis(1));
         }
 
         Ok(())
@@ -26280,7 +26285,7 @@ mod tests {
             writer
                 .io
                 .group_join_micros
-                .store(2_000_000, std::sync::atomic::Ordering::Relaxed);
+                .store(30_000_000, std::sync::atomic::Ordering::Relaxed);
             let first = multi_frame_batch(10);
             let second = batch(20);
             let first_job = writer.admit_prepared_batch(

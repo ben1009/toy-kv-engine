@@ -2514,8 +2514,10 @@ impl BackgroundWorkers {
 /// Tracks an in-flight PITR source-spool reclamation between removing an
 /// immutable memtable (or reading a `Reclaimable` obligation) and releasing
 /// its source-spool charge on the ledger.
+#[cfg(target_os = "linux")]
 struct PitrSourceReclaimGuard<'a>(&'a LsmStorageInner);
 
+#[cfg(target_os = "linux")]
 impl<'a> PitrSourceReclaimGuard<'a> {
     fn new(inner: &'a LsmStorageInner) -> Self {
         inner
@@ -2525,6 +2527,7 @@ impl<'a> PitrSourceReclaimGuard<'a> {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for PitrSourceReclaimGuard<'_> {
     fn drop(&mut self) {
         self.0
@@ -7078,7 +7081,6 @@ impl KvEngine {
         &self,
         state: crate::pitr::manifest::PitrState,
     ) -> Result<crate::pitr::manifest::PitrState> {
-        let _reclaim_guard = PitrSourceReclaimGuard::new(&self.inner);
         self.reconcile_durable_archive_obligations_with_reclaim_mode(state, true, true)
     }
 
@@ -7089,6 +7091,7 @@ impl KvEngine {
         reclaim_sources: bool,
         reclaim_only: bool,
     ) -> Result<crate::pitr::manifest::PitrState> {
+        let _reclaim_guard = reclaim_sources.then(|| PitrSourceReclaimGuard::new(&self.inner));
         if let Some(manifest) = self.inner.manifest.as_ref() {
             manifest.ensure_durability_certain()?;
         }
@@ -25348,6 +25351,10 @@ impl LsmStorageInner {
             let pitr_segment_id_opt: Option<u64> = None;
 
             if memtable_to_flush.is_empty() {
+                #[cfg(target_os = "linux")]
+                let _pitr_reclaim_guard = pitr_segment_id_opt
+                    .is_some()
+                    .then(|| PitrSourceReclaimGuard::new(self));
                 let mut state = self.state.load().as_ref().clone();
                 state.imm_memtables.pop();
                 self.state.store(Arc::new(state));
