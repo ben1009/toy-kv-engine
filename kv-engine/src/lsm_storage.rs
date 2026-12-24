@@ -1983,6 +1983,64 @@ pub(crate) fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(test)]
+struct FlushPhase2PauseState {
+    target_sst_id: Option<usize>,
+    paused_sst_id: Option<usize>,
+    released: bool,
+}
+
+#[cfg(test)]
+struct FlushPhase2Pause {
+    state: Mutex<FlushPhase2PauseState>,
+    cvar: parking_lot::Condvar,
+}
+
+#[cfg(test)]
+impl FlushPhase2Pause {
+    fn new(target_sst_id: Option<usize>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(FlushPhase2PauseState {
+                target_sst_id,
+                paused_sst_id: None,
+                released: false,
+            }),
+            cvar: parking_lot::Condvar::new(),
+        })
+    }
+
+    fn on_phase2(&self, sst_id: usize) {
+        let mut state = self.state.lock();
+        if state.released || state.target_sst_id.is_some_and(|target| target != sst_id) {
+            return;
+        }
+        state.paused_sst_id = Some(sst_id);
+        self.cvar.notify_all();
+        while !state.released {
+            self.cvar.wait(&mut state);
+        }
+        state.paused_sst_id = None;
+        self.cvar.notify_all();
+    }
+
+    fn wait_until_paused(&self, timeout: Duration) -> Option<usize> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.state.lock();
+        while state.paused_sst_id.is_none() && !state.released {
+            if self.cvar.wait_until(&mut state, deadline).timed_out() {
+                break;
+            }
+        }
+        state.paused_sst_id
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock();
+        state.released = true;
+        self.cvar.notify_all();
+    }
+}
+
 /// The storage interface of the LSM tree.
 pub(crate) struct LsmStorageInner {
     /// Immutable memtables dropped at recovery because their WAL was missing:
@@ -2000,12 +2058,19 @@ pub(crate) struct LsmStorageInner {
     // imm_memtables, flush to l0, so the foreground tasks are not blocked
     // kind of similar to https://twitter.com/MarkCallaghanDB/status/1574425353564475394
     pub(crate) state_lock: Mutex<()>,
+    /// Serializes immutable memtable flushes across Phase 1 (select), Phase 2
+    /// (build/sync/hash off `state_lock`), and Phase 3 (manifest commit and
+    /// state publish). Lock ordering invariant: `flush_lock` (outer) ->
+    /// `state_lock` (inner).
+    pub(crate) flush_lock: Mutex<()>,
     /// Synchronous writers hold read guards; native async writers own leases.
     /// Exclusive operations stop both admissions and drain every writer before
     /// swapping, flushing or conditionally rewriting the active memtable.
     pub(crate) active_memtable_lock: ActiveMemtableGate,
     #[cfg(test)]
     native_write_pause: Mutex<Option<Arc<native_write::NativeWritePause>>>,
+    #[cfg(test)]
+    flush_phase2_pause: Mutex<Option<Arc<FlushPhase2Pause>>>,
     #[cfg(test)]
     pub(crate) v8_exclusive_pending_retries: AtomicUsize,
     #[cfg(test)]
@@ -17236,9 +17301,12 @@ impl LsmStorageInner {
         let storage = Self {
             state: ArcSwap::from_pointee(plan.state),
             state_lock: Mutex::new(()),
+            flush_lock: Mutex::new(()),
             active_memtable_lock: ActiveMemtableGate::default(),
             #[cfg(test)]
             native_write_pause: Mutex::new(None),
+            #[cfg(test)]
+            flush_phase2_pause: Mutex::new(None),
             #[cfg(test)]
             v8_exclusive_pending_retries: AtomicUsize::new(0),
             #[cfg(test)]
@@ -24791,72 +24859,136 @@ impl LsmStorageInner {
         Ok(())
     }
 
-    /// Force flush the earliest-created immutable memtable to disk
+    /// Force flush the earliest-created immutable memtable to disk using three
+    /// phases so SST/vLog construction, file hashing, and directory sync run
+    /// outside the global `state_lock`:
+    ///
+    /// - **Phase 1** (brief `state_lock`): select the oldest immutable memtable (or pop an empty
+    ///   one without deleting its WAL).
+    /// - **Phase 2** (off `state_lock`, still holding `flush_lock`): build the SST and optional
+    ///   vLog/index, sync directories, and hash immutable output files.
+    /// - **Phase 3** (brief `state_lock`): verify the oldest immutable memtable is unchanged,
+    ///   commit `ManifestRecord::FlushV3`, publish the new state, and handle PITR reclamation
+    ///   (dropping both `state_lock` and `flush_lock` before segment bookkeeping or non-PITR WAL
+    ///   unlink).
     pub fn force_flush_next_imm_memtable(&self) -> Result<()> {
+        struct FlushVlogRefGuard<'a> {
+            vlog: Option<&'a ValueLog>,
+            sst_id: usize,
+            committed: bool,
+        }
+
+        impl Drop for FlushVlogRefGuard<'_> {
+            fn drop(&mut self) {
+                if !self.committed
+                    && let Some(vlog) = self.vlog
+                {
+                    vlog.unregister_sst_references(self.sst_id);
+                }
+            }
+        }
+
         #[cfg(feature = "bench")]
         let _flush_total_guard = self
             .rotation_flush_stall
             .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushTotal);
-        #[cfg(feature = "bench")]
-        let _flush_wait_guard = self
-            .rotation_flush_stall
-            .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushWaitStateLock);
-        let state_lock = self.state_lock.lock();
-        #[cfg(feature = "bench")]
-        drop(_flush_wait_guard);
-        // since update state is just create a new one and replace it with the old one,
-        // so this is a snapshot, no need to hold the lock for the whole process
-        let memtable_to_flush = {
-            let guard = self.state.load();
-            match guard.imm_memtables.last() {
+
+        // Single ordered flush gate: prevents duplicate flush of the same
+        // immutable memtable and preserves FIFO SST publication order without
+        // holding `state_lock` across SST build, hashing, and I/O.
+        let flush_lock = self.flush_lock.lock();
+
+        // Phase 1: briefly hold `state_lock` to select the oldest immutable
+        // memtable (or pop an empty one).
+        let (memtable_to_flush, sst_id, wal_path, is_pitr_segment_wal, pitr_segment_id_opt) = {
+            #[cfg(feature = "bench")]
+            let _flush_wait_guard = self
+                .rotation_flush_stall
+                .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushWaitStateLock);
+            let state_lock = self.state_lock.lock();
+            #[cfg(feature = "bench")]
+            drop(_flush_wait_guard);
+
+            let memtable_to_flush = match self.state.load().imm_memtables.last() {
                 Some(mt) => mt.clone(),
                 None => return Ok(()),
+            };
+            let sst_id = memtable_to_flush.id();
+            let wal_path = memtable_to_flush
+                .wal_path()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.path_of_wal(sst_id));
+            // A PITR segment WAL is the archive source of truth for its segment,
+            // so it may only be reclaimed once the segment itself is reclaimed.
+            // Unlinking it here would destroy archive coverage and leave the
+            // next open unable to satisfy the identity-matched WAL it requires
+            // for this memtable. Capture this before the memtable is dropped.
+            let is_pitr_segment_wal = memtable_to_flush.uses_pitr_batch_wal();
+            #[cfg(target_os = "linux")]
+            let pitr_segment_id_opt =
+                if memtable_to_flush.uses_v7_wal() || memtable_to_flush.uses_v8_wal() {
+                    Some(Self::pitr_segment_of(&memtable_to_flush).ok_or_else(|| {
+                        anyhow!("frozen versioned memtable has no canonical PITR segment WAL path")
+                    })?)
+                } else {
+                    None
+                };
+            #[cfg(not(target_os = "linux"))]
+            let pitr_segment_id_opt: Option<u64> = None;
+
+            if memtable_to_flush.is_empty() {
+                let mut state = self.state.load().as_ref().clone();
+                state.imm_memtables.pop();
+                self.state.store(Arc::new(state));
+                // Keep the WAL file (do NOT delete it). When WAL is enabled,
+                // recovery will replay it and find nothing; when WAL is
+                // disabled, recovery is skipped entirely. Deleting the WAL
+                // without a corresponding Flush manifest record would cause
+                // recovery to fail with NotFound if WAL is enabled.
+                drop(state_lock);
+                drop(flush_lock);
+                drop(memtable_to_flush);
+                return Ok(());
             }
+
+            drop(state_lock);
+            (
+                memtable_to_flush,
+                sst_id,
+                wal_path,
+                is_pitr_segment_wal,
+                pitr_segment_id_opt,
+            )
         };
 
-        let sst_id = memtable_to_flush.id();
-        let wal_path = memtable_to_flush
-            .wal_path()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.path_of_wal(sst_id));
-        // A PITR segment WAL is the archive source of truth for its segment, so
-        // it may only be reclaimed once the segment itself is reclaimed.
-        // Unlinking it here would destroy archive coverage and leave the next
-        // open unable to satisfy the identity-matched WAL it requires for this
-        // memtable. Capture this before the memtable is dropped below.
-        let is_pitr_segment_wal = memtable_to_flush.uses_pitr_batch_wal();
+        // Phase 2: execute SST/vLog build, vLog indexing, directory sync, and
+        // immutable file SHA-256 hashing completely off `state_lock`.
         #[cfg(target_os = "linux")]
-        let pitr_segment_id = if memtable_to_flush.uses_v7_wal() || memtable_to_flush.uses_v8_wal()
-        {
-            Some(Self::pitr_segment_of(&memtable_to_flush).ok_or_else(|| {
-                anyhow!("frozen versioned memtable has no canonical PITR segment WAL path")
-            })?)
+        let pitr_segment_id = if pitr_segment_id_opt.is_some() {
+            pitr_segment_id_opt
         } else if memtable_to_flush.uses_wal_v5() {
             let wal = std::fs::read(&wal_path)?;
             Some(crate::pitr::decode_v5_file_header(&wal)?.segment_id.0)
         } else {
             None
         };
-        if memtable_to_flush.is_empty() {
-            {
-                let mut state = self.state.load().as_ref().clone();
-                state.imm_memtables.pop();
-                self.state.store(Arc::new(state));
-            }
-            // Keep the WAL file (do NOT delete it). When WAL is enabled,
-            // recovery will replay it and find nothing; when WAL is disabled,
-            // recovery is skipped entirely. Deleting the WAL without a
-            // corresponding Flush manifest record would cause recovery to
-            // fail with NotFound if WAL is enabled.
-            drop(memtable_to_flush);
-            return Ok(());
+        #[cfg(not(target_os = "linux"))]
+        let _ = pitr_segment_id_opt;
+
+        #[cfg(test)]
+        if let Some(pause) = self.flush_phase2_pause.lock().clone() {
+            pause.on_phase2(sst_id);
         }
 
-        // Build SST with optional vLog support
         #[cfg(feature = "bench")]
         let _flush_build_guard = self
             .rotation_flush_stall
             .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushBuildSst);
+        let mut vlog_ref_guard = FlushVlogRefGuard {
+            vlog: None,
+            sst_id,
+            committed: false,
+        };
         let (sst, vlog_ids) = if let Some(ref vlog) = self.vlog {
             let vlog_file_id = vlog.next_file_id();
             let vs_opts = self
@@ -24890,9 +25022,11 @@ impl LsmStorageInner {
                 crate::chaos::failpoint::fail_point!("vlog.after_append_before_index_publish");
             }
 
-            // Register vLog references
+            // Register vLog references with RAII rollback if Phase 2 or Phase 3
+            // fails before `ManifestRecord::FlushV3` is committed.
             if !vlog_ids.is_empty() {
                 vlog.register_sst_references(sst_id, &vlog_ids);
+                vlog_ref_guard.vlog = Some(vlog.as_ref());
             }
             // Persist the vLog index for faster GC
             if !vlog_index_entries.is_empty()
@@ -24920,15 +25054,40 @@ impl LsmStorageInner {
             self.block_cache.backfill(sst_id, blocks);
             (sst, vec![])
         };
+
+        self.sync_dir()?;
+        let flushed_metadata = self.hash_immutable_file_metadata(&[sst_id], &vlog_ids)?;
         #[cfg(feature = "bench")]
         drop(_flush_build_guard);
+
+        #[cfg(feature = "chaos-testing")]
+        {
+            crate::chaos::failpoint::fail_point!("flush.after_sst_sync_before_manifest");
+        }
+
+        // Phase 3: briefly re-acquire `state_lock` to validate the oldest
+        // immutable memtable, commit the manifest record, publish state, and
+        // finish PITR source reclamation.
+        #[cfg(feature = "bench")]
+        let _flush_wait_guard = self
+            .rotation_flush_stall
+            .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushWaitStateLock);
+        let state_lock = self.state_lock.lock();
+        #[cfg(feature = "bench")]
+        drop(_flush_wait_guard);
 
         #[cfg(feature = "bench")]
         let _flush_manifest_guard = self
             .rotation_flush_stall
             .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushManifestAndPublish);
-        let flushed_metadata = self.hash_immutable_file_metadata(&[sst_id], &vlog_ids)?;
         let mut next_state = self.state.load().as_ref().clone();
+        ensure!(
+            next_state
+                .imm_memtables
+                .last()
+                .is_some_and(|mt| Arc::ptr_eq(mt, &memtable_to_flush)),
+            "oldest immutable memtable changed during flush"
+        );
 
         next_state.imm_memtables.pop();
         if self.compaction_controller.flush_to_l0() {
@@ -24944,18 +25103,12 @@ impl LsmStorageInner {
         next_state.merge_immutable_file_metadata(flushed_metadata.clone())?;
         next_state.refresh_sst_stats();
 
-        self.sync_dir()?;
-
-        #[cfg(feature = "chaos-testing")]
-        {
-            crate::chaos::failpoint::fail_point!("flush.after_sst_sync_before_manifest");
-        }
-
         let manifest_record = ManifestRecord::FlushV3(sst_id, vlog_ids, flushed_metadata);
         self.manifest
             .as_ref()
             .expect("manifest initialized")
             .add_record(&state_lock, manifest_record)?;
+        vlog_ref_guard.committed = true;
         self.state.store(Arc::new(next_state));
 
         // Check if manifest needs snapshotting after flush
@@ -25028,10 +25181,12 @@ impl LsmStorageInner {
             if let Some(engine) = self.weak_engine.get().and_then(std::sync::Weak::upgrade) {
                 *engine.pitr_manifest_state.lock() = next_pitr_state;
                 // Reconciliation takes the manager lock before state_lock, so
-                // release the state guard before retiring the recovered charge.
-                // The reclamation record is already durable; another reconciler
-                // may have removed this segment by the time we reach the manager.
+                // release both `state_lock` and `flush_lock` before retiring
+                // the recovered charge. The reclamation record is already
+                // durable; another reconciler may have removed this segment by
+                // the time we reach the manager.
                 drop(state_lock);
+                drop(flush_lock);
                 #[cfg(feature = "chaos-testing")]
                 crate::chaos::failpoint::fail_point!("pitr.after_reclamation_before_bookkeeping");
                 engine.record_segment_bookkeeping(|segments| {
@@ -25055,6 +25210,9 @@ impl LsmStorageInner {
             }
             return Ok(());
         }
+
+        drop(state_lock);
+        drop(flush_lock);
 
         if self.options.enable_wal
             && !is_pitr_segment_wal
@@ -29895,6 +30053,191 @@ mod tests {
             .committed_segment_ids()?;
         assert!(committed_final.contains(&seg0));
         assert!(committed_final.contains(&seg1));
+
+        engine.close()?;
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&database, options, crate::wal::WalIoMode::Leader)?;
+        assert_eq!(reopened.get(b"k0")?.as_deref(), Some(&b"v0"[..]));
+        assert_eq!(reopened.get(b"k1")?.as_deref(), Some(&b"v1"[..]));
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn flush_phase2_releases_state_lock_for_concurrent_freeze_and_serializes_second_flush()
+    -> anyhow::Result<()> {
+        use std::time::Duration;
+
+        struct PauseReleaseGuard(Arc<super::FlushPhase2Pause>);
+        impl Drop for PauseReleaseGuard {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        let directory = tempdir()?;
+        let options = LsmStorageOptions {
+            enable_wal: true,
+            compaction_options: super::CompactionOptions::NoCompaction,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = KvEngine::open(directory.path(), options.clone())?;
+
+        engine.put(b"k0", b"v0")?;
+        let imm0_id = engine.inner.state.load().memtable.id();
+        {
+            let lock = engine.inner.state_lock.lock();
+            engine.inner.force_freeze_memtable(&lock)?;
+        }
+
+        let pause = super::FlushPhase2Pause::new(Some(imm0_id));
+        let _release_guard = PauseReleaseGuard(Arc::clone(&pause));
+        *engine.inner.flush_phase2_pause.lock() = Some(Arc::clone(&pause));
+
+        let flush_a_inner = Arc::clone(&engine.inner);
+        let flush_a = std::thread::spawn(move || flush_a_inner.force_flush_next_imm_memtable());
+
+        assert_eq!(
+            pause.wait_until_paused(Duration::from_secs(5)),
+            Some(imm0_id),
+            "Thread A must pause in Phase 2 for imm0"
+        );
+
+        // Phase 2 must NOT hold `state_lock`.
+        assert!(
+            engine.inner.state_lock.try_lock().is_some(),
+            "state_lock must be released during flush Phase 2"
+        );
+
+        // Concurrent foreground write + freeze of imm1 must succeed while imm0
+        // is paused in Phase 2.
+        engine.put(b"k1", b"v1")?;
+        let imm1_id = engine.inner.state.load().memtable.id();
+        {
+            let lock = engine.inner.state_lock.lock();
+            engine.inner.force_freeze_memtable(&lock)?;
+        }
+        assert_eq!(engine.inner.state.load().imm_memtables.len(), 2);
+
+        // Second flush must serialize on `flush_lock` and must NOT publish imm1
+        // ahead of imm0.
+        let flush_b_inner = Arc::clone(&engine.inner);
+        let flush_b = std::thread::spawn(move || flush_b_inner.force_flush_next_imm_memtable());
+        std::thread::sleep(Duration::from_millis(50));
+        {
+            let state = engine.inner.state.load();
+            assert!(
+                state.l0_sstables.is_empty(),
+                "no SST may be published while imm0 is still in Phase 2"
+            );
+            assert_eq!(state.imm_memtables.len(), 2);
+        }
+
+        pause.release();
+        *engine.inner.flush_phase2_pause.lock() = None;
+        flush_a.join().expect("flush A panicked")?;
+        flush_b.join().expect("flush B panicked")?;
+
+        {
+            let state = engine.inner.state.load();
+            assert!(state.imm_memtables.is_empty());
+            // L0 stores newest SST first: imm1 must be ahead of imm0.
+            assert_eq!(state.l0_sstables, vec![imm1_id, imm0_id]);
+        }
+
+        engine.close()?;
+        let reopened = KvEngine::open(directory.path(), options)?;
+        assert_eq!(reopened.get(b"k0")?.as_deref(), Some(&b"v0"[..]));
+        assert_eq!(reopened.get(b"k1")?.as_deref(), Some(&b"v1"[..]));
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn flush_phase2_allows_concurrent_v8_pitr_rotation() -> anyhow::Result<()> {
+        use std::time::Duration;
+
+        struct PauseReleaseGuard(Arc<super::FlushPhase2Pause>);
+        impl Drop for PauseReleaseGuard {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        let directory = tempdir()?;
+        let (options, seg0) = active_v8_recovery_test_database(directory.path(), true)?;
+        let database = directory.path().join("db");
+        let engine = KvEngine::open_with_wal_io_mode(
+            &database,
+            options.clone(),
+            crate::wal::WalIoMode::Leader,
+        )?;
+        suspend_pitr_maintenance_for_test(&engine);
+
+        engine.put(b"k0", b"v0")?;
+        engine.sync()?;
+        engine.run_pitr_maintenance_background(seg0, true)?;
+        let seg1 = engine
+            .pitr_manifest_state
+            .lock()
+            .active_segment_id
+            .expect("active seg1");
+        assert_eq!(seg1, seg0 + 1);
+        let imm0_id = engine
+            .inner
+            .state
+            .load()
+            .imm_memtables
+            .last()
+            .expect("imm0 from seg0 rotation")
+            .id();
+
+        let pause = super::FlushPhase2Pause::new(Some(imm0_id));
+        let _release_guard = PauseReleaseGuard(Arc::clone(&pause));
+        *engine.inner.flush_phase2_pause.lock() = Some(Arc::clone(&pause));
+
+        let flush_inner = Arc::clone(&engine.inner);
+        let flush_handle = std::thread::spawn(move || flush_inner.force_flush_next_imm_memtable());
+
+        assert_eq!(
+            pause.wait_until_paused(Duration::from_secs(5)),
+            Some(imm0_id),
+            "seg0 flush must pause in Phase 2"
+        );
+        assert!(
+            engine.inner.state_lock.try_lock().is_some(),
+            "state_lock must be released during v8 flush Phase 2"
+        );
+
+        // Write and rotate seg1 -> seg2 while seg0's SST build is paused in
+        // Phase 2; rotation must complete without blocking on the flush.
+        engine.put(b"k1", b"v1")?;
+        engine.sync()?;
+        engine.run_pitr_maintenance_background(seg1, true)?;
+        let seg2 = engine
+            .pitr_manifest_state
+            .lock()
+            .active_segment_id
+            .expect("active seg2");
+        assert_eq!(
+            seg2,
+            seg1 + 1,
+            "v8 PITR rotation must proceed while an earlier flush is in Phase 2"
+        );
+
+        pause.release();
+        *engine.inner.flush_phase2_pause.lock() = None;
+        flush_handle.join().expect("flush thread panicked")?;
+        assert!(
+            engine
+                .pitr_archive_worker
+                .wait_until_idle_for_test(Duration::from_secs(10)),
+            "background archive worker should drain seg0 and seg1"
+        );
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable()?;
+        }
 
         engine.close()?;
         let reopened =
