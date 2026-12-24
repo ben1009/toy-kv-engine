@@ -11137,6 +11137,10 @@ impl WalV8ParallelIo {
                 }
                 let deadline = deadline.get_or_insert_with(|| Instant::now() + budget);
                 if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    // Cap each sleep slice so a close/poison notify arriving
+                    // between the state check above and entering wait_for
+                    // cannot stall past a few milliseconds.
+                    let wait_slice = remaining.min(Duration::from_millis(5));
                     #[cfg(test)]
                     {
                         submission.group_wait_cutoff = Some(window.ticket_end);
@@ -11145,7 +11149,7 @@ impl WalV8ParallelIo {
                     drop(hold);
                     crate::wal::data_submit_cpu::measure!(
                         SubmissionCondvarWait,
-                        self.frames_ready.wait_for(&mut submission, remaining)
+                        self.frames_ready.wait_for(&mut submission, wait_slice)
                     );
                     #[cfg(feature = "bench")]
                     let _hold = crate::wal::data_submit_cpu::Timer::new(
