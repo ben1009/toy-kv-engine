@@ -466,6 +466,63 @@ impl ArchiveObjectStager {
         Ok(())
     }
 
+    /// Streams a verified live V8 WAL file directly from `wal_path` to the
+    /// archive staging file using a fixed buffer (at most 4 MiB) and periodic
+    /// `sync_file_range(SYNC_FILE_RANGE_WRITE)` hints, verifying its exact
+    /// length and SHA-256 digest before `sync_all()` + `renameat2`.
+    ///
+    /// When the final WAL object already exists, `before_existing_wal_chunk` is
+    /// invoked before each verified read slice so callers can enforce
+    /// cancellation and charge read-only tokens instead of copy (read+write) tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_streaming_wal_and_seal(
+        &self,
+        prepared: &PreparedArchiveObjects,
+        wal_path: &Path,
+        seal: &[u8],
+        wal_chunk_bytes: usize,
+        seal_chunk_bytes: usize,
+        priority: Option<&parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
+        mut before_wal_chunk: impl FnMut(u64) -> anyhow::Result<()>,
+        mut before_existing_wal_chunk: impl FnMut(u64) -> anyhow::Result<()>,
+        mut before_seal_chunk: impl FnMut(u64) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            wal_chunk_bytes > 0 && seal_chunk_bytes > 0,
+            "archive chunk size is zero"
+        );
+        anyhow::ensure!(
+            matches!(prepared.wal_digest_policy, SourceObjectDigest::WholeObject),
+            "streaming archive publication requires whole-object SHA-256 WAL digest"
+        );
+        anyhow::ensure!(
+            prepared.seal_bytes == seal.len() as u64,
+            "prepared archive seal length mismatch"
+        );
+        publish_one_streaming_file(
+            &self.wal_dir,
+            &prepared.wal_name,
+            wal_path,
+            prepared.wal_bytes,
+            prepared.segment_metadata.wal_digest,
+            wal_chunk_bytes,
+            priority,
+            &mut before_wal_chunk,
+            &mut before_existing_wal_chunk,
+        )?;
+        publish_one_chunked(
+            &self.wal_dir,
+            &prepared.seal_name,
+            seal,
+            seal_chunk_bytes,
+            priority,
+            &mut before_seal_chunk,
+        )?;
+        sync_fd(&self.wal_dir)?;
+
+        Ok(())
+    }
+
     pub(crate) fn read(&self, name: &str, expected_bytes: Option<u64>) -> anyhow::Result<Vec<u8>> {
         anyhow::ensure!(
             !name.is_empty()
@@ -492,6 +549,222 @@ impl ArchiveObjectStager {
 
         Ok(bytes)
     }
+}
+
+#[cfg(target_os = "linux")]
+const ARCHIVE_STREAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const ARCHIVE_SYNC_FILE_RANGE_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn hint_archive_async_writeback(fd: std::os::unix::io::RawFd, offset: u64, nbytes: u64) {
+    if nbytes == 0 {
+        return;
+    }
+    let (Ok(offset), Ok(nbytes)) = (
+        libc::off64_t::try_from(offset),
+        libc::off64_t::try_from(nbytes),
+    ) else {
+        return;
+    };
+    // Advisory writeback hint; `sync_all()` remains the durability barrier.
+    // SAFETY: `fd` is owned by the caller's live `File` handle for the syscall.
+    let _ = unsafe { libc::sync_file_range(fd, offset, nbytes, libc::SYNC_FILE_RANGE_WRITE) };
+}
+
+#[cfg(target_os = "linux")]
+fn verify_existing_streaming_object(
+    file: &File,
+    expected_bytes: u64,
+    expected_digest: [u8; 32],
+    chunk_bytes: usize,
+    priority: Option<&parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
+    before_chunk: &mut impl FnMut(u64) -> anyhow::Result<()>,
+    context: &str,
+) -> anyhow::Result<()> {
+    let actual_bytes = file.metadata()?.len();
+    anyhow::ensure!(actual_bytes == expected_bytes, "{context}");
+
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut reader = file;
+    let mut remaining = expected_bytes;
+    let max_slice = (chunk_bytes as u64).max(1).min(buffer.len() as u64);
+
+    while remaining > 0 {
+        let amount = remaining.min(max_slice);
+        before_chunk(amount)?;
+        if priority.is_some_and(|priority| {
+            *priority.lock() == crate::pitr::api::ArchiveIoPriority::Background
+        }) {
+            std::thread::yield_now();
+        }
+        let slice = &mut buffer[..amount as usize];
+        reader.read_exact(slice)?;
+        hasher.update(&*slice);
+        remaining -= amount;
+    }
+
+    let mut trailing = [0_u8; 1];
+    anyhow::ensure!(reader.read(&mut trailing)? == 0, "{context}");
+    let actual_digest: [u8; 32] = hasher.finalize().into();
+    anyhow::ensure!(actual_digest == expected_digest, "{context}");
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn publish_one_streaming_file(
+    directory: &File,
+    name: &str,
+    source_path: &Path,
+    expected_bytes: u64,
+    expected_digest: [u8; 32],
+    chunk_bytes: usize,
+    priority: Option<&parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
+    before_chunk: &mut impl FnMut(u64) -> anyhow::Result<()>,
+    before_existing_chunk: &mut impl FnMut(u64) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let final_name = CString::new(name)?;
+    if let Ok(existing) = open_existing(directory, &final_name) {
+        verify_existing_streaming_object(
+            &existing,
+            expected_bytes,
+            expected_digest,
+            chunk_bytes,
+            priority,
+            before_existing_chunk,
+            "existing archive object identity mismatch",
+        )?;
+
+        return Ok(());
+    }
+
+    let mut source = File::open(source_path)?;
+    let actual_bytes = source.metadata()?.len();
+    anyhow::ensure!(
+        actual_bytes == expected_bytes,
+        "PITR source object length does not match segment metadata"
+    );
+
+    let buf_len = usize::try_from(
+        expected_bytes
+            .min(chunk_bytes as u64)
+            .min(ARCHIVE_STREAM_BUFFER_BYTES as u64),
+    )
+    .unwrap_or(ARCHIVE_STREAM_BUFFER_BYTES);
+    let mut buffer = vec![0_u8; buf_len];
+    let mut hasher = Sha256::new();
+    let mut remaining = expected_bytes;
+    let mut written = 0_u64;
+    let mut synced_range_offset = 0_u64;
+    let mut staging: Option<(CString, File)> = None;
+    let mut temp_consumed = false;
+
+    let result = (|| -> anyhow::Result<()> {
+        if remaining == 0 {
+            staging = Some(create_temp(directory, name)?);
+        }
+        while remaining > 0 {
+            let amount = remaining.min(buf_len as u64);
+            before_chunk(amount)?;
+            if staging.is_none() {
+                staging = Some(create_temp(directory, name)?);
+            }
+            if priority.is_some_and(|priority| {
+                *priority.lock() == crate::pitr::api::ArchiveIoPriority::Background
+            }) {
+                std::thread::yield_now();
+            }
+            let slice = &mut buffer[..amount as usize];
+            source.read_exact(slice)?;
+            hasher.update(&*slice);
+            let (_, temp) = staging
+                .as_mut()
+                .expect("staging file created before streaming write");
+            temp.write_all(slice)?;
+            remaining -= amount;
+            written = written.saturating_add(amount);
+            let pending = written.saturating_sub(synced_range_offset);
+            if pending >= ARCHIVE_SYNC_FILE_RANGE_CHUNK_BYTES {
+                hint_archive_async_writeback(temp.as_raw_fd(), synced_range_offset, pending);
+                synced_range_offset = written;
+            }
+        }
+        let mut trailing = [0_u8; 1];
+        anyhow::ensure!(
+            source.read(&mut trailing)? == 0,
+            "PITR source object grew while streaming archive"
+        );
+        let actual_digest: [u8; 32] = hasher.finalize().into();
+        anyhow::ensure!(
+            actual_digest == expected_digest,
+            "PITR source object digest does not match segment metadata"
+        );
+
+        let (temp_name, temp) = staging
+            .as_ref()
+            .expect("staging file created before sync and rename");
+        temp.sync_all()?;
+        // SAFETY: directory is open and both NUL-terminated names remain valid for the syscall.
+        let rename = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                directory.as_raw_fd(),
+                temp_name.as_ptr(),
+                directory.as_raw_fd(),
+                final_name.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rename != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error.into());
+            }
+            let existing = open_existing(directory, &final_name)?;
+            let mut no_charge = |_| Ok(());
+            verify_existing_streaming_object(
+                &existing,
+                expected_bytes,
+                expected_digest,
+                chunk_bytes,
+                priority,
+                &mut no_charge,
+                "concurrent archive object identity mismatch",
+            )?;
+        } else {
+            temp_consumed = true;
+            #[cfg(test)]
+            if std::env::var_os("PITR_PROCESS_KILL_AFTER_OBJECT_RENAME").is_some() {
+                // SAFETY: this is an isolated child-process crash test at the
+                // object-publication boundary.
+                unsafe { libc::_exit(137) }
+            }
+        }
+
+        Ok(())
+    })();
+
+    if let Some((temp_name, temp)) = staging {
+        drop(temp);
+        if !temp_consumed {
+            // SAFETY: directory is open and temp_name is a live C string.
+            let unlink = unsafe { libc::unlinkat(directory.as_raw_fd(), temp_name.as_ptr(), 0) };
+            if result.is_ok() {
+                if unlink != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                sync_fd(directory)?;
+            } else {
+                let _ = sync_fd(directory);
+            }
+        }
+    }
+
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -834,6 +1107,44 @@ impl PitrArchiveCatalog {
             seal_bytes: seal.len() as u64,
             segment_metadata: metadata.clone(),
             wal_digest_policy,
+        })
+    }
+
+    /// Prepare archive object descriptors for a verified live V8 segment whose
+    /// WAL will be streamed directly from disk (with exact length and SHA-256
+    /// verification during copy) instead of buffered in memory.
+    pub(crate) fn prepare_v8_streaming_objects(
+        &self,
+        metadata: &SegmentMetadata,
+        seal: &[u8],
+    ) -> anyhow::Result<PreparedArchiveObjects> {
+        metadata.validate()?;
+        anyhow::ensure!(
+            metadata.wal_format_version == crate::wal::format::WAL_FORMAT_VERSION_V8,
+            "streaming V8 archive requires WAL format V8"
+        );
+        anyhow::ensure!(!seal.is_empty(), "archived seal must be nonempty");
+        decode_v8_archive_seal(metadata, seal)?;
+
+        Ok(PreparedArchiveObjects {
+            wal_name: archive_object_name(
+                metadata.key.timeline_id,
+                metadata.key.archive_epoch_id,
+                metadata.key.segment_id,
+                ArchiveObjectKind::Wal,
+                metadata.wal_digest,
+            ),
+            seal_name: archive_object_name(
+                metadata.key.timeline_id,
+                metadata.key.archive_epoch_id,
+                metadata.key.segment_id,
+                ArchiveObjectKind::Seal,
+                metadata.seal_digest,
+            ),
+            wal_bytes: metadata.wal_bytes,
+            seal_bytes: seal.len() as u64,
+            segment_metadata: metadata.clone(),
+            wal_digest_policy: SourceObjectDigest::WholeObject,
         })
     }
 
