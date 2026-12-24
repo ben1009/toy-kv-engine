@@ -462,6 +462,11 @@ impl WalV7ReservationOwner {
         state.source_spool_work_generation
     }
 
+    /// Wake tasks waiting for source-spool progress without releasing bytes.
+    pub(crate) fn notify_source_spool_work_finished(&self) {
+        self.ledger.notify_source_spool_work_finished();
+    }
+
     pub(crate) fn release_startup_staging_resources(&self) {
         if let Some(resources) = &self.retained_resources {
             resources.release_startup_staging();

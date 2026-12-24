@@ -319,6 +319,61 @@ impl LsmStorageInner {
                 NativeV8PointAttempt::FallbackToLegacy => return Ok(false),
                 NativeV8PointAttempt::FatalErr(error) => return Err(error),
                 NativeV8PointAttempt::RetryableOrErr(error, memtable) => {
+                    if let Some(generation) =
+                        crate::wal::Wal::v7_source_spool_wait_generation(&error)
+                        && let Some(v8_owner) = memtable.wal_v8_reservation_owner()
+                    {
+                        let image_owner = v8_owner.image_owner();
+                        let work_generation = image_owner.source_spool_work_generation();
+                        if !self.state.load().imm_memtables.is_empty() {
+                            if self
+                                .background_flush_running
+                                .load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                self.request_background_flush_for_source_spool_pressure();
+                            } else {
+                                let flush_inner = Arc::clone(self);
+                                let flush_admission = Arc::clone(admission);
+                                self.blocking
+                                    .run_result_with_reserved_capacity(move || {
+                                        let _admission = flush_admission;
+                                        flush_inner.flush_immutable_for_source_spool_pressure()
+                                    })
+                                    .await
+                                    .context(
+                                        "failed to flush an immutable memtable under v8 source-spool pressure",
+                                    )?;
+                            }
+                        }
+                        if !image_owner.source_spool_generation_changed(generation) {
+                            if let Some(bg_error) = self.v8_source_spool_background_error() {
+                                return Err(error.context(bg_error));
+                            }
+                            if !self.v8_source_spool_wait_has_releaser(&image_owner) {
+                                return Err(error.context("v8 source-spool capacity is exhausted"));
+                            }
+                            let _ = self.try_queue_pitr_maintenance_after_write();
+                            let closing = self.lifecycle.close_notify();
+                            if !image_owner
+                                .wait_for_source_spool_change_async_while(
+                                    generation,
+                                    work_generation,
+                                    closing,
+                                    || {
+                                        self.lifecycle.ensure_open().is_ok()
+                                            && self.v8_source_spool_background_error().is_none()
+                                    },
+                                )
+                                .await
+                            {
+                                self.lifecycle.ensure_open()?;
+                                if let Some(bg_error) = self.v8_source_spool_background_error() {
+                                    return Err(error.context(bg_error));
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let v7_capacity = crate::wal::Wal::is_v7_capacity_retry_error(&error);
                     let source_spool =
                         crate::wal::Wal::v7_source_spool_wait_generation(&error).is_some();
@@ -5898,6 +5953,24 @@ mod tests {
         );
         drop(initial_memtable);
 
+        // `enable_pitr` leaves migration/archive maintenance in flight. With
+        // async source-spool waiting, a writer correctly waits for such a
+        // releaser instead of failing, so settle maintenance first to test the
+        // no-releaser exhaustion path deterministically.
+        engine.wait_for_pitr_benchmark_maintenance().unwrap();
+        // Migration leaves a frozen immutable memtable. The periodic flush only
+        // runs above `num_memtable_limit`, but source-spool pressure flushes it,
+        // so it is a genuine releaser. Drain it explicitly to test exhaustion
+        // without any releaser.
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable().unwrap();
+        }
+        engine.wait_for_pitr_benchmark_maintenance().unwrap();
+        assert!(
+            engine.inner.state.load().imm_memtables.is_empty(),
+            "no immutable memtable may remain as a source-spool releaser"
+        );
+
         // Deterministically exhaust the source spool quota and confirm that a
         // NativeAsync put_async fails with SourceSpoolLimit, then succeeds once
         // the spool reservations are released.
@@ -6046,6 +6119,331 @@ mod tests {
             );
         }
         reopened.close().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fill_v8_source_spool_for_test(
+        owner: &crate::wal::v8::resource::WalV8ReservationOwner,
+    ) -> Vec<(u64, u64)> {
+        let chunk_bytes = 32 * 1024_u64;
+        let unit_bytes = owner.source_allocation_unit();
+        let mut holds = Vec::new();
+        for step in [chunk_bytes, unit_bytes] {
+            loop {
+                match owner.reserve_extent_slack(step) {
+                    Ok(id) => holds.push((id, step)),
+                    Err(crate::wal::v7::admission::WalV7ReservationError::SourceSpoolLimit {
+                        ..
+                    }) => break,
+                    Err(error) => {
+                        panic!(
+                            "expected SourceSpoolLimit while filling spool (step={step}), got {error:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            !holds.is_empty(),
+            "expected at least one source-spool reservation before hitting limit"
+        );
+        holds
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_v8_pitr_spool_engine_for_rfs5(
+        dir: &std::path::Path,
+        num_memtable_limit: usize,
+    ) -> Option<Arc<KvEngine>> {
+        use crate::{
+            pitr::api::{PersistedPitrConfig, PitrOptions, PitrRuntimeOptions},
+            tests::harness::is_io_uring_unavailable_error,
+        };
+
+        let db = dir.join("db");
+        let repo = dir.join("repo");
+        let mut opts = options();
+        opts.target_sst_size = 256 * 1024;
+        opts.num_memtable_limit = num_memtable_limit;
+
+        let engine = match KvEngine::open_with_wal_io_mode(&db, opts, WalIoMode::Parallel) {
+            Ok(engine) => engine,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping RFS5 test (io_uring unavailable): {error:#}");
+                return None;
+            }
+            Err(error) => panic!("failed to open engine: {error:#}"),
+        };
+        engine
+            .enable_pitr(PitrOptions {
+                repository: repo,
+                config: PersistedPitrConfig {
+                    archive_interval: Duration::from_secs(60),
+                    max_segment_bytes: 512 * 1024,
+                    max_unarchived_bytes: 1024 * 1024,
+                    max_source_spool_bytes: 3 * 1024 * 1024,
+                },
+                runtime: PitrRuntimeOptions::default(),
+            })
+            .unwrap();
+        engine.wait_for_pitr_benchmark_maintenance().unwrap();
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable().unwrap();
+        }
+        engine.wait_for_pitr_benchmark_maintenance().unwrap();
+        Some(engine)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v8_rfs5_single_flight_flush_coalesces_concurrent_source_spool_waiters() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(engine) = open_v8_pitr_spool_engine_for_rfs5(dir.path(), 8) else {
+            return;
+        };
+        let payload = vec![0x42_u8; 4096];
+        engine.put_async(b"seed", &payload).await.unwrap();
+        let seg0 = engine
+            .pitr_manifest_state
+            .lock()
+            .active_segment_id
+            .expect("active seg0");
+        engine.run_pitr_maintenance_background(seg0, true).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            until(|| engine.inner.state.load().imm_memtables.len() == 1),
+        )
+        .await
+        .expect("rotation must leave one immutable memtable");
+        engine.wait_for_pitr_benchmark_maintenance().unwrap();
+
+        let imm_id = engine.inner.state.load().imm_memtables[0].id();
+        let pause = crate::lsm_storage::FlushPhase2Pause::new(Some(imm_id));
+        *engine.inner.flush_phase2_pause.lock() = Some(Arc::clone(&pause));
+
+        let active_owner = engine
+            .inner
+            .state
+            .load()
+            .memtable
+            .wal_v8_reservation_owner()
+            .expect("active V8 owner");
+        let holds = fill_v8_source_spool_for_test(&active_owner);
+        let entry_before = engine
+            .inner
+            .flush_entry_count
+            .load(std::sync::atomic::Ordering::Acquire);
+
+        let mut handles = Vec::new();
+        for i in 0..8usize {
+            let engine = Arc::clone(&engine);
+            let value = payload.clone();
+            handles.push(tokio::spawn(async move {
+                engine
+                    .put_async(format!("rfs5-{i}").as_bytes(), &value)
+                    .await
+            }));
+        }
+
+        // Background flush worker must pick up the single-flight request and
+        // pause in Phase 2 while all 8 concurrent writers wait asynchronously.
+        let paused_id = tokio::task::spawn_blocking({
+            let pause = Arc::clone(&pause);
+            move || pause.wait_until_paused(Duration::from_secs(5))
+        })
+        .await
+        .unwrap();
+        assert_eq!(paused_id, Some(imm_id));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let entries_while_paused = engine
+            .inner
+            .flush_entry_count
+            .load(std::sync::atomic::Ordering::Acquire)
+            - entry_before;
+        assert_eq!(
+            entries_while_paused, 1,
+            "8 concurrent source-spool waiters must coalesce into one background flush"
+        );
+
+        pause.release();
+        for (id, bytes) in holds {
+            active_owner.release_extent_slack(id, bytes).unwrap();
+        }
+        for (i, handle) in handles.into_iter().enumerate() {
+            let res = tokio::time::timeout(Duration::from_secs(10), handle)
+                .await
+                .expect("waiter must finish after flush and spool release")
+                .unwrap();
+            res.unwrap_or_else(|e| panic!("writer {i} failed: {e:#}"));
+            assert_eq!(
+                engine
+                    .get(format!("rfs5-{i}").as_bytes())
+                    .unwrap()
+                    .as_deref(),
+                Some(payload.as_slice())
+            );
+        }
+        engine.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v8_rfs5_async_point_put_waits_for_in_flight_archive_when_imm_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(engine) = open_v8_pitr_spool_engine_for_rfs5(dir.path(), 8) else {
+            return;
+        };
+        engine
+            .pitr_archive_worker
+            .set_pause_inside_archive_for_test(true);
+
+        let payload = vec![0x33_u8; 4096];
+        engine.put_async(b"arch-seed", &payload).await.unwrap();
+        let seg0 = engine
+            .pitr_manifest_state
+            .lock()
+            .active_segment_id
+            .expect("active seg0");
+        engine.run_pitr_maintenance_background(seg0, true).unwrap();
+        assert!(
+            engine
+                .pitr_archive_worker
+                .wait_until_paused_inside_archive_for_test(seg0, Duration::from_secs(5)),
+            "seg0 must pause inside background archive"
+        );
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable().unwrap();
+        }
+        assert!(engine.inner.state.load().imm_memtables.is_empty());
+
+        let active_owner = engine
+            .inner
+            .state
+            .load()
+            .memtable
+            .wal_v8_reservation_owner()
+            .expect("active V8 owner");
+        let holds = fill_v8_source_spool_for_test(&active_owner);
+
+        let put_engine = Arc::clone(&engine);
+        let put_payload = payload.clone();
+        let mut put_task =
+            tokio::spawn(
+                async move { put_engine.put_async(b"wait-on-archive", &put_payload).await },
+            );
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), &mut put_task)
+                .await
+                .is_err(),
+            "put_async must wait instead of failing prematurely while archive is in flight"
+        );
+
+        engine
+            .pitr_archive_worker
+            .set_pause_inside_archive_for_test(false);
+        for (id, bytes) in holds {
+            active_owner.release_extent_slack(id, bytes).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(10), put_task)
+            .await
+            .expect("put_async must complete after archive resumes")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            engine.get(b"wait-on-archive").unwrap().as_deref(),
+            Some(payload.as_slice())
+        );
+        engine.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v8_rfs5_source_spool_wait_cancellation_close_and_background_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(engine) = open_v8_pitr_spool_engine_for_rfs5(dir.path(), 8) else {
+            return;
+        };
+        engine
+            .pitr_archive_worker
+            .set_pause_inside_archive_for_test(true);
+
+        let payload = vec![0x77_u8; 4096];
+        engine.put_async(b"cancel-seed", &payload).await.unwrap();
+        let seg0 = engine
+            .pitr_manifest_state
+            .lock()
+            .active_segment_id
+            .expect("active seg0");
+        engine.run_pitr_maintenance_background(seg0, true).unwrap();
+        assert!(
+            engine
+                .pitr_archive_worker
+                .wait_until_paused_inside_archive_for_test(seg0, Duration::from_secs(5))
+        );
+        while !engine.inner.state.load().imm_memtables.is_empty() {
+            engine.inner.force_flush_next_imm_memtable().unwrap();
+        }
+
+        let active_memtable = engine.inner.state.load().memtable.clone();
+        let active_owner = active_memtable
+            .wal_v8_reservation_owner()
+            .expect("active V8 owner");
+        let holds = fill_v8_source_spool_for_test(&active_owner);
+
+        // 1. Cancellation releases credits cleanly.
+        let cancelled = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let value = payload.clone();
+            async move { engine.put_async(b"cancelled", &value).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancelled.abort();
+        let _ = cancelled.await;
+        assert_eq!(
+            active_memtable.v8_parallel_reserved_credit_tickets(),
+            Some(0)
+        );
+
+        // 2. Background flush error wakes parked waiter promptly.
+        let err_waiter = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let value = payload.clone();
+            async move { engine.put_async(b"err-wake", &value).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        *engine.inner.last_background_flush_error.lock() = Some("injected flush failure".into());
+        active_owner
+            .image_owner()
+            .notify_source_spool_work_finished();
+        let err = tokio::time::timeout(Duration::from_secs(5), err_waiter)
+            .await
+            .expect("background flush error must wake parked waiter")
+            .unwrap()
+            .expect_err("waiter must fail on background flush error");
+        assert!(
+            format!("{err:#}").contains("background flush failed"),
+            "unexpected error: {err:#}"
+        );
+        *engine.inner.last_background_flush_error.lock() = None;
+
+        // 3. Engine close wakes parked waiter promptly without hanging.
+        let close_waiter = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let value = payload.clone();
+            async move { engine.put_async(b"close-wake", &value).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for (id, bytes) in holds {
+            let _ = active_owner.release_extent_slack(id, bytes);
+        }
+        let close_res = tokio::time::timeout(Duration::from_secs(10), engine.close_async())
+            .await
+            .expect("close_async must not hang while a waiter is parked");
+        let _ = tokio::time::timeout(Duration::from_secs(5), close_waiter)
+            .await
+            .expect("close_async must wake parked waiter");
+        close_res.unwrap();
     }
 
     #[cfg(all(target_os = "linux", feature = "chaos-testing"))]

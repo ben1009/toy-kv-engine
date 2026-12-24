@@ -2116,6 +2116,10 @@ pub(crate) struct LsmStorageInner {
     pub(crate) weak_self: std::sync::OnceLock<std::sync::Weak<Self>>,
     pub(crate) weak_engine: std::sync::OnceLock<std::sync::Weak<KvEngine>>,
     pitr_maintenance_queued: AtomicBool,
+    flush_pressure_requested: AtomicBool,
+    flush_wakeup_notify: Arc<tokio::sync::Notify>,
+    background_flush_running: AtomicBool,
+    last_background_flush_error: Mutex<Option<String>>,
     pitr_active_started_at: Mutex<Option<std::time::Instant>>,
     /// Dynamic background-task submission handle, cleared during shutdown.
     pub(crate) background_tasks: Mutex<Option<BackgroundTaskSubmitter>>,
@@ -2406,15 +2410,7 @@ impl BackgroundWorkers {
                     tasks.spawn(async move {
                         // Flush can drop the immutable-memtable pin that blocks
                         // source-spool reclamation.
-                        run_periodic_background_task(
-                            flush_inner,
-                            flush_shutdown,
-                            flush_notify,
-                            "flush",
-                            true,
-                            |inner| inner.trigger_flush(),
-                        )
-                        .await;
+                        run_background_flush_task(flush_inner, flush_shutdown, flush_notify).await;
                     });
 
                     let pitr_inner = Arc::clone(&thread_inner);
@@ -2511,6 +2507,92 @@ impl BackgroundWorkers {
     /// the thread holds an `Arc<LsmStorageInner>` and will self-terminate.
     fn detach(&self) {
         self.runtime_thread.lock().take();
+    }
+}
+
+async fn run_background_flush_task(
+    inner: Arc<LsmStorageInner>,
+    shutdown: Arc<AtomicU8>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+) {
+    struct RunningGuard<'a>(&'a AtomicBool);
+    impl Drop for RunningGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    inner
+        .background_flush_running
+        .store(true, Ordering::Release);
+    let _running_guard = RunningGuard(&inner.background_flush_running);
+    let wakeup_notify = Arc::clone(&inner.flush_wakeup_notify);
+
+    let mut interval = tokio::time::interval(Duration::from_millis(50));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+
+    loop {
+        if shutdown.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        if !inner.flush_pressure_requested.load(Ordering::Acquire) {
+            tokio::select! {
+                _ = shutdown_notify.notified() => {
+                    if shutdown.load(Ordering::Acquire) != 0 {
+                        return;
+                    }
+                }
+                _ = wakeup_notify.notified() => {
+                    if shutdown.load(Ordering::Acquire) != 0 {
+                        return;
+                    }
+                }
+                _ = interval.tick() => {
+                    if shutdown.load(Ordering::Acquire) != 0 {
+                        return;
+                    }
+                }
+            }
+        }
+        if shutdown.load(Ordering::Acquire) != 0 {
+            return;
+        }
+
+        let pressure = inner.flush_pressure_requested.swap(false, Ordering::AcqRel);
+        let blocking = inner.blocking.clone();
+        let task_inner = Arc::clone(&inner);
+        let result = blocking
+            .run_result_with_reserved_capacity(move || {
+                if pressure {
+                    let had_imm = !task_inner.state.load().imm_memtables.is_empty();
+                    let res = task_inner.flush_immutable_for_source_spool_pressure();
+                    if res.is_ok() && !task_inner.state.load().imm_memtables.is_empty() {
+                        task_inner.request_background_flush_for_source_spool_pressure();
+                    }
+                    res.map(|()| had_imm)
+                } else {
+                    let should_flush = task_inner.state.load().imm_memtables.len() + 1
+                        > task_inner.options.num_memtable_limit;
+                    task_inner.trigger_flush().map(|()| should_flush)
+                }
+            })
+            .await;
+
+        match result {
+            Ok(did_work) => {
+                *inner.last_background_flush_error.lock() = None;
+                if did_work {
+                    inner.notify_active_source_spool_work_finished();
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                log::error!("flush failed: {msg}");
+                *inner.last_background_flush_error.lock() = Some(msg);
+                inner.notify_active_source_spool_work_finished();
+            }
+        }
     }
 }
 
@@ -3051,6 +3133,9 @@ fn run_v8_background_archive_worker(
             let mut state = lock.lock();
             state.in_flight_segment_id = None;
             cvar.notify_all();
+            drop(state);
+            item.source_reservation_owner
+                .notify_source_spool_work_finished();
             continue;
         }
 
@@ -3149,6 +3234,8 @@ fn run_v8_background_archive_worker(
                                         .unwrap_or_default(),
                                     kind: crate::pitr::api::PitrArchiveErrorKind::Unavailable,
                                 });
+                            item.source_reservation_owner
+                                .notify_source_spool_work_finished();
                             requeue = true;
                         }
                     }
@@ -3170,6 +3257,8 @@ fn run_v8_background_archive_worker(
                                     .unwrap_or_default(),
                                 kind: crate::pitr::api::PitrArchiveErrorKind::Unavailable,
                             });
+                        item.source_reservation_owner
+                            .notify_source_spool_work_finished();
                         requeue = true;
                     } else {
                         *engine.pitr_last_archive_error.lock() = None;
@@ -3266,6 +3355,8 @@ fn run_v8_background_archive_worker(
                                             kind:
                                                 crate::pitr::api::PitrArchiveErrorKind::Unavailable,
                                         });
+                                    item.source_reservation_owner
+                                        .notify_source_spool_work_finished();
                                     requeue = true;
                                 }
                             }
@@ -3302,6 +3393,8 @@ fn run_v8_background_archive_worker(
                                         .unwrap_or_default(),
                                     kind: crate::pitr::api::PitrArchiveErrorKind::Unavailable,
                                 });
+                            item.source_reservation_owner
+                                .notify_source_spool_work_finished();
                             requeue = true;
                         }
                         Ok(
@@ -3336,6 +3429,8 @@ fn run_v8_background_archive_worker(
                                         .unwrap_or_default(),
                                     kind: crate::pitr::api::PitrArchiveErrorKind::Unavailable,
                                 });
+                            item.source_reservation_owner
+                                .notify_source_spool_work_finished();
                             requeue = true;
                         }
                         Ok(
@@ -3359,6 +3454,8 @@ fn run_v8_background_archive_worker(
                                         .unwrap_or_default(),
                                     kind: crate::pitr::api::PitrArchiveErrorKind::Unavailable,
                                 });
+                            item.source_reservation_owner
+                                .notify_source_spool_work_finished();
                             requeue = true;
                         }
                     }
@@ -3409,6 +3506,7 @@ async fn run_pitr_maintenance_task(
                     kind: crate::pitr::api::PitrArchiveErrorKind::Unavailable,
                 });
             log::error!("PITR maintenance failed: {error}");
+            inner.notify_active_source_spool_work_finished();
         }
     }
     inner
@@ -9778,11 +9876,12 @@ impl KvEngine {
             .ok_or_else(|| anyhow!("PITR state has no active segment"))?;
         let successor_segment_id = state.next_segment_id;
 
-        let prepared = self.seal_rotate_v8_active_wal(active_segment_id, successor_segment_id)?;
+        let prepared = match (|| -> Result<PreparedPitrRecoveryPoint> {
+            let prepared =
+                self.seal_rotate_v8_active_wal(active_segment_id, successor_segment_id)?;
 
-        // Record the sealed segment in `pitr_segments` so unarchived-byte
-        // accounting stays accurate before the background archive runs.
-        {
+            // Record the sealed segment in `pitr_segments` so unarchived-byte
+            // accounting stays accurate before the background archive runs.
             let mut segments = self.pitr_segments.lock();
             if let Some(mgr) = segments.as_mut() {
                 mgr.record_sealed(
@@ -9791,7 +9890,41 @@ impl KvEngine {
                     prepared.successor_segment_id,
                 )?;
             }
-        }
+            Ok(prepared)
+        })() {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // If sealing failed before persisting `SealStarted` or
+                // poisoning publication/manifest/WAL state (e.g. transient
+                // `SourceSpoolLimit`), reopen commit admission so concurrent
+                // writers do not permanently stall at a closed barrier.
+                let post_state = self.pitr_manifest_state.lock().clone();
+                let safe_to_resume = !self.pitr_publication_unknown.load(Ordering::Acquire)
+                    && sequencer.ensure_publication_healthy().is_ok()
+                    && self
+                        .inner
+                        .manifest
+                        .as_ref()
+                        .is_some_and(|manifest| manifest.ensure_durability_certain().is_ok())
+                    && !self
+                        .inner
+                        .state
+                        .load()
+                        .memtable
+                        .versioned_wal_requires_recovery()
+                    && self.pitr_v8_pending_resume.lock().is_none()
+                    && post_state.mode == crate::pitr::manifest::PitrMode::Enabled
+                    && !post_state.obligations.values().any(|obligation| {
+                        obligation.state == crate::pitr::manifest::ObligationState::Sealing
+                    });
+                if safe_to_resume {
+                    sequencer.resume_commit_admission();
+                    #[cfg(feature = "bench")]
+                    self.inner.rotation_flush_stall.end_admission_stopped();
+                }
+                return Err(error);
+            }
+        };
 
         *self.inner.pitr_active_started_at.lock() = None;
         sequencer.resume_commit_admission();
@@ -17357,6 +17490,10 @@ impl LsmStorageInner {
             weak_self: std::sync::OnceLock::new(),
             weak_engine: std::sync::OnceLock::new(),
             pitr_maintenance_queued: AtomicBool::new(false),
+            flush_pressure_requested: AtomicBool::new(false),
+            flush_wakeup_notify: Arc::new(tokio::sync::Notify::new()),
+            background_flush_running: AtomicBool::new(false),
+            last_background_flush_error: Mutex::new(None),
             pitr_active_started_at: Mutex::new(pitr_active_started_at),
             background_tasks: Mutex::new(None),
             write_profile: Arc::new(crate::mem_table::WriteProfile::default()),
@@ -21404,19 +21541,52 @@ impl LsmStorageInner {
             && let Some(owner) = expected_memtable.wal_v8_reservation_owner()
         {
             let image_owner = owner.image_owner();
-            // A recovered immutable source can hold reclaimable spool space.
-            // Flush it without attempting an unsupported Active v8 rotation.
-            while !self.state.load().imm_memtables.is_empty()
-                && !image_owner.source_spool_generation_changed(generation)
-            {
-                self.flush_immutable_for_source_spool_pressure().context(
-                    "failed to flush an immutable memtable under v8 source-spool pressure",
-                )?;
+            let work_generation = image_owner.source_spool_work_generation();
+            let use_bg_flush = self.background_flush_running.load(Ordering::Acquire)
+                && self.lifecycle.ensure_open().is_ok();
+            if use_bg_flush {
+                if !self.state.load().imm_memtables.is_empty() {
+                    self.request_background_flush_for_source_spool_pressure();
+                }
+            } else {
+                // Headless or closing path without a running background flush
+                // worker: drain immutable memtables synchronously.
+                while !self.state.load().imm_memtables.is_empty()
+                    && !image_owner.source_spool_generation_changed(generation)
+                {
+                    self.flush_immutable_for_source_spool_pressure().context(
+                        "failed to flush an immutable memtable under v8 source-spool pressure",
+                    )?;
+                }
             }
             if image_owner.source_spool_generation_changed(generation) {
                 return Ok(());
             }
-            return Err(error.context("v8 source-spool capacity is exhausted"));
+            if let Some(bg_error) = self.v8_source_spool_background_error() {
+                return Err(error.context(bg_error));
+            }
+            if !self.v8_source_spool_wait_has_releaser(&image_owner) {
+                return Err(error.context("v8 source-spool capacity is exhausted"));
+            }
+            let _ = self.try_queue_pitr_maintenance_after_write();
+            if !image_owner.wait_for_source_spool_change_while(generation, work_generation, || {
+                self.lifecycle.ensure_open().is_ok()
+                    && self.v8_source_spool_background_error().is_none()
+            }) {
+                if let Some(bg_error) = self.v8_source_spool_background_error() {
+                    return Err(error.context(bg_error));
+                }
+                if !allow_lifecycle_closing {
+                    self.lifecycle.ensure_open()?;
+                }
+                if !image_owner.wait_for_source_spool_change_for(generation, Duration::from_secs(1))
+                {
+                    return Err(error.context(
+                        "source-spool capacity was not reclaimed while close drained the admitted transaction",
+                    ));
+                }
+            }
+            return Ok(());
         }
         if let Some(generation) = crate::wal::Wal::v7_source_spool_wait_generation(&error)
             && let Some(owner) = expected_memtable.wal_v7_reservation_owner()
@@ -21532,6 +21702,67 @@ impl LsmStorageInner {
         }
 
         self.force_flush_next_imm_memtable()
+    }
+
+    /// Coalesce concurrent source-spool pressure notifications onto the single
+    /// background flush worker instead of blocking foreground writers on
+    /// `flush_lock`.
+    pub(crate) fn request_background_flush_for_source_spool_pressure(&self) {
+        self.flush_pressure_requested.store(true, Ordering::Release);
+        self.flush_wakeup_notify.notify_one();
+    }
+
+    fn notify_active_source_spool_work_finished(&self) {
+        let memtable = self.state.load().memtable.clone();
+        if let Some(owner) = memtable.wal_v8_reservation_owner() {
+            owner.image_owner().notify_source_spool_work_finished();
+        } else if let Some(owner) = memtable.wal_v7_reservation_owner() {
+            owner.notify_source_spool_work_finished();
+        }
+    }
+
+    pub(crate) fn v8_source_spool_background_error(&self) -> Option<String> {
+        if let Some(err) = self.last_background_flush_error.lock().clone() {
+            return Some(format!("background flush failed: {err}"));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(engine) = self.weak_engine.get().and_then(std::sync::Weak::upgrade)
+            && let Some(err) = engine.pitr_last_archive_error.lock().clone()
+            // The archive worker requeues and retries failed segments, so the
+            // recorded error is only terminal once nothing is left to retry.
+            && engine.pitr_archive_worker.is_idle()
+        {
+            return Some(format!(
+                "background PITR archive failed ({:?}: {})",
+                err.kind,
+                err.path.display()
+            ));
+        }
+        None
+    }
+
+    pub(crate) fn v8_source_spool_wait_has_releaser(
+        &self,
+        image_owner: &crate::wal::v7::admission::WalV7ReservationOwner,
+    ) -> bool {
+        let storage_state = self.state.load();
+        let has_immutable = !storage_state.imm_memtables.is_empty();
+        drop(storage_state);
+
+        if has_immutable || image_owner.has_in_flight_source_spool_work() {
+            return true;
+        }
+        let pitr_state = self.pitr_state.lock().clone();
+        if self.pitr_maintenance_needs_reconciliation(&pitr_state) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(engine) = self.weak_engine.get().and_then(std::sync::Weak::upgrade)
+            && !engine.pitr_archive_worker.is_idle()
+        {
+            return true;
+        }
+        false
     }
 
     /// Whether known source work can eventually release quota. A populated
