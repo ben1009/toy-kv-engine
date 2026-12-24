@@ -777,31 +777,48 @@ impl Transaction {
                                 error,
                                 err_memtable,
                             ) => {
-                                let inner = Arc::clone(&owned.inner);
-                                let retry_result = blocking
-                                    .run_result_with_reserved_capacity(move || {
-                                        if crate::wal::Wal::is_retryable_full_error(&error)
-                                            || crate::wal::Wal::is_v7_capacity_retry_error(&error)
-                                        {
-                                            #[cfg(all(test, feature = "chaos-testing"))]
-                                            crate::chaos::failpoint::before_parallel_wal_transaction_rotation();
-                                        }
-                                        if allow_lifecycle_closing {
-                                            inner.retry_after_capacity_error_admitted(
-                                                error,
-                                                &err_memtable,
-                                                &mut retries,
-                                            )?;
-                                        } else {
-                                            inner.retry_after_capacity_error(
-                                                error,
-                                                &err_memtable,
-                                                &mut retries,
-                                            )?;
-                                        }
-                                        Ok::<_, anyhow::Error>(retries)
-                                    })
-                                    .await;
+                                let retry_result = if let Some(generation) =
+                                    crate::wal::Wal::v7_source_spool_wait_generation(&error)
+                                    && err_memtable.wal_v8_reservation_owner().is_some()
+                                {
+                                    owned
+                                        .inner
+                                        .wait_for_v8_source_spool_capacity_async(
+                                            error,
+                                            err_memtable,
+                                            generation,
+                                            allow_lifecycle_closing,
+                                            None,
+                                        )
+                                        .await
+                                        .map(|()| retries)
+                                } else {
+                                    let inner = Arc::clone(&owned.inner);
+                                    blocking
+                                        .run_result_with_reserved_capacity(move || {
+                                            if crate::wal::Wal::is_retryable_full_error(&error)
+                                                || crate::wal::Wal::is_v7_capacity_retry_error(&error)
+                                            {
+                                                #[cfg(all(test, feature = "chaos-testing"))]
+                                                crate::chaos::failpoint::before_parallel_wal_transaction_rotation();
+                                            }
+                                            if allow_lifecycle_closing {
+                                                inner.retry_after_capacity_error_admitted(
+                                                    error,
+                                                    &err_memtable,
+                                                    &mut retries,
+                                                )?;
+                                            } else {
+                                                inner.retry_after_capacity_error(
+                                                    error,
+                                                    &err_memtable,
+                                                    &mut retries,
+                                                )?;
+                                            }
+                                            Ok::<_, anyhow::Error>(retries)
+                                        })
+                                        .await
+                                };
                                 match retry_result {
                                     Ok(updated_retries) => {
                                         retries = updated_retries;

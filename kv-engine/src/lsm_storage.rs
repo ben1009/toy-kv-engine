@@ -21893,7 +21893,10 @@ impl LsmStorageInner {
         {
             return true;
         }
-        false
+        // Recheck after reading immutable/archive state in case a reclaim
+        // started after the initial check and removed the last visible source
+        // before bumping the source-spool ledger generation.
+        self.pitr_source_reclaims_in_flight.load(Ordering::Acquire) > 0
     }
 
     pub(crate) fn v8_source_spool_wait_has_releaser(
@@ -21927,7 +21930,10 @@ impl LsmStorageInner {
         {
             return true;
         }
-        false
+        // Recheck after reading immutable/obligation/archive state in case a
+        // reclaim started after the initial check and cleared the last visible
+        // source before bumping the source-spool ledger generation.
+        self.pitr_source_reclaims_in_flight.load(Ordering::Acquire) > 0
     }
 
     /// Whether known source work can eventually release quota. A populated
