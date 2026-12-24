@@ -1,0 +1,10 @@
+{
+  "failed": false,
+  "runs_started": 6,
+  "planned_runs": 6,
+  "completed_runs": 6,
+  "succeeded_runs": 5,
+  "failed_runs": 1,
+  "error": null,
+  "timestamp_utc": "2026-12-24T08:30:47.366650+00:00"
+}

@@ -1,0 +1,20 @@
+{
+  "timestamp_utc": "2026-12-24T08:19:43.640925+00:00",
+  "kernel": "7.0.0-1022-gcp",
+  "arch": "x86_64",
+  "cpu_count": 16,
+  "cpu_model": "Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz",
+  "mem_total_kib": "131895672",
+  "mount_point": "/mnt/test-ssd",
+  "mount_source": "/dev/nvme1n1",
+  "block_device": "nvme1n1",
+  "nvme_list": "Node                  Generic               SN                   Model                                    Namespace  Usage                      Format           FW Rev  \n--------------------- --------------------- -------------------- ---------------------------------------- ---------- -------------------------- ---------------- --------\n/dev/nvme0n1          /dev/ng0n1            nvme_card-pd         nvme_card-pd                             0x1          0.00   B /  53.69  GB    512   B +  0 B   2       \n/dev/nvme1n1          /dev/ng1n1            nvme_card0           nvme_card0                               0x1          3.22  TB /   3.22  TB      4 KiB +  0 B   (null)  \n/dev/nvme2n1          /dev/ng2n1            nvme_card1           nvme_card1                               0x1          3.22  TB /   3.22  TB      4 KiB +  0 B   (null)",
+  "mount_opts": "/dev/nvme1n1 ext4   rw,noatime",
+  "source_sha_a": "84421c6240c4cfb3c9b72834a4ace3a4d38442a4",
+  "source_sha_b": "fb9c39744b6bc23f242e5f91dad9b4841ab28ead",
+  "source_patch_sha256": null,
+  "arm_env": {
+    "a": {},
+    "b": {}
+  }
+}
