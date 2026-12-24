@@ -2116,6 +2116,7 @@ pub(crate) struct LsmStorageInner {
     pub(crate) weak_self: std::sync::OnceLock<std::sync::Weak<Self>>,
     pub(crate) weak_engine: std::sync::OnceLock<std::sync::Weak<KvEngine>>,
     pitr_maintenance_queued: AtomicBool,
+    pitr_source_reclaims_in_flight: AtomicUsize,
     flush_pressure_requested: AtomicBool,
     flush_wakeup_notify: Arc<tokio::sync::Notify>,
     background_flush_running: AtomicBool,
@@ -2507,6 +2508,29 @@ impl BackgroundWorkers {
     /// the thread holds an `Arc<LsmStorageInner>` and will self-terminate.
     fn detach(&self) {
         self.runtime_thread.lock().take();
+    }
+}
+
+/// Tracks an in-flight PITR source-spool reclamation between removing an
+/// immutable memtable (or reading a `Reclaimable` obligation) and releasing
+/// its source-spool charge on the ledger.
+struct PitrSourceReclaimGuard<'a>(&'a LsmStorageInner);
+
+impl<'a> PitrSourceReclaimGuard<'a> {
+    fn new(inner: &'a LsmStorageInner) -> Self {
+        inner
+            .pitr_source_reclaims_in_flight
+            .fetch_add(1, Ordering::AcqRel);
+        Self(inner)
+    }
+}
+
+impl Drop for PitrSourceReclaimGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .pitr_source_reclaims_in_flight
+            .fetch_sub(1, Ordering::AcqRel);
+        self.0.notify_active_source_spool_work_finished();
     }
 }
 
@@ -3113,14 +3137,29 @@ fn run_v8_background_archive_worker(
         };
 
         if blocked_on_uncertain {
+            let owner_to_notify = Arc::clone(&item.source_reservation_owner);
+            let should_notify = engine.pitr_publication_unknown.load(Ordering::Acquire)
+                || engine.pitr_manifest_state.lock().mode
+                    == crate::pitr::manifest::PitrMode::PublicationUncertain;
             let mut state = lock.lock();
             state.in_flight_segment_id = None;
             if !state.stop {
                 state.queue.push_front(item);
                 cvar.notify_all();
-                let _ = cvar.wait_for(&mut state, RETRY_BACKOFF);
+                drop(state);
+                if should_notify {
+                    owner_to_notify.notify_source_spool_work_finished();
+                }
+                let mut state = lock.lock();
+                if !state.stop {
+                    let _ = cvar.wait_for(&mut state, RETRY_BACKOFF);
+                }
             } else {
                 cvar.notify_all();
+                drop(state);
+                if should_notify {
+                    owner_to_notify.notify_source_spool_work_finished();
+                }
             }
             continue;
         }
@@ -3524,12 +3563,12 @@ async fn run_pitr_maintenance_task(
                     kind: crate::pitr::api::PitrArchiveErrorKind::Unavailable,
                 });
             log::error!("PITR maintenance failed: {error}");
-            inner.notify_active_source_spool_work_finished();
         }
     }
     inner
         .pitr_maintenance_queued
         .store(false, Ordering::Release);
+    inner.notify_active_source_spool_work_finished();
 }
 
 #[cfg(target_os = "linux")]
@@ -7039,6 +7078,7 @@ impl KvEngine {
         &self,
         state: crate::pitr::manifest::PitrState,
     ) -> Result<crate::pitr::manifest::PitrState> {
+        let _reclaim_guard = PitrSourceReclaimGuard::new(&self.inner);
         self.reconcile_durable_archive_obligations_with_reclaim_mode(state, true, true)
     }
 
@@ -17521,6 +17561,7 @@ impl LsmStorageInner {
             weak_self: std::sync::OnceLock::new(),
             weak_engine: std::sync::OnceLock::new(),
             pitr_maintenance_queued: AtomicBool::new(false),
+            pitr_source_reclaims_in_flight: AtomicUsize::new(0),
             flush_pressure_requested: AtomicBool::new(false),
             flush_wakeup_notify: Arc::new(tokio::sync::Notify::new()),
             background_flush_running: AtomicBool::new(false),
@@ -21600,9 +21641,15 @@ impl LsmStorageInner {
                 if image_owner.source_spool_generation_changed(generation) {
                     return Ok(());
                 }
+                if !self.background_flush_running.load(Ordering::Acquire)
+                    && !self.state.load().imm_memtables.is_empty()
+                {
+                    return Ok(());
+                }
                 return Err(error.context("v8 source-spool capacity is exhausted"));
             }
             if let Err(maint_err) = self.try_queue_pitr_maintenance_after_write()
+                && (!allow_lifecycle_closing || self.lifecycle.ensure_open().is_ok())
                 && !self.v8_has_active_releaser_without_maintenance(&image_owner)
             {
                 return Err(error.context(format!(
@@ -21615,6 +21662,9 @@ impl LsmStorageInner {
             }) {
                 if let Some(bg_error) = self.v8_source_spool_background_error() {
                     return Err(error.context(bg_error));
+                }
+                if self.lifecycle.ensure_open().is_ok() {
+                    return Ok(());
                 }
                 if !allow_lifecycle_closing {
                     self.lifecycle.ensure_open()?;
@@ -21825,8 +21875,13 @@ impl LsmStorageInner {
         &self,
         image_owner: &crate::wal::v7::admission::WalV7ReservationOwner,
     ) -> bool {
+        if self.pitr_source_reclaims_in_flight.load(Ordering::Acquire) > 0 {
+            return true;
+        }
         let has_immutable = !self.state.load().imm_memtables.is_empty();
-        if has_immutable || image_owner.has_in_flight_source_spool_work() {
+        if (has_immutable && self.background_flush_running.load(Ordering::Acquire))
+            || image_owner.has_in_flight_source_spool_work()
+        {
             return true;
         }
         #[cfg(target_os = "linux")]
@@ -21842,17 +21897,18 @@ impl LsmStorageInner {
         &self,
         image_owner: &crate::wal::v7::admission::WalV7ReservationOwner,
     ) -> bool {
+        if self.pitr_source_reclaims_in_flight.load(Ordering::Acquire) > 0 {
+            return true;
+        }
         let storage_state = self.state.load();
         let has_immutable = !storage_state.imm_memtables.is_empty();
         drop(storage_state);
 
-        if has_immutable {
+        if has_immutable && self.background_flush_running.load(Ordering::Acquire) {
             // Re-signal the background flush worker in case a concurrent
             // freeze added an immutable memtable after the caller's initial
             // empty check.
-            if self.background_flush_running.load(Ordering::Acquire) {
-                self.request_background_flush_for_source_spool_pressure();
-            }
+            self.request_background_flush_for_source_spool_pressure();
             return true;
         }
         if image_owner.has_in_flight_source_spool_work() {
@@ -25517,6 +25573,10 @@ impl LsmStorageInner {
         {
             vlog.register_sst_references(sst_id, &vlog_ids);
         }
+        #[cfg(target_os = "linux")]
+        let _pitr_reclaim_guard = pitr_segment_id
+            .is_some()
+            .then(|| PitrSourceReclaimGuard::new(self));
         self.state.store(Arc::new(next_state));
         drop(in_flight_vlog_pin_guard);
 

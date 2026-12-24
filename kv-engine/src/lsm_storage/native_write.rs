@@ -98,7 +98,7 @@ impl LsmStorageInner {
     pub(crate) async fn wait_for_v8_source_spool_capacity_async(
         self: &Arc<Self>,
         error: anyhow::Error,
-        memtable: &Arc<crate::mem_table::MemTable>,
+        memtable: Arc<crate::mem_table::MemTable>,
         generation: u64,
         allow_lifecycle_closing: bool,
         admission: Option<&Arc<AdmissionGuard>>,
@@ -107,6 +107,8 @@ impl LsmStorageInner {
             return Err(error);
         };
         let image_owner = v8_owner.image_owner();
+        drop(v8_owner);
+        drop(memtable);
         let work_generation = image_owner.source_spool_work_generation();
         if !self.state.load().imm_memtables.is_empty() {
             if self
@@ -142,9 +144,17 @@ impl LsmStorageInner {
                 if image_owner.source_spool_generation_changed(generation) {
                     return Ok(());
                 }
+                if !self
+                    .background_flush_running
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    && !self.state.load().imm_memtables.is_empty()
+                {
+                    return Ok(());
+                }
                 return Err(error.context("v8 source-spool capacity is exhausted"));
             }
             if let Err(maint_err) = self.try_queue_pitr_maintenance_after_write()
+                && (!allow_lifecycle_closing || self.lifecycle.ensure_open().is_ok())
                 && !self.v8_has_active_releaser_without_maintenance(&image_owner)
             {
                 return Err(error.context(format!(
@@ -166,6 +176,9 @@ impl LsmStorageInner {
             {
                 if let Some(bg_error) = self.v8_source_spool_background_error() {
                     return Err(error.context(bg_error));
+                }
+                if self.lifecycle.ensure_open().is_ok() {
+                    return Ok(());
                 }
                 if !allow_lifecycle_closing {
                     self.lifecycle.ensure_open()?;
@@ -447,7 +460,7 @@ impl LsmStorageInner {
                     {
                         self.wait_for_v8_source_spool_capacity_async(
                             error,
-                            &memtable,
+                            memtable,
                             generation,
                             false,
                             Some(admission),
@@ -689,7 +702,7 @@ impl LsmStorageInner {
                             {
                                 self.wait_for_v8_source_spool_capacity_async(
                                     error,
-                                    &err_memtable,
+                                    err_memtable,
                                     generation,
                                     false,
                                     Some(&admission),
@@ -1069,7 +1082,7 @@ impl LsmStorageInner {
                     {
                         self.wait_for_v8_source_spool_capacity_async(
                             error,
-                            &err_memtable,
+                            err_memtable,
                             generation,
                             false,
                             Some(&admission),

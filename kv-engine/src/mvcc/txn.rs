@@ -1053,7 +1053,7 @@ pub(crate) async fn wait_for_v7_source_spool_capacity(
         return inner
             .wait_for_v8_source_spool_capacity_async(
                 source_spool_error,
-                &active_memtable,
+                active_memtable,
                 generation,
                 allow_lifecycle_closing,
                 None,
