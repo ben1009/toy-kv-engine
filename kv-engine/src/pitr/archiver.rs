@@ -285,9 +285,9 @@ impl PitrArchiver {
                 Ok(())
             },
         );
-        #[cfg(feature = "bench")]
-        drop(_stage_guard);
         if let Err(error) = publish_result {
+            #[cfg(feature = "bench")]
+            drop(_stage_guard);
             return match error.downcast::<ArchiveThrottleWait>() {
                 Ok(wait) => Ok(ArchiveTransactionOutcome::RateLimited { wait: wait.0 }),
                 Err(error) => Err(error),
@@ -300,6 +300,8 @@ impl PitrArchiver {
         if matches!(publication, ArchivePublicationOutcome::Committed { .. })
             && let Err(error) = self.persist_catalog()
         {
+            #[cfg(feature = "bench")]
+            drop(_stage_guard);
             let sequence = match publication {
                 ArchivePublicationOutcome::Committed { sequence } => sequence,
                 ArchivePublicationOutcome::AlreadyCommitted { .. } => unreachable!(),
@@ -319,6 +321,8 @@ impl PitrArchiver {
                 }),
             };
         }
+        #[cfg(feature = "bench")]
+        drop(_stage_guard);
 
         Ok(match publication {
             ArchivePublicationOutcome::Committed { sequence } => {
@@ -1452,6 +1456,56 @@ mod tests {
             archiver
                 .archive_segment_from_paths_with_options(
                     meta.clone(),
+                    &wal_path,
+                    &seal_path,
+                    Instant::now(),
+                    None,
+                    Some(verified),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .is_err()
+        );
+        std::fs::write(&wal_path, &wal).unwrap();
+
+        // Tampered on-disk seal bytes must also be rejected by read_source_object SHA-256.
+        let mut bad_seal = seal_bytes.clone();
+        bad_seal[0] ^= 0xff;
+        std::fs::write(&seal_path, &bad_seal).unwrap();
+        assert!(
+            archiver
+                .archive_segment_from_paths_with_options(
+                    meta.clone(),
+                    &wal_path,
+                    &seal_path,
+                    Instant::now(),
+                    None,
+                    Some(verified),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .is_err()
+        );
+        std::fs::write(&seal_path, &seal_bytes).unwrap();
+
+        // Mismatched verified_live_v8 digests must fall back to full verify_wal()
+        // and reject a WAL whose SHA-256 matches metadata but contains a corrupt frame.
+        let mut corrupt_frame_wal = wal.clone();
+        let last_idx = corrupt_frame_wal.len() - 1;
+        corrupt_frame_wal[last_idx] ^= 0xff;
+        let corrupt_wal_digest: [u8; 32] = Sha256::digest(&corrupt_frame_wal).into();
+        let mut corrupt_source_identity = Sha256::new();
+        corrupt_source_identity.update(corrupt_wal_digest);
+        corrupt_source_identity.update(seal_digest);
+        let mut corrupt_meta = meta.clone();
+        corrupt_meta.wal_digest = corrupt_wal_digest;
+        corrupt_meta.anchor.wal_digest = corrupt_wal_digest;
+        corrupt_meta.source_identity = corrupt_source_identity.finalize().into();
+        std::fs::write(&wal_path, &corrupt_frame_wal).unwrap();
+        assert!(
+            archiver
+                .archive_segment_from_paths_with_options(
+                    corrupt_meta,
                     &wal_path,
                     &seal_path,
                     Instant::now(),
