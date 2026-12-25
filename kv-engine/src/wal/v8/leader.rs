@@ -1547,11 +1547,12 @@ fn parse_v8_max_inflight_tickets_override(
         Ok(128) => Ok(Some(128)),
         Ok(256) => Ok(Some(256)),
         Ok(512) => Ok(Some(512)),
+        Ok(1024) => Ok(Some(1024)),
         Ok(other) => anyhow::bail!(
-            "unsupported {WAL_V8_MAX_INFLIGHT_TICKETS_ENV}={other}; expected 32, 64, 128, 256, or 512"
+            "unsupported {WAL_V8_MAX_INFLIGHT_TICKETS_ENV}={other}; expected 32, 64, 128, 256, 512, or 1024"
         ),
         Err(err) => anyhow::bail!(
-            "invalid {WAL_V8_MAX_INFLIGHT_TICKETS_ENV}={text:?}; expected 32, 64, 128, 256, or 512: {err}"
+            "invalid {WAL_V8_MAX_INFLIGHT_TICKETS_ENV}={text:?}; expected 32, 64, 128, 256, 512, or 1024: {err}"
         ),
     }
 }
@@ -47731,8 +47732,12 @@ mod tests {
             parse_v8_max_inflight_tickets(Some(OsStr::new("512"))).unwrap(),
             512
         );
+        assert_eq!(
+            parse_v8_max_inflight_tickets(Some(OsStr::new("1024"))).unwrap(),
+            1024
+        );
 
-        for invalid in ["0", "16", "48", "192", "1024", "abc"] {
+        for invalid in ["0", "16", "48", "192", "2048", "abc"] {
             assert!(
                 parse_v8_max_inflight_tickets(Some(OsStr::new(invalid))).is_err(),
                 "expected {invalid:?} to be rejected"
@@ -47754,7 +47759,7 @@ mod tests {
         );
         assert_eq!(resolve_v8_max_inflight_tickets(None, true), 512);
         assert_eq!(resolve_v8_max_inflight_tickets(None, false), 32);
-        for explicit in [32, 64, 128, 256, 512] {
+        for explicit in [32, 64, 128, 256, 512, 1024] {
             assert_eq!(
                 resolve_v8_max_inflight_tickets(Some(explicit), true),
                 explicit

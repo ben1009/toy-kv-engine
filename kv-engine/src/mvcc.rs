@@ -33,7 +33,7 @@ const PUBLICATION_DISTANCE_THRESHOLD: u64 = 16;
 /// signal missed by the lock-free publication path costs a bounded delay
 /// rather than a hang.
 const DRAIN_RECHECK: std::time::Duration = std::time::Duration::from_millis(1);
-pub(crate) const DEFAULT_V8_NATIVE_PREP_PERMITS: usize = 4;
+pub(crate) const DEFAULT_V8_NATIVE_PREP_PERMITS: usize = 16;
 const MAX_V8_NATIVE_PREP_PERMITS: usize = 64;
 const WAL_V8_NATIVE_PREP_PERMITS_ENV: &str = "TOYKV_WAL_V8_NATIVE_PREP_PERMITS";
 #[cfg(feature = "bench")]
@@ -5619,6 +5619,7 @@ mod v8_native_async_tests {
 
     #[test]
     fn parse_v8_native_prep_permits_accepts_default_and_valid_range_and_rejects_invalid() {
+        assert_eq!(DEFAULT_V8_NATIVE_PREP_PERMITS, 16);
         assert_eq!(
             resolve_v8_native_prep_permits(
                 None,

@@ -3779,6 +3779,75 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn v8_native_async_ticket_window_1024_opens_and_writes() {
+        use crate::wal::v8::leader::{
+            with_v8_max_inflight_tickets_for_test, with_v8_native_async_for_test,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let Some(engine) = with_v8_native_async_for_test(|| {
+            with_v8_max_inflight_tickets_for_test(1024, || open_v8_pitr_engine(dir.path(), true))
+        })
+        .unwrap() else {
+            return;
+        };
+        assert_eq!(
+            engine
+                .inner
+                .state
+                .load()
+                .memtable
+                .v8_parallel_remaining_inflight_tickets(),
+            Some(1024)
+        );
+
+        let mut tasks = Vec::new();
+        for w in 0..16u32 {
+            let e = Arc::clone(&engine);
+            tasks.push(tokio::spawn(async move {
+                for i in 0..4u32 {
+                    e.put_async(
+                        format!("w1024-{w}-{i}").as_bytes(),
+                        format!("val-{w}-{i}").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            for t in tasks {
+                t.await.unwrap();
+            }
+        })
+        .await
+        .expect("async writes with ticket window 1024 must succeed without stalling");
+
+        for w in 0..16u32 {
+            for i in 0..4u32 {
+                let key = format!("w1024-{w}-{i}");
+                let expected = format!("val-{w}-{i}");
+                assert_eq!(
+                    engine.get(key.as_bytes()).unwrap().as_deref(),
+                    Some(expected.as_bytes())
+                );
+            }
+        }
+        assert_eq!(
+            engine
+                .inner
+                .state
+                .load()
+                .memtable
+                .v8_parallel_reserved_credit_tickets(),
+            Some(0)
+        );
+        engine.close_async().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn v8_native_async_credit_cancellation_and_rotation_with_outstanding_credits() {
         use crate::wal::v8::leader::{
             with_v8_max_inflight_tickets_for_test, with_v8_native_async_for_test,
