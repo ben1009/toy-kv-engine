@@ -480,6 +480,7 @@ mod tests {
                 archive_io_bytes_per_second: NonZeroU64::new(100),
                 archive_burst_bytes: NonZeroU64::new(200).unwrap(),
                 archive_io_priority: crate::pitr::api::ArchiveIoPriority::Background,
+                ..Default::default()
             },
         };
         let request = PitrEnableCoordinator::request_from_public(&options, [1; 16]).unwrap();

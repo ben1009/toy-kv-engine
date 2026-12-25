@@ -454,6 +454,10 @@ impl WalV7ReservationOwner {
         self.ledger.source_spool_generation() != generation
     }
 
+    pub(crate) fn source_spool_utilization(&self) -> (u64, u64) {
+        self.ledger.source_spool_utilization()
+    }
+
     /// Capture after the rejected attempt unwinds, before checking progress,
     /// so only later work completions prompt another pressure retry.
     pub(crate) fn source_spool_work_generation(&self) -> u64 {
@@ -1788,6 +1792,15 @@ impl WalV7ResourceLedger {
         let (_ledger_lock_timer, state) =
             mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedger);
         state.charged
+    }
+
+    pub(crate) fn source_spool_utilization(&self) -> (u64, u64) {
+        let (_ledger_lock_timer, state) =
+            mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedger);
+        (
+            state.charged.source_spool_bytes,
+            self.inner.limits.max_source_spool_bytes,
+        )
     }
 
     fn source_spool_generation(&self) -> u64 {

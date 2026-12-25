@@ -141,6 +141,7 @@ fn run_case_in_root(
                         archive_io_bytes_per_second: None,
                         archive_burst_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
                         archive_io_priority: ArchiveIoPriority::Background,
+                        ..Default::default()
                     },
                 })?,
                 EnablePitrOutcome::Enabled { .. }

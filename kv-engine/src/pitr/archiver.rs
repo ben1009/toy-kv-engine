@@ -93,6 +93,7 @@ pub(crate) struct PitrArchiver {
     catalog_path: std::path::PathBuf,
     limiter: Arc<PitrArchiveLimiter>,
     priority: Arc<parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
+    transfer_mode: Arc<parking_lot::Mutex<crate::pitr::api::ArchiveTransferMode>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -108,11 +109,13 @@ impl PitrArchiver {
         now: Instant,
     ) -> Result<Self> {
         options.validate()?;
+        let transfer_mode = options.effective_transfer_mode()?;
 
-        Self::new_with_limiter_and_priority(
+        Self::new_with_runtime_handles(
             root,
             Arc::new(PitrArchiveLimiter::new(options.limiter_options(), now)),
             Arc::new(parking_lot::Mutex::new(options.archive_io_priority)),
+            Arc::new(parking_lot::Mutex::new(transfer_mode)),
         )
     }
 
@@ -142,6 +145,21 @@ impl PitrArchiver {
         limiter: Arc<PitrArchiveLimiter>,
         priority: Arc<parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
     ) -> Result<Self> {
+        let transfer_mode = crate::pitr::api::archive_transfer_mode_from_env()?.unwrap_or_default();
+        Self::new_with_runtime_handles(
+            root,
+            limiter,
+            priority,
+            Arc::new(parking_lot::Mutex::new(transfer_mode)),
+        )
+    }
+
+    pub(crate) fn new_with_runtime_handles(
+        root: impl AsRef<std::path::Path>,
+        limiter: Arc<PitrArchiveLimiter>,
+        priority: Arc<parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
+        transfer_mode: Arc<parking_lot::Mutex<crate::pitr::api::ArchiveTransferMode>>,
+    ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         let catalog_path = root.join("PITR_CATALOG_LOG");
         let catalog = match std::fs::read(&catalog_path) {
@@ -158,6 +176,7 @@ impl PitrArchiver {
             catalog_path,
             limiter,
             priority,
+            transfer_mode,
         })
     }
 
@@ -535,6 +554,7 @@ impl PitrArchiver {
         // read, wait locally on limiter refills instead of returning
         // `ArchiveThrottleWait` (which would restart and re-read the seal,
         // livelocking when `seal.len() >= burst_bytes`).
+        let transfer_mode = *self.transfer_mode.lock();
         let publish_result = self.stager.publish_streaming_wal_and_seal(
             &prepared,
             wal_path,
@@ -542,6 +562,7 @@ impl PitrArchiver {
             wal_chunk_bytes,
             seal_chunk_bytes,
             Some(&self.priority),
+            transfer_mode,
             |bytes| {
                 check_archive_cancellation(cancellation)?;
                 let grants_needed = if burst_bytes < 2 { 2 } else { 1 };
@@ -1519,20 +1540,23 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn archive_segment_verified_live_v8_rejects_tampered_wal() {
+    fn verified_live_v8_test_fixture(
+        segment_id: u64,
+    ) -> (
+        SegmentMetadata,
+        Vec<u8>,
+        Vec<u8>,
+        VerifiedLiveV8ArchiveDigests,
+    ) {
         use crate::wal::v8::codec::{
             WalV8Header, encode_generation_zero_frontier, frame_record_digest,
         };
 
-        let root = tempfile::tempdir().unwrap();
-        let repo = root.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
         let key = SegmentKey {
             repository_id: [0x40; 16],
             timeline_id: TimelineId([0x41; 16]),
             archive_epoch_id: ArchiveEpochId([0x42; 16]),
-            segment_id: SegmentId(7),
+            segment_id: SegmentId(segment_id),
         };
         let predecessor = ChainAnchor::Genesis {
             archive_epoch_id: key.archive_epoch_id,
@@ -1599,16 +1623,25 @@ mod tests {
             seal_digest,
             source_identity: source_identity.finalize().into(),
         };
+        let verified = VerifiedLiveV8ArchiveDigests {
+            wal_digest,
+            seal_digest,
+        };
+        (meta, wal, seal_bytes, verified)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn archive_segment_verified_live_v8_rejects_tampered_wal() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let (meta, wal, seal_bytes, verified) = verified_live_v8_test_fixture(7);
 
         let wal_path = root.path().join("00007.wal");
         let seal_path = root.path().join("00007.seal");
         std::fs::write(&wal_path, &wal).unwrap();
         std::fs::write(&seal_path, &seal_bytes).unwrap();
-
-        let verified = VerifiedLiveV8ArchiveDigests {
-            wal_digest,
-            seal_digest,
-        };
         let mut archiver = PitrArchiver::new(
             &repo,
             ArchiveLimiterOptions {
@@ -1679,7 +1712,7 @@ mod tests {
         let corrupt_wal_digest: [u8; 32] = Sha256::digest(&corrupt_frame_wal).into();
         let mut corrupt_source_identity = Sha256::new();
         corrupt_source_identity.update(corrupt_wal_digest);
-        corrupt_source_identity.update(seal_digest);
+        corrupt_source_identity.update(verified.seal_digest);
         let mut corrupt_meta = meta.clone();
         corrupt_meta.wal_digest = corrupt_wal_digest;
         corrupt_meta.anchor.wal_digest = corrupt_wal_digest;
@@ -1783,5 +1816,117 @@ mod tests {
             tiny_outcome,
             ArchiveTransactionOutcome::Committed { sequence: 1 }
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verified_live_v8_hard_link_and_copy_modes_preserve_integrity_and_recover() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let (meta, wal, seal_bytes, verified) = verified_live_v8_test_fixture(11);
+
+        let wal_path = root.path().join("00011.wal");
+        let seal_path = root.path().join("00011.seal");
+        std::fs::write(&seal_path, &seal_bytes).unwrap();
+
+        // Tampered source WAL must fail closed even in HardLink mode.
+        let hard_link_repo = root.path().join("repo-hardlink");
+        std::fs::create_dir_all(&hard_link_repo).unwrap();
+        let hard_link_opts = crate::pitr::api::PitrRuntimeOptions {
+            archive_transfer_mode: crate::pitr::api::ArchiveTransferMode::HardLink,
+            ..Default::default()
+        };
+        let mut hl_archiver = PitrArchiver::new_with_runtime_options(
+            &hard_link_repo,
+            &hard_link_opts,
+            Instant::now(),
+        )
+        .unwrap();
+        let mut bad_wal = wal.clone();
+        bad_wal[wal.len() - 1] ^= 0xff;
+        std::fs::write(&wal_path, &bad_wal).unwrap();
+        assert!(
+            hl_archiver
+                .archive_segment_from_paths_with_options(
+                    meta.clone(),
+                    &wal_path,
+                    &seal_path,
+                    Instant::now(),
+                    None,
+                    Some(verified),
+                    #[cfg(feature = "bench")]
+                    None,
+                )
+                .is_err()
+        );
+
+        // Valid WAL: HardLink archives cleanly, survives source unlink, and shares inode if
+        // FICLONE wasn't used on the host filesystem.
+        std::fs::write(&wal_path, &wal).unwrap();
+        let source_ino = std::fs::metadata(&wal_path).unwrap().ino();
+        let outcome = hl_archiver
+            .archive_segment_from_paths_with_options(
+                meta.clone(),
+                &wal_path,
+                &seal_path,
+                Instant::now(),
+                None,
+                Some(verified),
+                #[cfg(feature = "bench")]
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ArchiveTransactionOutcome::Committed { sequence: 1 }
+        ));
+        let archived_wal_name = crate::pitr::archive::archive_object_name(
+            meta.key.timeline_id,
+            meta.key.archive_epoch_id,
+            meta.key.segment_id,
+            crate::pitr::archive::ArchiveObjectKind::Wal,
+            meta.wal_digest,
+        );
+        let archived_wal_path = hard_link_repo.join("wal").join(&archived_wal_name);
+        let archived_meta = std::fs::metadata(&archived_wal_path).unwrap();
+        if archived_meta.nlink() > 1 {
+            assert_eq!(archived_meta.ino(), source_ino);
+        }
+        std::fs::remove_file(&wal_path).unwrap();
+        assert_eq!(std::fs::read(&archived_wal_path).unwrap(), wal);
+
+        // Copy mode rejects tampered WAL and commits valid WAL with a distinct inode.
+        std::fs::write(&wal_path, &wal).unwrap();
+        let copy_repo = root.path().join("repo-copy");
+        std::fs::create_dir_all(&copy_repo).unwrap();
+        let copy_opts = crate::pitr::api::PitrRuntimeOptions {
+            archive_transfer_mode: crate::pitr::api::ArchiveTransferMode::Copy,
+            ..Default::default()
+        };
+        let mut copy_archiver =
+            PitrArchiver::new_with_runtime_options(&copy_repo, &copy_opts, Instant::now()).unwrap();
+        let copy_outcome = copy_archiver
+            .archive_segment_from_paths_with_options(
+                meta,
+                &wal_path,
+                &seal_path,
+                Instant::now(),
+                None,
+                Some(verified),
+                #[cfg(feature = "bench")]
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            copy_outcome,
+            ArchiveTransactionOutcome::Committed { sequence: 1 }
+        ));
+        let copy_archived = copy_repo.join("wal").join(&archived_wal_name);
+        assert_ne!(
+            std::fs::metadata(&copy_archived).unwrap().ino(),
+            std::fs::metadata(&wal_path).unwrap().ino()
+        );
+        assert_eq!(std::fs::read(&copy_archived).unwrap(), wal);
     }
 }

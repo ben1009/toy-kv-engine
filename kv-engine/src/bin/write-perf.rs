@@ -454,7 +454,11 @@ fn with_pitr_admission_retry_budget<T>(
     loop {
         match attempt() {
             Ok(value) => return Ok(value),
-            Err(error) if enabled && is_pitr_admission_barrier_error(&error) => {
+            Err(error)
+                if enabled
+                    && (is_pitr_admission_barrier_error(&error)
+                        || is_wal_rotation_required_error(&error)) =>
+            {
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(error.context(format!(

@@ -2732,6 +2732,17 @@ impl Wal {
     }
 
     pub(crate) fn v7_capacity_failure(error: &anyhow::Error) -> Option<WalV7CapacityFailure> {
+        if let Some(error) = error.downcast_ref::<v8::leader::WalV8LeaderCapacityError>() {
+            return match error {
+                v8::leader::WalV8LeaderCapacityError::RotationRequired => {
+                    Some(WalV7CapacityFailure::SegmentRotation)
+                }
+                v8::leader::WalV8LeaderCapacityError::BatchTooLarge => {
+                    Some(WalV7CapacityFailure::BatchTooLarge)
+                }
+                v8::leader::WalV8LeaderCapacityError::GroupExceedsAdmissionWindow => None,
+            };
+        }
         if let Some(error) = error.downcast_ref::<v7::leader::WalV7LeaderCapacityError>() {
             return Some(match error {
                 v7::leader::WalV7LeaderCapacityError::RotationRequired => {
