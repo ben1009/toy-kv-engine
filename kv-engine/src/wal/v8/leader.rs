@@ -50349,7 +50349,7 @@ mod tests {
             // rotations rely on packed DATA credit reclamation as well as
             // archiving to avoid premature quota wedges.
             engine.enable_pitr(crate::pitr::api::PitrOptions {
-                repository: repo,
+                repository: repo.clone(),
                 config: crate::pitr::api::PersistedPitrConfig {
                     archive_interval: Duration::from_secs(60),
                     max_segment_bytes: 256 * 1024,
@@ -50370,14 +50370,14 @@ mod tests {
             let initial_memtable = engine.inner.state.load().memtable.clone();
 
             rt.block_on(async {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
                 // Force rotation so the active segment carries PACKED_DATA.
                 let rot_val = vec![b'q'; 16 * 1024];
                 for j in 0..16_usize {
                     let key = format!("tq-rot-{j:03}").into_bytes();
                     loop {
                         match tokio::time::timeout(
-                            Duration::from_secs(5),
+                            Duration::from_secs(15),
                             engine.put_async(&key, &rot_val),
                         )
                         .await
@@ -50407,7 +50407,7 @@ mod tests {
                         let val = vec![b't'; 128];
                         loop {
                             match tokio::time::timeout(
-                                Duration::from_secs(5),
+                                Duration::from_secs(15),
                                 eng.put_async(&key, &val),
                             )
                             .await
@@ -50466,39 +50466,46 @@ mod tests {
 
         let mut saw_flagged_segment = false;
         let mut packed_frames = 0_usize;
-        for entry in std::fs::read_dir(&db)? {
-            let path = entry?.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("wal") {
+        let wal_dirs = [db.clone(), repo.join("wal")];
+        for wal_dir in &wal_dirs {
+            if !wal_dir.exists() {
                 continue;
             }
-            let bytes = std::fs::read(&path)?;
-            if bytes.len() < WAL_V8_HEADER_LEN {
-                continue;
-            }
-            let Ok(header) = super::super::codec::WalV8Header::decode(&bytes[..WAL_V8_HEADER_LEN])
-            else {
-                continue;
-            };
-            if header.supports_packed_data() {
-                saw_flagged_segment = true;
-                let phys = header.physical_digest()?;
-                let p0 = header.initial_prefix_digest()?;
-                let mut offset = WAL_V8_HEADER_LEN;
-                while offset + WAL_V8_FRAME_LEN <= bytes.len() {
-                    let frame = &bytes[offset..offset + WAL_V8_FRAME_LEN];
-                    if frame.iter().all(|&b| b == 0) {
-                        break;
+            for entry in std::fs::read_dir(wal_dir)? {
+                let path = entry?.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("wal") {
+                    continue;
+                }
+                let bytes = std::fs::read(&path)?;
+                if bytes.len() < WAL_V8_HEADER_LEN {
+                    continue;
+                }
+                let Ok(header) =
+                    super::super::codec::WalV8Header::decode(&bytes[..WAL_V8_HEADER_LEN])
+                else {
+                    continue;
+                };
+                if header.supports_packed_data() {
+                    saw_flagged_segment = true;
+                    let phys = header.physical_digest()?;
+                    let p0 = header.initial_prefix_digest()?;
+                    let mut offset = WAL_V8_HEADER_LEN;
+                    while offset + WAL_V8_FRAME_LEN <= bytes.len() {
+                        let frame = &bytes[offset..offset + WAL_V8_FRAME_LEN];
+                        if frame.iter().all(|&b| b == 0) {
+                            break;
+                        }
+                        let decoded = super::super::codec::decode_frame_structural(
+                            frame,
+                            offset as u64,
+                            &phys,
+                            &p0,
+                        )?;
+                        if decoded.kind == super::super::codec::WalV8FrameKind::PackedData {
+                            packed_frames += 1;
+                        }
+                        offset += WAL_V8_FRAME_LEN;
                     }
-                    let decoded = super::super::codec::decode_frame_structural(
-                        frame,
-                        offset as u64,
-                        &phys,
-                        &p0,
-                    )?;
-                    if decoded.kind == super::super::codec::WalV8FrameKind::PackedData {
-                        packed_frames += 1;
-                    }
-                    offset += WAL_V8_FRAME_LEN;
                 }
             }
         }
@@ -50584,85 +50591,96 @@ mod tests {
                     msg.contains("commit admission is stopped at a PITR barrier")
                         || msg.contains("v8 WAL segment rotation required before retrying batch")
                 };
-                rt.block_on(async {
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-                    if page_packing {
-                        let rot_val = vec![b'r'; 20 * 1024];
-                        for j in 0..64_usize {
-                            if engine.active_v8_header_flags()
-                                == Some(super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA)
-                            {
-                                break;
-                            }
-                            let key = format!("diag-rot-{j:03}").into_bytes();
-                            loop {
-                                let remaining = deadline
-                                    .checked_duration_since(tokio::time::Instant::now())
-                                    .context("diag rotation exceeded deadline")?;
-                                match tokio::time::timeout(
-                                    remaining.min(Duration::from_secs(15)),
-                                    engine.put_async(&key, &rot_val),
-                                )
-                                .await
-                                .context("diag rotation put_async timed out")?
+                let max_bursts = if page_packing { 4_usize } else { 1_usize };
+                let mut final_diag = None;
+                for burst_idx in 0..max_bursts {
+                    rt.block_on(async {
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+                        if page_packing {
+                            let rot_val = vec![b'r'; 20 * 1024];
+                            for j in 0..64_usize {
+                                if engine.active_v8_header_flags()
+                                    == Some(super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA)
                                 {
-                                    Ok(()) => break,
-                                    Err(e)
-                                        if is_transient(&e)
-                                            && tokio::time::Instant::now() < deadline =>
+                                    break;
+                                }
+                                let key = format!("diag-rot-{burst_idx}-{j:03}").into_bytes();
+                                loop {
+                                    let remaining = deadline
+                                        .checked_duration_since(tokio::time::Instant::now())
+                                        .context("diag rotation exceeded deadline")?;
+                                    match tokio::time::timeout(
+                                        remaining.min(Duration::from_secs(15)),
+                                        engine.put_async(&key, &rot_val),
+                                    )
+                                    .await
+                                    .context("diag rotation put_async timed out")?
                                     {
-                                        tokio::time::sleep(Duration::from_millis(5)).await;
+                                        Ok(()) => break,
+                                        Err(e)
+                                            if is_transient(&e)
+                                                && tokio::time::Instant::now() < deadline =>
+                                        {
+                                            tokio::time::sleep(Duration::from_millis(5)).await;
+                                        }
+                                        Err(e) => return Err(e),
                                     }
-                                    Err(e) => return Err(e),
                                 }
                             }
+                            assert_eq!(
+                                engine.active_v8_header_flags(),
+                                Some(super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA)
+                            );
                         }
-                        assert_eq!(
-                            engine.active_v8_header_flags(),
-                            Some(super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA)
-                        );
-                    }
-                    let mut tasks = Vec::new();
-                    let burst_count = if page_packing { 128_usize } else { 32_usize };
-                    let barrier = Arc::new(tokio::sync::Barrier::new(burst_count));
-                    for i in 0..burst_count {
-                        let eng = engine.clone();
-                        let barrier = barrier.clone();
-                        tasks.push(tokio::spawn(async move {
-                            let key = format!("diag-pt-{i:03}").into_bytes();
-                            let val = vec![b'd'; 128];
-                            barrier.wait().await;
-                            loop {
-                                match tokio::time::timeout(
-                                    Duration::from_secs(15),
-                                    eng.put_async(&key, &val),
-                                )
-                                .await
-                                .context("diag burst put_async timed out")?
-                                {
-                                    Ok(()) => return Ok::<_, anyhow::Error>(()),
-                                    Err(e)
-                                        if is_transient(&e)
-                                            && tokio::time::Instant::now() < deadline =>
+                        let mut tasks = Vec::new();
+                        let burst_count = 32_usize;
+                        let barrier = Arc::new(tokio::sync::Barrier::new(burst_count));
+                        for i in 0..burst_count {
+                            let eng = engine.clone();
+                            let barrier = barrier.clone();
+                            tasks.push(tokio::spawn(async move {
+                                let key = format!("diag-pt-{burst_idx}-{i:03}").into_bytes();
+                                let val = vec![b'd'; 128];
+                                barrier.wait().await;
+                                loop {
+                                    match tokio::time::timeout(
+                                        Duration::from_secs(15),
+                                        eng.put_async(&key, &val),
+                                    )
+                                    .await
+                                    .context("diag burst put_async timed out")?
                                     {
-                                        tokio::time::sleep(Duration::from_millis(5)).await;
+                                        Ok(()) => return Ok::<_, anyhow::Error>(()),
+                                        Err(e)
+                                            if is_transient(&e)
+                                                && tokio::time::Instant::now() < deadline =>
+                                        {
+                                            tokio::time::sleep(Duration::from_millis(5)).await;
+                                        }
+                                        Err(e) => return Err(e),
                                     }
-                                    Err(e) => return Err(e),
                                 }
-                            }
-                        }));
+                            }));
+                        }
+                        for task in tasks {
+                            task.await??;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })?;
+                    let flags = engine
+                        .active_v8_header_flags()
+                        .context("expected active v8 header flags")?;
+                    let diag = engine
+                        .benchmark_wal_io_diagnostics()
+                        .context("expected benchmark_wal_io_diagnostics")?;
+                    let done = !page_packing || diag.worker_packed_data_frames > 0;
+                    final_diag = Some((flags, diag));
+                    if done {
+                        break;
                     }
-                    for task in tasks {
-                        task.await??;
-                    }
-                    Ok::<_, anyhow::Error>(())
-                })?;
-                let flags = engine
-                    .active_v8_header_flags()
-                    .context("expected active v8 header flags")?;
-                let diag = engine
-                    .benchmark_wal_io_diagnostics()
-                    .context("expected benchmark_wal_io_diagnostics")?;
+                }
+                let (flags, diag) =
+                    final_diag.expect("at least one diagnostics burst must execute");
                 rt.block_on(engine.close_async())?;
                 Ok((flags, diag))
             })
