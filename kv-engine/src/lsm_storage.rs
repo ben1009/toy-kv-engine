@@ -2044,6 +2044,8 @@ impl FlushPhase2Pause {
 struct V8RotationFlight {
     memtable_id: usize,
     notify: tokio::sync::Notify,
+    finished: AtomicBool,
+    allow_lifecycle_closing: bool,
     outcome: Mutex<Option<std::result::Result<(), String>>>,
 }
 
@@ -21757,6 +21759,7 @@ impl LsmStorageInner {
                     *slot = None;
                 }
                 drop(slot);
+                self.flight.finished.store(true, Ordering::Release);
                 self.flight.notify.notify_waiters();
             }
         }
@@ -21782,6 +21785,8 @@ impl LsmStorageInner {
                     let flight = Arc::new(V8RotationFlight {
                         memtable_id: memtable.id(),
                         notify: tokio::sync::Notify::new(),
+                        finished: AtomicBool::new(false),
+                        allow_lifecycle_closing,
                         outcome: Mutex::new(None),
                     });
                     *slot = Some(Arc::clone(&flight));
@@ -21794,7 +21799,7 @@ impl LsmStorageInner {
                     let notified = existing.notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
-                    if existing.outcome.lock().is_none() {
+                    if !existing.finished.load(Ordering::Acquire) {
                         notified.await;
                     }
                     let outcome = existing.outcome.lock().clone();
@@ -21803,6 +21808,9 @@ impl LsmStorageInner {
                         Some(Err(msg)) => {
                             if !Arc::ptr_eq(&self.state.load().memtable, &memtable) {
                                 return Ok(retries + 1);
+                            }
+                            if allow_lifecycle_closing && !existing.allow_lifecycle_closing {
+                                continue;
                             }
                             return Err(error.context(msg));
                         }
@@ -22321,7 +22329,8 @@ impl LsmStorageInner {
                             None,
                             true,
                         ) {
-                            Ok(_) => {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => {
                                 if self.lifecycle.ensure_open().is_ok() || !allow_lifecycle_closing
                                 {
                                     return Ok(());
