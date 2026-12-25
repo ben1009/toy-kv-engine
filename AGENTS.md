@@ -339,7 +339,7 @@ tracks Native Async durability-pipeline optimization and default promotion.
 Eligible V8 Parallel WALs (`Candidate` profile, `Worker` DATA backend, `Cursor`
 progress ring with direct completion, `Direct` FRONTIER, and non-blocking extent
 preparation) now default to `NativeAsync` (`WorkerLocal`, `Short`, `EventDriven`
-5 µs retry, `W=512`, `P=4`, `PointOnlyLookahead`, `writev=16`, `drain_cap=Some(0)`
+5 µs retry, `W=512`, `P=16`, `PointOnlyLookahead`, `writev=16`, `drain_cap=Some(0)`
 on `io_uring`). On eligible `O_DIRECT` Native Async V8 segments, Deferred Placement
 and 4 KiB Page Packing (with GF(2) CRC32 delta offset stamping) are also enabled
 by default, while Caller, Legacy, `FallocateOnly`, and Buffered fallback paths

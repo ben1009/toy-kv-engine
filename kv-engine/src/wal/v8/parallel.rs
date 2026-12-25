@@ -53,7 +53,12 @@ const FRAME_LEN_U64: u64 = WAL_V8_FRAME_LEN as u64;
 /// the allocation-free cursor retirement scratch buffer.
 pub(crate) const DEFAULT_PARALLEL_INFLIGHT_TICKETS: usize = 32;
 pub(crate) const DEFAULT_NATIVE_ASYNC_INFLIGHT_TICKETS: usize = 512;
-pub(crate) const MAX_PARALLEL_INFLIGHT_TICKETS: usize = 512;
+pub(crate) const MAX_PARALLEL_INFLIGHT_TICKETS: usize = 1024;
+/// Upper bound on pre-granted credits awaiting an async poll or blocking wake.
+/// Bounding unclaimed grants prevents `C > W` bursts from locking the credit
+/// window inside unpolled Tokio tasks; `DurabilityStateGuard::drop` refills in
+/// strict FIFO order on every claim, cancel, or release to preserve liveness.
+const MAX_UNCLAIMED_CREDIT_GRANTS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WalV8ProgressTokenWait {
@@ -311,7 +316,9 @@ impl Drop for DurabilityStateGuard<'_> {
         } else if !protocol.credit_waiters.is_empty() {
             let before = protocol.credit_waiters.len();
 
-            while let Some((&id, head)) = protocol.credit_waiters.first_key_value() {
+            while protocol.credit_grants.len() < MAX_UNCLAIMED_CREDIT_GRANTS
+                && let Some((&id, head)) = protocol.credit_waiters.first_key_value()
+            {
                 if self.inner.try_reserve_credit_atomic(head.bytes).is_err() {
                     break;
                 }
@@ -14526,6 +14533,110 @@ mod tests {
             }
             drop(claimed);
             assert_eq!(coord.inner.credit_in_use(), (0, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unclaimed_credit_grants_are_capped_and_refill_fifo_on_claim_and_cancel() -> Result<()> {
+        let coord = coordinator_with_byte_limit(128, 128)?;
+        let mut cx = task::Context::from_waker(task::Waker::noop());
+
+        // Fill the entire 128-ticket window and queue 100 async waiters.
+        let held: Vec<_> = (0..128)
+            .map(|_| coord.acquire_resource_credit_blocking(1))
+            .collect::<Result<_>>()?;
+        let mut futures: Vec<_> = (0..100)
+            .map(|_| coord.acquire_async_resource_credit(1))
+            .collect();
+        for f in &mut futures {
+            assert!(Pin::new(f).poll(&mut cx).is_pending());
+        }
+        assert_eq!(coord.inner.credit_in_use(), (128, 128));
+        assert_eq!(coord.async_credit_waiters_len_for_test(), 100);
+
+        // Releasing all 128 credits grants at most MAX_UNCLAIMED_CREDIT_GRANTS.
+        drop(held);
+        assert_eq!(
+            coord.inner.state.lock().protocol.credit_grants.len(),
+            MAX_UNCLAIMED_CREDIT_GRANTS
+        );
+        assert_eq!(
+            coord.async_credit_waiters_len_for_test(),
+            100 - MAX_UNCLAIMED_CREDIT_GRANTS
+        );
+        assert_eq!(
+            coord.inner.credit_in_use(),
+            (
+                MAX_UNCLAIMED_CREDIT_GRANTS,
+                MAX_UNCLAIMED_CREDIT_GRANTS as u64
+            )
+        );
+
+        // Cancelling 10 granted futures promotes 10 more FIFO waiters.
+        drop(futures.drain(..10));
+        assert_eq!(
+            coord.inner.state.lock().protocol.credit_grants.len(),
+            MAX_UNCLAIMED_CREDIT_GRANTS
+        );
+        assert_eq!(
+            coord.async_credit_waiters_len_for_test(),
+            90 - MAX_UNCLAIMED_CREDIT_GRANTS
+        );
+        assert_eq!(
+            coord.inner.credit_in_use(),
+            (
+                MAX_UNCLAIMED_CREDIT_GRANTS,
+                MAX_UNCLAIMED_CREDIT_GRANTS as u64
+            )
+        );
+
+        // Polling all remaining 90 futures in FIFO order resolves every one.
+        let mut claimed = Vec::with_capacity(90);
+        for mut f in futures {
+            let Poll::Ready(Ok(credit)) = Pin::new(&mut f).poll(&mut cx) else {
+                panic!("expected queued future to become ready in FIFO order");
+            };
+            claimed.push(credit);
+        }
+        assert!(coord.inner.state.lock().protocol.credit_grants.is_empty());
+        assert_eq!(coord.async_credit_waiters_len_for_test(), 0);
+        assert_eq!(coord.inner.credit_in_use(), (90, 90));
+        drop(claimed);
+        assert_eq!(coord.inner.credit_in_use(), (0, 0));
+
+        // Closing while grants are capped drains both grants and remaining waiters.
+        let held: Vec<_> = (0..128)
+            .map(|_| coord.acquire_resource_credit_blocking(1))
+            .collect::<Result<_>>()?;
+        let mut futures: Vec<_> = (0..100)
+            .map(|_| coord.acquire_async_resource_credit(1))
+            .collect();
+        for f in &mut futures {
+            assert!(Pin::new(f).poll(&mut cx).is_pending());
+        }
+        drop(held);
+        assert_eq!(
+            coord.inner.state.lock().protocol.credit_grants.len(),
+            MAX_UNCLAIMED_CREDIT_GRANTS
+        );
+        assert_eq!(
+            coord.async_credit_waiters_len_for_test(),
+            100 - MAX_UNCLAIMED_CREDIT_GRANTS
+        );
+
+        coord.close();
+        assert!(coord.inner.state.lock().protocol.credit_grants.is_empty());
+        assert_eq!(coord.async_credit_waiters_len_for_test(), 0);
+        assert_eq!(coord.inner.credit_in_use(), (0, 0));
+        for mut f in futures {
+            let Poll::Ready(Err(err)) = Pin::new(&mut f).poll(&mut cx) else {
+                panic!("expected closed coordinator error");
+            };
+            assert!(
+                err.downcast_ref::<WalV8CoordinatorClosedError>().is_some(),
+                "expected WalV8CoordinatorClosedError, got {err:?}"
+            );
         }
         Ok(())
     }
