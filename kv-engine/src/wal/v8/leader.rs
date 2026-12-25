@@ -229,7 +229,7 @@ impl<'a> WalV8PointAdmissionScratch<'a> {
 }
 
 pub(crate) struct WalV8AdmissionResources {
-    data_buffer: DirectBufAllocation,
+    data_buffer: Option<DirectBufAllocation>,
     reservation: Option<WalV7OwnedBatchReservation>,
 }
 
@@ -411,6 +411,10 @@ impl WalV8ParallelOwner {
             .map(|owner| owner.reserve_batch(logical, frame))
             .transpose();
         let buffer = scratch.preallocated_buffer.take();
+        let skip_data_buffer = self.writer.is_compact_packable(
+            scratch.prepared.fragment_count(),
+            scratch.prepared.logical_batch_bytes(),
+        );
         if let Err(error) = &reservation
             && matches!(
                 error.downcast_ref::<WalV7ReservationError>(),
@@ -424,8 +428,14 @@ impl WalV8ParallelOwner {
                 .take()
                 .context("missing native point credit")?;
             return Ok(Some(Box::new(move || {
-                let resources = writer
-                    .reserve_and_allocate_batch_resources(logical, frame, size, buffer, false)?;
+                let resources = writer.reserve_and_allocate_batch_resources(
+                    logical,
+                    frame,
+                    size,
+                    buffer,
+                    false,
+                    skip_data_buffer,
+                )?;
                 Ok((resources, credit))
             })));
         }
@@ -434,6 +444,7 @@ impl WalV8ParallelOwner {
             size,
             buffer,
             false,
+            skip_data_buffer,
         )?);
         Ok(None)
     }
@@ -1692,7 +1703,7 @@ pub(crate) enum WalV8ToggleConfig {
 
 const ENV_WAL_V8_DEFERRED_PLACEMENT: &str = "TOYKV_WAL_V8_DEFERRED_PLACEMENT";
 const ENV_WAL_V8_PAGE_PACKING: &str = "TOYKV_WAL_V8_PAGE_PACKING";
-const DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET: usize = 32;
+const DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET: usize = 128;
 
 fn deferred_placement_from_value(value: Option<&std::ffi::OsStr>) -> Result<WalV8ToggleConfig> {
     let Some(raw) = value else {
@@ -4887,10 +4898,23 @@ impl WalV8ExtentPreallocator {
         write_class: WalV8WriteClass,
         frame_bytes: u64,
     ) -> Result<bool> {
+        self.try_register_data_range_with_policy(
+            start,
+            end,
+            write_class == WalV8WriteClass::Point && frame_bytes == FRAME_LEN_U64,
+        )
+    }
+
+    fn try_register_data_range_with_policy(
+        &self,
+        start: u64,
+        end: u64,
+        is_point_lookahead: bool,
+    ) -> Result<bool> {
         if !self.strategy.is_point_only() {
             return Ok(true);
         }
-        let policy = if write_class == WalV8WriteClass::Point && frame_bytes == FRAME_LEN_U64 {
+        let policy = if is_point_lookahead {
             WalV8ExtentPolicy::Lookahead
         } else {
             WalV8ExtentPolicy::FallocateOnly
@@ -6576,7 +6600,11 @@ impl WorkerBuffer for WalV8DataBuffer {
         self.0.cap()
     }
 
-    fn retire(self, _pool: &ArrayQueue<Self>) {}
+    fn retire(self, pool: &ArrayQueue<Self>) {
+        if self.0.cap() == WAL_V8_FRAME_LEN {
+            let _ = pool.push(self);
+        }
+    }
 }
 
 struct WalV8DeferredDataBuffer {
@@ -9350,6 +9378,7 @@ type WalV8WorkerDurabilityFactory = Box<
         Arc<crate::wal::parallel_worker::WalSyncProgress>,
         Arc<crossbeam_queue::SegQueue<u64>>,
         Arc<Condvar>,
+        Arc<ArrayQueue<WalV8DataBuffer>>,
     ) -> Box<dyn DurabilityCqeHandler<WalV8DataBuffer> + Send>,
 >;
 
@@ -9503,7 +9532,12 @@ impl WalV8ParallelIo {
                             (None, None)
                         };
                     let worker_file = Arc::new(worker_file);
-                    let buffer_pool = Arc::new(ArrayQueue::<WalV8DataBuffer>::new(1));
+                    let pool_cap = if config.page_packing {
+                        coordinator.max_inflight_tickets().clamp(64, 512)
+                    } else {
+                        1
+                    };
+                    let buffer_pool = Arc::new(ArrayQueue::<WalV8DataBuffer>::new(pool_cap));
                     let direct_completion_handle = coordinator.worker_completion_handle();
                     let embedded_durability = worker_durability_factory.is_some();
                     let coordinator_ticket_limit = coordinator.max_inflight_tickets();
@@ -9512,6 +9546,7 @@ impl WalV8ParallelIo {
                     {
                         let offsets = Arc::clone(&pending_frontier_offsets);
                         let ready_cv = Arc::clone(&frames_ready);
+                        let pool_for_factory = Arc::clone(&buffer_pool);
                         #[cfg(test)]
                         let group_limit = worker_group_limit.unwrap_or(coordinator_ticket_limit);
                         #[cfg(not(test))]
@@ -9522,7 +9557,7 @@ impl WalV8ParallelIo {
                             None,
                             submit_any_ready_ticket,
                             direct_completion_handle,
-                            move |progress| factory(progress, offsets, ready_cv),
+                            move |progress| factory(progress, offsets, ready_cv, pool_for_factory),
                             group_limit,
                         )?;
                         let wake_handle = worker.wake_handle();
@@ -10513,7 +10548,7 @@ impl WalV8ParallelIo {
     fn publish_deferred_data(
         &self,
         ticket: u64,
-        base_frame_crcs: Vec<u32>,
+        base_frame_crcs: smallvec::SmallVec<[u32; 1]>,
         packable_record_len: Option<usize>,
         buffer: WalV8DataBuffer,
         write_class: WalV8WriteClass,
@@ -10525,10 +10560,37 @@ impl WalV8ParallelIo {
             .context("v8 deferred placement incoming queue is not enabled")?;
         incoming.push(super::placement::DeferredDataTicket {
             ticket,
-            base_frame_crcs,
-            packable_record_len,
-            frames: WalV8DeferredDataBuffer {
-                buffer,
+            payload: super::placement::DeferredTicketPayload::PreencodedFrames {
+                base_frame_crcs,
+                packable_record_len,
+                frames: WalV8DeferredDataBuffer {
+                    buffer,
+                    write_class,
+                    frame_ready_at,
+                },
+            },
+        });
+        if let Some(wake) = &self.worker_wake {
+            wake();
+        }
+        Ok(())
+    }
+
+    fn publish_deferred_compact_packable(
+        &self,
+        ticket: u64,
+        logical_record: Vec<u8>,
+        write_class: WalV8WriteClass,
+        frame_ready_at: Option<Instant>,
+    ) -> Result<()> {
+        let incoming = self
+            .deferred_incoming
+            .as_ref()
+            .context("v8 deferred placement incoming queue is not enabled")?;
+        incoming.push(super::placement::DeferredDataTicket {
+            ticket,
+            payload: super::placement::DeferredTicketPayload::CompactPackable {
+                logical_record,
                 write_class,
                 frame_ready_at,
             },
@@ -13996,6 +14058,7 @@ struct WalV8WorkerDurabilityHandler {
     >,
     deferred_queue: Option<super::placement::WalV8DeferredPlacementQueue<WalV8DeferredDataBuffer>>,
     deferred_page_packing: bool,
+    data_buffer_pool: Option<Arc<ArrayQueue<WalV8DataBuffer>>>,
     pending_extent_tickets: VecDeque<super::placement::PlacedDataTicket<WalV8DeferredDataBuffer>>,
     deferred_frontier_offsets: BTreeSet<u64>,
     next_deferred_file_offset: Option<u64>,
@@ -14081,6 +14144,7 @@ impl WalV8WorkerDurabilityHandler {
             deferred_incoming: None,
             deferred_queue: None,
             deferred_page_packing: false,
+            data_buffer_pool: None,
             pending_extent_tickets: VecDeque::new(),
             deferred_frontier_offsets: BTreeSet::new(),
             next_deferred_file_offset: None,
@@ -15829,42 +15893,38 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             let mut newly_placed = Vec::new();
             #[cfg(feature = "bench")]
             let drain_cpu_started = digest::thread_cpu_time_ns();
+            let data_buffer_pool = self.data_buffer_pool.as_deref();
             let drain_result = if self.deferred_page_packing {
                 queue.drain_contiguous_packed_nonblocking(
                     &self.state_machine.coordinator,
                     self.physical_header_digest,
                     &self.initial_prefix_digest,
                     budget,
-                    |_ts, _te, refs, start, end| {
+                    |buf| buf.write_class == WalV8WriteClass::Point,
+                    |is_point_lookahead, start, end| {
                         if let Some(preallocator) = preallocator {
-                            let write_class =
-                                if refs.iter().all(|f| f.write_class == WalV8WriteClass::Point) {
-                                    WalV8WriteClass::Point
-                                } else {
-                                    WalV8WriteClass::Batch
-                                };
-                            return preallocator.try_register_data_range(
+                            return preallocator.try_register_data_range_with_policy(
                                 start,
                                 end,
-                                write_class,
-                                end - start,
+                                is_point_lookahead,
                             );
                         }
                         Ok(true)
                     },
-                    |refs| {
-                        let write_class =
-                            if refs.iter().all(|f| f.write_class == WalV8WriteClass::Point) {
-                                WalV8WriteClass::Point
-                            } else {
-                                WalV8WriteClass::Batch
-                            };
-                        let mut buf = DirectBuf::new(WAL_V8_FRAME_LEN);
-                        buf.set_len(WAL_V8_FRAME_LEN);
+                    |write_class, frame_ready_at| {
+                        let mut buffer =
+                            data_buffer_pool
+                                .and_then(ArrayQueue::pop)
+                                .unwrap_or_else(|| {
+                                    let mut buf = DirectBuf::new(WAL_V8_FRAME_LEN);
+                                    buf.set_len(WAL_V8_FRAME_LEN);
+                                    WalV8DataBuffer(buf)
+                                });
+                        buffer.0.set_len(WAL_V8_FRAME_LEN);
                         WalV8DeferredDataBuffer {
-                            buffer: WalV8DataBuffer(buf),
+                            buffer,
                             write_class,
-                            frame_ready_at: None,
+                            frame_ready_at,
                         }
                     },
                     |item| {
@@ -16473,59 +16533,68 @@ impl WalV8FrameJob<'_> {
             metrics
         };
 
-        let mut data_buffer = if let Some(buffer) = early_buffer {
-            buffer
-        } else {
-            WalV8DataBuffer(
-                self.data_buffer
-                    .take()
-                    .context("v8 producer job lost its DATA buffer")?
-                    .initialize(),
-            )
-        };
+        let deferred_compact_packable = self
+            .writer
+            .is_compact_packable(encoded.fragment_count(), encoded.logical_batch_bytes());
         #[cfg(feature = "bench")]
         let frame_encode_started = phases
             .as_ref()
             .map(|_| (Instant::now(), digest::thread_cpu_time_ns()));
-        if direct_point {
-            if let Err(error) = encoded.finish_point_frame_in_place(data_buffer.as_mut_slice()) {
-                self.writer.coordinator.poison();
-                return Err(error).context("finish v8 direct Point DATA frame");
-            }
-            #[cfg(feature = "bench")]
-            if let Some(profile) = self.writer.profile.load().as_ref() {
-                profile.record_v8_point_direct_frame_encoded();
-            }
-        }
+        let mut data_buffer = None;
         let mut deferred_base_frame_crcs = None;
         let mut deferred_packable_record_len = None;
-        let data_len = if deferred_placement {
-            let logical_bytes = encoded.logical_batch_bytes();
-            let fragment_count = encoded.fragment_count();
-            if self.writer.io.page_packing
-                && fragment_count == 1
-                && logical_bytes <= super::codec::WAL_V8_PACKED_MAX_RECORD_BYTES
-            {
-                deferred_packable_record_len = Some(logical_bytes);
-            }
-            let crcs =
-                encoded.encode_deferred_data_frames_into::<false>(data_buffer.as_mut_slice())?;
-            let len = crcs.len() * WAL_V8_FRAME_LEN;
-            deferred_base_frame_crcs = Some(crcs);
-            len
-        } else if direct_point {
-            encoded.frame_buffer_bytes()
-        } else if single_frame_point {
-            // The DATA allocation was just zeroed by initialize().
-            encoded.encode_zeroed_point_frame_into(data_buffer.as_mut_slice())?
+        let mut deferred_compact_logical = None;
+        if deferred_compact_packable {
+            deferred_compact_logical = Some(encoded.take_logical_bytes()?);
         } else {
-            encoded.encode_data_frames_into(data_buffer.as_mut_slice())?
-        };
-        ensure!(
-            data_len == data_buffer.cap(),
-            "v8 DATA materializer returned an unexpected frame length"
-        );
-        data_buffer.set_len(data_len);
+            let mut buf = if let Some(buffer) = early_buffer {
+                buffer
+            } else {
+                WalV8DataBuffer(
+                    self.data_buffer
+                        .take()
+                        .context("v8 producer job lost its DATA buffer")?
+                        .initialize(),
+                )
+            };
+            if direct_point {
+                if let Err(error) = encoded.finish_point_frame_in_place(buf.as_mut_slice()) {
+                    self.writer.coordinator.poison();
+                    return Err(error).context("finish v8 direct Point DATA frame");
+                }
+                #[cfg(feature = "bench")]
+                if let Some(profile) = self.writer.profile.load().as_ref() {
+                    profile.record_v8_point_direct_frame_encoded();
+                }
+            }
+            let data_len = if deferred_placement {
+                let logical_bytes = encoded.logical_batch_bytes();
+                let fragment_count = encoded.fragment_count();
+                if self.writer.io.page_packing
+                    && fragment_count == 1
+                    && logical_bytes <= super::codec::WAL_V8_PACKED_MAX_RECORD_BYTES
+                {
+                    deferred_packable_record_len = Some(logical_bytes);
+                }
+                let crcs = encoded.encode_deferred_data_frames_into::<false>(buf.as_mut_slice())?;
+                let len = crcs.len() * WAL_V8_FRAME_LEN;
+                deferred_base_frame_crcs = Some(crcs);
+                len
+            } else if direct_point {
+                encoded.frame_buffer_bytes()
+            } else if single_frame_point {
+                // The DATA allocation was just zeroed by initialize().
+                encoded.encode_zeroed_point_frame_into(buf.as_mut_slice())?
+            } else {
+                encoded.encode_data_frames_into(buf.as_mut_slice())?
+            };
+            ensure!(
+                data_len == buf.cap(),
+                "v8 DATA materializer returned an unexpected frame length"
+            );
+            buf.set_len(data_len);
+            data_buffer = Some(buf);
+        }
         #[cfg(feature = "bench")]
         if let (Some(phases), Some((wall_started, cpu_started))) =
             (phases.as_deref_mut(), frame_encode_started)
@@ -16621,12 +16690,19 @@ impl WalV8FrameJob<'_> {
                 }
             }
         }
-        let write_result = if let Some(base_frame_crcs) = deferred_base_frame_crcs {
+        let write_result = if let Some(logical_record) = deferred_compact_logical {
+            self.writer.io.publish_deferred_compact_packable(
+                ticket,
+                logical_record,
+                write_class,
+                frame_ready_at,
+            )
+        } else if let Some(base_frame_crcs) = deferred_base_frame_crcs {
             self.writer.io.publish_deferred_data(
                 ticket,
                 base_frame_crcs,
                 deferred_packable_record_len,
-                data_buffer,
+                data_buffer.context("v8 deferred DATA buffer missing")?,
                 write_class,
                 frame_ready_at,
             )
@@ -16638,7 +16714,7 @@ impl WalV8FrameJob<'_> {
             self.writer.io.publish_data_with_expected_range(
                 ticket,
                 self.assignment.first_data_offset,
-                data_buffer,
+                data_buffer.context("v8 immediate DATA buffer missing")?,
                 frame_ready_at,
                 self.execution_mode,
                 Some((self.assignment.first_data_offset, self.expected_frame_bytes)),
@@ -17562,7 +17638,7 @@ impl WalV8LeaderWriter {
                 #[cfg(all(feature = "bench", test))]
                 let sync_fdatasync_calls_for_handler = Arc::clone(&worker_sync_fdatasync_calls);
                 Some(Box::new(
-                    move |progress, pending_frontier_offsets, frames_ready| {
+                    move |progress, pending_frontier_offsets, frames_ready, buffer_pool| {
                         let handler =
                             WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
                                 coordinator: coordinator_for_handler,
@@ -17608,6 +17684,7 @@ impl WalV8LeaderWriter {
                             .with_sync_fdatasync_fail_once(sync_fdatasync_fail_once_for_handler)
                             .with_sync_fdatasync_calls(sync_fdatasync_calls_for_handler);
                         let mut handler = Box::new(handler);
+                        handler.data_buffer_pool = Some(buffer_pool);
                         handler.durable_seal_end = durable_seal_end_for_handler;
                         handler.set_worker_durability_state_mode(worker_durability_state_mode);
                         handler.data_writev_max_iovecs = worker_data_writev_max_iovecs.max(1);
@@ -18916,6 +18993,20 @@ impl WalV8ParallelWriter {
         )
     }
 
+    fn is_compact_packable(&self, fragment_count: u32, logical_batch_bytes: usize) -> bool {
+        #[cfg(test)]
+        if self
+            .point_buffer_preallocation_test_override
+            .load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        self.io.deferred_placement
+            && self.io.page_packing
+            && fragment_count == 1
+            && logical_batch_bytes <= super::codec::WAL_V8_PACKED_MAX_RECORD_BYTES
+    }
+
     /// Reserve source-spool quota and allocate the DATA direct buffer outside
     /// the MVCC sequencer (`write_lock`) for a prepared Point scratch.
     pub(crate) fn prepare_point_admission_resources(
@@ -18928,6 +19019,10 @@ impl WalV8ParallelWriter {
         }
         let logical_bytes = u64::try_from(scratch.prepared.logical_batch_bytes())?;
         let frame_bytes = u64::try_from(scratch.prepared.frame_buffer_bytes())?;
+        let skip_data_buffer = self.is_compact_packable(
+            scratch.prepared.fragment_count(),
+            scratch.prepared.logical_batch_bytes(),
+        );
         let preallocated_buffer = scratch.preallocated_buffer.take();
         let resources = self.reserve_and_allocate_batch_resources(
             logical_bytes,
@@ -18935,6 +19030,7 @@ impl WalV8ParallelWriter {
             scratch.prepared.frame_buffer_bytes(),
             preallocated_buffer,
             false,
+            skip_data_buffer,
         )?;
         scratch.prepared_resources = Some(resources);
         Ok(())
@@ -18949,12 +19045,15 @@ impl WalV8ParallelWriter {
         ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
         let logical_bytes = u64::try_from(prepared.logical_batch_bytes())?;
         let frame_bytes = u64::try_from(prepared.frame_buffer_bytes())?;
+        let skip_data_buffer =
+            self.is_compact_packable(prepared.fragment_count(), prepared.logical_batch_bytes());
         self.reserve_and_allocate_batch_resources(
             logical_bytes,
             frame_bytes,
             prepared.frame_buffer_bytes(),
             None,
             false,
+            skip_data_buffer,
         )
     }
 
@@ -18971,6 +19070,12 @@ impl WalV8ParallelWriter {
         &self,
         scratch: &mut WalV8PointAdmissionScratch<'_>,
     ) -> bool {
+        if self.is_compact_packable(
+            scratch.prepared.fragment_count(),
+            scratch.prepared.logical_batch_bytes(),
+        ) {
+            return false;
+        }
         if !self.should_preallocate_point_buffer() {
             #[cfg(feature = "bench")]
             if crate::mem_table::wal_v8_seq_hit_rate_diag_enabled()
@@ -19141,12 +19246,15 @@ impl WalV8ParallelWriter {
             None => {
                 let logical_bytes = u64::try_from(prepared.logical_batch_bytes())?;
                 let frame_bytes = u64::try_from(prepared.frame_buffer_bytes())?;
+                let skip_data_buffer = self
+                    .is_compact_packable(prepared.fragment_count(), prepared.logical_batch_bytes());
                 self.reserve_and_allocate_batch_resources(
                     logical_bytes,
                     frame_bytes,
                     prepared.frame_buffer_bytes(),
                     preallocated_buffer,
                     true,
+                    skip_data_buffer,
                 )?
             }
         };
@@ -19165,7 +19273,7 @@ impl WalV8ParallelWriter {
             expected_frame_bytes,
             execution_mode,
             writer: self,
-            data_buffer: Some(resources.data_buffer),
+            data_buffer: resources.data_buffer,
             reservation: resources.reservation.take(),
         })
     }
@@ -19191,12 +19299,15 @@ impl WalV8ParallelWriter {
             None => {
                 let logical_bytes = u64::try_from(prepared.logical_batch_bytes())?;
                 let frame_bytes = u64::try_from(prepared.frame_buffer_bytes())?;
+                let skip_data_buffer = self
+                    .is_compact_packable(prepared.fragment_count(), prepared.logical_batch_bytes());
                 self.reserve_and_allocate_batch_resources(
                     logical_bytes,
                     frame_bytes,
                     prepared.frame_buffer_bytes(),
                     preallocated_buffer,
                     true,
+                    skip_data_buffer,
                 )?
             }
         };
@@ -19270,12 +19381,15 @@ impl WalV8ParallelWriter {
             None => {
                 let logical_bytes = u64::try_from(prepared.logical_batch_bytes())?;
                 let frame_bytes = u64::try_from(prepared.frame_buffer_bytes())?;
+                let skip_data_buffer = self
+                    .is_compact_packable(prepared.fragment_count(), prepared.logical_batch_bytes());
                 self.reserve_and_allocate_batch_resources(
                     logical_bytes,
                     frame_bytes,
                     prepared.frame_buffer_bytes(),
                     None,
                     true,
+                    skip_data_buffer,
                 )?
             }
         };
@@ -19299,6 +19413,7 @@ impl WalV8ParallelWriter {
         buffer_bytes: usize,
         preallocated_buffer: Option<WalV8PointBufferPreallocation>,
         in_lock: bool,
+        skip_data_buffer: bool,
     ) -> Result<WalV8AdmissionResources> {
         #[cfg(feature = "bench")]
         let reserve_timer = crate::mem_table::AdmissionSubstageTimer::start(
@@ -19307,7 +19422,13 @@ impl WalV8ParallelWriter {
         let reservation = self.reserve_batch_resources(logical_bytes, frame_bytes);
         #[cfg(feature = "bench")]
         reserve_timer.finish();
-        self.allocate_batch_resources(reservation?, buffer_bytes, preallocated_buffer, in_lock)
+        self.allocate_batch_resources(
+            reservation?,
+            buffer_bytes,
+            preallocated_buffer,
+            in_lock,
+            skip_data_buffer,
+        )
     }
 
     fn allocate_batch_resources(
@@ -19316,6 +19437,7 @@ impl WalV8ParallelWriter {
         buffer_bytes: usize,
         preallocated_buffer: Option<WalV8PointBufferPreallocation>,
         in_lock: bool,
+        skip_data_buffer: bool,
     ) -> Result<WalV8AdmissionResources> {
         #[cfg(feature = "bench")]
         let used_preallocated = preallocated_buffer.is_some();
@@ -19323,9 +19445,16 @@ impl WalV8ParallelWriter {
         let alloc_timer = crate::mem_table::AdmissionSubstageTimer::start(
             crate::mem_table::AdmissionSubstage::DataBufferAcquire,
         );
-        let data_buffer = preallocated_buffer
-            .map(WalV8PointBufferPreallocation::into_data_buffer)
-            .unwrap_or_else(|| DirectBufAllocation::new(buffer_bytes));
+        let data_buffer = if skip_data_buffer {
+            drop(preallocated_buffer);
+            None
+        } else {
+            Some(
+                preallocated_buffer
+                    .map(WalV8PointBufferPreallocation::into_data_buffer)
+                    .unwrap_or_else(|| DirectBufAllocation::new(buffer_bytes)),
+            )
+        };
         #[cfg(feature = "bench")]
         alloc_timer.finish();
         #[cfg(feature = "bench")]
@@ -19428,7 +19557,7 @@ impl WalV8ParallelWriter {
             expected_frame_bytes,
             execution_mode,
             writer: self,
-            data_buffer: Some(resources.data_buffer),
+            data_buffer: resources.data_buffer,
             reservation,
         };
         #[cfg(feature = "bench")]
@@ -49424,12 +49553,14 @@ mod tests {
         buf.set_len(WAL_V8_FRAME_LEN);
         incoming.push(super::super::placement::DeferredDataTicket {
             ticket: 1,
-            base_frame_crcs: vec![0],
-            packable_record_len: None,
-            frames: WalV8DeferredDataBuffer {
-                buffer: WalV8DataBuffer(buf),
-                write_class: WalV8WriteClass::Point,
-                frame_ready_at: None,
+            payload: super::super::placement::DeferredTicketPayload::PreencodedFrames {
+                base_frame_crcs: smallvec::smallvec![0],
+                packable_record_len: None,
+                frames: WalV8DeferredDataBuffer {
+                    buffer: WalV8DataBuffer(buf),
+                    write_class: WalV8WriteClass::Point,
+                    frame_ready_at: None,
+                },
             },
         });
 
@@ -49547,12 +49678,14 @@ mod tests {
         let crcs = encoded.encode_deferred_data_frames_into::<false>(buf.as_mut_slice())?;
         incoming.push(super::super::placement::DeferredDataTicket {
             ticket: assignment.segment_ticket,
-            base_frame_crcs: crcs,
-            packable_record_len: None,
-            frames: WalV8DeferredDataBuffer {
-                buffer: WalV8DataBuffer(buf),
-                write_class: WalV8WriteClass::Point,
-                frame_ready_at: None,
+            payload: super::super::placement::DeferredTicketPayload::PreencodedFrames {
+                base_frame_crcs: crcs,
+                packable_record_len: None,
+                frames: WalV8DeferredDataBuffer {
+                    buffer: WalV8DataBuffer(buf),
+                    write_class: WalV8WriteClass::Point,
+                    frame_ready_at: None,
+                },
             },
         });
 
@@ -49718,12 +49851,14 @@ mod tests {
         let crcs = encoded.encode_deferred_data_frames_into::<false>(buf.as_mut_slice())?;
         incoming.push(super::super::placement::DeferredDataTicket {
             ticket: assignment.segment_ticket,
-            base_frame_crcs: crcs,
-            packable_record_len: None,
-            frames: WalV8DeferredDataBuffer {
-                buffer: WalV8DataBuffer(buf),
-                write_class: WalV8WriteClass::Batch,
-                frame_ready_at: None,
+            payload: super::super::placement::DeferredTicketPayload::PreencodedFrames {
+                base_frame_crcs: crcs,
+                packable_record_len: None,
+                frames: WalV8DeferredDataBuffer {
+                    buffer: WalV8DataBuffer(buf),
+                    write_class: WalV8WriteClass::Batch,
+                    frame_ready_at: None,
+                },
             },
         });
 
@@ -51428,6 +51563,123 @@ mod tests {
             assert_eq!(
                 reopened.get(&key)?.as_deref(),
                 Some(vec![b'w'; 20 * 1024].as_slice())
+            );
+        }
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn worker_direct_buf_pool_recycles_4k_buffers_and_skips_multiframe() -> Result<()> {
+        // 1. Direct unit check: retire() pushes 4 KiB buffers back and drops larger buffers.
+        let pool = ArrayQueue::<WalV8DataBuffer>::new(4);
+        let mut buf_4k = DirectBuf::new(WAL_V8_FRAME_LEN);
+        buf_4k.set_len(WAL_V8_FRAME_LEN);
+        let ptr_4k = buf_4k.as_ptr();
+        WalV8DataBuffer(buf_4k).retire(&pool);
+        assert_eq!(pool.len(), 1);
+        let recycled = pool.pop().expect("4 KiB buffer should be recycled");
+        assert_eq!(recycled.0.as_ptr(), ptr_4k);
+        assert_eq!(recycled.0.cap(), WAL_V8_FRAME_LEN);
+        drop(recycled);
+
+        let mut buf_8k = DirectBuf::new(2 * WAL_V8_FRAME_LEN);
+        buf_8k.set_len(2 * WAL_V8_FRAME_LEN);
+        WalV8DataBuffer(buf_8k).retire(&pool);
+        assert!(pool.is_empty(), "multi-frame buffer must not be pooled");
+
+        // 2. End-to-end: CompactPackable concurrent writes + solo C1 writes + mixed multi-frame
+        //    write_batch + close + reopen read-back verification.
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = crate::lsm_storage::LsmStorageOptions {
+            enable_wal: true,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            target_sst_size: 4 * 1024 * 1024,
+            ..crate::lsm_storage::LsmStorageOptions::default_for_test()
+        };
+        let engine = Arc::new(crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        )?);
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: Duration::from_secs(60),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        assert_eq!(
+            engine.active_v8_header_flags(),
+            Some(super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA)
+        );
+
+        // Solo C1 writes.
+        for i in 0..8_usize {
+            let key = format!("solo-{i:03}").into_bytes();
+            let val = vec![b's'; 512];
+            engine.put(&key, &val)?;
+        }
+
+        // Concurrent small writes that trigger CompactPackable packing.
+        let mut handles = Vec::new();
+        for t in 0..8_usize {
+            let e = Arc::clone(&engine);
+            handles.push(std::thread::spawn(move || -> Result<()> {
+                for i in 0..16_usize {
+                    let key = format!("cmp-{t:02}-{i:03}").into_bytes();
+                    let val = vec![u8::try_from(t * 17 + i)?; 900];
+                    e.put(&key, &val)?;
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread panicked")?;
+        }
+
+        // Mixed multi-frame batch writes.
+        let batch_val = vec![b'm'; 20 * 1024];
+        for b in 0..4_usize {
+            let batch_key = format!("mbatch-{b:02}");
+            let batch = vec![crate::lsm_storage::WriteBatchRecord::Put(
+                batch_key.as_bytes(),
+                &batch_val,
+            )];
+            engine.write_batch(&batch)?;
+        }
+
+        engine.close()?;
+
+        let reopened = crate::lsm_storage::KvEngine::open_with_wal_io_mode(
+            &db,
+            opts,
+            crate::wal::WalIoMode::Parallel,
+        )?;
+        for i in 0..8_usize {
+            let key = format!("solo-{i:03}").into_bytes();
+            assert_eq!(
+                reopened.get(&key)?.as_deref(),
+                Some(vec![b's'; 512].as_slice())
+            );
+        }
+        for t in 0..8_usize {
+            for i in 0..16_usize {
+                let key = format!("cmp-{t:02}-{i:03}").into_bytes();
+                let expected = vec![u8::try_from(t * 17 + i)?; 900];
+                assert_eq!(reopened.get(&key)?.as_deref(), Some(expected.as_slice()));
+            }
+        }
+        for b in 0..4_usize {
+            let key = format!("mbatch-{b:02}").into_bytes();
+            assert_eq!(
+                reopened.get(&key)?.as_deref(),
+                Some(vec![b'm'; 20 * 1024].as_slice())
             );
         }
         reopened.close()?;

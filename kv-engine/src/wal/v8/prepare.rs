@@ -890,6 +890,7 @@ enum EncodedWalV8BatchStorage {
     Logical(Vec<u8>),
     DirectPointFramePending,
     DirectPointFrameReady,
+    Consumed,
 }
 
 impl<G: WalV8AdmissionGuard> EncodedWalV8Batch<G> {
@@ -903,6 +904,23 @@ impl<G: WalV8AdmissionGuard> EncodedWalV8Batch<G> {
             EncodedWalV8BatchStorage::DirectPointFramePending
             | EncodedWalV8BatchStorage::DirectPointFrameReady => {
                 anyhow::bail!("direct DATA frame does not own a separate logical buffer")
+            }
+            EncodedWalV8BatchStorage::Consumed => {
+                anyhow::bail!("v8 logical batch bytes were already consumed")
+            }
+        }
+    }
+
+    /// Move out the `[48 B WalV8LogicalBatchHeader | entry_bytes]` Vec for
+    /// worker-side compact packing without allocating a 4 KiB frame or computing
+    /// a throwaway DATA frame CRC. (`digest_ready()` does not read `self.storage`.)
+    pub(crate) fn take_logical_bytes(&mut self) -> Result<Vec<u8>> {
+        match std::mem::replace(&mut self.storage, EncodedWalV8BatchStorage::Consumed) {
+            EncodedWalV8BatchStorage::Logical(bytes) => Ok(bytes),
+            other => {
+                self.storage = other;
+                self.admission_guard.poison();
+                anyhow::bail!("v8 logical batch bytes are not available to take")
             }
         }
     }
@@ -1051,7 +1069,7 @@ impl<G: WalV8AdmissionGuard> EncodedWalV8Batch<G> {
     pub(crate) fn encode_deferred_data_frames_into<const CLEAR_OUTPUT: bool>(
         &mut self,
         output: &mut [u8],
-    ) -> Result<Vec<u32>> {
+    ) -> Result<smallvec::SmallVec<[u32; 1]>> {
         let result = self.encode_deferred_data_frames::<CLEAR_OUTPUT>(output);
         if result.is_err() {
             self.admission_guard.poison();
@@ -1062,7 +1080,7 @@ impl<G: WalV8AdmissionGuard> EncodedWalV8Batch<G> {
     fn encode_deferred_data_frames<const CLEAR_OUTPUT: bool>(
         &self,
         output: &mut [u8],
-    ) -> Result<Vec<u32>> {
+    ) -> Result<smallvec::SmallVec<[u32; 1]>> {
         ensure!(
             matches!(&self.storage, EncodedWalV8BatchStorage::Logical(_)),
             "direct DATA frame is already materialized"
@@ -1082,7 +1100,8 @@ impl<G: WalV8AdmissionGuard> EncodedWalV8Batch<G> {
             actual_fragment_count == self.fragment_count,
             "v8 DATA fragment count changed after admission"
         );
-        let mut base_frame_crcs = Vec::with_capacity(usize::try_from(self.fragment_count)?);
+        let mut base_frame_crcs =
+            smallvec::SmallVec::with_capacity(usize::try_from(self.fragment_count)?);
         for (index, payload) in logical_batch.chunks(chunk_capacity).enumerate() {
             let fragment_index = u32::try_from(index)?;
             let fragment = codec::WalV8DataFragmentHeader {
@@ -1973,6 +1992,26 @@ mod tests {
             let actual = PreparedWalV8Batch::<()>::point_put_reserved_bytes(key_len, val_len)?;
             assert_eq!(actual, expected, "mismatch for ({key_len}, {val_len})");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn take_logical_bytes_preserves_digest_ready_and_rejects_double_take() -> Result<()> {
+        let b = batch(7);
+        let publisher = TestPublisher::new(WAL_V8_DATA_START);
+        let mut encoded = preflight(&b)?.admit(&publisher)?.encode()?;
+        let expected_bytes = encoded.logical_bytes()?.to_vec();
+        let expected_digest = encoded.digest_ready()?;
+
+        let taken = encoded.take_logical_bytes()?;
+        assert_eq!(taken, expected_bytes);
+        assert_eq!(encoded.digest_ready()?, expected_digest);
+        assert!(!publisher.is_poisoned());
+        assert!(encoded.logical_bytes().is_err());
+
+        // Second take must fail closed and poison the guard.
+        assert!(encoded.take_logical_bytes().is_err());
+        assert!(publisher.is_poisoned());
         Ok(())
     }
 }

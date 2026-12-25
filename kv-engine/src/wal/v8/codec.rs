@@ -775,22 +775,21 @@ where
     );
     let body_len_u32 = u32::try_from(body_len)?;
 
-    if CLEAR_OUTPUT {
-        output.fill(0);
-    }
     output[..8].copy_from_slice(&WAL_V8_FRAME_MAGIC);
     output[8..10].copy_from_slice(&WAL_V8_FRAME_VERSION.to_be_bytes());
     output[10..12].copy_from_slice(&kind.to_wire().to_be_bytes());
     output[12..14].copy_from_slice(&(WAL_V8_FRAME_HEADER_LEN as u16).to_be_bytes());
+    output[14..16].fill(0);
     output[16..48].copy_from_slice(&physical_header_digest);
     output[48..56].copy_from_slice(&frame_offset.to_be_bytes());
     output[56..60].copy_from_slice(&body_len_u32.to_be_bytes());
 
-    let body_end = WAL_V8_FRAME_HEADER_LEN
-        .checked_add(body_len)
-        .context("v8 frame body end overflows")?;
-    let body = &mut output[WAL_V8_FRAME_HEADER_LEN..body_end];
+    let (_, after_header) = output.split_at_mut(WAL_V8_FRAME_HEADER_LEN);
+    let (body, tail) = after_header.split_at_mut(body_len);
     fill_body(body)?;
+    if CLEAR_OUTPUT {
+        tail.fill(0);
+    }
     kind.validate_position(body, &initial_prefix_digest, frame_offset)?;
 
     let crc = frame_crc(output);
@@ -872,13 +871,11 @@ pub(crate) fn encode_deferred_data_fragment_frame_into<const CLEAR_OUTPUT: bool>
     );
     let body_len_u32 = u32::try_from(body_len)?;
 
-    if CLEAR_OUTPUT {
-        output.fill(0);
-    }
     output[..8].copy_from_slice(&WAL_V8_FRAME_MAGIC);
     output[8..10].copy_from_slice(&WAL_V8_FRAME_VERSION.to_be_bytes());
     output[10..12].copy_from_slice(&WalV8FrameKind::Data.to_wire().to_be_bytes());
     output[12..14].copy_from_slice(&(WAL_V8_FRAME_HEADER_LEN as u16).to_be_bytes());
+    output[14..16].fill(0);
     output[16..48].copy_from_slice(&physical_header_digest);
     // Leave bytes [48..56] (frame_offset) and [60..64] (frame_crc) zeroed until placement.
     output[48..56].fill(0);
@@ -894,6 +891,9 @@ pub(crate) fn encode_deferred_data_fragment_frame_into<const CLEAR_OUTPUT: bool>
     body[12..16].copy_from_slice(&fragment.fragment_count.to_be_bytes());
     body[16..24].copy_from_slice(&fragment.batch_bytes.to_be_bytes());
     body[WAL_V8_DATA_FRAGMENT_HEADER_LEN..].copy_from_slice(payload);
+    if CLEAR_OUTPUT {
+        output[body_end..WAL_V8_FRAME_LEN].fill(0);
+    }
 
     Ok(frame_crc(output))
 }
@@ -2219,6 +2219,151 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tail_only_zeroing_produces_identical_bytes_on_dirty_buffer() -> Result<()> {
+        let header = WalV8Header {
+            timeline_id: TimelineId([0x11; 16]),
+            archive_epoch_id: ArchiveEpochId([0x22; 16]),
+            segment_id: SegmentId(3),
+            predecessor: ChainAnchor::Genesis {
+                archive_epoch_id: ArchiveEpochId([0x22; 16]),
+            },
+            incarnation: [0x33; 16],
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+        };
+        let physical_digest = header.physical_digest()?;
+        let p0 = header.initial_prefix_digest()?;
+        let offset = (WAL_V8_HEADER_LEN + WAL_V8_FRAME_LEN) as u64;
+        let rec0 = vec![0xA5_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + 100];
+        let rec1 = vec![0x5A_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + 120];
+        let records = [rec0.as_slice(), rec1.as_slice()];
+
+        // 1. PackedData frame.
+        let mut clean_packed = vec![0_u8; WAL_V8_FRAME_LEN];
+        let mut dirty_packed = vec![0xFF_u8; WAL_V8_FRAME_LEN];
+        encode_packed_data_frame_into::<true>(
+            physical_digest,
+            p0,
+            offset,
+            0,
+            &records,
+            &mut clean_packed,
+        )?;
+        encode_packed_data_frame_into::<true>(
+            physical_digest,
+            p0,
+            offset,
+            0,
+            &records,
+            &mut dirty_packed,
+        )?;
+        assert_eq!(dirty_packed, clean_packed);
+        assert_eq!(&dirty_packed[14..16], &[0, 0]);
+        let body_len = usize::try_from(u32::from_be_bytes(dirty_packed[56..60].try_into()?))?;
+        assert!(
+            dirty_packed[WAL_V8_FRAME_HEADER_LEN + body_len..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        // 2. Data fragment frame.
+        let fragment = WalV8DataFragmentHeader {
+            segment_ticket: 5,
+            fragment_index: 0,
+            fragment_count: 1,
+            batch_bytes: u64::try_from(rec0.len())?,
+        };
+        let mut clean_data = vec![0_u8; WAL_V8_FRAME_LEN];
+        let mut dirty_data = vec![0xFF_u8; WAL_V8_FRAME_LEN];
+        encode_data_fragment_frame_into::<true>(
+            physical_digest,
+            p0,
+            offset,
+            fragment,
+            &rec0,
+            &mut clean_data,
+        )?;
+        encode_data_fragment_frame_into::<true>(
+            physical_digest,
+            p0,
+            offset,
+            fragment,
+            &rec0,
+            &mut dirty_data,
+        )?;
+        assert_eq!(dirty_data, clean_data);
+        assert_eq!(&dirty_data[14..16], &[0, 0]);
+        let data_body_end = WAL_V8_FRAME_HEADER_LEN + WAL_V8_DATA_FRAGMENT_HEADER_LEN + rec0.len();
+        assert!(dirty_data[data_body_end..].iter().all(|&b| b == 0));
+
+        // 3. Frontier frame via encode_frame_into.
+        let frontier_body = WalV8Frontier {
+            generation: 1,
+            ticket_end: 1,
+            durable_end: offset,
+            last_commit_ts: 10,
+            prefix_digest: p0,
+            previous_frontier_offset: WAL_V8_HEADER_LEN as u64,
+            previous_frontier_digest: [0x42; 32],
+        }
+        .encode_body();
+        let mut clean_frontier = vec![0_u8; WAL_V8_FRAME_LEN];
+        let mut dirty_frontier = vec![0xFF_u8; WAL_V8_FRAME_LEN];
+        encode_frame_into::<true, _>(
+            WalV8FrameKind::Frontier,
+            physical_digest,
+            p0,
+            offset,
+            frontier_body.len(),
+            &mut clean_frontier,
+            |dst| {
+                dst.copy_from_slice(&frontier_body);
+                Ok(())
+            },
+        )?;
+        encode_frame_into::<true, _>(
+            WalV8FrameKind::Frontier,
+            physical_digest,
+            p0,
+            offset,
+            frontier_body.len(),
+            &mut dirty_frontier,
+            |dst| {
+                dst.copy_from_slice(&frontier_body);
+                Ok(())
+            },
+        )?;
+        assert_eq!(dirty_frontier, clean_frontier);
+        assert_eq!(&dirty_frontier[14..16], &[0, 0]);
+        assert!(
+            dirty_frontier[WAL_V8_FRAME_HEADER_LEN + frontier_body.len()..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        // 4. Deferred data fragment frame.
+        let mut clean_deferred = vec![0_u8; WAL_V8_FRAME_LEN];
+        let mut dirty_deferred = vec![0xFF_u8; WAL_V8_FRAME_LEN];
+        let clean_crc = encode_deferred_data_fragment_frame_into::<true>(
+            physical_digest,
+            fragment,
+            &rec0,
+            &mut clean_deferred,
+        )?;
+        let dirty_crc = encode_deferred_data_fragment_frame_into::<true>(
+            physical_digest,
+            fragment,
+            &rec0,
+            &mut dirty_deferred,
+        )?;
+        assert_eq!(dirty_crc, clean_crc);
+        assert_eq!(dirty_deferred, clean_deferred);
+        assert_eq!(&dirty_deferred[14..16], &[0, 0]);
+        assert!(dirty_deferred[data_body_end..].iter().all(|&b| b == 0));
+
         Ok(())
     }
 }
