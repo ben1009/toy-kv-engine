@@ -1,0 +1,39 @@
+{
+  "pre_pitr": {
+    "repo_sha": "2f556ccb353cf0754162420b9200f8411bd8aefd",
+    "rustc": "rustc 1.100.0-nightly (f7d782a3b 2026-08-19)",
+    "binary": "/mnt/test-ssd/work/bins/pre-pitr-bench",
+    "binary_sha256": "cf792c71290c8f944183cb9ee58c83dc2716b40904adc2a55ac576cc0e4d0c18",
+    "driver_sha256": "4162df8c2634c6b69469004021aac9c2df76cb11b6f977abcc4718a66c7cdeec"
+  },
+  "v4_parallel": {
+    "repo_sha": "6cdb2003b567465d9ae65d1458ec340ef91ebf8e",
+    "rustc": "rustc 1.102.0-nightly (75a3786af 2026-11-30)",
+    "cargo_features": "none (--no-default-features)",
+    "binary": "/mnt/test-ssd/work/bins/write-perf",
+    "binary_sha256": "78ca3b7a78025a5b8baf57e556f4be95b18fb86034ce9fad436efc335b73b67f"
+  },
+  "v8_pitr": {
+    "repo_sha": "6cdb2003b567465d9ae65d1458ec340ef91ebf8e",
+    "rustc": "rustc 1.102.0-nightly (75a3786af 2026-11-30)",
+    "cargo_features": "none (--no-default-features)",
+    "binary": "/mnt/test-ssd/work/bins/write-perf",
+    "binary_sha256": "78ca3b7a78025a5b8baf57e556f4be95b18fb86034ce9fad436efc335b73b67f"
+  },
+  "rocksdb": {
+    "repo_sha": "3f56cbf410d680da46af16e6f19ab10da52be2f5",
+    "tag": "v11.14.0",
+    "compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+    "binary": "/mnt/test-ssd/work/bins/rocksdb-bench",
+    "binary_sha256": "9ae468ec9c4c646f7e6e64a6a53b7081fcbf6c0587d482947ee72925c65f7704",
+    "driver_sha256": "515a8fccb27d63a8963c43bcc0658d6031bb1dee5f6c7384cd31cc992513a8bb"
+  },
+  "rocksdb_pipelined": {
+    "repo_sha": "3f56cbf410d680da46af16e6f19ab10da52be2f5",
+    "tag": "v11.14.0",
+    "compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+    "binary": "/mnt/test-ssd/work/bins/rocksdb-bench",
+    "binary_sha256": "9ae468ec9c4c646f7e6e64a6a53b7081fcbf6c0587d482947ee72925c65f7704",
+    "driver_sha256": "515a8fccb27d63a8963c43bcc0658d6031bb1dee5f6c7384cd31cc992513a8bb"
+  }
+}
