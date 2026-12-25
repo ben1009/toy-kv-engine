@@ -1,0 +1,44 @@
+{
+  "a_release": {
+    "arm": "a",
+    "sha": "36b9420a30b3058e13bfa3a85b1074300bbad237",
+    "path": "/mnt/test-ssd/work/bins/write-perf-36b9420a-a_release",
+    "sha256": "02268b33cb62dff6876070720339b67bb773f6b19d4ccc5ed5959384e3515d80",
+    "build_secs": 43.77,
+    "feature_args": [
+      "--no-default-features"
+    ]
+  },
+  "a_bench": {
+    "arm": "a",
+    "sha": "36b9420a30b3058e13bfa3a85b1074300bbad237",
+    "path": "/mnt/test-ssd/work/bins/write-perf-36b9420a-a_bench",
+    "sha256": "22bc74ea526acd0dbf6b37042686dd419087435fd50c8cf8e95a8ba33e41ba13",
+    "build_secs": 46.42,
+    "feature_args": [
+      "--features",
+      "bench"
+    ]
+  },
+  "b_release": {
+    "arm": "b",
+    "sha": "c70c209eef5410c5f8fc80f62cff4fe3105c1be5",
+    "path": "/mnt/test-ssd/work/bins/write-perf-c70c209e-b_release",
+    "sha256": "06e780714b4ce24d55a13f5a9cdc47b3c2898b4743520305fe837d9b431f7e62",
+    "build_secs": 37.03,
+    "feature_args": [
+      "--no-default-features"
+    ]
+  },
+  "b_bench": {
+    "arm": "b",
+    "sha": "c70c209eef5410c5f8fc80f62cff4fe3105c1be5",
+    "path": "/mnt/test-ssd/work/bins/write-perf-c70c209e-b_bench",
+    "sha256": "8e3521ae44db1f00321d28f86e24ad7a8f8f2c8d65d05558c0bea9a9c45a4cd0",
+    "build_secs": 40.06,
+    "feature_args": [
+      "--features",
+      "bench"
+    ]
+  }
+}
