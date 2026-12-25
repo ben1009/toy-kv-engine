@@ -1,0 +1,57 @@
+{
+  "complete": true,
+  "planned_runs": 30,
+  "completed_runs": 30,
+  "source_sha_a": "5a151f8223be3a383a28e03153bed21729928aea",
+  "source_sha_b": "56e696e0cbb98e9d618271006246532fe7c4b1bf",
+  "segment_bytes": 536870912,
+  "target_sst_size": 536870912,
+  "batch_size": 64,
+  "batch_total_ops": 768000,
+  "builds": {
+    "a_release": {
+      "arm": "a",
+      "sha": "5a151f8223be3a383a28e03153bed21729928aea",
+      "path": "/mnt/test-ssd/work/bins/write-perf-5a151f82-a_release",
+      "sha256": "604d923ca6d3e5d58da4920a04a52808837c5bd6e00769902207d110edd0679d",
+      "build_secs": 53.78,
+      "feature_args": [
+        "--no-default-features"
+      ]
+    },
+    "a_bench": {
+      "arm": "a",
+      "sha": "5a151f8223be3a383a28e03153bed21729928aea",
+      "path": "/mnt/test-ssd/work/bins/write-perf-5a151f82-a_bench",
+      "sha256": "7dc51adfb5c08a4ecb2746639dfd9883f0ec9552df276cd0af4f580eca818ade",
+      "build_secs": 46.2,
+      "feature_args": [
+        "--features",
+        "bench"
+      ]
+    },
+    "b_release": {
+      "arm": "b",
+      "sha": "56e696e0cbb98e9d618271006246532fe7c4b1bf",
+      "path": "/mnt/test-ssd/work/bins/write-perf-56e696e0-b_release",
+      "sha256": "d9e95ce67bc687c6851a755b79ec3cb07b244055cf3445bf12f90b3ee7fe49df",
+      "build_secs": 37.39,
+      "feature_args": [
+        "--no-default-features"
+      ]
+    },
+    "b_bench": {
+      "arm": "b",
+      "sha": "56e696e0cbb98e9d618271006246532fe7c4b1bf",
+      "path": "/mnt/test-ssd/work/bins/write-perf-56e696e0-b_bench",
+      "sha256": "d1daafbd2b4fbd1eb6ffb0a98e8f931dbef36db508b2d19c2428b78cfec2d114",
+      "build_secs": 40.83,
+      "feature_args": [
+        "--features",
+        "bench"
+      ]
+    }
+  },
+  "rotation_events_count": 76,
+  "timestamp_utc": "2026-12-25T16:03:14.650668+00:00"
+}
