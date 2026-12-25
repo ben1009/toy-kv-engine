@@ -213,27 +213,55 @@ pub(crate) fn initial_prefix_digest(header_seed: &WalV8Digest) -> WalV8Digest {
     hash_parts(INIT_DOMAIN, &[header_seed])
 }
 
+#[inline(always)]
+fn hash_entry_stack<const N: usize>(entry_bytes: &[u8], entry_len_u64: u64) -> WalV8Digest {
+    const PREFIX_LEN: usize = ENTRIES_DOMAIN.len() + 8;
+    let mut buf = [0_u8; N];
+    buf[..ENTRIES_DOMAIN.len()].copy_from_slice(ENTRIES_DOMAIN);
+    buf[ENTRIES_DOMAIN.len()..PREFIX_LEN].copy_from_slice(&entry_len_u64.to_be_bytes());
+    let total = PREFIX_LEN + entry_bytes.len();
+    buf[PREFIX_LEN..total].copy_from_slice(entry_bytes);
+    *blake3::hash(&buf[..total]).as_bytes()
+}
+
 /// Compute the canonical v8 entry digest for a complete entry stream.
-/// Uses a single-call stack buffer for records fitting within a packed frame
-/// (up to `WAL_V8_PACKED_MAX_RECORD_BYTES`), falling back to the streaming
-/// `WalV8EntryHasher` for larger batches.
+/// Uses size-tiered stack buffers for records fitting within a packed frame
+/// (up to `WAL_V8_PACKED_MAX_RECORD_BYTES`) to avoid unnecessary zero-filling,
+/// falling back to the streaming `WalV8EntryHasher` for larger batches.
 pub(crate) fn entry_digest_one_shot(entry_bytes: &[u8]) -> Result<WalV8Digest> {
     const PREFIX_LEN: usize = ENTRIES_DOMAIN.len() + 8;
-    const STACK_CAP: usize = PREFIX_LEN + super::codec::WAL_V8_PACKED_MAX_RECORD_BYTES;
+    const TIER_1: usize = 384;
+    const TIER_2: usize = 1280;
+    const TIER_3: usize = 2560;
+    const TIER_MAX: usize = super::codec::WAL_V8_PACKED_MAX_RECORD_BYTES;
 
     let entry_len_u64 = u64::try_from(entry_bytes.len())?;
-    if entry_bytes.len() <= super::codec::WAL_V8_PACKED_MAX_RECORD_BYTES {
-        let mut buf = [0_u8; STACK_CAP];
-        buf[..ENTRIES_DOMAIN.len()].copy_from_slice(ENTRIES_DOMAIN);
-        buf[ENTRIES_DOMAIN.len()..PREFIX_LEN].copy_from_slice(&entry_len_u64.to_be_bytes());
-        let total = PREFIX_LEN + entry_bytes.len();
-        buf[PREFIX_LEN..total].copy_from_slice(entry_bytes);
-        return Ok(*blake3::hash(&buf[..total]).as_bytes());
+    let len = entry_bytes.len();
+    if len <= TIER_1 {
+        Ok(hash_entry_stack::<{ PREFIX_LEN + TIER_1 }>(
+            entry_bytes,
+            entry_len_u64,
+        ))
+    } else if len <= TIER_2 {
+        Ok(hash_entry_stack::<{ PREFIX_LEN + TIER_2 }>(
+            entry_bytes,
+            entry_len_u64,
+        ))
+    } else if len <= TIER_3 {
+        Ok(hash_entry_stack::<{ PREFIX_LEN + TIER_3 }>(
+            entry_bytes,
+            entry_len_u64,
+        ))
+    } else if len <= TIER_MAX {
+        Ok(hash_entry_stack::<{ PREFIX_LEN + TIER_MAX }>(
+            entry_bytes,
+            entry_len_u64,
+        ))
+    } else {
+        let mut hasher = WalV8EntryHasher::new(entry_len_u64);
+        hasher.update(entry_bytes)?;
+        hasher.finish()
     }
-
-    let mut hasher = WalV8EntryHasher::new(entry_len_u64);
-    hasher.update(entry_bytes)?;
-    hasher.finish()
 }
 
 /// Bind the exact canonical logical batch header to its canonical entry digest.
@@ -627,7 +655,13 @@ mod tests {
             0,
             1,
             256,
+            384,
+            385,
             1024,
+            1280,
+            1281,
+            2560,
+            2561,
             super::super::codec::WAL_V8_PACKED_MAX_RECORD_BYTES,
             4096,
         ] {

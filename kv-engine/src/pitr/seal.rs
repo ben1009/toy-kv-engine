@@ -3027,10 +3027,31 @@ struct VerifiedPackedRecord {
 
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
-struct VerifiedPackedFrame {
+struct VerifiedPackedFrameMeta {
     frame_offset: u64,
     first_segment_ticket: u64,
-    records: smallvec::SmallVec<[VerifiedPackedRecord; 16]>,
+    record_start: usize,
+    record_len: usize,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct VerifiedPackedBatch {
+    frames: Vec<(usize, Result<VerifiedPackedFrameMeta>)>,
+    records: Vec<VerifiedPackedRecord>,
+}
+
+#[cfg(target_os = "linux")]
+impl VerifiedPackedBatch {
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.records.clear();
+    }
+
+    fn release_memory(&mut self) {
+        self.frames = Vec::new();
+        self.records = Vec::new();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3040,7 +3061,8 @@ fn verify_packed_frame_independent(
     physical_header_digest: &[u8; 32],
     initial_prefix_digest: &[u8; 32],
     limits: crate::pitr::WalV5Limits,
-) -> Result<VerifiedPackedFrame> {
+    records_out: &mut Vec<VerifiedPackedRecord>,
+) -> Result<VerifiedPackedFrameMeta> {
     use crate::wal::v8::{
         codec::{
             WAL_V8_LOGICAL_BATCH_HEADER_LEN, WalV8FrameKind, WalV8LogicalBatchHeader,
@@ -3066,51 +3088,60 @@ fn verify_packed_frame_independent(
         .checked_add(limits.max_batch_data_bytes)
         .context("v8 maximum logical batch length overflows")?;
 
-    let mut records = smallvec::SmallVec::with_capacity(record_count);
-    for idx in 0..record_count {
-        let record = view.record(idx)?;
-        ensure!(
-            record.len() <= max_batch_len && record.len() >= WAL_V8_LOGICAL_BATCH_HEADER_LEN,
-            "v8 PACKED_DATA record exceeds byte limit"
-        );
-        let ticket = first_segment_ticket
-            .checked_add(u64::try_from(idx)?)
-            .context("v8 PACKED_DATA ticket overflows")?;
-        let entry_bytes = &record[WAL_V8_LOGICAL_BATCH_HEADER_LEN..];
-        let logical_header = WalV8LogicalBatchHeader::decode(
-            &record[..WAL_V8_LOGICAL_BATCH_HEADER_LEN],
-            entry_bytes,
-            ticket,
-            u64::try_from(record.len())?,
-            limits,
-        )?;
-        let recorded_at = RecordedAt {
-            secs: logical_header.recorded_at_secs,
-            nanos: logical_header.recorded_at_nanos,
-        };
-        validate_wal_entry_stream(
-            logical_header.commit_ts,
-            recorded_at,
-            logical_header.entry_count,
-            entry_bytes,
-            limits,
-        )?;
-        let entry_digest = digest::entry_digest_one_shot(entry_bytes)?;
-        let logical_header_bytes: &[u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN] =
-            record[..WAL_V8_LOGICAL_BATCH_HEADER_LEN].try_into()?;
-        let batch_digest = digest::batch_digest(logical_header_bytes, &entry_digest);
-        records.push(VerifiedPackedRecord {
-            commit_ts: logical_header.commit_ts,
-            recorded_at,
-            record_len: u64::try_from(record.len())?,
-            batch_digest,
-        });
+    let record_start = records_out.len();
+    let res: Result<()> = (|| {
+        records_out.reserve(record_count);
+        for idx in 0..record_count {
+            let record = view.record(idx)?;
+            ensure!(
+                record.len() <= max_batch_len && record.len() >= WAL_V8_LOGICAL_BATCH_HEADER_LEN,
+                "v8 PACKED_DATA record exceeds byte limit"
+            );
+            let ticket = first_segment_ticket
+                .checked_add(u64::try_from(idx)?)
+                .context("v8 PACKED_DATA ticket overflows")?;
+            let entry_bytes = &record[WAL_V8_LOGICAL_BATCH_HEADER_LEN..];
+            let logical_header = WalV8LogicalBatchHeader::decode(
+                &record[..WAL_V8_LOGICAL_BATCH_HEADER_LEN],
+                entry_bytes,
+                ticket,
+                u64::try_from(record.len())?,
+                limits,
+            )?;
+            let recorded_at = RecordedAt {
+                secs: logical_header.recorded_at_secs,
+                nanos: logical_header.recorded_at_nanos,
+            };
+            validate_wal_entry_stream(
+                logical_header.commit_ts,
+                recorded_at,
+                logical_header.entry_count,
+                entry_bytes,
+                limits,
+            )?;
+            let entry_digest = digest::entry_digest_one_shot(entry_bytes)?;
+            let logical_header_bytes: &[u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN] =
+                record[..WAL_V8_LOGICAL_BATCH_HEADER_LEN].try_into()?;
+            let batch_digest = digest::batch_digest(logical_header_bytes, &entry_digest);
+            records_out.push(VerifiedPackedRecord {
+                commit_ts: logical_header.commit_ts,
+                recorded_at,
+                record_len: u64::try_from(record.len())?,
+                batch_digest,
+            });
+        }
+        Ok(())
+    })();
+    if let Err(err) = res {
+        records_out.truncate(record_start);
+        return Err(err);
     }
 
-    Ok(VerifiedPackedFrame {
+    Ok(VerifiedPackedFrameMeta {
         frame_offset,
         first_segment_ticket,
-        records,
+        record_start,
+        record_len: record_count,
     })
 }
 
@@ -3200,13 +3231,13 @@ struct AuxSealRequest {
     physical_header_digest: [u8; 32],
     initial_prefix_digest: [u8; 32],
     limits: crate::pitr::WalV5Limits,
-    frames_out: Vec<(usize, Result<VerifiedPackedFrame>)>,
+    frames_out: VerifiedPackedBatch,
 }
 
 #[cfg(target_os = "linux")]
 struct AuxSealResult {
     wal_hasher: Sha256,
-    frames: Vec<(usize, Result<VerifiedPackedFrame>)>,
+    batch: VerifiedPackedBatch,
 }
 
 #[cfg(target_os = "linux")]
@@ -3214,6 +3245,21 @@ struct AuxSealControl {
     stop: bool,
     pending: Option<AuxSealRequest>,
     result: Option<AuxSealResult>,
+}
+
+#[cfg(target_os = "linux")]
+struct AuxExitGuard {
+    shared: std::sync::Arc<(parking_lot::Mutex<AuxSealControl>, parking_lot::Condvar)>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AuxExitGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock();
+        guard.stop = true;
+        cvar.notify_all();
+    }
 }
 
 /// Persistent companion thread that overlaps physical WAL SHA-256 hashing and
@@ -3224,7 +3270,7 @@ struct V8AuxSealHelper {
     shared: std::sync::Arc<(parking_lot::Mutex<AuxSealControl>, parking_lot::Condvar)>,
     next_idx: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     handle: Option<std::thread::JoinHandle<()>>,
-    spare_frames: Vec<(usize, Result<VerifiedPackedFrame>)>,
+    spare_batch: VerifiedPackedBatch,
 }
 
 #[cfg(target_os = "linux")]
@@ -3242,6 +3288,10 @@ impl V8AuxSealHelper {
         let handle = std::thread::Builder::new()
             .name("v8-inc-seal-aux".into())
             .spawn(move || {
+                // Ensure `wait_result()` never deadlocks if this thread panics.
+                let _exit_guard = AuxExitGuard {
+                    shared: std::sync::Arc::clone(&worker_shared),
+                };
                 let (lock, cvar) = &*worker_shared;
                 loop {
                     let mut req = {
@@ -3271,16 +3321,15 @@ impl V8AuxSealHelper {
                         let off = req.start_byte + rel_idx * WAL_V8_FRAME_LEN;
                         let frame_offset =
                             req.base_offset + (rel_idx as u64) * (WAL_V8_FRAME_LEN as u64);
-                        req.frames_out.push((
-                            rel_idx,
-                            verify_packed_frame_independent(
-                                &req.buf[off..off + WAL_V8_FRAME_LEN],
-                                frame_offset,
-                                &req.physical_header_digest,
-                                &req.initial_prefix_digest,
-                                req.limits,
-                            ),
-                        ));
+                        let meta = verify_packed_frame_independent(
+                            &req.buf[off..off + WAL_V8_FRAME_LEN],
+                            frame_offset,
+                            &req.physical_header_digest,
+                            &req.initial_prefix_digest,
+                            req.limits,
+                            &mut req.frames_out.records,
+                        );
+                        req.frames_out.frames.push((rel_idx, meta));
                     }
                     // Release our Arc reference to the shared batch buffer before
                     // publishing the result so the main thread regains unique
@@ -3289,7 +3338,7 @@ impl V8AuxSealHelper {
                     let mut guard = lock.lock();
                     guard.result = Some(AuxSealResult {
                         wal_hasher: req.wal_hasher,
-                        frames: req.frames_out,
+                        batch: req.frames_out,
                     });
                     cvar.notify_all();
                 }
@@ -3300,7 +3349,7 @@ impl V8AuxSealHelper {
             shared,
             next_idx: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             handle: Some(handle),
-            spare_frames: Vec::with_capacity(V8_SEAL_READ_BUF_BYTES / WAL_V8_FRAME_LEN),
+            spare_batch: VerifiedPackedBatch::default(),
         })
     }
 
@@ -3355,7 +3404,7 @@ impl V8IncrementalSealState {
         start_byte: usize,
         frame_count: usize,
         aux: &mut V8AuxSealHelper,
-        main_frames: &mut Vec<(usize, Result<VerifiedPackedFrame>)>,
+        main_batch: &mut VerifiedPackedBatch,
     ) -> Result<()> {
         use crate::wal::v8::digest;
 
@@ -3370,7 +3419,7 @@ impl V8IncrementalSealState {
         let frame_len = WAL_V8_FRAME_LEN as u64;
         let base_offset = self.cursor;
         let wal_hasher = std::mem::replace(&mut self.wal_hasher, Sha256::new());
-        let aux_frames = std::mem::take(&mut aux.spare_frames);
+        let aux_batch = std::mem::take(&mut aux.spare_batch);
         aux.next_idx.store(0, std::sync::atomic::Ordering::Release);
         aux.dispatch(AuxSealRequest {
             buf: std::sync::Arc::clone(batch_buf),
@@ -3382,10 +3431,10 @@ impl V8IncrementalSealState {
             physical_header_digest: self.physical_header_digest,
             initial_prefix_digest: self.initial_prefix_digest,
             limits: self.limits,
-            frames_out: aux_frames,
+            frames_out: aux_batch,
         });
 
-        main_frames.clear();
+        main_batch.clear();
         loop {
             let rel_idx = aux
                 .next_idx
@@ -3395,27 +3444,27 @@ impl V8IncrementalSealState {
             }
             let off = start_byte + rel_idx * WAL_V8_FRAME_LEN;
             let frame_offset = base_offset + (rel_idx as u64) * frame_len;
-            main_frames.push((
-                rel_idx,
-                verify_packed_frame_independent(
-                    &batch_buf[off..off + WAL_V8_FRAME_LEN],
-                    frame_offset,
-                    &self.physical_header_digest,
-                    &self.initial_prefix_digest,
-                    self.limits,
-                ),
-            ));
+            let meta = verify_packed_frame_independent(
+                &batch_buf[off..off + WAL_V8_FRAME_LEN],
+                frame_offset,
+                &self.physical_header_digest,
+                &self.initial_prefix_digest,
+                self.limits,
+                &mut main_batch.records,
+            );
+            main_batch.frames.push((rel_idx, meta));
         }
 
         let aux_res = match aux.wait_result() {
             Ok(res) => res,
             Err(err) => {
+                main_batch.clear();
                 self.failed = true;
                 return Err(err);
             }
         };
         self.wal_hasher = aux_res.wal_hasher;
-        let mut aux_frames_done = aux_res.frames;
+        let mut aux_batch_done = aux_res.batch;
 
         // Both vectors are strictly sorted by `rel_idx` and partition
         // `0..frame_count`. Find total records and check for the first error
@@ -3424,25 +3473,25 @@ impl V8IncrementalSealState {
         let mut first_err_idx: Option<usize> = None;
         let mut mi = 0_usize;
         let mut ai = 0_usize;
-        while mi < main_frames.len() || ai < aux_frames_done.len() {
-            let take_main = match (main_frames.get(mi), aux_frames_done.get(ai)) {
+        while mi < main_batch.frames.len() || ai < aux_batch_done.frames.len() {
+            let take_main = match (main_batch.frames.get(mi), aux_batch_done.frames.get(ai)) {
                 (Some((m_idx, _)), Some((a_idx, _))) => m_idx < a_idx,
                 (Some(_), None) => true,
                 (None, Some(_)) => false,
                 (None, None) => break,
             };
             let (idx, res) = if take_main {
-                let item = &main_frames[mi];
+                let item = &main_batch.frames[mi];
                 mi += 1;
                 item
             } else {
-                let item = &aux_frames_done[ai];
+                let item = &aux_batch_done.frames[ai];
                 ai += 1;
                 item
             };
             match res {
                 Ok(frame) => {
-                    total_records = total_records.saturating_add(frame.records.len());
+                    total_records = total_records.saturating_add(frame.record_len);
                 }
                 Err(_) if first_err_idx.is_none() => {
                     first_err_idx = Some(*idx);
@@ -3451,21 +3500,28 @@ impl V8IncrementalSealState {
             }
         }
         if let Some(target_idx) = first_err_idx {
-            let err = if let Some(pos) = main_frames.iter().position(|(i, _)| *i == target_idx) {
-                main_frames.swap_remove(pos).1.expect_err("error present")
-            } else {
-                let pos = aux_frames_done
-                    .iter()
-                    .position(|(i, _)| *i == target_idx)
-                    .expect("error index present");
-                aux_frames_done
-                    .swap_remove(pos)
-                    .1
-                    .expect_err("error present")
-            };
-            main_frames.clear();
-            aux_frames_done.clear();
-            aux.spare_frames = aux_frames_done;
+            let err =
+                if let Some(pos) = main_batch.frames.iter().position(|(i, _)| *i == target_idx) {
+                    main_batch
+                        .frames
+                        .swap_remove(pos)
+                        .1
+                        .expect_err("error present")
+                } else {
+                    let pos = aux_batch_done
+                        .frames
+                        .iter()
+                        .position(|(i, _)| *i == target_idx)
+                        .expect("error index present");
+                    aux_batch_done
+                        .frames
+                        .swap_remove(pos)
+                        .1
+                        .expect_err("error present")
+                };
+            main_batch.clear();
+            aux_batch_done.clear();
+            aux.spare_batch = aux_batch_done;
             self.failed = true;
             return Err(err);
         }
@@ -3475,9 +3531,9 @@ impl V8IncrementalSealState {
             .try_reserve(total_records)
             .context("reserve v8 incremental seal checkpoints for packed run")
         {
-            main_frames.clear();
-            aux_frames_done.clear();
-            aux.spare_frames = aux_frames_done;
+            main_batch.clear();
+            aux_batch_done.clear();
+            aux.spare_batch = aux_batch_done;
             self.failed = true;
             return Err(err);
         }
@@ -3486,9 +3542,9 @@ impl V8IncrementalSealState {
             .try_reserve(total_records)
             .context("reserve v8 incremental seal entries for packed run")
         {
-            main_frames.clear();
-            aux_frames_done.clear();
-            aux.spare_frames = aux_frames_done;
+            main_batch.clear();
+            aux_batch_done.clear();
+            aux.spare_batch = aux_batch_done;
             self.failed = true;
             return Err(err);
         }
@@ -3501,8 +3557,10 @@ impl V8IncrementalSealState {
             let mut prev_recorded_at = self.last_recorded_at;
             let mut next_ticket = u64::try_from(self.entries.len())?;
 
-            let mut m_iter = main_frames.drain(..).peekable();
-            let mut a_iter = aux_frames_done.drain(..).peekable();
+            let main_records = &main_batch.records;
+            let aux_records = &aux_batch_done.records;
+            let mut m_iter = main_batch.frames.drain(..).peekable();
+            let mut a_iter = aux_batch_done.frames.drain(..).peekable();
             while m_iter.peek().is_some() || a_iter.peek().is_some() {
                 let take_main = match (m_iter.peek(), a_iter.peek()) {
                     (Some((m_idx, _)), Some((a_idx, _))) => m_idx < a_idx,
@@ -3510,10 +3568,10 @@ impl V8IncrementalSealState {
                     (None, Some(_)) => false,
                     (None, None) => break,
                 };
-                let (_, frame_res) = if take_main {
-                    m_iter.next().expect("peeked")
+                let (frame_res, rec_slice) = if take_main {
+                    (m_iter.next().expect("peeked").1, main_records)
                 } else {
-                    a_iter.next().expect("peeked")
+                    (a_iter.next().expect("peeked").1, aux_records)
                 };
                 let frame = frame_res?;
                 ensure!(
@@ -3524,7 +3582,9 @@ impl V8IncrementalSealState {
                     .frame_offset
                     .checked_add(frame_len)
                     .context("v8 PACKED_DATA page end overflows")?;
-                for (idx, rec) in frame.records.iter().enumerate() {
+                let frame_records =
+                    &rec_slice[frame.record_start..frame.record_start + frame.record_len];
+                for (idx, rec) in frame_records.iter().enumerate() {
                     let ticket = next_ticket
                         .checked_add(u64::try_from(idx)?)
                         .context("v8 PACKED_DATA ticket overflows")?;
@@ -3557,16 +3617,16 @@ impl V8IncrementalSealState {
                     });
                 }
                 next_ticket = next_ticket
-                    .checked_add(u64::try_from(frame.records.len())?)
+                    .checked_add(u64::try_from(frame.record_len)?)
                     .context("v8 PACKED_DATA ticket overflows")?;
                 self.last_recorded_at = prev_recorded_at;
                 self.cursor = page_end;
             }
             Ok(())
         })();
-        main_frames.clear();
-        aux_frames_done.clear();
-        aux.spare_frames = aux_frames_done;
+        main_batch.clear();
+        aux_batch_done.clear();
+        aux.spare_batch = aux_batch_done;
         if merge_result.is_err() {
             self.failed = true;
         }
@@ -3747,8 +3807,7 @@ impl V8IncrementalSealWorker {
                     } else {
                         None
                     };
-                let mut main_frames: Vec<(usize, Result<VerifiedPackedFrame>)> =
-                    Vec::with_capacity(V8_SEAL_READ_BUF_BYTES / WAL_V8_FRAME_LEN);
+                let mut main_batch = VerifiedPackedBatch::default();
                 let mut background_scanned_bytes: u64 = 0;
                 let mut quota_pause_count: u64 = 0;
                 let mut worker_failed = false;
@@ -3761,9 +3820,15 @@ impl V8IncrementalSealWorker {
                      reader_reservation: &mut Option<
                         crate::wal::v7::admission::WalV7OwnedPreparationReservation,
                     >,
+                     main_batch: &mut VerifiedPackedBatch,
+                     aux_helper: &mut Option<V8AuxSealHelper>,
                      cursor: u64| {
                         batch_buf.take();
                         *batch_buf_cap = 0;
+                        main_batch.release_memory();
+                        if let Some(aux) = aux_helper.as_mut() {
+                            aux.spare_batch.release_memory();
+                        }
                         if let Some(inner) = raw_reader.as_mut()
                             && inner.pos != cursor
                         {
@@ -3792,6 +3857,8 @@ impl V8IncrementalSealWorker {
                             &mut batch_buf_cap,
                             &mut raw_reader,
                             &mut reader_reservation,
+                            &mut main_batch,
+                            &mut aux_helper,
                             current,
                         );
                         let mut guard = lock.lock();
@@ -3819,6 +3886,8 @@ impl V8IncrementalSealWorker {
                             &mut batch_buf_cap,
                             &mut raw_reader,
                             &mut reader_reservation,
+                            &mut main_batch,
+                            &mut aux_helper,
                             current,
                         );
                         let buf_bytes =
@@ -3884,6 +3953,8 @@ impl V8IncrementalSealWorker {
                                     &mut batch_buf_cap,
                                     &mut raw_reader,
                                     &mut reader_reservation,
+                                    &mut main_batch,
+                                    &mut aux_helper,
                                     current,
                                 );
                                 quota_pause_count = quota_pause_count.saturating_add(1);
@@ -3948,7 +4019,6 @@ impl V8IncrementalSealWorker {
                                 }
                                 let mut rel_idx = 0_usize;
                                 let base_off = st.cursor();
-                                let mut hit_data_frame = false;
                                 while rel_idx < complete_frames {
                                     let byte_off = rel_idx * WAL_V8_FRAME_LEN;
                                     let frame_slice =
@@ -3975,7 +4045,7 @@ impl V8IncrementalSealWorker {
                                                 byte_off,
                                                 run_len,
                                                 aux,
-                                                &mut main_frames,
+                                                &mut main_batch,
                                             )?;
                                         } else {
                                             let run_end_byte = end_idx * WAL_V8_FRAME_LEN;
@@ -4003,21 +4073,58 @@ impl V8IncrementalSealWorker {
                                         )?;
                                         rel_idx += 1;
                                     } else {
-                                        // `Data` frame may span past this batch buffer;
-                                        // seek the underlying reader back to `st.cursor()`
-                                        // and let the single-frame path read it completely.
-                                        reader.seek(SeekFrom::Start(st.cursor()))?;
-                                        st.advance_up_to_budget(
-                                            reader,
-                                            target,
-                                            soft_stop_end.saturating_sub(st.cursor()),
-                                        )?;
-                                        hit_data_frame = true;
-                                        break;
+                                        // Peek `Data` header: if the full logical batch fits inside
+                                        // the buffered slice, advance it in-place without seeking.
+                                        let frag_count = if &frame_slice[..8] == b"TKVW8FR1"
+                                            && u16::from_be_bytes([
+                                                frame_slice[10],
+                                                frame_slice[11],
+                                            ]) == 1
+                                        {
+                                            let frag_index = u32::from_be_bytes([
+                                                frame_slice[72],
+                                                frame_slice[73],
+                                                frame_slice[74],
+                                                frame_slice[75],
+                                            ]);
+                                            let count = u32::from_be_bytes([
+                                                frame_slice[76],
+                                                frame_slice[77],
+                                                frame_slice[78],
+                                                frame_slice[79],
+                                            ]);
+                                            if frag_index == 0 && count >= 1 {
+                                                usize::try_from(count).ok()
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(count) = frag_count
+                                            && rel_idx.saturating_add(count) <= complete_frames
+                                        {
+                                            let end_idx = rel_idx + count;
+                                            let end_byte = end_idx * WAL_V8_FRAME_LEN;
+                                            let mut slice_reader = OffsetSliceReader::new(
+                                                &buf_arc[byte_off..end_byte],
+                                                base_off + (byte_off as u64),
+                                            );
+                                            st.advance_to(
+                                                &mut slice_reader,
+                                                base_off + (end_byte as u64),
+                                            )?;
+                                            rel_idx = end_idx;
+                                        } else {
+                                            // Multi-fragment `Data` batch extends past this buffer
+                                            // (or header is invalid): advance only this one batch
+                                            // via the direct reader, then resume buffered 2-thread
+                                            // scanning on the next outer iteration.
+                                            reader.seek(SeekFrom::Start(st.cursor()))?;
+                                            st.advance_up_to_budget(reader, target, frame_len)?;
+                                            break;
+                                        }
                                     }
-                                }
-                                if hit_data_frame {
-                                    break;
                                 }
                                 if reader.pos != st.cursor() {
                                     reader.seek(SeekFrom::Start(st.cursor()))?;
@@ -4154,6 +4261,8 @@ impl V8IncrementalSealWorker {
                                         &mut batch_buf_cap,
                                         &mut raw_reader,
                                         &mut reader_reservation,
+                                        &mut main_batch,
+                                        &mut aux_helper,
                                         new_cursor,
                                     );
                                 }
@@ -4174,7 +4283,9 @@ impl V8IncrementalSealWorker {
                     }
                 }
 
+                main_batch.release_memory();
                 if let Some(mut aux) = aux_helper.take() {
+                    aux.spare_batch.release_memory();
                     aux.shutdown();
                 }
                 drop(batch_buf);
@@ -8620,6 +8731,245 @@ mod tests {
         let corrupt_outcome = corrupt_worker.stop_and_take();
         assert!(corrupt_outcome.worker_failed);
         assert!(corrupt_outcome.completed.is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_incremental_seal_worker_parallel_packed_resumes_after_multifragment_data() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::{Arc, atomic::AtomicU64};
+
+        use crate::wal::{
+            v7::admission::{WalV7ResourceLedger, WalV7ResourceLimits, WalV7RetainedResources},
+            v8::{
+                WAL_V8_HEADER_LEN,
+                codec::{
+                    WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY, WAL_V8_FRAME_LEN,
+                    WAL_V8_HEADER_FLAG_PACKED_DATA, WalV8DataFragmentHeader, WalV8Frontier,
+                    WalV8Header, decode_frame_structural, encode_data_fragment_frame_into,
+                    encode_frontier_successor, encode_generation_zero_frontier,
+                    encode_packed_data_frame, frame_record_digest,
+                },
+                digest,
+                resource::WalV8ReservationOwner,
+            },
+        };
+
+        let header_len = WAL_V8_HEADER_LEN as u64;
+        let frame_len = WAL_V8_FRAME_LEN as u64;
+        let header = WalV8Header {
+            timeline_id: crate::pitr::TimelineId([0xd1; 16]),
+            archive_epoch_id: crate::pitr::ArchiveEpochId([0xd2; 16]),
+            segment_id: crate::pitr::SegmentId(22),
+            predecessor: ChainAnchor::Genesis {
+                archive_epoch_id: crate::pitr::ArchiveEpochId([0xd2; 16]),
+            },
+            incarnation: [0xd3; 16],
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+        };
+        let phys = header.physical_digest()?;
+        let p0 = header.initial_prefix_digest()?;
+        let f0_bytes = encode_generation_zero_frontier(phys, p0)?;
+        let f0 = WalV8Frontier::decode_body(
+            &decode_frame_structural(&f0_bytes, header_len, &phys, &p0)?.body,
+        )?;
+        let f0_digest = frame_record_digest(&f0_bytes)?;
+        let mut wal_bytes = Vec::new();
+        wal_bytes.extend_from_slice(&header.encode()?);
+        wal_bytes.extend_from_slice(&f0_bytes);
+        let mut offset = header_len + frame_len;
+        let mut ticket = 0_u64;
+        let mut commit_ts = 1_u64;
+        let mut prefix_digest = p0;
+
+        // 4 PackedData frames -> 1 multi-fragment Data batch (6 frames, > 16 KiB reader override
+        // together with the preceding 4 frames so it spans past the batch buffer!) -> 6 PackedData
+        // frames -> terminal FRONTIER.
+        for _ in 0..4 {
+            let first_ticket = ticket;
+            let (r0, _, d0) = encode_v8_test_record(ticket, commit_ts)?;
+            prefix_digest =
+                digest::advance_prefix(&prefix_digest, ticket, u64::try_from(r0.len())?, &d0);
+            ticket += 1;
+            commit_ts += 1;
+            let (r1, _, d1) = encode_v8_test_record(ticket, commit_ts)?;
+            prefix_digest =
+                digest::advance_prefix(&prefix_digest, ticket, u64::try_from(r1.len())?, &d1);
+            ticket += 1;
+            commit_ts += 1;
+            let frame = encode_packed_data_frame(phys, p0, offset, first_ticket, &[&r0, &r1])?;
+            wal_bytes.extend_from_slice(&frame);
+            offset += frame_len;
+        }
+
+        // Multi-fragment Data batch occupying 6 frames (value ~21 KiB).
+        let big_batch = WalBatch {
+            commit_ts,
+            recorded_at: RecordedAt {
+                secs: 1_700_000_000 + i64::try_from(commit_ts)?,
+                nanos: 500_000,
+            },
+            entries: vec![crate::pitr::WalEntry::Put {
+                key: b"big-key".to_vec(),
+                value: vec![0x77_u8; 21 * 1024],
+            }],
+        };
+        let encoded_v5 = crate::pitr::encode_v5_batch(&big_batch, crate::pitr::LIVE_WAL_V5_LIMITS)?;
+        let data_len = usize::try_from(u32::from_be_bytes(encoded_v5[24..28].try_into()?))?;
+        let entries = &encoded_v5
+            [crate::pitr::WAL_V5_BATCH_HEADER_LEN..crate::pitr::WAL_V5_BATCH_HEADER_LEN + data_len];
+        let logical_header = crate::wal::v8::codec::WalV8LogicalBatchHeader {
+            segment_ticket: ticket,
+            commit_ts,
+            recorded_at_secs: big_batch.recorded_at.secs,
+            recorded_at_nanos: big_batch.recorded_at.nanos,
+            entry_count: 1,
+        }
+        .encode(entries, crate::pitr::LIVE_WAL_V5_LIMITS)?;
+        let mut big_logical = Vec::with_capacity(logical_header.len() + entries.len());
+        big_logical.extend_from_slice(&logical_header);
+        big_logical.extend_from_slice(entries);
+        let entry_digest = digest::entry_digest_one_shot(entries)?;
+        let big_digest = digest::batch_digest(&logical_header, &entry_digest);
+        let frag_count = big_logical
+            .len()
+            .div_ceil(WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY);
+        assert!(frag_count >= 5);
+        for (idx, chunk) in big_logical
+            .chunks(WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY)
+            .enumerate()
+        {
+            let mut frame = vec![0_u8; WAL_V8_FRAME_LEN];
+            encode_data_fragment_frame_into::<true>(
+                phys,
+                p0,
+                offset,
+                WalV8DataFragmentHeader {
+                    segment_ticket: ticket,
+                    fragment_index: u32::try_from(idx)?,
+                    fragment_count: u32::try_from(frag_count)?,
+                    batch_bytes: u64::try_from(big_logical.len())?,
+                },
+                chunk,
+                &mut frame,
+            )?;
+            wal_bytes.extend_from_slice(&frame);
+            offset += frame_len;
+        }
+        prefix_digest = digest::advance_prefix(
+            &prefix_digest,
+            ticket,
+            u64::try_from(big_logical.len())?,
+            &big_digest,
+        );
+        ticket += 1;
+        commit_ts += 1;
+
+        for _ in 0..6 {
+            let first_ticket = ticket;
+            let (r0, _, d0) = encode_v8_test_record(ticket, commit_ts)?;
+            prefix_digest =
+                digest::advance_prefix(&prefix_digest, ticket, u64::try_from(r0.len())?, &d0);
+            ticket += 1;
+            commit_ts += 1;
+            let (r1, _, d1) = encode_v8_test_record(ticket, commit_ts)?;
+            prefix_digest =
+                digest::advance_prefix(&prefix_digest, ticket, u64::try_from(r1.len())?, &d1);
+            ticket += 1;
+            commit_ts += 1;
+            let frame = encode_packed_data_frame(phys, p0, offset, first_ticket, &[&r0, &r1])?;
+            wal_bytes.extend_from_slice(&frame);
+            offset += frame_len;
+        }
+
+        let f1 = WalV8Frontier {
+            generation: 1,
+            ticket_end: ticket,
+            durable_end: offset,
+            last_commit_ts: commit_ts - 1,
+            prefix_digest,
+            previous_frontier_offset: header_len,
+            previous_frontier_digest: f0_digest,
+        };
+        let f1_bytes = encode_frontier_successor(f1, f0, header_len, &f0_digest, offset, phys, p0)?;
+        wal_bytes.extend_from_slice(&f1_bytes);
+        offset += frame_len;
+
+        let sealed_end = offset;
+        let active = ActiveBoundary {
+            timeline_id: header.timeline_id.0,
+            archive_epoch_id: header.archive_epoch_id.0,
+            segment_id: header.segment_id.0,
+            incarnation: header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            ticket_end: ticket,
+            durable_end: sealed_end - frame_len,
+            last_commit_ts: commit_ts - 1,
+            prefix_digest,
+            wal_header_flags: header.flags,
+        };
+        let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
+            &mut std::io::Cursor::new(&wal_bytes),
+            sealed_end,
+            active,
+            header.predecessor,
+        )?;
+
+        let dir = tempfile::tempdir()?;
+        let wal_path = dir.path().join("pitr-00000000000000000022.wal");
+        std::fs::write(&wal_path, &wal_bytes)?;
+        let meta = std::fs::metadata(&wal_path)?;
+        let ledger = WalV7ResourceLedger::new_with_maintenance_buffer_reserve(
+            WalV7ResourceLimits {
+                max_logical_wal_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 16 * 1024 * 1024,
+                max_recovery_workspace_bytes: 4 * 1024 * 1024,
+                max_buffer_memory_bytes: 16 * 1024 * 1024,
+                max_seal_index_bytes: 4 * 1024 * 1024,
+            },
+            0,
+        )?;
+        let retained = WalV7RetainedResources::new(ledger);
+        let owner = Arc::new(WalV8ReservationOwner::new_sealing_with_retained_resources(
+            retained,
+            meta.dev(),
+            meta.ino(),
+            sealed_end,
+            sealed_end,
+            4 * 1024 * 1024,
+            4096,
+        )?);
+        let initial_cursor = header_len + frame_len;
+        let total_scanned = sealed_end.saturating_sub(initial_cursor);
+
+        // Use a 6-frame (24 KiB) reader buffer so the 4 PackedData frames + 6-frame Data batch
+        // cannot fit together, exercising the single-batch fallback + immediate resume path.
+        let mut worker = V8IncrementalSealWorker::spawn_for_test(
+            wal_path.clone(),
+            header.predecessor,
+            crate::pitr::LIVE_WAL_V5_LIMITS,
+            Arc::new(AtomicU64::new(sealed_end)),
+            owner,
+            V8IncrementalSealWorker::CHUNK_BYTES,
+            Some(6 * WAL_V8_FRAME_LEN),
+            None,
+        )?;
+        assert!(
+            worker.wait_for_background_scanned(total_scanned, std::time::Duration::from_secs(5))
+        );
+        let outcome = worker.stop_and_take();
+        assert!(!outcome.worker_failed);
+        assert_eq!(outcome.background_scanned_bytes, total_scanned);
+        let mut completed = outcome.completed.expect("completed state");
+        completed.reservations.clear();
+        let mut f = File::open(&wal_path)?;
+        let (seal, bytes) =
+            completed
+                .state
+                .finish(&mut f, sealed_end, active, header.predecessor)?;
+        assert_eq!(seal, expected_seal);
+        assert_eq!(bytes, expected_bytes);
         Ok(())
     }
 }
