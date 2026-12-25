@@ -24919,8 +24919,10 @@ impl LsmStorageInner {
             physical_len >= sealed_end,
             "Active v8 WAL is shorter than its persisted terminal FRONTIER"
         );
-        let mut wal_reader =
-            std::io::BufReader::with_capacity(crate::pitr::seal::V8_SEAL_READ_BUF_BYTES, wal);
+        let mut wal_reader = std::io::BufReader::with_capacity(
+            crate::pitr::seal::V8Seal::seal_read_buf_bytes(sealed_end),
+            wal,
+        );
         let (seal, bytes, incremental_seal_metrics) = match incremental_outcome {
             None => {
                 #[cfg(test)]
@@ -54457,6 +54459,81 @@ mod tests {
             Some(seg0),
             "background maintenance must rotate normally once single-flight clears"
         );
+
+        engine.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rfs10_incremental_seal_multi_batch_preallocated_rotation_has_zero_fallback()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            num_memtable_limit: 8,
+            target_sst_size: 256 * 1024,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts,
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping RFS10 multi-batch preallocated seal test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 512 * 1024,
+                max_unarchived_bytes: 4 * 1024 * 1024,
+                max_source_spool_bytes: 8 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        suspend_pitr_maintenance_for_test(&engine);
+
+        // Batch 1: write and sync, then give v8-inc-seal time to scan past batch 1
+        // on the preallocated segment (where an unbounded BufReader would cache zeros).
+        engine.put(b"batch1-key", &vec![b'a'; 4096])?;
+        engine.sync()?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Batch 2: write into the previously preallocated suffix, sync, and rotate.
+        engine.put(b"batch2-key", &vec![b'b'; 4096])?;
+        engine.sync()?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let _point = engine.create_recovery_point()?;
+        if crate::pitr::seal::v8_incremental_seal_enabled_from_env() {
+            assert!(
+                engine
+                    .inner
+                    .v8_seal_incremental_hit_count
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    >= 1,
+                "rotation must hit incremental seal after multi-batch writes on preallocated segment"
+            );
+            assert_eq!(
+                engine
+                    .inner
+                    .v8_seal_incremental_fallback_count
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "incremental seal must not fall back after scanning multi-batch preallocated segment"
+            );
+        }
 
         engine.close()?;
         Ok(())
