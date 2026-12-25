@@ -157,4 +157,31 @@ impl BlockBuilder {
             offsets: self.offsets,
         }
     }
+
+    /// Encode the current block directly into `out` (clearing `out` first),
+    /// producing the exact same byte layout as `Block::encode` without
+    /// allocating a `Block` or `BytesMut`.
+    pub(crate) fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let offsets_len = u16::try_from(self.offsets.len())
+            .map_err(|_| anyhow::anyhow!("too many offsets: {}", self.offsets.len()))?;
+        out.clear();
+        out.reserve(self.data.len() + (self.offsets.len() + 1) * SIZE_OF_U16);
+        out.extend_from_slice(&self.data);
+        for &o in &self.offsets {
+            out.extend_from_slice(&o.to_be_bytes());
+        }
+        out.extend_from_slice(&offsets_len.to_be_bytes());
+
+        Ok(())
+    }
+
+    /// Reset the builder in-place, retaining its `data` and `offsets` heap
+    /// allocations for the next block.
+    pub(crate) fn reset(&mut self) {
+        self.offsets.clear();
+        self.data.clear();
+        self.first_key_offset = 0;
+        self.first_key_len = 0;
+        self.has_first_key = false;
+    }
 }

@@ -521,7 +521,13 @@ impl LsmStorageInner {
 
     fn new_compaction_builder(&self, should_backfill: bool) -> SsTableBuilder {
         let mut builder = SsTableBuilder::new(self.options.block_size);
-        builder.set_collect_blocks(should_backfill);
+        if should_backfill {
+            builder.set_collect_blocks_limit(
+                usize::try_from(self.options.block_cache_capacity)
+                    .unwrap_or(usize::MAX)
+                    .max(1),
+            );
+        }
 
         builder.set_prefix_bloom_options(Some(self.options.prefix_bloom.clone()));
 

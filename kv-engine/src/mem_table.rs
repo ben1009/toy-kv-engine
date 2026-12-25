@@ -7858,8 +7858,7 @@ impl MemTable {
     /// value separation.
     pub fn flush(&self, builder: &mut SsTableBuilder) -> Result<()> {
         for e in self.map.iter() {
-            let key_bytes = Key::from_bytes(e.key().clone());
-            let key = key_bytes.as_key_slice();
+            let key = KeySlice::from_slice(e.key().as_ref());
             let val = e.value();
             if !val.is_empty()
                 && (val[0] == crate::vlog::KvKind::ValuePointer as u8
@@ -7882,6 +7881,13 @@ impl MemTable {
                     // TtlInline: [0x03][expire_at:8][user_value]
                     builder.add_with_ttl(key, val)?;
                 }
+            } else if !val.is_empty()
+                && val[0] == crate::vlog::KvKind::Inline as u8
+                && !builder.needs_vlog_separation(val.len() - 1)
+            {
+                // Inline entry without vLog separation — pass through directly
+                // to avoid stripping the prefix and re-allocating a buffer.
+                builder.add_raw(key, val)?;
             } else {
                 // Inline entry — strip KvKind prefix, let add() handle value separation
                 let raw = if !val.is_empty() {

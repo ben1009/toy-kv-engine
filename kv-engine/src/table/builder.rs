@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs::File,
-    io::{BufWriter, Write},
+    io::Write,
     mem,
     path::{Path, PathBuf},
     sync::Arc,
@@ -51,9 +51,12 @@ fn hint_async_writeback(fd: std::os::unix::io::RawFd, offset: u64, nbytes: u64) 
 
 struct StreamingSstWriter {
     path: PathBuf,
-    writer: Option<BufWriter<File>>,
+    file: Option<File>,
+    buf: Vec<u8>,
     hasher: Option<sha2::Sha256>,
     bytes_written: usize,
+    #[cfg(target_os = "linux")]
+    flushed_bytes: u64,
     #[cfg(feature = "bench")]
     hash_ns: u64,
     #[cfg(target_os = "linux")]
@@ -72,12 +75,12 @@ impl StreamingSstWriter {
 
         Ok(Self {
             path,
-            writer: Some(BufWriter::with_capacity(
-                STREAMING_SST_WRITE_BUF_BYTES,
-                file,
-            )),
+            file: Some(file),
+            buf: Vec::with_capacity(STREAMING_SST_WRITE_BUF_BYTES),
             hasher: compute_checksum.then(sha2::Sha256::new),
             bytes_written: 0,
+            #[cfg(target_os = "linux")]
+            flushed_bytes: 0,
             #[cfg(feature = "bench")]
             hash_ns: 0,
             #[cfg(target_os = "linux")]
@@ -86,7 +89,8 @@ impl StreamingSstWriter {
         })
     }
 
-    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+    #[inline]
+    fn hash_chunk(&mut self, bytes: &[u8]) {
         if let Some(ref mut hasher) = self.hasher {
             #[cfg(feature = "bench")]
             let hash_started = std::time::Instant::now();
@@ -97,29 +101,71 @@ impl StreamingSstWriter {
                 self.hash_ns = self.hash_ns.saturating_add(elapsed);
             }
         }
-        let writer = self
-            .writer
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    fn maybe_hint_writeback(&mut self) {
+        let pending = self.flushed_bytes.saturating_sub(self.synced_range_offset);
+        if pending >= SST_SYNC_FILE_RANGE_CHUNK_BYTES
+            && let Some(ref file) = self.file
+        {
+            use std::os::unix::io::AsRawFd;
+            hint_async_writeback(file.as_raw_fd(), self.synced_range_offset, pending);
+            self.synced_range_offset = self.flushed_bytes;
+        }
+    }
+
+    fn flush_buf(&mut self) -> Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let buf = mem::take(&mut self.buf);
+        self.hash_chunk(&buf);
+        let write_result = self
+            .file
             .as_mut()
-            .expect("streaming SST writer active before finish");
-        writer.write_all(bytes)?;
+            .expect("streaming SST file active before finish")
+            .write_all(&buf);
+        let written_len = buf.len();
+        self.buf = buf;
+        self.buf.clear();
+        write_result?;
+        #[cfg(target_os = "linux")]
+        {
+            self.flushed_bytes = self.flushed_bytes.saturating_add(written_len as u64);
+            self.maybe_hint_writeback();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = written_len;
+
+        Ok(())
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
         self.bytes_written = self
             .bytes_written
             .checked_add(bytes.len())
             .context("streaming SST size overflow")?;
-        #[cfg(target_os = "linux")]
-        {
-            let written = self.bytes_written as u64;
-            let pending = written.saturating_sub(self.synced_range_offset);
-            if pending >= SST_SYNC_FILE_RANGE_CHUNK_BYTES {
-                writer.flush()?;
-                use std::os::unix::io::AsRawFd;
-                hint_async_writeback(
-                    writer.get_ref().as_raw_fd(),
-                    self.synced_range_offset,
-                    pending,
-                );
-                self.synced_range_offset = written;
+        if self.buf.len().saturating_add(bytes.len()) > STREAMING_SST_WRITE_BUF_BYTES {
+            self.flush_buf()?;
+        }
+        if bytes.len() >= STREAMING_SST_WRITE_BUF_BYTES {
+            self.hash_chunk(bytes);
+            self.file
+                .as_mut()
+                .expect("streaming SST file active before finish")
+                .write_all(bytes)?;
+            #[cfg(target_os = "linux")]
+            {
+                self.flushed_bytes = self.flushed_bytes.saturating_add(bytes.len() as u64);
+                self.maybe_hint_writeback();
             }
+        } else {
+            self.buf.extend_from_slice(bytes);
         }
 
         Ok(())
@@ -131,14 +177,11 @@ impl StreamingSstWriter {
             &crate::rotation_flush_stall::RotationFlushStallProfile,
         >,
     ) -> Result<(FileObject, Option<[u8; 32]>)> {
-        let mut writer = self
-            .writer
+        self.flush_buf()?;
+        let file = self
+            .file
             .take()
-            .expect("streaming SST writer active before finish");
-        writer.flush()?;
-        let file = writer
-            .into_inner()
-            .map_err(|err| anyhow::anyhow!("failed to flush streaming SST buffer: {err}"))?;
+            .expect("streaming SST file active before finish");
         {
             #[cfg(feature = "bench")]
             let _sync_guard = stall_profile.map(|profile| {
@@ -183,7 +226,7 @@ impl StreamingSstWriter {
 impl Drop for StreamingSstWriter {
     fn drop(&mut self) {
         if !self.committed {
-            drop(self.writer.take());
+            drop(self.file.take());
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -227,10 +270,15 @@ pub struct SsTableBuilder {
     /// to guard against calling `key_at()` on an empty builder.
     has_data: bool,
     /// Collected blocks for cache backfill. Only populated when
-    /// `collect_blocks` is true (e.g., during flush and compaction).
+    /// `collect_blocks_limit` is `Some`.
     collected_blocks: Vec<Arc<Block>>,
-    /// Whether to collect blocks during build for cache backfill.
-    collect_blocks: bool,
+    /// Optional cap on how many blocks to collect for cache backfill.
+    /// `None` disables collection; `Some(usize::MAX)` collects all blocks.
+    collect_blocks_limit: Option<usize>,
+    /// Reusable scratch buffer for encoding blocks when not collected for backfill.
+    block_encode_buf: Vec<u8>,
+    /// Reusable scratch buffer for prefixing inline values larger than 256 bytes.
+    inline_val_buf: Vec<u8>,
     /// Maximum timestamp seen across all keys added to this SST.
     max_ts: u64,
     /// Reusable buffer for decoding user keys (bloom hash computation).
@@ -340,7 +388,9 @@ impl SsTableBuilder {
             referenced_vlog_ids,
             has_data: false,
             collected_blocks: Vec::new(),
-            collect_blocks: false,
+            collect_blocks_limit: None,
+            block_encode_buf: Vec::new(),
+            inline_val_buf: Vec::new(),
             max_ts: 0,
             user_key_buf: Vec::new(),
             prefix_bloom_options: None,
@@ -357,7 +407,25 @@ impl SsTableBuilder {
     /// Enable or disable block collection for cache backfill.
     /// When enabled, `build_with_backfill()` will return the collected blocks.
     pub fn set_collect_blocks(&mut self, collect: bool) {
-        self.collect_blocks = collect;
+        self.collect_blocks_limit = collect.then_some(usize::MAX);
+    }
+
+    /// Enable block collection for cache backfill, capped at `max_blocks` so
+    /// large flushes/compactions do not retain or insert blocks that exceed
+    /// the target cache capacity.
+    pub fn set_collect_blocks_limit(&mut self, max_blocks: usize) {
+        self.collect_blocks_limit = (max_blocks > 0).then_some(max_blocks);
+    }
+
+    #[inline]
+    fn should_collect_next_block(&self) -> bool {
+        self.collect_blocks_limit
+            .is_some_and(|limit| self.collected_blocks.len() < limit)
+    }
+
+    #[inline]
+    pub(crate) fn needs_vlog_separation(&self, value_len: usize) -> bool {
+        self.vlog_options.enabled && value_len >= self.vlog_options.min_value_size && value_len > 0
     }
 
     /// Set prefix bloom filter options. When enabled, prefix hashes are
@@ -427,10 +495,14 @@ impl SsTableBuilder {
                 buf[1..total_len].copy_from_slice(value);
                 self.add_inner(key, &buf[..total_len])?;
             } else {
-                let mut buf = Vec::with_capacity(total_len);
+                let mut buf = mem::take(&mut self.inline_val_buf);
+                buf.clear();
+                buf.reserve(total_len);
                 buf.push(KvKind::Inline as u8);
                 buf.extend_from_slice(value);
-                self.add_inner(key, &buf)?;
+                let res = self.add_inner(key, &buf);
+                self.inline_val_buf = buf;
+                res?;
             }
         }
 
@@ -533,27 +605,7 @@ impl SsTableBuilder {
             // Set on success (both first-add and post-seal re-add paths).
             self.has_data = true;
         } else {
-            let old_builder = mem::replace(&mut self.builder, BlockBuilder::new(self.block_size));
-            let first_key = KeyBytes::from_bytes(old_builder.key_at(0));
-            let last_idx = old_builder.num_entries().saturating_sub(1);
-            let last_key = KeyBytes::from_bytes(old_builder.key_at(last_idx));
-            let block = old_builder.build();
-            let data = if self.collect_blocks {
-                let data = block.encode_ref()?;
-                self.collected_blocks.push(Arc::new(block));
-                data
-            } else {
-                block.encode()?
-            };
-
-            let meta = BlockMeta {
-                offset: self.sink.len(),
-                first_key,
-                last_key,
-            };
-            self.meta.push(meta);
-
-            self.sink.write_all(&data)?;
+            self.flush_current_block()?;
             if !self.builder.add(key, value)? {
                 bail!(
                     "key-value entry exceeds maximum block size and cannot be stored: \
@@ -795,6 +847,32 @@ impl SsTableBuilder {
         ))
     }
 
+    fn flush_current_block(&mut self) -> Result<()> {
+        let first_key = KeyBytes::from_bytes(self.builder.key_at(0));
+        let last_idx = self.builder.num_entries().saturating_sub(1);
+        let last_key = KeyBytes::from_bytes(self.builder.key_at(last_idx));
+        let meta = BlockMeta {
+            offset: self.sink.len(),
+            first_key,
+            last_key,
+        };
+        self.meta.push(meta);
+
+        if self.should_collect_next_block() {
+            let old_builder = mem::replace(&mut self.builder, BlockBuilder::new(self.block_size));
+            let block = old_builder.build();
+            let data = block.encode_ref()?;
+            self.collected_blocks.push(Arc::new(block));
+            self.sink.write_all(&data)?;
+        } else {
+            self.builder.encode_into(&mut self.block_encode_buf)?;
+            self.sink.write_all(&self.block_encode_buf)?;
+            self.builder.reset();
+        }
+
+        Ok(())
+    }
+
     fn build_with_backfill_inner(
         mut self,
         id: usize,
@@ -815,29 +893,15 @@ impl SsTableBuilder {
             vlog.close()?;
         }
 
-        // Build prefix bloom filters before consuming self.builder.
-        let prefix_bloom_set = self.build_prefix_blooms();
-
         if self.has_data {
-            let last_idx = self.builder.num_entries().saturating_sub(1);
-            let meta = BlockMeta {
-                offset: self.sink.len(),
-                first_key: KeyBytes::from_bytes(self.builder.key_at(0)),
-                last_key: KeyBytes::from_bytes(self.builder.key_at(last_idx)),
-            };
-            self.meta.push(meta);
-
-            let final_block = self.builder.build();
-            let data = if self.collect_blocks {
-                let data = final_block.encode_ref()?;
-                self.collected_blocks.push(Arc::new(final_block));
-                data
-            } else {
-                final_block.encode()?
-            };
-            self.sink.write_all(&data)?;
+            self.flush_current_block()?;
         }
 
+        #[cfg(feature = "bench")]
+        let _trailer_guard = stall_profile.map(|profile| {
+            profile.start_phase(crate::rotation_flush_stall::StallPhaseId::FlushBuildTrailer)
+        });
+        let prefix_bloom_set = self.build_prefix_blooms();
         let base_offset = self.sink.len();
         let meta_offset = u32::try_from(base_offset).context("meta offset exceeds u32::MAX")?;
         let mut trailer = Vec::new();
@@ -921,6 +985,8 @@ impl SsTableBuilder {
         }
 
         self.sink.write_all(&trailer)?;
+        #[cfg(feature = "bench")]
+        drop(_trailer_guard);
         let (file, checksum) = match self.sink {
             SstDataSink::InMemory(buf) => {
                 let checksum = if compute_checksum {
@@ -953,13 +1019,16 @@ impl SsTableBuilder {
             }
         };
 
-        if self.collect_blocks && self.has_data {
+        if let Some(limit) = self.collect_blocks_limit
+            && self.has_data
+        {
             debug_assert_eq!(
                 self.collected_blocks.len(),
-                self.meta.len(),
-                "backfill block count mismatch: collected {} but SST has {} meta entries",
+                self.meta.len().min(limit),
+                "backfill block count mismatch: collected {} but SST has {} meta entries (limit {})",
                 self.collected_blocks.len(),
-                self.meta.len()
+                self.meta.len(),
+                limit
             );
         }
 
@@ -1151,6 +1220,53 @@ mod tests {
             !empty_path.exists(),
             "failing to build an empty streaming SST must remove the partial file"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_builder_reused_block_encoding_and_backfill_limit_match_in_memory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mem_path = dir.path().join("mem_cap.sst");
+        let stream_path = dir.path().join("stream_cap.sst");
+
+        let mut mem_builder = SsTableBuilder::new(4096);
+        mem_builder.set_collect_blocks(true);
+        let mut stream_builder = SsTableBuilder::new_streaming(4096, &stream_path, true)?;
+        stream_builder.set_collect_blocks_limit(4);
+
+        // 320 entries × 1 KiB values guarantees > 256 KiB coalesced SHA-256
+        // writes, > 20 blocks, and `inline_val_buf` reuse (`total_len > 256`).
+        let payload = vec![b'x'; 1024];
+        for i in 0..320_u32 {
+            let key = format!("k-{i:06}");
+            let key_slice = KeySlice::for_testing_from_slice_no_ts(key.as_bytes());
+            mem_builder.add(key_slice, &payload)?;
+            stream_builder.add(key_slice, &payload)?;
+        }
+
+        let (mem_sst, mem_blocks, mem_checksum) =
+            mem_builder.build_with_backfill_and_checksum(7, None, &mem_path)?;
+        let (stream_sst, stream_blocks, stream_checksum) =
+            stream_builder.build_with_backfill_and_checksum(7, None, &stream_path)?;
+
+        assert!(mem_blocks.len() > 20);
+        assert_eq!(stream_blocks.len(), 4);
+        for (a, b) in mem_blocks.iter().take(4).zip(stream_blocks.iter()) {
+            assert_eq!(a.encode_ref()?, b.encode_ref()?);
+        }
+
+        let mem_bytes = std::fs::read(&mem_path)?;
+        let stream_bytes = std::fs::read(&stream_path)?;
+        assert_eq!(mem_bytes, stream_bytes);
+        assert_eq!(mem_sst.file.size(), stream_sst.file.size());
+        assert_eq!(mem_checksum, stream_checksum);
+
+        let on_disk = crate::checkpoint::hash_immutable_file(
+            crate::manifest::ImmutableFileKind::Sst,
+            7,
+            &stream_path,
+        )?;
+        assert_eq!(stream_checksum, on_disk.file_checksum);
         Ok(())
     }
 }
