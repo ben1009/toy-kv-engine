@@ -20,8 +20,8 @@ Same-host **74-run** counterbalanced interleaved durable-write comparison on a s
   - Fresh database directory per run on `/mnt/test-ssd` (`/dev/nvme1n1`, `ext4`, `rw,noatime`), device idle verified before every run, DB directory deleted after telemetry collection, and `diskstats` + `os.wait4()` peak RSS captured around each child process.
 - **Disclosed differences**:
   1. **OS threads vs. Tokio async runtime**: RocksDB exposes a synchronous C++ `DB::Put` API, so Arms `d`/`d2` drive `N` OS threads (`std::thread`) directly up to `N = 512`. Arms `a`/`b`/`c` use `N` Tokio tasks multiplexed across `tokio_threads = 8` (`--tokio-threads 8`).
-  2. **PITR V8 `batch64_t16` segment sizing (`937.5 MiB` auto-sized vs `512 MiB`)**: In the initial run attempt, passing `--pitr-max-segment-bytes 536870912` (512 MiB) on `formal_batch64_t16_c_r1` failed with `Error: v8 WAL segment rotation required before retrying batch`, because `wal_batch_concurrent` in `write-perf.rs` (`with_pitr_admission_retry`) only retries `is_pitr_admission_barrier_error` and does not retry `is_wal_rotation_required_error`, unlike `wal_async_point`. Following `write-perf`'s default batch setup, `--pitr-max-segment-bytes` was omitted for `batch64_t16` on Arm C so `pitr_workload_limits()` auto-sized a single segment (`~937.5 MiB <= 1 GiB`) while retaining `--target-sst-size 536870912`. Runs `1..54` (all point cells) were resumed intact from verified on-disk `result.json`/`run-metadata.json` artifacts on the same VM, and the entire `batch64_t16` (15 runs) + `sustained30_c512` (5 runs) blocks were executed cleanly in one uninterrupted pass.
-  3. **Measurement windows**: `ops`, `ops_per_sec`, `latency`, and `process_cpu_{user,system}_ms` (`cpu_us_per_op`) are captured strictly inside the steady window (after 2s warmup and before post-deadline drain/close). `Peak RSS` (`os.wait4`), `Device BW` (`sectors_written * 512 / wall_s`), and `Device Avg QD` (`weighted_io_ms / (wall_s * 1000)`) cover full process lifetime including warmup and drain.
+  2. **PITR V8 `batch64_t16` segment sizing (`937.5 MiB` auto-sized vs `512 MiB`) and flush/close write volume**: In the initial run attempt, passing `--pitr-max-segment-bytes 536870912` (512 MiB) on `formal_batch64_t16_c_r1` failed with `Error: v8 WAL segment rotation required before retrying batch`, because `wal_batch_concurrent` in `write-perf.rs` (`with_pitr_admission_retry`) only retries `is_pitr_admission_barrier_error` and does not retry `is_wal_rotation_required_error`, unlike `wal_async_point`. Following `write-perf`'s default batch setup, `--pitr-max-segment-bytes` was omitted for `batch64_t16` on Arm C so `pitr_workload_limits()` auto-sized a single segment (`~937.5 MiB <= 1 GiB`) while retaining `--target-sst-size 536870912`. In addition, when `--pitr` is enabled, `write-perf` skips `drain_flush()` before `close()`; combined with the single auto-sized WAL segment avoiding mid-run flush/rotation, Arm C (`v8_pitr`) wrote `841.5 MiB` median to NVMe across the full `batch64_t16` process lifetime (vs `1,639.5 MiB` for `V4` and `1,628.2 MiB` for `pre_pitr`), affecting full-process `Device BW` and `Device Avg QD` (`1.052`) but not in-window logical TPS (`1.24M`). Runs `1..54` (all point cells) were resumed intact from verified on-disk `result.json`/`run-metadata.json` artifacts on the same VM, and the entire `batch64_t16` (15 runs) + `sustained30_c512` (5 runs) blocks were executed cleanly in one uninterrupted pass.
+  3. **Measurement windows and CSV thread-name matching**: `ops`, `ops_per_sec`, `latency`, and `process_cpu_{user,system}_ms` (`cpu_us_per_op`) are captured strictly inside the steady window (after 2s warmup and before post-deadline drain/close). `Peak RSS` (`os.wait4`), `Device BW` (`sectors_written * 512 / wall_s`), and `Device Avg QD` (`weighted_io_ms / (wall_s * 1000)`) cover full process lifetime including warmup and drain. Note also that the `*_cpu_pct` per-thread polling columns in `runs.csv` matched `tokio-runtime` instead of Linux's 15-character truncated thread name `tokio-rt-worker`, leaving `tokio_worker_cpu_*` empty and `all_threads_cpu_sum_pct` partial; those CSV columns should be ignored, as every CPU figure reported in this document comes from `getrusage`-based `cpu_us_per_op` and is unaffected.
 
 ---
 
@@ -42,7 +42,7 @@ Across formal 10s point (`C1`, `C16`, `C128`, `C512`), 768k `batch64_t16`, and 3
 
 ### Headline Findings
 
-1. **Ordinary `V4 Parallel` outperforms standard non-pipelined `RocksDB` across all 6 cells (`+4.6%` to `+125.9%`, 100% paired win rate)** while keeping `P99.9` **−83.7% to −88.1% lower** at `C128`–`C512` (`3.0–11.0 ms` vs `25.9–67.3 ms`) and `Max` **−79.7% to −88.5% lower** (`10.2–14.3 ms` vs `52.6–107.1 ms`).
+1. **Ordinary `V4 Parallel` outperforms standard non-pipelined `RocksDB` across all 6 cells (`+4.6%` to `+225.9%`, 100% paired win rate)** while keeping `P99.9` **−83.7% to −88.1% lower** at `C128`–`C512` (`3.0–11.0 ms` vs `25.9–67.3 ms`) and `Max` **−79.7% to −88.5% lower** (`10.2–14.3 ms` vs `52.6–107.1 ms`).
 2. **`V8 PITR` reaches 83%–104% of standard `RocksDB` on Point puts and crushes both RocksDB modes on Batch64 (`3.26×` standard RocksDB, `2.48×` pipelined RocksDB)** despite carrying full WAL cryptographic checksums (BLAKE3 entry digests + chained links), incremental sealed segment digests (SHA-256), live PITR archiving, and SST SHA-256 verification.
    - On `C16`, `V8 PITR` beats standard `RocksDB` (`+4.4%`, `3/3` wins).
    - On `C1`, `C128`, `C512`, and `30s C512`, `V8 PITR` lands at `0.83×–0.88×` of standard `RocksDB` and `0.61×–0.71×` of `RocksDB pipelined`.
@@ -78,7 +78,7 @@ Across formal 10s point (`C1`, `C16`, `C128`, `C512`), 768k `batch64_t16`, and 3
 | --- | ---: | ---: | ---: | ---: |
 | TPS median (mean) | 53,143.5 (53,138.5) | **136,800.8** (136,782.8) | 69,235.2 (69,189.3) | 66,287.4 (66,768.2) |
 | Avg latency (ms) | 0.300 | **0.115** | 0.242 | 0.245 |
-| P50 latency (ms) | 0.295 | **0.095** | **0.183** | 0.199 |
+| P50 latency (ms) | 0.295 | **0.095** | 0.183 | 0.199 |
 | P95 latency (ms) | 0.390 | **0.238** | 0.430 | 0.343 |
 | P99 latency (ms) | 0.438 | **0.290** | 0.726 | 0.361 |
 | P99.9 latency (ms) | 0.486 | **0.343** | 1.704 | 0.551 |
@@ -104,14 +104,14 @@ Across formal 10s point (`C1`, `C16`, `C128`, `C512`), 768k `batch64_t16`, and 3
 | Device BW (MiB/s) | 420.8 | 1,377.2 | 842.0 | **406.5** | 502.6 |
 | Device Avg QD | 5.658 | **3.351** | 5.169 | 30.794 | 38.467 |
 
-\* `formal_point_c128_a_r2` dropped to `39,050.6 TPS` (`cpu_us_per_op = 338.87 µs`, `p99 = 10.72 ms`, `max = 24.29 ms`, `rss = 1,777.5 MiB`, `wall_s = 15.01 s` vs `21.9 s` in `r1`/`r3` where TPS was `147,790` / `145,586`). Excluding `r2` leaves `r1`/`r3` at `~146.7k TPS`, matching `C512` (`141.8k TPS`) and `30s C512` (`141.8k TPS`).
+\* `formal_point_c128_a_r2` dropped to `39,050.6 TPS` (`cpu_us_per_op = 338.83 µs`, `p99 = 10.72 ms`, `max = 24.29 ms`, `rss = 1,777.5 MiB`, `wall_s = 15.01 s` vs `21.9 s` in `r1`/`r3` where TPS was `147,790` / `145,586`). Excluding `r2` leaves `r1`/`r3` at `~146.7k TPS`, matching `C512` (`141.8k TPS`) and `30s C512` (`141.8k TPS`).
 
 ### 4. Point Put (`1 KiB`) — `C512` (`n=3`, 10s steady)
 
 | Metric | `pre_pitr` (A) | `V4 Parallel` (B) | `V8 PITR` (C) | `RocksDB` (D) | `RocksDB Pipe` (D2) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | TPS median (mean) | 141,773.8 (142,888.3) | 232,958.6 (232,291.5) | 189,283.5 (188,599.7) | 214,541.7 (214,548.0) | **295,995.4** (295,971.3) |
-| Avg latency (ms) | 3.604 | 2.195 | 2.712 | 2.388 | **1.727** |
+| Avg latency (ms) | 3.604 | 2.195 | 2.712 | 2.388 | **1.734** |
 | P50 latency (ms) | 3.245 | 2.156 | 2.060 | 2.091 | **1.508** |
 | P95 latency (ms) | 6.547 | 2.995 | 4.369 | 2.636 | **1.884** |
 | P99 latency (ms) | 8.853 | 4.168 | 7.940 | 6.553 | **2.491** |
@@ -127,7 +127,7 @@ Across formal 10s point (`C1`, `C16`, `C128`, `C512`), 768k `batch64_t16`, and 3
 | Metric | `pre_pitr` (A) | `V4 Parallel` (B) | `V8 PITR` (C) | `RocksDB` (D) | `RocksDB Pipe` (D2) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Logical TPS median (mean) | **1,565,448.4** (1,562,431.7) | 1,217,678.2 (1,221,771.6) | 1,236,373.1 (1,230,334.3) | 379,482.7 (378,061.3) | 498,536.5 (493,260.4) |
-| Avg batch latency (ms) | **0.651** | 0.836 | 0.822 | 2.677 | 2.043 |
+| Avg batch latency (ms) | **0.641** | 0.835 | 0.819 | 2.529 | 1.823 |
 | P50 batch latency (ms) | **0.630** | 0.823 | 0.798 | 2.392 | 1.754 |
 | P95 batch latency (ms) | **0.894** | 1.242 | 1.096 | 2.602 | 1.930 |
 | P99 batch latency (ms) | **1.058** | 1.441 | 1.257 | 11.977 | 2.474 |
@@ -143,7 +143,7 @@ Across formal 10s point (`C1`, `C16`, `C128`, `C512`), 768k `batch64_t16`, and 3
 | Metric | `pre_pitr` (A) | `V4 Parallel` (B) | `V8 PITR` (C) | `RocksDB` (D) | `RocksDB Pipe` (D2) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | TPS | 141,837.9 | 230,426.3 | 180,417.8 | 217,451.1 | **297,067.7** |
-| Avg latency (ms) | 3.606 | 2.221 | 2.832 | 2.350 | **1.727** |
+| Avg latency (ms) | 3.613 | 2.221 | 2.832 | 2.350 | **1.727** |
 | P50 latency (ms) | 3.285 | 2.156 | 2.082 | 2.072 | **1.505** |
 | P95 latency (ms) | 6.908 | 3.148 | 5.103 | 2.601 | **1.876** |
 | P99 latency (ms) | 9.268 | 5.160 | 9.051 | 6.791 | **2.313** |
