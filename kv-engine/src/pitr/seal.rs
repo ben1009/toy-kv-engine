@@ -2823,6 +2823,55 @@ impl V8IncrementalSealWorker {
         durable_seal_end: std::sync::Arc<std::sync::atomic::AtomicU64>,
         reservation_owner: std::sync::Arc<crate::wal::v8::resource::WalV8ReservationOwner>,
     ) -> Result<Self> {
+        Self::spawn_inner(
+            wal_path,
+            expected_predecessor,
+            limits,
+            durable_seal_end,
+            reservation_owner,
+            Self::CHUNK_BYTES,
+            #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_for_test(
+        wal_path: std::path::PathBuf,
+        expected_predecessor: ChainAnchor,
+        limits: crate::pitr::WalV5Limits,
+        durable_seal_end: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        reservation_owner: std::sync::Arc<crate::wal::v8::resource::WalV8ReservationOwner>,
+        chunk_bytes: u64,
+        reader_buf_bytes_override: Option<usize>,
+        after_advance_hook: Option<Box<dyn FnMut(u64) + Send>>,
+    ) -> Result<Self> {
+        Self::spawn_inner(
+            wal_path,
+            expected_predecessor,
+            limits,
+            durable_seal_end,
+            reservation_owner,
+            chunk_bytes,
+            reader_buf_bytes_override,
+            after_advance_hook,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_inner(
+        wal_path: std::path::PathBuf,
+        expected_predecessor: ChainAnchor,
+        limits: crate::pitr::WalV5Limits,
+        durable_seal_end: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        reservation_owner: std::sync::Arc<crate::wal::v8::resource::WalV8ReservationOwner>,
+        chunk_bytes: u64,
+        #[cfg(test)] reader_buf_bytes_override: Option<usize>,
+        #[cfg(test)] mut after_advance_hook: Option<Box<dyn FnMut(u64) + Send>>,
+    ) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
 
         let mut wal_file = File::open(&wal_path).with_context(|| {
@@ -2920,7 +2969,14 @@ impl V8IncrementalSealWorker {
                     }
 
                     if wal_reader.is_none() {
-                        let buf_bytes = V8_SEAL_READ_BUF_BYTES as u64;
+                        #[cfg(test)]
+                        let buf_len = reader_buf_bytes_override.unwrap_or_else(|| {
+                            V8Seal::seal_read_buf_bytes(target.saturating_sub(current))
+                        });
+                        #[cfg(not(test))]
+                        let buf_len = V8Seal::seal_read_buf_bytes(target.saturating_sub(current));
+                        let buf_bytes =
+                            u64::try_from(buf_len).unwrap_or(V8_SEAL_READ_BUF_BYTES as u64);
                         match image_owner.reserve_preparation_resources(
                             crate::wal::v7::admission::WalV7ResourceCharge {
                                 buffer_memory_bytes: buf_bytes,
@@ -2929,9 +2985,9 @@ impl V8IncrementalSealWorker {
                         ) {
                             Ok(res) => {
                                 reader_reservation = res;
-                                wal_reader = raw_reader.take().map(|r| {
-                                    std::io::BufReader::with_capacity(V8_SEAL_READ_BUF_BYTES, r)
-                                });
+                                wal_reader = raw_reader
+                                    .take()
+                                    .map(|r| std::io::BufReader::with_capacity(buf_len, r));
                             }
                             Err(_) => {
                                 quota_pause_count = quota_pause_count.saturating_add(1);
@@ -2948,9 +3004,7 @@ impl V8IncrementalSealWorker {
 
                     let peak_bytes = match state.as_ref() {
                         Some(st) => {
-                            match st
-                                .conservative_memory_bound_for_advance(target, Self::CHUNK_BYTES)
-                            {
+                            match st.conservative_memory_bound_for_advance(target, chunk_bytes) {
                                 Ok(bytes) => bytes,
                                 Err(_) => {
                                     worker_failed = true;
@@ -3001,7 +3055,7 @@ impl V8IncrementalSealWorker {
 
                     if let (Some(st), Some(reader)) = (state.as_mut(), wal_reader.as_mut()) {
                         reader.get_mut().set_limit(target);
-                        match st.advance_up_to_budget(reader, target, Self::CHUNK_BYTES) {
+                        match st.advance_up_to_budget(reader, target, chunk_bytes) {
                             Ok(()) => {
                                 let new_scanned_bytes =
                                     st.cursor().saturating_sub(initial_cursor);
@@ -3061,6 +3115,10 @@ impl V8IncrementalSealWorker {
                                 // progress.
                                 drop(scratch_reservation);
                                 let new_cursor = st.cursor();
+                                #[cfg(test)]
+                                if let Some(hook) = after_advance_hook.as_mut() {
+                                    hook(new_cursor);
+                                }
                                 let latest_target =
                                     durable_seal_end.load(std::sync::atomic::Ordering::Acquire);
                                 if latest_target <= new_cursor {
@@ -6834,31 +6892,52 @@ mod tests {
                 4096,
             )?);
         let durable_seal_end = Arc::new(AtomicU64::new(batch1_end));
+        let hook_durable = Arc::clone(&durable_seal_end);
+        let hook_path = wal_path.clone();
+        let hook_d1 = d1_frame.clone();
+        let hook_f2 = f2_bytes;
+        let published_batch2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_published = Arc::clone(&published_batch2);
 
-        let mut worker = V8IncrementalSealWorker::spawn(
+        // Spawn with chunk_bytes = 1 frame and a 512 KiB BufReader so the first
+        // advance stops mid-batch1 while durable_seal_end (batch1_end) is still
+        // ahead and BufReader remains live. Without `set_limit`, the 512 KiB
+        // BufReader would prefetch preallocated zeros past batch1_end. Inside the
+        // hook, publish batch 2 into the previously zero-filled suffix and
+        // advance durable_seal_end while the reader is still live.
+        let mut worker = V8IncrementalSealWorker::spawn_for_test(
             wal_path.clone(),
             header.predecessor,
             crate::pitr::LIVE_WAL_V5_LIMITS,
             Arc::clone(&durable_seal_end),
             Arc::clone(&reservation_owner),
+            frame_len,
+            Some(V8_SEAL_READ_BUF_BYTES),
+            Some(Box::new(move |cursor| {
+                if !hook_published.load(Ordering::Acquire) && cursor < batch1_end {
+                    let mut w = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&hook_path)
+                        .expect("open WAL for batch 2 write");
+                    w.seek(SeekFrom::Start(batch1_end))
+                        .expect("seek to batch1_end");
+                    w.write_all(&hook_d1).expect("write batch 2 data");
+                    w.write_all(&hook_f2).expect("write batch 2 frontier");
+                    w.flush().expect("flush batch 2");
+                    hook_durable.store(sealed_end, Ordering::Release);
+                    hook_published.store(true, Ordering::Release);
+                }
+            })),
         )?;
-        let batch1_scanned = batch1_end.saturating_sub(initial_cursor);
-        assert!(
-            worker.wait_for_background_scanned(batch1_scanned, std::time::Duration::from_secs(5)),
-            "timed out waiting for batch 1 incremental seal scan"
-        );
-
-        // Now publish batch 2 into the previously zero-filled preallocated suffix.
-        writer.seek(SeekFrom::Start(batch1_end))?;
-        writer.write_all(&d1_frame)?;
-        writer.write_all(&f2_bytes)?;
-        writer.flush()?;
-        durable_seal_end.store(sealed_end, Ordering::Release);
 
         let total_scanned = sealed_end.saturating_sub(initial_cursor);
         assert!(
             worker.wait_for_background_scanned(total_scanned, std::time::Duration::from_secs(5)),
             "timed out waiting for batch 2 incremental seal scan"
+        );
+        assert!(
+            published_batch2.load(Ordering::Acquire),
+            "hook must have published batch 2 while BufReader was still live"
         );
 
         let outcome = worker.stop_and_take();
