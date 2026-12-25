@@ -792,6 +792,21 @@ impl Transaction {
                                         )
                                         .await
                                         .map(|()| retries)
+                                } else if crate::wal::Wal::is_v7_capacity_retry_error(&error)
+                                    && err_memtable.uses_v8_wal()
+                                {
+                                    #[cfg(all(test, feature = "chaos-testing"))]
+                                    crate::chaos::failpoint::before_parallel_wal_transaction_rotation();
+                                    owned
+                                        .inner
+                                        .wait_or_run_v8_rotation_singleflight_async(
+                                            error,
+                                            err_memtable,
+                                            retries,
+                                            allow_lifecycle_closing,
+                                            (),
+                                        )
+                                        .await
                                 } else {
                                     let inner = Arc::clone(&owned.inner);
                                     blocking

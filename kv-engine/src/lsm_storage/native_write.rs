@@ -482,21 +482,31 @@ impl LsmStorageInner {
                         self.pause_native_write(NativeWriteStage::CapacityRetry, 0)
                             .await;
                     }
-                    let inner = Arc::clone(self);
-                    let rotation_admission = Arc::clone(admission);
-                    retries = self
-                        .blocking
-                        .run_result_with_reserved_capacity(move || {
-                            let _admission = rotation_admission;
-                            inner.retry_after_capacity_error_admitted(
-                                error,
-                                &memtable,
-                                &mut retries,
-                            )?;
+                    retries = if v7_capacity && memtable.uses_v8_wal() {
+                        self.wait_or_run_v8_rotation_singleflight_async(
+                            error,
+                            memtable,
+                            retries,
+                            true,
+                            Arc::clone(admission),
+                        )
+                        .await?
+                    } else {
+                        let inner = Arc::clone(self);
+                        let rotation_admission = Arc::clone(admission);
+                        self.blocking
+                            .run_result_with_reserved_capacity(move || {
+                                let _admission = rotation_admission;
+                                inner.retry_after_capacity_error_admitted(
+                                    error,
+                                    &memtable,
+                                    &mut retries,
+                                )?;
 
-                            Ok::<_, anyhow::Error>(retries)
-                        })
-                        .await?;
+                                Ok::<_, anyhow::Error>(retries)
+                            })
+                            .await?
+                    };
                     continue;
                 }
             };
