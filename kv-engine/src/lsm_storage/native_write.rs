@@ -4171,6 +4171,10 @@ mod tests {
             let Some(engine) = engine else {
                 return;
             };
+            // Keep `imm0` unflushed while filling `spool_holds` so the test
+            // reliably exercises the `SourceSpoolLimit` `CapacityRetry` emergency
+            // flush path instead of being preempted by proactive background flush.
+            engine.inner.set_pitr_proactive_flush_watermark_pct_for_test(0);
             let seed_val = vec![b's'; 32 * 1024];
             let prev_memtable = engine.inner.state.load().memtable.clone();
             for entry_idx in 0..8usize {

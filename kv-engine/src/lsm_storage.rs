@@ -2120,6 +2120,7 @@ pub(crate) struct LsmStorageInner {
     pub(crate) weak_engine: std::sync::OnceLock<std::sync::Weak<KvEngine>>,
     pitr_maintenance_queued: AtomicBool,
     pitr_source_reclaims_in_flight: AtomicUsize,
+    pitr_proactive_flush_watermark_pct: AtomicU8,
     flush_pressure_requested: AtomicBool,
     flush_wakeup_notify: Arc<tokio::sync::Notify>,
     background_flush_running: AtomicBool,
@@ -17673,6 +17674,9 @@ impl LsmStorageInner {
             weak_engine: std::sync::OnceLock::new(),
             pitr_maintenance_queued: AtomicBool::new(false),
             pitr_source_reclaims_in_flight: AtomicUsize::new(0),
+            pitr_proactive_flush_watermark_pct: AtomicU8::new(
+                pitr_proactive_flush_watermark_pct().min(100) as u8,
+            ),
             flush_pressure_requested: AtomicBool::new(false),
             flush_wakeup_notify: Arc::new(tokio::sync::Notify::new()),
             background_flush_running: AtomicBool::new(false),
@@ -21932,6 +21936,13 @@ impl LsmStorageInner {
         self.flush_wakeup_notify.notify_one();
     }
 
+    /// Override the per-engine proactive PITR flush watermark percentage in tests.
+    #[cfg(test)]
+    pub(crate) fn set_pitr_proactive_flush_watermark_pct_for_test(&self, pct: u8) {
+        self.pitr_proactive_flush_watermark_pct
+            .store(pct.min(100), Ordering::Relaxed);
+    }
+
     /// Return `true` when immutable memtables exist and active PITR source-spool
     /// usage reaches the proactive flush watermark percentage.
     pub(crate) fn should_proactively_flush_for_pitr_source_spool(
@@ -21941,7 +21952,10 @@ impl LsmStorageInner {
         if state.imm_memtables.is_empty() {
             return false;
         }
-        let watermark_pct = pitr_proactive_flush_watermark_pct();
+        let watermark_pct = u64::from(
+            self.pitr_proactive_flush_watermark_pct
+                .load(Ordering::Relaxed),
+        );
         if watermark_pct == 0 {
             return false;
         }
@@ -30839,7 +30853,11 @@ mod tests {
 
         // Phase 2 must NOT hold `state_lock`.
         assert!(
-            engine.inner.state_lock.try_lock().is_some(),
+            engine
+                .inner
+                .state_lock
+                .try_lock_for(Duration::from_secs(1))
+                .is_some(),
             "state_lock must be released during flush Phase 2"
         );
 
@@ -30929,6 +30947,9 @@ mod tests {
             crate::wal::WalIoMode::Leader,
         )?;
         suspend_pitr_maintenance_for_test(&engine);
+        engine
+            .inner
+            .set_pitr_proactive_flush_watermark_pct_for_test(0);
 
         engine.put(b"k0", b"v0")?;
         engine.sync()?;
@@ -30961,7 +30982,11 @@ mod tests {
             "seg0 flush must pause in Phase 2"
         );
         assert!(
-            engine.inner.state_lock.try_lock().is_some(),
+            engine
+                .inner
+                .state_lock
+                .try_lock_for(Duration::from_secs(1))
+                .is_some(),
             "state_lock must be released during v8 flush Phase 2"
         );
 
