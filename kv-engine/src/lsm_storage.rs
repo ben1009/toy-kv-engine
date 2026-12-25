@@ -25515,7 +25515,11 @@ impl LsmStorageInner {
                 &sst_path,
                 true,
             )?;
-            builder.set_collect_blocks(self.options.enable_cache_backfill);
+            if self.options.enable_cache_backfill {
+                builder.set_collect_blocks_limit(
+                    usize::try_from(self.options.block_cache_capacity).unwrap_or(usize::MAX),
+                );
+            }
             builder.set_prefix_bloom_options(Some(self.options.prefix_bloom.clone()));
             {
                 #[cfg(feature = "bench")]
@@ -25534,7 +25538,13 @@ impl LsmStorageInner {
                 #[cfg(feature = "bench")]
                 Some(&self.rotation_flush_stall),
             )?;
-            self.block_cache.backfill(sst_id, blocks);
+            {
+                #[cfg(feature = "bench")]
+                let _backfill_guard = self
+                    .rotation_flush_stall
+                    .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushBackfillCache);
+                self.block_cache.backfill(sst_id, blocks);
+            }
 
             #[cfg(feature = "chaos-testing")]
             {
@@ -25569,7 +25579,11 @@ impl LsmStorageInner {
         } else {
             let mut builder =
                 SsTableBuilder::new_streaming(self.options.block_size, &sst_path, true)?;
-            builder.set_collect_blocks(self.options.enable_cache_backfill);
+            if self.options.enable_cache_backfill {
+                builder.set_collect_blocks_limit(
+                    usize::try_from(self.options.block_cache_capacity).unwrap_or(usize::MAX),
+                );
+            }
             builder.set_prefix_bloom_options(Some(self.options.prefix_bloom.clone()));
             {
                 #[cfg(feature = "bench")]
@@ -25585,7 +25599,13 @@ impl LsmStorageInner {
                 #[cfg(feature = "bench")]
                 Some(&self.rotation_flush_stall),
             )?;
-            self.block_cache.backfill(sst_id, blocks);
+            {
+                #[cfg(feature = "bench")]
+                let _backfill_guard = self
+                    .rotation_flush_stall
+                    .start_phase(crate::rotation_flush_stall::StallPhaseId::FlushBackfillCache);
+                self.block_cache.backfill(sst_id, blocks);
+            }
             (sst, vec![], sst_checksum)
         };
 
