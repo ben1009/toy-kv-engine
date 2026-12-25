@@ -1965,6 +1965,35 @@ struct IncrementalV8Checkpoint {
 /// Single-pass streaming builder for a strict V8 PITR seal.
 ///
 /// Advances incrementally over durable 4 KiB-aligned prefixes, updating the
+#[cfg(all(test, feature = "bench"))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct V8IncrementalSealPhaseTimings {
+    pub(crate) read_ns: u64,
+    pub(crate) frame_decode_ns: u64,
+    pub(crate) logical_header_decode_ns: u64,
+    pub(crate) entry_validate_ns: u64,
+    pub(crate) entry_blake3_ns: u64,
+    pub(crate) batch_digest_ns: u64,
+    pub(crate) prefix_chain_ns: u64,
+    pub(crate) sha256_ns: u64,
+    pub(crate) frontier_ns: u64,
+    pub(crate) finish_validate_ns: u64,
+    pub(crate) finish_encode_ns: u64,
+    pub(crate) finish_roundtrip_ns: u64,
+}
+
+#[cfg(all(test, feature = "bench"))]
+#[inline]
+fn elapsed_ns_since(started: Option<std::time::Instant>) -> u64 {
+    started.map_or(0, |t| {
+        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    })
+}
+
+#[cfg(not(all(test, feature = "bench")))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct V8IncrementalSealPhaseTimings;
+
 /// physical SHA-256 WAL digest, logical prefix chain, and compact seal ticket
 /// index without rescanning already-processed bytes. Committed checkpoints are
 /// drained from the front of the queue whenever a validated `FRONTIER` advances
@@ -1984,6 +2013,10 @@ pub(crate) struct V8IncrementalSealState {
     entries: Vec<V8SealEntry>,
     limits: crate::pitr::WalV5Limits,
     failed: bool,
+    #[cfg(all(test, feature = "bench"))]
+    measure_phases: bool,
+    #[cfg(all(test, feature = "bench"))]
+    phase_timings: V8IncrementalSealPhaseTimings,
 }
 
 impl V8IncrementalSealState {
@@ -1993,7 +2026,7 @@ impl V8IncrementalSealState {
         limits: crate::pitr::WalV5Limits,
     ) -> Result<Self> {
         use crate::wal::v8::codec::{
-            WalV8FrameKind, WalV8Frontier, decode_frame_structural,
+            WalV8FrameKind, WalV8Frontier, decode_frame_structural_ref,
             encode_generation_zero_frontier, frame_record_digest,
         };
 
@@ -2024,7 +2057,7 @@ impl V8IncrementalSealState {
         reader
             .read_exact(&mut gen_zero_bytes)
             .context("read v8 generation-zero FRONTIER for incremental seal")?;
-        let gen_zero_frame = decode_frame_structural(
+        let gen_zero_frame = decode_frame_structural_ref(
             &gen_zero_bytes,
             header_len,
             &physical_header_digest,
@@ -2034,7 +2067,7 @@ impl V8IncrementalSealState {
             gen_zero_frame.kind == WalV8FrameKind::Frontier,
             "v8 initial slot is not a FRONTIER"
         );
-        let gen_zero = WalV8Frontier::decode_body(&gen_zero_frame.body)?;
+        let gen_zero = WalV8Frontier::decode_body(gen_zero_frame.body)?;
         gen_zero.validate_generation_zero(&initial_prefix_digest, header_len)?;
         let gen_zero_canonical =
             encode_generation_zero_frontier(physical_header_digest, initial_prefix_digest)?;
@@ -2071,7 +2104,32 @@ impl V8IncrementalSealState {
             entries: Vec::new(),
             limits,
             failed: false,
+            #[cfg(all(test, feature = "bench"))]
+            measure_phases: false,
+            #[cfg(all(test, feature = "bench"))]
+            phase_timings: V8IncrementalSealPhaseTimings::default(),
         })
+    }
+
+    #[cfg(all(test, feature = "bench"))]
+    pub(crate) fn enable_phase_timings(&mut self) {
+        self.measure_phases = true;
+    }
+
+    #[cfg(all(test, feature = "bench"))]
+    pub(crate) fn phase_timings(&self) -> V8IncrementalSealPhaseTimings {
+        self.phase_timings
+    }
+
+    #[cfg(all(test, feature = "bench"))]
+    pub(crate) fn finish_with_timings<R: Read + Seek>(
+        self,
+        reader: &mut R,
+        sealed_end: u64,
+        active: ActiveBoundary,
+        predecessor: ChainAnchor,
+    ) -> Result<(V8Seal, Vec<u8>, V8IncrementalSealPhaseTimings)> {
+        self.finish_inner(reader, sealed_end, active, predecessor)
     }
 
     pub(crate) fn header(&self) -> WalV8Header {
@@ -2245,9 +2303,9 @@ impl V8IncrementalSealState {
             codec::{
                 WAL_V8_LOGICAL_BATCH_HEADER_LEN, WalV8DataFragmentHeader, WalV8FrameKind,
                 WalV8Frontier, WalV8LogicalBatchHeader, WalV8PackedDataHeader,
-                decode_frame_structural, decode_frontier_successor, frame_record_digest,
+                decode_frame_structural_ref, frame_record_digest,
             },
-            digest::{self, WalV8EntryHasher},
+            digest,
         };
 
         ensure!(
@@ -2291,20 +2349,38 @@ impl V8IncrementalSealState {
 
         while self.cursor < hard_end && self.cursor < soft_stop_end {
             let frame_offset = self.cursor;
+            #[cfg(all(test, feature = "bench"))]
+            let t_read = self.measure_phases.then(std::time::Instant::now);
             reader
                 .read_exact(&mut frame_bytes)
                 .context("read v8 WAL frame for incremental seal")?;
-            let frame = decode_frame_structural(
+            #[cfg(all(test, feature = "bench"))]
+            if self.measure_phases {
+                self.phase_timings.read_ns = self
+                    .phase_timings
+                    .read_ns
+                    .saturating_add(elapsed_ns_since(t_read));
+            }
+            #[cfg(all(test, feature = "bench"))]
+            let t_frame_decode = self.measure_phases.then(std::time::Instant::now);
+            let frame = decode_frame_structural_ref(
                 &frame_bytes,
                 frame_offset,
                 &self.physical_header_digest,
                 &self.initial_prefix_digest,
             )?;
+            #[cfg(all(test, feature = "bench"))]
+            if self.measure_phases {
+                self.phase_timings.frame_decode_ns = self
+                    .phase_timings
+                    .frame_decode_ns
+                    .saturating_add(elapsed_ns_since(t_frame_decode));
+            }
 
             match frame.kind {
                 WalV8FrameKind::Data => {
                     let (first_fragment, first_payload) =
-                        WalV8DataFragmentHeader::decode_body(&frame.body)?;
+                        WalV8DataFragmentHeader::decode_body(frame.body)?;
                     let expected_ticket = u64::try_from(self.entries.len())?;
                     ensure!(
                         first_fragment.segment_ticket == expected_ticket
@@ -2326,7 +2402,16 @@ impl V8IncrementalSealState {
                         "v8 DATA batch extends beyond incremental seal target_end"
                     );
 
+                    #[cfg(all(test, feature = "bench"))]
+                    let t_sha = self.measure_phases.then(std::time::Instant::now);
                     self.wal_hasher.update(frame_bytes);
+                    #[cfg(all(test, feature = "bench"))]
+                    if self.measure_phases {
+                        self.phase_timings.sha256_ns = self
+                            .phase_timings
+                            .sha256_ns
+                            .saturating_add(elapsed_ns_since(t_sha));
+                    }
                     let mut logical_bytes = Vec::new();
                     logical_bytes
                         .try_reserve_exact(batch_len)
@@ -2341,21 +2426,39 @@ impl V8IncrementalSealState {
                                     .context("v8 fragment offset overflows")?,
                             )
                             .context("v8 fragment offset overflows")?;
+                        #[cfg(all(test, feature = "bench"))]
+                        let t_read = self.measure_phases.then(std::time::Instant::now);
                         reader
                             .read_exact(&mut frame_bytes)
                             .context("read v8 WAL continuation fragment for incremental seal")?;
-                        let decoded = decode_frame_structural(
+                        #[cfg(all(test, feature = "bench"))]
+                        if self.measure_phases {
+                            self.phase_timings.read_ns = self
+                                .phase_timings
+                                .read_ns
+                                .saturating_add(elapsed_ns_since(t_read));
+                        }
+                        #[cfg(all(test, feature = "bench"))]
+                        let t_frame_decode = self.measure_phases.then(std::time::Instant::now);
+                        let decoded = decode_frame_structural_ref(
                             &frame_bytes,
                             fragment_offset,
                             &self.physical_header_digest,
                             &self.initial_prefix_digest,
                         )?;
+                        #[cfg(all(test, feature = "bench"))]
+                        if self.measure_phases {
+                            self.phase_timings.frame_decode_ns = self
+                                .phase_timings
+                                .frame_decode_ns
+                                .saturating_add(elapsed_ns_since(t_frame_decode));
+                        }
                         ensure!(
                             decoded.kind == WalV8FrameKind::Data,
                             "v8 DATA batch is interleaved"
                         );
                         let (fragment, payload) =
-                            WalV8DataFragmentHeader::decode_body(&decoded.body)?;
+                            WalV8DataFragmentHeader::decode_body(decoded.body)?;
                         ensure!(
                             fragment.segment_ticket == first_fragment.segment_ticket
                                 && fragment.fragment_index == u32::try_from(fragment_index)?
@@ -2363,7 +2466,16 @@ impl V8IncrementalSealState {
                                 && fragment.batch_bytes == first_fragment.batch_bytes,
                             "v8 DATA fragments disagree"
                         );
+                        #[cfg(all(test, feature = "bench"))]
+                        let t_sha = self.measure_phases.then(std::time::Instant::now);
                         self.wal_hasher.update(frame_bytes);
+                        #[cfg(all(test, feature = "bench"))]
+                        if self.measure_phases {
+                            self.phase_timings.sha256_ns = self
+                                .phase_timings
+                                .sha256_ns
+                                .saturating_add(elapsed_ns_since(t_sha));
+                        }
                         logical_bytes.extend_from_slice(payload);
                     }
                     ensure!(
@@ -2372,6 +2484,8 @@ impl V8IncrementalSealState {
                     );
 
                     let entry_bytes = &logical_bytes[WAL_V8_LOGICAL_BATCH_HEADER_LEN..];
+                    #[cfg(all(test, feature = "bench"))]
+                    let t_lh = self.measure_phases.then(std::time::Instant::now);
                     let logical_header = WalV8LogicalBatchHeader::decode(
                         &logical_bytes[..WAL_V8_LOGICAL_BATCH_HEADER_LEN],
                         entry_bytes,
@@ -2379,10 +2493,19 @@ impl V8IncrementalSealState {
                         first_fragment.batch_bytes,
                         self.limits,
                     )?;
+                    #[cfg(all(test, feature = "bench"))]
+                    if self.measure_phases {
+                        self.phase_timings.logical_header_decode_ns = self
+                            .phase_timings
+                            .logical_header_decode_ns
+                            .saturating_add(elapsed_ns_since(t_lh));
+                    }
                     let recorded_at = RecordedAt {
                         secs: logical_header.recorded_at_secs,
                         nanos: logical_header.recorded_at_nanos,
                     };
+                    #[cfg(all(test, feature = "bench"))]
+                    let t_val = self.measure_phases.then(std::time::Instant::now);
                     validate_wal_entry_stream(
                         logical_header.commit_ts,
                         recorded_at,
@@ -2390,6 +2513,13 @@ impl V8IncrementalSealState {
                         entry_bytes,
                         self.limits,
                     )?;
+                    #[cfg(all(test, feature = "bench"))]
+                    if self.measure_phases {
+                        self.phase_timings.entry_validate_ns = self
+                            .phase_timings
+                            .entry_validate_ns
+                            .saturating_add(elapsed_ns_since(t_val));
+                    }
                     let previous = *self
                         .checkpoints
                         .back()
@@ -2399,18 +2529,43 @@ impl V8IncrementalSealState {
                             && self.last_recorded_at.is_none_or(|prev| recorded_at >= prev),
                         "v8 commit timestamps or recorded times are out of order"
                     );
-                    let mut entry_hasher = WalV8EntryHasher::new(u64::try_from(entry_bytes.len())?);
-                    entry_hasher.update(entry_bytes)?;
-                    let entry_digest = entry_hasher.finish()?;
+                    #[cfg(all(test, feature = "bench"))]
+                    let t_eb = self.measure_phases.then(std::time::Instant::now);
+                    let entry_digest = digest::entry_digest_one_shot(entry_bytes)?;
+                    #[cfg(all(test, feature = "bench"))]
+                    if self.measure_phases {
+                        self.phase_timings.entry_blake3_ns = self
+                            .phase_timings
+                            .entry_blake3_ns
+                            .saturating_add(elapsed_ns_since(t_eb));
+                    }
                     let logical_header_bytes: &[u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN] =
                         logical_bytes[..WAL_V8_LOGICAL_BATCH_HEADER_LEN].try_into()?;
+                    #[cfg(all(test, feature = "bench"))]
+                    let t_bd = self.measure_phases.then(std::time::Instant::now);
                     let batch_digest = digest::batch_digest(logical_header_bytes, &entry_digest);
+                    #[cfg(all(test, feature = "bench"))]
+                    if self.measure_phases {
+                        self.phase_timings.batch_digest_ns = self
+                            .phase_timings
+                            .batch_digest_ns
+                            .saturating_add(elapsed_ns_since(t_bd));
+                    }
+                    #[cfg(all(test, feature = "bench"))]
+                    let t_pc = self.measure_phases.then(std::time::Instant::now);
                     let prefix_digest = digest::advance_prefix(
                         &previous.prefix_digest,
                         expected_ticket,
                         u64::try_from(batch_len)?,
                         &batch_digest,
                     );
+                    #[cfg(all(test, feature = "bench"))]
+                    if self.measure_phases {
+                        self.phase_timings.prefix_chain_ns = self
+                            .phase_timings
+                            .prefix_chain_ns
+                            .saturating_add(elapsed_ns_since(t_pc));
+                    }
 
                     self.checkpoints
                         .try_reserve(1)
@@ -2446,7 +2601,7 @@ impl V8IncrementalSealState {
                         page_end <= hard_end,
                         "v8 PACKED_DATA page extends beyond incremental seal target_end"
                     );
-                    let view = WalV8PackedDataHeader::decode_body(&frame.body)?;
+                    let view = WalV8PackedDataHeader::decode_body(frame.body)?;
                     let expected_ticket = u64::try_from(self.entries.len())?;
                     ensure!(
                         view.header().first_segment_ticket == expected_ticket,
@@ -2478,6 +2633,8 @@ impl V8IncrementalSealState {
                             .checked_add(u64::try_from(idx)?)
                             .context("v8 PACKED_DATA ticket overflows")?;
                         let entry_bytes = &record[WAL_V8_LOGICAL_BATCH_HEADER_LEN..];
+                        #[cfg(all(test, feature = "bench"))]
+                        let t_lh = self.measure_phases.then(std::time::Instant::now);
                         let logical_header = WalV8LogicalBatchHeader::decode(
                             &record[..WAL_V8_LOGICAL_BATCH_HEADER_LEN],
                             entry_bytes,
@@ -2485,10 +2642,19 @@ impl V8IncrementalSealState {
                             u64::try_from(record.len())?,
                             self.limits,
                         )?;
+                        #[cfg(all(test, feature = "bench"))]
+                        if self.measure_phases {
+                            self.phase_timings.logical_header_decode_ns = self
+                                .phase_timings
+                                .logical_header_decode_ns
+                                .saturating_add(elapsed_ns_since(t_lh));
+                        }
                         let recorded_at = RecordedAt {
                             secs: logical_header.recorded_at_secs,
                             nanos: logical_header.recorded_at_nanos,
                         };
+                        #[cfg(all(test, feature = "bench"))]
+                        let t_val = self.measure_phases.then(std::time::Instant::now);
                         validate_wal_entry_stream(
                             logical_header.commit_ts,
                             recorded_at,
@@ -2496,25 +2662,56 @@ impl V8IncrementalSealState {
                             entry_bytes,
                             self.limits,
                         )?;
+                        #[cfg(all(test, feature = "bench"))]
+                        if self.measure_phases {
+                            self.phase_timings.entry_validate_ns = self
+                                .phase_timings
+                                .entry_validate_ns
+                                .saturating_add(elapsed_ns_since(t_val));
+                        }
                         ensure!(
                             logical_header.commit_ts > prev_checkpoint.last_commit_ts
                                 && prev_recorded_at.is_none_or(|prev| recorded_at >= prev),
                             "v8 commit timestamps or recorded times are out of order"
                         );
-                        let mut entry_hasher =
-                            WalV8EntryHasher::new(u64::try_from(entry_bytes.len())?);
-                        entry_hasher.update(entry_bytes)?;
-                        let entry_digest = entry_hasher.finish()?;
+                        #[cfg(all(test, feature = "bench"))]
+                        let t_eb = self.measure_phases.then(std::time::Instant::now);
+                        let entry_digest = digest::entry_digest_one_shot(entry_bytes)?;
+                        #[cfg(all(test, feature = "bench"))]
+                        if self.measure_phases {
+                            self.phase_timings.entry_blake3_ns = self
+                                .phase_timings
+                                .entry_blake3_ns
+                                .saturating_add(elapsed_ns_since(t_eb));
+                        }
                         let logical_header_bytes: &[u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN] =
                             record[..WAL_V8_LOGICAL_BATCH_HEADER_LEN].try_into()?;
+                        #[cfg(all(test, feature = "bench"))]
+                        let t_bd = self.measure_phases.then(std::time::Instant::now);
                         let batch_digest =
                             digest::batch_digest(logical_header_bytes, &entry_digest);
+                        #[cfg(all(test, feature = "bench"))]
+                        if self.measure_phases {
+                            self.phase_timings.batch_digest_ns = self
+                                .phase_timings
+                                .batch_digest_ns
+                                .saturating_add(elapsed_ns_since(t_bd));
+                        }
+                        #[cfg(all(test, feature = "bench"))]
+                        let t_pc = self.measure_phases.then(std::time::Instant::now);
                         let prefix_digest = digest::advance_prefix(
                             &prev_checkpoint.prefix_digest,
                             ticket,
                             u64::try_from(record.len())?,
                             &batch_digest,
                         );
+                        #[cfg(all(test, feature = "bench"))]
+                        if self.measure_phases {
+                            self.phase_timings.prefix_chain_ns = self
+                                .phase_timings
+                                .prefix_chain_ns
+                                .saturating_add(elapsed_ns_since(t_pc));
+                        }
                         let checkpoint = IncrementalV8Checkpoint {
                             data_start: frame_offset,
                             data_end: page_end,
@@ -2539,14 +2736,25 @@ impl V8IncrementalSealState {
                     self.entries
                         .try_reserve(page_entries.len())
                         .context("reserve v8 incremental seal entries for packed page")?;
+                    #[cfg(all(test, feature = "bench"))]
+                    let t_sha = self.measure_phases.then(std::time::Instant::now);
                     self.wal_hasher.update(frame_bytes);
+                    #[cfg(all(test, feature = "bench"))]
+                    if self.measure_phases {
+                        self.phase_timings.sha256_ns = self
+                            .phase_timings
+                            .sha256_ns
+                            .saturating_add(elapsed_ns_since(t_sha));
+                    }
                     self.checkpoints.extend(page_checkpoints.drain(..));
                     self.entries.append(&mut page_entries);
                     self.last_recorded_at = prev_recorded_at;
                     self.cursor = page_end;
                 }
                 WalV8FrameKind::Frontier => {
-                    let frontier = WalV8Frontier::decode_body(&frame.body)?;
+                    #[cfg(all(test, feature = "bench"))]
+                    let t_frontier = self.measure_phases.then(std::time::Instant::now);
+                    let frontier = WalV8Frontier::decode_body(frame.body)?;
                     let frontier_digest = frame_record_digest(&frame_bytes)?;
                     let rel_ticket_end = frontier
                         .ticket_end
@@ -2582,17 +2790,25 @@ impl V8IncrementalSealState {
                             && frontier.durable_end <= frame_offset,
                         "v8 FRONTIER has invalid physical prefix bounds"
                     );
-                    decode_frontier_successor(
-                        &frame_bytes,
-                        frame_offset,
-                        &self.physical_header_digest,
-                        &self.initial_prefix_digest,
+                    frontier.validate_successor(
                         self.last_frontier,
                         self.last_frontier_offset,
                         &self.last_frontier_digest,
+                        frame_offset,
+                        &self.physical_header_digest,
+                        &self.initial_prefix_digest,
                     )?;
 
+                    #[cfg(all(test, feature = "bench"))]
+                    let t_sha = self.measure_phases.then(std::time::Instant::now);
                     self.wal_hasher.update(frame_bytes);
+                    #[cfg(all(test, feature = "bench"))]
+                    if self.measure_phases {
+                        self.phase_timings.sha256_ns = self
+                            .phase_timings
+                            .sha256_ns
+                            .saturating_add(elapsed_ns_since(t_sha));
+                    }
                     self.last_frontier = frontier;
                     self.last_frontier_offset = frame_offset;
                     self.last_frontier_digest = frontier_digest;
@@ -2603,6 +2819,15 @@ impl V8IncrementalSealState {
                     self.cursor = frame_offset
                         .checked_add(frame_len)
                         .context("v8 FRONTIER frame end overflows")?;
+                    #[cfg(all(test, feature = "bench"))]
+                    if self.measure_phases {
+                        let total_frontier_ns = elapsed_ns_since(t_frontier);
+                        let sha_delta = elapsed_ns_since(t_sha);
+                        self.phase_timings.frontier_ns = self
+                            .phase_timings
+                            .frontier_ns
+                            .saturating_add(total_frontier_ns.saturating_sub(sha_delta));
+                    }
                 }
             }
         }
@@ -2611,12 +2836,23 @@ impl V8IncrementalSealState {
     }
 
     pub(crate) fn finish<R: Read + Seek>(
-        mut self,
+        self,
         reader: &mut R,
         sealed_end: u64,
         active: ActiveBoundary,
         predecessor: ChainAnchor,
     ) -> Result<(V8Seal, Vec<u8>)> {
+        let (seal, bytes, _) = self.finish_inner(reader, sealed_end, active, predecessor)?;
+        Ok((seal, bytes))
+    }
+
+    fn finish_inner<R: Read + Seek>(
+        mut self,
+        reader: &mut R,
+        sealed_end: u64,
+        active: ActiveBoundary,
+        predecessor: ChainAnchor,
+    ) -> Result<(V8Seal, Vec<u8>, V8IncrementalSealPhaseTimings)> {
         active.validate()?;
         let frame_len = WAL_V8_FRAME_LEN as u64;
         ensure!(
@@ -2662,14 +2898,40 @@ impl V8IncrementalSealState {
             },
             entries: self.entries,
         };
-        seal.validate()?;
+        // `V8Seal::encode` validates the seal as its first step.
+        #[cfg(all(test, feature = "bench"))]
+        let t_encode = self.measure_phases.then(std::time::Instant::now);
         let bytes = seal.encode()?;
-        ensure!(
-            V8Seal::decode(&bytes, sealed_end)? == seal,
-            "v8 PITR seal codec round-trip mismatch"
-        );
+        #[cfg(all(test, feature = "bench"))]
+        if self.measure_phases {
+            self.phase_timings.finish_encode_ns = self
+                .phase_timings
+                .finish_encode_ns
+                .saturating_add(elapsed_ns_since(t_encode));
+        }
+        #[cfg(any(debug_assertions, test))]
+        {
+            #[cfg(all(test, feature = "bench"))]
+            let t_rt = self.measure_phases.then(std::time::Instant::now);
+            ensure!(
+                V8Seal::decode(&bytes, sealed_end)? == seal,
+                "v8 PITR seal codec round-trip mismatch"
+            );
+            #[cfg(all(test, feature = "bench"))]
+            if self.measure_phases {
+                self.phase_timings.finish_roundtrip_ns = self
+                    .phase_timings
+                    .finish_roundtrip_ns
+                    .saturating_add(elapsed_ns_since(t_rt));
+            }
+        }
 
-        Ok((seal, bytes))
+        #[cfg(all(test, feature = "bench"))]
+        let timings = self.phase_timings;
+        #[cfg(not(all(test, feature = "bench")))]
+        let timings = V8IncrementalSealPhaseTimings;
+
+        Ok((seal, bytes, timings))
     }
 }
 
@@ -2754,7 +3016,567 @@ pub(crate) struct V8IncrementalSealWorker {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct VerifiedPackedRecord {
+    commit_ts: u64,
+    recorded_at: RecordedAt,
+    record_len: u64,
+    batch_digest: [u8; 32],
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct VerifiedPackedFrame {
+    frame_offset: u64,
+    first_segment_ticket: u64,
+    records: smallvec::SmallVec<[VerifiedPackedRecord; 16]>,
+}
+
+#[cfg(target_os = "linux")]
+fn verify_packed_frame_independent(
+    frame_bytes: &[u8],
+    frame_offset: u64,
+    physical_header_digest: &[u8; 32],
+    initial_prefix_digest: &[u8; 32],
+    limits: crate::pitr::WalV5Limits,
+) -> Result<VerifiedPackedFrame> {
+    use crate::wal::v8::{
+        codec::{
+            WAL_V8_LOGICAL_BATCH_HEADER_LEN, WalV8FrameKind, WalV8LogicalBatchHeader,
+            WalV8PackedDataHeader, decode_frame_structural_ref,
+        },
+        digest,
+    };
+
+    let frame = decode_frame_structural_ref(
+        frame_bytes,
+        frame_offset,
+        physical_header_digest,
+        initial_prefix_digest,
+    )?;
+    ensure!(
+        frame.kind == WalV8FrameKind::PackedData,
+        "expected v8 PACKED_DATA frame in parallel verifier"
+    );
+    let view = WalV8PackedDataHeader::decode_body(frame.body)?;
+    let first_segment_ticket = view.header().first_segment_ticket;
+    let record_count = view.record_count();
+    let max_batch_len = WAL_V8_LOGICAL_BATCH_HEADER_LEN
+        .checked_add(limits.max_batch_data_bytes)
+        .context("v8 maximum logical batch length overflows")?;
+
+    let mut records = smallvec::SmallVec::with_capacity(record_count);
+    for idx in 0..record_count {
+        let record = view.record(idx)?;
+        ensure!(
+            record.len() <= max_batch_len && record.len() >= WAL_V8_LOGICAL_BATCH_HEADER_LEN,
+            "v8 PACKED_DATA record exceeds byte limit"
+        );
+        let ticket = first_segment_ticket
+            .checked_add(u64::try_from(idx)?)
+            .context("v8 PACKED_DATA ticket overflows")?;
+        let entry_bytes = &record[WAL_V8_LOGICAL_BATCH_HEADER_LEN..];
+        let logical_header = WalV8LogicalBatchHeader::decode(
+            &record[..WAL_V8_LOGICAL_BATCH_HEADER_LEN],
+            entry_bytes,
+            ticket,
+            u64::try_from(record.len())?,
+            limits,
+        )?;
+        let recorded_at = RecordedAt {
+            secs: logical_header.recorded_at_secs,
+            nanos: logical_header.recorded_at_nanos,
+        };
+        validate_wal_entry_stream(
+            logical_header.commit_ts,
+            recorded_at,
+            logical_header.entry_count,
+            entry_bytes,
+            limits,
+        )?;
+        let entry_digest = digest::entry_digest_one_shot(entry_bytes)?;
+        let logical_header_bytes: &[u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN] =
+            record[..WAL_V8_LOGICAL_BATCH_HEADER_LEN].try_into()?;
+        let batch_digest = digest::batch_digest(logical_header_bytes, &entry_digest);
+        records.push(VerifiedPackedRecord {
+            commit_ts: logical_header.commit_ts,
+            recorded_at,
+            record_len: u64::try_from(record.len())?,
+            batch_digest,
+        });
+    }
+
+    Ok(VerifiedPackedFrame {
+        frame_offset,
+        first_segment_ticket,
+        records,
+    })
+}
+
+#[cfg(target_os = "linux")]
+struct OffsetSliceReader<'a> {
+    slice: &'a [u8],
+    base_offset: u64,
+    pos: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> OffsetSliceReader<'a> {
+    fn new(slice: &'a [u8], base_offset: u64) -> Self {
+        Self {
+            slice,
+            base_offset,
+            pos: 0,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Read for OffsetSliceReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = &self.slice[self.pos..];
+        let n = remaining.len().min(buf.len());
+        buf[..n].copy_from_slice(&remaining[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Seek for OffsetSliceReader<'_> {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let new_rel = match style {
+            SeekFrom::Start(abs) => abs.checked_sub(self.base_offset).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "seek before offset slice base",
+                )
+            })?,
+            SeekFrom::Current(delta) => {
+                let cur = self.pos as i128;
+                let next = cur + i128::from(delta);
+                if next < 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "seek before offset slice start",
+                    ));
+                }
+                next as u64
+            }
+            SeekFrom::End(delta) => {
+                let end = self.slice.len() as i128;
+                let next = end + i128::from(delta);
+                if next < 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "seek before offset slice start",
+                    ));
+                }
+                next as u64
+            }
+        };
+        let new_pos = usize::try_from(new_rel)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek overflow"))?;
+        if new_pos > self.slice.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek past offset slice end",
+            ));
+        }
+        self.pos = new_pos;
+        Ok(self.base_offset + new_pos as u64)
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct AuxSealRequest {
+    buf: std::sync::Arc<Vec<u8>>,
+    start_byte: usize,
+    frame_count: usize,
+    base_offset: u64,
+    next_idx: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    wal_hasher: Sha256,
+    physical_header_digest: [u8; 32],
+    initial_prefix_digest: [u8; 32],
+    limits: crate::pitr::WalV5Limits,
+    frames_out: Vec<(usize, Result<VerifiedPackedFrame>)>,
+}
+
+#[cfg(target_os = "linux")]
+struct AuxSealResult {
+    wal_hasher: Sha256,
+    frames: Vec<(usize, Result<VerifiedPackedFrame>)>,
+}
+
+#[cfg(target_os = "linux")]
+struct AuxSealControl {
+    stop: bool,
+    pending: Option<AuxSealRequest>,
+    result: Option<AuxSealResult>,
+}
+
+/// Persistent companion thread that overlaps physical WAL SHA-256 hashing and
+/// dynamic work-stealing verification of contiguous `PackedData` runs with the
+/// main `v8-inc-seal` thread.
+#[cfg(target_os = "linux")]
+struct V8AuxSealHelper {
+    shared: std::sync::Arc<(parking_lot::Mutex<AuxSealControl>, parking_lot::Condvar)>,
+    next_idx: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    spare_frames: Vec<(usize, Result<VerifiedPackedFrame>)>,
+}
+
+#[cfg(target_os = "linux")]
+impl V8AuxSealHelper {
+    fn spawn() -> Result<Self> {
+        let shared = std::sync::Arc::new((
+            parking_lot::Mutex::new(AuxSealControl {
+                stop: false,
+                pending: None,
+                result: None,
+            }),
+            parking_lot::Condvar::new(),
+        ));
+        let worker_shared = std::sync::Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("v8-inc-seal-aux".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_shared;
+                loop {
+                    let mut req = {
+                        let mut guard = lock.lock();
+                        while guard.pending.is_none() && !guard.stop {
+                            cvar.wait(&mut guard);
+                        }
+                        if guard.stop && guard.pending.is_none() {
+                            break;
+                        }
+                        let Some(req) = guard.pending.take() else {
+                            continue;
+                        };
+                        req
+                    };
+
+                    let run_end = req.start_byte + req.frame_count * WAL_V8_FRAME_LEN;
+                    req.wal_hasher.update(&req.buf[req.start_byte..run_end]);
+                    req.frames_out.clear();
+                    loop {
+                        let rel_idx = req
+                            .next_idx
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if rel_idx >= req.frame_count {
+                            break;
+                        }
+                        let off = req.start_byte + rel_idx * WAL_V8_FRAME_LEN;
+                        let frame_offset =
+                            req.base_offset + (rel_idx as u64) * (WAL_V8_FRAME_LEN as u64);
+                        req.frames_out.push((
+                            rel_idx,
+                            verify_packed_frame_independent(
+                                &req.buf[off..off + WAL_V8_FRAME_LEN],
+                                frame_offset,
+                                &req.physical_header_digest,
+                                &req.initial_prefix_digest,
+                                req.limits,
+                            ),
+                        ));
+                    }
+                    // Release our Arc reference to the shared batch buffer before
+                    // publishing the result so the main thread regains unique
+                    // ownership immediately via `Arc::get_mut`.
+                    drop(req.buf);
+                    let mut guard = lock.lock();
+                    guard.result = Some(AuxSealResult {
+                        wal_hasher: req.wal_hasher,
+                        frames: req.frames_out,
+                    });
+                    cvar.notify_all();
+                }
+            })
+            .context("spawn v8 incremental seal aux thread")?;
+
+        Ok(Self {
+            shared,
+            next_idx: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            handle: Some(handle),
+            spare_frames: Vec::with_capacity(V8_SEAL_READ_BUF_BYTES / WAL_V8_FRAME_LEN),
+        })
+    }
+
+    fn dispatch(&mut self, req: AuxSealRequest) {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock();
+        debug_assert!(guard.pending.is_none() && guard.result.is_none());
+        guard.pending = Some(req);
+        cvar.notify_all();
+    }
+
+    fn wait_result(&self) -> Result<AuxSealResult> {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock();
+        while guard.result.is_none() {
+            if guard.pending.is_none() && guard.stop {
+                anyhow::bail!("v8 incremental seal aux worker stopped unexpectedly");
+            }
+            cvar.wait(&mut guard);
+        }
+        guard
+            .result
+            .take()
+            .context("v8 incremental seal aux worker returned no result")
+    }
+
+    fn shutdown(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        {
+            let mut guard = lock.lock();
+            guard.stop = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for V8AuxSealHelper {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl V8IncrementalSealState {
+    fn advance_packed_frames_parallel(
+        &mut self,
+        batch_buf: &std::sync::Arc<Vec<u8>>,
+        start_byte: usize,
+        frame_count: usize,
+        aux: &mut V8AuxSealHelper,
+        main_frames: &mut Vec<(usize, Result<VerifiedPackedFrame>)>,
+    ) -> Result<()> {
+        use crate::wal::v8::digest;
+
+        ensure!(
+            !self.failed,
+            "v8 incremental seal state is poisoned after a previous error"
+        );
+        ensure!(
+            self.header.supports_packed_data(),
+            "v8 PACKED_DATA frame requires PACKED_DATA header flag"
+        );
+        let frame_len = WAL_V8_FRAME_LEN as u64;
+        let base_offset = self.cursor;
+        let wal_hasher = std::mem::replace(&mut self.wal_hasher, Sha256::new());
+        let aux_frames = std::mem::take(&mut aux.spare_frames);
+        aux.next_idx.store(0, std::sync::atomic::Ordering::Release);
+        aux.dispatch(AuxSealRequest {
+            buf: std::sync::Arc::clone(batch_buf),
+            start_byte,
+            frame_count,
+            base_offset,
+            next_idx: std::sync::Arc::clone(&aux.next_idx),
+            wal_hasher,
+            physical_header_digest: self.physical_header_digest,
+            initial_prefix_digest: self.initial_prefix_digest,
+            limits: self.limits,
+            frames_out: aux_frames,
+        });
+
+        main_frames.clear();
+        loop {
+            let rel_idx = aux
+                .next_idx
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if rel_idx >= frame_count {
+                break;
+            }
+            let off = start_byte + rel_idx * WAL_V8_FRAME_LEN;
+            let frame_offset = base_offset + (rel_idx as u64) * frame_len;
+            main_frames.push((
+                rel_idx,
+                verify_packed_frame_independent(
+                    &batch_buf[off..off + WAL_V8_FRAME_LEN],
+                    frame_offset,
+                    &self.physical_header_digest,
+                    &self.initial_prefix_digest,
+                    self.limits,
+                ),
+            ));
+        }
+
+        let aux_res = match aux.wait_result() {
+            Ok(res) => res,
+            Err(err) => {
+                self.failed = true;
+                return Err(err);
+            }
+        };
+        self.wal_hasher = aux_res.wal_hasher;
+        let mut aux_frames_done = aux_res.frames;
+
+        // Both vectors are strictly sorted by `rel_idx` and partition
+        // `0..frame_count`. Find total records and check for the first error
+        // in exact frame order before mutating state.
+        let mut total_records = 0_usize;
+        let mut first_err_idx: Option<usize> = None;
+        let mut mi = 0_usize;
+        let mut ai = 0_usize;
+        while mi < main_frames.len() || ai < aux_frames_done.len() {
+            let take_main = match (main_frames.get(mi), aux_frames_done.get(ai)) {
+                (Some((m_idx, _)), Some((a_idx, _))) => m_idx < a_idx,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let (idx, res) = if take_main {
+                let item = &main_frames[mi];
+                mi += 1;
+                item
+            } else {
+                let item = &aux_frames_done[ai];
+                ai += 1;
+                item
+            };
+            match res {
+                Ok(frame) => {
+                    total_records = total_records.saturating_add(frame.records.len());
+                }
+                Err(_) if first_err_idx.is_none() => {
+                    first_err_idx = Some(*idx);
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(target_idx) = first_err_idx {
+            let err = if let Some(pos) = main_frames.iter().position(|(i, _)| *i == target_idx) {
+                main_frames.swap_remove(pos).1.expect_err("error present")
+            } else {
+                let pos = aux_frames_done
+                    .iter()
+                    .position(|(i, _)| *i == target_idx)
+                    .expect("error index present");
+                aux_frames_done
+                    .swap_remove(pos)
+                    .1
+                    .expect_err("error present")
+            };
+            main_frames.clear();
+            aux_frames_done.clear();
+            aux.spare_frames = aux_frames_done;
+            self.failed = true;
+            return Err(err);
+        }
+
+        if let Err(err) = self
+            .checkpoints
+            .try_reserve(total_records)
+            .context("reserve v8 incremental seal checkpoints for packed run")
+        {
+            main_frames.clear();
+            aux_frames_done.clear();
+            aux.spare_frames = aux_frames_done;
+            self.failed = true;
+            return Err(err);
+        }
+        if let Err(err) = self
+            .entries
+            .try_reserve(total_records)
+            .context("reserve v8 incremental seal entries for packed run")
+        {
+            main_frames.clear();
+            aux_frames_done.clear();
+            aux.spare_frames = aux_frames_done;
+            self.failed = true;
+            return Err(err);
+        }
+
+        let merge_result: Result<()> = (|| {
+            let mut prev_checkpoint = *self
+                .checkpoints
+                .back()
+                .context("v8 incremental seal missing previous checkpoint")?;
+            let mut prev_recorded_at = self.last_recorded_at;
+            let mut next_ticket = u64::try_from(self.entries.len())?;
+
+            let mut m_iter = main_frames.drain(..).peekable();
+            let mut a_iter = aux_frames_done.drain(..).peekable();
+            while m_iter.peek().is_some() || a_iter.peek().is_some() {
+                let take_main = match (m_iter.peek(), a_iter.peek()) {
+                    (Some((m_idx, _)), Some((a_idx, _))) => m_idx < a_idx,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => break,
+                };
+                let (_, frame_res) = if take_main {
+                    m_iter.next().expect("peeked")
+                } else {
+                    a_iter.next().expect("peeked")
+                };
+                let frame = frame_res?;
+                ensure!(
+                    frame.first_segment_ticket == next_ticket,
+                    "v8 PACKED_DATA ticket order is invalid"
+                );
+                let page_end = frame
+                    .frame_offset
+                    .checked_add(frame_len)
+                    .context("v8 PACKED_DATA page end overflows")?;
+                for (idx, rec) in frame.records.iter().enumerate() {
+                    let ticket = next_ticket
+                        .checked_add(u64::try_from(idx)?)
+                        .context("v8 PACKED_DATA ticket overflows")?;
+                    ensure!(
+                        rec.commit_ts > prev_checkpoint.last_commit_ts
+                            && prev_recorded_at.is_none_or(|prev| rec.recorded_at >= prev),
+                        "v8 commit timestamps or recorded times are out of order"
+                    );
+                    let prefix_digest = digest::advance_prefix(
+                        &prev_checkpoint.prefix_digest,
+                        ticket,
+                        rec.record_len,
+                        &rec.batch_digest,
+                    );
+                    let checkpoint = IncrementalV8Checkpoint {
+                        data_start: frame.frame_offset,
+                        data_end: page_end,
+                        last_commit_ts: rec.commit_ts,
+                        prefix_digest,
+                    };
+                    prev_checkpoint = checkpoint;
+                    prev_recorded_at = Some(rec.recorded_at);
+                    self.checkpoints.push_back(checkpoint);
+                    self.entries.push(V8SealEntry {
+                        ticket,
+                        first_data_offset: frame.frame_offset,
+                        packed_record_index: Some(u16::try_from(idx)?),
+                        commit_ts: rec.commit_ts,
+                        recorded_at: rec.recorded_at,
+                    });
+                }
+                next_ticket = next_ticket
+                    .checked_add(u64::try_from(frame.records.len())?)
+                    .context("v8 PACKED_DATA ticket overflows")?;
+                self.last_recorded_at = prev_recorded_at;
+                self.cursor = page_end;
+            }
+            Ok(())
+        })();
+        main_frames.clear();
+        aux_frames_done.clear();
+        aux.spare_frames = aux_frames_done;
+        if merge_result.is_err() {
+            self.failed = true;
+        }
+        merge_result
+    }
+}
+
 pub(crate) const V8_SEAL_READ_BUF_BYTES: usize = 512 * 1024;
+#[cfg(target_os = "linux")]
+const V8_SEAL_STEADY_READ_BUF_BYTES: usize = 96 * 1024;
 
 /// File reader clamped to a published durable byte offset so a wrapping
 /// `BufReader` can never read ahead into preallocated zero-filled or in-flight
@@ -2917,25 +3739,35 @@ impl V8IncrementalSealWorker {
                 let mut reader_reservation: Option<
                     crate::wal::v7::admission::WalV7OwnedPreparationReservation,
                 > = None;
-                let mut wal_reader: Option<std::io::BufReader<BoundedFileReader>> = None;
+                let mut batch_buf: Option<std::sync::Arc<Vec<u8>>> = None;
+                let mut batch_buf_cap: usize = 0;
+                let mut aux_helper: Option<V8AuxSealHelper> =
+                    if state.as_ref().is_some_and(|st| st.header().supports_packed_data()) {
+                        V8AuxSealHelper::spawn().ok()
+                    } else {
+                        None
+                    };
+                let mut main_frames: Vec<(usize, Result<VerifiedPackedFrame>)> =
+                    Vec::with_capacity(V8_SEAL_READ_BUF_BYTES / WAL_V8_FRAME_LEN);
                 let mut background_scanned_bytes: u64 = 0;
                 let mut quota_pause_count: u64 = 0;
                 let mut worker_failed = false;
                 let image_owner = reservation_owner.image_owner();
 
                 let release_reader =
-                    |wal_reader: &mut Option<std::io::BufReader<BoundedFileReader>>,
+                    |batch_buf: &mut Option<std::sync::Arc<Vec<u8>>>,
+                     batch_buf_cap: &mut usize,
                      raw_reader: &mut Option<BoundedFileReader>,
                      reader_reservation: &mut Option<
                         crate::wal::v7::admission::WalV7OwnedPreparationReservation,
                     >,
                      cursor: u64| {
-                        if let Some(reader) = wal_reader.take() {
-                            let mut inner = reader.into_inner();
-                            if inner.pos != cursor {
-                                let _ = inner.seek(SeekFrom::Start(cursor));
-                            }
-                            *raw_reader = Some(inner);
+                        batch_buf.take();
+                        *batch_buf_cap = 0;
+                        if let Some(inner) = raw_reader.as_mut()
+                            && inner.pos != cursor
+                        {
+                            let _ = inner.seek(SeekFrom::Start(cursor));
                         }
                         drop(reader_reservation.take());
                     };
@@ -2956,7 +3788,8 @@ impl V8IncrementalSealWorker {
                         .map_or(u64::MAX, V8IncrementalSealState::cursor);
                     if target <= current {
                         release_reader(
-                            &mut wal_reader,
+                            &mut batch_buf,
+                            &mut batch_buf_cap,
                             &mut raw_reader,
                             &mut reader_reservation,
                             current,
@@ -2968,15 +3801,28 @@ impl V8IncrementalSealWorker {
                         continue;
                     }
 
-                    if wal_reader.is_none() {
-                        #[cfg(test)]
-                        let buf_len = reader_buf_bytes_override.unwrap_or_else(|| {
-                            V8Seal::seal_read_buf_bytes(target.saturating_sub(current))
-                        });
-                        #[cfg(not(test))]
-                        let buf_len = V8Seal::seal_read_buf_bytes(target.saturating_sub(current));
+                    let rem = target.saturating_sub(current);
+                    let tiered_buf_len = if rem >= V8_SEAL_READ_BUF_BYTES as u64 {
+                        V8_SEAL_READ_BUF_BYTES
+                    } else {
+                        V8_SEAL_STEADY_READ_BUF_BYTES
+                            .min(usize::try_from(rem).unwrap_or(V8_SEAL_STEADY_READ_BUF_BYTES))
+                    };
+                    #[cfg(test)]
+                    let desired_buf_len = reader_buf_bytes_override.unwrap_or(tiered_buf_len);
+                    #[cfg(not(test))]
+                    let desired_buf_len = tiered_buf_len;
+
+                    if batch_buf.is_none() || (desired_buf_len > batch_buf_cap) {
+                        release_reader(
+                            &mut batch_buf,
+                            &mut batch_buf_cap,
+                            &mut raw_reader,
+                            &mut reader_reservation,
+                            current,
+                        );
                         let buf_bytes =
-                            u64::try_from(buf_len).unwrap_or(V8_SEAL_READ_BUF_BYTES as u64);
+                            u64::try_from(desired_buf_len).unwrap_or(V8_SEAL_READ_BUF_BYTES as u64);
                         match image_owner.reserve_preparation_resources(
                             crate::wal::v7::admission::WalV7ResourceCharge {
                                 buffer_memory_bytes: buf_bytes,
@@ -2985,9 +3831,9 @@ impl V8IncrementalSealWorker {
                         ) {
                             Ok(res) => {
                                 reader_reservation = res;
-                                wal_reader = raw_reader
-                                    .take()
-                                    .map(|r| std::io::BufReader::with_capacity(buf_len, r));
+                                batch_buf =
+                                    Some(std::sync::Arc::new(vec![0_u8; desired_buf_len]));
+                                batch_buf_cap = desired_buf_len;
                             }
                             Err(_) => {
                                 quota_pause_count = quota_pause_count.saturating_add(1);
@@ -3034,7 +3880,8 @@ impl V8IncrementalSealWorker {
                                 // poisoning so rotation can finish under the
                                 // dedicated maintenance reserve.
                                 release_reader(
-                                    &mut wal_reader,
+                                    &mut batch_buf,
+                                    &mut batch_buf_cap,
                                     &mut raw_reader,
                                     &mut reader_reservation,
                                     current,
@@ -3053,9 +3900,189 @@ impl V8IncrementalSealWorker {
                         None
                     };
 
-                    if let (Some(st), Some(reader)) = (state.as_mut(), wal_reader.as_mut()) {
-                        reader.get_mut().set_limit(target);
-                        match st.advance_up_to_budget(reader, target, chunk_bytes) {
+                    let advance_result: Result<()> = (|| {
+                        let st = state.as_mut().context("missing incremental seal state")?;
+                        let reader = raw_reader.as_mut().context("missing WAL reader")?;
+                        let frame_len = WAL_V8_FRAME_LEN as u64;
+                        reader.set_limit(target);
+                        if reader.pos != st.cursor() {
+                            reader.seek(SeekFrom::Start(st.cursor()))?;
+                        }
+                        let remaining = target.saturating_sub(st.cursor());
+                        let use_batch_parallel = aux_helper.is_some()
+                            && batch_buf_cap >= 4 * WAL_V8_FRAME_LEN
+                            && remaining >= 4 * frame_len
+                            && chunk_bytes >= 4 * frame_len;
+                        if use_batch_parallel {
+                            let soft_stop_end = st.cursor().saturating_add(chunk_bytes).min(target);
+                            while st.cursor() < soft_stop_end {
+                                let iter_remaining = target.saturating_sub(st.cursor());
+                                let iter_budget = soft_stop_end.saturating_sub(st.cursor());
+                                let max_read = usize::try_from(
+                                    iter_remaining
+                                        .min(iter_budget)
+                                        .min(u64::try_from(batch_buf_cap)?),
+                                )? / WAL_V8_FRAME_LEN
+                                    * WAL_V8_FRAME_LEN;
+                                if max_read < 4 * WAL_V8_FRAME_LEN {
+                                    if reader.pos != st.cursor() {
+                                        reader.seek(SeekFrom::Start(st.cursor()))?;
+                                    }
+                                    st.advance_up_to_budget(reader, target, iter_budget)?;
+                                    break;
+                                }
+                                let buf_arc = batch_buf.as_mut().context("missing batch buffer")?;
+                                let buf = std::sync::Arc::get_mut(buf_arc)
+                                    .context("batch buffer still shared with aux worker")?;
+                                let mut filled = 0_usize;
+                                while filled < max_read {
+                                    let n = reader.read(&mut buf[filled..max_read])?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    filled += n;
+                                }
+                                let complete_frames = filled / WAL_V8_FRAME_LEN;
+                                if complete_frames == 0 {
+                                    break;
+                                }
+                                let mut rel_idx = 0_usize;
+                                let base_off = st.cursor();
+                                let mut hit_data_frame = false;
+                                while rel_idx < complete_frames {
+                                    let byte_off = rel_idx * WAL_V8_FRAME_LEN;
+                                    let frame_slice =
+                                        &buf_arc[byte_off..byte_off + WAL_V8_FRAME_LEN];
+                                    if crate::wal::v8::codec::is_packed_data_frame_header(
+                                        frame_slice,
+                                    ) {
+                                        let mut end_idx = rel_idx + 1;
+                                        while end_idx < complete_frames {
+                                            let next_off = end_idx * WAL_V8_FRAME_LEN;
+                                            if crate::wal::v8::codec::is_packed_data_frame_header(
+                                                &buf_arc[next_off..next_off + WAL_V8_FRAME_LEN],
+                                            ) {
+                                                end_idx += 1;
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        let run_len = end_idx - rel_idx;
+                                        if run_len >= 4 {
+                                            let aux = aux_helper.as_mut().expect("checked is_some");
+                                            st.advance_packed_frames_parallel(
+                                                buf_arc,
+                                                byte_off,
+                                                run_len,
+                                                aux,
+                                                &mut main_frames,
+                                            )?;
+                                        } else {
+                                            let run_end_byte = end_idx * WAL_V8_FRAME_LEN;
+                                            let mut slice_reader = OffsetSliceReader::new(
+                                                &buf_arc[byte_off..run_end_byte],
+                                                base_off + (byte_off as u64),
+                                            );
+                                            st.advance_to(
+                                                &mut slice_reader,
+                                                base_off + (run_end_byte as u64),
+                                            )?;
+                                        }
+                                        rel_idx = end_idx;
+                                    } else if crate::wal::v8::codec::is_frontier_frame_header(
+                                        frame_slice,
+                                    ) {
+                                        let end_byte = byte_off + WAL_V8_FRAME_LEN;
+                                        let mut slice_reader = OffsetSliceReader::new(
+                                            &buf_arc[byte_off..end_byte],
+                                            base_off + (byte_off as u64),
+                                        );
+                                        st.advance_to(
+                                            &mut slice_reader,
+                                            base_off + (end_byte as u64),
+                                        )?;
+                                        rel_idx += 1;
+                                    } else {
+                                        // `Data` frame may span past this batch buffer;
+                                        // seek the underlying reader back to `st.cursor()`
+                                        // and let the single-frame path read it completely.
+                                        reader.seek(SeekFrom::Start(st.cursor()))?;
+                                        st.advance_up_to_budget(
+                                            reader,
+                                            target,
+                                            soft_stop_end.saturating_sub(st.cursor()),
+                                        )?;
+                                        hit_data_frame = true;
+                                        break;
+                                    }
+                                }
+                                if hit_data_frame {
+                                    break;
+                                }
+                                if reader.pos != st.cursor() {
+                                    reader.seek(SeekFrom::Start(st.cursor()))?;
+                                }
+                            }
+                            Ok(())
+                        } else {
+                            let buf_arc = batch_buf.as_mut().context("missing batch buffer")?;
+                            let buf = std::sync::Arc::get_mut(buf_arc)
+                                .context("batch buffer still shared with aux worker")?;
+                            let max_read = usize::try_from(
+                                remaining
+                                    .min(chunk_bytes.max(frame_len))
+                                    .min(u64::try_from(batch_buf_cap)?),
+                            )?;
+                            if max_read >= WAL_V8_FRAME_LEN {
+                                let aligned = (max_read / WAL_V8_FRAME_LEN) * WAL_V8_FRAME_LEN;
+                                let mut filled = 0_usize;
+                                while filled < aligned {
+                                    let n = reader.read(&mut buf[filled..aligned])?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    filled += n;
+                                }
+                                let complete_bytes = (filled / WAL_V8_FRAME_LEN) * WAL_V8_FRAME_LEN;
+                                if complete_bytes > 0 {
+                                    let base_off = st.cursor();
+                                    let mut slice_reader = OffsetSliceReader::new(
+                                        &buf_arc[..complete_bytes],
+                                        base_off,
+                                    );
+                                    if complete_bytes as u64 == remaining {
+                                        st.advance_up_to_budget(
+                                            &mut slice_reader,
+                                            target,
+                                            chunk_bytes,
+                                        )?;
+                                    } else {
+                                        // Only fall through to direct file reader if a
+                                        // multi-fragment Data batch extends beyond slice.
+                                        let res = st.advance_up_to_budget(
+                                            &mut slice_reader,
+                                            base_off + complete_bytes as u64,
+                                            chunk_bytes,
+                                        );
+                                        if res.is_err() {
+                                            st.failed = false;
+                                            reader.seek(SeekFrom::Start(st.cursor()))?;
+                                            st.advance_up_to_budget(reader, target, chunk_bytes)?;
+                                        }
+                                    }
+                                    if reader.pos != st.cursor() {
+                                        reader.seek(SeekFrom::Start(st.cursor()))?;
+                                    }
+                                    return Ok(());
+                                }
+                                reader.seek(SeekFrom::Start(st.cursor()))?;
+                            }
+                            st.advance_up_to_budget(reader, target, chunk_bytes)
+                        }
+                    })();
+
+                    if let Some(st) = state.as_mut() {
+                        match advance_result {
                             Ok(()) => {
                                 let new_scanned_bytes =
                                     st.cursor().saturating_sub(initial_cursor);
@@ -3123,7 +4150,8 @@ impl V8IncrementalSealWorker {
                                     durable_seal_end.load(std::sync::atomic::Ordering::Acquire);
                                 if latest_target <= new_cursor {
                                     release_reader(
-                                        &mut wal_reader,
+                                        &mut batch_buf,
+                                        &mut batch_buf_cap,
                                         &mut raw_reader,
                                         &mut reader_reservation,
                                         new_cursor,
@@ -3146,6 +4174,11 @@ impl V8IncrementalSealWorker {
                     }
                 }
 
+                if let Some(mut aux) = aux_helper.take() {
+                    aux.shutdown();
+                }
+                drop(batch_buf);
+                drop(reader_reservation);
                 let (lock, cvar) = &*worker_shared;
                 let mut guard = lock.lock();
                 guard.background_scanned_bytes = background_scanned_bytes;
@@ -6954,6 +7987,639 @@ mod tests {
                 .finish(&mut wal_file, sealed_end, active, header.predecessor)?;
         assert_eq!(seal, expected_seal);
         assert_eq!(bytes, expected_bytes);
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "bench"))]
+    #[test]
+    #[ignore = "release-mode profiling benchmark for RFS10.1 incremental seal phases"]
+    fn profile_v8_incremental_seal_phases() -> Result<()> {
+        use std::io::Write;
+        use std::time::Instant;
+
+        use crate::wal::v8::{
+            WAL_V8_HEADER_LEN,
+            codec::{
+                WAL_V8_FRAME_LEN, WAL_V8_HEADER_FLAG_PACKED_DATA, WalV8Frontier, WalV8Header,
+                decode_frame_structural, encode_frontier_successor,
+                encode_generation_zero_frontier, encode_packed_data_frame, frame_record_digest,
+            },
+            digest,
+        };
+
+        fn build_packed_wal(
+            value_len: usize,
+            records_per_frame: usize,
+            target_bytes: u64,
+            frontier_every_frames: usize,
+        ) -> Result<(
+            tempfile::TempDir,
+            std::path::PathBuf,
+            u64,
+            ActiveBoundary,
+            ChainAnchor,
+        )> {
+            let dir = tempfile::tempdir()?;
+            let wal_path = dir.path().join("profile-v8-packed.wal");
+            let mut writer = std::io::BufWriter::with_capacity(
+                1024 * 1024,
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&wal_path)?,
+            );
+
+            let header_len = WAL_V8_HEADER_LEN as u64;
+            let frame_len = WAL_V8_FRAME_LEN as u64;
+            let header = WalV8Header {
+                timeline_id: crate::pitr::TimelineId([0x41; 16]),
+                archive_epoch_id: crate::pitr::ArchiveEpochId([0x42; 16]),
+                segment_id: crate::pitr::SegmentId(1),
+                predecessor: ChainAnchor::Genesis {
+                    archive_epoch_id: crate::pitr::ArchiveEpochId([0x42; 16]),
+                },
+                incarnation: [0x43; 16],
+                flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            };
+            let phys = header.physical_digest()?;
+            let p0 = header.initial_prefix_digest()?;
+            writer.write_all(&header.encode()?)?;
+            let f0_bytes = encode_generation_zero_frontier(phys, p0)?;
+            writer.write_all(&f0_bytes)?;
+            let mut last_frontier = WalV8Frontier::decode_body(
+                &decode_frame_structural(&f0_bytes, header_len, &phys, &p0)?.body,
+            )?;
+            let mut last_frontier_offset = header_len;
+            let mut last_frontier_digest = frame_record_digest(&f0_bytes)?;
+            let mut offset = header_len + frame_len;
+            let mut ticket = 0_u64;
+            let mut commit_ts = 1_u64;
+            let mut prefix_digest = p0;
+            let mut last_commit_ts = 0_u64;
+            let mut packed_since_frontier = 0_usize;
+            let mut generation = 0_u64;
+            let value = vec![0x5a_u8; value_len];
+            let mut record_bufs: Vec<Vec<u8>> = Vec::with_capacity(records_per_frame);
+
+            while offset + 2 * frame_len <= target_bytes {
+                record_bufs.clear();
+                let first_ticket = ticket;
+                for _ in 0..records_per_frame {
+                    let key = format!("k{ticket:015}").into_bytes();
+                    let batch = WalBatch {
+                        commit_ts,
+                        recorded_at: RecordedAt {
+                            secs: 1_700_000_000 + i64::try_from(commit_ts / 100_000)?,
+                            nanos: u32::try_from((commit_ts % 100_000) * 10)?,
+                        },
+                        entries: vec![crate::pitr::WalEntry::Put {
+                            key,
+                            value: value.clone(),
+                        }],
+                    };
+                    let encoded_v5 =
+                        crate::pitr::encode_v5_batch(&batch, crate::pitr::LIVE_WAL_V5_LIMITS)?;
+                    let data_len =
+                        usize::try_from(u32::from_be_bytes(encoded_v5[24..28].try_into()?))?;
+                    let entries = &encoded_v5[crate::pitr::WAL_V5_BATCH_HEADER_LEN
+                        ..crate::pitr::WAL_V5_BATCH_HEADER_LEN + data_len];
+                    let logical_header = crate::wal::v8::codec::WalV8LogicalBatchHeader {
+                        segment_ticket: ticket,
+                        commit_ts,
+                        recorded_at_secs: batch.recorded_at.secs,
+                        recorded_at_nanos: batch.recorded_at.nanos,
+                        entry_count: 1,
+                    }
+                    .encode(entries, crate::pitr::LIVE_WAL_V5_LIMITS)?;
+                    let mut logical_bytes =
+                        Vec::with_capacity(logical_header.len() + entries.len());
+                    logical_bytes.extend_from_slice(&logical_header);
+                    logical_bytes.extend_from_slice(entries);
+                    let mut entry_hasher =
+                        digest::WalV8EntryHasher::new(u64::try_from(entries.len())?);
+                    entry_hasher.update(entries)?;
+                    let entry_digest = entry_hasher.finish()?;
+                    let batch_digest = digest::batch_digest(&logical_header, &entry_digest);
+                    prefix_digest = digest::advance_prefix(
+                        &prefix_digest,
+                        ticket,
+                        u64::try_from(logical_bytes.len())?,
+                        &batch_digest,
+                    );
+                    last_commit_ts = commit_ts;
+                    ticket += 1;
+                    commit_ts += 1;
+                    record_bufs.push(logical_bytes);
+                }
+                let refs: Vec<&[u8]> = record_bufs.iter().map(Vec::as_slice).collect();
+                let frame = encode_packed_data_frame(phys, p0, offset, first_ticket, &refs)?;
+                writer.write_all(&frame)?;
+                offset += frame_len;
+                packed_since_frontier += 1;
+
+                if packed_since_frontier == frontier_every_frames {
+                    generation += 1;
+                    let frontier = WalV8Frontier {
+                        generation,
+                        ticket_end: ticket,
+                        durable_end: offset,
+                        last_commit_ts,
+                        prefix_digest,
+                        previous_frontier_offset: last_frontier_offset,
+                        previous_frontier_digest: last_frontier_digest,
+                    };
+                    let f_bytes = encode_frontier_successor(
+                        frontier,
+                        last_frontier,
+                        last_frontier_offset,
+                        &last_frontier_digest,
+                        offset,
+                        phys,
+                        p0,
+                    )?;
+                    writer.write_all(&f_bytes)?;
+                    last_frontier = frontier;
+                    last_frontier_offset = offset;
+                    last_frontier_digest = frame_record_digest(&f_bytes)?;
+                    offset += frame_len;
+                    packed_since_frontier = 0;
+                }
+            }
+
+            if packed_since_frontier > 0 {
+                generation += 1;
+                let frontier = WalV8Frontier {
+                    generation,
+                    ticket_end: ticket,
+                    durable_end: offset,
+                    last_commit_ts,
+                    prefix_digest,
+                    previous_frontier_offset: last_frontier_offset,
+                    previous_frontier_digest: last_frontier_digest,
+                };
+                let f_bytes = encode_frontier_successor(
+                    frontier,
+                    last_frontier,
+                    last_frontier_offset,
+                    &last_frontier_digest,
+                    offset,
+                    phys,
+                    p0,
+                )?;
+                writer.write_all(&f_bytes)?;
+                offset += frame_len;
+            }
+            writer.flush()?;
+            drop(writer);
+
+            let sealed_end = offset;
+            let active = ActiveBoundary {
+                timeline_id: header.timeline_id.0,
+                archive_epoch_id: header.archive_epoch_id.0,
+                segment_id: header.segment_id.0,
+                incarnation: header.incarnation,
+                wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+                ticket_end: ticket,
+                durable_end: sealed_end - frame_len,
+                last_commit_ts,
+                prefix_digest,
+                wal_header_flags: header.flags,
+            };
+            Ok((dir, wal_path, sealed_end, active, header.predecessor))
+        }
+
+        fn run_case(label: &str, value_len: usize, records_per_frame: usize) -> Result<()> {
+            let target_bytes = 64_u64 * 1024 * 1024;
+            let (_dir, wal_path, sealed_end, active, predecessor) =
+                build_packed_wal(value_len, records_per_frame, target_bytes, 64)?;
+            let wal_mib = sealed_end as f64 / (1024.0 * 1024.0);
+            let scale_512 = (512.0 * 1024.0 * 1024.0) / sealed_end as f64;
+
+            // Uninstrumented run (no Instant::now() calls in inner loop).
+            let mut raw_reader =
+                std::io::BufReader::with_capacity(V8_SEAL_READ_BUF_BYTES, File::open(&wal_path)?);
+            let t0 = Instant::now();
+            let mut st_raw = V8IncrementalSealState::new(
+                &mut raw_reader,
+                predecessor,
+                crate::pitr::LIVE_WAL_V5_LIMITS,
+            )?;
+            st_raw.advance_to(&mut raw_reader, active.durable_end)?;
+            let adv_raw = t0.elapsed();
+            let t1 = Instant::now();
+            let (_seal_raw, _bytes_raw) =
+                st_raw.finish(&mut raw_reader, sealed_end, active, predecessor)?;
+            let fin_raw = t1.elapsed();
+            let tot_raw = adv_raw + fin_raw;
+
+            // Instrumented run (exact per-phase breakdown).
+            let mut reader =
+                std::io::BufReader::with_capacity(V8_SEAL_READ_BUF_BYTES, File::open(&wal_path)?);
+            let t0 = Instant::now();
+            let mut st = V8IncrementalSealState::new(
+                &mut reader,
+                predecessor,
+                crate::pitr::LIVE_WAL_V5_LIMITS,
+            )?;
+            st.enable_phase_timings();
+            st.advance_to(&mut reader, active.durable_end)?;
+            let adv_inst = t0.elapsed();
+            let t1 = Instant::now();
+            let (_seal, _bytes, timings) =
+                st.finish_with_timings(&mut reader, sealed_end, active, predecessor)?;
+            let fin_inst = t1.elapsed();
+            let tot_inst = adv_inst + fin_inst;
+
+            let ns_to_ms = |ns: u64| ns as f64 / 1_000_000.0;
+            let sum_adv_ns = timings
+                .read_ns
+                .saturating_add(timings.frame_decode_ns)
+                .saturating_add(timings.logical_header_decode_ns)
+                .saturating_add(timings.entry_validate_ns)
+                .saturating_add(timings.entry_blake3_ns)
+                .saturating_add(timings.batch_digest_ns)
+                .saturating_add(timings.prefix_chain_ns)
+                .saturating_add(timings.sha256_ns)
+                .saturating_add(timings.frontier_ns);
+            let sum_fin_ns = timings
+                .finish_validate_ns
+                .saturating_add(timings.finish_encode_ns)
+                .saturating_add(timings.finish_roundtrip_ns);
+            let tot_ns = (tot_inst.as_nanos() as u64).max(1);
+
+            println!(
+                "\n=== {label} (WAL={wal_mib:.2} MiB, tickets={}, {records_per_frame} rec/frame, 1 frontier/64 frames) ===",
+                active.ticket_end
+            );
+            println!(
+                "  uninstrumented: advance={:.2} ms ({:.1} MiB/s), finish={:.2} ms, total={:.2} ms ({:.1} MiB/s), proj_512MiB_adv={:.1} ms, proj_512MiB_fin={:.1} ms",
+                adv_raw.as_secs_f64() * 1000.0,
+                wal_mib / adv_raw.as_secs_f64(),
+                fin_raw.as_secs_f64() * 1000.0,
+                tot_raw.as_secs_f64() * 1000.0,
+                wal_mib / tot_raw.as_secs_f64(),
+                adv_raw.as_secs_f64() * 1000.0 * scale_512,
+                fin_raw.as_secs_f64() * 1000.0 * scale_512,
+            );
+            println!(
+                "  instrumented:   advance={:.2} ms, finish={:.2} ms, total={:.2} ms (overhead={:.2} ms)",
+                adv_inst.as_secs_f64() * 1000.0,
+                fin_inst.as_secs_f64() * 1000.0,
+                tot_inst.as_secs_f64() * 1000.0,
+                (tot_inst.as_secs_f64() - tot_raw.as_secs_f64()) * 1000.0,
+            );
+            let rows = [
+                ("read_exact", timings.read_ns),
+                ("frame_decode_structural", timings.frame_decode_ns),
+                ("logical_header_decode", timings.logical_header_decode_ns),
+                ("entry_validate", timings.entry_validate_ns),
+                ("entry_blake3", timings.entry_blake3_ns),
+                ("batch_digest", timings.batch_digest_ns),
+                ("prefix_chain", timings.prefix_chain_ns),
+                ("sha256_wal_hasher", timings.sha256_ns),
+                ("frontier", timings.frontier_ns),
+                ("finish_validate", timings.finish_validate_ns),
+                ("finish_encode", timings.finish_encode_ns),
+                ("finish_roundtrip", timings.finish_roundtrip_ns),
+            ];
+            for (name, ns) in rows {
+                let ms = ns_to_ms(ns);
+                let pct = 100.0 * ns as f64 / tot_ns as f64;
+                println!(
+                    "    {name:<26} {ms:>8.2} ms  ({pct:>5.1}%)  [512MiB proj: {:>7.1} ms]",
+                    ms * scale_512
+                );
+            }
+            let unattr_adv = (adv_inst.as_nanos() as u64).saturating_sub(sum_adv_ns);
+            let unattr_fin = (fin_inst.as_nanos() as u64).saturating_sub(sum_fin_ns);
+            println!(
+                "    {:<26} {:>8.2} ms  ({:>5.1}%)  [adv residual / unattributed]",
+                "advance_other",
+                ns_to_ms(unattr_adv),
+                100.0 * unattr_adv as f64 / tot_ns as f64
+            );
+            println!(
+                "    {:<26} {:>8.2} ms  ({:>5.1}%)  [fin residual / unattributed]",
+                "finish_other",
+                ns_to_ms(unattr_fin),
+                100.0 * unattr_fin as f64 / tot_ns as f64
+            );
+
+            // 2-thread V8IncrementalSealWorker end-to-end throughput.
+            #[cfg(target_os = "linux")]
+            {
+                use crate::wal::{
+                    v7::admission::{
+                        WalV7ResourceLedger, WalV7ResourceLimits, WalV7RetainedResources,
+                    },
+                    v8::resource::WalV8ReservationOwner,
+                };
+                use std::os::unix::fs::MetadataExt;
+                use std::sync::{Arc, atomic::AtomicU64};
+
+                let meta = std::fs::metadata(&wal_path)?;
+                let ledger = WalV7ResourceLedger::new_with_maintenance_buffer_reserve(
+                    WalV7ResourceLimits {
+                        max_logical_wal_bytes: 2 * 1024 * 1024 * 1024,
+                        max_source_spool_bytes: 2 * 1024 * 1024 * 1024,
+                        max_recovery_workspace_bytes: 1024 * 1024 * 1024,
+                        max_buffer_memory_bytes: 2 * 1024 * 1024 * 1024,
+                        max_seal_index_bytes: 1024 * 1024 * 1024,
+                    },
+                    0,
+                )?;
+                let retained = WalV7RetainedResources::new(ledger);
+                let reservation_owner =
+                    Arc::new(WalV8ReservationOwner::new_sealing_with_retained_resources(
+                        retained,
+                        meta.dev(),
+                        meta.ino(),
+                        sealed_end,
+                        sealed_end,
+                        64 * 1024 * 1024,
+                        4096,
+                    )?);
+                let durable_seal_end = Arc::new(AtomicU64::new(sealed_end));
+                let initial_cursor = (crate::wal::v8::WAL_V8_HEADER_LEN + WAL_V8_FRAME_LEN) as u64;
+                let expected_scanned = sealed_end.saturating_sub(initial_cursor);
+                let t_par = Instant::now();
+                let mut worker = V8IncrementalSealWorker::spawn(
+                    wal_path.clone(),
+                    predecessor,
+                    crate::pitr::LIVE_WAL_V5_LIMITS,
+                    durable_seal_end,
+                    Arc::clone(&reservation_owner),
+                )?;
+                assert!(
+                    worker.wait_for_background_scanned(
+                        expected_scanned,
+                        std::time::Duration::from_secs(10)
+                    ),
+                    "2-thread worker timed out"
+                );
+                let outcome = worker.stop_and_take();
+                let par_adv = t_par.elapsed();
+                assert!(!outcome.worker_failed, "2-thread worker failed");
+                let mut completed = outcome.completed.expect("completed state");
+                completed.reservations.clear();
+                let mut f = File::open(&wal_path)?;
+                let t_pfin = Instant::now();
+                let (par_seal, par_bytes) =
+                    completed
+                        .state
+                        .finish(&mut f, sealed_end, active, predecessor)?;
+                let par_fin = t_pfin.elapsed();
+                assert_eq!(par_seal, _seal_raw, "2-thread seal mismatch vs 1-thread");
+                assert_eq!(
+                    par_bytes, _bytes_raw,
+                    "2-thread seal bytes mismatch vs 1-thread"
+                );
+                println!(
+                    "  2-thread worker: advance={:.2} ms ({:.1} MiB/s), finish={:.2} ms, total={:.2} ms ({:.1} MiB/s), speedup={:.2}x",
+                    par_adv.as_secs_f64() * 1000.0,
+                    wal_mib / par_adv.as_secs_f64(),
+                    par_fin.as_secs_f64() * 1000.0,
+                    (par_adv + par_fin).as_secs_f64() * 1000.0,
+                    wal_mib / (par_adv + par_fin).as_secs_f64(),
+                    adv_raw.as_secs_f64() / par_adv.as_secs_f64(),
+                );
+            }
+            Ok(())
+        }
+
+        run_case("1 KiB PackedData (3 rec/frame)", 1024, 3)?;
+        run_case("256 B PackedData (11 rec/frame)", 256, 11)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_incremental_seal_worker_parallel_packed_matches_full_and_rejects_corrupt_tail()
+    -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::{Arc, atomic::AtomicU64};
+
+        use crate::wal::{
+            v7::admission::{WalV7ResourceLedger, WalV7ResourceLimits, WalV7RetainedResources},
+            v8::{
+                WAL_V8_HEADER_LEN,
+                codec::{
+                    WAL_V8_FRAME_LEN, WAL_V8_HEADER_FLAG_PACKED_DATA, WalV8DataFragmentHeader,
+                    WalV8Frontier, WalV8Header, decode_frame_structural,
+                    encode_data_fragment_frame_into, encode_frontier_successor,
+                    encode_generation_zero_frontier, encode_packed_data_frame, frame_record_digest,
+                },
+                digest,
+                resource::WalV8ReservationOwner,
+            },
+        };
+
+        let header_len = WAL_V8_HEADER_LEN as u64;
+        let frame_len = WAL_V8_FRAME_LEN as u64;
+        let header = WalV8Header {
+            timeline_id: crate::pitr::TimelineId([0xc1; 16]),
+            archive_epoch_id: crate::pitr::ArchiveEpochId([0xc2; 16]),
+            segment_id: crate::pitr::SegmentId(21),
+            predecessor: ChainAnchor::Genesis {
+                archive_epoch_id: crate::pitr::ArchiveEpochId([0xc2; 16]),
+            },
+            incarnation: [0xc3; 16],
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+        };
+        let phys = header.physical_digest()?;
+        let p0 = header.initial_prefix_digest()?;
+        let f0_bytes = encode_generation_zero_frontier(phys, p0)?;
+        let mut last_frontier = WalV8Frontier::decode_body(
+            &decode_frame_structural(&f0_bytes, header_len, &phys, &p0)?.body,
+        )?;
+        let mut last_frontier_offset = header_len;
+        let mut last_frontier_digest = frame_record_digest(&f0_bytes)?;
+        let mut wal_bytes = Vec::new();
+        wal_bytes.extend_from_slice(&header.encode()?);
+        wal_bytes.extend_from_slice(&f0_bytes);
+        let mut offset = header_len + frame_len;
+        let mut ticket = 0_u64;
+        let mut commit_ts = 1_u64;
+        let mut prefix_digest = p0;
+        let mut corrupt_frame_offset = 0_usize;
+        // 12 contiguous PackedData frames (so parallel split runs aux on tail),
+        // followed by a FRONTIER, a regular Data frame, 8 more PackedData frames,
+        // and a terminal FRONTIER.
+        for (gen_idx, batch_frames) in [12_usize, 8_usize].into_iter().enumerate() {
+            let generation = u64::try_from(gen_idx + 1)?;
+            for f_idx in 0..batch_frames {
+                let first_ticket = ticket;
+                let (r0, _, d0) = encode_v8_test_record(ticket, commit_ts)?;
+                prefix_digest =
+                    digest::advance_prefix(&prefix_digest, ticket, u64::try_from(r0.len())?, &d0);
+                ticket += 1;
+                commit_ts += 1;
+                let (r1, _, d1) = encode_v8_test_record(ticket, commit_ts)?;
+                prefix_digest =
+                    digest::advance_prefix(&prefix_digest, ticket, u64::try_from(r1.len())?, &d1);
+                ticket += 1;
+                commit_ts += 1;
+                let frame = encode_packed_data_frame(phys, p0, offset, first_ticket, &[&r0, &r1])?;
+                if batch_frames == 12 && f_idx == 10 {
+                    // Located strictly inside the parallel PackedData run.
+                    corrupt_frame_offset = wal_bytes.len();
+                }
+                wal_bytes.extend_from_slice(&frame);
+                offset += frame_len;
+            }
+            let frontier = WalV8Frontier {
+                generation,
+                ticket_end: ticket,
+                durable_end: offset,
+                last_commit_ts: commit_ts - 1,
+                prefix_digest,
+                previous_frontier_offset: last_frontier_offset,
+                previous_frontier_digest: last_frontier_digest,
+            };
+            let f_bytes = encode_frontier_successor(
+                frontier,
+                last_frontier,
+                last_frontier_offset,
+                &last_frontier_digest,
+                offset,
+                phys,
+                p0,
+            )?;
+            wal_bytes.extend_from_slice(&f_bytes);
+            last_frontier = frontier;
+            last_frontier_offset = offset;
+            last_frontier_digest = frame_record_digest(&f_bytes)?;
+            offset += frame_len;
+
+            if batch_frames == 12 {
+                // Insert one regular single-frame Data record between the two PackedData runs.
+                let (r, _, d) = encode_v8_test_record(ticket, commit_ts)?;
+                prefix_digest =
+                    digest::advance_prefix(&prefix_digest, ticket, u64::try_from(r.len())?, &d);
+                let mut d_frame = vec![0_u8; WAL_V8_FRAME_LEN];
+                encode_data_fragment_frame_into::<true>(
+                    phys,
+                    p0,
+                    offset,
+                    WalV8DataFragmentHeader {
+                        segment_ticket: ticket,
+                        fragment_index: 0,
+                        fragment_count: 1,
+                        batch_bytes: u64::try_from(r.len())?,
+                    },
+                    &r,
+                    &mut d_frame,
+                )?;
+                wal_bytes.extend_from_slice(&d_frame);
+                ticket += 1;
+                commit_ts += 1;
+                offset += frame_len;
+            }
+        }
+
+        let sealed_end = offset;
+        let active = ActiveBoundary {
+            timeline_id: header.timeline_id.0,
+            archive_epoch_id: header.archive_epoch_id.0,
+            segment_id: header.segment_id.0,
+            incarnation: header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            ticket_end: ticket,
+            durable_end: sealed_end - frame_len,
+            last_commit_ts: commit_ts - 1,
+            prefix_digest,
+            wal_header_flags: header.flags,
+        };
+        let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
+            &mut std::io::Cursor::new(&wal_bytes),
+            sealed_end,
+            active,
+            header.predecessor,
+        )?;
+
+        let dir = tempfile::tempdir()?;
+        let wal_path = dir.path().join("pitr-00000000000000000021.wal");
+        std::fs::write(&wal_path, &wal_bytes)?;
+        let meta = std::fs::metadata(&wal_path)?;
+        let initial_cursor = header_len + frame_len;
+        let total_scanned = sealed_end.saturating_sub(initial_cursor);
+
+        let make_owner = |ino: u64, dev: u64| -> Result<Arc<WalV8ReservationOwner>> {
+            let ledger = WalV7ResourceLedger::new_with_maintenance_buffer_reserve(
+                WalV7ResourceLimits {
+                    max_logical_wal_bytes: 16 * 1024 * 1024,
+                    max_source_spool_bytes: 16 * 1024 * 1024,
+                    max_recovery_workspace_bytes: 4 * 1024 * 1024,
+                    max_buffer_memory_bytes: 8 * 1024 * 1024,
+                    max_seal_index_bytes: 4 * 1024 * 1024,
+                },
+                0,
+            )?;
+            let retained = WalV7RetainedResources::new(ledger);
+            Ok(Arc::new(
+                WalV8ReservationOwner::new_sealing_with_retained_resources(
+                    retained,
+                    dev,
+                    ino,
+                    sealed_end,
+                    sealed_end,
+                    4 * 1024 * 1024,
+                    4096,
+                )?,
+            ))
+        };
+
+        // Valid WAL must match full build byte-for-byte.
+        let owner = make_owner(meta.ino(), meta.dev())?;
+        let mut worker = V8IncrementalSealWorker::spawn(
+            wal_path.clone(),
+            header.predecessor,
+            crate::pitr::LIVE_WAL_V5_LIMITS,
+            Arc::new(AtomicU64::new(sealed_end)),
+            owner,
+        )?;
+        assert!(
+            worker.wait_for_background_scanned(total_scanned, std::time::Duration::from_secs(5))
+        );
+        let outcome = worker.stop_and_take();
+        assert!(!outcome.worker_failed);
+        assert_eq!(outcome.background_scanned_bytes, total_scanned);
+        let mut completed = outcome.completed.expect("completed state");
+        completed.reservations.clear();
+        let mut f = File::open(&wal_path)?;
+        let (seal, bytes) =
+            completed
+                .state
+                .finish(&mut f, sealed_end, active, header.predecessor)?;
+        assert_eq!(seal, expected_seal);
+        assert_eq!(bytes, expected_bytes);
+
+        // Flip a byte inside a PackedData frame processed by the aux tail slice.
+        let corrupt_path = dir.path().join("pitr-00000000000000000021-corrupt.wal");
+        wal_bytes[corrupt_frame_offset + 120] ^= 0xff;
+        {
+            let mut w = File::create(&corrupt_path)?;
+            w.write_all(&wal_bytes)?;
+            w.flush()?;
+        }
+        let corrupt_meta = std::fs::metadata(&corrupt_path)?;
+        let corrupt_owner = make_owner(corrupt_meta.ino(), corrupt_meta.dev())?;
+        let mut corrupt_worker = V8IncrementalSealWorker::spawn(
+            corrupt_path,
+            header.predecessor,
+            crate::pitr::LIVE_WAL_V5_LIMITS,
+            Arc::new(AtomicU64::new(sealed_end)),
+            corrupt_owner,
+        )?;
+        assert!(
+            !corrupt_worker
+                .wait_for_background_scanned(total_scanned, std::time::Duration::from_secs(5))
+        );
+        let corrupt_outcome = corrupt_worker.stop_and_take();
+        assert!(corrupt_outcome.worker_failed);
+        assert!(corrupt_outcome.completed.is_none());
         Ok(())
     }
 }

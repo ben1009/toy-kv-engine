@@ -213,6 +213,29 @@ pub(crate) fn initial_prefix_digest(header_seed: &WalV8Digest) -> WalV8Digest {
     hash_parts(INIT_DOMAIN, &[header_seed])
 }
 
+/// Compute the canonical v8 entry digest for a complete entry stream.
+/// Uses a single-call stack buffer for records fitting within a packed frame
+/// (up to `WAL_V8_PACKED_MAX_RECORD_BYTES`), falling back to the streaming
+/// `WalV8EntryHasher` for larger batches.
+pub(crate) fn entry_digest_one_shot(entry_bytes: &[u8]) -> Result<WalV8Digest> {
+    const PREFIX_LEN: usize = ENTRIES_DOMAIN.len() + 8;
+    const STACK_CAP: usize = PREFIX_LEN + super::codec::WAL_V8_PACKED_MAX_RECORD_BYTES;
+
+    let entry_len_u64 = u64::try_from(entry_bytes.len())?;
+    if entry_bytes.len() <= super::codec::WAL_V8_PACKED_MAX_RECORD_BYTES {
+        let mut buf = [0_u8; STACK_CAP];
+        buf[..ENTRIES_DOMAIN.len()].copy_from_slice(ENTRIES_DOMAIN);
+        buf[ENTRIES_DOMAIN.len()..PREFIX_LEN].copy_from_slice(&entry_len_u64.to_be_bytes());
+        let total = PREFIX_LEN + entry_bytes.len();
+        buf[PREFIX_LEN..total].copy_from_slice(entry_bytes);
+        return Ok(*blake3::hash(&buf[..total]).as_bytes());
+    }
+
+    let mut hasher = WalV8EntryHasher::new(entry_len_u64);
+    hasher.update(entry_bytes)?;
+    hasher.finish()
+}
+
 /// Bind the exact canonical logical batch header to its canonical entry digest.
 ///
 /// The caller must validate the header, entry stream, CRCs and declared length,
@@ -221,7 +244,20 @@ pub(crate) fn batch_digest(
     logical_header: &[u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN],
     entry_digest: &WalV8Digest,
 ) -> WalV8Digest {
-    hash_parts(BATCH_DOMAIN, &[logical_header, entry_digest])
+    const INPUT_LEN: usize =
+        BATCH_DOMAIN.len() + WAL_V8_LOGICAL_BATCH_HEADER_LEN + WAL_V8_DIGEST_LEN;
+    let mut input = [0_u8; INPUT_LEN];
+    let mut offset = 0;
+
+    input[offset..offset + BATCH_DOMAIN.len()].copy_from_slice(BATCH_DOMAIN);
+    offset += BATCH_DOMAIN.len();
+    input[offset..offset + WAL_V8_LOGICAL_BATCH_HEADER_LEN].copy_from_slice(logical_header);
+    offset += WAL_V8_LOGICAL_BATCH_HEADER_LEN;
+    input[offset..offset + WAL_V8_DIGEST_LEN].copy_from_slice(entry_digest);
+    offset += WAL_V8_DIGEST_LEN;
+    debug_assert_eq!(offset, INPUT_LEN);
+
+    *blake3::hash(&input).as_bytes()
 }
 
 /// Advance the logical prefix using RFC 026's fixed 113-byte ordered link.
@@ -583,5 +619,36 @@ mod tests {
         );
         assert_ne!(result, advance_prefix(&[0; 32], ticket, length, &batch));
         assert_ne!(result, advance_prefix(&previous, ticket, length, &[0; 32]));
+    }
+
+    #[test]
+    fn entry_digest_one_shot_and_batch_digest_match_streaming() -> Result<()> {
+        for len in [
+            0,
+            1,
+            256,
+            1024,
+            super::super::codec::WAL_V8_PACKED_MAX_RECORD_BYTES,
+            4096,
+        ] {
+            let data: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 255) as u8).collect();
+            let mut hasher = WalV8EntryHasher::new(u64::try_from(data.len())?);
+            hasher.update(&data)?;
+            let expected = hasher.finish()?;
+            assert_eq!(
+                entry_digest_one_shot(&data)?,
+                expected,
+                "entry_digest_one_shot mismatch for length {len}"
+            );
+        }
+
+        let logical_header: [u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN] =
+            std::array::from_fn(|i| (i as u8).wrapping_mul(5).wrapping_add(3));
+        let entry_digest: WalV8Digest = std::array::from_fn(|i| 255 - i as u8);
+        assert_eq!(
+            batch_digest(&logical_header, &entry_digest),
+            hash_parts(BATCH_DOMAIN, &[&logical_header, &entry_digest])
+        );
+        Ok(())
     }
 }

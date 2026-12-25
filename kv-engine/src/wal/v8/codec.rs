@@ -706,10 +706,24 @@ pub(crate) struct DecodedWalV8Frame {
     pub(crate) body: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DecodedWalV8FrameRef<'a> {
+    pub(crate) kind: WalV8FrameKind,
+    pub(crate) physical_header_digest: [u8; 32],
+    pub(crate) frame_offset: u64,
+    pub(crate) body: &'a [u8],
+}
+
 pub(crate) fn is_frontier_frame_header(input: &[u8]) -> bool {
     input.len() >= 12
         && input[..8] == WAL_V8_FRAME_MAGIC
         && u16::from_be_bytes([input[10], input[11]]) == WAL_V8_FRAME_KIND_FRONTIER
+}
+
+pub(crate) fn is_packed_data_frame_header(input: &[u8]) -> bool {
+    input.len() >= 12
+        && input[..8] == WAL_V8_FRAME_MAGIC
+        && u16::from_be_bytes([input[10], input[11]]) == WAL_V8_FRAME_KIND_PACKED_DATA
 }
 
 /// Encode a frame with the v8 common 64-byte envelope and zero padding.
@@ -1026,14 +1040,15 @@ pub(crate) fn finish_preencoded_data_fragment_frame_in_place(
     Ok(())
 }
 
-/// Decode and validate a frame envelope. This does not prove DATA fragment
-/// sequence completeness or a nonzero FRONTIER's predecessor chain.
-pub(crate) fn decode_frame_structural(
-    input: &[u8],
+/// Decode and validate a frame envelope without allocating a body buffer.
+/// This does not prove DATA fragment sequence completeness or a nonzero
+/// FRONTIER's predecessor chain.
+pub(crate) fn decode_frame_structural_ref<'a>(
+    input: &'a [u8],
     actual_offset: u64,
     expected_physical_header_digest: &[u8; 32],
     initial_prefix_digest: &digest::WalV8Digest,
-) -> Result<DecodedWalV8Frame> {
+) -> Result<DecodedWalV8FrameRef<'a>> {
     ensure!(
         input.len() == WAL_V8_FRAME_LEN,
         "invalid v8 WAL frame length"
@@ -1081,11 +1096,34 @@ pub(crate) fn decode_frame_structural(
     let body = &input[WAL_V8_FRAME_HEADER_LEN..body_end];
     kind.validate_position(body, initial_prefix_digest, actual_offset)?;
 
-    Ok(DecodedWalV8Frame {
+    Ok(DecodedWalV8FrameRef {
         kind,
         physical_header_digest,
         frame_offset: actual_offset,
-        body: body.to_vec(),
+        body,
+    })
+}
+
+/// Decode and validate a frame envelope. This does not prove DATA fragment
+/// sequence completeness or a nonzero FRONTIER's predecessor chain.
+pub(crate) fn decode_frame_structural(
+    input: &[u8],
+    actual_offset: u64,
+    expected_physical_header_digest: &[u8; 32],
+    initial_prefix_digest: &digest::WalV8Digest,
+) -> Result<DecodedWalV8Frame> {
+    let frame = decode_frame_structural_ref(
+        input,
+        actual_offset,
+        expected_physical_header_digest,
+        initial_prefix_digest,
+    )?;
+
+    Ok(DecodedWalV8Frame {
+        kind: frame.kind,
+        physical_header_digest: frame.physical_header_digest,
+        frame_offset: frame.frame_offset,
+        body: frame.body.to_vec(),
     })
 }
 
