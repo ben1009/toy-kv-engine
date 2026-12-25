@@ -3467,10 +3467,36 @@ impl V8IncrementalSealState {
         let mut aux_batch_done = aux_res.batch;
 
         // Both vectors are strictly sorted by `rel_idx` and partition
-        // `0..frame_count`. Find total records and check for the first error
-        // in exact frame order before mutating state.
+        // `0..frame_count`. Validate ticket and timestamp continuity in exact
+        // frame order alongside independent verification errors so an earlier
+        // continuity error is never masked by a later frame's decode/CRC error.
         let mut total_records = 0_usize;
-        let mut first_err_idx: Option<usize> = None;
+        let mut expected_ticket = match u64::try_from(self.entries.len()) {
+            Ok(ticket) => ticket,
+            Err(err) => {
+                main_batch.clear();
+                aux_batch_done.clear();
+                aux.spare_batch = aux_batch_done;
+                self.failed = true;
+                return Err(err.into());
+            }
+        };
+        let mut expected_last_commit_ts = match self
+            .checkpoints
+            .back()
+            .context("v8 incremental seal missing previous checkpoint")
+        {
+            Ok(cp) => cp.last_commit_ts,
+            Err(err) => {
+                main_batch.clear();
+                aux_batch_done.clear();
+                aux.spare_batch = aux_batch_done;
+                self.failed = true;
+                return Err(err);
+            }
+        };
+        let mut expected_recorded_at = self.last_recorded_at;
+        let mut first_err: Option<anyhow::Error> = None;
         let mut mi = 0_usize;
         let mut ai = 0_usize;
         while mi < main_batch.frames.len() || ai < aux_batch_done.frames.len() {
@@ -3480,45 +3506,75 @@ impl V8IncrementalSealState {
                 (None, Some(_)) => false,
                 (None, None) => break,
             };
-            let (idx, res) = if take_main {
-                let item = &main_batch.frames[mi];
+            let (is_main, pos) = if take_main {
+                let p = mi;
                 mi += 1;
-                item
+                (true, p)
             } else {
-                let item = &aux_batch_done.frames[ai];
+                let p = ai;
                 ai += 1;
-                item
+                (false, p)
             };
-            match res {
+            let (frame_res, rec_slice) = if is_main {
+                (&main_batch.frames[pos].1, &main_batch.records)
+            } else {
+                (&aux_batch_done.frames[pos].1, &aux_batch_done.records)
+            };
+            match frame_res {
                 Ok(frame) => {
+                    if frame.first_segment_ticket != expected_ticket {
+                        first_err = Some(anyhow::anyhow!("v8 PACKED_DATA ticket order is invalid"));
+                        break;
+                    }
+                    let frame_records =
+                        &rec_slice[frame.record_start..frame.record_start + frame.record_len];
+                    for rec in frame_records {
+                        if rec.commit_ts <= expected_last_commit_ts
+                            || expected_recorded_at.is_some_and(|prev| rec.recorded_at < prev)
+                        {
+                            first_err = Some(anyhow::anyhow!(
+                                "v8 commit timestamps or recorded times are out of order"
+                            ));
+                            break;
+                        }
+                        expected_last_commit_ts = rec.commit_ts;
+                        expected_recorded_at = Some(rec.recorded_at);
+                    }
+                    if first_err.is_some() {
+                        break;
+                    }
+                    match u64::try_from(frame.record_len)
+                        .ok()
+                        .and_then(|n| expected_ticket.checked_add(n))
+                    {
+                        Some(next) => expected_ticket = next,
+                        None => {
+                            first_err = Some(anyhow::anyhow!("v8 PACKED_DATA ticket overflows"));
+                            break;
+                        }
+                    }
                     total_records = total_records.saturating_add(frame.record_len);
                 }
-                Err(_) if first_err_idx.is_none() => {
-                    first_err_idx = Some(*idx);
+                Err(_) => {
+                    let err = if is_main {
+                        main_batch
+                            .frames
+                            .swap_remove(pos)
+                            .1
+                            .expect_err("error present")
+                    } else {
+                        aux_batch_done
+                            .frames
+                            .swap_remove(pos)
+                            .1
+                            .expect_err("error present")
+                    };
+                    first_err = Some(err);
+                    break;
                 }
-                Err(_) => {}
             }
         }
-        if let Some(target_idx) = first_err_idx {
-            let err =
-                if let Some(pos) = main_batch.frames.iter().position(|(i, _)| *i == target_idx) {
-                    main_batch
-                        .frames
-                        .swap_remove(pos)
-                        .1
-                        .expect_err("error present")
-                } else {
-                    let pos = aux_batch_done
-                        .frames
-                        .iter()
-                        .position(|(i, _)| *i == target_idx)
-                        .expect("error index present");
-                    aux_batch_done
-                        .frames
-                        .swap_remove(pos)
-                        .1
-                        .expect_err("error present")
-                };
+        if let Some(err) = first_err {
             main_batch.clear();
             aux_batch_done.clear();
             aux.spare_batch = aux_batch_done;
@@ -4015,7 +4071,11 @@ impl V8IncrementalSealWorker {
                                 }
                                 let complete_frames = filled / WAL_V8_FRAME_LEN;
                                 if complete_frames == 0 {
-                                    break;
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        "truncated v8 WAL during parallel incremental seal read",
+                                    )
+                                    .into());
                                 }
                                 let mut rel_idx = 0_usize;
                                 let base_off = st.cursor();
@@ -4242,11 +4302,14 @@ impl V8IncrementalSealWorker {
                                         }
                                     }
                                 }
-                                // Any remaining scratch_reservation is dropped
-                                // here, returning decode scratch (and the reader
-                                // buffer once caught up to durable_seal_end) to
-                                // foreground writers BEFORE publishing scanned
-                                // progress.
+                                // Release per-batch verification vectors and any
+                                // remaining scratch_reservation before publishing
+                                // scanned progress so no uncharged scratch remains
+                                // while the worker is idle or waiting for quota.
+                                main_batch.release_memory();
+                                if let Some(aux) = aux_helper.as_mut() {
+                                    aux.spare_batch.release_memory();
+                                }
                                 drop(scratch_reservation);
                                 let new_cursor = st.cursor();
                                 #[cfg(test)]
