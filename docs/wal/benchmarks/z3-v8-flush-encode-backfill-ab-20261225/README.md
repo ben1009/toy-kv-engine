@@ -11,7 +11,7 @@ Both arms run true zero-env production defaults on a single NVMe Local SSD (`/de
 | Metric | 1 KiB A (RFS7) | 1 KiB B (RFS8) | 1 KiB Delta | 256 B A (RFS7) | 256 B B (RFS8) | 256 B Delta |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | TPS (mean) | 178,576 | **188,346** | **+5.47%** (3/3 wins) | 254,286 | **256,742** | **+0.97%** (2/3 wins) |
-| P99 latency (ms) | 7.52 | 8.43 | +11.99% (0/3 wins) | 3.92 | **3.86** | **−1.74%** (3/3 wins) |
+| P99 latency (ms) | 7.52 | 8.42 | +11.99% (0/3 wins) | 3.92 | **3.85** | **−1.74%** (3/3 wins) |
 | P99.9 latency (ms) | 117.37 | **88.63** | **−24.48%** (3/3 wins) | 5.76 | **5.64** | **−2.00%** (2/3 wins) |
 | Max latency (ms) | 1,139.28 | **668.08** | **−41.36%** (3/3 wins) | 153.02 | 158.50 | +3.58% (1/3 wins) |
 | Drain elapsed (ms) | 2.98 | 3.61 | +21.17% | 2.23 | 2.20 | −1.32% |
@@ -78,7 +78,9 @@ All per-span averages below are **window-clipped span averages** computed using 
 | `archive_read_source` total (ms) | 195.80 | 285.59 |
 | `archive_verify_objects` total (ms) | 271.68 | 438.93 |
 | `archive_stage_and_sync` total (ms) | 9,478.43 | 5,038.60 |
-| `pitr_archive_total` total (ms) | 9,946.34 (16 spans, 621.65 ms/span; **620.26 ms/seg** across 15 rotation events) | 5,766.12 (8 spans, 720.77 ms/span; **641.20 ms/seg** across 8 rotation events) |
+| `pitr_archive_total` total (ms) | 9,946.34 (16 spans, 621.65 ms/span; **664.56 ms/seg** across 14 archived rotation events\*\*) | 5,766.12 (8 spans, 720.77 ms/span; **732.80 ms/seg** across 7 archived rotation events\*\*) |
+
+\*\* Both 30s sustained runs had one late rotation event that started near the 30s cutoff without completing an archive inside the window (`seg 17 → 18` at `29,668.6 ms` on `1 KiB` and `seg 9 → 10` at `29,239.2 ms` on `256 B`, both with `archive_clipped_ms = 0.0`). Excluding that incomplete terminal event gives **664.56 ms/seg** (`9,303.90 ms / 14`) on `1 KiB` and **732.80 ms/seg** (`5,129.60 ms / 7`) on `256 B`.
 
 Across **all 39 rotation events** (8 Arm A, 31 Arm B), `archive_queue_depth_at_enqueue` stayed `1/4` (`bp_wait_max = 0.0005 ms`).
 
@@ -87,7 +89,7 @@ Across **all 39 rotation events** (8 Arm A, 31 Arm B), `archive_queue_depth_at_e
 1. **Full flush ledger closed (<0.1% unexplained)**: In 30s `1 KiB`, `flush_encode_sst` (`9,507.08 ms`) + `flush_build_trailer` (`342.39 ms`) + `flush_sync_sst` (`50.03 ms`) + `flush_backfill_cache` (`148.18 ms`) = `10,047.68 ms` vs `flush_build_sst = 10,054.93 ms` (**7.25 ms / <0.1% residual** across 14 flushes, down from `~2.68 s` unattributed in RFS7).
 2. **`flush_build_sst` dropped −33.9% (`1,085.7 → 718.2 ms/span`), slashing `1 KiB` Max latency −41.4% (`1,139 → 668 ms`) and `256 B` 30s Max −47.0% (`1,153 → 611 ms`)**: Capping backfill collection at `block_cache_capacity` (8,192 blocks) also cut `1 KiB` Peak RSS by **−1,281 MiB (−37.5%, 3,418 → 2,137 MiB)** while raising `1 KiB` formal TPS to **188,346 TPS (+5.47%, 3/3 wins)**.
 3. **Coalesced 256 KiB SHA-256 returned hashing to baseline (`271.71 ms/span` on `1 KiB`, `159.01 ms/span` on `256 B`)**, removing the `~10–17 ms/SST` per-block call overhead from RFS7.
-4. **Remaining bottleneck if pushing past 190k–200k TPS**: `flush_build_sst` (`~718 ms/span`, driven by `flush_encode_sst` at `~679 ms/span` including ~272 ms SHA-256 + ~407 ms skiplist scan & block encoding) and `v8-pitr-archive` (`~620 ms/seg`, single-threaded 512 MiB SHA-256 + copy) are now balanced at roughly ~1/3 CPU duty each (`flush` 33.5% vs `archive` 32.8% in 30s `1 KiB`). End-to-end sustained `1 KiB` TPS has progressed from **~36k (pre-RFS3)** to **188.3k (3/3 wins, peak 191.3k)**.
+4. **Remaining bottleneck if pushing past 190k–200k TPS**: `flush_build_sst` (`~718 ms/span`, driven by `flush_encode_sst` at `~679 ms/span` including ~272 ms SHA-256 + ~407 ms skiplist scan & block encoding) and `v8-pitr-archive` (`~665 ms/seg`, single-threaded 512 MiB SHA-256 + copy) are now balanced at roughly ~1/3 CPU duty each (`flush` 33.5% vs `archive` 32.8% in 30s `1 KiB`). End-to-end `1 KiB` TPS has progressed from **~36k (pre-RFS1 / RFS0 baseline, #842)** to **188.3k (3/3 wins, peak 191.3k)**.
 
 ## Artifacts & Verification
 
