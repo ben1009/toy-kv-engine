@@ -21,6 +21,7 @@ use crate::{
         ChainAnchor, RecordedAt, WAL_V5_ALIGNMENT, WAL_V5_HEADER_LEN, WalBatch, WalV5Header,
         WalV5Limits, decode_wal_entry_stream,
         manifest::{ActiveBoundary, ImmutableBoundary},
+        validate_wal_entry_stream,
     },
     wal::v7::{
         codec::{
@@ -2266,10 +2267,14 @@ impl V8IncrementalSealState {
             return Ok(());
         }
 
-        reader
-            .seek(SeekFrom::Start(self.cursor))
-            .context("seek v8 WAL cursor for incremental seal advance")?;
+        if reader.stream_position()? != self.cursor {
+            reader
+                .seek(SeekFrom::Start(self.cursor))
+                .context("seek v8 WAL cursor for incremental seal advance")?;
+        }
         let mut frame_bytes = [0_u8; WAL_V8_FRAME_LEN];
+        let mut page_checkpoints = Vec::new();
+        let mut page_entries = Vec::new();
         let max_batch_len = WAL_V8_LOGICAL_BATCH_HEADER_LEN
             .checked_add(self.limits.max_batch_data_bytes)
             .context("v8 maximum logical batch length overflows")?;
@@ -2368,7 +2373,7 @@ impl V8IncrementalSealState {
                         secs: logical_header.recorded_at_secs,
                         nanos: logical_header.recorded_at_nanos,
                     };
-                    let batch = decode_wal_entry_stream(
+                    validate_wal_entry_stream(
                         logical_header.commit_ts,
                         recorded_at,
                         logical_header.entry_count,
@@ -2380,10 +2385,8 @@ impl V8IncrementalSealState {
                         .back()
                         .context("v8 incremental seal missing previous checkpoint")?;
                     ensure!(
-                        batch.commit_ts > previous.last_commit_ts
-                            && self
-                                .last_recorded_at
-                                .is_none_or(|prev| batch.recorded_at >= prev),
+                        logical_header.commit_ts > previous.last_commit_ts
+                            && self.last_recorded_at.is_none_or(|prev| recorded_at >= prev),
                         "v8 commit timestamps or recorded times are out of order"
                     );
                     let mut entry_hasher = WalV8EntryHasher::new(u64::try_from(entry_bytes.len())?);
@@ -2408,17 +2411,17 @@ impl V8IncrementalSealState {
                     self.checkpoints.push_back(IncrementalV8Checkpoint {
                         data_start: frame_offset,
                         data_end: batch_end,
-                        last_commit_ts: batch.commit_ts,
+                        last_commit_ts: logical_header.commit_ts,
                         prefix_digest,
                     });
                     self.entries.push(V8SealEntry {
                         ticket: expected_ticket,
                         first_data_offset: frame_offset,
                         packed_record_index: None,
-                        commit_ts: batch.commit_ts,
-                        recorded_at: batch.recorded_at,
+                        commit_ts: logical_header.commit_ts,
+                        recorded_at,
                     });
-                    self.last_recorded_at = Some(batch.recorded_at);
+                    self.last_recorded_at = Some(recorded_at);
                     self.cursor = batch_end;
                 }
                 WalV8FrameKind::PackedData => {
@@ -2440,8 +2443,14 @@ impl V8IncrementalSealState {
                         "v8 PACKED_DATA ticket order is invalid"
                     );
                     let record_count = view.record_count();
-                    let mut page_checkpoints = Vec::with_capacity(record_count);
-                    let mut page_entries = Vec::with_capacity(record_count);
+                    page_checkpoints.clear();
+                    page_entries.clear();
+                    page_checkpoints
+                        .try_reserve(record_count)
+                        .context("reserve v8 packed page checkpoints buffer")?;
+                    page_entries
+                        .try_reserve(record_count)
+                        .context("reserve v8 packed page entries buffer")?;
                     let mut prev_checkpoint = *self
                         .checkpoints
                         .back()
@@ -2470,7 +2479,7 @@ impl V8IncrementalSealState {
                             secs: logical_header.recorded_at_secs,
                             nanos: logical_header.recorded_at_nanos,
                         };
-                        let batch = decode_wal_entry_stream(
+                        validate_wal_entry_stream(
                             logical_header.commit_ts,
                             recorded_at,
                             logical_header.entry_count,
@@ -2478,8 +2487,8 @@ impl V8IncrementalSealState {
                             self.limits,
                         )?;
                         ensure!(
-                            batch.commit_ts > prev_checkpoint.last_commit_ts
-                                && prev_recorded_at.is_none_or(|prev| batch.recorded_at >= prev),
+                            logical_header.commit_ts > prev_checkpoint.last_commit_ts
+                                && prev_recorded_at.is_none_or(|prev| recorded_at >= prev),
                             "v8 commit timestamps or recorded times are out of order"
                         );
                         let mut entry_hasher =
@@ -2499,18 +2508,18 @@ impl V8IncrementalSealState {
                         let checkpoint = IncrementalV8Checkpoint {
                             data_start: frame_offset,
                             data_end: page_end,
-                            last_commit_ts: batch.commit_ts,
+                            last_commit_ts: logical_header.commit_ts,
                             prefix_digest,
                         };
                         prev_checkpoint = checkpoint;
-                        prev_recorded_at = Some(batch.recorded_at);
+                        prev_recorded_at = Some(recorded_at);
                         page_checkpoints.push(checkpoint);
                         page_entries.push(V8SealEntry {
                             ticket,
                             first_data_offset: frame_offset,
                             packed_record_index: Some(u16::try_from(idx)?),
-                            commit_ts: batch.commit_ts,
-                            recorded_at: batch.recorded_at,
+                            commit_ts: logical_header.commit_ts,
+                            recorded_at,
                         });
                     }
 
@@ -2521,8 +2530,8 @@ impl V8IncrementalSealState {
                         .try_reserve(page_entries.len())
                         .context("reserve v8 incremental seal entries for packed page")?;
                     self.wal_hasher.update(frame_bytes);
-                    self.checkpoints.extend(page_checkpoints);
-                    self.entries.extend(page_entries);
+                    self.checkpoints.extend(page_checkpoints.drain(..));
+                    self.entries.append(&mut page_entries);
                     self.last_recorded_at = prev_recorded_at;
                     self.cursor = page_end;
                 }
@@ -2735,10 +2744,12 @@ pub(crate) struct V8IncrementalSealWorker {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+pub(crate) const V8_SEAL_READ_BUF_BYTES: usize = 512 * 1024;
+
 #[cfg(target_os = "linux")]
 impl V8IncrementalSealWorker {
     const CHUNK_BYTES: u64 = 4 * 1024 * 1024;
-    const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
+    const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
 
     pub(crate) fn spawn(
         wal_path: std::path::PathBuf,
@@ -2764,6 +2775,7 @@ impl V8IncrementalSealWorker {
         let initial_state =
             V8IncrementalSealState::new(&mut wal_file, expected_predecessor, limits)?;
         let initial_cursor = initial_state.cursor();
+        let mut wal_reader = std::io::BufReader::with_capacity(V8_SEAL_READ_BUF_BYTES, wal_file);
 
         let shared = std::sync::Arc::new((
             parking_lot::Mutex::new(V8IncrementalSealWorkerControl {
@@ -2859,7 +2871,7 @@ impl V8IncrementalSealWorker {
                     };
 
                     if let Some(st) = state.as_mut() {
-                        match st.advance_up_to_budget(&mut wal_file, target, Self::CHUNK_BYTES) {
+                        match st.advance_up_to_budget(&mut wal_reader, target, Self::CHUNK_BYTES) {
                             Ok(()) => {
                                 let new_scanned_bytes =
                                     st.cursor().saturating_sub(initial_cursor);

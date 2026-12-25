@@ -9839,7 +9839,7 @@ impl KvEngine {
         // Phase 1 (no queue permit required): handle recovery/uncertainty and
         // reclaim already-Reclaimable sources BEFORE checking whether a new
         // rotation is needed (including when the active WAL is empty).
-        let needs_rotation = {
+        let rotation_target: Option<Arc<MemTable>> = {
             let _barrier = self.pitr_barrier_lock.lock();
             self.inner.lifecycle.ensure_open()?;
             let state = self.pitr_manifest_state.lock().clone();
@@ -9894,7 +9894,7 @@ impl KvEngine {
                 return Ok(());
             }
             let active_memtable = self.inner.state.load().memtable.clone();
-            if !active_memtable.uses_v8_wal() || active_memtable.is_empty() {
+            let needs_rotation = if !active_memtable.uses_v8_wal() || active_memtable.is_empty() {
                 false
             } else if rotate_if_nonempty {
                 true
@@ -9915,15 +9915,25 @@ impl KvEngine {
                         || active_memtable.pitr_rotation_needed()
                 });
                 timer_due || size_due
-            }
+            };
+            needs_rotation.then_some(active_memtable)
         };
 
-        if !needs_rotation {
+        let Some(active_memtable) = rotation_target else {
+            return Ok(());
+        };
+        if self
+            .inner
+            .v8_rotation_singleflight
+            .lock()
+            .as_ref()
+            .is_some_and(|flight| flight.memtable_id == active_memtable.id())
+        {
             return Ok(());
         }
 
         let _ = self.rotate_v8_active_segment_async(
-            None,
+            Some(&active_memtable),
             Some(requested_segment_id),
             rotate_if_nonempty,
         )?;
@@ -9961,6 +9971,22 @@ impl KvEngine {
             }
         };
         let backpressure_wait_ns = u64::try_from(wait_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        if let Some(exp) = expected_memtable {
+            if !Arc::ptr_eq(&self.inner.state.load().memtable, exp) {
+                return Ok(false);
+            }
+            if requested_segment_id.is_some()
+                && self
+                    .inner
+                    .v8_rotation_singleflight
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|flight| flight.memtable_id == exp.id())
+            {
+                return Ok(false);
+            }
+        }
 
         #[cfg(feature = "bench")]
         let _barrier_wait_guard = self
@@ -24893,13 +24919,15 @@ impl LsmStorageInner {
             physical_len >= sealed_end,
             "Active v8 WAL is shorter than its persisted terminal FRONTIER"
         );
+        let mut wal_reader =
+            std::io::BufReader::with_capacity(crate::pitr::seal::V8_SEAL_READ_BUF_BYTES, wal);
         let (seal, bytes, incremental_seal_metrics) = match incremental_outcome {
             None => {
                 #[cfg(test)]
                 self.v8_seal_incremental_fallback_count
                     .fetch_add(1, Ordering::Relaxed);
                 let (seal, bytes) = crate::pitr::seal::build_v8_seal_from_reader(
-                    &mut wal,
+                    &mut wal_reader,
                     sealed_end,
                     active_boundary,
                     predecessor,
@@ -24926,7 +24954,7 @@ impl LsmStorageInner {
                         self.v8_seal_incremental_fallback_count
                             .fetch_add(1, Ordering::Relaxed);
                         let (seal, bytes) = crate::pitr::seal::build_v8_seal_from_reader(
-                            &mut wal,
+                            &mut wal_reader,
                             sealed_end,
                             active_boundary,
                             predecessor,
@@ -24954,10 +24982,12 @@ impl LsmStorageInner {
                             && inc.state.header() == header =>
                     {
                         let cursor_before_finish = inc.state.cursor();
-                        match inc
-                            .state
-                            .finish(&mut wal, sealed_end, active_boundary, predecessor)
-                        {
+                        match inc.state.finish(
+                            &mut wal_reader,
+                            sealed_end,
+                            active_boundary,
+                            predecessor,
+                        ) {
                             Ok((seal, bytes)) => {
                                 #[cfg(test)]
                                 self.v8_seal_incremental_hit_count
@@ -24981,7 +25011,7 @@ impl LsmStorageInner {
                                 self.v8_seal_incremental_fallback_count
                                     .fetch_add(1, Ordering::Relaxed);
                                 let (seal, bytes) = crate::pitr::seal::build_v8_seal_from_reader(
-                                    &mut wal,
+                                    &mut wal_reader,
                                     sealed_end,
                                     active_boundary,
                                     predecessor,
@@ -25006,7 +25036,7 @@ impl LsmStorageInner {
                         self.v8_seal_incremental_fallback_count
                             .fetch_add(1, Ordering::Relaxed);
                         let (seal, bytes) = crate::pitr::seal::build_v8_seal_from_reader(
-                            &mut wal,
+                            &mut wal_reader,
                             sealed_end,
                             active_boundary,
                             predecessor,
@@ -54344,5 +54374,91 @@ mod tests {
             reopened.close()?;
             Ok(())
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rfs10_background_maintenance_skips_barrier_when_singleflight_owns_memtable()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            num_memtable_limit: 8,
+            target_sst_size: 256 * 1024,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine =
+            match KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel) {
+                Ok(engine) => engine,
+                Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                    eprintln!(
+                        "skipping RFS10 barrier dedup test (io_uring unavailable): {error:#}"
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 256 * 1024,
+                max_unarchived_bytes: 4 * 1024 * 1024,
+                max_source_spool_bytes: 8 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        suspend_pitr_maintenance_for_test(&engine);
+
+        engine.put(b"k0", b"v0")?;
+        engine.sync()?;
+        let active_mt = engine.inner.state.load().memtable.clone();
+        let seg0 = engine
+            .pitr_manifest_state
+            .lock()
+            .active_segment_id
+            .expect("active seg0");
+
+        // Install a synthetic single-flight owner for the current memtable.
+        *engine.inner.v8_rotation_singleflight.lock() = Some(Arc::new(super::V8RotationFlight {
+            memtable_id: active_mt.id(),
+            notify: tokio::sync::Notify::new(),
+            finished: std::sync::atomic::AtomicBool::new(false),
+            allow_lifecycle_closing: false,
+            outcome: parking_lot::Mutex::new(None),
+        }));
+
+        // (a) Background maintenance must skip rotation while single-flight owns active_mt.
+        engine.run_pitr_maintenance_background(seg0, true)?;
+        assert_eq!(
+            engine.pitr_manifest_state.lock().active_segment_id,
+            Some(seg0),
+            "background maintenance must not rotate a memtable owned by single-flight"
+        );
+
+        // (b) Direct background call into rotate_v8_active_segment_async must bail BEFORE
+        // locking pitr_barrier_lock even when the barrier is already held.
+        let barrier_guard = engine.pitr_barrier_lock.lock();
+        let rotated = engine.rotate_v8_active_segment_async(Some(&active_mt), Some(seg0), true)?;
+        assert!(
+            !rotated,
+            "background rotate must return Ok(false) before acquiring pitr_barrier_lock"
+        );
+        drop(barrier_guard);
+
+        // (c) Clearing the single-flight owner restores normal background rotation.
+        *engine.inner.v8_rotation_singleflight.lock() = None;
+        engine.run_pitr_maintenance_background(seg0, true)?;
+        assert_ne!(
+            engine.pitr_manifest_state.lock().active_segment_id,
+            Some(seg0),
+            "background maintenance must rotate normally once single-flight clears"
+        );
+
+        engine.close()?;
+        Ok(())
     }
 }
