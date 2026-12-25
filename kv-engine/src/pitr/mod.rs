@@ -22,7 +22,7 @@ pub(crate) mod segment;
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -995,6 +995,77 @@ pub(crate) fn decode_wal_entry_stream(
     Ok(decoded_batch)
 }
 
+/// Validates a checksummed WAL entry stream and its canonicality without
+/// allocating a `WalBatch`, copying key/value payloads, or cloning entries.
+/// Preserves the same syntax -> trailing-data -> canonicality error ordering
+/// as [`decode_wal_entry_stream`].
+pub(crate) fn validate_wal_entry_stream(
+    commit_ts: u64,
+    recorded_at: RecordedAt,
+    entry_count: u32,
+    data: &[u8],
+    limits: WalV5Limits,
+) -> Result<()> {
+    let limits = limits.validate()?;
+    ensure!(commit_ts != 0, "WAL batch timestamp is zero");
+    ensure!(entry_count > 0, "WAL batch entry count is zero");
+    let entry_count_usize = usize::try_from(entry_count)?;
+    ensure!(
+        entry_count_usize <= limits.max_entry_count,
+        "WAL batch entry count exceeds configured limit"
+    );
+    ensure!(
+        !data.is_empty() && data.len() <= limits.max_batch_data_bytes,
+        "WAL batch entry stream length is outside configured limits"
+    );
+    ensure!(
+        recorded_at.nanos < 1_000_000_000,
+        "recorded_at nanos out of range"
+    );
+
+    let mut cursor: usize = 0;
+    let mut seen_point_keys: Option<HashSet<&[u8]>> = None;
+    let mut has_duplicate_point_key = false;
+    for _ in 0..entry_count_usize {
+        let entry_header_end = cursor
+            .checked_add(6)
+            .context("WAL entry header length overflow")?;
+        if entry_header_end > data.len() {
+            return Err(anyhow::Error::new(V5BatchDecodeError::Truncated(
+                "entry header",
+            )));
+        }
+        let kind = data[cursor];
+        ensure!(data[cursor + 1] == 0, "unknown WAL entry flags");
+        let payload_len =
+            u32::from_be_bytes(data[cursor + 2..cursor + 6].try_into().unwrap()) as usize;
+        cursor += 6;
+        let payload_end = cursor
+            .checked_add(payload_len)
+            .context("WAL entry payload length overflow")?;
+        let payload = data
+            .get(cursor..payload_end)
+            .ok_or_else(|| anyhow::Error::new(V5BatchDecodeError::Truncated("entry payload")))?;
+        let point_key = validate_entry_and_key(kind, payload, limits)?;
+        if entry_count_usize > 1
+            && !has_duplicate_point_key
+            && let Some(key) = point_key
+        {
+            let seen = seen_point_keys.get_or_insert_with(|| {
+                HashSet::with_capacity(entry_count_usize.min(data.len() / 6))
+            });
+            if !seen.insert(key) {
+                has_duplicate_point_key = true;
+            }
+        }
+        cursor += payload_len;
+    }
+    ensure!(cursor == data.len(), "WAL batch has trailing data");
+    ensure!(!has_duplicate_point_key, "WAL batch is not canonical");
+
+    Ok(())
+}
+
 // Keep parsing separate from canonicality so v5-family decoding can preserve
 // its entry syntax -> alignment gap -> canonicality error classification order.
 fn decode_wal_entry_stream_inner(
@@ -1101,12 +1172,37 @@ fn put_len_prefixed(output: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_len_prefixed(
-    input: &[u8],
+fn validate_entry_and_key(kind: u8, payload: &[u8], limits: WalV5Limits) -> Result<Option<&[u8]>> {
+    let mut cursor = 0;
+    let first = read_len_prefixed_slice(payload, &mut cursor, limits.max_key_bytes, "key")?;
+    let point_key = match kind {
+        1 => {
+            read_len_prefixed_slice(payload, &mut cursor, limits.max_value_bytes, "value")?;
+            Some(first)
+        }
+        2 => Some(first),
+        3 => {
+            let end =
+                read_len_prefixed_slice(payload, &mut cursor, limits.max_key_bytes, "range end")?;
+            ensure!(first < end, "invalid range tombstone ordering");
+            None
+        }
+        _ => bail!("unknown v5 entry kind"),
+    };
+    ensure!(
+        cursor == payload.len(),
+        "v5 entry payload has trailing bytes"
+    );
+
+    Ok(point_key)
+}
+
+fn read_len_prefixed_slice<'a>(
+    input: &'a [u8],
     cursor: &mut usize,
     max_len: usize,
     field: &str,
-) -> Result<Vec<u8>> {
+) -> Result<&'a [u8]> {
     let length_end = cursor.checked_add(4).context("v5 length offset overflow")?;
     let length = u32::from_be_bytes(
         input
@@ -1122,11 +1218,19 @@ fn read_len_prefixed(
         .context("v5 field length overflow")?;
     let bytes = input
         .get(*cursor..value_end)
-        .context("truncated v5 field")?
-        .to_vec();
+        .context("truncated v5 field")?;
     *cursor = value_end;
 
     Ok(bytes)
+}
+
+fn read_len_prefixed(
+    input: &[u8],
+    cursor: &mut usize,
+    max_len: usize,
+    field: &str,
+) -> Result<Vec<u8>> {
+    Ok(read_len_prefixed_slice(input, cursor, max_len, field)?.to_vec())
 }
 
 fn validate_batch_limits(batch: &WalBatch, limits: WalV5Limits) -> Result<()> {
@@ -1936,6 +2040,191 @@ mod tests {
                 expected_digest,
                 "{name}: encoded bytes changed"
             );
+        }
+    }
+
+    #[test]
+    fn validate_wal_entry_stream_matches_decode_wal_entry_stream() {
+        let limits = LIVE_WAL_V5_LIMITS;
+        let ok_ts = 7_u64;
+        let ok_at = RecordedAt {
+            secs: 1_700_000_000,
+            nanos: 123,
+        };
+
+        let encode_raw_entry = |kind: u8, flags: u8, payload: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(6 + payload.len());
+            out.push(kind);
+            out.push(flags);
+            out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        };
+        let put_payload = |k: &[u8], v: &[u8]| -> Vec<u8> {
+            let mut p = Vec::new();
+            put_len_prefixed(&mut p, k).unwrap();
+            put_len_prefixed(&mut p, v).unwrap();
+            p
+        };
+        let del_payload = |k: &[u8]| -> Vec<u8> {
+            let mut p = Vec::new();
+            put_len_prefixed(&mut p, k).unwrap();
+            p
+        };
+        let range_payload = |s: &[u8], e: &[u8]| -> Vec<u8> {
+            let mut p = Vec::new();
+            put_len_prefixed(&mut p, s).unwrap();
+            put_len_prefixed(&mut p, e).unwrap();
+            p
+        };
+
+        let single_put = encode_raw_entry(1, 0, &put_payload(b"a", b"1"));
+        let single_del = encode_raw_entry(2, 0, &del_payload(b"a"));
+        let single_range = encode_raw_entry(3, 0, &range_payload(b"a", b"z"));
+        let multi_distinct = [
+            encode_raw_entry(1, 0, &put_payload(b"a", b"1")),
+            encode_raw_entry(2, 0, &del_payload(b"b")),
+            encode_raw_entry(3, 0, &range_payload(b"c", b"d")),
+        ]
+        .concat();
+        let multi_dup_put_del = [
+            encode_raw_entry(1, 0, &put_payload(b"a", b"1")),
+            encode_raw_entry(2, 0, &del_payload(b"a")),
+        ]
+        .concat();
+        let multi_dup_put_put = [
+            encode_raw_entry(1, 0, &put_payload(b"a", b"1")),
+            encode_raw_entry(1, 0, &put_payload(b"a", b"2")),
+        ]
+        .concat();
+        let multi_range_and_put_same_key = [
+            encode_raw_entry(3, 0, &range_payload(b"a", b"z")),
+            encode_raw_entry(1, 0, &put_payload(b"a", b"1")),
+        ]
+        .concat();
+        let bad_range_order = encode_raw_entry(3, 0, &range_payload(b"z", b"a"));
+        let bad_range_eq = encode_raw_entry(3, 0, &range_payload(b"a", b"a"));
+        let unknown_kind = encode_raw_entry(9, 0, &put_payload(b"a", b"1"));
+        let nonzero_flags = encode_raw_entry(1, 1, &put_payload(b"a", b"1"));
+        let truncated_header = vec![1, 0, 0];
+        let truncated_payload = vec![1, 0, 0, 0, 0, 5, b'x'];
+        let mut trailing_entry = put_payload(b"a", b"1");
+        trailing_entry.push(0);
+        let trailing_entry_bytes = encode_raw_entry(1, 0, &trailing_entry);
+        let mut trailing_batch = encode_raw_entry(1, 0, &put_payload(b"a", b"1"));
+        trailing_batch.push(0);
+        let dup_then_bad_trailing = [
+            encode_raw_entry(1, 0, &put_payload(b"a", b"1")),
+            encode_raw_entry(1, 0, &put_payload(b"a", b"2")),
+            vec![0],
+        ]
+        .concat();
+        let dup_then_unknown_kind = [
+            encode_raw_entry(1, 0, &put_payload(b"a", b"1")),
+            encode_raw_entry(1, 0, &put_payload(b"a", b"2")),
+            encode_raw_entry(9, 0, &put_payload(b"b", b"3")),
+        ]
+        .concat();
+
+        type Case<'a> = (&'a str, u64, RecordedAt, u32, &'a [u8], bool);
+        let cases: Vec<Case<'_>> = vec![
+            ("single put", ok_ts, ok_at, 1, &single_put, true),
+            ("single del", ok_ts, ok_at, 1, &single_del, true),
+            ("single range", ok_ts, ok_at, 1, &single_range, true),
+            ("multi distinct", ok_ts, ok_at, 3, &multi_distinct, true),
+            ("dup put+del", ok_ts, ok_at, 2, &multi_dup_put_del, false),
+            ("dup put+put", ok_ts, ok_at, 2, &multi_dup_put_put, false),
+            (
+                "range + put same key",
+                ok_ts,
+                ok_at,
+                2,
+                &multi_range_and_put_same_key,
+                true,
+            ),
+            ("bad range order", ok_ts, ok_at, 1, &bad_range_order, false),
+            ("bad range eq", ok_ts, ok_at, 1, &bad_range_eq, false),
+            ("unknown kind", ok_ts, ok_at, 1, &unknown_kind, false),
+            ("nonzero flags", ok_ts, ok_at, 1, &nonzero_flags, false),
+            (
+                "truncated header",
+                ok_ts,
+                ok_at,
+                1,
+                &truncated_header,
+                false,
+            ),
+            (
+                "truncated payload",
+                ok_ts,
+                ok_at,
+                1,
+                &truncated_payload,
+                false,
+            ),
+            (
+                "trailing entry bytes",
+                ok_ts,
+                ok_at,
+                1,
+                &trailing_entry_bytes,
+                false,
+            ),
+            (
+                "trailing batch bytes",
+                ok_ts,
+                ok_at,
+                1,
+                &trailing_batch,
+                false,
+            ),
+            (
+                "dup then trailing batch",
+                ok_ts,
+                ok_at,
+                2,
+                &dup_then_bad_trailing,
+                false,
+            ),
+            (
+                "dup then unknown kind",
+                ok_ts,
+                ok_at,
+                3,
+                &dup_then_unknown_kind,
+                false,
+            ),
+            ("zero commit_ts", 0, ok_at, 1, &single_put, false),
+            ("zero entry_count", ok_ts, ok_at, 0, &single_put, false),
+            (
+                "nanos out of range",
+                ok_ts,
+                RecordedAt {
+                    secs: 1_700_000_000,
+                    nanos: 1_000_000_000,
+                },
+                1,
+                &single_put,
+                false,
+            ),
+        ];
+
+        for (name, ts, at, count, data, expected_ok) in cases {
+            let dec = decode_wal_entry_stream(ts, at, count, data, limits);
+            let val = validate_wal_entry_stream(ts, at, count, data, limits);
+            assert_eq!(dec.is_ok(), expected_ok, "{name}: decode_wal_entry_stream");
+            assert_eq!(
+                val.is_ok(),
+                expected_ok,
+                "{name}: validate_wal_entry_stream"
+            );
+            if let (Err(de), Err(ve)) = (dec, val) {
+                assert_eq!(
+                    format!("{ve:#}"),
+                    format!("{de:#}"),
+                    "{name}: error mismatch"
+                );
+            }
         }
     }
 }
