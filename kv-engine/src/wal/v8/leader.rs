@@ -21674,6 +21674,15 @@ impl WalV8ParallelWriter {
     }
 
     #[cfg(test)]
+    pub(crate) fn reclaim_extent_preallocator_tail_for_test(&self) -> Result<()> {
+        if let Some(preallocator) = &self.io.extent_preallocator {
+            preallocator.flush_pending_slack_releases()?;
+            preallocator.reclaim_tail(&self.coordinator)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_lookahead_quiesce_hook_for_test(
         &self,
         hook: Option<Arc<dyn Fn() + Send + Sync>>,

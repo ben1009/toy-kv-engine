@@ -2122,6 +2122,7 @@ pub(crate) struct LsmStorageInner {
     pitr_source_reclaims_in_flight: AtomicUsize,
     pitr_proactive_flush_watermark_pct: AtomicU8,
     flush_pressure_requested: AtomicBool,
+    flush_post_publish_snapshot_pending: AtomicBool,
     flush_wakeup_notify: Arc<tokio::sync::Notify>,
     background_flush_running: AtomicBool,
     last_background_flush_error: Mutex<Option<String>>,
@@ -2600,7 +2601,7 @@ async fn run_background_flush_task(
         let task_inner = Arc::clone(&inner);
         let result = blocking
             .run_result_with_reserved_capacity(move || {
-                if pressure {
+                let res = if pressure {
                     let res = task_inner.flush_immutable_for_source_spool_pressure_checked();
                     if matches!(res, Ok(true)) && !task_inner.state.load().imm_memtables.is_empty()
                     {
@@ -2617,7 +2618,21 @@ async fn run_background_flush_task(
                         task_inner.notify_background_flush_worker();
                     }
                     res
+                };
+                if matches!(res, Ok(false))
+                    && task_inner
+                        .flush_post_publish_snapshot_pending
+                        .load(Ordering::Acquire)
+                {
+                    let _flush_lock = task_inner.flush_lock.lock();
+                    let state_lock = task_inner.state_lock.lock();
+                    task_inner.maybe_snapshot_manifest(&state_lock)?;
+                    task_inner
+                        .flush_post_publish_snapshot_pending
+                        .store(false, Ordering::Release);
+                    return Ok(true);
                 }
+                res
             })
             .await;
 
@@ -17678,6 +17693,7 @@ impl LsmStorageInner {
                 pitr_proactive_flush_watermark_pct().min(100) as u8,
             ),
             flush_pressure_requested: AtomicBool::new(false),
+            flush_post_publish_snapshot_pending: AtomicBool::new(false),
             flush_wakeup_notify: Arc::new(tokio::sync::Notify::new()),
             background_flush_running: AtomicBool::new(false),
             last_background_flush_error: Mutex::new(None),
@@ -21905,7 +21921,12 @@ impl LsmStorageInner {
                 ));
             }
             Some(crate::wal::WalV7CapacityFailure::BatchTooLarge) => {
-                return Err(error.context("v7 WAL batch cannot fit a fresh segment"));
+                let message = if expected_memtable.uses_v8_wal() {
+                    "v8 WAL batch cannot fit a fresh segment"
+                } else {
+                    "v7 WAL batch cannot fit a fresh segment"
+                };
+                return Err(error.context(message));
             }
             None => {}
         }
@@ -25818,7 +25839,13 @@ impl LsmStorageInner {
         drop(in_flight_vlog_pin_guard);
 
         // Check if manifest needs snapshotting after flush
-        self.maybe_snapshot_manifest(&state_lock)?;
+        if let Err(error) = self.maybe_snapshot_manifest(&state_lock) {
+            self.flush_post_publish_snapshot_pending
+                .store(true, Ordering::Release);
+            return Err(error);
+        }
+        self.flush_post_publish_snapshot_pending
+            .store(false, Ordering::Release);
         #[cfg(feature = "bench")]
         drop(_flush_manifest_guard);
 
@@ -53842,7 +53869,6 @@ mod tests {
             if !state.l0_sstables.is_empty() {
                 break;
             }
-            let _ = engine.inner.trigger_flush_checked();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(

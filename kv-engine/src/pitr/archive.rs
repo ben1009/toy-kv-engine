@@ -746,9 +746,46 @@ fn try_publish_via_ficlone(
 }
 
 #[cfg(target_os = "linux")]
+fn link_temp_from_source(
+    directory: &File,
+    name: &str,
+    source_path: &Path,
+) -> anyhow::Result<Option<CString>> {
+    let source_cstr = CString::new(source_path.as_os_str().as_bytes())?;
+    for _ in 0..64 {
+        let sequence = STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temp_name = CString::new(format!(".{name}.tmp-{}-{sequence}", std::process::id()))?;
+        // SAFETY: AT_FDCWD, directory, and both NUL-terminated C strings remain valid for linkat.
+        let linked = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                source_cstr.as_ptr(),
+                directory.as_raw_fd(),
+                temp_name.as_ptr(),
+                0,
+            )
+        };
+        if linked == 0 {
+            return Ok(Some(temp_name));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            continue;
+        }
+        if is_zero_copy_fallback_errno(&error) {
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
+
+    anyhow::bail!("failed to allocate unique hard-link archive staging name")
+}
+
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn try_publish_via_hard_link(
     directory: &File,
+    name: &str,
     final_name: &CString,
     source_path: &Path,
     expected_bytes: u64,
@@ -757,67 +794,40 @@ fn try_publish_via_hard_link(
     priority: Option<&parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
     before_existing_chunk: &mut impl FnMut(u64) -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
-    let source = open_verified_source_regular_file(source_path, expected_bytes)?;
-    let source_meta = source.metadata()?;
-    if source_meta.dev() != directory.metadata()?.dev() {
+    let Some(temp_name) = link_temp_from_source(directory, name, source_path)? else {
         return Ok(false);
-    }
-
-    verify_existing_streaming_object(
-        &source,
-        expected_bytes,
-        expected_digest,
-        chunk_bytes,
-        priority,
-        before_existing_chunk,
-        "PITR source object digest does not match segment metadata",
-    )?;
-    source.sync_all()?;
-
-    let source_cstr = CString::new(source_path.as_os_str().as_bytes())?;
-    // SAFETY: directory, AT_FDCWD, and both NUL-terminated C strings remain valid for linkat.
-    let linked = unsafe {
-        libc::linkat(
-            libc::AT_FDCWD,
-            source_cstr.as_ptr(),
-            directory.as_raw_fd(),
-            final_name.as_ptr(),
-            0,
-        )
     };
-    if linked != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            let existing = open_existing(directory, final_name)?;
-            let mut no_charge = |_| Ok(());
-            verify_existing_streaming_object(
-                &existing,
-                expected_bytes,
-                expected_digest,
-                chunk_bytes,
-                priority,
-                &mut no_charge,
-                "concurrent archive object identity mismatch",
-            )?;
-            return Ok(true);
-        }
-        if is_zero_copy_fallback_errno(&error) {
-            return Ok(false);
-        }
-        return Err(error.into());
-    }
 
-    let linked_file = open_existing(directory, final_name)?;
-    anyhow::ensure!(
-        linked_file.metadata()?.ino() == source_meta.ino(),
-        "linked archive object inode changed during publication"
-    );
-    #[cfg(test)]
-    if std::env::var_os("PITR_PROCESS_KILL_AFTER_OBJECT_RENAME").is_some() {
-        // SAFETY: isolated child-process crash test at object publication boundary.
-        unsafe { libc::_exit(137) }
-    }
+    let mut temp_consumed = false;
+    let result = (|| -> anyhow::Result<()> {
+        let temp = open_existing(directory, &temp_name)?;
+        verify_existing_streaming_object(
+            &temp,
+            expected_bytes,
+            expected_digest,
+            chunk_bytes,
+            priority,
+            before_existing_chunk,
+            "PITR source object digest does not match segment metadata",
+        )?;
+        temp.sync_all()?;
+        drop(temp);
+        temp_consumed = rename_temp_noreplace(
+            directory,
+            &temp_name,
+            final_name,
+            expected_bytes,
+            expected_digest,
+            chunk_bytes,
+            priority,
+        )?;
+        Ok(())
+    })();
 
+    if !temp_consumed {
+        cleanup_unconsumed_temp(directory, &temp_name, &result)?;
+    }
+    result?;
     Ok(true)
 }
 
@@ -852,13 +862,18 @@ fn verify_existing_streaming_object(
     anyhow::ensure!(actual_bytes == expected_bytes, "{context}");
 
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
+    let buf_len = usize::try_from(
+        expected_bytes
+            .min((chunk_bytes as u64).max(1))
+            .min(ARCHIVE_STREAM_BUFFER_BYTES as u64),
+    )
+    .unwrap_or(ARCHIVE_STREAM_BUFFER_BYTES);
+    let mut buffer = vec![0_u8; buf_len];
     let mut reader = file;
     let mut remaining = expected_bytes;
-    let max_slice = (chunk_bytes as u64).max(1).min(buffer.len() as u64);
 
     while remaining > 0 {
-        let amount = remaining.min(max_slice);
+        let amount = remaining.min(buf_len as u64);
         before_chunk(amount)?;
         if priority.is_some_and(|priority| {
             *priority.lock() == crate::pitr::api::ArchiveIoPriority::Background
@@ -927,6 +942,7 @@ fn publish_one_streaming_file(
             crate::pitr::api::ArchiveTransferMode::HardLink
         ) && try_publish_via_hard_link(
             directory,
+            name,
             &final_name,
             source_path,
             expected_bytes,

@@ -1798,7 +1798,10 @@ impl WalV7ResourceLedger {
         let (_ledger_lock_timer, state) =
             mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedger);
         (
-            state.charged.source_spool_bytes,
+            state
+                .charged
+                .source_spool_bytes
+                .saturating_add(state.charged.recovery_workspace_bytes),
             self.inner.limits.max_source_spool_bytes,
         )
     }
