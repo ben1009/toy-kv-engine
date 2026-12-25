@@ -9531,7 +9531,11 @@ impl WalV8ParallelIo {
                             (None, None)
                         };
                     let worker_file = Arc::new(worker_file);
-                    let pool_cap = coordinator.max_inflight_tickets().clamp(64, 512);
+                    let pool_cap = if config.page_packing {
+                        coordinator.max_inflight_tickets().clamp(64, 512)
+                    } else {
+                        1
+                    };
                     let buffer_pool = Arc::new(ArrayQueue::<WalV8DataBuffer>::new(pool_cap));
                     let direct_completion_handle = coordinator.worker_completion_handle();
                     let embedded_durability = worker_durability_factory.is_some();
@@ -51583,8 +51587,10 @@ mod tests {
         //    write_batch + close + reopen read-back verification.
         let dir = tempfile::tempdir()?;
         let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
         let opts = crate::lsm_storage::LsmStorageOptions {
             enable_wal: true,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
             target_sst_size: 4 * 1024 * 1024,
             ..crate::lsm_storage::LsmStorageOptions::default_for_test()
         };
@@ -51593,6 +51599,20 @@ mod tests {
             opts.clone(),
             crate::wal::WalIoMode::Parallel,
         )?);
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: Duration::from_secs(60),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        assert_eq!(
+            engine.active_v8_header_flags(),
+            Some(super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA)
+        );
 
         // Solo C1 writes.
         for i in 0..8_usize {

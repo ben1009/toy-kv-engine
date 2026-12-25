@@ -784,9 +784,6 @@ where
     output[48..56].copy_from_slice(&frame_offset.to_be_bytes());
     output[56..60].copy_from_slice(&body_len_u32.to_be_bytes());
 
-    let body_end = WAL_V8_FRAME_HEADER_LEN
-        .checked_add(body_len)
-        .context("v8 frame body end overflows")?;
     let (_, after_header) = output.split_at_mut(WAL_V8_FRAME_HEADER_LEN);
     let (body, tail) = after_header.split_at_mut(body_len);
     fill_body(body)?;
@@ -794,7 +791,6 @@ where
         tail.fill(0);
     }
     kind.validate_position(body, &initial_prefix_digest, frame_offset)?;
-    let _ = body_end;
 
     let crc = frame_crc(output);
     output[60..64].copy_from_slice(&crc.to_be_bytes());
