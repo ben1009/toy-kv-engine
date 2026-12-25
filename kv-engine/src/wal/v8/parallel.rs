@@ -1919,6 +1919,14 @@ pub(crate) struct ShadowCoordinatorDurabilitySnapshot {
     pub(crate) poisoned: bool,
 }
 
+/// Contiguous physical placement unit committed in a single allocator lock acquisition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct WalV8PlacementUnit {
+    pub(crate) ticket_start: u64,
+    pub(crate) ticket_count: u64,
+    pub(crate) actual_data_bytes: u64,
+}
+
 impl WalV8ParallelCoordinator {
     pub(crate) fn worker_completion_handle(&self) -> WalV8WorkerCompletionHandle {
         WalV8WorkerCompletionHandle {
@@ -2707,30 +2715,81 @@ impl WalV8ParallelCoordinator {
     where
         F: FnOnce(u64, u64) -> Result<bool>,
     {
+        self.try_place_admitted_tickets_batch(
+            &[WalV8PlacementUnit {
+                ticket_start,
+                ticket_count,
+                actual_data_bytes,
+            }],
+            register,
+        )
+    }
+
+    pub(crate) fn try_place_admitted_tickets_batch<F>(
+        &self,
+        units: &[WalV8PlacementUnit],
+        register: F,
+    ) -> Result<Option<(u64, u64)>>
+    where
+        F: FnOnce(u64, u64) -> Result<bool>,
+    {
         ensure!(
-            ticket_count >= 1
-                && ticket_count <= super::codec::WAL_V8_PACKED_MAX_RECORDS_PER_FRAME as u64,
-            "v8 placement ticket_count ({ticket_count}) out of range"
+            !units.is_empty(),
+            "v8 batch placement requires at least one unit"
         );
         let Some(mut alloc) = self.try_lock_allocator_for_worker() else {
             return Ok(None);
         };
-        if ticket_count == 1 {
+        let mut running_ticket = units[0].ticket_start;
+        let mut unplaced_idx = 0_usize;
+        let mut total_tickets = 0_u64;
+        let mut total_actual_bytes = 0_u64;
+        for unit in units {
             ensure!(
-                alloc.peek_next_unplaced_reservation() == Some(actual_data_bytes),
-                "v8 single-ticket placement actual_data_bytes ({actual_data_bytes}) must match reserved bytes ({:?})",
-                alloc.peek_next_unplaced_reservation()
+                unit.ticket_start == running_ticket,
+                "v8 batch placement unit ticket_start ({}) expected {running_ticket}",
+                unit.ticket_start
             );
-        } else {
             ensure!(
-                actual_data_bytes == FRAME_LEN_U64,
-                "v8 multi-ticket packed placement must allocate exactly one frame ({FRAME_LEN_U64}), got {actual_data_bytes}"
+                unit.ticket_count >= 1
+                    && unit.ticket_count
+                        <= super::codec::WAL_V8_PACKED_MAX_RECORDS_PER_FRAME as u64,
+                "v8 placement ticket_count ({}) out of range",
+                unit.ticket_count
             );
+            if unit.ticket_count == 1 {
+                let expected = alloc.unplaced_ticket_data_bytes.get(unplaced_idx).copied();
+                ensure!(
+                    expected == Some(unit.actual_data_bytes),
+                    "v8 single-ticket placement actual_data_bytes ({}) must match reserved bytes ({expected:?})",
+                    unit.actual_data_bytes
+                );
+            } else {
+                ensure!(
+                    unit.actual_data_bytes == FRAME_LEN_U64,
+                    "v8 multi-ticket packed placement must allocate exactly one frame ({FRAME_LEN_U64}), got {}",
+                    unit.actual_data_bytes
+                );
+            }
+            let count_usize = usize::try_from(unit.ticket_count)
+                .context("v8 placement ticket count overflows")?;
+            running_ticket = running_ticket
+                .checked_add(unit.ticket_count)
+                .context("v8 batch placement ticket cursor overflows")?;
+            unplaced_idx = unplaced_idx
+                .checked_add(count_usize)
+                .context("v8 batch placement reservation index overflows")?;
+            total_tickets = total_tickets
+                .checked_add(unit.ticket_count)
+                .context("v8 batch placement total ticket count overflows")?;
+            total_actual_bytes = total_actual_bytes
+                .checked_add(unit.actual_data_bytes)
+                .context("v8 batch placement total bytes overflow")?;
         }
         let Some(range) = alloc.try_place_tickets(
-            ticket_start,
-            ticket_count,
-            actual_data_bytes,
+            units[0].ticket_start,
+            total_tickets,
+            total_actual_bytes,
             self.inner.max_file_size,
             register,
         )?
@@ -2750,14 +2809,24 @@ impl WalV8ParallelCoordinator {
             Ordering::Release,
         );
         drop(alloc);
-        if let Err(error) = self.update_progress_ring_placed_range(
-            ticket_start,
-            ticket_count,
-            range.0,
-            actual_data_bytes,
-        ) {
-            self.poison();
-            return Err(error);
+        let mut offset = range.0;
+        for unit in units {
+            if let Err(error) = self.update_progress_ring_placed_range(
+                unit.ticket_start,
+                unit.ticket_count,
+                offset,
+                unit.actual_data_bytes,
+            ) {
+                self.poison();
+                return Err(error);
+            }
+            offset = match offset.checked_add(unit.actual_data_bytes) {
+                Some(next) => next,
+                None => {
+                    self.poison();
+                    anyhow::bail!("v8 batch placement progress ring offset overflows");
+                }
+            };
         }
         Ok(Some(range))
     }
@@ -15724,6 +15793,168 @@ mod tests {
 
         // Clean up armed guards so test does not trip unintended poison assertions.
         drop(guards);
+        Ok(())
+    }
+
+    #[test]
+    fn try_place_admitted_tickets_batch_commits_mixed_units_rolls_back_on_busy_and_poisons_on_post_commit()
+    -> Result<()> {
+        use crate::wal::v8::codec::WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY;
+        let max_file_size = DATA_START + 16 * FRAME_LEN_U64;
+        let single_frame_plan = |commit_ts: u64| WalV8AdmissionPlan {
+            commit_ts,
+            recorded_at: crate::pitr::RecordedAt {
+                secs: 10,
+                nanos: u32::try_from(commit_ts).unwrap(),
+            },
+            write_class: WalV8WriteClass::Point,
+            logical_batch_bytes: 64,
+            #[cfg(feature = "bench")]
+            operation_count: 1,
+            fragment_count: 1,
+            frame_buffer_bytes: WAL_V8_FRAME_LEN,
+            holds_preparation_bytes: false,
+        };
+        let two_frame_plan = |commit_ts: u64| WalV8AdmissionPlan {
+            commit_ts,
+            recorded_at: crate::pitr::RecordedAt {
+                secs: 10,
+                nanos: u32::try_from(commit_ts).unwrap(),
+            },
+            write_class: WalV8WriteClass::Batch,
+            logical_batch_bytes: WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY + 16,
+            #[cfg(feature = "bench")]
+            operation_count: 1,
+            fragment_count: 2,
+            frame_buffer_bytes: 2 * WAL_V8_FRAME_LEN,
+            holds_preparation_bytes: false,
+        };
+
+        // 1. Mixed [Packed(3), Packed(3), Single(2 frames)] commits in one batch call, and register
+        //    returning Ok(false) rolls back with zero mutation and no poison.
+        let coord = coordinator_with_progress_mode(16, 0, WalV8ProgressMode::Cursor)?;
+        coord.set_worker_local_execution_mode()?;
+        let mut guards = Vec::new();
+        for ts in 1..=6_u64 {
+            let (_, guard) = coord.admit_deferred_with_credit(single_frame_plan(ts), None)?;
+            guards.push(guard);
+        }
+        let (_, guard) = coord.admit_deferred_with_credit(two_frame_plan(7), None)?;
+        guards.push(guard);
+        let units = [
+            WalV8PlacementUnit {
+                ticket_start: 0,
+                ticket_count: 3,
+                actual_data_bytes: FRAME_LEN_U64,
+            },
+            WalV8PlacementUnit {
+                ticket_start: 3,
+                ticket_count: 3,
+                actual_data_bytes: FRAME_LEN_U64,
+            },
+            WalV8PlacementUnit {
+                ticket_start: 6,
+                ticket_count: 1,
+                actual_data_bytes: 2 * FRAME_LEN_U64,
+            },
+        ];
+
+        assert_eq!(
+            coord.try_place_admitted_tickets_batch(&units, |_, _| Ok(false))?,
+            None
+        );
+        assert!(!coord.is_poisoned());
+        assert_eq!(coord.placed_ticket_end(), 0);
+        assert_eq!(coord.placed_length(), DATA_START);
+        assert_eq!(coord.unplaced_data_bytes(), 8 * FRAME_LEN_U64);
+        assert_eq!(coord.admitted_length(), DATA_START + 8 * FRAME_LEN_U64);
+
+        let range = coord
+            .try_place_admitted_tickets_batch(&units, |start, end| {
+                assert_eq!(start, DATA_START);
+                assert_eq!(end, DATA_START + 4 * FRAME_LEN_U64);
+                Ok(true)
+            })?
+            .expect("batch placement should commit");
+        assert_eq!(range, (DATA_START, DATA_START + 4 * FRAME_LEN_U64));
+        assert_eq!(coord.placed_ticket_end(), 7);
+        assert_eq!(coord.placed_length(), DATA_START + 4 * FRAME_LEN_U64);
+        assert_eq!(coord.admitted_length(), DATA_START + 4 * FRAME_LEN_U64);
+        assert_eq!(coord.unplaced_data_bytes(), 0);
+        // Verify ring entries: interior packed tickets hold 0; the final ticket holds full frame
+        // bytes.
+        let ring = coord.inner.progress_ring.as_ref().expect("cursor ring");
+        assert_eq!(
+            ring.cell(0)?
+                .payload
+                .lock()
+                .assignment
+                .map(|a| a.first_data_offset),
+            Some(DATA_START)
+        );
+        assert_eq!(ring.cell(0)?.payload.lock().frame_buffer_bytes, 0);
+        assert_eq!(ring.cell(1)?.payload.lock().frame_buffer_bytes, 0);
+        assert_eq!(
+            ring.cell(2)?.payload.lock().frame_buffer_bytes,
+            WAL_V8_FRAME_LEN
+        );
+        assert_eq!(
+            ring.cell(3)?
+                .payload
+                .lock()
+                .assignment
+                .map(|a| a.first_data_offset),
+            Some(DATA_START + FRAME_LEN_U64)
+        );
+        assert_eq!(ring.cell(3)?.payload.lock().frame_buffer_bytes, 0);
+        assert_eq!(ring.cell(4)?.payload.lock().frame_buffer_bytes, 0);
+        assert_eq!(
+            ring.cell(5)?.payload.lock().frame_buffer_bytes,
+            WAL_V8_FRAME_LEN
+        );
+        assert_eq!(
+            ring.cell(6)?
+                .payload
+                .lock()
+                .assignment
+                .map(|a| a.first_data_offset),
+            Some(DATA_START + 2 * FRAME_LEN_U64)
+        );
+        assert_eq!(
+            ring.cell(6)?.payload.lock().frame_buffer_bytes,
+            2 * WAL_V8_FRAME_LEN
+        );
+        drop(guards);
+
+        // 2. Corrupting the second unit's ring cell causes post-commit failure and poisons.
+        let _ = max_file_size;
+        let coord_fail = coordinator_with_progress_mode(16, 0, WalV8ProgressMode::Cursor)?;
+        coord_fail.set_worker_local_execution_mode()?;
+        let mut fail_guards = Vec::new();
+        for ts in 1..=6_u64 {
+            let (_, guard) = coord_fail.admit_deferred_with_credit(single_frame_plan(ts), None)?;
+            fail_guards.push(guard);
+        }
+        coord_fail.corrupt_progress_ring_offset_for_test(3);
+        let two_units = [
+            WalV8PlacementUnit {
+                ticket_start: 0,
+                ticket_count: 3,
+                actual_data_bytes: FRAME_LEN_U64,
+            },
+            WalV8PlacementUnit {
+                ticket_start: 3,
+                ticket_count: 3,
+                actual_data_bytes: FRAME_LEN_U64,
+            },
+        ];
+        assert!(
+            coord_fail
+                .try_place_admitted_tickets_batch(&two_units, |_, _| Ok(true))
+                .is_err()
+        );
+        assert!(coord_fail.is_poisoned());
+        drop(fail_guards);
         Ok(())
     }
 }
