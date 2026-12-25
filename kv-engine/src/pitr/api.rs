@@ -185,6 +185,7 @@ pub struct PitrRuntimeOptions {
     pub archive_io_bytes_per_second: Option<NonZeroU64>,
     pub archive_burst_bytes: NonZeroU64,
     pub archive_io_priority: ArchiveIoPriority,
+    pub archive_transfer_mode: ArchiveTransferMode,
 }
 
 impl Default for PitrRuntimeOptions {
@@ -193,6 +194,7 @@ impl Default for PitrRuntimeOptions {
             archive_io_bytes_per_second: None,
             archive_burst_bytes: DEFAULT_PITR_ARCHIVE_BURST_BYTES,
             archive_io_priority: ArchiveIoPriority::Background,
+            archive_transfer_mode: ArchiveTransferMode::Auto,
         }
     }
 }
@@ -201,6 +203,43 @@ impl Default for PitrRuntimeOptions {
 pub enum ArchiveIoPriority {
     Background,
     Normal,
+}
+
+/// Strategy used when publishing verified live V8 WAL objects to the PITR repository.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ArchiveTransferMode {
+    /// Attempt `FICLONE` reflink on same filesystem, falling back to streaming copy.
+    #[default]
+    Auto,
+    /// Always use the chunked streaming copy path.
+    Copy,
+    /// Attempt `FICLONE` reflink first, then same-filesystem `linkat` hard link,
+    /// falling back to streaming copy if unsupported.
+    HardLink,
+}
+
+pub(crate) fn parse_archive_transfer_mode(raw: &str) -> Result<ArchiveTransferMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(ArchiveTransferMode::Auto),
+        "copy" => Ok(ArchiveTransferMode::Copy),
+        "hard_link" | "hardlink" => Ok(ArchiveTransferMode::HardLink),
+        other => anyhow::bail!(
+            "invalid TOYKV_PITR_ARCHIVE_TRANSFER_MODE={other:?}; expected auto, copy, or hard_link"
+        ),
+    }
+}
+
+pub(crate) fn archive_transfer_mode_from_env() -> Result<Option<ArchiveTransferMode>> {
+    match std::env::var_os("TOYKV_PITR_ARCHIVE_TRANSFER_MODE") {
+        Some(raw) => {
+            let value = raw.to_string_lossy();
+            if value.trim().is_empty() {
+                return Ok(None);
+            }
+            parse_archive_transfer_mode(&value).map(Some)
+        }
+        None => Ok(None),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -591,12 +630,14 @@ pub enum PitrArchiveErrorKind {
 pub(crate) struct PitrRuntimeController {
     limiter: Arc<crate::pitr::limiter::PitrArchiveLimiter>,
     priority: Arc<parking_lot::Mutex<ArchiveIoPriority>>,
+    transfer_mode: Arc<parking_lot::Mutex<ArchiveTransferMode>>,
 }
 
 impl PitrRuntimeController {
     #[allow(dead_code)]
     pub(crate) fn new(options: &PitrRuntimeOptions, now: std::time::Instant) -> Result<Self> {
         options.validate()?;
+        let effective_transfer_mode = options.effective_transfer_mode()?;
 
         Ok(Self {
             limiter: Arc::new(crate::pitr::limiter::PitrArchiveLimiter::new(
@@ -604,6 +645,7 @@ impl PitrRuntimeController {
                 now,
             )),
             priority: Arc::new(parking_lot::Mutex::new(options.archive_io_priority)),
+            transfer_mode: Arc::new(parking_lot::Mutex::new(effective_transfer_mode)),
         })
     }
 
@@ -614,8 +656,10 @@ impl PitrRuntimeController {
         now: std::time::Instant,
     ) -> Result<()> {
         options.validate()?;
+        let effective_transfer_mode = options.effective_transfer_mode()?;
         self.limiter.update(options.limiter_options(), now)?;
         *self.priority.lock() = options.archive_io_priority;
+        *self.transfer_mode.lock() = effective_transfer_mode;
 
         Ok(())
     }
@@ -632,6 +676,11 @@ impl PitrRuntimeController {
 
     pub(crate) fn priority_handle(&self) -> Arc<parking_lot::Mutex<ArchiveIoPriority>> {
         Arc::clone(&self.priority)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn transfer_mode_handle(&self) -> Arc<parking_lot::Mutex<ArchiveTransferMode>> {
+        Arc::clone(&self.transfer_mode)
     }
 }
 
@@ -852,7 +901,13 @@ impl PersistedPitrConfig {
 
 impl PitrRuntimeOptions {
     pub fn validate(&self) -> Result<()> {
+        let _ = self.effective_transfer_mode()?;
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn effective_transfer_mode(&self) -> Result<ArchiveTransferMode> {
+        Ok(archive_transfer_mode_from_env()?.unwrap_or(self.archive_transfer_mode))
     }
 
     #[allow(dead_code)]
@@ -1348,6 +1403,7 @@ mod tests {
             archive_io_bytes_per_second: NonZeroU64::new(10),
             archive_burst_bytes: NonZeroU64::new(20).unwrap(),
             archive_io_priority: ArchiveIoPriority::Normal,
+            ..Default::default()
         };
         controller.update(&limited, now).unwrap();
         assert_eq!(controller.priority(), ArchiveIoPriority::Normal);
@@ -1360,6 +1416,7 @@ mod tests {
             archive_io_bytes_per_second: NonZeroU64::new(10),
             archive_burst_bytes: NonZeroU64::new(8).unwrap(),
             archive_io_priority: ArchiveIoPriority::Background,
+            ..Default::default()
         };
         controller.update(&reduced, now).unwrap();
         assert_eq!(controller.priority(), ArchiveIoPriority::Background);
@@ -1406,5 +1463,26 @@ mod tests {
             }),
             42
         );
+    }
+
+    #[test]
+    fn parse_archive_transfer_mode_handles_valid_and_invalid_inputs() {
+        assert_eq!(
+            parse_archive_transfer_mode("auto").unwrap(),
+            ArchiveTransferMode::Auto
+        );
+        assert_eq!(
+            parse_archive_transfer_mode(" COPY ").unwrap(),
+            ArchiveTransferMode::Copy
+        );
+        assert_eq!(
+            parse_archive_transfer_mode("hard_link").unwrap(),
+            ArchiveTransferMode::HardLink
+        );
+        assert_eq!(
+            parse_archive_transfer_mode("HardLink").unwrap(),
+            ArchiveTransferMode::HardLink
+        );
+        assert!(parse_archive_transfer_mode("invalid_mode").is_err());
     }
 }

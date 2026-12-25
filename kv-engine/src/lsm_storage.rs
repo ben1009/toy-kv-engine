@@ -2120,7 +2120,9 @@ pub(crate) struct LsmStorageInner {
     pub(crate) weak_engine: std::sync::OnceLock<std::sync::Weak<KvEngine>>,
     pitr_maintenance_queued: AtomicBool,
     pitr_source_reclaims_in_flight: AtomicUsize,
+    pitr_proactive_flush_watermark_pct: AtomicU8,
     flush_pressure_requested: AtomicBool,
+    flush_post_publish_snapshot_pending: AtomicBool,
     flush_wakeup_notify: Arc<tokio::sync::Notify>,
     background_flush_running: AtomicBool,
     last_background_flush_error: Mutex<Option<String>>,
@@ -2599,7 +2601,7 @@ async fn run_background_flush_task(
         let task_inner = Arc::clone(&inner);
         let result = blocking
             .run_result_with_reserved_capacity(move || {
-                if pressure {
+                let res = if pressure {
                     let res = task_inner.flush_immutable_for_source_spool_pressure_checked();
                     if matches!(res, Ok(true)) && !task_inner.state.load().imm_memtables.is_empty()
                     {
@@ -2607,8 +2609,30 @@ async fn run_background_flush_task(
                     }
                     res
                 } else {
-                    task_inner.trigger_flush_checked()
+                    let res = task_inner.trigger_flush_checked();
+                    if matches!(res, Ok(true))
+                        && task_inner.should_proactively_flush_for_pitr_source_spool(
+                            &task_inner.state.load(),
+                        )
+                    {
+                        task_inner.notify_background_flush_worker();
+                    }
+                    res
+                };
+                if matches!(res, Ok(false))
+                    && task_inner
+                        .flush_post_publish_snapshot_pending
+                        .load(Ordering::Acquire)
+                {
+                    let _flush_lock = task_inner.flush_lock.lock();
+                    let state_lock = task_inner.state_lock.lock();
+                    task_inner.maybe_snapshot_manifest(&state_lock)?;
+                    task_inner
+                        .flush_post_publish_snapshot_pending
+                        .store(false, Ordering::Release);
+                    return Ok(true);
                 }
+                res
             })
             .await;
 
@@ -2698,6 +2722,28 @@ async fn run_post_compaction_gc_task(
         {
             log::error!("GC task dispatch error for vlog file {}: {}", file_id, e);
         }
+    }
+}
+
+const DEFAULT_PITR_PROACTIVE_FLUSH_WATERMARK_PCT: u64 = 50;
+
+pub(crate) fn parse_pitr_proactive_flush_watermark_pct(raw: &str) -> u64 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DEFAULT_PITR_PROACTIVE_FLUSH_WATERMARK_PCT
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_or(DEFAULT_PITR_PROACTIVE_FLUSH_WATERMARK_PCT, |pct| {
+                pct.min(100)
+            })
+    }
+}
+
+pub(crate) fn pitr_proactive_flush_watermark_pct() -> u64 {
+    match std::env::var("TOYKV_PITR_PROACTIVE_FLUSH_WATERMARK_PCT") {
+        Ok(raw) => parse_pitr_proactive_flush_watermark_pct(&raw),
+        Err(_) => DEFAULT_PITR_PROACTIVE_FLUSH_WATERMARK_PCT,
     }
 }
 
@@ -4610,10 +4656,11 @@ impl KvEngine {
         if self.pitr_archiver.lock().is_none()
             && let Some(repository_path) = self.pitr_repository_path.lock().clone()
         {
-            let archiver = crate::pitr::archiver::PitrArchiver::new_with_limiter_and_priority(
+            let archiver = crate::pitr::archiver::PitrArchiver::new_with_runtime_handles(
                 &repository_path,
                 controller.limiter(),
                 controller.priority_handle(),
+                controller.transfer_mode_handle(),
             )?;
             *self.pitr_archiver.lock() = Some(archiver);
         }
@@ -6067,13 +6114,15 @@ impl KvEngine {
         };
         let limiter = controller.limiter();
         let priority = controller.priority_handle();
+        let transfer_mode = controller.transfer_mode_handle();
         let mut archiver = self.pitr_archiver.lock();
         if archiver.is_none() {
             *archiver = Some(
-                crate::pitr::archiver::PitrArchiver::new_with_limiter_and_priority(
+                crate::pitr::archiver::PitrArchiver::new_with_runtime_handles(
                     &repository_path,
                     limiter,
                     priority,
+                    transfer_mode,
                 )?,
             );
         }
@@ -10106,6 +10155,13 @@ impl KvEngine {
         #[cfg(not(feature = "bench"))]
         let _ = (queue_depth, backpressure_wait_ns);
 
+        if self
+            .inner
+            .should_proactively_flush_for_pitr_source_spool(&self.inner.state.load())
+        {
+            self.inner.notify_background_flush_worker();
+        }
+
         Ok(true)
     }
 
@@ -11167,10 +11223,11 @@ impl KvEngine {
             .as_ref()
             .ok_or_else(|| anyhow!("PITR runtime is not attached"))?
             .clone();
-        let archiver = crate::pitr::archiver::PitrArchiver::new_with_limiter_and_priority(
+        let archiver = crate::pitr::archiver::PitrArchiver::new_with_runtime_handles(
             &options.repository,
             controller.limiter(),
             controller.priority_handle(),
+            controller.transfer_mode_handle(),
         )?;
         *self.pitr_archiver.lock() = Some(archiver);
         *self.pitr_repository_path.lock() = Some(options.repository.clone());
@@ -17632,7 +17689,11 @@ impl LsmStorageInner {
             weak_engine: std::sync::OnceLock::new(),
             pitr_maintenance_queued: AtomicBool::new(false),
             pitr_source_reclaims_in_flight: AtomicUsize::new(0),
+            pitr_proactive_flush_watermark_pct: AtomicU8::new(
+                pitr_proactive_flush_watermark_pct().min(100) as u8,
+            ),
             flush_pressure_requested: AtomicBool::new(false),
+            flush_post_publish_snapshot_pending: AtomicBool::new(false),
             flush_wakeup_notify: Arc::new(tokio::sync::Notify::new()),
             background_flush_running: AtomicBool::new(false),
             last_background_flush_error: Mutex::new(None),
@@ -21860,7 +21921,12 @@ impl LsmStorageInner {
                 ));
             }
             Some(crate::wal::WalV7CapacityFailure::BatchTooLarge) => {
-                return Err(error.context("v7 WAL batch cannot fit a fresh segment"));
+                let message = if expected_memtable.uses_v8_wal() {
+                    "v8 WAL batch cannot fit a fresh segment"
+                } else {
+                    "v7 WAL batch cannot fit a fresh segment"
+                };
+                return Err(error.context(message));
             }
             None => {}
         }
@@ -21883,6 +21949,47 @@ impl LsmStorageInner {
         }
 
         self.force_flush_next_imm_memtable_checked()
+    }
+
+    /// Wake the background flush worker immediately without setting emergency
+    /// source-spool pressure (so `trigger_flush_checked` handles watermark checks).
+    pub(crate) fn notify_background_flush_worker(&self) {
+        self.flush_wakeup_notify.notify_one();
+    }
+
+    /// Override the per-engine proactive PITR flush watermark percentage in tests.
+    #[cfg(test)]
+    pub(crate) fn set_pitr_proactive_flush_watermark_pct_for_test(&self, pct: u8) {
+        self.pitr_proactive_flush_watermark_pct
+            .store(pct.min(100), Ordering::Relaxed);
+    }
+
+    /// Return `true` when immutable memtables exist and active PITR source-spool
+    /// usage reaches the proactive flush watermark percentage.
+    pub(crate) fn should_proactively_flush_for_pitr_source_spool(
+        &self,
+        state: &LsmStorageState,
+    ) -> bool {
+        if state.imm_memtables.is_empty() {
+            return false;
+        }
+        let watermark_pct = u64::from(
+            self.pitr_proactive_flush_watermark_pct
+                .load(Ordering::Relaxed),
+        );
+        if watermark_pct == 0 {
+            return false;
+        }
+        let owner = state
+            .memtable
+            .wal_v8_reservation_owner()
+            .map(|owner| owner.image_owner())
+            .or_else(|| state.memtable.wal_v7_reservation_owner());
+        let Some(owner) = owner else {
+            return false;
+        };
+        let (used, limit) = owner.source_spool_utilization();
+        limit > 0 && u128::from(used) * 100 >= u128::from(limit) * u128::from(watermark_pct)
     }
 
     /// Coalesce concurrent source-spool pressure notifications onto the single
@@ -25732,7 +25839,13 @@ impl LsmStorageInner {
         drop(in_flight_vlog_pin_guard);
 
         // Check if manifest needs snapshotting after flush
-        self.maybe_snapshot_manifest(&state_lock)?;
+        if let Err(error) = self.maybe_snapshot_manifest(&state_lock) {
+            self.flush_post_publish_snapshot_pending
+                .store(true, Ordering::Release);
+            return Err(error);
+        }
+        self.flush_post_publish_snapshot_pending
+            .store(false, Ordering::Release);
         #[cfg(feature = "bench")]
         drop(_flush_manifest_guard);
 
@@ -26951,6 +27064,7 @@ mod tests {
             archive_io_bytes_per_second: NonZeroU64::new(100),
             archive_burst_bytes: NonZeroU64::new(200).unwrap(),
             archive_io_priority: crate::pitr::api::ArchiveIoPriority::Background,
+            ..Default::default()
         };
         let error = engine.set_pitr_runtime_options(options).unwrap_err();
         assert!(error.to_string().contains("PITR is not enabled"));
@@ -26965,6 +27079,7 @@ mod tests {
             archive_io_bytes_per_second: NonZeroU64::new(100),
             archive_burst_bytes: NonZeroU64::new(200).unwrap(),
             archive_io_priority: crate::pitr::api::ArchiveIoPriority::Background,
+            ..Default::default()
         };
         engine.attach_pitr_runtime(&options).unwrap();
         engine.set_pitr_runtime_options(options.clone()).unwrap();
@@ -28724,6 +28839,7 @@ mod tests {
             archive_io_bytes_per_second: NonZeroU64::new(100),
             archive_burst_bytes: NonZeroU64::new(200).unwrap(),
             archive_io_priority: crate::pitr::api::ArchiveIoPriority::Background,
+            ..Default::default()
         };
         assert!(engine.set_pitr_runtime_options(runtime).is_ok());
         engine
@@ -28960,6 +29076,7 @@ mod tests {
                     archive_io_bytes_per_second: NonZeroU64::new(100),
                     archive_burst_bytes: NonZeroU64::new(200).unwrap(),
                     archive_io_priority: crate::pitr::api::ArchiveIoPriority::Background,
+                    ..Default::default()
                 })
                 .is_err()
         );
@@ -30763,7 +30880,11 @@ mod tests {
 
         // Phase 2 must NOT hold `state_lock`.
         assert!(
-            engine.inner.state_lock.try_lock().is_some(),
+            engine
+                .inner
+                .state_lock
+                .try_lock_for(Duration::from_secs(1))
+                .is_some(),
             "state_lock must be released during flush Phase 2"
         );
 
@@ -30853,6 +30974,9 @@ mod tests {
             crate::wal::WalIoMode::Leader,
         )?;
         suspend_pitr_maintenance_for_test(&engine);
+        engine
+            .inner
+            .set_pitr_proactive_flush_watermark_pct_for_test(0);
 
         engine.put(b"k0", b"v0")?;
         engine.sync()?;
@@ -30885,7 +31009,11 @@ mod tests {
             "seg0 flush must pause in Phase 2"
         );
         assert!(
-            engine.inner.state_lock.try_lock().is_some(),
+            engine
+                .inner
+                .state_lock
+                .try_lock_for(Duration::from_secs(1))
+                .is_some(),
             "state_lock must be released during v8 flush Phase 2"
         );
 
@@ -53668,5 +53796,192 @@ mod tests {
             worker.sender().is_none(),
             "sender() must not respawn after shutdown"
         );
+    }
+
+    #[test]
+    fn rfs9_proactive_flush_watermark_pct_parser_handles_edge_cases() {
+        assert_eq!(super::parse_pitr_proactive_flush_watermark_pct(""), 50);
+        assert_eq!(super::parse_pitr_proactive_flush_watermark_pct("0"), 0);
+        assert_eq!(super::parse_pitr_proactive_flush_watermark_pct(" 35 "), 35);
+        assert_eq!(super::parse_pitr_proactive_flush_watermark_pct("150"), 100);
+        assert_eq!(super::parse_pitr_proactive_flush_watermark_pct("bad"), 50);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rfs9_proactive_source_spool_flush_triggers_below_memtable_limit() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            num_memtable_limit: 8,
+            target_sst_size: 256 * 1024,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine =
+            match KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel) {
+                Ok(engine) => engine,
+                Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                    eprintln!(
+                        "skipping RFS9 proactive flush test (io_uring unavailable): {error:#}"
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(60),
+                max_segment_bytes: 256 * 1024,
+                max_unarchived_bytes: 1024 * 1024,
+                max_source_spool_bytes: 2 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+
+        // Write ~1.2 MiB across ~5 rotations (< 8 memtable limit, >= 50% of 2 MiB source spool).
+        let val = vec![b'w'; 16 * 1024];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        for i in 0..76_usize {
+            let key = format!("pf-{i:04}").into_bytes();
+            loop {
+                match engine.put(&key, &val) {
+                    Ok(()) => break,
+                    Err(e)
+                        if format!("{e:#}")
+                            .contains("commit admission is stopped at a PITR barrier")
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        // Wait up to 5s for background flush (which wakes immediately on proactive watermark).
+        let flush_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < flush_deadline {
+            let state = engine.inner.state.load();
+            if !state.l0_sstables.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !engine.inner.state.load().l0_sstables.is_empty(),
+            "proactive watermark should flush an immutable memtable before hitting num_memtable_limit=8"
+        );
+        engine.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rfs9_v8_pitr_write_batch_rotates_automatically_and_recovers_all_keys() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            num_memtable_limit: 8,
+            target_sst_size: 256 * 1024,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine =
+            match KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel) {
+                Ok(engine) => engine,
+                Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                    eprintln!(
+                        "skipping RFS9 write_batch rotation test (io_uring unavailable): {error:#}"
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(60),
+                max_segment_bytes: 256 * 1024,
+                max_unarchived_bytes: 4 * 1024 * 1024,
+                max_source_spool_bytes: 8 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+
+        let val = vec![b'b'; 1024];
+        let mut handles = Vec::new();
+        for t in 0..4_usize {
+            let eng = Arc::clone(&engine);
+            let v = val.clone();
+            handles.push(std::thread::spawn(move || -> anyhow::Result<()> {
+                // 32 batches * 16 puts * 1 KiB = 512 KiB/thread (~2 MiB total -> ~8 rotations).
+                for b in 0..32_usize {
+                    let keys: Vec<Vec<u8>> = (0..16_usize)
+                        .map(|i| format!("wb-{t:02}-{b:03}-{i:02}").into_bytes())
+                        .collect();
+                    let batch: Vec<crate::lsm_storage::WriteBatchRecord<&[u8]>> = keys
+                        .iter()
+                        .map(|k| crate::lsm_storage::WriteBatchRecord::Put(k.as_slice(), &v))
+                        .collect();
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    loop {
+                        match eng.write_batch(&batch) {
+                            Ok(()) => break,
+                            Err(e)
+                                if format!("{e:#}")
+                                    .contains("commit admission is stopped at a PITR barrier")
+                                    && std::time::Instant::now() < deadline =>
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            h.join()
+                .map_err(|_| anyhow::anyhow!("writer thread panicked"))??;
+        }
+        assert!(
+            engine
+                .inner
+                .pitr_next_segment_id
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 2,
+            "expected multi-segment WAL rotation during write_batch"
+        );
+        engine.close()?;
+
+        let reopened = KvEngine::open_with_wal_io_mode(
+            &db,
+            LsmStorageOptions {
+                enable_wal: true,
+                num_memtable_limit: 8,
+                target_sst_size: 256 * 1024,
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                ..LsmStorageOptions::default_for_test()
+            },
+            crate::wal::WalIoMode::Parallel,
+        )?;
+        for t in 0..4_usize {
+            for b in 0..32_usize {
+                for i in 0..16_usize {
+                    let key = format!("wb-{t:02}-{b:03}-{i:02}").into_bytes();
+                    assert_eq!(reopened.get(&key)?.as_deref(), Some(val.as_slice()));
+                }
+            }
+        }
+        reopened.close()?;
+        Ok(())
     }
 }

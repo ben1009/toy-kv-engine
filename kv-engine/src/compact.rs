@@ -2277,7 +2277,9 @@ impl LsmStorageInner {
 
     pub(crate) fn trigger_flush_checked(&self) -> Result<bool> {
         let state = self.state.load_full();
-        if state.imm_memtables.len() + 1 > self.options.num_memtable_limit {
+        if state.imm_memtables.len() + 1 > self.options.num_memtable_limit
+            || self.should_proactively_flush_for_pitr_source_spool(&state)
+        {
             return self.force_flush_next_imm_memtable_checked();
         }
 

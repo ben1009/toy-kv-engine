@@ -5643,6 +5643,14 @@ impl MemTable {
     }
 
     #[cfg(test)]
+    pub(crate) fn reclaim_v8_extent_preallocator_tail_for_test(&self) -> Result<()> {
+        if let Some(wal) = &self.wal {
+            wal.reclaim_v8_extent_preallocator_tail_for_test()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_v8_lookahead_worker_hook_for_test(
         &self,
         hook: Option<Arc<dyn Fn() + Send + Sync>>,

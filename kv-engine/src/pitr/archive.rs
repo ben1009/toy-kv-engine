@@ -10,9 +10,10 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
     fs::File,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     os::fd::{AsRawFd, FromRawFd},
     os::unix::ffi::OsStrExt,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -483,6 +484,7 @@ impl ArchiveObjectStager {
         wal_chunk_bytes: usize,
         seal_chunk_bytes: usize,
         priority: Option<&parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
+        transfer_mode: crate::pitr::api::ArchiveTransferMode,
         mut before_wal_chunk: impl FnMut(u64) -> anyhow::Result<()>,
         mut before_existing_wal_chunk: impl FnMut(u64) -> anyhow::Result<()>,
         mut before_seal_chunk: impl FnMut(u64) -> anyhow::Result<()>,
@@ -507,6 +509,7 @@ impl ArchiveObjectStager {
             prepared.segment_metadata.wal_digest,
             wal_chunk_bytes,
             priority,
+            transfer_mode,
             &mut before_wal_chunk,
             &mut before_existing_wal_chunk,
         )?;
@@ -555,6 +558,278 @@ impl ArchiveObjectStager {
 const ARCHIVE_STREAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const ARCHIVE_SYNC_FILE_RANGE_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const LINUX_FICLONE_IOCTL: libc::c_ulong = 0x4004_9409;
+
+#[cfg(target_os = "linux")]
+fn is_zero_copy_fallback_errno(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EXDEV
+                | libc::EOPNOTSUPP
+                | libc::EINVAL
+                | libc::EPERM
+                | libc::EACCES
+                | libc::ENOSYS
+                | libc::EISDIR
+                | libc::EMLINK
+        )
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn open_verified_source_regular_file(
+    source_path: &Path,
+    expected_bytes: u64,
+) -> anyhow::Result<File> {
+    let source_cstr = CString::new(source_path.as_os_str().as_bytes())?;
+    // SAFETY: source_cstr is a valid NUL-terminated path and AT_FDCWD is valid.
+    let fd = unsafe {
+        libc::openat(
+            libc::AT_FDCWD,
+            source_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    anyhow::ensure!(fd >= 0, std::io::Error::last_os_error());
+    // SAFETY: openat succeeded, transferring descriptor ownership to `source`.
+    let source = unsafe { File::from_raw_fd(fd) };
+    crate::backup::ensure_regular_file(source.as_raw_fd())?;
+    let actual_bytes = source.metadata()?.len();
+    anyhow::ensure!(
+        actual_bytes == expected_bytes,
+        "PITR source object length does not match segment metadata"
+    );
+
+    Ok(source)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn rename_temp_noreplace(
+    directory: &File,
+    temp_name: &CString,
+    final_name: &CString,
+    expected_bytes: u64,
+    expected_digest: [u8; 32],
+    chunk_bytes: usize,
+    priority: Option<&parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
+) -> anyhow::Result<bool> {
+    // SAFETY: directory is open and both NUL-terminated names remain valid for the syscall.
+    let rename = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            directory.as_raw_fd(),
+            temp_name.as_ptr(),
+            directory.as_raw_fd(),
+            final_name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rename != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(error.into());
+        }
+        let existing = open_existing(directory, final_name)?;
+        let mut no_charge = |_| Ok(());
+        verify_existing_streaming_object(
+            &existing,
+            expected_bytes,
+            expected_digest,
+            chunk_bytes,
+            priority,
+            &mut no_charge,
+            "concurrent archive object identity mismatch",
+        )?;
+        return Ok(false);
+    }
+
+    #[cfg(test)]
+    if std::env::var_os("PITR_PROCESS_KILL_AFTER_OBJECT_RENAME").is_some() {
+        // SAFETY: isolated child-process crash test at object publication boundary.
+        unsafe { libc::_exit(137) }
+    }
+
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_unconsumed_temp(
+    directory: &File,
+    temp_name: &CString,
+    result: &anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    // SAFETY: directory is open and temp_name is a live C string.
+    let unlink = unsafe { libc::unlinkat(directory.as_raw_fd(), temp_name.as_ptr(), 0) };
+    if result.is_ok() {
+        if unlink != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        sync_fd(directory)?;
+    } else {
+        let _ = sync_fd(directory);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn try_publish_via_ficlone(
+    directory: &File,
+    name: &str,
+    final_name: &CString,
+    source_path: &Path,
+    expected_bytes: u64,
+    expected_digest: [u8; 32],
+    chunk_bytes: usize,
+    priority: Option<&parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
+    before_existing_chunk: &mut impl FnMut(u64) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    let source = open_verified_source_regular_file(source_path, expected_bytes)?;
+    if source.metadata()?.dev() != directory.metadata()?.dev() {
+        return Ok(false);
+    }
+
+    let (temp_name, mut temp) = create_temp(directory, name)?;
+    // SAFETY: both descriptors are open regular files valid for the duration of ioctl.
+    let clone_rc = unsafe {
+        libc::ioctl(
+            temp.as_raw_fd(),
+            LINUX_FICLONE_IOCTL as _,
+            source.as_raw_fd(),
+        )
+    };
+    if clone_rc != 0 {
+        let error = std::io::Error::last_os_error();
+        drop(temp);
+        // SAFETY: directory is open and temp_name is a live C string.
+        let _ = unsafe { libc::unlinkat(directory.as_raw_fd(), temp_name.as_ptr(), 0) };
+        if is_zero_copy_fallback_errno(&error) {
+            return Ok(false);
+        }
+        return Err(error.into());
+    }
+
+    let mut temp_consumed = false;
+    let result = (|| -> anyhow::Result<()> {
+        temp.seek(SeekFrom::Start(0))?;
+        verify_existing_streaming_object(
+            &temp,
+            expected_bytes,
+            expected_digest,
+            chunk_bytes,
+            priority,
+            before_existing_chunk,
+            "PITR source object digest does not match segment metadata",
+        )?;
+        temp.sync_all()?;
+        temp_consumed = rename_temp_noreplace(
+            directory,
+            &temp_name,
+            final_name,
+            expected_bytes,
+            expected_digest,
+            chunk_bytes,
+            priority,
+        )?;
+        Ok(())
+    })();
+
+    drop(temp);
+    if !temp_consumed {
+        cleanup_unconsumed_temp(directory, &temp_name, &result)?;
+    }
+    result?;
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn link_temp_from_source(
+    directory: &File,
+    name: &str,
+    source_path: &Path,
+) -> anyhow::Result<Option<CString>> {
+    let source_cstr = CString::new(source_path.as_os_str().as_bytes())?;
+    for _ in 0..64 {
+        let sequence = STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temp_name = CString::new(format!(".{name}.tmp-{}-{sequence}", std::process::id()))?;
+        // SAFETY: AT_FDCWD, directory, and both NUL-terminated C strings remain valid for linkat.
+        let linked = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                source_cstr.as_ptr(),
+                directory.as_raw_fd(),
+                temp_name.as_ptr(),
+                0,
+            )
+        };
+        if linked == 0 {
+            return Ok(Some(temp_name));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            continue;
+        }
+        if is_zero_copy_fallback_errno(&error) {
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
+
+    anyhow::bail!("failed to allocate unique hard-link archive staging name")
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn try_publish_via_hard_link(
+    directory: &File,
+    name: &str,
+    final_name: &CString,
+    source_path: &Path,
+    expected_bytes: u64,
+    expected_digest: [u8; 32],
+    chunk_bytes: usize,
+    priority: Option<&parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
+    before_existing_chunk: &mut impl FnMut(u64) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    let Some(temp_name) = link_temp_from_source(directory, name, source_path)? else {
+        return Ok(false);
+    };
+
+    let mut temp_consumed = false;
+    let result = (|| -> anyhow::Result<()> {
+        let temp = open_existing(directory, &temp_name)?;
+        verify_existing_streaming_object(
+            &temp,
+            expected_bytes,
+            expected_digest,
+            chunk_bytes,
+            priority,
+            before_existing_chunk,
+            "PITR source object digest does not match segment metadata",
+        )?;
+        temp.sync_all()?;
+        drop(temp);
+        temp_consumed = rename_temp_noreplace(
+            directory,
+            &temp_name,
+            final_name,
+            expected_bytes,
+            expected_digest,
+            chunk_bytes,
+            priority,
+        )?;
+        Ok(())
+    })();
+
+    if !temp_consumed {
+        cleanup_unconsumed_temp(directory, &temp_name, &result)?;
+    }
+    result?;
+    Ok(true)
+}
 
 #[cfg(target_os = "linux")]
 #[inline]
@@ -587,13 +862,18 @@ fn verify_existing_streaming_object(
     anyhow::ensure!(actual_bytes == expected_bytes, "{context}");
 
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
+    let buf_len = usize::try_from(
+        expected_bytes
+            .min((chunk_bytes as u64).max(1))
+            .min(ARCHIVE_STREAM_BUFFER_BYTES as u64),
+    )
+    .unwrap_or(ARCHIVE_STREAM_BUFFER_BYTES);
+    let mut buffer = vec![0_u8; buf_len];
     let mut reader = file;
     let mut remaining = expected_bytes;
-    let max_slice = (chunk_bytes as u64).max(1).min(buffer.len() as u64);
 
     while remaining > 0 {
-        let amount = remaining.min(max_slice);
+        let amount = remaining.min(buf_len as u64);
         before_chunk(amount)?;
         if priority.is_some_and(|priority| {
             *priority.lock() == crate::pitr::api::ArchiveIoPriority::Background
@@ -624,6 +904,7 @@ fn publish_one_streaming_file(
     expected_digest: [u8; 32],
     chunk_bytes: usize,
     priority: Option<&parking_lot::Mutex<crate::pitr::api::ArchiveIoPriority>>,
+    transfer_mode: crate::pitr::api::ArchiveTransferMode,
     before_chunk: &mut impl FnMut(u64) -> anyhow::Result<()>,
     before_existing_chunk: &mut impl FnMut(u64) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -642,12 +923,39 @@ fn publish_one_streaming_file(
         return Ok(());
     }
 
-    let mut source = File::open(source_path)?;
-    let actual_bytes = source.metadata()?.len();
-    anyhow::ensure!(
-        actual_bytes == expected_bytes,
-        "PITR source object length does not match segment metadata"
-    );
+    if expected_bytes > 0 && !matches!(transfer_mode, crate::pitr::api::ArchiveTransferMode::Copy) {
+        if try_publish_via_ficlone(
+            directory,
+            name,
+            &final_name,
+            source_path,
+            expected_bytes,
+            expected_digest,
+            chunk_bytes,
+            priority,
+            before_existing_chunk,
+        )? {
+            return Ok(());
+        }
+        if matches!(
+            transfer_mode,
+            crate::pitr::api::ArchiveTransferMode::HardLink
+        ) && try_publish_via_hard_link(
+            directory,
+            name,
+            &final_name,
+            source_path,
+            expected_bytes,
+            expected_digest,
+            chunk_bytes,
+            priority,
+            before_existing_chunk,
+        )? {
+            return Ok(());
+        }
+    }
+
+    let mut source = open_verified_source_regular_file(source_path, expected_bytes)?;
 
     let buf_len = usize::try_from(
         expected_bytes
@@ -708,42 +1016,15 @@ fn publish_one_streaming_file(
             .as_ref()
             .expect("staging file created before sync and rename");
         temp.sync_all()?;
-        // SAFETY: directory is open and both NUL-terminated names remain valid for the syscall.
-        let rename = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                directory.as_raw_fd(),
-                temp_name.as_ptr(),
-                directory.as_raw_fd(),
-                final_name.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if rename != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(error.into());
-            }
-            let existing = open_existing(directory, &final_name)?;
-            let mut no_charge = |_| Ok(());
-            verify_existing_streaming_object(
-                &existing,
-                expected_bytes,
-                expected_digest,
-                chunk_bytes,
-                priority,
-                &mut no_charge,
-                "concurrent archive object identity mismatch",
-            )?;
-        } else {
-            temp_consumed = true;
-            #[cfg(test)]
-            if std::env::var_os("PITR_PROCESS_KILL_AFTER_OBJECT_RENAME").is_some() {
-                // SAFETY: this is an isolated child-process crash test at the
-                // object-publication boundary.
-                unsafe { libc::_exit(137) }
-            }
-        }
+        temp_consumed = rename_temp_noreplace(
+            directory,
+            temp_name,
+            &final_name,
+            expected_bytes,
+            expected_digest,
+            chunk_bytes,
+            priority,
+        )?;
 
         Ok(())
     })();
@@ -751,16 +1032,7 @@ fn publish_one_streaming_file(
     if let Some((temp_name, temp)) = staging {
         drop(temp);
         if !temp_consumed {
-            // SAFETY: directory is open and temp_name is a live C string.
-            let unlink = unsafe { libc::unlinkat(directory.as_raw_fd(), temp_name.as_ptr(), 0) };
-            if result.is_ok() {
-                if unlink != 0 {
-                    return Err(std::io::Error::last_os_error().into());
-                }
-                sync_fd(directory)?;
-            } else {
-                let _ = sync_fd(directory);
-            }
+            cleanup_unconsumed_temp(directory, &temp_name, &result)?;
         }
     }
 
@@ -900,7 +1172,7 @@ fn create_temp(directory: &File, name: &str) -> anyhow::Result<(CString, File)> 
             libc::openat(
                 directory.as_raw_fd(),
                 temp_name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
                 0o600,
             )
         };

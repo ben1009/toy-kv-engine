@@ -4171,6 +4171,10 @@ mod tests {
             let Some(engine) = engine else {
                 return;
             };
+            // Keep `imm0` unflushed while filling `spool_holds` so the test
+            // reliably exercises the `SourceSpoolLimit` `CapacityRetry` emergency
+            // flush path instead of being preempted by proactive background flush.
+            engine.inner.set_pitr_proactive_flush_watermark_pct_for_test(0);
             let seed_val = vec![b's'; 32 * 1024];
             let prev_memtable = engine.inner.state.load().memtable.clone();
             for entry_idx in 0..8usize {
@@ -4214,11 +4218,15 @@ mod tests {
             .await
             .expect("PITR must archive seed segment and mark it reclaimable");
 
-            let active_owner = engine
-                .inner
-                .state
-                .load()
-                .memtable
+            let active_memtable = engine.inner.state.load().memtable.clone();
+            // Flush any speculative O_DIRECT extent tail slack on the rotated
+            // segment before filling the source spool so the transaction's first
+            // attempt hits `SourceSpoolLimit` cleanly instead of reclaiming tail
+            // slack inline inside `reserve_batch_resources`.
+            active_memtable
+                .reclaim_v8_extent_preallocator_tail_for_test()
+                .unwrap();
+            let active_owner = active_memtable
                 .wal_v8_reservation_owner()
                 .expect("active V8 PITR memtable has reservation owner");
             let chunk_bytes = 32 * 1024_u64;
@@ -6098,11 +6106,15 @@ mod tests {
         // the spool reservations are released.
         let payload = vec![0x5a_u8; 4096];
         {
-            let active_owner = engine
-                .inner
-                .state
-                .load()
-                .memtable
+            let active_memtable = engine.inner.state.load().memtable.clone();
+            // Flush any speculative O_DIRECT extent tail slack on the rotated
+            // segment before filling the source spool so the transaction's first
+            // attempt hits `SourceSpoolLimit` cleanly instead of reclaiming tail
+            // slack inline inside `reserve_batch_resources`.
+            active_memtable
+                .reclaim_v8_extent_preallocator_tail_for_test()
+                .unwrap();
+            let active_owner = active_memtable
                 .wal_v8_reservation_owner()
                 .expect("active V8 PITR memtable has reservation owner");
             let chunk_bytes = 32 * 1024_u64;
