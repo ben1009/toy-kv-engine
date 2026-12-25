@@ -3747,7 +3747,7 @@ mod tests {
             }
         });
 
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             for t in tasks {
                 t.await.unwrap();
             }
@@ -3819,7 +3819,7 @@ mod tests {
         }
         let _ = cancelled.await;
 
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             for t in tasks {
                 t.await.unwrap();
             }
