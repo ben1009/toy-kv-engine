@@ -25,7 +25,7 @@ All runs executed on a single NVMe Local SSD (`/dev/nvme1n1`, `ext4`, `rw,noatim
 | Device write BW (MiB/s) | 895.99 | 1015.93 (+13.39%, 0/3) | 782.34 (-12.68%, 3/3) | 384.84 | 421.42 (+9.50%, 0/3) | 308.08 (-19.95%, 3/3) |
 | Device avg QD | 5.38 | 6.36 (+18.07%, 0/3) | 3.18 (-40.99%, 3/3) | 2.32 | 2.91 (+25.10%, 0/3) | 1.52 (-34.50%, 3/3) |
 | `v8-pitr-archive` CPU (%) | 34.71% | 40.09% (+15.48%, 0/3) | 32.01% (-7.80%, 3/3) | 25.52% | 19.04% (-25.39%, 3/3) | 14.74% (-42.26%, 3/3) |
-| `wal-io-worker` CPU (%) | 24.81% | 20.64% (-16.81%, 2/3) | 22.51% (-9.30%, 2/3) | 82.03% | 39.02% (-52.43%, 3/3) | 38.09% (-53.57%, 3/3) |
+| `wal-io-worker` CPU (%, surviving thread) | 24.81% | 20.64% (-16.81%, 2/3) | 22.51% (-9.30%, 2/3) | 82.03% | 39.02% (-52.43%, 3/3) | 38.09% (-53.57%, 3/3) |
 | Tokio workers CPU sum (%) | 568.39% | 623.79% (+9.75%, 0/3) | 645.28% (+13.53%, 0/3) | 645.01% | 676.70% (+4.91%, 0/3) | 679.82% (+5.40%, 0/3) |
 
 ### Per-Rep Formal Breakdown (Suite A)
@@ -39,7 +39,7 @@ All runs executed on a single NVMe Local SSD (`/dev/nvme1n1`, `ext4`, `rw,noatim
 | `c512_256b_512m` | 2 | 256,042 / 3.89 / 149.0 / 2,869 | 251,326 / 4.06 / 221.7 / 1,588 | 251,407 / 3.78 / 216.5 / 1,621 |
 | `c512_256b_512m` | 3 | 257,582 / 3.94 / 147.8 / 2,834 | 252,003 / 3.88 / 203.8 / 1,555 | 254,459 / 3.72 / 217.2 / 1,556 |
 
-> **Measurement-window note:** TPS and latency cover the 10s steady window (`elapsed_s`). `Device write BW` and `Device avg QD` cover full child-process wall time (`wall_s`, including warmup and drain). `Peak RSS` is from `os.wait4()`. Thread CPU percentages come from a separate snapshot window (`ticks0 = 0` for lazily spawned threads).
+> **Measurement-window note:** TPS and latency cover the 10s steady window (`elapsed_s`). `Device write BW` and `Device avg QD` cover full child-process wall time (`wall_s`, including warmup and drain). `Peak RSS` is from `os.wait4()`. Thread CPU percentages come from a separate snapshot window (`ticks0 = 0` for lazily spawned threads); `compute_thread_stats` iterates only threads present in the `t1` `/proc/<pid>/task` snapshot, so per-segment threads replaced during WAL rotation (`wal-io-worker`, `v8-inc-seal`) reflect surviving-thread ticks rather than cumulative CPU across exited segment workers and should not be compared across arms with differing rotation timing.
 
 ## Comparison vs Prior PR #863 (RFS9) Formal Means
 
@@ -67,7 +67,7 @@ All runs executed on a single NVMe Local SSD (`/dev/nvme1n1`, `ext4`, `rw,noatim
 | Device write BW (MiB/s) | 872.46 | 968.40 | 741.73 | 399.53 | 424.50 | 313.32 |
 | Device avg QD | 5.17 | 5.88 | 3.07 | 2.44 | 2.89 | 1.44 |
 | `v8-pitr-archive` CPU (%) | 34.36% | 34.62% | 29.30% | 28.36% | 19.71% | 14.65% |
-| `wal-io-worker` CPU (%) | 32.09% | 18.91% | 21.97% | 86.96% | 39.82% | 41.55% |
+| `wal-io-worker` CPU (%, surviving thread) | 32.09% | 18.91% | 21.97% | 86.96% | 39.82% | 41.55% |
 | Rotations (`async=True / False`) | 5T / 0F | 5T / 0F | 6T / 0F | 3T / 0F | 3T / 0F | 3T / 0F |
 | Archive queue depth at enqueue | 1/4 | 1/4 | 1/4 | 1/4 | 1/4 | 1/4 |
 | Archive backpressure max (ms) | 0.0004 | 0.0007 | 0.0007 | 0.0005 | 0.0006 | 0.0007 |
@@ -100,7 +100,7 @@ All runs executed on a single NVMe Local SSD (`/dev/nvme1n1`, `ext4`, `rw,noatim
 | Device write BW (MiB/s) | 1004.77 | 780.65 | 447.46 | 330.62 |
 | Device avg QD | 6.34 | 3.29 | 3.15 | 1.78 |
 | `v8-pitr-archive` CPU (%) | 36.26% | 27.02% | 19.02% | 14.77% |
-| `wal-io-worker` CPU (%) | 9.73% | 6.21% | 17.63% | 20.24% |
+| `wal-io-worker` CPU (%, surviving thread) | 9.73% | 6.21% | 17.63% | 20.24% |
 | Rotations (`async=True / False`) | 16T / 0F | 17T / 0F | 8T / 0F | 8T / 0F |
 | Archive queue depth at enqueue | 1/4 | 1/4 | 1/4 | 1/4 |
 | Archive backpressure max (ms) | 0.0007 | 0.0010 | 0.0006 | 0.0006 |
