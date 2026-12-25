@@ -25517,7 +25517,9 @@ impl LsmStorageInner {
             )?;
             if self.options.enable_cache_backfill {
                 builder.set_collect_blocks_limit(
-                    usize::try_from(self.options.block_cache_capacity).unwrap_or(usize::MAX),
+                    usize::try_from(self.options.block_cache_capacity)
+                        .unwrap_or(usize::MAX)
+                        .max(1),
                 );
             }
             builder.set_prefix_bloom_options(Some(self.options.prefix_bloom.clone()));
@@ -25581,7 +25583,9 @@ impl LsmStorageInner {
                 SsTableBuilder::new_streaming(self.options.block_size, &sst_path, true)?;
             if self.options.enable_cache_backfill {
                 builder.set_collect_blocks_limit(
-                    usize::try_from(self.options.block_cache_capacity).unwrap_or(usize::MAX),
+                    usize::try_from(self.options.block_cache_capacity)
+                        .unwrap_or(usize::MAX)
+                        .max(1),
                 );
             }
             builder.set_prefix_bloom_options(Some(self.options.prefix_bloom.clone()));

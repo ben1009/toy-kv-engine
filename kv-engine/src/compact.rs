@@ -523,7 +523,9 @@ impl LsmStorageInner {
         let mut builder = SsTableBuilder::new(self.options.block_size);
         if should_backfill {
             builder.set_collect_blocks_limit(
-                usize::try_from(self.options.block_cache_capacity).unwrap_or(usize::MAX),
+                usize::try_from(self.options.block_cache_capacity)
+                    .unwrap_or(usize::MAX)
+                    .max(1),
             );
         }
 

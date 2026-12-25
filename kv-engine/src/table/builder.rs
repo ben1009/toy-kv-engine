@@ -55,6 +55,8 @@ struct StreamingSstWriter {
     buf: Vec<u8>,
     hasher: Option<sha2::Sha256>,
     bytes_written: usize,
+    #[cfg(target_os = "linux")]
+    flushed_bytes: u64,
     #[cfg(feature = "bench")]
     hash_ns: u64,
     #[cfg(target_os = "linux")]
@@ -77,6 +79,8 @@ impl StreamingSstWriter {
             buf: Vec::with_capacity(STREAMING_SST_WRITE_BUF_BYTES),
             hasher: compute_checksum.then(sha2::Sha256::new),
             bytes_written: 0,
+            #[cfg(target_os = "linux")]
+            flushed_bytes: 0,
             #[cfg(feature = "bench")]
             hash_ns: 0,
             #[cfg(target_os = "linux")]
@@ -102,14 +106,13 @@ impl StreamingSstWriter {
     #[cfg(target_os = "linux")]
     #[inline]
     fn maybe_hint_writeback(&mut self) {
-        let written = self.bytes_written as u64;
-        let pending = written.saturating_sub(self.synced_range_offset);
+        let pending = self.flushed_bytes.saturating_sub(self.synced_range_offset);
         if pending >= SST_SYNC_FILE_RANGE_CHUNK_BYTES
             && let Some(ref file) = self.file
         {
             use std::os::unix::io::AsRawFd;
             hint_async_writeback(file.as_raw_fd(), self.synced_range_offset, pending);
-            self.synced_range_offset = written;
+            self.synced_range_offset = self.flushed_bytes;
         }
     }
 
@@ -124,11 +127,17 @@ impl StreamingSstWriter {
             .as_mut()
             .expect("streaming SST file active before finish")
             .write_all(&buf);
+        let written_len = buf.len();
         self.buf = buf;
         self.buf.clear();
         write_result?;
         #[cfg(target_os = "linux")]
-        self.maybe_hint_writeback();
+        {
+            self.flushed_bytes = self.flushed_bytes.saturating_add(written_len as u64);
+            self.maybe_hint_writeback();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = written_len;
 
         Ok(())
     }
@@ -151,7 +160,10 @@ impl StreamingSstWriter {
                 .expect("streaming SST file active before finish")
                 .write_all(bytes)?;
             #[cfg(target_os = "linux")]
-            self.maybe_hint_writeback();
+            {
+                self.flushed_bytes = self.flushed_bytes.saturating_add(bytes.len() as u64);
+                self.maybe_hint_writeback();
+            }
         } else {
             self.buf.extend_from_slice(bytes);
         }
@@ -881,9 +893,6 @@ impl SsTableBuilder {
             vlog.close()?;
         }
 
-        // Build prefix bloom filters before consuming self.builder.
-        let prefix_bloom_set = self.build_prefix_blooms();
-
         if self.has_data {
             self.flush_current_block()?;
         }
@@ -892,6 +901,7 @@ impl SsTableBuilder {
         let _trailer_guard = stall_profile.map(|profile| {
             profile.start_phase(crate::rotation_flush_stall::StallPhaseId::FlushBuildTrailer)
         });
+        let prefix_bloom_set = self.build_prefix_blooms();
         let base_offset = self.sink.len();
         let meta_offset = u32::try_from(base_offset).context("meta offset exceeds u32::MAX")?;
         let mut trailer = Vec::new();
