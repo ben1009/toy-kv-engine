@@ -2041,6 +2041,12 @@ impl FlushPhase2Pause {
     }
 }
 
+struct V8RotationFlight {
+    memtable_id: usize,
+    notify: tokio::sync::Notify,
+    outcome: Mutex<Option<std::result::Result<(), String>>>,
+}
+
 /// The storage interface of the LSM tree.
 pub(crate) struct LsmStorageInner {
     /// Immutable memtables dropped at recovery because their WAL was missing:
@@ -2121,6 +2127,7 @@ pub(crate) struct LsmStorageInner {
     pitr_maintenance_queued: AtomicBool,
     pitr_source_reclaims_in_flight: AtomicUsize,
     pitr_proactive_flush_watermark_pct: AtomicU8,
+    v8_rotation_singleflight: Mutex<Option<Arc<V8RotationFlight>>>,
     flush_pressure_requested: AtomicBool,
     flush_post_publish_snapshot_pending: AtomicBool,
     flush_wakeup_notify: Arc<tokio::sync::Notify>,
@@ -17692,6 +17699,7 @@ impl LsmStorageInner {
             pitr_proactive_flush_watermark_pct: AtomicU8::new(
                 pitr_proactive_flush_watermark_pct().min(100) as u8,
             ),
+            v8_rotation_singleflight: Mutex::new(None),
             flush_pressure_requested: AtomicBool::new(false),
             flush_post_publish_snapshot_pending: AtomicBool::new(false),
             flush_wakeup_notify: Arc::new(tokio::sync::Notify::new()),
@@ -21724,6 +21732,112 @@ impl LsmStorageInner {
 
     /// Retry a write whose lifecycle admission is already owned. This variant
     /// may finish the required PITR rotation while close drains accepted writes.
+    /// Coalesce concurrent async V8 `RotationRequired` retries on the same
+    /// active memtable so only one leader enters the blocking pool and takes
+    /// `pitr_barrier_lock` while followers asynchronously await completion.
+    pub(crate) async fn wait_or_run_v8_rotation_singleflight_async<A: Send + 'static>(
+        self: &Arc<Self>,
+        error: anyhow::Error,
+        memtable: Arc<MemTable>,
+        retries: usize,
+        allow_lifecycle_closing: bool,
+        admission: A,
+    ) -> Result<usize> {
+        struct FlightCleanupGuard {
+            inner: Arc<LsmStorageInner>,
+            flight: Arc<V8RotationFlight>,
+        }
+        impl Drop for FlightCleanupGuard {
+            fn drop(&mut self) {
+                let mut slot = self.inner.v8_rotation_singleflight.lock();
+                if slot
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+                {
+                    *slot = None;
+                }
+                drop(slot);
+                self.flight.notify.notify_waiters();
+            }
+        }
+
+        loop {
+            if retries >= Self::MAX_WAL_FULL_ROTATION_RETRIES {
+                return Err(error.context("WAL remained full after bounded rotations"));
+            }
+            if !Arc::ptr_eq(&self.state.load().memtable, &memtable) {
+                return Ok(retries + 1);
+            }
+
+            let maybe_existing = {
+                let mut slot = self.v8_rotation_singleflight.lock();
+                if !Arc::ptr_eq(&self.state.load().memtable, &memtable) {
+                    return Ok(retries + 1);
+                }
+                if let Some(existing) = slot.as_ref()
+                    && existing.memtable_id == memtable.id()
+                {
+                    Ok(Arc::clone(existing))
+                } else {
+                    let flight = Arc::new(V8RotationFlight {
+                        memtable_id: memtable.id(),
+                        notify: tokio::sync::Notify::new(),
+                        outcome: Mutex::new(None),
+                    });
+                    *slot = Some(Arc::clone(&flight));
+                    Err(flight)
+                }
+            };
+
+            match maybe_existing {
+                Ok(existing) => {
+                    let notified = existing.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if existing.outcome.lock().is_none() {
+                        notified.await;
+                    }
+                    let outcome = existing.outcome.lock().clone();
+                    match outcome {
+                        Some(Ok(())) => return Ok(retries + 1),
+                        Some(Err(msg)) => {
+                            if !Arc::ptr_eq(&self.state.load().memtable, &memtable) {
+                                return Ok(retries + 1);
+                            }
+                            return Err(error.context(msg));
+                        }
+                        None => continue,
+                    }
+                }
+                Err(flight) => {
+                    let leader_inner = Arc::clone(self);
+                    let leader_flight = Arc::clone(&flight);
+                    let cleanup = FlightCleanupGuard {
+                        inner: Arc::clone(self),
+                        flight,
+                    };
+                    let mut next_retries = retries;
+                    return self
+                        .blocking
+                        .run_result_with_reserved_capacity(move || {
+                            let _cleanup = cleanup;
+                            let _admission = admission;
+                            let res = leader_inner.retry_after_capacity_error_with_admission(
+                                error,
+                                &memtable,
+                                &mut next_retries,
+                                allow_lifecycle_closing,
+                            );
+                            *leader_flight.outcome.lock() =
+                                Some(res.as_ref().copied().map_err(|err| format!("{err:#}")));
+                            res.map(|()| next_retries)
+                        })
+                        .await;
+                }
+            }
+        }
+    }
+
     pub(crate) fn retry_after_capacity_error_admitted(
         &self,
         error: anyhow::Error,
@@ -22201,17 +22315,38 @@ impl LsmStorageInner {
                         .get()
                         .and_then(std::sync::Weak::upgrade)
                         .ok_or_else(|| anyhow!("PITR engine owner is not installed"))?;
-                    if v8_async_archive_enabled_from_env() && !allow_lifecycle_closing {
-                        let _ = engine
-                            .rotate_v8_active_segment_async(Some(expected_memtable), None, true)
-                            .context("failed to asynchronously rotate full v8 active WAL")?;
-                    } else {
-                        let seg_id = LsmStorageInner::pitr_segment_of(expected_memtable)
-                            .ok_or_else(|| anyhow!("Active v8 WAL has no segment identity"))?;
-                        engine
-                            .run_pitr_maintenance(seg_id)
-                            .context("failed to rotate full v8 active WAL")?;
+                    if v8_async_archive_enabled_from_env() && self.lifecycle.ensure_open().is_ok() {
+                        match engine.rotate_v8_active_segment_async(
+                            Some(expected_memtable),
+                            None,
+                            true,
+                        ) {
+                            Ok(_) => {
+                                if self.lifecycle.ensure_open().is_ok() || !allow_lifecycle_closing
+                                {
+                                    return Ok(());
+                                }
+                                // Engine began closing while this admitted write was rotating;
+                                // fall through to synchronous PITR maintenance to drain cleanly.
+                            }
+                            Err(_)
+                                if allow_lifecycle_closing
+                                    && self.lifecycle.ensure_open().is_err() =>
+                            {
+                                // Engine began closing while this admitted write was rotating;
+                                // fall through to synchronous PITR maintenance to drain cleanly.
+                            }
+                            Err(err) => {
+                                return Err(err)
+                                    .context("failed to asynchronously rotate full v8 active WAL");
+                            }
+                        }
                     }
+                    let seg_id = LsmStorageInner::pitr_segment_of(expected_memtable)
+                        .ok_or_else(|| anyhow!("Active v8 WAL has no segment identity"))?;
+                    engine
+                        .run_pitr_maintenance(seg_id)
+                        .context("failed to rotate full v8 active WAL")?;
                     return Ok(());
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -53983,5 +54118,222 @@ mod tests {
         }
         reopened.close()?;
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rfs9_admitted_capacity_rotation_uses_async_archive_worker_on_open_engine()
+    -> anyhow::Result<()> {
+        use std::time::Duration;
+
+        struct UnpauseGuard(Arc<super::PitrBackgroundArchiveWorker>);
+        impl Drop for UnpauseGuard {
+            fn drop(&mut self) {
+                self.0.set_pause_inside_archive_for_test(false);
+            }
+        }
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            num_memtable_limit: 8,
+            target_sst_size: 256 * 1024,
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping RFS9 async admitted rotation test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 256 * 1024,
+                max_unarchived_bytes: 4 * 1024 * 1024,
+                max_source_spool_bytes: 8 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        suspend_pitr_maintenance_for_test(&engine);
+        engine
+            .pitr_archive_worker
+            .set_pause_inside_archive_for_test(true);
+        let _unpause_guard = UnpauseGuard(Arc::clone(&engine.pitr_archive_worker));
+
+        let seg0 = engine
+            .pitr_manifest_state
+            .lock()
+            .active_segment_id
+            .expect("active seg0");
+        let val = vec![b'a'; 16 * 1024];
+        let mut written_keys = Vec::new();
+        for b in 0..32_usize {
+            let key = format!("adm-rot-{b:03}").into_bytes();
+            let batch = vec![crate::lsm_storage::WriteBatchRecord::Put(
+                key.as_slice(),
+                val.as_slice(),
+            )];
+            // Exercise the admitted retry path (`allow_lifecycle_closing = true`)
+            // used by async point/batch/transaction writes on an open engine.
+            engine
+                .inner
+                .write_batch_with_lifecycle_admission(&batch, true)?;
+            written_keys.push(key);
+            if engine.pitr_manifest_state.lock().active_segment_id != Some(seg0) {
+                break;
+            }
+        }
+        assert_ne!(
+            engine.pitr_manifest_state.lock().active_segment_id,
+            Some(seg0),
+            "write_batch must trigger segment rotation past seg0"
+        );
+        assert!(
+            engine
+                .pitr_archive_worker
+                .wait_until_paused_inside_archive_for_test(seg0, Duration::from_secs(5)),
+            "open-engine admitted capacity rotation must enqueue seg0 on pitr_archive_worker"
+        );
+        assert!(engine.pitr_archive_worker.contains_segment(seg0));
+        assert_eq!(
+            engine.pitr_manifest_state.lock().obligations[&seg0].state,
+            crate::pitr::manifest::ObligationState::Sealed
+        );
+
+        engine
+            .pitr_archive_worker
+            .set_pause_inside_archive_for_test(false);
+        assert!(
+            engine
+                .pitr_archive_worker
+                .wait_until_idle_for_test(Duration::from_secs(10)),
+            "background archive worker must drain seg0"
+        );
+        engine.close()?;
+
+        let reopened = KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        for key in &written_keys {
+            assert_eq!(reopened.get(key)?.as_deref(), Some(val.as_slice()));
+        }
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rfs9_concurrent_async_puts_coalesce_v8_rotation_singleflight() -> anyhow::Result<()> {
+        use std::time::Duration;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let dir = tempdir()?;
+            let db = dir.path().join("db");
+            let repo = dir.path().join("repo");
+            let opts = LsmStorageOptions {
+                enable_wal: true,
+                num_memtable_limit: 8,
+                target_sst_size: 256 * 1024,
+                pitr_writer_format: crate::PitrWriterFormat::V8,
+                ..LsmStorageOptions::default_for_test()
+            };
+            let engine = match KvEngine::open_with_wal_io_mode(
+                &db,
+                opts.clone(),
+                crate::wal::WalIoMode::Parallel,
+            ) {
+                Ok(engine) => engine,
+                Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                    eprintln!(
+                        "skipping RFS9 singleflight rotation test (io_uring unavailable): {error:#}"
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            engine.enable_pitr(crate::pitr::api::PitrOptions {
+                repository: repo,
+                config: crate::pitr::api::PersistedPitrConfig {
+                    archive_interval: std::time::Duration::from_secs(3600),
+                    max_segment_bytes: 256 * 1024,
+                    max_unarchived_bytes: 4 * 1024 * 1024,
+                    max_source_spool_bytes: 8 * 1024 * 1024,
+                },
+                runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+            })?;
+            suspend_pitr_maintenance_for_test(&engine);
+
+            let seg0 = engine
+                .pitr_manifest_state
+                .lock()
+                .active_segment_id
+                .expect("active seg0");
+            let val = vec![b's'; 16 * 1024];
+            let barrier = Arc::new(tokio::sync::Barrier::new(32));
+            let mut tasks = Vec::with_capacity(32);
+            for i in 0..32_usize {
+                let eng = Arc::clone(&engine);
+                let v = val.clone();
+                let b = Arc::clone(&barrier);
+                tasks.push(tokio::spawn(async move {
+                    let key = format!("sf-{i:03}").into_bytes();
+                    b.wait().await;
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                    loop {
+                        match eng.put_async(&key, &v).await {
+                            Ok(()) => return Ok::<_, anyhow::Error>(key),
+                            Err(e)
+                                if format!("{e:#}")
+                                    .contains("commit admission is stopped at a PITR barrier")
+                                    && tokio::time::Instant::now() < deadline =>
+                            {
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }));
+            }
+            let mut keys = Vec::with_capacity(32);
+            for task in tasks {
+                keys.push(task.await??);
+            }
+            assert_ne!(
+                engine.pitr_manifest_state.lock().active_segment_id,
+                Some(seg0),
+                "concurrent 512 KiB burst must rotate past 256 KiB seg0"
+            );
+            assert!(
+                engine
+                    .pitr_archive_worker
+                    .wait_until_idle_for_test(Duration::from_secs(15)),
+                "background archive worker must drain rotated segments"
+            );
+            engine.close_async().await?;
+
+            let reopened =
+                KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+            for key in &keys {
+                assert_eq!(reopened.get(key)?.as_deref(), Some(val.as_slice()));
+            }
+            reopened.close()?;
+            Ok(())
+        })
     }
 }
