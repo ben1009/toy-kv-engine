@@ -15378,6 +15378,48 @@ mod tests {
     }
 
     #[test]
+    fn cursor_coordinator_admits_and_retires_1024_inflight_tickets() -> Result<()> {
+        let coordinator = coordinator_with_progress_mode(1024, 0, WalV8ProgressMode::Cursor)?;
+        assert_eq!(coordinator.max_inflight_tickets(), 1024);
+
+        let mut encoded_batches = Vec::with_capacity(1024);
+        for seq in 1..=1024_u64 {
+            let b = batch(seq * 10);
+            let mut encoded = admit(&b, &coordinator)?.encode()?;
+            mark_producer_ready(&mut encoded, &coordinator, false)?;
+            encoded_batches.push(encoded);
+        }
+
+        let mut driver = coordinator
+            .acquire_durability_driver(1024)?
+            .context("test driver was not elected")?;
+        let completed_groups: Vec<WalV8CompletedGroupEvent> = (0..1024_u64)
+            .map(|ticket| WalV8CompletedGroupEvent {
+                group_id: ticket,
+                tickets: ticket..(ticket + 1),
+                write_count: 1,
+                write_bytes: 4096,
+                #[cfg(feature = "bench")]
+                completion_observed_at: None,
+            })
+            .collect();
+        coordinator.advance_and_snapshot(&driver, &completed_groups, false)?;
+        let frontier = coordinator.reserve_frontier(1024)?;
+        coordinator.publish_durable_frontier(frontier)?;
+        driver.complete();
+        for encoded in &mut encoded_batches {
+            encoded.disarm_after_durable();
+        }
+        assert_eq!(coordinator.durable_ticket_end(), 1024);
+
+        let wrap_batch = batch(10250);
+        let mut wrap_encoded = admit(&wrap_batch, &coordinator)?.encode()?;
+        assert_eq!(wrap_encoded.assignment().segment_ticket, 1024);
+        wrap_encoded.disarm_after_durable();
+        Ok(())
+    }
+
+    #[test]
     fn v8_uncredited_admission_without_preparation_bytes_waits_behind_oversized_head() -> Result<()>
     {
         let b = batch(1);

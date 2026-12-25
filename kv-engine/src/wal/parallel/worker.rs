@@ -805,7 +805,7 @@ impl WalSyncProgress {
 }
 
 const DEFAULT_INFLIGHT_GROUPS: usize = 32;
-const MAX_INFLIGHT_GROUPS: usize = 512;
+const MAX_INFLIGHT_GROUPS: usize = 1024;
 const MAX_OUTSTANDING_SQES: usize = RING_SIZE;
 const DIRECT_IO_ALIGNMENT: usize = 4096;
 
@@ -11585,6 +11585,33 @@ mod tests {
         let staged = core
             .stage_sqes(300)
             .map_err(|e| anyhow!("stage 300: {e:?}"))?;
+        assert_eq!(staged.len(), super::MAX_OUTSTANDING_SQES);
+        assert_eq!(core.staged_sqes, super::MAX_OUTSTANDING_SQES);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_supports_1024_inflight_groups_and_caps_staged_sqes_at_ring_size() -> Result<()> {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let slots = GroupSlots::with_limit(1024);
+        assert_eq!(slots.limit(), 1024);
+
+        let mut core = WorkerCore::with_limits(true, 1024);
+        for ticket in 0..600_u64 {
+            core.enqueue(make_group(
+                ticket..(ticket + 1),
+                4096 + ticket * 4096,
+                1,
+                4096,
+                &drops,
+            ))
+            .map_err(|e| anyhow!("enqueue g{ticket}: {e:?}"))?;
+        }
+        assert_eq!(core.group_count(), 600);
+
+        let staged = core
+            .stage_sqes(600)
+            .map_err(|e| anyhow!("stage 600: {e:?}"))?;
         assert_eq!(staged.len(), super::MAX_OUTSTANDING_SQES);
         assert_eq!(core.staged_sqes, super::MAX_OUTSTANDING_SQES);
         Ok(())
