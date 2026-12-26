@@ -42296,6 +42296,7 @@ mod tests {
             let database = directory.path().join("db");
             let repository = directory.path().join("repository");
             let engine = KvEngine::open_with_wal_io_mode(&database, options.clone(), mode)?;
+            suspend_pitr_maintenance_for_test(&engine);
             assert!(matches!(
                 engine.create_recovery_point()?,
                 crate::pitr::api::RecoveryPointOutcome::Durable(_)
