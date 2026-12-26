@@ -137,6 +137,12 @@ def prepare_checkout_and_build(repo_dir: Path, sha: str, label: str, feature_arg
     head = run_cmd(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], capture=True).stdout.strip()
     if head != sha:
         raise RuntimeError(f"HEAD mismatch: got {head}, expected {sha}")
+    dirty = run_cmd(
+        ["git", "-C", str(repo_dir), "status", "--porcelain", "--untracked-files=all"],
+        capture=True,
+    ).stdout.strip()
+    if dirty:
+        raise RuntimeError(f"Dirty checkout: {repo_dir}")
     bin_path = BIN_DIR / f"write-perf-{sha[:8]}-{label}"
     t0 = time.time()
     print(f"Building {bin_path.name} ({' '.join(feature_args)})...", flush=True)
