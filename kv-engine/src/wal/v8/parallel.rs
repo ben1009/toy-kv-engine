@@ -764,17 +764,14 @@ impl TicketProgressRing {
         Ok(())
     }
 
-    fn update_placed_offset(
+    fn update_placed_cell(
         &self,
+        cell: &TicketProgressCell,
         ticket: u64,
         first_data_offset: u64,
         actual_frame_buffer_bytes: usize,
     ) -> Result<()> {
-        ensure!(
-            first_data_offset >= DATA_START && first_data_offset.is_multiple_of(FRAME_LEN_U64),
-            "v8 placed DATA offset is outside the aligned DATA region"
-        );
-        let mut payload = self.cell(ticket)?.payload.lock();
+        let mut payload = cell.payload.lock();
         ensure!(
             payload.identity
                 == Some(TicketCellIdentity {
@@ -793,6 +790,88 @@ impl TicketProgressRing {
         );
         assignment.first_data_offset = first_data_offset;
         payload.frame_buffer_bytes = actual_frame_buffer_bytes;
+        Ok(())
+    }
+
+    fn update_placed_offset(
+        &self,
+        ticket: u64,
+        first_data_offset: u64,
+        actual_frame_buffer_bytes: usize,
+    ) -> Result<()> {
+        ensure!(
+            first_data_offset >= DATA_START && first_data_offset.is_multiple_of(FRAME_LEN_U64),
+            "v8 placed DATA offset is outside the aligned DATA region"
+        );
+        self.update_placed_cell(
+            self.cell(ticket)?,
+            ticket,
+            first_data_offset,
+            actual_frame_buffer_bytes,
+        )
+    }
+
+    fn update_placed_batch(&self, units: &[WalV8PlacementUnit], batch_start: u64) -> Result<()> {
+        ensure!(
+            !units.is_empty(),
+            "v8 progress ring batch placement requires at least one unit"
+        );
+        ensure!(
+            batch_start >= DATA_START && batch_start.is_multiple_of(FRAME_LEN_U64),
+            "v8 placed DATA offset is outside the aligned DATA region"
+        );
+        let capacity =
+            u64::try_from(self.cells.len()).context("v8 progress ring capacity exceeds u64")?;
+        let start = usize::try_from(units[0].ticket_start % capacity)
+            .context("v8 progress ring index exceeds usize")?;
+        let (before, after) = self.cells.split_at(start);
+        let mut cells = after.iter().chain(before);
+        let mut offset = batch_start;
+        for unit in units {
+            ensure!(
+                unit.ticket_count >= 1
+                    && unit.ticket_count
+                        <= super::codec::WAL_V8_PACKED_MAX_RECORDS_PER_FRAME as u64,
+                "v8 progress ring placement ticket_count ({}) out of range",
+                unit.ticket_count
+            );
+            if unit.ticket_count == 1 {
+                let actual_frame_buffer_bytes = usize::try_from(unit.actual_data_bytes)?;
+                let cell = cells
+                    .next()
+                    .context("v8 progress ring batch placement exceeds ring capacity")?;
+                self.update_placed_cell(
+                    cell,
+                    unit.ticket_start,
+                    offset,
+                    actual_frame_buffer_bytes,
+                )?;
+            } else {
+                ensure!(
+                    unit.actual_data_bytes == FRAME_LEN_U64,
+                    "v8 multi-ticket packed progress ring update requires one frame ({FRAME_LEN_U64}), got {}",
+                    unit.actual_data_bytes
+                );
+                for inner in 0..(unit.ticket_count - 1) {
+                    let cell = cells
+                        .next()
+                        .context("v8 progress ring batch placement exceeds ring capacity")?;
+                    self.update_placed_cell(cell, unit.ticket_start + inner, offset, 0)?;
+                }
+                let last_cell = cells
+                    .next()
+                    .context("v8 progress ring batch placement exceeds ring capacity")?;
+                self.update_placed_cell(
+                    last_cell,
+                    unit.ticket_start + unit.ticket_count - 1,
+                    offset,
+                    WAL_V8_FRAME_LEN,
+                )?;
+            }
+            offset = offset
+                .checked_add(unit.actual_data_bytes)
+                .context("v8 batch placement progress ring offset overflows")?;
+        }
         Ok(())
     }
 
@@ -2816,24 +2895,11 @@ impl WalV8ParallelCoordinator {
             Ordering::Release,
         );
         drop(alloc);
-        let mut offset = range.0;
-        for unit in units {
-            if let Err(error) = self.update_progress_ring_placed_range(
-                unit.ticket_start,
-                unit.ticket_count,
-                offset,
-                unit.actual_data_bytes,
-            ) {
-                self.poison();
-                return Err(error);
-            }
-            offset = match offset.checked_add(unit.actual_data_bytes) {
-                Some(next) => next,
-                None => {
-                    self.poison();
-                    anyhow::bail!("v8 batch placement progress ring offset overflows");
-                }
-            };
+        if let Some(progress_ring) = &self.inner.progress_ring
+            && let Err(error) = progress_ring.update_placed_batch(units, range.0)
+        {
+            self.poison();
+            return Err(error);
         }
         Ok(Some(range))
     }
@@ -16114,6 +16180,119 @@ mod tests {
         );
         assert!(coord_fail.is_poisoned());
         drop(fail_guards);
+        Ok(())
+    }
+
+    #[test]
+    fn update_placed_batch_handles_ring_wraparound_and_mixed_packed_units() -> Result<()> {
+        let capacity = 16_usize;
+        let start_ticket = 14_u64; // wraps slots 15 -> 0..4
+        let coord =
+            coordinator_with_progress_mode(capacity, start_ticket, WalV8ProgressMode::Cursor)?;
+        coord.set_worker_local_execution_mode()?;
+        let base_offset = coord.placed_length();
+        let single_frame_plan = |commit_ts: u64| WalV8AdmissionPlan {
+            commit_ts,
+            recorded_at: crate::pitr::RecordedAt {
+                secs: 1_000,
+                nanos: u32::try_from(commit_ts).unwrap(),
+            },
+            write_class: WalV8WriteClass::Point,
+            logical_batch_bytes: 64,
+            #[cfg(feature = "bench")]
+            operation_count: 1,
+            fragment_count: 1,
+            frame_buffer_bytes: WAL_V8_FRAME_LEN,
+            holds_preparation_bytes: false,
+        };
+        let mut guards = Vec::new();
+        for ts in 1_001..=1_006_u64 {
+            let (_, guard) = coord.admit_deferred_with_credit(single_frame_plan(ts), None)?;
+            guards.push(guard);
+        }
+        // Ticket 20 is a 2-frame solo batch; tickets 14..17 are packed (3), 17 is solo (1),
+        // 18..20 are packed (2). Total = 7 tickets spanning ring slots 14,15,0,1,2,3,4.
+        let (_, g7) = coord.admit_deferred_with_credit(
+            WalV8AdmissionPlan {
+                commit_ts: 1_007,
+                recorded_at: crate::pitr::RecordedAt {
+                    secs: 1_000,
+                    nanos: 1_007,
+                },
+                write_class: WalV8WriteClass::Batch,
+                logical_batch_bytes: 5000,
+                #[cfg(feature = "bench")]
+                operation_count: 1,
+                fragment_count: 2,
+                frame_buffer_bytes: 2 * WAL_V8_FRAME_LEN,
+                holds_preparation_bytes: false,
+            },
+            None,
+        )?;
+        guards.push(g7);
+
+        let units = [
+            WalV8PlacementUnit {
+                ticket_start: start_ticket,
+                ticket_count: 3,
+                actual_data_bytes: FRAME_LEN_U64,
+            },
+            WalV8PlacementUnit {
+                ticket_start: start_ticket + 3,
+                ticket_count: 1,
+                actual_data_bytes: FRAME_LEN_U64,
+            },
+            WalV8PlacementUnit {
+                ticket_start: start_ticket + 4,
+                ticket_count: 2,
+                actual_data_bytes: FRAME_LEN_U64,
+            },
+            WalV8PlacementUnit {
+                ticket_start: start_ticket + 6,
+                ticket_count: 1,
+                actual_data_bytes: 2 * FRAME_LEN_U64,
+            },
+        ];
+        assert_eq!(
+            coord.try_place_admitted_tickets_batch(&units, |_, _| Ok(true))?,
+            Some((base_offset, base_offset + 5 * FRAME_LEN_U64))
+        );
+        let ring = coord
+            .inner
+            .progress_ring
+            .as_ref()
+            .expect("cursor progress ring");
+        let expected = [
+            (start_ticket, base_offset, 0_usize),
+            (start_ticket + 1, base_offset, 0),
+            (start_ticket + 2, base_offset, WAL_V8_FRAME_LEN),
+            (
+                start_ticket + 3,
+                base_offset + FRAME_LEN_U64,
+                WAL_V8_FRAME_LEN,
+            ),
+            (start_ticket + 4, base_offset + 2 * FRAME_LEN_U64, 0),
+            (
+                start_ticket + 5,
+                base_offset + 2 * FRAME_LEN_U64,
+                WAL_V8_FRAME_LEN,
+            ),
+            (
+                start_ticket + 6,
+                base_offset + 3 * FRAME_LEN_U64,
+                2 * WAL_V8_FRAME_LEN,
+            ),
+        ];
+        for (ticket, exp_off, exp_buf) in expected {
+            let p = *ring.cell(ticket)?.payload.lock();
+            assert_eq!(
+                p.assignment.map(|a| a.first_data_offset),
+                Some(exp_off),
+                "ticket {ticket}"
+            );
+            assert_eq!(p.frame_buffer_bytes, exp_buf, "ticket {ticket}");
+        }
+        drop(guards);
         Ok(())
     }
 }
