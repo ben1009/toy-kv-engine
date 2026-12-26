@@ -8,6 +8,8 @@
 //! `WalV8ParallelCoordinator`, and stamps `frame_offset` + `frame_crc` in O(1)
 //! via `codec::stamp_deferred_data_frame_offset`.
 
+#[cfg(feature = "bench")]
+use crate::wal::worker_cpu as cpu;
 use std::ops::DerefMut;
 
 use anyhow::{Context, Result, ensure};
@@ -323,9 +325,8 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                 }
                 #[cfg(feature = "bench")]
                 {
-                    stamp_cpu_ns = stamp_cpu_ns.saturating_add(
-                        super::digest::thread_cpu_time_ns().saturating_sub(stamp_started),
-                    );
+                    stamp_cpu_ns = stamp_cpu_ns
+                        .saturating_add(cpu::codec_elapsed(|s| &mut s.stamp, stamp_started));
                 }
 
                 on_placed(PlacedDataTicket {
@@ -697,8 +698,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                             #[cfg(feature = "bench")]
                             {
                                 packed_encode_cpu_ns = packed_encode_cpu_ns.saturating_add(
-                                    super::digest::thread_cpu_time_ns()
-                                        .saturating_sub(encode_started),
+                                    cpu::codec_elapsed(|s| &mut s.encode, encode_started),
                                 );
                             }
                             drop(records);
@@ -758,8 +758,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                                     #[cfg(feature = "bench")]
                                     {
                                         stamp_cpu_ns = stamp_cpu_ns.saturating_add(
-                                            super::digest::thread_cpu_time_ns()
-                                                .saturating_sub(stamp_started),
+                                            cpu::codec_elapsed(|s| &mut s.stamp, stamp_started),
                                         );
                                     }
                                     buf
@@ -795,8 +794,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                                     #[cfg(feature = "bench")]
                                     {
                                         stamp_cpu_ns = stamp_cpu_ns.saturating_add(
-                                            super::digest::thread_cpu_time_ns()
-                                                .saturating_sub(stamp_started),
+                                            cpu::codec_elapsed(|s| &mut s.stamp, stamp_started),
                                         );
                                     }
                                     frames

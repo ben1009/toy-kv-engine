@@ -84,6 +84,9 @@ pub(crate) mod format;
 pub mod mutex_diagnostics;
 pub(crate) mod v7;
 pub(crate) mod v8;
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod worker_cpu;
 
 // Parallel WAL is the default for ordinary v4 WALs. Legacy and PITR WALs
 // keep their existing I/O paths.
@@ -257,6 +260,7 @@ pub struct WalIoDiagnostics {
     pub worker_deferred_extent_pending_wait_ns: u64,
     pub worker_deferred_extent_pending_fast_skips: u64,
     pub worker_deferred_allocator_busy_retries: u64,
+    pub worker_cpu: Option<worker_cpu::Snapshot>,
     pub worker_deferred_placement_cpu_ns: u64,
     pub worker_deferred_stamp_cpu_ns: u64,
     pub worker_packed_encode_cpu_ns: u64,

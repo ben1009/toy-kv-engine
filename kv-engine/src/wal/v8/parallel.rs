@@ -4884,6 +4884,8 @@ impl WalV8ParallelCoordinator {
                     .min(u64::MAX as u128) as u64
             })
             .unwrap_or_default();
+        #[cfg(feature = "bench")]
+        let wake_scope = crate::wal::worker_cpu::enter(|s| &mut s.wakeup);
         signal_change(&self.inner, &mut state);
         signal_durability_progress(&self.inner, &mut state);
         #[cfg(feature = "bench")]
@@ -4927,6 +4929,8 @@ impl WalV8ParallelCoordinator {
             .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
             .unwrap_or_default();
         drop(state);
+        #[cfg(feature = "bench")]
+        drop(wake_scope);
         #[cfg(feature = "bench")]
         let coordinator_wake_ns = wake_started
             .map(|started| started.elapsed().as_nanos().min(u64::MAX as u128) as u64)
@@ -5344,6 +5348,8 @@ impl WalV8ParallelCoordinator {
     }
 
     fn dispatch_segment_driver_wakers(waking: Vec<Waker>) {
+        #[cfg(feature = "bench")]
+        crate::wal::worker_cpu::count(|w| w.wakeups += waking.len() as u64);
         for waker in waking {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake())).is_err() {
                 log::error!("v8 segment durability waiter panicked during wake");

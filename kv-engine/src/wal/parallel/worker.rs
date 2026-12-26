@@ -3,6 +3,8 @@
 //! Groups retain their buffers through terminal I/O completion. The caller's
 //! format-specific coordinator publishes the contiguous durable prefix.
 
+#[cfg(feature = "bench")]
+use crate::wal::worker_cpu as cpu;
 use std::{
     collections::{HashMap, VecDeque},
     fs::File,
@@ -1458,6 +1460,10 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
     }
 
     #[cfg(feature = "bench")]
+    fn cpu_sink(&self) -> Option<cpu::Sink> {
+        None
+    }
+    #[cfg(feature = "bench")]
     fn on_worker_idle_flush_diagnostics(&mut self) {}
 }
 
@@ -2204,6 +2210,8 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         self.index_group_next_ready(group_id);
         self.assert_invariants();
 
+        #[cfg(feature = "bench")]
+        cpu::count(|w| w.groups_enqueued += 1);
         Ok(group_id)
     }
 
@@ -5101,9 +5109,18 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
         });
     let mut writev_coalesce_state = WritevCoalesceState::default();
 
+    #[cfg(feature = "bench")]
+    let mut sampler = durability_handler
+        .as_deref()
+        .and_then(|h| h.cpu_sink())
+        .and_then(cpu::Sampler::new);
     loop {
+        #[cfg(feature = "bench")]
+        let _iteration = sampler.as_mut().and_then(cpu::Sampler::begin);
         let mut deferred_has_more_work = false;
         if !*stopping {
+            #[cfg(feature = "bench")]
+            let _cpu_command_drain = cpu::enter(|s| &mut s.command_drain);
             let had_ready_durability_op = core.has_ready_durability_op();
             let data_drain_cap =
                 durability_ready_data_drain_cap.filter(|_| had_ready_durability_op);
@@ -5166,6 +5183,8 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                     }
                 }
             }
+            #[cfg(feature = "bench")]
+            drop(_cpu_command_drain);
             if !*stopping
                 && let Some(handler) = durability_handler.as_deref_mut()
                 && handler.has_pending_deferred_data()
@@ -5209,6 +5228,8 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
         }
 
         if ring_staged.is_empty() {
+            #[cfg(feature = "bench")]
+            let _cpu_sqe_stage = cpu::enter(|s| &mut s.sqe_stage);
             let submission_queue = ring.submission();
             let available = submission_queue.capacity() - submission_queue.len();
             drop(submission_queue);
@@ -5273,6 +5294,8 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
 
         if !ring_staged.is_empty() {
             #[cfg(feature = "bench")]
+            let _cpu_ring_submit = cpu::enter(|s| &mut s.ring_submit);
+            #[cfg(feature = "bench")]
             flush_staged_writes_with_diagnostics(
                 ring_staged,
                 core,
@@ -5287,8 +5310,19 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
         }
 
         let completion_count = {
+            #[cfg(feature = "bench")]
+            let _cpu_cq_reap = cpu::enter(|s| &mut s.cq_reap);
             let mut completion_event = sync_progress.begin_io_event();
             drain_completions_into(ring, &mut completed_cqes);
+            #[cfg(feature = "bench")]
+            drop(_cpu_cq_reap);
+            #[cfg(feature = "bench")]
+            cpu::count(|w| {
+                w.cqes += completed_cqes.len() as u64;
+                w.empty_cq_polls += u64::from(completed_cqes.is_empty())
+            });
+            #[cfg(feature = "bench")]
+            let _cpu_completion = cpu::enter(|s| &mut s.completion);
             let completion_at = completion_event.event_timestamp();
             completion_event.set_event_at(completion_at);
             completion_event.record_write_completions(completed_cqes.len() as u64);
@@ -5364,6 +5398,8 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
             handler.on_post_cqe_batch_after_fsync(core.inflight_data_sqe_count());
         }
 
+        #[cfg(feature = "bench")]
+        let _cpu_durability = cpu::enter(|s| &mut s.durability);
         let prepare_has_more_work = if let Some(handler) = durability_handler.as_deref_mut() {
             if !core.can_accept_durability_op() {
                 #[cfg(feature = "bench")]
@@ -5432,6 +5468,8 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
             durability_deadline = handler.next_durability_deadline();
         }
 
+        #[cfg(feature = "bench")]
+        drop(_cpu_durability);
         if core.is_idle()
             && ring_staged.is_empty()
             && durability_idle
@@ -5443,7 +5481,12 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                 }
                 return Ok(());
             }
-            match commands.recv() {
+            let command = {
+                #[cfg(feature = "bench")]
+                let _cpu_poll = cpu::enter(|s| &mut s.poll);
+                commands.recv()
+            };
+            match command {
                 Ok(WorkerCommand::Group { id, group, permit }) => {
                     #[cfg(feature = "bench")]
                     let timeline_sample_every = sync_progress.completion_timeline_sample_every();
@@ -5532,6 +5575,8 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                 || durability_deadline.is_some()
                 || !durability_idle)
         {
+            #[cfg(feature = "bench")]
+            let _cpu_poll = cpu::enter(|s| &mut s.poll);
             // Wake on either a later group, a CQE, or the next durability deadline.
             #[cfg(feature = "bench")]
             if durability_handler
@@ -5818,6 +5863,8 @@ fn enqueue_group_command<B: WorkerBuffer>(
     timeline_sample_every: u64,
 ) -> Result<()> {
     #[cfg(feature = "bench")]
+    let _cpu_group_enqueue = cpu::enter(|s| &mut s.group_enqueue);
+    #[cfg(feature = "bench")]
     let mut group = group;
     let tickets = group.tickets.clone();
     #[cfg(feature = "bench")]
@@ -5870,6 +5917,8 @@ fn enqueue_worker_placed_group<B: WorkerBuffer>(
     completions: &WorkerCompletionSender,
     timeline_sample_every: u64,
 ) -> Result<()> {
+    #[cfg(feature = "bench")]
+    let _cpu_group_enqueue = cpu::enter(|s| &mut s.group_enqueue);
     let id = GroupId(core.next_group_id);
     let tickets = group.tickets.clone();
     match core.enqueue(group) {
@@ -6484,6 +6533,8 @@ fn process_completions_impl<'h, B: WorkerBuffer>(
                     )?;
                 }
                 WorkerSqeKind::FrontierWrite | WorkerSqeKind::Fsync => {
+                    #[cfg(feature = "bench")]
+                    let _cpu_durability = cpu::enter(|s| &mut s.durability);
                     let completed_durability = core
                         .complete_durability_op(tag, cqe_result)
                         .map_err(|error| {
@@ -6625,6 +6676,10 @@ fn process_worker_events<'h, B: WorkerBuffer>(
     for event in events {
         match event {
             WorkerEvent::BufferRetired(buffer) => {
+                #[cfg(feature = "bench")]
+                let _cpu_buffer_recycle = cpu::enter(|s| &mut s.buffer_recycle);
+                #[cfg(feature = "bench")]
+                cpu::count(|w| w.buffer_recycles += 1);
                 buffer.retire(buffer_pool);
             }
             WorkerEvent::DurabilityCancelled { .. } => {}
@@ -7915,6 +7970,56 @@ mod tests {
             assert_eq!(core.group_count(), 0);
             assert_eq!(drops.load(Ordering::Acquire), 2);
         }
+    }
+
+    #[cfg(all(feature = "bench", target_os = "linux"))]
+    #[test]
+    fn cpu_counts_only_accepted_command_and_deferred_groups() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::new();
+        let slots = Arc::new(GroupSlots {
+            state: Mutex::new(SlotState {
+                next_group_id: 1,
+                closed: false,
+            }),
+            active_groups: AtomicUsize::new(1),
+            capacity_waiters: AtomicUsize::new(0),
+            available: Condvar::new(),
+            limit: MAX_INFLIGHT_GROUPS,
+        });
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let sender = WorkerCompletionSender::Relay(tx);
+        let mut permits = std::collections::HashMap::new();
+        let snapshot = crate::wal::worker_cpu::capture_for_test(|| {
+            enqueue_group_command(
+                GroupId(0),
+                make_group(0..1, 4096, 1, 4096, &drops),
+                GroupPermit { slots },
+                &mut core,
+                &mut permits,
+                &sender,
+                0,
+            )
+            .unwrap();
+            super::enqueue_worker_placed_group(
+                make_group(1..2, 8192, 1, 4096, &drops),
+                &mut core,
+                &sender,
+                0,
+            )
+            .unwrap();
+            core.poison_ticket = Some(2);
+            // Poison rejection reports a completion and returns Ok without insertion.
+            super::enqueue_worker_placed_group(
+                make_group(2..3, 12288, 1, 4096, &drops),
+                &mut core,
+                &sender,
+                0,
+            )
+            .unwrap();
+        });
+        assert_eq!(snapshot.stages.group_enqueue.calls, 3);
+        assert_eq!(snapshot.work.groups_enqueued, 2);
     }
 
     #[test]

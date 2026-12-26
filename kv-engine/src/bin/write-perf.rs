@@ -2005,6 +2005,9 @@ struct WalPipelineRecord {
     wal_io_end: Option<WalIoDiagnosticsRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wal_io_stable: Option<bool>,
+    #[cfg(feature = "bench")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_cpu_ns_per: Option<kv_engine_wrapper::wal::worker_cpu::CpuPerUnit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     native_preparation_wait_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3361,6 +3364,9 @@ struct WalIoDiagnosticsRecord {
     worker_deferred_extent_pending_wait_ns: u64,
     worker_deferred_extent_pending_fast_skips: u64,
     worker_deferred_allocator_busy_retries: u64,
+    #[cfg(feature = "bench")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_cpu: Option<kv_engine_wrapper::wal::worker_cpu::Snapshot>,
     worker_deferred_placement_cpu_ns: u64,
     worker_deferred_stamp_cpu_ns: u64,
     worker_packed_encode_cpu_ns: u64,
@@ -3643,6 +3649,8 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
                 .worker_deferred_extent_pending_fast_skips,
             worker_deferred_allocator_busy_retries: diagnostics
                 .worker_deferred_allocator_busy_retries,
+            #[cfg(feature = "bench")]
+            worker_cpu: diagnostics.worker_cpu,
             worker_deferred_placement_cpu_ns: diagnostics.worker_deferred_placement_cpu_ns,
             worker_deferred_stamp_cpu_ns: diagnostics.worker_deferred_stamp_cpu_ns,
             worker_packed_encode_cpu_ns: diagnostics.worker_packed_encode_cpu_ns,
@@ -4195,6 +4203,14 @@ fn wal_pipeline_record(
         wal_file_length_bytes,
         wal_allocated_bytes,
         sync_observations,
+        worker_cpu_ns_per: wal_io_start.as_ref().zip(wal_io_end.as_ref()).and_then(
+            |(start, end)| {
+                wal_io_stable.filter(|stable| *stable)?;
+                end.worker_cpu
+                    .as_ref()?
+                    .cpu_ns_per(start.worker_cpu.as_ref()?)
+            },
+        ),
         wal_io_start,
         wal_io_end,
         wal_io_stable,
@@ -16191,6 +16207,8 @@ mod tests {
                         worker_deferred_extent_pending_wait_ns: 0,
                         worker_deferred_extent_pending_fast_skips: 0,
                         worker_deferred_allocator_busy_retries: 0,
+                        #[cfg(feature = "bench")]
+                        worker_cpu: None,
                         worker_deferred_placement_cpu_ns: 0,
                         worker_deferred_stamp_cpu_ns: 0,
                         worker_packed_encode_cpu_ns: 0,
@@ -16337,6 +16355,8 @@ mod tests {
                         worker_deferred_extent_pending_wait_ns: 0,
                         worker_deferred_extent_pending_fast_skips: 0,
                         worker_deferred_allocator_busy_retries: 0,
+                        #[cfg(feature = "bench")]
+                        worker_cpu: None,
                         worker_deferred_placement_cpu_ns: 0,
                         worker_deferred_stamp_cpu_ns: 0,
                         worker_packed_encode_cpu_ns: 0,
@@ -16392,6 +16412,8 @@ mod tests {
                         #[cfg(feature = "bench")]
                         progress_diagnostics: None,
                     }),
+                    #[cfg(feature = "bench")]
+                    worker_cpu_ns_per: None,
                     wal_io_stable: cfg!(feature = "bench").then_some(true),
                     ..WalPipelineRecord::default()
                 }),

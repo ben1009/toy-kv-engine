@@ -5,6 +5,8 @@
 //! WAL sync before durable publication. Parallel submits DATA through the shared
 //! I/O worker and folds only fixed-size digest links in ticket order.
 
+#[cfg(feature = "bench")]
+use crate::wal::worker_cpu as cpu;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -14212,6 +14214,7 @@ struct WorkerDurabilityCounters {
     deferred_extent_pending_wait_ns: AtomicU64,
     deferred_extent_pending_fast_skips: AtomicU64,
     deferred_allocator_busy_retries: AtomicU64,
+    cpu_sink: cpu::Sink,
     deferred_placement_cpu_ns: AtomicU64,
     deferred_stamp_cpu_ns: AtomicU64,
     packed_encode_cpu_ns: AtomicU64,
@@ -14680,6 +14683,8 @@ impl WalV8WorkerDurabilityHandler {
             }
             #[cfg(feature = "bench")]
             let retire_res_started = publish_started.map(|_| Instant::now());
+            #[cfg(feature = "bench")]
+            let _cpu_retirement = cpu::enter(|s| &mut s.retirement);
             #[cfg(test)]
             let _ = WalV8ParallelWriter::retire_frontier_resources_from_inner(
                 has_reservation_owner,
@@ -14713,6 +14718,8 @@ impl WalV8WorkerDurabilityHandler {
                         .is_some_and(|local| local.is_ticket_data_reclaimed(ticket))
                 },
             )?;
+            #[cfg(feature = "bench")]
+            drop(_cpu_retirement);
             #[cfg(feature = "bench")]
             if let Some(started) = retire_res_started {
                 retire_resources_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -14964,6 +14971,8 @@ impl WalV8WorkerDurabilityHandler {
             }
             #[cfg(feature = "bench")]
             let retire_guards_started = publish_started.map(|_| Instant::now());
+            #[cfg(feature = "bench")]
+            let _cpu_retirement = cpu::enter(|s| &mut s.retirement);
             let _ = WalV8ParallelWriter::retire_frontier_guards_from(
                 &coordinator,
                 &ticket_resources,
@@ -14972,10 +14981,17 @@ impl WalV8WorkerDurabilityHandler {
                 false,
             )?;
             #[cfg(feature = "bench")]
+            drop(_cpu_retirement);
+            #[cfg(feature = "bench")]
             if let Some(started) = retire_guards_started {
                 retire_guards_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 post_guards_started = Some(Instant::now());
             }
+            #[cfg(feature = "bench")]
+            cpu::count(|w| {
+                w.retired_tickets += cycle.ticket_end - cycle.first_ticket;
+                w.durability_groups += 1
+            });
             previous.frontier = cycle.frontier;
             previous.offset = cycle.reservation.frame_offset;
             previous.digest = cycle.frontier_digest;
@@ -15002,6 +15018,8 @@ impl WalV8WorkerDurabilityHandler {
                 }
             }
             drop(previous);
+            #[cfg(feature = "bench")]
+            let _cpu_wakeup = cpu::enter(|s| &mut s.wakeup);
             coordinator.wake_segment_driver_waiters();
             Ok(())
         });
@@ -15426,6 +15444,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
 
     #[cfg(feature = "bench")]
     fn on_data_sqe_submitted(&mut self, buffers: usize) {
+        cpu::count(|w| w.data_sqes += 1);
         self.durability_counters
             .data_sqes_submitted
             .fetch_add(1, Ordering::Relaxed);
@@ -16186,7 +16205,11 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         while let Some(offset) = self.pending_frontier_offsets.pop() {
             self.deferred_frontier_offsets.insert(offset);
         }
+        #[cfg(feature = "bench")]
+        let _cpu_incoming_reorder = cpu::enter(|s| &mut s.incoming_reorder);
         while let Some(ticket) = incoming.pop() {
+            #[cfg(feature = "bench")]
+            cpu::count(|w| w.incoming_tickets += 1);
             if let Err(error) = queue.enqueue(ticket) {
                 self.state_machine.coordinator.poison();
                 self.poison_and_wake();
@@ -16196,6 +16219,10 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
 
         let mut ready_tickets =
             Vec::<super::placement::PlacedDataTicket<WalV8DeferredDataBuffer>>::new();
+        #[cfg(feature = "bench")]
+        drop(_cpu_incoming_reorder);
+        #[cfg(feature = "bench")]
+        let _cpu_extent = cpu::enter(|s| &mut s.extent);
         let mut extent_blocked = false;
         while let Some(front) = self.pending_extent_tickets.front() {
             if ready_tickets.len() >= DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET {
@@ -16277,11 +16304,15 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 .fetch_add(wait_ns, Ordering::Relaxed);
         }
 
+        #[cfg(feature = "bench")]
+        drop(_cpu_extent);
         let mut budget_exhausted = false;
         if !extent_blocked
             && self.pending_extent_tickets.is_empty()
             && ready_tickets.len() < DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET
         {
+            #[cfg(feature = "bench")]
+            let _cpu_placement = cpu::enter(|s| &mut s.placement);
             let budget = DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET - ready_tickets.len();
             let preallocator = self
                 .extent_preallocator
@@ -16407,6 +16438,10 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 }
                 for item in &newly_placed {
                     let ticket_count = item.ticket_end.saturating_sub(item.ticket_start);
+                    cpu::count(|w| {
+                        w.placed_tickets += ticket_count;
+                        w.placed_frames += (item.frames.buffer.len() / WAL_V8_FRAME_LEN) as u64
+                    });
                     if ticket_count >= 2 {
                         self.durability_counters
                             .packed_data_frames
@@ -16448,6 +16483,10 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     .then(|| now + self.state_machine.coordinator_retry_budget());
             }
 
+            #[cfg(feature = "bench")]
+            drop(_cpu_placement);
+            #[cfg(feature = "bench")]
+            let _cpu_extent = cpu::enter(|s| &mut s.extent);
             let mut iter = newly_placed.into_iter();
             while let Some(item) = iter.next() {
                 let readiness = match try_check_extent_prepared_and_consume_credit_with(
@@ -16511,6 +16550,8 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         while let Some(offset) = self.pending_frontier_offsets.pop() {
             self.deferred_frontier_offsets.insert(offset);
         }
+        #[cfg(feature = "bench")]
+        let _cpu_group_build = cpu::enter(|s| &mut s.group_build);
         let first_ticket = ready_tickets[0].ticket_start;
         let last_ticket_end = ready_tickets
             .last()
@@ -16557,6 +16598,8 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         .map_err(|error| {
             anyhow::anyhow!("build v8 worker-placed deferred DATA group: {error:?}")
         })?;
+        #[cfg(feature = "bench")]
+        cpu::count(|w| w.groups_built += 1);
         self.next_deferred_file_offset = Some(allocation_end);
         let has_more_work = budget_exhausted && self.pending_extent_tickets.is_empty();
         Ok((vec![group], has_more_work))
@@ -16675,6 +16718,11 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         if let Some(collector) = self.critical_path.as_mut() {
             collector.on_worker_wait_finished(duration, reason, retry_active, coalescing_active);
         }
+    }
+
+    #[cfg(feature = "bench")]
+    fn cpu_sink(&self) -> Option<cpu::Sink> {
+        Some(self.durability_counters.cpu_sink.clone())
     }
 
     #[cfg(feature = "bench")]
@@ -17460,6 +17508,7 @@ impl WalV8LeaderWriter {
             worker_deferred_extent_pending_wait_ns: 0,
             worker_deferred_extent_pending_fast_skips: 0,
             worker_deferred_allocator_busy_retries: 0,
+            worker_cpu: None,
             worker_deferred_placement_cpu_ns: 0,
             worker_deferred_stamp_cpu_ns: 0,
             worker_packed_encode_cpu_ns: 0,
@@ -19222,6 +19271,7 @@ impl WalV8ParallelWriter {
             .worker_durability_counters
             .deferred_allocator_busy_retries
             .load(Ordering::Relaxed);
+        diagnostics.worker_cpu = *self.worker_durability_counters.cpu_sink.lock();
         diagnostics.worker_deferred_placement_cpu_ns = self
             .worker_durability_counters
             .deferred_placement_cpu_ns
