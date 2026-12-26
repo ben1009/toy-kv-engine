@@ -11,7 +11,7 @@
 //! and hash consumption, while the token continues to own persistent resources.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, hash_map::Entry},
     error::Error,
     fmt,
     sync::{
@@ -1694,133 +1694,171 @@ impl WalV7ResourceLedger {
             IntoIter: ExactSizeIterator,
         >,
     ) -> (u64, Result<(), WalV7ReservationError>) {
+        struct CachedAnchor {
+            id: u64,
+            charge: WalV7ResourceCharge,
+            dirty: bool,
+        }
+
+        fn flush_anchor(
+            cached_anchor: &mut Option<CachedAnchor>,
+            owner_reservations: &mut AHashMap<u64, WalV7Reservation>,
+            ledger_reservations: &mut AHashMap<u64, WalV7ResourceCharge>,
+        ) {
+            if let Some(anchor) = cached_anchor.as_mut()
+                && anchor.dirty
+            {
+                if let Some(ledger_charge) = ledger_reservations.get_mut(&anchor.id) {
+                    *ledger_charge = anchor.charge;
+                }
+                if let Some(owner_res) = owner_reservations.get_mut(&anchor.id) {
+                    owner_res.charge = anchor.charge;
+                }
+                anchor.dirty = false;
+            }
+        }
+
         let items = items.into_iter();
         if items.len() == 0 {
             return (0, Ok(()));
         }
         let (_ledger_lock_timer, mut state) =
             mutex_diagnostics::lock(&self.inner.state, MutexLockKind::ResourceLedgerRetire);
+        let LedgerState {
+            charged,
+            reservations: ledger_reservations,
+            source_spool_generation,
+            source_spool_work_generation,
+            ..
+        } = &mut *state;
+
+        let mut cached_anchor = (*durable_retained_id).and_then(|anchor_id| {
+            let ledger_charge = ledger_reservations.get(&anchor_id).copied()?;
+            let owner_charge = owner_reservations.get(&anchor_id)?.charge;
+            (owner_charge == ledger_charge).then_some(CachedAnchor {
+                id: anchor_id,
+                charge: ledger_charge,
+                dirty: false,
+            })
+        });
+
         let mut finished = 0;
         let mut first_error = None;
+        let mut record_err = |err: WalV7ReservationError| {
+            if first_error.is_none() {
+                first_error = Some(err);
+            }
+        };
         let mut any_source_spool_credit = false;
+
         for (id, credits) in items {
-            let item_result = match owner_reservations.get_mut(&id) {
-                Some(reservation) => {
-                    finish_durable_batch_entry(&self.inner, &mut state, reservation, credits)
-                }
-                None => Err(WalV7ReservationError::UnknownReservation),
+            if cached_anchor.as_ref().is_some_and(|a| a.id == id) {
+                flush_anchor(&mut cached_anchor, owner_reservations, ledger_reservations);
+                cached_anchor = None;
+            }
+
+            let Entry::Occupied(mut owner_entry) = owner_reservations.entry(id) else {
+                record_err(WalV7ReservationError::UnknownReservation);
+                continue;
             };
-            match item_result {
-                Ok(used_spool_credit) => {
-                    finished += 1;
-                    any_source_spool_credit |= used_spool_credit;
-                    let retained = owner_reservations
-                        .get(&id)
-                        .map_or(WalV7ResourceCharge::default(), |r| r.charge);
-                    if retained.is_empty() {
-                        owner_reservations.remove(&id);
-                        if *durable_retained_id == Some(id) {
-                            *durable_retained_id = None;
-                        }
-                    } else if let Some(anchor_id) = *durable_retained_id
-                        && anchor_id != id
-                        && let Some(anchor_ledger_charge) =
-                            state.reservations.get(&anchor_id).copied()
-                        && let Some(merged) = anchor_ledger_charge.checked_add(retained)
-                        && let Some(anchor_owner) = owner_reservations.get_mut(&anchor_id)
-                        && anchor_owner.charge == anchor_ledger_charge
-                    {
-                        state.reservations.insert(anchor_id, merged);
-                        state.reservations.remove(&id);
-                        anchor_owner.charge = merged;
-                        if let Some(mut removed) = owner_reservations.remove(&id) {
-                            removed.active = false;
-                        }
+            let (reservation_id, reservation_charge) = {
+                let reservation = owner_entry.get();
+                if !Arc::ptr_eq(&reservation.ledger, &self.inner) {
+                    record_err(WalV7ReservationError::ForeignReservation);
+                    continue;
+                }
+                (reservation.id, reservation.charge)
+            };
+            let Entry::Occupied(mut ledger_entry) = ledger_reservations.entry(reservation_id)
+            else {
+                record_err(WalV7ReservationError::UnknownReservation);
+                continue;
+            };
+            let issued_charge = *ledger_entry.get();
+            if issued_charge != reservation_charge {
+                record_err(WalV7ReservationError::ReservationMismatch);
+                continue;
+            }
+
+            let retired = WalV7ResourceCharge {
+                logical_wal_bytes: credits.logical_wal_bytes,
+                source_spool_bytes: credits.source_spool_bytes,
+                buffer_memory_bytes: issued_charge.buffer_memory_bytes,
+                ..WalV7ResourceCharge::default()
+            };
+            let Some((retained, next)) = issued_charge
+                .checked_sub(retired)
+                .and_then(|retained| charged.checked_sub(retired).map(|next| (retained, next)))
+            else {
+                // Reclaim buffer memory even when frame-credit retirement fails so
+                // batch retirement never leaves an unowned buffer charge behind.
+                let buffer_only = WalV7ResourceCharge {
+                    buffer_memory_bytes: issued_charge.buffer_memory_bytes,
+                    ..WalV7ResourceCharge::default()
+                };
+                if let Some((retained_buf, next_buf)) = issued_charge
+                    .checked_sub(buffer_only)
+                    .and_then(|retained_buf| {
+                        charged
+                            .checked_sub(buffer_only)
+                            .map(|next_buf| (retained_buf, next_buf))
+                    })
+                {
+                    let reservation = owner_entry.get_mut();
+                    if retained_buf.is_empty() {
+                        ledger_entry.remove();
+                        reservation.active = false;
                     } else {
-                        *durable_retained_id = Some(id);
+                        *ledger_entry.get_mut() = retained_buf;
                     }
+                    *charged = next_buf;
+                    reservation.charge = retained_buf;
                 }
-                Err(err) => {
-                    if first_error.is_none() {
-                        first_error = Some(err);
-                    }
+                record_err(WalV7ReservationError::AccountingUnderflow);
+                continue;
+            };
+
+            *charged = next;
+            finished += 1;
+            any_source_spool_credit |= credits.has_source_spool_credit();
+
+            if retained.is_empty() {
+                ledger_entry.remove();
+                let mut removed = owner_entry.remove();
+                removed.active = false;
+                if *durable_retained_id == Some(id) {
+                    *durable_retained_id = None;
                 }
+            } else if let Some(anchor) = cached_anchor.as_mut()
+                && anchor.id != id
+                && let Some(merged) = anchor.charge.checked_add(retained)
+            {
+                anchor.charge = merged;
+                anchor.dirty = true;
+                ledger_entry.remove();
+                let mut removed = owner_entry.remove();
+                removed.active = false;
+            } else {
+                *ledger_entry.get_mut() = retained;
+                owner_entry.get_mut().charge = retained;
+                flush_anchor(&mut cached_anchor, owner_reservations, ledger_reservations);
+                *durable_retained_id = Some(id);
+                cached_anchor = Some(CachedAnchor {
+                    id,
+                    charge: retained,
+                    dirty: false,
+                });
             }
         }
+
+        flush_anchor(&mut cached_anchor, owner_reservations, ledger_reservations);
         if any_source_spool_credit {
-            state.source_spool_generation = state.source_spool_generation.wrapping_add(1);
+            *source_spool_generation = source_spool_generation.wrapping_add(1);
         }
-        state.source_spool_work_generation = state.source_spool_work_generation.wrapping_add(1);
+        *source_spool_work_generation = source_spool_work_generation.wrapping_add(1);
 
         (finished, first_error.map_or(Ok(()), Err))
     }
-}
-
-fn finish_durable_batch_entry(
-    ledger_inner: &Arc<WalV7ResourceLedgerInner>,
-    state: &mut LedgerState,
-    reservation: &mut WalV7Reservation,
-    credits: WalV7DurableRetirementCredits,
-) -> Result<bool, WalV7ReservationError> {
-    if !Arc::ptr_eq(&reservation.ledger, ledger_inner) {
-        return Err(WalV7ReservationError::ForeignReservation);
-    }
-    let issued_charge = state
-        .reservations
-        .get(&reservation.id)
-        .copied()
-        .ok_or(WalV7ReservationError::UnknownReservation)?;
-    if issued_charge != reservation.charge {
-        return Err(WalV7ReservationError::ReservationMismatch);
-    }
-    let retired = WalV7ResourceCharge {
-        logical_wal_bytes: credits.logical_wal_bytes,
-        source_spool_bytes: credits.source_spool_bytes,
-        buffer_memory_bytes: issued_charge.buffer_memory_bytes,
-        ..WalV7ResourceCharge::default()
-    };
-    let Some((retained, next)) = issued_charge.checked_sub(retired).and_then(|retained| {
-        state
-            .charged
-            .checked_sub(retired)
-            .map(|next| (retained, next))
-    }) else {
-        // Reclaim buffer memory even when frame-credit retirement fails so
-        // batch retirement never leaves an unowned buffer charge behind.
-        let buffer_only = WalV7ResourceCharge {
-            buffer_memory_bytes: issued_charge.buffer_memory_bytes,
-            ..WalV7ResourceCharge::default()
-        };
-        if let Some((retained_buf, next_buf)) =
-            issued_charge
-                .checked_sub(buffer_only)
-                .and_then(|retained_buf| {
-                    state
-                        .charged
-                        .checked_sub(buffer_only)
-                        .map(|next_buf| (retained_buf, next_buf))
-                })
-        {
-            if retained_buf.is_empty() {
-                state.reservations.remove(&reservation.id);
-                reservation.active = false;
-            } else {
-                state.reservations.insert(reservation.id, retained_buf);
-            }
-            state.charged = next_buf;
-            reservation.charge = retained_buf;
-        }
-        return Err(WalV7ReservationError::AccountingUnderflow);
-    };
-    if retained.is_empty() {
-        state.reservations.remove(&reservation.id);
-        reservation.active = false;
-    } else {
-        state.reservations.insert(reservation.id, retained);
-    }
-    state.charged = next;
-    reservation.charge = retained;
-    Ok(credits.has_source_spool_credit())
 }
 
 impl WalV7ResourceLedger {
@@ -4166,5 +4204,231 @@ mod tests {
         // and buffer memory was reclaimed even for the failing entry.
         assert_eq!(owner.state.lock().active_batch_operations, 0);
         assert_eq!(ledger.snapshot().buffer_memory_bytes, 0);
+    }
+
+    #[test]
+    fn finish_durable_batches_r2_re_retiring_anchor_mid_batch_flushes_accumulated_charge() {
+        let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
+            max_logical_wal_bytes: 16 * 1024 * 1024,
+            max_source_spool_bytes: 16 * 1024 * 1024,
+            max_recovery_workspace_bytes: 16 * 1024 * 1024,
+            max_buffer_memory_bytes: 16 * 1024 * 1024,
+            max_seal_index_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let owner = Arc::new(WalV7ReservationOwner {
+            ledger: ledger.clone(),
+            retained_resources: None,
+            installed_dev: 0,
+            installed_ino: 0,
+            state: Mutex::new(WalV7ReservationOwnerState {
+                retired: false,
+                active_batch_operations: 0,
+                active_source_spool_preparations: 0,
+                durable_retained_id: None,
+                reservations: AHashMap::new(),
+            }),
+        });
+
+        let mut ids = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let mut r = owner.reserve_batch(4096).unwrap();
+            r.mark_admitted();
+            let id = r.operation.id;
+            std::mem::forget(r);
+            ids.push(id);
+        }
+
+        let assert_maps_match_snapshot = || {
+            let ledger_state = ledger.inner.state.lock();
+            let owner_state = owner.state.lock();
+            let owner_sum = owner_state
+                .reservations
+                .values()
+                .fold(WalV7ResourceCharge::default(), |acc, r| {
+                    acc.checked_add(r.charge).unwrap()
+                });
+            let ledger_sum = ledger_state
+                .reservations
+                .values()
+                .copied()
+                .fold(WalV7ResourceCharge::default(), |acc, c| {
+                    acc.checked_add(c).unwrap()
+                });
+            assert_eq!(owner_sum, ledger_state.charged);
+            assert_eq!(ledger_sum, ledger_state.charged);
+            assert_eq!(
+                owner_state.reservations.len(),
+                ledger_state.reservations.len()
+            );
+        };
+
+        let one_frontier =
+            WalV7DurableRetirementCredits::from_frame_counts(1, 0, WAL_V7_FRAME_LEN as u64);
+        {
+            let mut state = owner.state.lock();
+            let WalV7ReservationOwnerState {
+                reservations,
+                durable_retained_id,
+                active_batch_operations,
+                ..
+            } = &mut *state;
+            // Establish anchor ids[0].
+            let (finished, res) = ledger.finish_durable_batches(
+                reservations,
+                durable_retained_id,
+                [(ids[0], WalV7DurableRetirementCredits::default())],
+            );
+            assert_eq!(finished, 1);
+            res.unwrap();
+            assert_eq!(*durable_retained_id, Some(ids[0]));
+
+            // Coalesce ids[1] & ids[2] into dirty cached anchor ids[0], then
+            // re-retire ids[0] mid-batch (flushing the accumulated charge first),
+            // and finally coalesce ids[3] & ids[4] into the refreshed anchor.
+            let (finished, res) = ledger.finish_durable_batches(
+                reservations,
+                durable_retained_id,
+                [
+                    (ids[1], one_frontier),
+                    (ids[2], one_frontier),
+                    (ids[0], WalV7DurableRetirementCredits::default()),
+                    (ids[3], one_frontier),
+                    (ids[4], one_frontier),
+                ],
+            );
+            assert_eq!(finished, 5);
+            res.unwrap();
+            assert_eq!(*durable_retained_id, Some(ids[0]));
+            assert_eq!(reservations.len(), 1);
+            *active_batch_operations = 0;
+        }
+        assert_maps_match_snapshot();
+        assert_eq!(ledger.snapshot().buffer_memory_bytes, 0);
+
+        owner.release_logical_after_archive(1).unwrap();
+        owner.retire_after_durable_cleanup().unwrap();
+        assert_eq!(ledger.snapshot(), WalV7ResourceCharge::default());
+        assert!(owner.state.lock().reservations.is_empty());
+        assert!(ledger.inner.state.lock().reservations.is_empty());
+    }
+
+    #[test]
+    fn finish_durable_batches_r2_empty_retained_clears_anchor_and_partial_failures_preserve_coalescing()
+     {
+        let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
+            max_logical_wal_bytes: 16 * 1024 * 1024,
+            max_source_spool_bytes: 16 * 1024 * 1024,
+            max_recovery_workspace_bytes: 16 * 1024 * 1024,
+            max_buffer_memory_bytes: 16 * 1024 * 1024,
+            max_seal_index_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let owner = Arc::new(WalV7ReservationOwner {
+            ledger: ledger.clone(),
+            retained_resources: None,
+            installed_dev: 0,
+            installed_ino: 0,
+            state: Mutex::new(WalV7ReservationOwnerState {
+                retired: false,
+                active_batch_operations: 0,
+                active_source_spool_preparations: 0,
+                durable_retained_id: None,
+                reservations: AHashMap::new(),
+            }),
+        });
+
+        let mut ids = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let mut r = owner.reserve_batch(4096).unwrap();
+            r.mark_admitted();
+            let id = r.operation.id;
+            std::mem::forget(r);
+            ids.push(id);
+        }
+
+        // First item retires completely (`retained.is_empty()`) by releasing its
+        // full charge directly via ledger, clearing `durable_retained_id`.
+        let full_charge = owner.state.lock().reservations.get(&ids[0]).unwrap().charge;
+        let full_credits = WalV7DurableRetirementCredits {
+            logical_wal_bytes: full_charge.logical_wal_bytes,
+            source_spool_bytes: full_charge.source_spool_bytes,
+        };
+        let one_frontier =
+            WalV7DurableRetirementCredits::from_frame_counts(1, 0, WAL_V7_FRAME_LEN as u64);
+        let underflow_credits = WalV7DurableRetirementCredits::from_frame_counts(1, 0, 1024 * 1024);
+
+        {
+            let mut state = owner.state.lock();
+            let WalV7ReservationOwnerState {
+                reservations,
+                durable_retained_id,
+                active_batch_operations,
+                ..
+            } = &mut *state;
+
+            // Zero out non-buffer/non-wal/non-spool fields on ids[0] so `retained.is_empty()`.
+            {
+                let mut lstate = ledger.inner.state.lock();
+                let reduced = WalV7ResourceCharge {
+                    logical_wal_bytes: full_charge.logical_wal_bytes,
+                    source_spool_bytes: full_charge.source_spool_bytes,
+                    buffer_memory_bytes: full_charge.buffer_memory_bytes,
+                    ..WalV7ResourceCharge::default()
+                };
+                let diff = full_charge.checked_sub(reduced).unwrap();
+                lstate.charged = lstate.charged.checked_sub(diff).unwrap();
+                lstate.reservations.insert(ids[0], reduced);
+                reservations.get_mut(&ids[0]).unwrap().charge = reduced;
+            }
+            *durable_retained_id = Some(ids[0]);
+
+            let (finished, res) = ledger.finish_durable_batches(
+                reservations,
+                durable_retained_id,
+                [
+                    (ids[0], full_credits),
+                    (u64::MAX, one_frontier),
+                    (ids[1], WalV7DurableRetirementCredits::default()),
+                    (ids[2], underflow_credits),
+                    (ids[3], one_frontier),
+                    (ids[4], one_frontier),
+                ],
+            );
+            assert_eq!(finished, 4);
+            assert_eq!(res, Err(WalV7ReservationError::UnknownReservation));
+            assert_eq!(*durable_retained_id, Some(ids[1]));
+            assert!(!reservations.contains_key(&ids[0]));
+            assert!(!reservations.contains_key(&ids[3]));
+            assert!(!reservations.contains_key(&ids[4]));
+            assert!(reservations.contains_key(&ids[1]));
+            assert!(reservations.contains_key(&ids[2]));
+            *active_batch_operations = 0;
+        }
+
+        let ledger_state = ledger.inner.state.lock();
+        let owner_state = owner.state.lock();
+        let owner_sum = owner_state
+            .reservations
+            .values()
+            .fold(WalV7ResourceCharge::default(), |acc, r| {
+                acc.checked_add(r.charge).unwrap()
+            });
+        let ledger_sum = ledger_state
+            .reservations
+            .values()
+            .copied()
+            .fold(WalV7ResourceCharge::default(), |acc, c| {
+                acc.checked_add(c).unwrap()
+            });
+        assert_eq!(owner_sum, ledger_state.charged);
+        assert_eq!(ledger_sum, ledger_state.charged);
+        assert_eq!(ledger_state.charged.buffer_memory_bytes, 0);
+        drop(owner_state);
+        drop(ledger_state);
+
+        owner.release_logical_after_archive(1).unwrap();
+        owner.retire_after_durable_cleanup().unwrap();
+        assert_eq!(ledger.snapshot(), WalV7ResourceCharge::default());
     }
 }
