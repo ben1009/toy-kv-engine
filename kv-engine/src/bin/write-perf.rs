@@ -3329,6 +3329,8 @@ struct WalIoDiagnosticsRecord {
     worker_deferred_hol_blocked_polls: u64,
     worker_deferred_hol_blocked_wall_ns: u64,
     worker_deferred_extent_pending_stalls: u64,
+    worker_deferred_extent_pending_wait_ns: u64,
+    worker_deferred_extent_pending_fast_skips: u64,
     worker_deferred_allocator_busy_retries: u64,
     worker_deferred_placement_cpu_ns: u64,
     worker_deferred_stamp_cpu_ns: u64,
@@ -3562,6 +3564,10 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
             worker_deferred_hol_blocked_wall_ns: diagnostics.worker_deferred_hol_blocked_wall_ns,
             worker_deferred_extent_pending_stalls: diagnostics
                 .worker_deferred_extent_pending_stalls,
+            worker_deferred_extent_pending_wait_ns: diagnostics
+                .worker_deferred_extent_pending_wait_ns,
+            worker_deferred_extent_pending_fast_skips: diagnostics
+                .worker_deferred_extent_pending_fast_skips,
             worker_deferred_allocator_busy_retries: diagnostics
                 .worker_deferred_allocator_busy_retries,
             worker_deferred_placement_cpu_ns: diagnostics.worker_deferred_placement_cpu_ns,
@@ -16080,6 +16086,8 @@ mod tests {
                         worker_deferred_hol_blocked_polls: 0,
                         worker_deferred_hol_blocked_wall_ns: 0,
                         worker_deferred_extent_pending_stalls: 0,
+                        worker_deferred_extent_pending_wait_ns: 0,
+                        worker_deferred_extent_pending_fast_skips: 0,
                         worker_deferred_allocator_busy_retries: 0,
                         worker_deferred_placement_cpu_ns: 0,
                         worker_deferred_stamp_cpu_ns: 0,
@@ -16195,6 +16203,8 @@ mod tests {
                         worker_deferred_hol_blocked_polls: 0,
                         worker_deferred_hol_blocked_wall_ns: 0,
                         worker_deferred_extent_pending_stalls: 0,
+                        worker_deferred_extent_pending_wait_ns: 0,
+                        worker_deferred_extent_pending_fast_skips: 0,
                         worker_deferred_allocator_busy_retries: 0,
                         worker_deferred_placement_cpu_ns: 0,
                         worker_deferred_stamp_cpu_ns: 0,

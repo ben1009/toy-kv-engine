@@ -1704,6 +1704,7 @@ pub(crate) enum WalV8ToggleConfig {
 const ENV_WAL_V8_DEFERRED_PLACEMENT: &str = "TOYKV_WAL_V8_DEFERRED_PLACEMENT";
 const ENV_WAL_V8_PAGE_PACKING: &str = "TOYKV_WAL_V8_PAGE_PACKING";
 const DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET: usize = 128;
+const DEFAULT_WAL_V8_TAIL_HOLD_US: u64 = 10;
 
 fn deferred_placement_from_value(value: Option<&std::ffi::OsStr>) -> Result<WalV8ToggleConfig> {
     let Some(raw) = value else {
@@ -5249,11 +5250,31 @@ impl WalV8ExtentPreallocator {
                     state.background_request_pending = true;
                 }
                 state.requested_end = required_end;
+                self.requested_end_atomic
+                    .fetch_max(required_end, std::sync::atomic::Ordering::Release);
             }
             return Ok(ExtentReadiness::BackgroundPending);
         }
         self.extent_pending_wake.clear_all_waits();
         Ok(ExtentReadiness::NeedsPreparation)
+    }
+
+    #[inline]
+    fn has_failed_fast(&self) -> bool {
+        self.failed_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn is_preparation_requested_fast(&self, required_end: u64) -> bool {
+        required_end
+            <= self
+                .requested_end_atomic
+                .load(std::sync::atomic::Ordering::Acquire)
+            || required_end
+                <= self
+                    .speculative_requested_end_atomic
+                    .load(std::sync::atomic::Ordering::Acquire)
     }
 
     #[inline]
@@ -5528,19 +5549,87 @@ impl WalV8ExtentPreallocator {
         Ok(())
     }
 
+    fn queue_speculative_point_lookahead(&self, end: u64, speculative_end: u64) -> Result<()> {
+        ensure!(
+            self.strategy.uses_lookahead(),
+            "V8 background extent preparation is not enabled"
+        );
+        if self.is_prepared_fast(speculative_end) {
+            return Ok(());
+        }
+        ensure!(
+            speculative_end <= self.max_file_size,
+            "V8 sliding extent preparation exceeds the WAL segment limit"
+        );
+        let Some(mut state) = self.state.try_lock() else {
+            return Ok(());
+        };
+        if let Some(failure) = &state.failure {
+            anyhow::bail!("V8 extent lookahead failed: {failure}");
+        }
+        if state.window_preallocation_disabled
+            || speculative_end <= state.prepared_end
+            || speculative_end <= state.requested_end
+            || speculative_end <= state.speculative_requested_end
+        {
+            return Ok(());
+        }
+
+        let mut extent_start = self.extent_window_start(end.max(state.prepared_end))?;
+        while extent_start < speculative_end {
+            if extent_start >= state.prepared_end {
+                state
+                    .extent_policies
+                    .insert_if_absent(extent_start, WalV8ExtentPolicy::Lookahead)?;
+            }
+            extent_start = extent_start
+                .checked_add(self.window_bytes)
+                .context("V8 extent policy cursor overflows")?;
+        }
+        #[cfg(feature = "bench")]
+        record_extent_policy_map_len(&mut state);
+
+        if !state.background_request_pending {
+            self.worker_handle.send(
+                (),
+                "V8 extent lookahead worker is unavailable",
+                "V8 extent lookahead worker stopped unexpectedly",
+            )?;
+            state.background_request_pending = true;
+        }
+        state.speculative_requested_end = speculative_end;
+        self.speculative_requested_end_atomic
+            .fetch_max(speculative_end, std::sync::atomic::Ordering::Release);
+
+        Ok(())
+    }
+
     #[inline]
     fn maybe_queue_proactive_lookahead(&self, end: u64) {
-        if !self.strategy.uses_lookahead()
-            || self.strategy.is_point_only()
-            || self
-                .failed_atomic
-                .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if self.strategy.is_point_only() {
             return;
         }
-        let lookahead_target = end
+        self.maybe_queue_proactive_lookahead_with_class(end, WalV8WriteClass::Point);
+    }
+
+    #[inline]
+    fn maybe_queue_proactive_lookahead_with_class(&self, end: u64, write_class: WalV8WriteClass) {
+        if !self.strategy.uses_lookahead() || self.has_failed_fast() {
+            return;
+        }
+        if self.strategy.is_point_only() && write_class != WalV8WriteClass::Point {
+            return;
+        }
+        let raw_target = end
             .saturating_add(self.window_bytes)
             .min(self.max_file_size);
+        let lookahead_target = sliding_extent_target_end(
+            self.start_offset,
+            self.max_file_size,
+            self.window_bytes,
+            raw_target,
+        )
+        .unwrap_or(raw_target);
         if lookahead_target
             <= self
                 .prepared_end_atomic
@@ -5556,7 +5645,11 @@ impl WalV8ExtentPreallocator {
         {
             return;
         }
-        let _ = self.queue_speculative_background_preparation(lookahead_target);
+        if self.strategy.is_point_only() {
+            let _ = self.queue_speculative_point_lookahead(end, lookahead_target);
+        } else {
+            let _ = self.queue_speculative_background_preparation(lookahead_target);
+        }
     }
 
     fn wait_for_prepared_through(&self, required_end: u64) -> Result<()> {
@@ -13990,6 +14083,8 @@ struct WorkerDurabilityCounters {
     deferred_hol_blocked_polls: AtomicU64,
     deferred_hol_blocked_wall_ns: AtomicU64,
     deferred_extent_pending_stalls: AtomicU64,
+    deferred_extent_pending_wait_ns: AtomicU64,
+    deferred_extent_pending_fast_skips: AtomicU64,
     deferred_allocator_busy_retries: AtomicU64,
     deferred_placement_cpu_ns: AtomicU64,
     deferred_stamp_cpu_ns: AtomicU64,
@@ -14063,7 +14158,10 @@ struct WalV8WorkerDurabilityHandler {
     deferred_frontier_offsets: BTreeSet<u64>,
     next_deferred_file_offset: Option<u64>,
     deferred_retry_after: Option<Instant>,
+    deferred_tail_hold_deadline: Option<(u64, Instant)>,
     deferred_extent_pending_deadline: Option<Instant>,
+    #[cfg(feature = "bench")]
+    deferred_extent_pending_since: Option<Instant>,
     #[cfg(feature = "bench")]
     deferred_hol_blocked_since: Option<Instant>,
     #[cfg(feature = "bench")]
@@ -14149,7 +14247,10 @@ impl WalV8WorkerDurabilityHandler {
             deferred_frontier_offsets: BTreeSet::new(),
             next_deferred_file_offset: None,
             deferred_retry_after: None,
+            deferred_tail_hold_deadline: None,
             deferred_extent_pending_deadline: None,
+            #[cfg(feature = "bench")]
+            deferred_extent_pending_since: None,
             #[cfg(feature = "bench")]
             deferred_hol_blocked_since: None,
             #[cfg(feature = "bench")]
@@ -14317,7 +14418,12 @@ impl WalV8WorkerDurabilityHandler {
             queue.clear();
         }
         self.deferred_retry_after = None;
+        self.deferred_tail_hold_deadline = None;
         self.deferred_extent_pending_deadline = None;
+        #[cfg(feature = "bench")]
+        {
+            self.deferred_extent_pending_since = None;
+        }
         if let Some(local) = self.worker_local.as_mut() {
             local.poison();
         }
@@ -15836,6 +15942,20 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             if ready_tickets.len() >= DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET {
                 break;
             }
+            if let Some(deadline) = self.deferred_extent_pending_deadline
+                && now < deadline
+                && let Some(preallocator) = &self.extent_preallocator
+                && !preallocator.is_prepared_fast(front.data_end)
+                && preallocator.is_preparation_requested_fast(front.data_end)
+                && !preallocator.has_failed_fast()
+            {
+                #[cfg(feature = "bench")]
+                self.durability_counters
+                    .deferred_extent_pending_fast_skips
+                    .fetch_add(1, Ordering::Relaxed);
+                extent_blocked = true;
+                break;
+            }
             let readiness = match try_check_extent_prepared_and_consume_credit_with(
                 &self.extent_preallocator,
                 #[cfg(feature = "bench")]
@@ -15854,7 +15974,10 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 ExtentReadiness::Ready => {
                     self.deferred_extent_pending_deadline = None;
                     if let Some(preallocator) = &self.extent_preallocator {
-                        preallocator.maybe_queue_proactive_lookahead(front.data_end);
+                        preallocator.maybe_queue_proactive_lookahead_with_class(
+                            front.data_end,
+                            front.frames.write_class,
+                        );
                     }
                     ready_tickets.push(
                         self.pending_extent_tickets
@@ -15864,9 +15987,12 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 }
                 ExtentReadiness::BackgroundPending => {
                     #[cfg(feature = "bench")]
-                    self.durability_counters
-                        .deferred_extent_pending_stalls
-                        .fetch_add(1, Ordering::Relaxed);
+                    {
+                        self.durability_counters
+                            .deferred_extent_pending_stalls
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.deferred_extent_pending_since.get_or_insert(now);
+                    }
                     self.deferred_retry_after = None;
                     self.deferred_extent_pending_deadline = Some(now + Duration::from_micros(200));
                     extent_blocked = true;
@@ -15878,6 +16004,18 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     anyhow::bail!("v8 deferred placement requires non-blocking extent preparation");
                 }
             }
+        }
+        #[cfg(feature = "bench")]
+        if self.pending_extent_tickets.is_empty()
+            && let Some(since) = self.deferred_extent_pending_since.take()
+        {
+            let wait_ns = now
+                .saturating_duration_since(since)
+                .as_nanos()
+                .min(u64::MAX as u128) as u64;
+            self.durability_counters
+                .deferred_extent_pending_wait_ns
+                .fetch_add(wait_ns, Ordering::Relaxed);
         }
 
         let mut budget_exhausted = false;
@@ -15895,11 +16033,17 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             let drain_cpu_started = digest::thread_cpu_time_ns();
             let data_buffer_pool = self.data_buffer_pool.as_deref();
             let drain_result = if self.deferred_page_packing {
+                let head_ticket = queue.next_place_ticket();
+                let allow_head_tail_hold = match self.deferred_tail_hold_deadline {
+                    Some((held_ticket, deadline)) if held_ticket == head_ticket => now < deadline,
+                    _ => true,
+                };
                 queue.drain_contiguous_packed_nonblocking(
                     &self.state_machine.coordinator,
                     self.physical_header_digest,
                     &self.initial_prefix_digest,
                     budget,
+                    allow_head_tail_hold,
                     |buf| buf.write_class == WalV8WriteClass::Point,
                     |is_point_lookahead, start, end| {
                         if let Some(preallocator) = preallocator {
@@ -16020,11 +16164,29 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 }
             }
             budget_exhausted = outcome.budget_exhausted;
-            if outcome.busy {
-                self.deferred_retry_after =
-                    Some(now + self.state_machine.coordinator_retry_budget());
+            if outcome.tail_hold {
+                let held_ticket = queue.next_place_ticket();
+                let hold_deadline = match self.deferred_tail_hold_deadline {
+                    Some((t, d)) if t == held_ticket => d,
+                    _ => now + Duration::from_micros(DEFAULT_WAL_V8_TAIL_HOLD_US),
+                };
+                self.deferred_tail_hold_deadline = Some((held_ticket, hold_deadline));
+                self.deferred_retry_after = Some(if outcome.busy {
+                    hold_deadline.min(now + self.state_machine.coordinator_retry_budget())
+                } else {
+                    hold_deadline
+                });
             } else {
-                self.deferred_retry_after = None;
+                if !outcome.busy
+                    || self
+                        .deferred_tail_hold_deadline
+                        .is_none_or(|(t, _)| t != queue.next_place_ticket())
+                {
+                    self.deferred_tail_hold_deadline = None;
+                }
+                self.deferred_retry_after = outcome
+                    .busy
+                    .then(|| now + self.state_machine.coordinator_retry_budget());
             }
 
             let mut iter = newly_placed.into_iter();
@@ -16047,15 +16209,21 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                     ExtentReadiness::Ready => {
                         self.deferred_extent_pending_deadline = None;
                         if let Some(preallocator) = &self.extent_preallocator {
-                            preallocator.maybe_queue_proactive_lookahead(item.data_end);
+                            preallocator.maybe_queue_proactive_lookahead_with_class(
+                                item.data_end,
+                                item.frames.write_class,
+                            );
                         }
                         ready_tickets.push(item);
                     }
                     ExtentReadiness::BackgroundPending => {
                         #[cfg(feature = "bench")]
-                        self.durability_counters
-                            .deferred_extent_pending_stalls
-                            .fetch_add(1, Ordering::Relaxed);
+                        {
+                            self.durability_counters
+                                .deferred_extent_pending_stalls
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.deferred_extent_pending_since.get_or_insert(now);
+                        }
                         self.deferred_retry_after = None;
                         self.deferred_extent_pending_deadline =
                             Some(now + Duration::from_micros(200));
@@ -17001,6 +17169,8 @@ impl WalV8LeaderWriter {
             worker_deferred_hol_blocked_polls: 0,
             worker_deferred_hol_blocked_wall_ns: 0,
             worker_deferred_extent_pending_stalls: 0,
+            worker_deferred_extent_pending_wait_ns: 0,
+            worker_deferred_extent_pending_fast_skips: 0,
             worker_deferred_allocator_busy_retries: 0,
             worker_deferred_placement_cpu_ns: 0,
             worker_deferred_stamp_cpu_ns: 0,
@@ -18632,6 +18802,14 @@ impl WalV8ParallelWriter {
         diagnostics.worker_deferred_extent_pending_stalls = self
             .worker_durability_counters
             .deferred_extent_pending_stalls
+            .load(Ordering::Relaxed);
+        diagnostics.worker_deferred_extent_pending_wait_ns = self
+            .worker_durability_counters
+            .deferred_extent_pending_wait_ns
+            .load(Ordering::Relaxed);
+        diagnostics.worker_deferred_extent_pending_fast_skips = self
+            .worker_durability_counters
+            .deferred_extent_pending_fast_skips
             .load(Ordering::Relaxed);
         diagnostics.worker_deferred_allocator_busy_retries = self
             .worker_durability_counters
@@ -49887,6 +50065,666 @@ mod tests {
             installed.image_len + FRAME_LEN_U64
         );
         assert!(!handler.has_pending_deferred_data());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn point_only_lookahead_proactive_lookahead_filters_batch_and_preserves_fallocate_only()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("point-only-proactive.wal");
+        let installed = install_empty(&path, header())?;
+        let window = 4 * FRAME_LEN_U64;
+        let max_file_size = installed.image_len + 4 * window;
+        let data_file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error)
+                    if error.raw_os_error() == Some(libc::EINVAL)
+                        || error.raw_os_error() == Some(libc::EOPNOTSUPP) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let (_leader, owner) = open_accounted_writer(
+            &path,
+            &installed,
+            max_file_size,
+            16 * 1024 * 1024,
+            FRAME_LEN_U64,
+            OpenOptions::new().read(true).write(true).open(&path)?,
+        )?;
+        let preallocator = WalV8ExtentPreallocator::new_with_strategy(
+            data_file,
+            &sync_file,
+            installed.image_len,
+            max_file_size,
+            window,
+            Some(owner),
+            WalV8ExtentPreparationStrategy::PointOnlyLookahead,
+        )?;
+        let w0 = installed.image_len;
+        let w1 = w0 + window;
+        let w2 = w1 + window;
+        let w3 = w2 + window;
+
+        // Pre-register w0 as FallocateOnly (simulating an earlier Batch write).
+        preallocator.register_data_range(
+            w0,
+            w0 + FRAME_LEN_U64,
+            WalV8WriteClass::Batch,
+            FRAME_LEN_U64,
+        )?;
+        // Batch class must NOT trigger speculative proactive lookahead on PointOnlyLookahead.
+        preallocator
+            .maybe_queue_proactive_lookahead_with_class(w0 + FRAME_LEN_U64, WalV8WriteClass::Batch);
+        {
+            let state = preallocator.state.lock();
+            assert_eq!(state.speculative_requested_end, w0);
+            assert_eq!(
+                state.extent_policies.get(w0),
+                Some(WalV8ExtentPolicy::FallocateOnly)
+            );
+            assert_eq!(state.extent_policies.get(w1), None);
+        }
+
+        // Point class at w0 + FRAME_LEN_U64 registers Lookahead on [w0..w2) without overwriting
+        // the existing FallocateOnly policy on w0, and prepares w1 in the background.
+        preallocator
+            .maybe_queue_proactive_lookahead_with_class(w0 + FRAME_LEN_U64, WalV8WriteClass::Point);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while preallocator
+            .prepared_end_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+            < w2
+        {
+            assert!(
+                Instant::now() < deadline,
+                "point proactive lookahead did not prepare w1"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let state = preallocator.state.lock();
+            assert_eq!(
+                state.extent_policies.get(w0),
+                Some(WalV8ExtentPolicy::FallocateOnly)
+            );
+            assert_eq!(
+                state.extent_policies.get(w1),
+                Some(WalV8ExtentPolicy::Lookahead)
+            );
+            assert_eq!(state.extent_policies.get(w2), None);
+        }
+
+        // Window-aligned target means another Point frame in the same window hits the atomic
+        // fast-path without advancing speculative_requested_end past w2.
+        preallocator.maybe_queue_proactive_lookahead_with_class(
+            w0 + 2 * FRAME_LEN_U64,
+            WalV8WriteClass::Point,
+        );
+        assert_eq!(
+            preallocator
+                .speculative_requested_end_atomic
+                .load(std::sync::atomic::Ordering::Acquire),
+            w2
+        );
+
+        // Next window Point frame advances speculative lookahead cleanly to w3.
+        preallocator
+            .maybe_queue_proactive_lookahead_with_class(w1 + FRAME_LEN_U64, WalV8WriteClass::Point);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while preallocator
+            .prepared_end_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+            < w3
+        {
+            assert!(
+                Instant::now() < deadline,
+                "point proactive lookahead did not prepare w2"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            preallocator.state.lock().extent_policies.get(w2),
+            Some(WalV8ExtentPolicy::Lookahead)
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deferred_extent_pending_skips_redundant_checks_until_deadline_or_prepared() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dp-extent-stall-dedup.wal");
+        let installed = install_empty(&path, header())?;
+        let max_file_size = 64 * 1024;
+        let window = 4 * FRAME_LEN_U64;
+        let mut req = WalV8RequestedConfig::native_async();
+        req.deferred_placement = WalV8ToggleConfig::Enabled;
+        let (_writer, _quota, preallocator) = match with_v8_requested_config_for_test(req, || {
+            open_extent_accounted_parallel_writer_with_lookahead(
+                &path,
+                &installed,
+                max_file_size,
+                max_file_size + FIXED_IMAGE_TEST_BYTES + window + FRAME_LEN_U64,
+                window,
+                true,
+            )
+        }) {
+            Ok(v) => v,
+            Err(e)
+                if std::env::var_os("TOYKV_REQUIRE_IO_URING").is_none()
+                    && is_io_uring_unavailable_error(&e) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let coordinator = WalV8ParallelCoordinator::new(
+            header(),
+            WalV8ParallelConfig {
+                next_ticket: 0,
+                next_data_offset: installed.image_len,
+                last_commit_ts: 0,
+                last_recorded_at: None,
+                durable_prefix_digest: installed.frontier.prefix_digest,
+                max_inflight_tickets: 8,
+                max_inflight_bytes: 16 * 1024 * 1024,
+                max_file_size,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )?;
+        coordinator.set_worker_local_execution_mode()?;
+        let incoming = Arc::new(crossbeam_queue::SegQueue::new());
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: coordinator.clone(),
+            pending_frontier_offsets: Arc::new(crossbeam_queue::SegQueue::new()),
+            frames_ready: Arc::new(Condvar::new()),
+            extent_preallocator: Some(Arc::clone(&preallocator)),
+            #[cfg(feature = "bench")]
+            extent_preparation: None,
+            progress: Arc::new(crate::wal::parallel_worker::WalSyncProgress::default()),
+            ticket_resources: Arc::new(Mutex::new(BTreeMap::new())),
+            frontier: Arc::new(Mutex::new(WalV8ParallelFrontier {
+                frontier: installed.frontier,
+                offset: installed.frontier_offset,
+                digest: installed.frontier_digest,
+                last_sync_latency: None,
+            })),
+            has_reservation_owner: true,
+            physical_header_digest: installed.header_digest,
+            initial_prefix_digest: coordinator.initial_prefix_digest(),
+            max_file_size,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Short,
+            worker_coordinator_retry_us: 5,
+            #[cfg(feature = "bench")]
+            worker_critical_path: None,
+            #[cfg(test)]
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        });
+        handler.set_worker_durability_state_mode(WalV8WorkerDurabilityStateMode::WorkerLocal);
+        handler.enable_deferred_placement(Arc::clone(&incoming), 0, 8, false);
+
+        let b0 = batch(10);
+        let prepared = PreparedWalV8Batch::preflight(&b0, LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let plan = WalV8AdmissionPlan {
+            commit_ts: b0.commit_ts,
+            recorded_at: b0.recorded_at,
+            write_class: WalV8WriteClass::Point,
+            logical_batch_bytes: prepared.logical_batch_bytes(),
+            #[cfg(feature = "bench")]
+            operation_count: 1,
+            fragment_count: prepared.fragment_count(),
+            frame_buffer_bytes: prepared.frame_buffer_bytes(),
+            holds_preparation_bytes: false,
+        };
+        let (assignment, guard) = coordinator.admit_deferred_with_credit(plan, None)?;
+        let mut buf = DirectBuf::new(WAL_V8_FRAME_LEN);
+        buf.set_len(WAL_V8_FRAME_LEN);
+        let admitted = prepared.admit_deferred_with_preassigned(assignment, guard)?;
+        let mut encoded = admitted.encode()?;
+        let crcs = encoded.encode_deferred_data_frames_into::<false>(buf.as_mut_slice())?;
+        incoming.push(super::super::placement::DeferredDataTicket {
+            ticket: assignment.segment_ticket,
+            payload: super::super::placement::DeferredTicketPayload::PreencodedFrames {
+                base_frame_crcs: crcs,
+                packable_record_len: None,
+                frames: WalV8DeferredDataBuffer {
+                    buffer: WalV8DataBuffer(buf),
+                    write_class: WalV8WriteClass::Point,
+                    frame_ready_at: None,
+                },
+            },
+        });
+
+        // 1) Lock contention before preparation is requested must NOT trigger fast-skip, so the
+        //    next poll after lock release can request preparation promptly.
+        let extent_lock = preallocator.state.lock();
+        let now = Instant::now();
+        let (groups, _) = handler.poll_deferred_data_groups(8, now)?;
+        assert!(groups.is_empty());
+        assert!(handler.deferred_extent_pending_deadline.is_some());
+        let (groups_contended, _) =
+            handler.poll_deferred_data_groups(8, now + Duration::from_micros(10))?;
+        assert!(groups_contended.is_empty());
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(
+                handler
+                    .durability_counters
+                    .deferred_extent_pending_stalls
+                    .load(Ordering::Relaxed),
+                2
+            );
+            assert_eq!(
+                handler
+                    .durability_counters
+                    .deferred_extent_pending_fast_skips
+                    .load(Ordering::Relaxed),
+                0
+            );
+        }
+        drop(extent_lock);
+
+        // 2) Hold preparation_lock so try_check acquires state, queues background preparation
+        //    (requested_end_atomic >= front.data_end), and returns BackgroundPending.
+        let prep_lock = preallocator.preparation_lock.lock();
+        let (groups_queued, _) =
+            handler.poll_deferred_data_groups(8, now + Duration::from_micros(20))?;
+        assert!(groups_queued.is_empty());
+        let queued_deadline = handler
+            .deferred_extent_pending_deadline
+            .expect("deadline armed on BackgroundPending after queueing preparation");
+        #[cfg(feature = "bench")]
+        assert_eq!(
+            handler
+                .durability_counters
+                .deferred_extent_pending_stalls
+                .load(Ordering::Relaxed),
+            3
+        );
+
+        // Repeated poll before deadline must skip re-check, preserve deadline, and not bump stalls.
+        let (groups_mid, _) =
+            handler.poll_deferred_data_groups(8, now + Duration::from_micros(50))?;
+        assert!(groups_mid.is_empty());
+        assert_eq!(
+            handler.deferred_extent_pending_deadline,
+            Some(queued_deadline)
+        );
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(
+                handler
+                    .durability_counters
+                    .deferred_extent_pending_stalls
+                    .load(Ordering::Relaxed),
+                3
+            );
+            assert_eq!(
+                handler
+                    .durability_counters
+                    .deferred_extent_pending_fast_skips
+                    .load(Ordering::Relaxed),
+                1
+            );
+        }
+        drop(prep_lock);
+
+        // Even before deadline elapses, once prepared_end advances and the background worker
+        // releases state, the fast-path guard opens and the ticket drains immediately.
+        preallocator.ensure_prepared_through(installed.image_len + FRAME_LEN_U64)?;
+        let settle_deadline = Instant::now() + Duration::from_secs(2);
+        while preallocator.state.lock().background_request_pending {
+            assert!(
+                Instant::now() < settle_deadline,
+                "extent lookahead worker did not settle after preparation completed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (ready_groups, _) =
+            handler.poll_deferred_data_groups(8, now + Duration::from_micros(60))?;
+        assert_eq!(ready_groups.len(), 1);
+        assert!(handler.deferred_extent_pending_deadline.is_none());
+        assert!(!handler.has_pending_deferred_data());
+        #[cfg(feature = "bench")]
+        assert!(
+            handler
+                .durability_counters
+                .deferred_extent_pending_wait_ns
+                .load(Ordering::Relaxed)
+                >= 60_000
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn point_only_lookahead_reverse_mixed_order_preserves_first_owner_lookahead() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("point-only-reverse-mixed.wal");
+        let installed = install_empty(&path, header())?;
+        let window = 4 * FRAME_LEN_U64;
+        let max_file_size = installed.image_len + 4 * window;
+        let data_file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error)
+                    if error.raw_os_error() == Some(libc::EINVAL)
+                        || error.raw_os_error() == Some(libc::EOPNOTSUPP) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let (_leader, owner) = open_accounted_writer(
+            &path,
+            &installed,
+            max_file_size,
+            16 * 1024 * 1024,
+            FRAME_LEN_U64,
+            OpenOptions::new().read(true).write(true).open(&path)?,
+        )?;
+        let preallocator = WalV8ExtentPreallocator::new_with_strategy(
+            data_file,
+            &sync_file,
+            installed.image_len,
+            max_file_size,
+            window,
+            Some(owner),
+            WalV8ExtentPreparationStrategy::PointOnlyLookahead,
+        )?;
+        let w0 = installed.image_len;
+        let w1 = w0 + window;
+        let w2 = w1 + window;
+
+        // Point proactively registers w1 as Lookahead and prepares it.
+        preallocator
+            .maybe_queue_proactive_lookahead_with_class(w0 + FRAME_LEN_U64, WalV8WriteClass::Point);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while preallocator
+            .prepared_end_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+            < w2
+        {
+            assert!(
+                Instant::now() < deadline,
+                "point proactive lookahead did not prepare w1"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Subsequent Batch write landing in w1 must preserve the first-owner Lookahead policy.
+        preallocator.register_data_range(
+            w1,
+            w1 + FRAME_LEN_U64,
+            WalV8WriteClass::Batch,
+            FRAME_LEN_U64,
+        )?;
+        assert_eq!(
+            preallocator.state.lock().extent_policies.get(w1),
+            Some(WalV8ExtentPolicy::Lookahead)
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tail_hold_real_io_worker_expires_via_deadline_and_shuts_down_cleanly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tail-hold-real-worker.wal");
+        let mut packed_header = header();
+        packed_header.flags = super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+        let installed = install_empty(&path, packed_header)?;
+        let limit = 64 * 1024;
+        let window = 4 * FRAME_LEN_U64;
+        let mut req = WalV8RequestedConfig::native_async();
+        req.deferred_placement = WalV8ToggleConfig::Enabled;
+        req.page_packing = WalV8ToggleConfig::Enabled;
+        let (writer, _quota, _extent) = match with_v8_requested_config_for_test(req, || {
+            open_extent_accounted_parallel_writer_with_lookahead(
+                &path,
+                &installed,
+                limit,
+                limit * 4,
+                window,
+                true,
+            )
+        }) {
+            Ok(v) => v,
+            Err(e)
+                if std::env::var_os("TOYKV_REQUIRE_IO_URING").is_none()
+                    && is_io_uring_unavailable_error(&e) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let owner = WalV8ParallelOwner::open(writer)?;
+
+        // Part 1: job0 is held behind admitted-but-unsubmitted job1, must expire via real
+        // IoWorker ppoll deadline (~10us) and become durable before job1 finishes.
+        let b0 = batch(10);
+        let mut s0 = WalV8PointAdmissionScratch::new(owner.preflight_batch_with_write_class(
+            &b0,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?);
+        owner.prepare_point_admission_resources(&mut s0)?;
+        let job0 = owner.admit_prepared_point_batch(s0, b0.commit_ts, b0.recorded_at)?;
+
+        let b1 = batch(20);
+        let mut s1 = WalV8PointAdmissionScratch::new(owner.preflight_batch_with_write_class(
+            &b1,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?);
+        owner.prepare_point_admission_resources(&mut s1)?;
+        let job1 = owner.admit_prepared_point_batch(s1, b1.commit_ts, b1.recorded_at)?;
+
+        let wait_durable_with_timeout = |ticket: u64| -> Result<()> {
+            let writer_wait = Arc::clone(&owner.writer);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(writer_wait.wait_durable(ticket));
+            });
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|_| anyhow::anyhow!("timed out waiting for ticket {ticket} durability"))?
+        };
+        let t0 = job0.assignment().segment_ticket;
+        let t1 = job1.assignment().segment_ticket;
+        job0.finish()?;
+        wait_durable_with_timeout(t0)?;
+        job1.finish()?;
+        wait_durable_with_timeout(t1)?;
+
+        // Part 2: dropping owner while job2 is finished and job3 is held unsubmitted must
+        // poison/shutdown cleanly without hanging.
+        let writer_arc = Arc::clone(&owner.writer);
+        let b2 = batch(30);
+        let mut s2 = WalV8PointAdmissionScratch::new(writer_arc.preflight_batch_with_write_class(
+            &b2,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?);
+        writer_arc.prepare_point_admission_resources(&mut s2)?;
+        let job2 = writer_arc.admit_prepared_point_batch(s2, b2.commit_ts, b2.recorded_at)?;
+
+        let b3 = batch(40);
+        let mut s3 = WalV8PointAdmissionScratch::new(writer_arc.preflight_batch_with_write_class(
+            &b3,
+            LIVE_WAL_V5_LIMITS,
+            WalV8WriteClass::Point,
+        )?);
+        writer_arc.prepare_point_admission_resources(&mut s3)?;
+        let job3 = writer_arc.admit_prepared_point_batch(s3, b3.commit_ts, b3.recorded_at)?;
+
+        job2.finish()?;
+        drop(owner);
+        assert!(writer_arc.is_poisoned());
+        drop(job3);
+        drop(writer_arc);
+        Ok(())
+    }
+
+    #[test]
+    fn tail_hold_expired_allocator_busy_preserves_deadline_and_emits_solo_on_retry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tail-hold-busy-retry.wal");
+        let mut packed_header = header();
+        packed_header.flags = super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+        let installed = install_empty(&path, packed_header)?;
+        let max_file_size = 16 * 1024 * 1024;
+        let coordinator = WalV8ParallelCoordinator::new(
+            packed_header,
+            WalV8ParallelConfig {
+                next_ticket: 0,
+                next_data_offset: installed.image_len,
+                last_commit_ts: 0,
+                last_recorded_at: None,
+                durable_prefix_digest: installed.frontier.prefix_digest,
+                max_inflight_tickets: 8,
+                max_inflight_bytes: max_file_size,
+                max_file_size,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )?;
+        coordinator.set_worker_local_execution_mode()?;
+        let incoming = Arc::new(crossbeam_queue::SegQueue::new());
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: coordinator.clone(),
+            pending_frontier_offsets: Arc::new(crossbeam_queue::SegQueue::new()),
+            frames_ready: Arc::new(Condvar::new()),
+            extent_preallocator: None,
+            #[cfg(feature = "bench")]
+            extent_preparation: None,
+            progress: Arc::new(crate::wal::parallel_worker::WalSyncProgress::default()),
+            ticket_resources: Arc::new(Mutex::new(BTreeMap::new())),
+            frontier: Arc::new(Mutex::new(WalV8ParallelFrontier {
+                frontier: installed.frontier,
+                offset: installed.frontier_offset,
+                digest: installed.frontier_digest,
+                last_sync_latency: None,
+            })),
+            has_reservation_owner: false,
+            physical_header_digest: installed.header_digest,
+            initial_prefix_digest: coordinator.initial_prefix_digest(),
+            max_file_size,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Short,
+            worker_coordinator_retry_us: 5,
+            #[cfg(feature = "bench")]
+            worker_critical_path: None,
+            #[cfg(test)]
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        });
+        handler.set_worker_durability_state_mode(WalV8WorkerDurabilityStateMode::WorkerLocal);
+        handler.enable_deferred_placement(Arc::clone(&incoming), 0, 8, true);
+
+        let b0 = batch(10);
+        let p0 = PreparedWalV8Batch::preflight(&b0, LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let (_a0, _g0) = coordinator.admit_deferred_with_credit(
+            WalV8AdmissionPlan {
+                commit_ts: b0.commit_ts,
+                recorded_at: b0.recorded_at,
+                write_class: WalV8WriteClass::Point,
+                logical_batch_bytes: p0.logical_batch_bytes(),
+                #[cfg(feature = "bench")]
+                operation_count: 1,
+                fragment_count: p0.fragment_count(),
+                frame_buffer_bytes: p0.frame_buffer_bytes(),
+                holds_preparation_bytes: false,
+            },
+            None,
+        )?;
+        let b1 = batch(20);
+        let p1 = PreparedWalV8Batch::preflight(&b1, LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let (_a1, _g1) = coordinator.admit_deferred_with_credit(
+            WalV8AdmissionPlan {
+                commit_ts: b1.commit_ts,
+                recorded_at: b1.recorded_at,
+                write_class: WalV8WriteClass::Point,
+                logical_batch_bytes: p1.logical_batch_bytes(),
+                #[cfg(feature = "bench")]
+                operation_count: 1,
+                fragment_count: p1.fragment_count(),
+                frame_buffer_bytes: p1.frame_buffer_bytes(),
+                holds_preparation_bytes: false,
+            },
+            None,
+        )?;
+
+        let entry_bytes = vec![0x42_u8; 1024];
+        let entry_crc = crc32fast::hash(&entry_bytes);
+        let hdr = super::super::codec::WalV8LogicalBatchHeader {
+            segment_ticket: 0,
+            commit_ts: 10,
+            recorded_at_secs: 10,
+            recorded_at_nanos: 0,
+            entry_count: 1,
+        }
+        .encode_with_data_crc(entry_bytes.len(), entry_crc, LIVE_WAL_V5_LIMITS)?;
+        let mut logical_record = Vec::with_capacity(hdr.len() + entry_bytes.len());
+        logical_record.extend_from_slice(&hdr);
+        logical_record.extend_from_slice(&entry_bytes);
+        incoming.push(super::super::placement::DeferredDataTicket {
+            ticket: 0,
+            payload: super::super::placement::DeferredTicketPayload::CompactPackable {
+                logical_record,
+                write_class: WalV8WriteClass::Point,
+                frame_ready_at: None,
+            },
+        });
+
+        // 1) Initial poll holds t0 because t1 is already admitted and missing.
+        let now = Instant::now();
+        let d0 = now + Duration::from_micros(DEFAULT_WAL_V8_TAIL_HOLD_US);
+        let (groups, has_more) = handler.poll_deferred_data_groups(8, now)?;
+        assert!(groups.is_empty());
+        assert!(!has_more);
+        assert_eq!(handler.deferred_tail_hold_deadline, Some((0, d0)));
+        assert_eq!(handler.deferred_retry_after, Some(d0));
+
+        // 2) At expiry (d0), allocator contention returns busy without clearing d0.
+        let alloc_guard = coordinator.lock_allocator_for_test();
+        let (busy_groups, busy_more) = handler.poll_deferred_data_groups(8, d0)?;
+        assert!(busy_groups.is_empty());
+        assert!(!busy_more);
+        assert_eq!(handler.deferred_tail_hold_deadline, Some((0, d0)));
+        assert!(handler.deferred_retry_after.is_some());
+        assert_eq!(coordinator.placed_ticket_end(), 0);
+        drop(alloc_guard);
+
+        // 3) Once allocator lock is released, retry at d0 + 1us emits t0 solo immediately.
+        let (ready_groups, _) =
+            handler.poll_deferred_data_groups(8, d0 + Duration::from_micros(1))?;
+        assert_eq!(ready_groups.len(), 1);
+        assert!(handler.deferred_tail_hold_deadline.is_none());
+        assert_eq!(coordinator.placed_ticket_end(), 1);
         Ok(())
     }
 

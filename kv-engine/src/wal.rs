@@ -225,6 +225,8 @@ pub struct WalIoDiagnostics {
     pub worker_deferred_hol_blocked_polls: u64,
     pub worker_deferred_hol_blocked_wall_ns: u64,
     pub worker_deferred_extent_pending_stalls: u64,
+    pub worker_deferred_extent_pending_wait_ns: u64,
+    pub worker_deferred_extent_pending_fast_skips: u64,
     pub worker_deferred_allocator_busy_retries: u64,
     pub worker_deferred_placement_cpu_ns: u64,
     pub worker_deferred_stamp_cpu_ns: u64,
