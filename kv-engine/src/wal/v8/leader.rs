@@ -21988,6 +21988,8 @@ impl WalV8ParallelWriter {
 
         #[cfg(feature = "bench")]
         let finish_started = sample.then(digest::thread_cpu_time_ns);
+        #[cfg(feature = "bench")]
+        let extracted_spills = u64::from(extracted.spilled());
         let (counts, result) = WalV7OwnedBatchReservation::retire_durable_batch_with_data_credits(
             extracted
                 .into_iter()
@@ -22002,13 +22004,13 @@ impl WalV8ParallelWriter {
             .unwrap_or_default();
         drop(_before_retire_guard);
         #[cfg(feature = "bench")]
-        if (counts.consolidated_fast_path > 0 || counts.pinned_fallback > 0)
+        if (counts.consolidated_fast_path > 0
+            || counts.pinned_fallback > 0
+            || counts.diag.owner_batch_count > 0
+            || extracted_spills > 0)
             && let Some(profile) = profile
         {
-            profile.record_wal_v8_retire_durable_counts(
-                counts.consolidated_fast_path,
-                counts.pinned_fallback,
-            );
+            profile.record_wal_v8_retire_durable_counts(counts, extracted_spills);
         }
         #[cfg(not(feature = "bench"))]
         let _ = counts;

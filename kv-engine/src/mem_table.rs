@@ -442,6 +442,21 @@ pub struct WriteProfile {
     pub retire_durable_fast_path_count: AtomicU64,
     /// Durable tickets that fell back to pinned retirement due to remaining buffer pins.
     pub retire_durable_pinned_fallback_count: AtomicU64,
+    /// Owner batches flushed during durable reservation retirement.
+    pub retire_owner_batch_count: AtomicU64,
+    /// Histogram of owner batch lengths (`1`, `2..=4`, `5..=8`, `9..=16`, `17..=32`, `33..=64`,
+    /// `65..=128`, `129+`).
+    pub retire_owner_batch_len_hist: [AtomicU64; 8],
+    /// Retire calls whose `extracted` SmallVec spilled onto the heap.
+    pub retire_extracted_spills: AtomicU64,
+    /// Retire calls whose `batch_ops` SmallVec spilled onto the heap.
+    pub retire_batch_ops_spills: AtomicU64,
+    /// Retire calls whose `items` repack SmallVec spilled (always 0 after R1).
+    pub retire_items_spills: AtomicU64,
+    /// Owner switches observed while grouping fast-path reservations.
+    pub retire_owner_switches: AtomicU64,
+    /// Total entries passed to ledger durable retirement.
+    pub retire_ledger_entries: AtomicU64,
     /// Cursor single-frame Point tickets that merged digest and frame-ready publication.
     pub merged_digest_frames_ready_count: AtomicU64,
     /// Ordered single-frame DATA tickets submitted directly via the pending-map bypass.
@@ -2036,6 +2051,15 @@ impl WriteProfile {
         self.wal_v8_point_direct_frame_encoded.store(0, o);
         self.retire_durable_fast_path_count.store(0, o);
         self.retire_durable_pinned_fallback_count.store(0, o);
+        self.retire_owner_batch_count.store(0, o);
+        for slot in &self.retire_owner_batch_len_hist {
+            slot.store(0, o);
+        }
+        self.retire_extracted_spills.store(0, o);
+        self.retire_batch_ops_spills.store(0, o);
+        self.retire_items_spills.store(0, o);
+        self.retire_owner_switches.store(0, o);
+        self.retire_ledger_entries.store(0, o);
         self.merged_digest_frames_ready_count.store(0, o);
         self.ordered_single_frame_submit_count.store(0, o);
         self.fallback_out_of_order_count.store(0, o);
@@ -2256,6 +2280,15 @@ impl WriteProfile {
             wal_v8_point_direct_frame_encoded: self.wal_v8_point_direct_frame_encoded.load(o),
             retire_durable_fast_path_count: self.retire_durable_fast_path_count.load(o),
             retire_durable_pinned_fallback_count: self.retire_durable_pinned_fallback_count.load(o),
+            retire_owner_batch_count: self.retire_owner_batch_count.load(o),
+            retire_owner_batch_len_hist: std::array::from_fn(|i| {
+                self.retire_owner_batch_len_hist[i].load(o)
+            }),
+            retire_extracted_spills: self.retire_extracted_spills.load(o),
+            retire_batch_ops_spills: self.retire_batch_ops_spills.load(o),
+            retire_items_spills: self.retire_items_spills.load(o),
+            retire_owner_switches: self.retire_owner_switches.load(o),
+            retire_ledger_entries: self.retire_ledger_entries.load(o),
             merged_digest_frames_ready_count: self.merged_digest_frames_ready_count.load(o),
             ordered_single_frame_submit_count: self.ordered_single_frame_submit_count.load(o),
             fallback_out_of_order_count: self.fallback_out_of_order_count.load(o),
@@ -3734,14 +3767,47 @@ impl WriteProfile {
     }
 
     #[cfg(feature = "bench")]
-    pub(crate) fn record_wal_v8_retire_durable_counts(&self, fast_path: u64, pinned_fallback: u64) {
-        if fast_path > 0 {
+    pub(crate) fn record_wal_v8_retire_durable_counts(
+        &self,
+        counts: crate::wal::v7::admission::WalV7DurableBatchRetirementCounts,
+        extracted_spills: u64,
+    ) {
+        let o = std::sync::atomic::Ordering::Relaxed;
+        if counts.consolidated_fast_path > 0 {
             self.retire_durable_fast_path_count
-                .fetch_add(fast_path, std::sync::atomic::Ordering::Relaxed);
+                .fetch_add(counts.consolidated_fast_path, o);
         }
-        if pinned_fallback > 0 {
+        if counts.pinned_fallback > 0 {
             self.retire_durable_pinned_fallback_count
-                .fetch_add(pinned_fallback, std::sync::atomic::Ordering::Relaxed);
+                .fetch_add(counts.pinned_fallback, o);
+        }
+        if counts.diag.owner_batch_count > 0 {
+            self.retire_owner_batch_count
+                .fetch_add(counts.diag.owner_batch_count, o);
+        }
+        for (i, &count) in counts.diag.owner_batch_len_hist.iter().enumerate() {
+            if count > 0 {
+                self.retire_owner_batch_len_hist[i].fetch_add(count, o);
+            }
+        }
+        if extracted_spills > 0 {
+            self.retire_extracted_spills.fetch_add(extracted_spills, o);
+        }
+        if counts.diag.batch_ops_spills > 0 {
+            self.retire_batch_ops_spills
+                .fetch_add(counts.diag.batch_ops_spills, o);
+        }
+        if counts.diag.items_spills > 0 {
+            self.retire_items_spills
+                .fetch_add(counts.diag.items_spills, o);
+        }
+        if counts.diag.owner_switches > 0 {
+            self.retire_owner_switches
+                .fetch_add(counts.diag.owner_switches, o);
+        }
+        if counts.diag.ledger_entries > 0 {
+            self.retire_ledger_entries
+                .fetch_add(counts.diag.ledger_entries, o);
         }
     }
 
@@ -3977,6 +4043,13 @@ pub struct WriteProfileSnapshot {
     pub wal_v8_point_direct_frame_encoded: u64,
     pub retire_durable_fast_path_count: u64,
     pub retire_durable_pinned_fallback_count: u64,
+    pub retire_owner_batch_count: u64,
+    pub retire_owner_batch_len_hist: [u64; 8],
+    pub retire_extracted_spills: u64,
+    pub retire_batch_ops_spills: u64,
+    pub retire_items_spills: u64,
+    pub retire_owner_switches: u64,
+    pub retire_ledger_entries: u64,
     pub merged_digest_frames_ready_count: u64,
     pub ordered_single_frame_submit_count: u64,
     pub fallback_out_of_order_count: u64,
@@ -4352,6 +4425,28 @@ impl WriteProfileSnapshot {
             retire_durable_pinned_fallback_count: self
                 .retire_durable_pinned_fallback_count
                 .saturating_sub(before.retire_durable_pinned_fallback_count),
+            retire_owner_batch_count: self
+                .retire_owner_batch_count
+                .saturating_sub(before.retire_owner_batch_count),
+            retire_owner_batch_len_hist: std::array::from_fn(|i| {
+                self.retire_owner_batch_len_hist[i]
+                    .saturating_sub(before.retire_owner_batch_len_hist[i])
+            }),
+            retire_extracted_spills: self
+                .retire_extracted_spills
+                .saturating_sub(before.retire_extracted_spills),
+            retire_batch_ops_spills: self
+                .retire_batch_ops_spills
+                .saturating_sub(before.retire_batch_ops_spills),
+            retire_items_spills: self
+                .retire_items_spills
+                .saturating_sub(before.retire_items_spills),
+            retire_owner_switches: self
+                .retire_owner_switches
+                .saturating_sub(before.retire_owner_switches),
+            retire_ledger_entries: self
+                .retire_ledger_entries
+                .saturating_sub(before.retire_ledger_entries),
             merged_digest_frames_ready_count: self
                 .merged_digest_frames_ready_count
                 .saturating_sub(before.merged_digest_frames_ready_count),

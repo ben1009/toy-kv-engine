@@ -740,9 +740,14 @@ impl WalV7ReservationOwner {
 
     fn finish_durable_batches(
         &self,
-        items: &[(u64, WalV7DurableRetirementCredits)],
+        items: impl IntoIterator<
+            Item = (u64, WalV7DurableRetirementCredits),
+            IntoIter: ExactSizeIterator,
+        >,
     ) -> (u64, Result<(), WalV7ReservationError>) {
-        if items.is_empty() {
+        let items = items.into_iter();
+        let item_count = items.len();
+        if item_count == 0 {
             return (0, Ok(()));
         }
         let (_owner_lock_timer, mut state) =
@@ -756,7 +761,7 @@ impl WalV7ReservationOwner {
         let (finished, result) =
             self.ledger
                 .finish_durable_batches(reservations, durable_retained_id, items);
-        let operation_result = u64::try_from(items.len())
+        let operation_result = u64::try_from(item_count)
             .ok()
             .and_then(|count| active_batch_operations.checked_sub(count))
             .map(|remaining| *active_batch_operations = remaining)
@@ -773,7 +778,7 @@ impl WalV7ReservationOwner {
         id: u64,
         credits: WalV7DurableRetirementCredits,
     ) -> Result<(), WalV7ReservationError> {
-        self.finish_durable_batches(&[(id, credits)]).1
+        self.finish_durable_batches([(id, credits)]).1
     }
 
     fn release_frontier_credit(
@@ -898,12 +903,43 @@ pub(crate) enum WalV7DurableRetirementPath {
     PinnedFallback,
 }
 
+/// Bench-only diagnostics captured while retiring a durable reservation batch.
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct WalV7DurableBatchRetirementDiag {
+    pub(crate) owner_batch_count: u64,
+    /// Buckets: `0: 1`, `1: 2..=4`, `2: 5..=8`, `3: 9..=16`,
+    /// `4: 17..=32`, `5: 33..=64`, `6: 65..=128`, `7: 129+`.
+    pub(crate) owner_batch_len_hist: [u64; 8],
+    pub(crate) batch_ops_spills: u64,
+    /// Always `0` after removing the intermediate `items` repack buffer.
+    pub(crate) items_spills: u64,
+    pub(crate) owner_switches: u64,
+    pub(crate) ledger_entries: u64,
+}
+
+#[cfg(feature = "bench")]
+fn owner_batch_len_bucket(len: usize) -> usize {
+    match len {
+        0 | 1 => 0,
+        2..=4 => 1,
+        5..=8 => 2,
+        9..=16 => 3,
+        17..=32 => 4,
+        33..=64 => 5,
+        65..=128 => 6,
+        _ => 7,
+    }
+}
+
 /// Counts of fast-path vs pinned-fallback reservations retired by
 /// [`WalV7OwnedBatchReservation::retire_durable_batch`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct WalV7DurableBatchRetirementCounts {
     pub(crate) consolidated_fast_path: u64,
     pub(crate) pinned_fallback: u64,
+    #[cfg(feature = "bench")]
+    pub(crate) diag: WalV7DurableBatchRetirementDiag,
 }
 
 impl WalV7OwnedBatchReservation {
@@ -1052,17 +1088,19 @@ impl WalV7OwnedBatchReservation {
                     if batch_ops
                         .first()
                         .is_some_and(|(first, _)| !Arc::ptr_eq(&first.owner, &operation.owner))
-                        && let Err(err) =
-                            flush_durable_batch(&mut batch_ops, &mut counts.consolidated_fast_path)
                     {
-                        record_err(err);
+                        #[cfg(feature = "bench")]
+                        {
+                            counts.diag.owner_switches += 1;
+                        }
+                        if let Err(err) = flush_durable_batch(&mut batch_ops, &mut counts) {
+                            record_err(err);
+                        }
                     }
                     batch_ops.push((operation, credits));
                 }
                 Err(operation) => {
-                    if let Err(err) =
-                        flush_durable_batch(&mut batch_ops, &mut counts.consolidated_fast_path)
-                    {
+                    if let Err(err) = flush_durable_batch(&mut batch_ops, &mut counts) {
                         record_err(err);
                     }
                     let mut pinned = Self {
@@ -1091,8 +1129,12 @@ impl WalV7OwnedBatchReservation {
             }
         }
 
-        if let Err(err) = flush_durable_batch(&mut batch_ops, &mut counts.consolidated_fast_path) {
+        if let Err(err) = flush_durable_batch(&mut batch_ops, &mut counts) {
             record_err(err);
+        }
+        #[cfg(feature = "bench")]
+        {
+            counts.diag.batch_ops_spills += u64::from(batch_ops.spilled());
         }
         (counts, first_error.map_or(Ok(()), Err))
     }
@@ -1100,20 +1142,24 @@ impl WalV7OwnedBatchReservation {
 
 fn flush_durable_batch(
     batch_ops: &mut smallvec::SmallVec<[(WalV7BatchOperation, WalV7DurableRetirementCredits); 16]>,
-    successful: &mut u64,
+    counts: &mut WalV7DurableBatchRetirementCounts,
 ) -> Result<(), WalV7ReservationError> {
     if batch_ops.is_empty() {
         return Ok(());
     }
     let owner = Arc::clone(&batch_ops[0].0.owner);
-    let mut items = smallvec::SmallVec::<[(u64, WalV7DurableRetirementCredits); 16]>::with_capacity(
-        batch_ops.len(),
-    );
-    for (op, credits) in batch_ops.iter() {
-        items.push((op.id, *credits));
+    let batch_len = batch_ops.len();
+    let (finished, result) =
+        owner.finish_durable_batches(batch_ops.iter().map(|(op, credits)| (op.id, *credits)));
+    counts.consolidated_fast_path += finished;
+    #[cfg(feature = "bench")]
+    {
+        counts.diag.owner_batch_count += 1;
+        counts.diag.owner_batch_len_hist[owner_batch_len_bucket(batch_len)] += 1;
+        counts.diag.ledger_entries += batch_len as u64;
     }
-    let (finished, result) = owner.finish_durable_batches(&items);
-    *successful += finished;
+    #[cfg(not(feature = "bench"))]
+    let _ = batch_len;
     for (op, _) in batch_ops.iter_mut() {
         op.finished = true;
     }
@@ -1643,9 +1689,13 @@ impl WalV7ResourceLedger {
         &self,
         owner_reservations: &mut AHashMap<u64, WalV7Reservation>,
         durable_retained_id: &mut Option<u64>,
-        items: &[(u64, WalV7DurableRetirementCredits)],
+        items: impl IntoIterator<
+            Item = (u64, WalV7DurableRetirementCredits),
+            IntoIter: ExactSizeIterator,
+        >,
     ) -> (u64, Result<(), WalV7ReservationError>) {
-        if items.is_empty() {
+        let items = items.into_iter();
+        if items.len() == 0 {
             return (0, Ok(()));
         }
         let (_ledger_lock_timer, mut state) =
@@ -1653,7 +1703,7 @@ impl WalV7ResourceLedger {
         let mut finished = 0;
         let mut first_error = None;
         let mut any_source_spool_credit = false;
-        for &(id, credits) in items {
+        for (id, credits) in items {
             let item_result = match owner_reservations.get_mut(&id) {
                 Some(reservation) => {
                     finish_durable_batch_entry(&self.inner, &mut state, reservation, credits)
@@ -3082,11 +3132,8 @@ mod tests {
             "batched retirement must advance source_spool_generation once"
         );
         assert_eq!(
-            counts1,
-            WalV7DurableBatchRetirementCounts {
-                consolidated_fast_path: 4,
-                pinned_fallback: 0,
-            }
+            (counts1.consolidated_fast_path, counts1.pinned_fallback),
+            (4, 0)
         );
         let after1 = ledger.snapshot();
         assert_eq!(after1.buffer_memory_bytes, 0);
@@ -3115,11 +3162,8 @@ mod tests {
             WalV7OwnedBatchReservation::retire_durable_batch([(u1, false), (p2, true), (u3, true)]);
         result.unwrap();
         assert_eq!(
-            counts2,
-            WalV7DurableBatchRetirementCounts {
-                consolidated_fast_path: 2,
-                pinned_fallback: 1,
-            }
+            (counts2.consolidated_fast_path, counts2.pinned_fallback),
+            (2, 1)
         );
         // u1 flushed before p2 pinned fallback (+1) and u3 flushed after (+1).
         assert_eq!(
@@ -3285,11 +3329,8 @@ mod tests {
             WalV7OwnedBatchReservation::retire_durable_batch([(a1, false), (b1, true), (a2, true)]);
         result.unwrap();
         assert_eq!(
-            counts,
-            WalV7DurableBatchRetirementCounts {
-                consolidated_fast_path: 3,
-                pinned_fallback: 0,
-            }
+            (counts.consolidated_fast_path, counts.pinned_fallback),
+            (3, 0)
         );
         assert_eq!(
             ledger.inner.state.lock().source_spool_work_generation,
@@ -3699,7 +3740,7 @@ mod tests {
             let (finished, res) = ledger.finish_durable_batches(
                 reservations,
                 durable_retained_id,
-                &[(ids[0], WalV7DurableRetirementCredits::default())],
+                [(ids[0], WalV7DurableRetirementCredits::default())],
             );
             assert_eq!(finished, 1);
             res.unwrap();
@@ -3710,7 +3751,7 @@ mod tests {
             let (finished, res) = ledger.finish_durable_batches(
                 reservations,
                 durable_retained_id,
-                &[
+                [
                     (ids[1], one_frontier),
                     (u64::MAX, one_frontier),
                     (ids[2], one_frontier),
@@ -3723,7 +3764,7 @@ mod tests {
             let (finished, res) = ledger.finish_durable_batches(
                 reservations,
                 durable_retained_id,
-                &[(
+                [(
                     ids[3],
                     WalV7DurableRetirementCredits::from_frame_counts(1, 0, 1024 * 1024),
                 )],
@@ -3745,7 +3786,7 @@ mod tests {
             let (finished, res) = ledger.finish_durable_batches(
                 reservations,
                 durable_retained_id,
-                &[(ids[3], WalV7DurableRetirementCredits::default())],
+                [(ids[3], WalV7DurableRetirementCredits::default())],
             );
             assert_eq!(finished, 1);
             res.unwrap();
@@ -3928,5 +3969,202 @@ mod tests {
         owner.release_logical_after_archive(1).unwrap();
         owner.retire_after_durable_cleanup().unwrap();
         assert_eq!(owner.snapshot(), WalV7ResourceCharge::default());
+    }
+
+    #[test]
+    fn retire_durable_batch_r1_large_batch_records_spill_and_cleans_up() {
+        let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
+            max_logical_wal_bytes: 16 * 1024 * 1024,
+            max_source_spool_bytes: 16 * 1024 * 1024,
+            max_recovery_workspace_bytes: 16 * 1024 * 1024,
+            max_buffer_memory_bytes: 16 * 1024 * 1024,
+            max_seal_index_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let owner = Arc::new(WalV7ReservationOwner {
+            ledger: ledger.clone(),
+            retained_resources: None,
+            installed_dev: 0,
+            installed_ino: 0,
+            state: Mutex::new(WalV7ReservationOwnerState {
+                retired: false,
+                active_batch_operations: 0,
+                active_source_spool_preparations: 0,
+                durable_retained_id: None,
+                reservations: AHashMap::new(),
+            }),
+        });
+        let mut batch = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let mut r = owner.reserve_batch(4096).unwrap();
+            r.mark_admitted();
+            batch.push(r);
+        }
+        let before = ledger.snapshot();
+        let (counts, res) = WalV7OwnedBatchReservation::retire_durable_batch(
+            batch.into_iter().enumerate().map(|(i, r)| (r, i > 0)),
+        );
+        res.unwrap();
+        assert_eq!(counts.consolidated_fast_path, 20);
+        assert_eq!(counts.pinned_fallback, 0);
+        #[cfg(feature = "bench")]
+        assert_eq!(
+            counts.diag,
+            WalV7DurableBatchRetirementDiag {
+                owner_batch_count: 1,
+                owner_batch_len_hist: [0, 0, 0, 0, 1, 0, 0, 0],
+                batch_ops_spills: 1,
+                items_spills: 0,
+                owner_switches: 0,
+                ledger_entries: 20,
+            }
+        );
+        let after = ledger.snapshot();
+        assert_eq!(after.buffer_memory_bytes, 0);
+        assert_eq!(
+            before.logical_wal_bytes - after.logical_wal_bytes,
+            19 * WAL_V7_FRAME_LEN as u64
+        );
+        assert_eq!(
+            before.source_spool_bytes - after.source_spool_bytes,
+            19 * WAL_V7_FRAME_LEN as u64
+        );
+        assert_eq!(owner.state.lock().active_batch_operations, 0);
+        owner.release_logical_after_archive(1).unwrap();
+        owner.retire_after_durable_cleanup().unwrap();
+        assert_eq!(ledger.snapshot(), WalV7ResourceCharge::default());
+        assert!(owner.state.lock().reservations.is_empty());
+        assert!(ledger.inner.state.lock().reservations.is_empty());
+    }
+
+    #[test]
+    fn retire_durable_batch_r1_interleaved_owners_and_pinned_diag() {
+        let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
+            max_logical_wal_bytes: 16 * 1024 * 1024,
+            max_source_spool_bytes: 16 * 1024 * 1024,
+            max_recovery_workspace_bytes: 16 * 1024 * 1024,
+            max_buffer_memory_bytes: 16 * 1024 * 1024,
+            max_seal_index_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let make_owner = || {
+            Arc::new(WalV7ReservationOwner {
+                ledger: ledger.clone(),
+                retained_resources: None,
+                installed_dev: 0,
+                installed_ino: 0,
+                state: Mutex::new(WalV7ReservationOwnerState {
+                    retired: false,
+                    active_batch_operations: 0,
+                    active_source_spool_preparations: 0,
+                    durable_retained_id: None,
+                    reservations: AHashMap::new(),
+                }),
+            })
+        };
+        let owner_a = make_owner();
+        let owner_b = make_owner();
+
+        // Sequence: [A, A, B(pinned), B, A] -> batches: [A, A] (len 2), switch not triggered
+        // because pinned flushes before B(pinned); then [B] (len 1), then switch to [A] (len 1).
+        let mut a1 = owner_a.reserve_batch(4096).unwrap();
+        a1.mark_admitted();
+        let mut a2 = owner_a.reserve_batch(4096).unwrap();
+        a2.mark_admitted();
+        let mut b_pin = owner_b.reserve_batch(4096).unwrap();
+        let pin = b_pin.pin_buffer();
+        b_pin.mark_admitted();
+        let mut b2 = owner_b.reserve_batch(4096).unwrap();
+        b2.mark_admitted();
+        let mut a3 = owner_a.reserve_batch(4096).unwrap();
+        a3.mark_admitted();
+
+        let (counts, res) = WalV7OwnedBatchReservation::retire_durable_batch([
+            (a1, false),
+            (a2, true),
+            (b_pin, true),
+            (b2, true),
+            (a3, true),
+        ]);
+        res.unwrap();
+        assert_eq!(counts.consolidated_fast_path, 4);
+        assert_eq!(counts.pinned_fallback, 1);
+        #[cfg(feature = "bench")]
+        assert_eq!(
+            counts.diag,
+            WalV7DurableBatchRetirementDiag {
+                owner_batch_count: 3,
+                owner_batch_len_hist: [2, 1, 0, 0, 0, 0, 0, 0],
+                batch_ops_spills: 0,
+                items_spills: 0,
+                owner_switches: 1,
+                ledger_entries: 4,
+            }
+        );
+        drop(pin);
+        assert_eq!(owner_a.state.lock().active_batch_operations, 0);
+        assert_eq!(owner_b.state.lock().active_batch_operations, 0);
+        owner_a.release_logical_after_archive(1).unwrap();
+        owner_a.retire_after_durable_cleanup().unwrap();
+        owner_b.release_logical_after_archive(1).unwrap();
+        owner_b.retire_after_durable_cleanup().unwrap();
+        assert_eq!(ledger.snapshot(), WalV7ResourceCharge::default());
+    }
+
+    #[test]
+    fn retire_durable_batch_r1_partial_failure_over_16_items() {
+        let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
+            max_logical_wal_bytes: 16 * 1024 * 1024,
+            max_source_spool_bytes: 16 * 1024 * 1024,
+            max_recovery_workspace_bytes: 16 * 1024 * 1024,
+            max_buffer_memory_bytes: 16 * 1024 * 1024,
+            max_seal_index_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let owner = Arc::new(WalV7ReservationOwner {
+            ledger: ledger.clone(),
+            retained_resources: None,
+            installed_dev: 0,
+            installed_ino: 0,
+            state: Mutex::new(WalV7ReservationOwnerState {
+                retired: false,
+                active_batch_operations: 0,
+                active_source_spool_preparations: 0,
+                durable_retained_id: None,
+                reservations: AHashMap::new(),
+            }),
+        });
+        let mut batch = Vec::with_capacity(18);
+        for i in 0..18 {
+            let mut r = owner.reserve_batch(4096).unwrap();
+            r.mark_admitted();
+            if i == 9 {
+                // Corrupt one reservation's ledger entry to trigger mid-batch error.
+                r.frontier_source_credit = 1024 * 1024;
+            }
+            batch.push(r);
+        }
+        let (counts, res) = WalV7OwnedBatchReservation::retire_durable_batch(
+            batch.into_iter().enumerate().map(|(i, r)| (r, i > 0)),
+        );
+        assert_eq!(res, Err(WalV7ReservationError::AccountingUnderflow));
+        assert_eq!(counts.consolidated_fast_path, 17);
+        assert_eq!(counts.pinned_fallback, 0);
+        #[cfg(feature = "bench")]
+        assert_eq!(
+            counts.diag,
+            WalV7DurableBatchRetirementDiag {
+                owner_batch_count: 1,
+                owner_batch_len_hist: [0, 0, 0, 0, 1, 0, 0, 0],
+                batch_ops_spills: 1,
+                items_spills: 0,
+                owner_switches: 0,
+                ledger_entries: 18,
+            }
+        );
+        // All 18 ops were marked finished so active_batch_operations dropped to 0
+        // and buffer memory was reclaimed even for the failing entry.
+        assert_eq!(owner.state.lock().active_batch_operations, 0);
+        assert_eq!(ledger.snapshot().buffer_memory_bytes, 0);
     }
 }
