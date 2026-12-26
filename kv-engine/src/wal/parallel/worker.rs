@@ -2210,6 +2210,8 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         self.index_group_next_ready(group_id);
         self.assert_invariants();
 
+        #[cfg(feature = "bench")]
+        cpu::count(|w| w.groups_enqueued += 1);
         Ok(group_id)
     }
 
@@ -5198,8 +5200,6 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                     let timeline_sample_every = sync_progress.completion_timeline_sample_every();
                     #[cfg(not(feature = "bench"))]
                     let timeline_sample_every = 0;
-                    #[cfg(feature = "bench")]
-                    let _cpu_group_enqueue = cpu::enter(|s| &mut s.group_enqueue);
                     for group in deferred_groups {
                         enqueue_worker_placed_group(
                             group,
@@ -5209,7 +5209,6 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                         )?;
                         #[cfg(feature = "bench")]
                         {
-                            cpu::count(|w| w.groups_enqueued += 1);
                             drained_data_groups += 1;
                         }
                     }
@@ -5482,9 +5481,12 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                 }
                 return Ok(());
             }
-            #[cfg(feature = "bench")]
-            let _cpu_poll = cpu::enter(|s| &mut s.poll);
-            match commands.recv() {
+            let command = {
+                #[cfg(feature = "bench")]
+                let _cpu_poll = cpu::enter(|s| &mut s.poll);
+                commands.recv()
+            };
+            match command {
                 Ok(WorkerCommand::Group { id, group, permit }) => {
                     #[cfg(feature = "bench")]
                     let timeline_sample_every = sync_progress.completion_timeline_sample_every();
@@ -5861,6 +5863,8 @@ fn enqueue_group_command<B: WorkerBuffer>(
     timeline_sample_every: u64,
 ) -> Result<()> {
     #[cfg(feature = "bench")]
+    let _cpu_group_enqueue = cpu::enter(|s| &mut s.group_enqueue);
+    #[cfg(feature = "bench")]
     let mut group = group;
     let tickets = group.tickets.clone();
     #[cfg(feature = "bench")]
@@ -5913,6 +5917,8 @@ fn enqueue_worker_placed_group<B: WorkerBuffer>(
     completions: &WorkerCompletionSender,
     timeline_sample_every: u64,
 ) -> Result<()> {
+    #[cfg(feature = "bench")]
+    let _cpu_group_enqueue = cpu::enter(|s| &mut s.group_enqueue);
     let id = GroupId(core.next_group_id);
     let tickets = group.tickets.clone();
     match core.enqueue(group) {
@@ -7964,6 +7970,56 @@ mod tests {
             assert_eq!(core.group_count(), 0);
             assert_eq!(drops.load(Ordering::Acquire), 2);
         }
+    }
+
+    #[cfg(all(feature = "bench", target_os = "linux"))]
+    #[test]
+    fn cpu_counts_only_accepted_command_and_deferred_groups() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::new();
+        let slots = Arc::new(GroupSlots {
+            state: Mutex::new(SlotState {
+                next_group_id: 1,
+                closed: false,
+            }),
+            active_groups: AtomicUsize::new(1),
+            capacity_waiters: AtomicUsize::new(0),
+            available: Condvar::new(),
+            limit: MAX_INFLIGHT_GROUPS,
+        });
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let sender = WorkerCompletionSender::Relay(tx);
+        let mut permits = std::collections::HashMap::new();
+        let snapshot = crate::wal::worker_cpu::capture_for_test(|| {
+            enqueue_group_command(
+                GroupId(0),
+                make_group(0..1, 4096, 1, 4096, &drops),
+                GroupPermit { slots },
+                &mut core,
+                &mut permits,
+                &sender,
+                0,
+            )
+            .unwrap();
+            super::enqueue_worker_placed_group(
+                make_group(1..2, 8192, 1, 4096, &drops),
+                &mut core,
+                &sender,
+                0,
+            )
+            .unwrap();
+            core.poison_ticket = Some(2);
+            // Poison rejection reports a completion and returns Ok without insertion.
+            super::enqueue_worker_placed_group(
+                make_group(2..3, 12288, 1, 4096, &drops),
+                &mut core,
+                &sender,
+                0,
+            )
+            .unwrap();
+        });
+        assert_eq!(snapshot.stages.group_enqueue.calls, 3);
+        assert_eq!(snapshot.work.groups_enqueued, 2);
     }
 
     #[test]

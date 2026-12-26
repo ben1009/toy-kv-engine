@@ -42,6 +42,15 @@ span many iterations.
   with sampling disabled, a sampled run, and release with and without perf.
   Only unprofiled release supplies throughput scores.
 
+Group enqueue calls include both command and deferred attempts. The work
+counter advances only after successful WorkerCore insertion. Blocking
+receive ends its poll scope before the command is handled.
+
+Each sampled buffer retirement reads the thread CPU clock twice. For a
+cheap pool return, clock overhead may dominate the measured cost even at
+1/64 sampling. Cross-check recycle, wakeup, completion and retirement with
+independent worker perf stacks before ranking optimizations.
+
 ## Code paths and hypotheses
 
 | Stage | Work to examine in perf |

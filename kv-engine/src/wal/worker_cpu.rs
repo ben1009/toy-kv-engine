@@ -258,6 +258,23 @@ impl Drop for Iteration<'_> {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn capture_for_test(f: impl FnOnce()) -> Snapshot {
+    let mut sampler = Sampler {
+        sink: Sink::default(),
+        total: Snapshot {
+            sample_every: 1,
+            ..Snapshot::default()
+        },
+        random: 1,
+    };
+    {
+        let _iteration = sampler.begin().unwrap();
+        f();
+    }
+    sampler.total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
