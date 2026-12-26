@@ -14303,6 +14303,7 @@ struct WalV8WorkerDurabilityHandler {
     #[cfg(feature = "bench")]
     durability_counters: Arc<WorkerDurabilityCounters>,
     retirement_scratch: WalV8RetirementScratch,
+    newly_placed_scratch: Vec<super::placement::PlacedDataTicket<WalV8DeferredDataBuffer>>,
 }
 
 impl WalV8WorkerDurabilityHandler {
@@ -14395,6 +14396,7 @@ impl WalV8WorkerDurabilityHandler {
             #[cfg(feature = "bench")]
             durability_counters: Arc::new(WorkerDurabilityCounters::default()),
             retirement_scratch: WalV8RetirementScratch::default(),
+            newly_placed_scratch: Vec::new(),
         }
     }
 
@@ -16331,7 +16333,8 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 .extent_preallocator
                 .as_deref()
                 .filter(|preallocator| preallocator.strategy.is_point_only());
-            let mut newly_placed = Vec::new();
+            let mut newly_placed = std::mem::take(&mut self.newly_placed_scratch);
+            newly_placed.clear();
             #[cfg(feature = "bench")]
             let drain_cpu_started = digest::thread_cpu_time_ns();
             let data_buffer_pool = self.data_buffer_pool.as_deref();
@@ -16404,6 +16407,8 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             let outcome = match drain_result {
                 Ok(outcome) => outcome,
                 Err(error) => {
+                    newly_placed.clear();
+                    self.newly_placed_scratch = newly_placed;
                     self.state_machine.coordinator.poison();
                     self.poison_and_wake();
                     return Err(error);
@@ -16500,57 +16505,63 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             drop(_cpu_placement);
             #[cfg(feature = "bench")]
             let _cpu_extent = cpu::enter(|s| &mut s.extent);
-            let mut iter = newly_placed.into_iter();
-            while let Some(item) = iter.next() {
-                let readiness = match try_check_extent_prepared_and_consume_credit_with(
-                    &self.extent_preallocator,
-                    #[cfg(feature = "bench")]
-                    &self.extent_preparation,
-                    item.first_data_offset,
-                    item.data_end,
-                ) {
-                    Ok(readiness) => readiness,
-                    Err(error) => {
-                        self.state_machine.coordinator.poison();
-                        self.poison_and_wake();
-                        return Err(error);
-                    }
-                };
-                match readiness {
-                    ExtentReadiness::Ready => {
-                        self.deferred_extent_pending_deadline = None;
-                        if let Some(preallocator) = &self.extent_preallocator {
-                            preallocator.maybe_queue_proactive_lookahead_with_class(
-                                item.data_end,
-                                item.frames.write_class,
+            let extent_result = (|| -> Result<()> {
+                let mut iter = newly_placed.drain(..);
+                while let Some(item) = iter.next() {
+                    let readiness = match try_check_extent_prepared_and_consume_credit_with(
+                        &self.extent_preallocator,
+                        #[cfg(feature = "bench")]
+                        &self.extent_preparation,
+                        item.first_data_offset,
+                        item.data_end,
+                    ) {
+                        Ok(readiness) => readiness,
+                        Err(error) => {
+                            self.state_machine.coordinator.poison();
+                            self.poison_and_wake();
+                            return Err(error);
+                        }
+                    };
+                    match readiness {
+                        ExtentReadiness::Ready => {
+                            self.deferred_extent_pending_deadline = None;
+                            if let Some(preallocator) = &self.extent_preallocator {
+                                preallocator.maybe_queue_proactive_lookahead_with_class(
+                                    item.data_end,
+                                    item.frames.write_class,
+                                );
+                            }
+                            ready_tickets.push(item);
+                        }
+                        ExtentReadiness::BackgroundPending => {
+                            #[cfg(feature = "bench")]
+                            {
+                                self.durability_counters
+                                    .deferred_extent_pending_stalls
+                                    .fetch_add(1, Ordering::Relaxed);
+                                self.deferred_extent_pending_since.get_or_insert(now);
+                            }
+                            self.deferred_retry_after = None;
+                            self.deferred_extent_pending_deadline =
+                                Some(now + Duration::from_micros(200));
+                            self.pending_extent_tickets.push_back(item);
+                            self.pending_extent_tickets.extend(iter);
+                            break;
+                        }
+                        ExtentReadiness::NeedsPreparation => {
+                            self.state_machine.coordinator.poison();
+                            self.poison_and_wake();
+                            anyhow::bail!(
+                                "v8 deferred placement requires non-blocking extent preparation"
                             );
                         }
-                        ready_tickets.push(item);
-                    }
-                    ExtentReadiness::BackgroundPending => {
-                        #[cfg(feature = "bench")]
-                        {
-                            self.durability_counters
-                                .deferred_extent_pending_stalls
-                                .fetch_add(1, Ordering::Relaxed);
-                            self.deferred_extent_pending_since.get_or_insert(now);
-                        }
-                        self.deferred_retry_after = None;
-                        self.deferred_extent_pending_deadline =
-                            Some(now + Duration::from_micros(200));
-                        self.pending_extent_tickets.push_back(item);
-                        self.pending_extent_tickets.extend(iter);
-                        break;
-                    }
-                    ExtentReadiness::NeedsPreparation => {
-                        self.state_machine.coordinator.poison();
-                        self.poison_and_wake();
-                        anyhow::bail!(
-                            "v8 deferred placement requires non-blocking extent preparation"
-                        );
                     }
                 }
-            }
+                Ok(())
+            })();
+            newly_placed.clear();
+            self.newly_placed_scratch = newly_placed;
+            extent_result?;
         }
 
         if ready_tickets.is_empty() {

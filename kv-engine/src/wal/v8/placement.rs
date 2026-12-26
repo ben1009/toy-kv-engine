@@ -77,11 +77,25 @@ pub(crate) struct DeferredPlacementDrainOutcome {
     pub(crate) packed_encode_cpu_ns: u64,
 }
 
+enum PlannedUnit {
+    Packed {
+        ticket_start: u64,
+        pack_count: usize,
+        all_point: bool,
+    },
+    Single {
+        ticket: u64,
+        frame_count: usize,
+    },
+}
+
 /// Bounded, ticket-indexed reorder queue sized dynamically from `max_inflight_tickets`.
 pub(crate) struct WalV8DeferredPlacementQueue<B> {
     slots: Box<[Option<DeferredDataTicket<B>>]>,
     next_place_ticket: u64,
     buffered: usize,
+    planned_units: Vec<PlannedUnit>,
+    placement_units: Vec<WalV8PlacementUnit>,
 }
 
 impl<B> WalV8DeferredPlacementQueue<B> {
@@ -93,6 +107,8 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             slots: slots.into_boxed_slice(),
             next_place_ticket,
             buffered: 0,
+            planned_units: Vec::new(),
+            placement_units: Vec::new(),
         }
     }
 
@@ -117,6 +133,8 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             *slot = None;
         }
         self.buffered = 0;
+        self.planned_units.clear();
+        self.placement_units.clear();
     }
 
     pub(crate) fn enqueue(&mut self, item: DeferredDataTicket<B>) -> Result<()>
@@ -370,9 +388,9 @@ impl<B> WalV8DeferredPlacementQueue<B> {
         max_tickets: usize,
         allow_head_tail_hold: bool,
         is_point_buffer: P,
-        mut register: F,
-        mut alloc_frame_buf: A,
-        mut on_placed: G,
+        register: F,
+        alloc_frame_buf: A,
+        on_placed: G,
     ) -> Result<DeferredPlacementDrainOutcome>
     where
         B: DerefMut<Target = [u8]>,
@@ -381,19 +399,55 @@ impl<B> WalV8DeferredPlacementQueue<B> {
         A: FnMut(WalV8WriteClass, Option<std::time::Instant>) -> B,
         G: FnMut(PlacedDataTicket<B>) -> Result<()>,
     {
-        enum PlannedUnit {
-            Packed {
-                ticket_start: u64,
-                pack_count: usize,
-                all_point: bool,
-            },
-            Single {
-                ticket: u64,
-                frame_count: usize,
-            },
-        }
+        let mut planned_units = std::mem::take(&mut self.planned_units);
+        let mut placement_units = std::mem::take(&mut self.placement_units);
+        planned_units.clear();
+        placement_units.clear();
+        let result = self.drain_contiguous_packed_nonblocking_with_scratch(
+            coordinator,
+            physical_header_digest,
+            initial_prefix_digest,
+            max_tickets,
+            allow_head_tail_hold,
+            is_point_buffer,
+            register,
+            alloc_frame_buf,
+            on_placed,
+            &mut planned_units,
+            &mut placement_units,
+        );
+        planned_units.clear();
+        placement_units.clear();
+        self.planned_units = planned_units;
+        self.placement_units = placement_units;
+        result
+    }
 
-        let capacity = u64::try_from(self.slots.len())?;
+    #[allow(clippy::too_many_arguments)]
+    fn drain_contiguous_packed_nonblocking_with_scratch<P, F, A, G>(
+        &mut self,
+        coordinator: &WalV8ParallelCoordinator,
+        physical_header_digest: [u8; 32],
+        initial_prefix_digest: &WalV8Digest,
+        max_tickets: usize,
+        allow_head_tail_hold: bool,
+        is_point_buffer: P,
+        mut register: F,
+        mut alloc_frame_buf: A,
+        mut on_placed: G,
+        planned_units: &mut Vec<PlannedUnit>,
+        placement_units: &mut Vec<WalV8PlacementUnit>,
+    ) -> Result<DeferredPlacementDrainOutcome>
+    where
+        B: DerefMut<Target = [u8]>,
+        P: Fn(&B) -> bool,
+        F: FnMut(bool, u64, u64) -> Result<bool>,
+        A: FnMut(WalV8WriteClass, Option<std::time::Instant>) -> B,
+        G: FnMut(PlacedDataTicket<B>) -> Result<()>,
+    {
+        let cap_usize = self.slots.len();
+        let capacity = u64::try_from(cap_usize)?;
+        let next_slot = |idx: usize| if idx + 1 == cap_usize { 0 } else { idx + 1 };
         let mut placed_count = 0_usize;
         #[cfg(feature = "bench")]
         let mut stamp_cpu_ns = 0_u64;
@@ -437,18 +491,16 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             }
 
             // Phase 1: lock-free planning of contiguous units sharing a single extent policy.
-            let mut planned_units: smallvec::SmallVec<[PlannedUnit; 32]> =
-                smallvec::SmallVec::new();
-            let mut placement_units: smallvec::SmallVec<[WalV8PlacementUnit; 32]> =
-                smallvec::SmallVec::new();
+            planned_units.clear();
+            placement_units.clear();
             let mut cursor = self.next_place_ticket;
+            let mut cursor_slot = usize::try_from(cursor % capacity)?;
             let mut planned_tickets = 0_usize;
             let mut batch_policy: Option<bool> = None;
             let remaining_budget = max_tickets - placed_count;
 
             while planned_tickets < remaining_budget {
-                let slot_index = usize::try_from(cursor % capacity)?;
-                let Some(head_item) = self.slots[slot_index].as_ref() else {
+                let Some(head_item) = self.slots[cursor_slot].as_ref() else {
                     break;
                 };
                 if head_item.ticket != cursor {
@@ -456,16 +508,16 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                 }
                 let unit_budget = remaining_budget - planned_tickets;
 
-                let (planned_unit, placement_unit, unit_policy, unit_tickets) =
+                let (planned_unit, placement_unit, unit_policy, unit_tickets, next_cursor_slot) =
                     if let Some((len0, is_point0)) = inspect_packable(head_item) {
                         let mut total_payload_bytes = len0;
                         let mut pack_count = 1_usize;
                         let mut all_point = is_point0;
                         let max_pack = WAL_V8_PACKED_MAX_RECORDS_PER_FRAME.min(unit_budget);
+                        let mut scan_slot = next_slot(cursor_slot);
                         while pack_count < max_pack {
                             let next_ticket = cursor + u64::try_from(pack_count)?;
-                            let next_slot_index = usize::try_from(next_ticket % capacity)?;
-                            let Some(next_item) = self.slots[next_slot_index].as_ref() else {
+                            let Some(next_item) = self.slots[scan_slot].as_ref() else {
                                 break;
                             };
                             if next_item.ticket != next_ticket {
@@ -488,6 +540,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                             total_payload_bytes = candidate_payload;
                             all_point &= next_is_point;
                             pack_count += 1;
+                            scan_slot = next_slot(scan_slot);
                         }
                         if pack_count >= 2 {
                             (
@@ -503,6 +556,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                                 },
                                 all_point,
                                 pack_count,
+                                scan_slot,
                             )
                         } else {
                             const MIN_SECOND_RECORD_BYTES: usize =
@@ -515,7 +569,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                             let next_ticket = cursor
                                 .checked_add(1)
                                 .context("deferred placement tail-hold cursor overflows")?;
-                            let next_slot_index = usize::try_from(next_ticket % capacity)?;
+                            let next_slot_index = next_slot(cursor_slot);
                             let next_missing = !self.slots[next_slot_index]
                                 .as_ref()
                                 .is_some_and(|item| item.ticket == next_ticket);
@@ -554,6 +608,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                                 },
                                 is_point0,
                                 1,
+                                next_slot_index,
                             )
                         }
                     } else {
@@ -582,6 +637,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                             },
                             is_point && frame_count == 1,
                             1,
+                            next_slot(cursor_slot),
                         )
                     };
 
@@ -596,13 +652,14 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                 cursor = cursor
                     .checked_add(u64::try_from(unit_tickets)?)
                     .context("deferred placement plan cursor overflows")?;
+                cursor_slot = next_cursor_slot;
                 planned_tickets += unit_tickets;
             }
 
             let is_point_lookahead = batch_policy.expect("planned at least one unit");
             // Phase 2: commit all planned same-policy units under one allocator lock.
             let Some((batch_start, _batch_end)) = coordinator
-                .try_place_admitted_tickets_batch(&placement_units, |start, end| {
+                .try_place_admitted_tickets_batch(placement_units, |start, end| {
                     register(is_point_lookahead, start, end)
                 })?
             else {
@@ -622,7 +679,10 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             // Phase 3: dequeue and encode each committed unit; any error poisons coordinator.
             let mut unit_offset = batch_start;
             let mut batch_placed = 0_usize;
-            for (planned_unit, placement_unit) in planned_units.into_iter().zip(placement_units) {
+            let mut unit_slot = usize::try_from(self.next_place_ticket % capacity)?;
+            for (planned_unit, placement_unit) in
+                planned_units.drain(..).zip(placement_units.drain(..))
+            {
                 let first_data_offset = unit_offset;
                 let data_end = first_data_offset
                     .checked_add(placement_unit.actual_data_bytes)
@@ -636,36 +696,21 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                         all_point,
                     } => {
                         let ticket_end = ticket_start + u64::try_from(pack_count)?;
-                        let mut items: smallvec::SmallVec<[DeferredDataTicket<B>; 8]> =
-                            smallvec::SmallVec::with_capacity(pack_count);
-                        for i in 0..pack_count {
-                            let idx =
-                                usize::try_from((ticket_start + u64::try_from(i)?) % capacity)?;
-                            items.push(
-                                self.slots[idx]
-                                    .take()
-                                    .expect("packed slot remained occupied across placement"),
-                            );
-                        }
-                        self.next_place_ticket = ticket_end;
-                        self.buffered -= pack_count;
-
-                        let post_commit_result = (|| -> Result<()> {
-                            let write_class = if all_point {
-                                WalV8WriteClass::Point
-                            } else {
-                                WalV8WriteClass::Batch
-                            };
-                            let mut packed_buf = alloc_frame_buf(write_class, None);
-                            let mut records: smallvec::SmallVec<[&[u8]; 8]> =
-                                smallvec::SmallVec::with_capacity(pack_count);
-                            for item in &items {
+                        let pack_start_slot = unit_slot;
+                        let mut records: [&[u8]; WAL_V8_PACKED_MAX_RECORDS_PER_FRAME] =
+                            [&[]; WAL_V8_PACKED_MAX_RECORDS_PER_FRAME];
+                        let encode_result = (|| -> Result<(B, u64)> {
+                            let mut idx = pack_start_slot;
+                            for rec_slot in records.iter_mut().take(pack_count) {
+                                let item = self.slots[idx]
+                                    .as_ref()
+                                    .expect("packed slot remained occupied across placement");
                                 match &item.payload {
                                     DeferredTicketPayload::CompactPackable {
                                         logical_record,
                                         ..
                                     } => {
-                                        records.push(&logical_record[..]);
+                                        *rec_slot = &logical_record[..];
                                     }
                                     DeferredTicketPayload::PreencodedFrames {
                                         packable_record_len,
@@ -681,10 +726,17 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                                             end <= frames.len(),
                                             "packed record slice exceeds frame buffer"
                                         );
-                                        records.push(&frames[DATA_RECORD_OFFSET..end]);
+                                        *rec_slot = &frames[DATA_RECORD_OFFSET..end];
                                     }
                                 }
+                                idx = next_slot(idx);
                             }
+                            let write_class = if all_point {
+                                WalV8WriteClass::Point
+                            } else {
+                                WalV8WriteClass::Batch
+                            };
+                            let mut packed_buf = alloc_frame_buf(write_class, None);
                             #[cfg(feature = "bench")]
                             let encode_started = super::digest::thread_cpu_time_ns();
                             codec::encode_packed_data_frame_into::<true>(
@@ -692,27 +744,47 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                                 *initial_prefix_digest,
                                 first_data_offset,
                                 ticket_start,
-                                &records,
+                                &records[..pack_count],
                                 &mut packed_buf[..WAL_V8_FRAME_LEN],
                             )?;
                             #[cfg(feature = "bench")]
-                            {
-                                packed_encode_cpu_ns = packed_encode_cpu_ns.saturating_add(
-                                    cpu::codec_elapsed(|s| &mut s.encode, encode_started),
-                                );
-                            }
-                            drop(records);
-                            drop(items);
-
-                            on_placed(PlacedDataTicket {
-                                ticket_start,
-                                ticket_end,
-                                first_data_offset,
-                                data_end,
-                                frames: packed_buf,
-                            })
+                            let unit_encode_cpu_ns =
+                                cpu::codec_elapsed(|s| &mut s.encode, encode_started);
+                            #[cfg(not(feature = "bench"))]
+                            let unit_encode_cpu_ns = 0_u64;
+                            Ok((packed_buf, unit_encode_cpu_ns))
                         })();
-                        if let Err(error) = post_commit_result {
+                        let mut clear_idx = pack_start_slot;
+                        for _ in 0..pack_count {
+                            self.slots[clear_idx] = None;
+                            clear_idx = next_slot(clear_idx);
+                        }
+                        unit_slot = clear_idx;
+                        self.next_place_ticket = ticket_end;
+                        self.buffered -= pack_count;
+
+                        let (packed_buf, unit_encode_cpu_ns) = match encode_result {
+                            Ok(v) => v,
+                            Err(error) => {
+                                coordinator.poison();
+                                return Err(error);
+                            }
+                        };
+                        #[cfg(feature = "bench")]
+                        {
+                            packed_encode_cpu_ns =
+                                packed_encode_cpu_ns.saturating_add(unit_encode_cpu_ns);
+                        }
+                        #[cfg(not(feature = "bench"))]
+                        let _ = unit_encode_cpu_ns;
+
+                        if let Err(error) = on_placed(PlacedDataTicket {
+                            ticket_start,
+                            ticket_end,
+                            first_data_offset,
+                            data_end,
+                            frames: packed_buf,
+                        }) {
                             coordinator.poison();
                             return Err(error);
                         }
@@ -722,10 +794,10 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                         ticket,
                         frame_count: _,
                     } => {
-                        let slot_index = usize::try_from(ticket % capacity)?;
-                        let item = self.slots[slot_index]
+                        let item = self.slots[unit_slot]
                             .take()
                             .expect("slot remained occupied across placement");
+                        unit_slot = next_slot(unit_slot);
                         self.next_place_ticket = ticket
                             .checked_add(1)
                             .context("deferred placement cursor overflows")?;
@@ -2004,6 +2076,122 @@ mod tests {
                 .kind,
             WalV8FrameKind::Data
         );
+        Ok(())
+    }
+
+    #[test]
+    fn drain_contiguous_packed_reuses_scratch_and_packs_over_8_small_records() -> Result<()> {
+        let capacity = 16_usize;
+        let start_ticket = 13_u64; // wraps slots 15 -> 0..10
+        let header = WalV8Header {
+            timeline_id: TimelineId([1; 16]),
+            archive_epoch_id: ArchiveEpochId([2; 16]),
+            segment_id: SegmentId(7),
+            predecessor: ChainAnchor::Genesis {
+                archive_epoch_id: ArchiveEpochId([2; 16]),
+            },
+            incarnation: [9; 16],
+            flags: 0,
+        };
+        let phys = header.physical_digest()?;
+        let p0 = header.initial_prefix_digest()?;
+        let coord = WalV8ParallelCoordinator::new(
+            header,
+            WalV8ParallelConfig {
+                next_ticket: start_ticket,
+                next_data_offset: DATA_START,
+                last_commit_ts: 1,
+                last_recorded_at: Some(crate::pitr::RecordedAt { secs: 1, nanos: 0 }),
+                durable_prefix_digest: p0,
+                max_inflight_tickets: capacity,
+                max_inflight_bytes: 16 * 1024 * 1024,
+                max_file_size: 16 * 1024 * 1024,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )?;
+        coord.set_worker_local_execution_mode()?;
+        let mut queue = WalV8DeferredPlacementQueue::new(start_ticket, capacity);
+
+        let make_compact =
+            |ticket: u64, payload_len: usize| -> Result<DeferredDataTicket<Vec<u8>>> {
+                let mut logical_record = vec![0_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + payload_len];
+                logical_record[0..8].copy_from_slice(&ticket.to_le_bytes());
+                Ok(DeferredDataTicket {
+                    ticket,
+                    payload: DeferredTicketPayload::CompactPackable {
+                        logical_record,
+                        write_class: WalV8WriteClass::Point,
+                        frame_ready_at: None,
+                    },
+                })
+            };
+
+        let mut guards = Vec::new();
+        // 14 contiguous 256 B records (payload 208 B + 48 B header = 256 B each) span wrap-around.
+        for i in 0..14_u64 {
+            let ticket = start_ticket + i;
+            let (_, guard) = coord.admit_deferred_with_credit(deferred_plan(100 + i, 1), None)?;
+            guards.push(guard);
+            queue.enqueue(make_compact(ticket, 208)?)?;
+        }
+        let mut placed = Vec::new();
+        let out = queue.drain_contiguous_packed_nonblocking(
+            &coord,
+            phys,
+            &p0,
+            capacity,
+            false,
+            |_| true,
+            |_, _, _| Ok(true),
+            |_, _| vec![0_u8; WAL_V8_FRAME_LEN],
+            |item| {
+                placed.push(item);
+                Ok(())
+            },
+        )?;
+        assert_eq!(out.placed_count, 14);
+        assert!(queue.is_empty());
+        assert!(queue.planned_units.is_empty());
+        assert!(queue.placement_units.is_empty());
+        assert!(queue.planned_units.capacity() >= 1);
+        assert!(queue.placement_units.capacity() >= 1);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(
+            (placed[0].ticket_start, placed[0].ticket_end),
+            (start_ticket, start_ticket + 14)
+        );
+        let decoded =
+            decode_frame_structural(&placed[0].frames, placed[0].first_data_offset, &phys, &p0)?;
+        assert_eq!(decoded.kind, WalV8FrameKind::PackedData);
+        let cap_planned = queue.planned_units.capacity();
+        let cap_placement = queue.placement_units.capacity();
+
+        // Post-commit error in `on_placed` clears scratch buffers, retains capacity, and poisons.
+        for i in 0..2_u64 {
+            let ticket = start_ticket + 14 + i;
+            let (_, guard) = coord.admit_deferred_with_credit(deferred_plan(200 + i, 1), None)?;
+            guards.push(guard);
+            queue.enqueue(make_compact(ticket, 208)?)?;
+        }
+        let err = queue.drain_contiguous_packed_nonblocking(
+            &coord,
+            phys,
+            &p0,
+            capacity,
+            false,
+            |_| true,
+            |_, _, _| Ok(true),
+            |_, _| vec![0_u8; WAL_V8_FRAME_LEN],
+            |_| anyhow::bail!("injected on_placed failure"),
+        );
+        assert!(err.is_err());
+        assert!(coord.is_poisoned());
+        assert!(queue.is_empty());
+        assert!(queue.planned_units.is_empty());
+        assert!(queue.placement_units.is_empty());
+        assert_eq!(queue.planned_units.capacity(), cap_planned);
+        assert_eq!(queue.placement_units.capacity(), cap_placement);
+        drop(guards);
         Ok(())
     }
 }
