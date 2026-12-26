@@ -2116,6 +2116,7 @@ mod tests {
             |ticket: u64, payload_len: usize| -> Result<DeferredDataTicket<Vec<u8>>> {
                 let mut logical_record = vec![0_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + payload_len];
                 logical_record[0..8].copy_from_slice(&ticket.to_le_bytes());
+                logical_record[8..].fill((ticket & 0xff) as u8);
                 Ok(DeferredDataTicket {
                     ticket,
                     payload: DeferredTicketPayload::CompactPackable {
@@ -2163,6 +2164,20 @@ mod tests {
         let decoded =
             decode_frame_structural(&placed[0].frames, placed[0].first_data_offset, &phys, &p0)?;
         assert_eq!(decoded.kind, WalV8FrameKind::PackedData);
+        let view = codec::WalV8PackedDataHeader::decode_body(&decoded.body)?;
+        assert_eq!(view.header().first_segment_ticket, start_ticket);
+        assert_eq!(view.record_count(), 14);
+        for i in 0..14_usize {
+            let expected_ticket = start_ticket + i as u64;
+            let rec = view.record(i)?;
+            assert_eq!(rec.len(), WAL_V8_LOGICAL_BATCH_HEADER_LEN + 208);
+            assert_eq!(&rec[0..8], &expected_ticket.to_le_bytes());
+            let fill = (expected_ticket & 0xff) as u8;
+            assert!(
+                rec[8..].iter().all(|&b| b == fill),
+                "record {i} payload mismatch for ticket {expected_ticket}"
+            );
+        }
         let cap_planned = queue.planned_units.capacity();
         let cap_placement = queue.placement_units.capacity();
 
