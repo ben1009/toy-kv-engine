@@ -10,7 +10,7 @@ Every run reports `v8_header_flags = 1` and `v8_native_prep_permits = 4` in `run
 
 ## Executive Summary & Target Scorecard
 
-PR #874 eliminated **both** targeted pathologies (`Solo %` and `PointOnlyLookahead` extent stalls) and lifted V8 PITR `10s` formal throughput to **`227,208 TPS` (`T8`) / `229,425 TPS` (`T10`)** with zero `Batch64` regression. At the same time, `Frames/SQE` and `Tickets/group` remain below `6` and `50`, isolating **Layer 2 (Worker `writev` submission pacing / coalescing window)** as the remaining bottleneck.
+PR #874 eliminated **both** targeted pathologies (`Solo %` and `PointOnlyLookahead` extent stalls) and lifted V8 PITR `10s` formal throughput to **`227,208 TPS` (`T8`) / `229,425 TPS` (`T10`)** with zero `Batch64` regression. At the same time, `Frames/SQE` (`3.17–3.72` vs configured `16`) and `Tickets/group` (`35.80–43.70`) remain below `6` and `50` — confirming low `writev` coalescing efficiency, while distinguishing the underlying cause (Case A: ready frames split by grouping/contiguity/boundaries vs Case B: few ready frames while admitted tickets are still preparing) requires dedicated submission-time diagnostics.
 
 ### Target Scorecard (`--features bench` diagnostic runs, `C512 / 1 KiB / 2s`, `n = 1`)
 
@@ -23,8 +23,8 @@ PR #874 eliminated **both** targeted pathologies (`Solo %` and `PointOnlyLookahe
 | **Extent Stalls** | drop | 9,043 | **206** (−97.7%) | 9,918 | **232** (−97.7%) | **Met** |
 | **Extent Wait** | baseline | — | **4.65 ms (0.23% of 2s)** | — | **5.70 ms (0.28% of 2s)** | **Baseline set** |
 | **Extent Fast Skips** | baseline | — | **0** | — | **0** | **0 redundant polls** |
-| **Frames / SQE** | ≥6 | 3.55 (48,147 SQEs) | **3.17 (51,351 SQEs, +6.7%)** | 4.52 (39,090 SQEs) | **3.72 (45,034 SQEs, +15.2%)** | **Not met → Layer 2** |
-| **Tickets / group** | ≥50 | 36.47 (12,630 grps) | **35.80 (12,864 grps)** | 45.29 (10,849 grps) | **43.70 (11,078 grps)** | **Not met → Layer 2** |
+| **Frames / SQE** | ≥6 | 3.55 (48,147 SQEs) | **3.17 (51,351 SQEs, +6.7%)** | 4.52 (39,090 SQEs) | **3.72 (45,034 SQEs, +15.2%)** | **Not met → diagnose `writev`** |
+| **Tickets / group** | ≥50 | 36.47 (12,630 grps) | **35.80 (12,864 grps)** | 45.29 (10,849 grps) | **43.70 (11,078 grps)** | **Not met → diagnose `writev`** |
 | **Avg inflight tickets** | — | 99.94 | 94.76 | 113.74 | 106.24 | Slight dip |
 | **`wal-io-worker` CPU** | drop | 92.24% | 92.82% | 94.07% | 94.06% | Still CPU-bound |
 
@@ -120,6 +120,9 @@ PR #874 eliminated **both** targeted pathologies (`Solo %` and `PointOnlyLookahe
 
 ## Recommended Next Step
 
-PR #874 finished its job cleanly: `Solo` is down to `0.23%–0.90%` and `extent_wait` is only `4.65–5.70 ms` over 2s (`0.23%–0.28%` of wall time). However, `IoWorker` still emits small `writev` waves immediately (`3.17–3.72` frames/SQE, `35.80–43.70` tickets/group, `51,351 / 45,034` SQEs, `67k–77k` CQEs, and `wal-io-worker` pinned at `92.8%–94.1%`).
+PR #874 finished its job cleanly: `Solo` is down to `0.23%–0.90%` and `extent_wait` is only `4.65–5.70 ms` over 2s (`0.23%–0.28%` of wall time). However, `Frames/SQE` dropped to `3.17–3.72` (about 20% of the configured `writev` cap of `16`), `Tickets/group` stayed at `35.80–43.70`, and `wal-io-worker` remained at `92.8%–94.1%`.
 
-The next PR should target **Layer 2 (Worker `writev` submission pacing / coalescing window)** to raise `Frames/SQE` toward `≥6` and `Tickets/group` toward `≥50`, directly cutting SQE/CQE and `fdatasync` overhead per ticket while keeping `C = 1` latency unaffected.
+Existing counters confirm low `writev` coalescing efficiency but do not yet establish why each SQE carries only ~3 frames (e.g., whether tail hold shrinks batch tails, ready frames are split by grouping/contiguity/boundaries, or too few frames are ready at submit time while admitted tickets are still in flight).
+
+1. **Add `#[cfg(feature = "bench")]` `writev` coalescing diagnostics first** (`writev_len_hist`, `ready_frames_at_submit`, `contiguous_ready_frames`, `admitted_not_ready_tickets`, `submit_reason`, `data_sqe_inflight`) before changing scheduling or coalescing heuristics.
+2. **Include Mixed (`Point` + `Batch`) workloads and `bytes/op`** in the next Z3 verification matrix to evaluate how `Point`-only proactive lookahead interacts with mixed traffic.
