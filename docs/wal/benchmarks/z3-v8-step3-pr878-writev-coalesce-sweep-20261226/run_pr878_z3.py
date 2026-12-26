@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import time
@@ -132,12 +133,11 @@ def detect_single_nvme() -> tuple[str, str]:
     mount_src = cp.stdout.strip()
     if not mount_src.startswith("/dev/"):
         raise RuntimeError(f"Unexpected mount source for {MOUNT_POINT}: {mount_src!r}")
-    dev = Path(mount_src).name
-    if "p" in dev and dev.startswith("nvme"):
-        base = dev.split("p", 1)[0]
-        if (Path("/sys/block") / base).exists():
-            dev = base
-    return mount_src, dev
+    dev = Path(mount_src).resolve(strict=True).name
+    match = re.fullmatch(r"(nvme[0-9]+n[0-9]+)(?:p[0-9]+)?", dev)
+    if not match or not (Path("/sys/block") / match[1]).is_dir():
+        raise RuntimeError(f"Expected a single NVMe namespace, found {dev!r}")
+    return mount_src, match[1]
 
 
 def read_diskstats(dev: str) -> dict[str, int]:

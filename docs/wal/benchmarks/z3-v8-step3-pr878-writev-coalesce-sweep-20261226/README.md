@@ -19,7 +19,7 @@ Every run reports `v8_header_flags = 1`, `v8_native_prep_permits = 4`, and verif
 - Direct joint-condition counters on Arm A fall cleanly inside the PR #877 Fréchet bounds:
   - `diag_c512_1k_t12_a`: `j4 = 53.9%` (Fréchet `34.4%–55.6%`), `j8 = 76.7%` (Fréchet `68.7%–79.4%`; `len < 8` sums `writev_len_1..=7`, excluding `writev_len_8 = 1,765`).
   - `diag_c512_256b_t12_a`: `j4 = 82.4%` (Fréchet `81.9%–83.3%`), `j8 = 82.4%` (Fréchet `82.4%–83.3%`).
-- `FlushOrStop` releases were **`0`** across all 10 diagnostic runs, confirming zero shutdown/flush stalls or lost-deadline artifacts.
+- `FlushOrStop` releases were **`0`** across all 10 diagnostic runs during the captured intervals. Capture ends before close and cannot establish shutdown latency or missed deadlines.
 
 ### 2. Why SQE/CQE halving barely moved Pure WAL throughput (`wal-io-worker` stays pinned at `90%–95%`)
 
@@ -27,7 +27,7 @@ Every run reports `v8_header_flags = 1`, `v8_native_prep_permits = 4`, and verif
 - **DATA coalescing did not improve Group Commit / Fsync batching**: Normalizing per 1,000 ops on diagnostic runs shows `writev` coalescing only reduced DATA submission counts, not durability syncs:
   - `1 KiB`: `DATA SQE / 1k ops` drops `91.1 → 55.8` (Arm A → Arm E), while `Fsync / 1k ops` stays `20.72–22.51` (`Arm A: 22.51`, `Arm B: 20.72`, `Arm E: 22.36`) and `Tickets / group` stays `44.51–48.37`.
   - `256 B`: `DATA SQE / 1k ops` drops `122.7 → 65.8` (`−46.4%`, Arm A → Arm E), while `Fsync / 1k ops` rises `25.01 → 26.50` (`+6.0%`, peaking at `27.29` in Arm C) and `Tickets / group` falls `40.06 → 37.80` (`36.71` in Arm C).
-- **Configured microsecond caps overshoot due to wakeup floor and worker-loop latency**: Mean elapsed defer duration (`worker_writev_coalesce_wait_ns / defer_starts`) runs **`21.29–37.36 µs`** on `1 KiB` and **`17.86–33.06 µs`** on `256 B` against configured `max_wait_us` caps of `5–20 µs` (`+12.9–20.7 µs` overshoot; highest on `diag_c512_1k_t12_d` at `30.67 − 10 = +20.67 µs`). Note that `worker_writev_coalesce_wait_ns / defer_starts` averages elapsed defer duration across **all** release reasons (`TM`, `DE`, `IFZ`, `NA`), not `DeadlineExpired`-only wait duration. Total elapsed defer duration across the `2s` window reaches **`259.7–785.3 ms`** (`13.0%–39.3%`) on `1 KiB` and **`712.9–1,062.2 ms`** (`35.6%–53.1%`) on `256 B` (overlapping with in-flight I/O and ongoing placement/ticket ingestion, not pure idle sleep).
+- **Mean elapsed defer duration across all release reasons** (`worker_writev_coalesce_wait_ns / defer_starts`) was **21.29–37.36 µs** for 1 KiB and **17.86–33.06 µs** for 256 B. These means cannot isolate deadline overshoot or its cause. Total elapsed defer duration across the `2s` window reaches **`259.7–785.3 ms`** (`13.0%–39.3%`) on `1 KiB` and **`712.9–1,062.2 ms`** (`35.6%–53.1%`) on `256 B` (overlapping with in-flight I/O and ongoing placement/ticket ingestion, not pure idle sleep).
 - **Release `deadline_expired` vs `target_met`**: On `256 B`, **`60.0%–86.5%`** of defers end in `deadline_expired` and **`0.0%–7.7%`** in `target_met`; on `1 KiB`, `target_met` reaches **`45.5%`** (`Arm C`, `4/10 µs`) and falls to **`9.3%–12.8%`** when `target = 8` (`Arms D/E`), while `inflight_zero` climbs to **`30.7%–43.0%`** (device drains faster than 8 frames assemble).
 - **Pure WAL release (`n = 1`) is mixed/neutral**:
   - `c512_1k_t12`: Arm B (`4/5 µs`) peaks at **`277,056.6 TPS` (`+1.9%`)**; Arms C/D/E trail Arm A (`−0.9%` to `−4.2%`).
