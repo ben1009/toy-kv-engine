@@ -331,20 +331,49 @@ def summarize_run(entry, raw, disk_delta, peak_rss_kib, wall_s, t_stats):
         "native_preparation_wait_ns": wal.get("native_preparation_wait_ns"),
         "avg_inflight_tickets": round(occ_sum / occ_n, 2) if occ_n else None,
     }
-    for k in WAL_IO_DELTA_KEYS:
-        d = counter_delta(io_start, io_end, k)
-        row[k] = d if (d is not None and d >= 0) else None
-    for k in WAL_IO_MAX_KEYS:
-        v = io_end.get(k) if isinstance(io_end, dict) else None
-        row[k] = int(v) if isinstance(v, (int, float)) else None
-    h_start = io_start.get("worker_writev_len_hist") if isinstance(io_start, dict) else None
-    h_end = io_end.get("worker_writev_len_hist") if isinstance(io_end, dict) else None
-    for b in range(1, 17):
-        if isinstance(h_start, list) and isinstance(h_end, list) and len(h_start) > b and len(h_end) > b:
-            d = int(h_end[b] - h_start[b])
-            row[f"writev_len_{b}"] = d if d >= 0 else None
-        else:
+    has_wal_io = isinstance(io_end, dict) and "worker_data_sqes_submitted" in io_end
+    wal_io_stable = wal.get("wal_io_stable")
+    if not has_wal_io:
+        row["wal_io_counter_scope"] = "not_captured"
+        for k in WAL_IO_DELTA_KEYS:
+            row[k] = None
+        for k in WAL_IO_MAX_KEYS:
+            row[k] = None
+        for b in range(1, 17):
             row[f"writev_len_{b}"] = None
+        return row
+
+    if wal_io_stable is True:
+        row["wal_io_counter_scope"] = "window_delta"
+        for k in WAL_IO_DELTA_KEYS:
+            d = counter_delta(io_start, io_end, k)
+            row[k] = d if (d is not None and d >= 0) else None
+        h_start = io_start.get("worker_writev_len_hist") if isinstance(io_start, dict) else None
+        h_end = io_end.get("worker_writev_len_hist")
+        for b in range(1, 17):
+            if isinstance(h_start, list) and isinstance(h_end, list) and len(h_start) > b and len(h_end) > b:
+                d = int(h_end[b] - h_start[b])
+                row[f"writev_len_{b}"] = d if d >= 0 else None
+            else:
+                row[f"writev_len_{b}"] = None
+    else:
+        # Segment rotated between wal_io_start and wal_io_end; cross-segment
+        # subtraction is invalid, so record the authoritative final-segment
+        # wal_io_end snapshot explicitly under wal_io_counter_scope.
+        row["wal_io_counter_scope"] = "final_segment_snapshot"
+        for k in WAL_IO_DELTA_KEYS:
+            v = io_end.get(k)
+            row[k] = int(v) if isinstance(v, (int, float)) else None
+        h_end = io_end.get("worker_writev_len_hist")
+        for b in range(1, 17):
+            if isinstance(h_end, list) and len(h_end) > b:
+                row[f"writev_len_{b}"] = int(h_end[b])
+            else:
+                row[f"writev_len_{b}"] = None
+
+    for k in WAL_IO_MAX_KEYS:
+        v = io_end.get(k)
+        row[k] = int(v) if isinstance(v, (int, float)) else None
     return row
 
 
