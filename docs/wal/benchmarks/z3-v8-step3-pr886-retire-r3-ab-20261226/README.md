@@ -12,12 +12,12 @@ See [PR #885](../z3-v8-step3-pr884-retire-r2-ab-20261226/README.md) for R2, [PR 
 1. **R3 eliminated per-batch retirement heap spills and delivered clean Release gains across nearly every cell**:
    - `extracted_spills` and `batch_ops_spills` dropped from **`9,204` (`1 KiB`) / `11,443` (`256 B`)** to **`0` / `0`**, with only **`3` total heap capacity growths** per buffer (`99.97%–99.98%` zero-alloc reuse across `10,680–13,524` owner batches per `2s`).
    - Release throughput (3 interleaved A/B pairs) improved on **`c512_1k_t12` (`+1.71%`, 2/3; P99 `−3.30%`, Max `−16.85%`)**, **`c512_256b_t12` (`+0.89%`, 3/3; peak `309,189.7` TPS, P99 `−2.24%`, Max `−11.49%`, `cpu/op −1.21%`)**, **`c16_1k` (`+0.81%`, 3/3; `cpu/op −1.32%`)**, and **`c512_1k_t8` (`+0.19%`, 2/3; Max `−11.06%`)**, with **`pitr_c512_1k_512m_t8`** flat (`−0.25%`, 1/3; P99 `−0.82%`, RSS `−20.1 MiB`).
-   - Both signals watched from PR #885 (`c16_1k` TPS/`cpu/op` and `c512_256b_t12` P99) recovered cleanly with 3/3 wins.
+   - Both signals watched from PR #885 improved: `c16_1k` won **3/3** on TPS (`+0.81%`) and `cpu/op` (`−1.32%`), while `c512_256b_t12` won **3/3** on TPS (`+0.89%`) and **2/3** on P99 (mean `−2.24%`: Rep 1 `3.624 → 3.665 ms`, Rep 2 `3.594 → 3.430 ms`, Rep 3 `3.585 → 3.466 ms`).
    - In Suite 3 Release `perf`, `SmallVec::truncate` disappeared completely on Arm B for both `1 KiB` (`0.05% → 0.00%`) and `256 B` (`0.02% → 0.00%`).
-2. **Saturation, backlog, and SSD headroom verdict (`C512 T12`)**:
-   - **`wal-io-worker` IS continuously saturated**: sampled `cpu_ns / wall_ns` is **`95.47%–96.00%`**, idle `(wall - cpu) / loop` is only **`1.5–2.1 µs`**, and `poll` is **`0.43%–0.64%`** (`0.29–0.33` empty CQ polls/loop).
-   - **Frontend continuously feeds a deep backlog**: `inflight_tickets` averages **`91–110`** (max **`415–512`**), with zero `worker_group_slot_waits`.
-   - **SSD is NOT saturated**: `dev_avg_qd` is **`0.95–1.00`** in diagnostics (`1.02–1.08` in Release pure WAL) at **`594–656 MiB/s`** (`1 KiB`) and **`313–358 MiB/s`** (`256 B`).
+2. **Saturation, in-flight load, and SSD headroom (`C512 T12`)**:
+   - **Worker CPU saturation**: `wal-io-worker` sampled `cpu_ns / wall_ns` is **`95.47%–96.00%`**, idle `(wall - cpu) / loop` is only **`1.5–2.1 µs`**, and `poll` is **`0.43%–0.64%`** (`0.29–0.33` empty CQ polls/loop), supporting near single-core CPU saturation.
+   - **In-flight load**: `inflight_tickets` averages **`91–110`** (max **`415–512`**, zero `worker_group_slot_waits`), showing substantial concurrent in-flight load; however, average inflight count alone does not prove the worker ready queue is continuously non-empty.
+   - **SSD headroom**: `dev_avg_qd` of **`0.95–1.00`** in diagnostics (`1.02–1.08` in Release pure WAL) at **`594–656 MiB/s`** (`1 KiB`) and **`313–358 MiB/s`** (`256 B`) cannot by itself prove SSD headroom under `fdatasync` latency constraints. Overall, current evidence favors a single-core Worker CPU bottleneck, while remaining SSD headroom still requires independent verification.
 3. **R3 cleanly closes the Retirement series**:
    - After eliminating the 3rd repack buffer (R1), redundant `HashMap` lookups (R2), and `extracted`/`batch_ops` heap spills (R3), remaining `retirement` CPU (`12.37%` / `12.18%`, `560.8` / `545.1 ns/ticket`) is dominated by mutex/hash-table/drop logic (`flush_durable_batch`, `RawTable::remove`, `drop_glue<WalV7Reservation>`).
    - The largest remaining single-core slices are **`placement` (`13.40%` / `11.96%`)**, **`other` (`11.32%` / `14.85%`)**, **`ring_submit` (`9.44%` / `10.03%`)**, **`durability` (`8.61%` / `10.32%`)**, **`completion` (`8.23%` / `8.04%`)**, **`encode` (`8.15%` / `3.55%`)**, and **`wakeup` (`6.57%` / `6.71%`)**.
@@ -155,7 +155,8 @@ Remaining Arm B retirement self weight consists of `flush_durable_batch` (`0.61%
 ## Next Steps
 
 1. **Close the Retirement series** (`R1` → `R2` → `R3` eliminated the 3rd repack buffer, redundant `HashMap` lookups, and `extracted`/`batch_ops` heap spills).
-2. **Pivot to the largest remaining single-core slices** on the saturated `wal-io-worker`:
-   - **`placement`** (`13.40%` / `11.96%`, `802.2` / `690.5 ns/ticket`),
-   - **`other`** (`11.32%` / `14.85%` — unattributed loop overhead; worth splitting before optimizing),
-   - **`ring_submit`** (`9.44%` / `10.03%`), **`durability`** (`8.61%` / `10.32%`), **`completion`** (`8.23%` / `8.04%`), and **`wakeup`** (`6.57%` / `6.71%`).
+2. **Continue single-worker optimization** (`1 KiB` Release worker cost is **`3,379 ns/op`**; reaching 350k TPS on one core requires **`≤ 2,857 ns/op`**, a further **`−15.4%`** reduction):
+   - **R4 — `placement`** (`13.40%` / `11.96%`, `802.2` / `690.5 ns/ticket`): check per-ticket locking, repeated ring accesses, and batched state updates.
+   - **R5 — decompose `other`** (`11.32%` / `14.85%`): attribute remaining loop overhead before optimizing.
+   - **R6 — `io_uring` submit/durability/completion** (`~26%–28%` combined: `ring_submit` `9.44%` / `10.03%`, `durability` `8.61%` / `10.32%`, `completion` `8.23%` / `8.04%`): analyze fixed per-submit/per-reap costs.
+   - **R7 — `wakeup`** (`6.57%` / `6.71%`, `297.9` / `300.2 ns/ticket`): reduce per-ticket wakeup overhead.
