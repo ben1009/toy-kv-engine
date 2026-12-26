@@ -1,0 +1,356 @@
+//! Exclusive thread CPU samples over whole worker iterations.
+use super::v8::digest::thread_cpu_time_ns;
+use parking_lot::Mutex;
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Work {
+    pub sampled_loops: u64,
+    pub incoming_tickets: u64,
+    pub placed_tickets: u64,
+    pub placed_frames: u64,
+    pub groups_built: u64,
+    pub groups_enqueued: u64,
+    pub data_sqes: u64,
+    pub cqes: u64,
+    pub durability_groups: u64,
+    pub retired_tickets: u64,
+    pub buffer_recycles: u64,
+    pub wakeups: u64,
+    pub empty_cq_polls: u64,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Stage {
+    pub cpu_ns: u64,
+    pub calls: u64,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Stages {
+    pub command_drain: Stage,
+    pub incoming_reorder: Stage,
+    pub placement: Stage,
+    pub encode: Stage,
+    pub stamp: Stage,
+    pub extent: Stage,
+    pub group_build: Stage,
+    pub group_enqueue: Stage,
+    pub sqe_stage: Stage,
+    pub ring_submit: Stage,
+    pub cq_reap: Stage,
+    pub completion: Stage,
+    pub digest: Stage,
+    pub durability: Stage,
+    pub retirement: Stage,
+    pub buffer_recycle: Stage,
+    pub wakeup: Stage,
+    pub poll: Stage,
+    pub other: Stage,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Snapshot {
+    pub worker_id: u64,
+    pub sample_every: u64,
+    pub loop_iterations: u64,
+    pub clock_errors: u64,
+    pub cpu_ns: u64,
+    pub wall_ns: u64,
+    pub work: Work,
+    pub stages: Stages,
+}
+
+/// Total sampled worker CPU divided by each matching sampled work count.
+/// These ratios are alternative denominators, not additive costs.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct CpuPerUnit {
+    pub ticket: Option<f64>,
+    pub frame: Option<f64>,
+    pub write_group: Option<f64>,
+    pub data_sqe: Option<f64>,
+    pub cqe: Option<f64>,
+    pub durability_group: Option<f64>,
+    pub worker_loop: Option<f64>,
+}
+
+impl Snapshot {
+    pub fn cpu_ns_per(&self, start: &Self) -> Option<CpuPerUnit> {
+        if self.worker_id != start.worker_id
+            || self.sample_every != start.sample_every
+            || self.clock_errors != start.clock_errors
+            || self.work.sampled_loops <= start.work.sampled_loops
+        {
+            return None;
+        }
+        let cpu = self.cpu_ns.checked_sub(start.cpu_ns)?;
+        let ratio = |end: u64, base: u64| (end > base).then(|| cpu as f64 / (end - base) as f64);
+        let (e, b) = (&self.work, &start.work);
+        Some(CpuPerUnit {
+            ticket: ratio(e.retired_tickets, b.retired_tickets),
+            frame: ratio(e.placed_frames, b.placed_frames),
+            write_group: ratio(e.groups_built, b.groups_built),
+            data_sqe: ratio(e.data_sqes, b.data_sqes),
+            cqe: ratio(e.cqes, b.cqes),
+            durability_group: ratio(e.durability_groups, b.durability_groups),
+            worker_loop: ratio(e.sampled_loops, b.sampled_loops),
+        })
+    }
+}
+
+pub(crate) type Sink = Arc<Mutex<Option<Snapshot>>>;
+type Select = fn(&mut Stages) -> &mut Stage;
+
+struct Sample {
+    start: u64,
+    last: u64,
+    stage: Select,
+    total: Snapshot,
+    valid: bool,
+}
+
+impl Sample {
+    fn switch(&mut self, next: Select, now: u64) -> Select {
+        self.valid &= now >= self.last && now != 0;
+        if self.valid {
+            (self.stage)(&mut self.total.stages).cpu_ns += now - self.last;
+        }
+        self.last = now;
+        std::mem::replace(&mut self.stage, next)
+    }
+
+    fn finish(mut self, now: u64) -> Option<Snapshot> {
+        self.switch(|s| &mut s.other, now);
+        if !self.valid {
+            return None;
+        }
+        self.total.cpu_ns += now - self.start;
+        self.total.work.sampled_loops += 1;
+        Some(self.total)
+    }
+}
+thread_local! {static ACTIVE:RefCell<Option<Sample>>=const {RefCell::new(None)};}
+
+// A nested scope pauses its parent until drop, including early returns.
+pub(crate) struct Scope(Option<Select>);
+pub(crate) fn enter(stage: Select) -> Scope {
+    Scope(ACTIVE.with_borrow_mut(|slot| {
+        slot.as_mut().map(|s| {
+            stage(&mut s.total.stages).calls += 1;
+            s.switch(stage, thread_cpu_time_ns())
+        })
+    }))
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        if let Some(stage) = self.0 {
+            ACTIVE.with_borrow_mut(|slot| {
+                if let Some(s) = slot {
+                    s.switch(stage, thread_cpu_time_ns());
+                }
+            });
+        }
+    }
+}
+
+// Reuse the two existing codec clock reads. Split the enclosing placement
+// interval at those timestamps so codec time never appears in both stages.
+pub(crate) fn codec_elapsed(stage: Select, start: u64) -> u64 {
+    codec_interval(stage, start, thread_cpu_time_ns())
+}
+fn codec_interval(stage: Select, start: u64, end: u64) -> u64 {
+    ACTIVE.with_borrow_mut(|slot| {
+        if let Some(s) = slot {
+            stage(&mut s.total.stages).calls += 1;
+            let parent = s.switch(stage, start);
+            s.switch(parent, end);
+        }
+    });
+    end.saturating_sub(start)
+}
+
+pub(crate) fn count(f: impl FnOnce(&mut Work)) {
+    ACTIVE.with_borrow_mut(|slot| {
+        if let Some(s) = slot {
+            f(&mut s.total.work)
+        }
+    });
+}
+
+pub(crate) struct Sampler {
+    sink: Sink,
+    total: Snapshot,
+    random: u64,
+}
+
+impl Sampler {
+    pub(crate) fn new(sink: Sink) -> Option<Self> {
+        let sample_every = std::env::var("TOYKV_WAL_V8_WORKER_CPU_SAMPLE_EVERY")
+            .ok()?
+            .parse::<u64>()
+            .ok()?;
+        if sample_every == 0 {
+            return None;
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let total = Snapshot {
+            worker_id: NEXT.fetch_add(1, Ordering::Relaxed),
+            sample_every,
+            ..Snapshot::default()
+        };
+        *sink.lock() = Some(total);
+        Some(Self {
+            sink,
+            total,
+            random: 0x91ab_41d7_34ac_fedf,
+        })
+    }
+
+    fn select_loop(&mut self) -> bool {
+        self.total.loop_iterations += 1;
+        // Avoid locking the sampling period to a durability cycle.
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        self.random.is_multiple_of(self.total.sample_every)
+    }
+
+    pub(crate) fn begin(&mut self) -> Option<Iteration<'_>> {
+        if !self.select_loop() {
+            return None;
+        }
+        let wall = Instant::now();
+        let start = thread_cpu_time_ns();
+        ACTIVE.set(Some(Sample {
+            start,
+            last: start,
+            stage: |s| &mut s.other,
+            total: self.total,
+            valid: start != 0,
+        }));
+        Some(Iteration { owner: self, wall })
+    }
+}
+
+pub(crate) struct Iteration<'a> {
+    owner: &'a mut Sampler,
+    wall: Instant,
+}
+
+impl Drop for Iteration<'_> {
+    fn drop(&mut self) {
+        let end = thread_cpu_time_ns();
+        if let Some(mut total) = ACTIVE.take().and_then(|s| s.finish(end)) {
+            total.wall_ns += self.wall.elapsed().as_nanos() as u64;
+            self.owner.total = total;
+        } else {
+            self.owner.total.clock_errors += 1;
+        }
+        *self.owner.sink.lock() = Some(self.owner.total);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample() -> Sample {
+        Sample {
+            start: 10,
+            last: 10,
+            stage: |s| &mut s.other,
+            total: Snapshot::default(),
+            valid: true,
+        }
+    }
+    #[test]
+    fn exclusive_nested_intervals() {
+        let mut s = sample();
+        s.switch(|s| &mut s.placement, 12);
+        let parent = s.switch(|s| &mut s.encode, 15);
+        s.switch(parent, 22);
+        let t = s.finish(26).unwrap();
+        assert_eq!(
+            (
+                t.cpu_ns,
+                t.stages.other.cpu_ns,
+                t.stages.placement.cpu_ns,
+                t.stages.encode.cpu_ns
+            ),
+            (16, 2, 7, 7)
+        );
+    }
+    #[test]
+    fn clock_failure_discards_whole_sample() {
+        let mut s = sample();
+        s.switch(|s| &mut s.poll, 0);
+        assert!(s.finish(32).is_none());
+    }
+
+    #[test]
+    fn ratios_require_same_worker_and_matching_work() {
+        let mut start = Snapshot {
+            worker_id: 1,
+            sample_every: 16,
+            cpu_ns: 30,
+            ..Snapshot::default()
+        };
+        start.work.retired_tickets = 5;
+        let mut end = start;
+        assert!(end.cpu_ns_per(&start).is_none());
+        end.work.sampled_loops = 2;
+        end.work.retired_tickets += 4;
+        end.cpu_ns += 100;
+        let ratios = end.cpu_ns_per(&start).unwrap();
+        assert_eq!(ratios.ticket, Some(25.0));
+        assert_eq!(ratios.worker_loop, Some(50.0));
+        assert_eq!(ratios.frame, None);
+        end.worker_id += 1;
+        assert!(end.cpu_ns_per(&start).is_none());
+        end.worker_id = start.worker_id;
+        end.clock_errors += 1;
+        assert!(end.cpu_ns_per(&start).is_none());
+    }
+
+    #[test]
+    fn codec_reuses_parent_and_counts_only_sampled_work() {
+        count(|_| panic!("inactive counter"));
+        ACTIVE.set(Some(sample()));
+        ACTIVE.with_borrow_mut(|slot| {
+            let s = slot.as_mut().unwrap();
+            s.switch(|s| &mut s.placement, 12);
+        });
+        count(|w| w.placed_frames += 2);
+        let elapsed = codec_interval(|s| &mut s.encode, 15, 20);
+        let total = ACTIVE.take().unwrap().finish(22).unwrap();
+        assert_eq!(elapsed, 5);
+        assert_eq!(total.stages.encode.calls, 1);
+        assert_eq!(total.stages.placement.cpu_ns, 5);
+        assert_eq!(total.work.placed_frames, 2);
+    }
+
+    #[test]
+    fn selection_tracks_unsampled_loops() {
+        let mut sampler = Sampler {
+            sink: Sink::default(),
+            total: Snapshot {
+                sample_every: 1,
+                ..Snapshot::default()
+            },
+            random: 1,
+        };
+        assert!(sampler.select_loop());
+        sampler.total.sample_every = 2;
+        let picked = (0..64).filter(|_| sampler.select_loop()).count();
+        assert!((1..64).contains(&picked));
+        assert_eq!(sampler.total.loop_iterations, 65);
+        assert!(sampler.sink.lock().is_none());
+    }
+}

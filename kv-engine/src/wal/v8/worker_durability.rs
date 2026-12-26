@@ -1,5 +1,7 @@
 //! Worker-owned V8 durability state and shadow validation (RFC 034 U4.1a).
 
+#[cfg(feature = "bench")]
+use crate::wal::worker_cpu as cpu;
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -360,6 +362,8 @@ impl WorkerLocalDurabilityState {
         }
         let mut steps_used = 0usize;
 
+        #[cfg(feature = "bench")]
+        let _cpu_digest = cpu::enter(|s| &mut s.digest);
         // 1. Fold contiguous producer digests in strict ticket order.
         loop {
             let ticket = self.folded_ticket_end;
@@ -403,6 +407,8 @@ impl WorkerLocalDurabilityState {
             outcome.folded_tickets += 1;
         }
 
+        #[cfg(feature = "bench")]
+        drop(_cpu_digest);
         // 2. Advance `ready_ticket_end` across tickets that are folded, `frames_ready`, and
         //    `DATA`-complete.
         #[cfg(feature = "bench")]
