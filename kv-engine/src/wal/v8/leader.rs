@@ -14074,6 +14074,23 @@ struct WorkerDurabilityCounters {
     durability_completion_count: AtomicU64,
     data_writev_sqe_count: AtomicU64,
     data_writev_buffers_coalesced: AtomicU64,
+    writev_len_hist: [AtomicU64; 17],
+    ready_frames_at_submit_sum: AtomicU64,
+    ready_frames_at_submit_max: AtomicU64,
+    contiguous_ready_frames_sum: AtomicU64,
+    contiguous_ready_frames_max: AtomicU64,
+    admitted_not_ready_tickets_sum: AtomicU64,
+    admitted_not_ready_tickets_max: AtomicU64,
+    admitted_not_ready_nonzero_submits: AtomicU64,
+    submit_reason_max_iovecs: AtomicU64,
+    submit_reason_queue_empty: AtomicU64,
+    submit_reason_offset_gap: AtomicU64,
+    submit_reason_max_bytes: AtomicU64,
+    submit_reason_poisoned: AtomicU64,
+    submit_reason_writev_disabled: AtomicU64,
+    data_sqe_inflight_at_submit_sum: AtomicU64,
+    data_sqe_inflight_at_submit_max: AtomicU64,
+    data_sqe_inflight_zero_submits: AtomicU64,
     durability_ready_drain_cap_hits: AtomicU64,
     durability_ready_data_groups_drained: AtomicU64,
     durability_ready_data_groups_deferred: AtomicU64,
@@ -15252,6 +15269,70 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             self.durability_counters
                 .data_writev_buffers_coalesced
                 .fetch_add(buffers as u64, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_data_sqe_staged(&mut self, diag: crate::wal::parallel_worker::DataSqeStageDiagnostics) {
+        use crate::wal::parallel_worker::DataSqeStopReason;
+        let counters = &self.durability_counters;
+        let bucket = diag.frames_in_sqe.clamp(1, 16);
+        counters.writev_len_hist[bucket].fetch_add(1, Ordering::Relaxed);
+
+        let ready = diag.ready_frames_before as u64;
+        counters
+            .ready_frames_at_submit_sum
+            .fetch_add(ready, Ordering::Relaxed);
+        counters
+            .ready_frames_at_submit_max
+            .fetch_max(ready, Ordering::Relaxed);
+
+        let contig = diag.contiguous_ready_frames as u64;
+        counters
+            .contiguous_ready_frames_sum
+            .fetch_add(contig, Ordering::Relaxed);
+        counters
+            .contiguous_ready_frames_max
+            .fetch_max(contig, Ordering::Relaxed);
+
+        let admitted_not_ready = self
+            .state_machine
+            .coordinator
+            .admitted_ticket_end()
+            .saturating_sub(self.state_machine.coordinator.placed_ticket_end());
+        counters
+            .admitted_not_ready_tickets_sum
+            .fetch_add(admitted_not_ready, Ordering::Relaxed);
+        counters
+            .admitted_not_ready_tickets_max
+            .fetch_max(admitted_not_ready, Ordering::Relaxed);
+        if admitted_not_ready > 0 {
+            counters
+                .admitted_not_ready_nonzero_submits
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        let reason_counter = match diag.stop_reason {
+            DataSqeStopReason::MaxIovecs => &counters.submit_reason_max_iovecs,
+            DataSqeStopReason::QueueEmpty => &counters.submit_reason_queue_empty,
+            DataSqeStopReason::OffsetGap => &counters.submit_reason_offset_gap,
+            DataSqeStopReason::MaxBytes => &counters.submit_reason_max_bytes,
+            DataSqeStopReason::Poisoned => &counters.submit_reason_poisoned,
+            DataSqeStopReason::WritevDisabled => &counters.submit_reason_writev_disabled,
+        };
+        reason_counter.fetch_add(1, Ordering::Relaxed);
+
+        let inflight = diag.data_sqe_inflight as u64;
+        counters
+            .data_sqe_inflight_at_submit_sum
+            .fetch_add(inflight, Ordering::Relaxed);
+        counters
+            .data_sqe_inflight_at_submit_max
+            .fetch_max(inflight, Ordering::Relaxed);
+        if inflight == 0 {
+            counters
+                .data_sqe_inflight_zero_submits
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -17160,6 +17241,23 @@ impl WalV8LeaderWriter {
             worker_data_writev_max_iovecs: 1,
             worker_data_writev_sqe_count: 0,
             worker_data_writev_buffers_coalesced: 0,
+            worker_writev_len_hist: [0; 17],
+            worker_ready_frames_at_submit_sum: 0,
+            worker_ready_frames_at_submit_max: 0,
+            worker_contiguous_ready_frames_sum: 0,
+            worker_contiguous_ready_frames_max: 0,
+            worker_admitted_not_ready_tickets_sum: 0,
+            worker_admitted_not_ready_tickets_max: 0,
+            worker_admitted_not_ready_nonzero_submits: 0,
+            worker_submit_reason_max_iovecs: 0,
+            worker_submit_reason_queue_empty: 0,
+            worker_submit_reason_offset_gap: 0,
+            worker_submit_reason_max_bytes: 0,
+            worker_submit_reason_poisoned: 0,
+            worker_submit_reason_writev_disabled: 0,
+            worker_data_sqe_inflight_at_submit_sum: 0,
+            worker_data_sqe_inflight_at_submit_max: 0,
+            worker_data_sqe_inflight_zero_submits: 0,
             worker_durability_ready_drain_cap_hits: 0,
             worker_durability_ready_data_groups_drained: 0,
             worker_durability_ready_data_groups_deferred: 0,
@@ -18766,6 +18864,73 @@ impl WalV8ParallelWriter {
         diagnostics.worker_data_writev_buffers_coalesced = self
             .worker_durability_counters
             .data_writev_buffers_coalesced
+            .load(Ordering::Relaxed);
+        diagnostics.worker_writev_len_hist = std::array::from_fn(|i| {
+            self.worker_durability_counters.writev_len_hist[i].load(Ordering::Relaxed)
+        });
+        diagnostics.worker_ready_frames_at_submit_sum = self
+            .worker_durability_counters
+            .ready_frames_at_submit_sum
+            .load(Ordering::Relaxed);
+        diagnostics.worker_ready_frames_at_submit_max = self
+            .worker_durability_counters
+            .ready_frames_at_submit_max
+            .load(Ordering::Relaxed);
+        diagnostics.worker_contiguous_ready_frames_sum = self
+            .worker_durability_counters
+            .contiguous_ready_frames_sum
+            .load(Ordering::Relaxed);
+        diagnostics.worker_contiguous_ready_frames_max = self
+            .worker_durability_counters
+            .contiguous_ready_frames_max
+            .load(Ordering::Relaxed);
+        diagnostics.worker_admitted_not_ready_tickets_sum = self
+            .worker_durability_counters
+            .admitted_not_ready_tickets_sum
+            .load(Ordering::Relaxed);
+        diagnostics.worker_admitted_not_ready_tickets_max = self
+            .worker_durability_counters
+            .admitted_not_ready_tickets_max
+            .load(Ordering::Relaxed);
+        diagnostics.worker_admitted_not_ready_nonzero_submits = self
+            .worker_durability_counters
+            .admitted_not_ready_nonzero_submits
+            .load(Ordering::Relaxed);
+        diagnostics.worker_submit_reason_max_iovecs = self
+            .worker_durability_counters
+            .submit_reason_max_iovecs
+            .load(Ordering::Relaxed);
+        diagnostics.worker_submit_reason_queue_empty = self
+            .worker_durability_counters
+            .submit_reason_queue_empty
+            .load(Ordering::Relaxed);
+        diagnostics.worker_submit_reason_offset_gap = self
+            .worker_durability_counters
+            .submit_reason_offset_gap
+            .load(Ordering::Relaxed);
+        diagnostics.worker_submit_reason_max_bytes = self
+            .worker_durability_counters
+            .submit_reason_max_bytes
+            .load(Ordering::Relaxed);
+        diagnostics.worker_submit_reason_poisoned = self
+            .worker_durability_counters
+            .submit_reason_poisoned
+            .load(Ordering::Relaxed);
+        diagnostics.worker_submit_reason_writev_disabled = self
+            .worker_durability_counters
+            .submit_reason_writev_disabled
+            .load(Ordering::Relaxed);
+        diagnostics.worker_data_sqe_inflight_at_submit_sum = self
+            .worker_durability_counters
+            .data_sqe_inflight_at_submit_sum
+            .load(Ordering::Relaxed);
+        diagnostics.worker_data_sqe_inflight_at_submit_max = self
+            .worker_durability_counters
+            .data_sqe_inflight_at_submit_max
+            .load(Ordering::Relaxed);
+        diagnostics.worker_data_sqe_inflight_zero_submits = self
+            .worker_durability_counters
+            .data_sqe_inflight_zero_submits
             .load(Ordering::Relaxed);
         diagnostics.worker_durability_ready_drain_cap_hits = self
             .worker_durability_counters
@@ -50725,6 +50890,126 @@ mod tests {
         assert_eq!(ready_groups.len(), 1);
         assert!(handler.deferred_tail_hold_deadline.is_none());
         assert_eq!(coordinator.placed_ticket_end(), 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn writev_stage_diagnostics_handler_records_histogram_reasons_and_admitted_not_ready()
+    -> Result<()> {
+        use crate::wal::parallel_worker::{DataSqeStageDiagnostics, DataSqeStopReason};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("writev-diag-handler.wal");
+        let installed = install_empty(&path, header())?;
+        let max_file_size = 16 * 1024 * 1024;
+        let coordinator = WalV8ParallelCoordinator::new(
+            header(),
+            WalV8ParallelConfig {
+                next_ticket: 0,
+                next_data_offset: installed.image_len,
+                last_commit_ts: 0,
+                last_recorded_at: None,
+                durable_prefix_digest: installed.frontier.prefix_digest,
+                max_inflight_tickets: 8,
+                max_inflight_bytes: max_file_size,
+                max_file_size,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )?;
+        coordinator.set_worker_local_execution_mode()?;
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: coordinator.clone(),
+            pending_frontier_offsets: Arc::new(crossbeam_queue::SegQueue::new()),
+            frames_ready: Arc::new(Condvar::new()),
+            extent_preallocator: None,
+            extent_preparation: None,
+            progress: Arc::new(crate::wal::parallel_worker::WalSyncProgress::default()),
+            ticket_resources: Arc::new(Mutex::new(BTreeMap::new())),
+            frontier: Arc::new(Mutex::new(WalV8ParallelFrontier {
+                frontier: installed.frontier,
+                offset: installed.frontier_offset,
+                digest: installed.frontier_digest,
+                last_sync_latency: None,
+            })),
+            has_reservation_owner: false,
+            physical_header_digest: installed.header_digest,
+            initial_prefix_digest: coordinator.initial_prefix_digest(),
+            max_file_size,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Short,
+            worker_coordinator_retry_us: 5,
+            worker_critical_path: None,
+            #[cfg(test)]
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        });
+
+        // Admit 2 tickets without placing them -> admitted_not_ready == 2.
+        let b0 = batch(10);
+        let p0 = PreparedWalV8Batch::preflight(&b0, LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let (_a0, _g0) = coordinator.admit_deferred_with_credit(
+            WalV8AdmissionPlan {
+                commit_ts: b0.commit_ts,
+                recorded_at: b0.recorded_at,
+                write_class: WalV8WriteClass::Point,
+                logical_batch_bytes: p0.logical_batch_bytes(),
+                operation_count: 1,
+                fragment_count: p0.fragment_count(),
+                frame_buffer_bytes: p0.frame_buffer_bytes(),
+                holds_preparation_bytes: false,
+            },
+            None,
+        )?;
+        let b1 = batch(20);
+        let p1 = PreparedWalV8Batch::preflight(&b1, LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+        let (_a1, _g1) = coordinator.admit_deferred_with_credit(
+            WalV8AdmissionPlan {
+                commit_ts: b1.commit_ts,
+                recorded_at: b1.recorded_at,
+                write_class: WalV8WriteClass::Point,
+                logical_batch_bytes: p1.logical_batch_bytes(),
+                operation_count: 1,
+                fragment_count: p1.fragment_count(),
+                frame_buffer_bytes: p1.frame_buffer_bytes(),
+                holds_preparation_bytes: false,
+            },
+            None,
+        )?;
+
+        handler.on_data_sqe_staged(DataSqeStageDiagnostics {
+            frames_in_sqe: 3,
+            ready_frames_before: 5,
+            contiguous_ready_frames: 3,
+            stop_reason: DataSqeStopReason::OffsetGap,
+            data_sqe_inflight: 0,
+        });
+        handler.on_data_sqe_staged(DataSqeStageDiagnostics {
+            frames_in_sqe: 16,
+            ready_frames_before: 20,
+            contiguous_ready_frames: 20,
+            stop_reason: DataSqeStopReason::MaxIovecs,
+            data_sqe_inflight: 2,
+        });
+
+        let c = &handler.durability_counters;
+        assert_eq!(c.writev_len_hist[3].load(Ordering::Relaxed), 1);
+        assert_eq!(c.writev_len_hist[16].load(Ordering::Relaxed), 1);
+        assert_eq!(c.ready_frames_at_submit_sum.load(Ordering::Relaxed), 25);
+        assert_eq!(c.ready_frames_at_submit_max.load(Ordering::Relaxed), 20);
+        assert_eq!(c.contiguous_ready_frames_sum.load(Ordering::Relaxed), 23);
+        assert_eq!(c.contiguous_ready_frames_max.load(Ordering::Relaxed), 20);
+        assert_eq!(c.admitted_not_ready_tickets_sum.load(Ordering::Relaxed), 4);
+        assert_eq!(c.admitted_not_ready_tickets_max.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            c.admitted_not_ready_nonzero_submits.load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(c.submit_reason_offset_gap.load(Ordering::Relaxed), 1);
+        assert_eq!(c.submit_reason_max_iovecs.load(Ordering::Relaxed), 1);
+        assert_eq!(c.data_sqe_inflight_at_submit_sum.load(Ordering::Relaxed), 2);
+        assert_eq!(c.data_sqe_inflight_at_submit_max.load(Ordering::Relaxed), 2);
+        assert_eq!(c.data_sqe_inflight_zero_submits.load(Ordering::Relaxed), 1);
         Ok(())
     }
 
