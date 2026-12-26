@@ -5117,6 +5117,8 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
     loop {
         #[cfg(feature = "bench")]
         let _iteration = sampler.as_mut().and_then(cpu::Sampler::begin);
+        #[cfg(feature = "bench")]
+        let _cpu_loop_glue = cpu::enter(|s| &mut s.loop_glue);
         let mut deferred_has_more_work = false;
         if !*stopping {
             #[cfg(feature = "bench")]
@@ -5189,6 +5191,8 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                 && let Some(handler) = durability_handler.as_deref_mut()
                 && handler.has_pending_deferred_data()
             {
+                #[cfg(feature = "bench")]
+                let _cpu_deferred_poll_glue = cpu::enter(|s| &mut s.deferred_poll_glue);
                 let remaining_cap = data_drain_cap
                     .map_or(usize::MAX, |cap| cap.saturating_sub(drained_data_groups))
                     .min(core.available_group_slots());
@@ -5311,18 +5315,16 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
 
         let completion_count = {
             #[cfg(feature = "bench")]
-            let _cpu_cq_reap = cpu::enter(|s| &mut s.cq_reap);
+            let mut _cpu_cq = cpu::enter(|s| &mut s.cq_reap);
             let mut completion_event = sync_progress.begin_io_event();
             drain_completions_into(ring, &mut completed_cqes);
-            #[cfg(feature = "bench")]
-            drop(_cpu_cq_reap);
             #[cfg(feature = "bench")]
             cpu::count(|w| {
                 w.cqes += completed_cqes.len() as u64;
                 w.empty_cq_polls += u64::from(completed_cqes.is_empty())
             });
             #[cfg(feature = "bench")]
-            let _cpu_completion = cpu::enter(|s| &mut s.completion);
+            _cpu_cq.transition(|s| &mut s.completion);
             let completion_at = completion_event.event_timestamp();
             completion_event.set_event_at(completion_at);
             completion_event.record_write_completions(completed_cqes.len() as u64);

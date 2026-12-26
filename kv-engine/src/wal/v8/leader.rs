@@ -16221,7 +16221,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             self.deferred_frontier_offsets.insert(offset);
         }
         #[cfg(feature = "bench")]
-        let _cpu_incoming_reorder = cpu::enter(|s| &mut s.incoming_reorder);
+        let mut _cpu_deferred_stage = cpu::enter(|s| &mut s.incoming_reorder);
         while let Some(ticket) = incoming.pop() {
             #[cfg(feature = "bench")]
             cpu::count(|w| w.incoming_tickets += 1);
@@ -16235,9 +16235,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         let mut ready_tickets =
             Vec::<super::placement::PlacedDataTicket<WalV8DeferredDataBuffer>>::new();
         #[cfg(feature = "bench")]
-        drop(_cpu_incoming_reorder);
-        #[cfg(feature = "bench")]
-        let _cpu_extent = cpu::enter(|s| &mut s.extent);
+        _cpu_deferred_stage.transition(|s| &mut s.extent);
         let mut extent_blocked = false;
         while let Some(front) = self.pending_extent_tickets.front() {
             if ready_tickets.len() >= DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET {
@@ -16320,14 +16318,14 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         }
 
         #[cfg(feature = "bench")]
-        drop(_cpu_extent);
+        drop(_cpu_deferred_stage);
         let mut budget_exhausted = false;
         if !extent_blocked
             && self.pending_extent_tickets.is_empty()
             && ready_tickets.len() < DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET
         {
             #[cfg(feature = "bench")]
-            let _cpu_placement = cpu::enter(|s| &mut s.placement);
+            let mut _cpu_placement_stage = cpu::enter(|s| &mut s.placement);
             let budget = DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET - ready_tickets.len();
             let preallocator = self
                 .extent_preallocator
@@ -16502,9 +16500,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             }
 
             #[cfg(feature = "bench")]
-            drop(_cpu_placement);
-            #[cfg(feature = "bench")]
-            let _cpu_extent = cpu::enter(|s| &mut s.extent);
+            _cpu_placement_stage.transition(|s| &mut s.extent);
             let extent_result = (|| -> Result<()> {
                 let mut iter = newly_placed.drain(..);
                 while let Some(item) = iter.next() {

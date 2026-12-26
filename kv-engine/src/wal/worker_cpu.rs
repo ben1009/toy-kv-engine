@@ -25,6 +25,7 @@ pub struct Work {
     pub buffer_recycles: u64,
     pub wakeups: u64,
     pub empty_cq_polls: u64,
+    pub clock_reads: u64,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -53,6 +54,8 @@ pub struct Stages {
     pub buffer_recycle: Stage,
     pub wakeup: Stage,
     pub poll: Stage,
+    pub deferred_poll_glue: Stage,
+    pub loop_glue: Stage,
     pub other: Stage,
 }
 
@@ -62,6 +65,7 @@ pub struct Snapshot {
     pub sample_every: u64,
     pub loop_iterations: u64,
     pub clock_errors: u64,
+    pub clock_read_ns_calibrated: u64,
     pub cpu_ns: u64,
     pub wall_ns: u64,
     pub work: Work,
@@ -127,6 +131,7 @@ impl Sample {
     }
 
     fn finish(mut self, now: u64) -> Option<Snapshot> {
+        self.total.work.clock_reads += 1;
         self.switch(|s| &mut s.other, now);
         if !self.valid {
             return None;
@@ -144,9 +149,24 @@ pub(crate) fn enter(stage: Select) -> Scope {
     Scope(ACTIVE.with_borrow_mut(|slot| {
         slot.as_mut().map(|s| {
             stage(&mut s.total.stages).calls += 1;
+            s.total.work.clock_reads += 1;
             s.switch(stage, thread_cpu_time_ns())
         })
     }))
+}
+
+impl Scope {
+    pub(crate) fn transition(&mut self, next: Select) {
+        if self.0.is_some() {
+            ACTIVE.with_borrow_mut(|slot| {
+                if let Some(s) = slot {
+                    next(&mut s.total.stages).calls += 1;
+                    s.total.work.clock_reads += 1;
+                    s.switch(next, thread_cpu_time_ns());
+                }
+            });
+        }
+    }
 }
 
 impl Drop for Scope {
@@ -154,6 +174,7 @@ impl Drop for Scope {
         if let Some(stage) = self.0 {
             ACTIVE.with_borrow_mut(|slot| {
                 if let Some(s) = slot {
+                    s.total.work.clock_reads += 1;
                     s.switch(stage, thread_cpu_time_ns());
                 }
             });
@@ -164,17 +185,41 @@ impl Drop for Scope {
 // Reuse the two existing codec clock reads. Split the enclosing placement
 // interval at those timestamps so codec time never appears in both stages.
 pub(crate) fn codec_elapsed(stage: Select, start: u64) -> u64 {
-    codec_interval(stage, start, thread_cpu_time_ns())
+    codec_interval_impl(stage, start, thread_cpu_time_ns(), true)
 }
+#[cfg(test)]
 fn codec_interval(stage: Select, start: u64, end: u64) -> u64 {
+    codec_interval_impl(stage, start, end, false)
+}
+fn codec_interval_impl(stage: Select, start: u64, end: u64, count_clock_read: bool) -> u64 {
     ACTIVE.with_borrow_mut(|slot| {
         if let Some(s) = slot {
             stage(&mut s.total.stages).calls += 1;
+            if count_clock_read {
+                s.total.work.clock_reads += 1;
+            }
             let parent = s.switch(stage, start);
             s.switch(parent, end);
         }
     });
     end.saturating_sub(start)
+}
+
+fn calibrate_clock_read_ns() -> u64 {
+    const WARMUP: usize = 16;
+    const SAMPLES: u64 = 256;
+    for _ in 0..WARMUP {
+        std::hint::black_box(thread_cpu_time_ns());
+    }
+    let start = thread_cpu_time_ns();
+    if start == 0 {
+        return 0;
+    }
+    for _ in 0..SAMPLES {
+        std::hint::black_box(thread_cpu_time_ns());
+    }
+    let end = thread_cpu_time_ns();
+    end.saturating_sub(start) / (SAMPLES + 1)
 }
 
 pub(crate) fn count(f: impl FnOnce(&mut Work)) {
@@ -204,6 +249,7 @@ impl Sampler {
         let total = Snapshot {
             worker_id: NEXT.fetch_add(1, Ordering::Relaxed),
             sample_every,
+            clock_read_ns_calibrated: calibrate_clock_read_ns(),
             ..Snapshot::default()
         };
         *sink.lock() = Some(total);
@@ -229,11 +275,13 @@ impl Sampler {
         }
         let wall = Instant::now();
         let start = thread_cpu_time_ns();
+        let mut total = self.total;
+        total.work.clock_reads += 1;
         ACTIVE.set(Some(Sample {
             start,
             last: start,
             stage: |s| &mut s.other,
-            total: self.total,
+            total,
             valid: start != 0,
         }));
         Some(Iteration { owner: self, wall })
@@ -369,5 +417,60 @@ mod tests {
         assert!((1..64).contains(&picked));
         assert_eq!(sampler.total.loop_iterations, 65);
         assert!(sampler.sink.lock().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn transition_preserves_parent_and_uses_single_clock_read() {
+        let snapshot = capture_for_test(|| {
+            let _loop_glue = enter(|s| &mut s.loop_glue);
+            let mut cq = enter(|s| &mut s.cq_reap);
+            cq.transition(|s| &mut s.completion);
+        });
+        let st = &snapshot.stages;
+        let stage_sum = st.command_drain.cpu_ns
+            + st.incoming_reorder.cpu_ns
+            + st.placement.cpu_ns
+            + st.encode.cpu_ns
+            + st.stamp.cpu_ns
+            + st.extent.cpu_ns
+            + st.group_build.cpu_ns
+            + st.group_enqueue.cpu_ns
+            + st.sqe_stage.cpu_ns
+            + st.ring_submit.cpu_ns
+            + st.cq_reap.cpu_ns
+            + st.completion.cpu_ns
+            + st.digest.cpu_ns
+            + st.durability.cpu_ns
+            + st.retirement.cpu_ns
+            + st.buffer_recycle.cpu_ns
+            + st.wakeup.cpu_ns
+            + st.poll.cpu_ns
+            + st.deferred_poll_glue.cpu_ns
+            + st.loop_glue.cpu_ns
+            + st.other.cpu_ns;
+        assert_eq!(snapshot.clock_errors, 0);
+        assert_eq!(stage_sum, snapshot.cpu_ns);
+        assert_eq!(
+            (st.loop_glue.calls, st.cq_reap.calls, st.completion.calls),
+            (1, 1, 1)
+        );
+        // begin (1) + enter(loop_glue) (2) + enter(cq_reap) (3) + transition(completion) (4)
+        // + drop(cq) (5) + drop(loop_glue) (6) + finish (7)
+        assert_eq!(snapshot.work.clock_reads, 7);
+    }
+
+    #[test]
+    fn transition_is_noop_when_inactive() {
+        let mut scope = enter(|s| &mut s.cq_reap);
+        scope.transition(|s| &mut s.completion);
+        drop(scope);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn calibrate_clock_read_ns_is_bounded() {
+        let ns = calibrate_clock_read_ns();
+        assert!(ns > 0 && ns < 1_000_000, "unexpected calibration: {ns} ns");
     }
 }
