@@ -1356,6 +1356,19 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
         1
     }
 
+    fn data_writev_coalesce_policy(&self) -> DataWritevCoalescePolicy {
+        DataWritevCoalescePolicy::default()
+    }
+
+    fn has_admitted_not_ready_tickets(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_data_writev_coalesce_event(&mut self, event: DataWritevCoalesceEvent) {
+        let _ = event;
+    }
+
     fn durability_ready_data_drain_cap(&self) -> Option<usize> {
         None
     }
@@ -1535,6 +1548,59 @@ pub(crate) struct WorkerRebaseCursor {
     pub(crate) next_ticket: u64,
     pub(crate) next_file_offset: Option<u64>,
     pub(crate) generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DataWritevCoalescePolicy {
+    pub(crate) target_frames: usize,
+    pub(crate) max_wait: std::time::Duration,
+}
+
+impl DataWritevCoalescePolicy {
+    pub(crate) const fn is_enabled(self) -> bool {
+        self.target_frames >= 2 && !self.max_wait.is_zero()
+    }
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DataWritevCoalesceReleaseReason {
+    TargetMet,
+    DeadlineExpired,
+    InflightZero,
+    NoAdmittedPending,
+    FlushOrStop,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DataWritevCoalesceEvent {
+    DeferredStart,
+    Released {
+        reason: DataWritevCoalesceReleaseReason,
+        wait_ns: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WritevCoalesceState {
+    deadline: Option<Instant>,
+    #[cfg(feature = "bench")]
+    started_at: Option<Instant>,
+}
+
+impl WritevCoalesceState {
+    fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    fn clear(&mut self) {
+        self.deadline = None;
+        #[cfg(feature = "bench")]
+        {
+            self.started_at = None;
+        }
+    }
 }
 
 #[cfg(feature = "bench")]
@@ -1818,7 +1884,6 @@ pub(crate) struct WorkerCore<B: WorkerBuffer> {
     outstanding_sqes: usize,
     poison_ticket: Option<u64>,
     last_rebase_generation: Option<u64>,
-    #[cfg(feature = "bench")]
     ready_write_count: usize,
 }
 
@@ -1858,7 +1923,6 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             outstanding_sqes: 0,
             poison_ticket: None,
             last_rebase_generation: None,
-            #[cfg(feature = "bench")]
             ready_write_count: 0,
         }
     }
@@ -2056,10 +2120,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     ticket_timeline: write.ticket_timeline,
                 },
             );
-            #[cfg(feature = "bench")]
-            {
-                self.ready_write_count += 1;
-            }
+            self.ready_write_count += 1;
         }
 
         self.next_group_id = next_group_id;
@@ -2161,13 +2222,141 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         available: usize,
         staged: &mut Vec<StagedSqe>,
     ) -> Result<(), WorkerError> {
+        let mut coalesce_state = WritevCoalesceState::default();
+        self.stage_data_writes_into_with_coalescing(
+            available,
+            staged,
+            DataWritevCoalescePolicy::default(),
+            &mut coalesce_state,
+            false,
+            false,
+            None,
+            #[cfg(feature = "bench")]
+            &mut |_| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_data_writes_into_with_coalescing(
+        &mut self,
+        available: usize,
+        staged: &mut Vec<StagedSqe>,
+        coalesce_policy: DataWritevCoalescePolicy,
+        coalesce_state: &mut WritevCoalesceState,
+        has_admitted_not_ready: bool,
+        stopping: bool,
+        now_override: Option<Instant>,
+        #[cfg(feature = "bench")] on_coalesce_event: &mut dyn FnMut(DataWritevCoalesceEvent),
+    ) -> Result<(), WorkerError> {
         let free_slots = MAX_OUTSTANDING_SQES
             .checked_sub(self.staged_sqes + self.outstanding_sqes)
             .ok_or(WorkerError::TooManySqes)?;
         let limit = available.min(free_slots);
         let mut count = 0;
+        let coalesce_active = coalesce_policy.is_enabled() && self.data_writev_max_iovecs > 1;
+        if !coalesce_active {
+            coalesce_state.clear();
+        }
 
         while count < limit && !self.group_order.is_empty() {
+            if coalesce_active {
+                let ready = self.ready_write_count;
+                if ready == 0 {
+                    coalesce_state.clear();
+                    break;
+                }
+                let effective_inflight = self.inflight_data_sqe_count() + count;
+                #[cfg(feature = "bench")]
+                let emit_release =
+                    |state: &mut WritevCoalesceState,
+                     reason: DataWritevCoalesceReleaseReason,
+                     now_opt: Option<Instant>,
+                     cb: &mut dyn FnMut(DataWritevCoalesceEvent)| {
+                        if let Some(started_at) = state.started_at.take() {
+                            let now = now_opt.unwrap_or_else(Instant::now);
+                            let wait_ns =
+                                now.saturating_duration_since(started_at).as_nanos() as u64;
+                            cb(DataWritevCoalesceEvent::Released { reason, wait_ns });
+                        }
+                        state.deadline = None;
+                    };
+                if stopping || self.poison_ticket.is_some() {
+                    if coalesce_state.deadline.is_some() {
+                        #[cfg(feature = "bench")]
+                        emit_release(
+                            coalesce_state,
+                            DataWritevCoalesceReleaseReason::FlushOrStop,
+                            now_override,
+                            on_coalesce_event,
+                        );
+                        #[cfg(not(feature = "bench"))]
+                        coalesce_state.clear();
+                    }
+                } else if effective_inflight == 0 {
+                    if coalesce_state.deadline.is_some() {
+                        #[cfg(feature = "bench")]
+                        emit_release(
+                            coalesce_state,
+                            DataWritevCoalesceReleaseReason::InflightZero,
+                            now_override,
+                            on_coalesce_event,
+                        );
+                        #[cfg(not(feature = "bench"))]
+                        coalesce_state.clear();
+                    }
+                } else if ready >= coalesce_policy.target_frames {
+                    if coalesce_state.deadline.is_some() {
+                        #[cfg(feature = "bench")]
+                        emit_release(
+                            coalesce_state,
+                            DataWritevCoalesceReleaseReason::TargetMet,
+                            now_override,
+                            on_coalesce_event,
+                        );
+                        #[cfg(not(feature = "bench"))]
+                        coalesce_state.clear();
+                    }
+                } else if !has_admitted_not_ready {
+                    if coalesce_state.deadline.is_some() {
+                        #[cfg(feature = "bench")]
+                        emit_release(
+                            coalesce_state,
+                            DataWritevCoalesceReleaseReason::NoAdmittedPending,
+                            now_override,
+                            on_coalesce_event,
+                        );
+                        #[cfg(not(feature = "bench"))]
+                        coalesce_state.clear();
+                    }
+                } else {
+                    let now = now_override.unwrap_or_else(Instant::now);
+                    if let Some(deadline) = coalesce_state.deadline {
+                        if now >= deadline {
+                            #[cfg(feature = "bench")]
+                            emit_release(
+                                coalesce_state,
+                                DataWritevCoalesceReleaseReason::DeadlineExpired,
+                                Some(now),
+                                on_coalesce_event,
+                            );
+                            #[cfg(not(feature = "bench"))]
+                            coalesce_state.clear();
+                        } else {
+                            // Keep existing deadline (never reset on new arrivals).
+                            break;
+                        }
+                    } else {
+                        coalesce_state.deadline = Some(now + coalesce_policy.max_wait);
+                        #[cfg(feature = "bench")]
+                        {
+                            coalesce_state.started_at = Some(now);
+                            on_coalesce_event(DataWritevCoalesceEvent::DeferredStart);
+                        }
+                        break;
+                    }
+                }
+            }
+
             let group_count = self.group_order.len();
             let start = self.stage_cursor % group_count;
             let mut selected = None;
@@ -2213,10 +2402,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     .expect("selected write exists");
                 let buffer = write.buffer.as_ref().expect("ready write owns buffer");
                 write.state = WriteState::Staged;
-                #[cfg(feature = "bench")]
-                {
-                    self.ready_write_count -= 1;
-                }
+                self.ready_write_count -= 1;
                 (
                     write.buffer_id,
                     buffer.as_ptr(),
@@ -2279,10 +2465,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                                 .expect("ready write owns buffer")
                                 .as_ptr();
                             write.state = WriteState::Staged;
-                            #[cfg(feature = "bench")]
-                            {
-                                core.ready_write_count -= 1;
-                            }
+                            core.ready_write_count -= 1;
                             buf_ptr
                         };
                         core.advance_group_next_ready(gid, *cur_end, next_idx);
@@ -2708,6 +2891,32 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         available: usize,
         staged: &mut Vec<StagedSqe>,
     ) -> Result<(), WorkerError> {
+        let mut coalesce_state = WritevCoalesceState::default();
+        self.stage_sqes_into_with_coalescing(
+            available,
+            staged,
+            DataWritevCoalescePolicy::default(),
+            &mut coalesce_state,
+            false,
+            false,
+            None,
+            #[cfg(feature = "bench")]
+            &mut |_| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_sqes_into_with_coalescing(
+        &mut self,
+        available: usize,
+        staged: &mut Vec<StagedSqe>,
+        coalesce_policy: DataWritevCoalescePolicy,
+        coalesce_state: &mut WritevCoalesceState,
+        has_admitted_not_ready: bool,
+        stopping: bool,
+        now_override: Option<Instant>,
+        #[cfg(feature = "bench")] on_coalesce_event: &mut dyn FnMut(DataWritevCoalesceEvent),
+    ) -> Result<(), WorkerError> {
         staged.clear();
         let free_slots = MAX_OUTSTANDING_SQES
             .checked_sub(self.staged_sqes + self.outstanding_sqes)
@@ -2738,7 +2947,17 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         }
         let remaining = limit.saturating_sub(staged.len());
         if remaining > 0 {
-            self.stage_data_writes_into(remaining, staged)?;
+            self.stage_data_writes_into_with_coalescing(
+                remaining,
+                staged,
+                coalesce_policy,
+                coalesce_state,
+                has_admitted_not_ready,
+                stopping,
+                now_override,
+                #[cfg(feature = "bench")]
+                on_coalesce_event,
+            )?;
         }
         self.assert_invariants();
         Ok(())
@@ -3172,10 +3391,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     .expect("group write exists");
                 if write.state == WriteState::Ready {
                     write.state = WriteState::Cancelled;
-                    #[cfg(feature = "bench")]
-                    {
-                        self.ready_write_count -= 1;
-                    }
+                    self.ready_write_count -= 1;
                     if self.data_writev_max_iovecs > 1 {
                         self.ready_by_offset.remove(&write.file_offset);
                     }
@@ -3312,10 +3528,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             }
         }
         self.ready_by_offset.clear();
-        #[cfg(feature = "bench")]
-        {
-            self.ready_write_count = 0;
-        }
+        self.ready_write_count = 0;
         for (group_id, cancelled_writes) in cancelled_by_group {
             let group = self
                 .groups
@@ -3396,7 +3609,6 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         self.outstanding_sqes
     }
 
-    #[cfg(feature = "bench")]
     fn inflight_data_sqe_count(&self) -> usize {
         let active_durability_sqes = self
             .durability_ops
@@ -3511,7 +3723,6 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             debug_assert!(self.active_durability_op_count() <= self.max_active_durability_ops);
             debug_assert!(self.staged_sqes + self.outstanding_sqes <= MAX_OUTSTANDING_SQES);
             debug_assert!(self.stage_cursor < self.group_order.len().max(1));
-            #[cfg(feature = "bench")]
             debug_assert_eq!(
                 self.ready_write_count,
                 self.writes
@@ -4822,6 +5033,12 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
     let durability_ready_data_drain_cap = durability_handler
         .as_deref()
         .and_then(|handler| handler.durability_ready_data_drain_cap());
+    let writev_coalesce_policy = durability_handler
+        .as_deref()
+        .map_or_else(DataWritevCoalescePolicy::default, |handler| {
+            handler.data_writev_coalesce_policy()
+        });
+    let mut writev_coalesce_state = WritevCoalesceState::default();
 
     loop {
         let mut deferred_has_more_work = false;
@@ -4857,6 +5074,7 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                         drained_data_groups += 1;
                     }
                     Ok(WorkerCommand::Rebase { cursor, reply }) => {
+                        writev_coalesce_state.clear();
                         let _ = reply.send(handle_rebase_command(
                             cursor,
                             core,
@@ -4938,8 +5156,27 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                 .map_or(WalSqeDurabilityMode::BufferedFsync, |handler| {
                     handler.sqe_durability_mode()
                 });
-            core.stage_sqes_into(available, &mut staged_sqes)
-                .map_err(|error| anyhow!("invalid WAL worker scheduling state: {error:?}"))?;
+            let has_admitted_not_ready = durability_handler
+                .as_deref()
+                .is_some_and(|handler| handler.has_admitted_not_ready_tickets());
+            #[cfg(feature = "bench")]
+            let mut on_coalesce_event = |event: DataWritevCoalesceEvent| {
+                if let Some(handler) = durability_handler.as_deref_mut() {
+                    handler.on_data_writev_coalesce_event(event);
+                }
+            };
+            core.stage_sqes_into_with_coalescing(
+                available,
+                &mut staged_sqes,
+                writev_coalesce_policy,
+                &mut writev_coalesce_state,
+                has_admitted_not_ready,
+                *stopping,
+                None,
+                #[cfg(feature = "bench")]
+                &mut on_coalesce_event,
+            )
+            .map_err(|error| anyhow!("invalid WAL worker scheduling state: {error:?}"))?;
             #[cfg(test)]
             if let Some(handler) = durability_handler.as_deref_mut() {
                 handler.on_test_sqes_staged(&staged_sqes);
@@ -5100,6 +5337,10 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
         let mut durability_deadline = durability_handler
             .as_deref()
             .and_then(|handler| handler.next_durability_deadline());
+        if let Some(coalesce_deadline) = writev_coalesce_state.deadline() {
+            durability_deadline =
+                Some(durability_deadline.map_or(coalesce_deadline, |d| d.min(coalesce_deadline)));
+        }
 
         if *stopping
             && core.is_idle()
@@ -11980,6 +12221,353 @@ mod tests {
                 data_sqe_inflight: 0,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn writev_coalesce_defers_only_when_inflight_below_target_and_admitted_pending() -> Result<()> {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let policy = super::DataWritevCoalescePolicy {
+            target_frames: 4,
+            max_wait: Duration::from_micros(10),
+        };
+        let t0 = std::time::Instant::now();
+        let mut core = WorkerCore::with_limits(true, 32);
+        core.set_data_writev_max_iovecs(16);
+        let mut state = super::WritevCoalesceState::default();
+        let mut staged = Vec::new();
+        #[cfg(feature = "bench")]
+        let mut events = Vec::new();
+
+        let stage_step = |core: &mut WorkerCore<DropProbe>,
+                          state: &mut super::WritevCoalesceState,
+                          staged: &mut Vec<super::StagedSqe>,
+                          has_admitted_not_ready: bool,
+                          stopping: bool,
+                          now: std::time::Instant,
+                          #[cfg(feature = "bench")] events: &mut Vec<
+            super::DataWritevCoalesceEvent,
+        >| {
+            core.stage_sqes_into_with_coalescing(
+                16,
+                staged,
+                policy,
+                state,
+                has_admitted_not_ready,
+                stopping,
+                Some(now),
+                #[cfg(feature = "bench")]
+                &mut |ev| events.push(ev),
+            )
+            .map_err(|e| anyhow!("stage_sqes_into_with_coalescing: {e:?}"))
+        };
+
+        // 1) inflight == 0 submits immediately without deferring.
+        core.enqueue(make_group(0..1, 4096, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g0: {e:?}"))?;
+        stage_step(
+            &mut core,
+            &mut state,
+            &mut staged,
+            true,
+            false,
+            t0,
+            #[cfg(feature = "bench")]
+            &mut events,
+        )?;
+        assert_eq!(staged.len(), 1);
+        assert_eq!(state.deadline(), None);
+        let first_rid = match staged[0] {
+            super::StagedSqe::Data(sub) => sub.request_id,
+            super::StagedSqe::Durability(_) => anyhow::bail!("expected Data SQE"),
+        };
+        core.mark_submitted(first_rid)
+            .map_err(|e| anyhow!("mark_submitted g0: {e:?}"))?;
+
+        // 2) inflight == 1, ready == 1 < target(4), admitted_not_ready == true -> defer.
+        core.enqueue(make_group(1..2, 8192, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g1: {e:?}"))?;
+        stage_step(
+            &mut core,
+            &mut state,
+            &mut staged,
+            true,
+            false,
+            t0,
+            #[cfg(feature = "bench")]
+            &mut events,
+        )?;
+        assert!(staged.is_empty());
+        let expected_deadline = t0 + Duration::from_micros(10);
+        assert_eq!(state.deadline(), Some(expected_deadline));
+
+        // 3) New frame arrives at t0+4us (ready == 2 < 4) -> deadline MUST NOT reset.
+        core.enqueue(make_group(2..3, 12288, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g2: {e:?}"))?;
+        stage_step(
+            &mut core,
+            &mut state,
+            &mut staged,
+            true,
+            false,
+            t0 + Duration::from_micros(4),
+            #[cfg(feature = "bench")]
+            &mut events,
+        )?;
+        assert!(staged.is_empty());
+        assert_eq!(state.deadline(), Some(expected_deadline));
+
+        // Durability SQEs still stage immediately while DATA frames are deferred.
+        core.enqueue_durability_fsync(99)
+            .map_err(|e| anyhow!("enqueue fsync: {e:?}"))?;
+        stage_step(
+            &mut core,
+            &mut state,
+            &mut staged,
+            true,
+            false,
+            t0 + Duration::from_micros(5),
+            #[cfg(feature = "bench")]
+            &mut events,
+        )?;
+        assert_eq!(staged.len(), 1);
+        assert!(matches!(staged[0], super::StagedSqe::Durability(_)));
+        assert_eq!(state.deadline(), Some(expected_deadline));
+        core.mark_tag_submitted(super::WorkerSqeTag::fsync(99))
+            .map_err(|e| anyhow!("mark fsync submitted: {e:?}"))?;
+        core.complete_durability_op(super::WorkerSqeTag::fsync(99), 0)
+            .map_err(|e| anyhow!("complete fsync: {e:?}"))?;
+
+        // 4) Reaching ready == 4 at t0+6us releases TargetMet and coalesces writev(4).
+        core.enqueue(make_group(3..4, 16384, 2, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g3: {e:?}"))?;
+        stage_step(
+            &mut core,
+            &mut state,
+            &mut staged,
+            true,
+            false,
+            t0 + Duration::from_micros(6),
+            #[cfg(feature = "bench")]
+            &mut events,
+        )?;
+        assert_eq!(staged.len(), 1);
+        assert_eq!(state.deadline(), None);
+        let sub = match staged[0] {
+            super::StagedSqe::Data(sub) => sub,
+            super::StagedSqe::Durability(_) => anyhow::bail!("expected coalesced Data SQE"),
+        };
+        assert_eq!(sub.iovecs_len, 4);
+        core.mark_submitted(sub.request_id)
+            .map_err(|e| anyhow!("mark_submitted coalesced: {e:?}"))?;
+
+        // 5) Separate episode expires at deadline (t0+20us) -> DeadlineExpired.
+        let t1 = t0 + Duration::from_micros(10);
+        core.enqueue(make_group(4..5, 24576, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g4: {e:?}"))?;
+        stage_step(
+            &mut core,
+            &mut state,
+            &mut staged,
+            true,
+            false,
+            t1,
+            #[cfg(feature = "bench")]
+            &mut events,
+        )?;
+        assert!(staged.is_empty());
+        assert_eq!(state.deadline(), Some(t1 + Duration::from_micros(10)));
+        stage_step(
+            &mut core,
+            &mut state,
+            &mut staged,
+            true,
+            false,
+            t1 + Duration::from_micros(10),
+            #[cfg(feature = "bench")]
+            &mut events,
+        )?;
+        assert_eq!(staged.len(), 1);
+        assert_eq!(state.deadline(), None);
+        let sub2 = match staged[0] {
+            super::StagedSqe::Data(sub) => sub,
+            super::StagedSqe::Durability(_) => anyhow::bail!("expected Data SQE"),
+        };
+        core.mark_submitted(sub2.request_id)
+            .map_err(|e| anyhow!("mark_submitted g4: {e:?}"))?;
+
+        // 6) admitted_not_ready == false releases immediately (NoAdmittedPending).
+        let t2 = t1 + Duration::from_micros(20);
+        core.enqueue(make_group(5..6, 28672, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g5: {e:?}"))?;
+        stage_step(
+            &mut core,
+            &mut state,
+            &mut staged,
+            true,
+            false,
+            t2,
+            #[cfg(feature = "bench")]
+            &mut events,
+        )?;
+        assert!(staged.is_empty());
+        stage_step(
+            &mut core,
+            &mut state,
+            &mut staged,
+            false,
+            false,
+            t2 + Duration::from_micros(1),
+            #[cfg(feature = "bench")]
+            &mut events,
+        )?;
+        assert_eq!(staged.len(), 1);
+        assert_eq!(state.deadline(), None);
+        let sub3 = match staged[0] {
+            super::StagedSqe::Data(sub) => sub,
+            super::StagedSqe::Durability(_) => anyhow::bail!("expected Data SQE"),
+        };
+        core.mark_submitted(sub3.request_id)
+            .map_err(|e| anyhow!("mark_submitted g5: {e:?}"))?;
+
+        // 7) stopping == true releases immediately (FlushOrStop).
+        let t3 = t2 + Duration::from_micros(10);
+        core.enqueue(make_group(6..7, 32768, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g6: {e:?}"))?;
+        stage_step(
+            &mut core,
+            &mut state,
+            &mut staged,
+            true,
+            false,
+            t3,
+            #[cfg(feature = "bench")]
+            &mut events,
+        )?;
+        assert!(staged.is_empty());
+        stage_step(
+            &mut core,
+            &mut state,
+            &mut staged,
+            true,
+            true,
+            t3 + Duration::from_micros(1),
+            #[cfg(feature = "bench")]
+            &mut events,
+        )?;
+        assert_eq!(staged.len(), 1);
+        assert_eq!(state.deadline(), None);
+        let sub4 = match staged[0] {
+            super::StagedSqe::Data(sub) => sub,
+            super::StagedSqe::Durability(_) => anyhow::bail!("expected Data SQE"),
+        };
+        core.mark_submitted(sub4.request_id)
+            .map_err(|e| anyhow!("mark_submitted g6: {e:?}"))?;
+
+        // 8) Dropping inflight to 0 via CQEs releases immediately (InflightZero).
+        let t4 = t3 + Duration::from_micros(10);
+        core.enqueue(make_group(7..8, 36864, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g7: {e:?}"))?;
+        stage_step(
+            &mut core,
+            &mut state,
+            &mut staged,
+            true,
+            false,
+            t4,
+            #[cfg(feature = "bench")]
+            &mut events,
+        )?;
+        assert!(staged.is_empty());
+        for (rid, bytes) in [
+            (first_rid, 4096),
+            (sub.request_id, 4096 * 4),
+            (sub2.request_id, 4096),
+            (sub3.request_id, 4096),
+            (sub4.request_id, 4096),
+        ] {
+            core.complete_write(rid, bytes)
+                .map_err(|e| anyhow!("complete_write: {e:?}"))?;
+        }
+        assert_eq!(core.inflight_data_sqe_count(), 0);
+        stage_step(
+            &mut core,
+            &mut state,
+            &mut staged,
+            true,
+            false,
+            t4 + Duration::from_micros(1),
+            #[cfg(feature = "bench")]
+            &mut events,
+        )?;
+        assert_eq!(staged.len(), 1);
+        assert_eq!(state.deadline(), None);
+        let sub5 = match staged[0] {
+            super::StagedSqe::Data(sub) => sub,
+            super::StagedSqe::Durability(_) => anyhow::bail!("expected Data SQE"),
+        };
+        core.mark_submitted(sub5.request_id)
+            .map_err(|e| anyhow!("mark_submitted g7: {e:?}"))?;
+
+        // 9) Leftover tail after a full MaxIovecs(16) SQE defers cleanly without delaying the
+        //    16-frame SQE.
+        let t5 = t4 + Duration::from_micros(10);
+        core.enqueue(make_group(8..9, 40960, 18, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue g8: {e:?}"))?;
+        stage_step(
+            &mut core,
+            &mut state,
+            &mut staged,
+            true,
+            false,
+            t5,
+            #[cfg(feature = "bench")]
+            &mut events,
+        )?;
+        assert_eq!(staged.len(), 1);
+        let full_sub = match staged[0] {
+            super::StagedSqe::Data(sub) => sub,
+            super::StagedSqe::Durability(_) => anyhow::bail!("expected full Data SQE"),
+        };
+        assert_eq!(full_sub.iovecs_len, 16);
+        assert_eq!(core.ready_write_count, 2);
+        assert_eq!(state.deadline(), Some(t5 + Duration::from_micros(10)));
+
+        #[cfg(feature = "bench")]
+        {
+            use super::{DataWritevCoalesceEvent as Ev, DataWritevCoalesceReleaseReason as R};
+            assert_eq!(
+                events,
+                vec![
+                    Ev::DeferredStart,
+                    Ev::Released {
+                        reason: R::TargetMet,
+                        wait_ns: 6_000,
+                    },
+                    Ev::DeferredStart,
+                    Ev::Released {
+                        reason: R::DeadlineExpired,
+                        wait_ns: 10_000,
+                    },
+                    Ev::DeferredStart,
+                    Ev::Released {
+                        reason: R::NoAdmittedPending,
+                        wait_ns: 1_000,
+                    },
+                    Ev::DeferredStart,
+                    Ev::Released {
+                        reason: R::FlushOrStop,
+                        wait_ns: 1_000,
+                    },
+                    Ev::DeferredStart,
+                    Ev::Released {
+                        reason: R::InflightZero,
+                        wait_ns: 1_000,
+                    },
+                    Ev::DeferredStart,
+                ]
+            );
+        }
         Ok(())
     }
 }

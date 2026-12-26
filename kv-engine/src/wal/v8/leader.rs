@@ -1985,6 +1985,10 @@ pub(crate) fn v8_max_possible_segment_header_flags(
 const WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV: &str = "TOYKV_WAL_V8_DATA_WRITEV_MAX_IOVECS";
 const LEGACY_WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV: &str = "TOYKV_BENCH_V8_DATA_WRITEV_MAX_IOVECS";
 const DEFAULT_WAL_V8_DATA_WRITEV_MAX_IOVECS: usize = 16;
+const WAL_V8_DATA_WRITEV_COALESCE_TARGET_ENV: &str = "TOYKV_WAL_V8_DATA_WRITEV_COALESCE_TARGET";
+const WAL_V8_DATA_WRITEV_COALESCE_MAX_WAIT_US_ENV: &str =
+    "TOYKV_WAL_V8_DATA_WRITEV_COALESCE_MAX_WAIT_US";
+const MAX_WAL_V8_DATA_WRITEV_COALESCE_MAX_WAIT_US: u64 = 1_000;
 const WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP_ENV: &str =
     "TOYKV_WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP";
 const DEFAULT_WAL_V8_DURABILITY_READY_DATA_DRAIN_CAP: usize = 0;
@@ -2068,6 +2072,83 @@ fn data_writev_max_iovecs_from_environment() -> Result<Option<usize>> {
         std::env::var_os(WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV).as_deref(),
         std::env::var_os(LEGACY_WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV).as_deref(),
     )
+}
+
+fn data_writev_coalesce_target_from_value(value: Option<&std::ffi::OsStr>) -> Result<usize> {
+    let Some(raw) = value else {
+        return Ok(0);
+    };
+    let text = raw.to_str().ok_or_else(|| {
+        anyhow::anyhow!("{WAL_V8_DATA_WRITEV_COALESCE_TARGET_ENV} must be valid UTF-8")
+    })?;
+    let parsed = text.parse::<usize>().map_err(|err| {
+        anyhow::anyhow!(
+            "invalid {WAL_V8_DATA_WRITEV_COALESCE_TARGET_ENV}={text:?}; expected 0 or integer in 2..={DEFAULT_WAL_V8_DATA_WRITEV_MAX_IOVECS}: {err}"
+        )
+    })?;
+    anyhow::ensure!(
+        parsed == 0 || (2..=DEFAULT_WAL_V8_DATA_WRITEV_MAX_IOVECS).contains(&parsed),
+        "invalid {WAL_V8_DATA_WRITEV_COALESCE_TARGET_ENV}={parsed}; expected 0 or integer in 2..={DEFAULT_WAL_V8_DATA_WRITEV_MAX_IOVECS}"
+    );
+    Ok(parsed)
+}
+
+fn data_writev_coalesce_target_from_environment() -> Result<usize> {
+    data_writev_coalesce_target_from_value(
+        std::env::var_os(WAL_V8_DATA_WRITEV_COALESCE_TARGET_ENV).as_deref(),
+    )
+}
+
+fn data_writev_coalesce_max_wait_us_from_value(value: Option<&std::ffi::OsStr>) -> Result<u64> {
+    let Some(raw) = value else {
+        return Ok(0);
+    };
+    let text = raw.to_str().ok_or_else(|| {
+        anyhow::anyhow!("{WAL_V8_DATA_WRITEV_COALESCE_MAX_WAIT_US_ENV} must be valid UTF-8")
+    })?;
+    let parsed = text.parse::<u64>().map_err(|err| {
+        anyhow::anyhow!(
+            "invalid {WAL_V8_DATA_WRITEV_COALESCE_MAX_WAIT_US_ENV}={text:?}; expected integer in 0..={MAX_WAL_V8_DATA_WRITEV_COALESCE_MAX_WAIT_US}: {err}"
+        )
+    })?;
+    anyhow::ensure!(
+        parsed <= MAX_WAL_V8_DATA_WRITEV_COALESCE_MAX_WAIT_US,
+        "invalid {WAL_V8_DATA_WRITEV_COALESCE_MAX_WAIT_US_ENV}={parsed}; expected integer in 0..={MAX_WAL_V8_DATA_WRITEV_COALESCE_MAX_WAIT_US}"
+    );
+    Ok(parsed)
+}
+
+fn data_writev_coalesce_max_wait_us_from_environment() -> Result<u64> {
+    data_writev_coalesce_max_wait_us_from_value(
+        std::env::var_os(WAL_V8_DATA_WRITEV_COALESCE_MAX_WAIT_US_ENV).as_deref(),
+    )
+}
+
+fn validate_data_writev_coalesce_config(
+    target: usize,
+    max_wait_us: u64,
+    worker_durability_enabled: bool,
+    data_writev_max_iovecs: usize,
+) -> Result<()> {
+    anyhow::ensure!(
+        (target > 0) == (max_wait_us > 0),
+        "{WAL_V8_DATA_WRITEV_COALESCE_TARGET_ENV}={target} and {WAL_V8_DATA_WRITEV_COALESCE_MAX_WAIT_US_ENV}={max_wait_us} must both be 0 (disabled) or both be non-zero"
+    );
+    if target > 0 {
+        anyhow::ensure!(
+            worker_durability_enabled,
+            "{WAL_V8_DATA_WRITEV_COALESCE_TARGET_ENV}={target} requires worker durability"
+        );
+        anyhow::ensure!(
+            data_writev_max_iovecs > 1,
+            "{WAL_V8_DATA_WRITEV_COALESCE_TARGET_ENV}={target} requires {WAL_V8_DATA_WRITEV_MAX_IOVECS_ENV} > 1"
+        );
+        anyhow::ensure!(
+            target <= data_writev_max_iovecs,
+            "{WAL_V8_DATA_WRITEV_COALESCE_TARGET_ENV}={target} cannot exceed data_writev_max_iovecs={data_writev_max_iovecs}"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(feature = "bench")]
@@ -2426,6 +2507,8 @@ pub(crate) struct WalV8RequestedConfig {
     #[cfg(feature = "bench")]
     data_submit_ready_order: bool,
     data_writev_max_iovecs: Option<usize>,
+    data_writev_coalesce_target: usize,
+    data_writev_coalesce_max_wait_us: u64,
     durability_ready_data_drain_cap: WalV8DurabilityReadyDataDrainCapConfig,
     pub(crate) max_inflight_tickets_override: Option<usize>,
     #[cfg(feature = "bench")]
@@ -2505,6 +2588,8 @@ impl WalV8RequestedConfig {
             #[cfg(feature = "bench")]
             data_submit_ready_order: false,
             data_writev_max_iovecs: None,
+            data_writev_coalesce_target: 0,
+            data_writev_coalesce_max_wait_us: 0,
             durability_ready_data_drain_cap: WalV8DurabilityReadyDataDrainCapConfig::Default,
             max_inflight_tickets_override: None,
             #[cfg(feature = "bench")]
@@ -2695,6 +2780,8 @@ impl WalV8RequestedConfig {
         #[cfg(feature = "bench")]
         let data_submit_ready_order = benchmark_submits_any_ready_ticket()?;
         let data_writev_max_iovecs = data_writev_max_iovecs_from_environment()?;
+        let data_writev_coalesce_target = data_writev_coalesce_target_from_environment()?;
+        let data_writev_coalesce_max_wait_us = data_writev_coalesce_max_wait_us_from_environment()?;
         let durability_ready_data_drain_cap = durability_ready_data_drain_cap_from_environment()?;
         let deferred_placement = if std::env::var_os(ENV_WAL_V8_DEFERRED_PLACEMENT).is_some() {
             deferred_placement_from_environment()?
@@ -2777,6 +2864,8 @@ impl WalV8RequestedConfig {
             #[cfg(feature = "bench")]
             data_submit_ready_order,
             data_writev_max_iovecs,
+            data_writev_coalesce_target,
+            data_writev_coalesce_max_wait_us,
             durability_ready_data_drain_cap,
             max_inflight_tickets_override,
             #[cfg(feature = "bench")]
@@ -3036,6 +3125,8 @@ pub(crate) struct WalV8EffectiveConfig {
     #[cfg(feature = "bench")]
     data_submit_ready_order: bool,
     data_writev_max_iovecs: usize,
+    data_writev_coalesce_target: usize,
+    data_writev_coalesce_max_wait_us: u64,
     durability_ready_data_drain_cap: Option<usize>,
     deferred_placement: bool,
     page_packing: bool,
@@ -3252,6 +3343,12 @@ impl WalV8EffectiveConfig {
                 1
             },
         );
+        validate_data_writev_coalesce_config(
+            requested.data_writev_coalesce_target,
+            requested.data_writev_coalesce_max_wait_us,
+            requested.worker_durability_enabled,
+            data_writev_max_iovecs,
+        )?;
         let durability_ready_data_drain_cap = if !requested.worker_durability_enabled {
             None
         } else {
@@ -3307,6 +3404,8 @@ impl WalV8EffectiveConfig {
             #[cfg(feature = "bench")]
             data_submit_ready_order: requested.data_submit_ready_order,
             data_writev_max_iovecs,
+            data_writev_coalesce_target: requested.data_writev_coalesce_target,
+            data_writev_coalesce_max_wait_us: requested.data_writev_coalesce_max_wait_us,
             durability_ready_data_drain_cap,
             deferred_placement,
             page_packing,
@@ -14091,6 +14190,15 @@ struct WorkerDurabilityCounters {
     data_sqe_inflight_at_submit_sum: AtomicU64,
     data_sqe_inflight_at_submit_max: AtomicU64,
     data_sqe_inflight_zero_submits: AtomicU64,
+    writev_joint_defer_eligible_lt4_submits: AtomicU64,
+    writev_joint_defer_eligible_lt8_submits: AtomicU64,
+    writev_coalesce_defer_starts: AtomicU64,
+    writev_coalesce_release_target_met: AtomicU64,
+    writev_coalesce_release_deadline_expired: AtomicU64,
+    writev_coalesce_release_inflight_zero: AtomicU64,
+    writev_coalesce_release_no_admitted: AtomicU64,
+    writev_coalesce_release_flush_or_stop: AtomicU64,
+    writev_coalesce_wait_ns: AtomicU64,
     durability_ready_drain_cap_hits: AtomicU64,
     durability_ready_data_groups_drained: AtomicU64,
     durability_ready_data_groups_deferred: AtomicU64,
@@ -14160,6 +14268,7 @@ struct WalV8WorkerDurabilityHandler {
     shadow_local: Option<super::worker_durability::WorkerLocalDurabilityState>,
     dsync_mode: bool,
     data_writev_max_iovecs: usize,
+    data_writev_coalesce_policy: crate::wal::parallel_worker::DataWritevCoalescePolicy,
     durability_ready_data_drain_cap: Option<usize>,
     deferred_incoming: Option<
         Arc<
@@ -14255,6 +14364,8 @@ impl WalV8WorkerDurabilityHandler {
             shadow_local,
             dsync_mode: false,
             data_writev_max_iovecs: 1,
+            data_writev_coalesce_policy:
+                crate::wal::parallel_worker::DataWritevCoalescePolicy::default(),
             durability_ready_data_drain_cap: None,
             deferred_incoming: None,
             deferred_queue: None,
@@ -15225,6 +15336,56 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         self.data_writev_max_iovecs
     }
 
+    fn data_writev_coalesce_policy(&self) -> crate::wal::parallel_worker::DataWritevCoalescePolicy {
+        self.data_writev_coalesce_policy
+    }
+
+    fn has_admitted_not_ready_tickets(&self) -> bool {
+        self.state_machine.coordinator.admitted_ticket_end()
+            > self.state_machine.coordinator.placed_ticket_end()
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_data_writev_coalesce_event(
+        &mut self,
+        event: crate::wal::parallel_worker::DataWritevCoalesceEvent,
+    ) {
+        use crate::wal::parallel_worker::{
+            DataWritevCoalesceEvent, DataWritevCoalesceReleaseReason,
+        };
+        let counters = &self.durability_counters;
+        match event {
+            DataWritevCoalesceEvent::DeferredStart => {
+                counters
+                    .writev_coalesce_defer_starts
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            DataWritevCoalesceEvent::Released { reason, wait_ns } => {
+                let counter = match reason {
+                    DataWritevCoalesceReleaseReason::TargetMet => {
+                        &counters.writev_coalesce_release_target_met
+                    }
+                    DataWritevCoalesceReleaseReason::DeadlineExpired => {
+                        &counters.writev_coalesce_release_deadline_expired
+                    }
+                    DataWritevCoalesceReleaseReason::InflightZero => {
+                        &counters.writev_coalesce_release_inflight_zero
+                    }
+                    DataWritevCoalesceReleaseReason::NoAdmittedPending => {
+                        &counters.writev_coalesce_release_no_admitted
+                    }
+                    DataWritevCoalesceReleaseReason::FlushOrStop => {
+                        &counters.writev_coalesce_release_flush_or_stop
+                    }
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                counters
+                    .writev_coalesce_wait_ns
+                    .fetch_add(wait_ns, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn durability_ready_data_drain_cap(&self) -> Option<usize> {
         self.durability_ready_data_drain_cap
     }
@@ -15333,6 +15494,17 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
             counters
                 .data_sqe_inflight_zero_submits
                 .fetch_add(1, Ordering::Relaxed);
+        } else if admitted_not_ready > 0 {
+            if diag.frames_in_sqe < 4 {
+                counters
+                    .writev_joint_defer_eligible_lt4_submits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if diag.frames_in_sqe < 8 {
+                counters
+                    .writev_joint_defer_eligible_lt8_submits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -17239,6 +17411,8 @@ impl WalV8LeaderWriter {
             worker_frontier_dsync_cqe_count: 0,
             worker_durability_completion_count: 0,
             worker_data_writev_max_iovecs: 1,
+            worker_data_writev_coalesce_target: 0,
+            worker_data_writev_coalesce_max_wait_us: 0,
             worker_data_writev_sqe_count: 0,
             worker_data_writev_buffers_coalesced: 0,
             worker_writev_len_hist: [0; 17],
@@ -17258,6 +17432,15 @@ impl WalV8LeaderWriter {
             worker_data_sqe_inflight_at_submit_sum: 0,
             worker_data_sqe_inflight_at_submit_max: 0,
             worker_data_sqe_inflight_zero_submits: 0,
+            worker_writev_joint_defer_eligible_lt4_submits: 0,
+            worker_writev_joint_defer_eligible_lt8_submits: 0,
+            worker_writev_coalesce_defer_starts: 0,
+            worker_writev_coalesce_release_target_met: 0,
+            worker_writev_coalesce_release_deadline_expired: 0,
+            worker_writev_coalesce_release_inflight_zero: 0,
+            worker_writev_coalesce_release_no_admitted: 0,
+            worker_writev_coalesce_release_flush_or_stop: 0,
+            worker_writev_coalesce_wait_ns: 0,
             worker_durability_ready_drain_cap_hits: 0,
             worker_durability_ready_data_groups_drained: 0,
             worker_durability_ready_data_groups_deferred: 0,
@@ -17871,6 +18054,13 @@ impl WalV8LeaderWriter {
                 let worker_dsync_mode =
                     requested.worker_fsync_mode == WalV8WorkerFsyncMode::RwfDsync;
                 let worker_data_writev_max_iovecs = effective_config.data_writev_max_iovecs;
+                let worker_data_writev_coalesce_policy =
+                    crate::wal::parallel_worker::DataWritevCoalescePolicy {
+                        target_frames: effective_config.data_writev_coalesce_target,
+                        max_wait: Duration::from_micros(
+                            effective_config.data_writev_coalesce_max_wait_us,
+                        ),
+                    };
                 let worker_durability_ready_data_drain_cap =
                     effective_config.durability_ready_data_drain_cap;
                 #[cfg(feature = "bench")]
@@ -17956,6 +18146,7 @@ impl WalV8LeaderWriter {
                         handler.durable_seal_end = durable_seal_end_for_handler;
                         handler.set_worker_durability_state_mode(worker_durability_state_mode);
                         handler.data_writev_max_iovecs = worker_data_writev_max_iovecs.max(1);
+                        handler.data_writev_coalesce_policy = worker_data_writev_coalesce_policy;
                         handler.durability_ready_data_drain_cap =
                             worker_durability_ready_data_drain_cap;
                         if let Some(incoming) = deferred_incoming_for_handler {
@@ -18857,6 +19048,10 @@ impl WalV8ParallelWriter {
             .durability_completion_count
             .load(Ordering::Relaxed);
         diagnostics.worker_data_writev_max_iovecs = self.effective_config.data_writev_max_iovecs;
+        diagnostics.worker_data_writev_coalesce_target =
+            self.effective_config.data_writev_coalesce_target;
+        diagnostics.worker_data_writev_coalesce_max_wait_us =
+            self.effective_config.data_writev_coalesce_max_wait_us;
         diagnostics.worker_data_writev_sqe_count = self
             .worker_durability_counters
             .data_writev_sqe_count
@@ -18931,6 +19126,42 @@ impl WalV8ParallelWriter {
         diagnostics.worker_data_sqe_inflight_zero_submits = self
             .worker_durability_counters
             .data_sqe_inflight_zero_submits
+            .load(Ordering::Relaxed);
+        diagnostics.worker_writev_joint_defer_eligible_lt4_submits = self
+            .worker_durability_counters
+            .writev_joint_defer_eligible_lt4_submits
+            .load(Ordering::Relaxed);
+        diagnostics.worker_writev_joint_defer_eligible_lt8_submits = self
+            .worker_durability_counters
+            .writev_joint_defer_eligible_lt8_submits
+            .load(Ordering::Relaxed);
+        diagnostics.worker_writev_coalesce_defer_starts = self
+            .worker_durability_counters
+            .writev_coalesce_defer_starts
+            .load(Ordering::Relaxed);
+        diagnostics.worker_writev_coalesce_release_target_met = self
+            .worker_durability_counters
+            .writev_coalesce_release_target_met
+            .load(Ordering::Relaxed);
+        diagnostics.worker_writev_coalesce_release_deadline_expired = self
+            .worker_durability_counters
+            .writev_coalesce_release_deadline_expired
+            .load(Ordering::Relaxed);
+        diagnostics.worker_writev_coalesce_release_inflight_zero = self
+            .worker_durability_counters
+            .writev_coalesce_release_inflight_zero
+            .load(Ordering::Relaxed);
+        diagnostics.worker_writev_coalesce_release_no_admitted = self
+            .worker_durability_counters
+            .writev_coalesce_release_no_admitted
+            .load(Ordering::Relaxed);
+        diagnostics.worker_writev_coalesce_release_flush_or_stop = self
+            .worker_durability_counters
+            .writev_coalesce_release_flush_or_stop
+            .load(Ordering::Relaxed);
+        diagnostics.worker_writev_coalesce_wait_ns = self
+            .worker_durability_counters
+            .writev_coalesce_wait_ns
             .load(Ordering::Relaxed);
         diagnostics.worker_durability_ready_drain_cap_hits = self
             .worker_durability_counters
@@ -50991,25 +51222,228 @@ mod tests {
             stop_reason: DataSqeStopReason::MaxIovecs,
             data_sqe_inflight: 2,
         });
+        handler.on_data_sqe_staged(DataSqeStageDiagnostics {
+            frames_in_sqe: 2,
+            ready_frames_before: 2,
+            contiguous_ready_frames: 2,
+            stop_reason: DataSqeStopReason::QueueEmpty,
+            data_sqe_inflight: 1,
+        });
+        handler.on_data_sqe_staged(DataSqeStageDiagnostics {
+            frames_in_sqe: 5,
+            ready_frames_before: 5,
+            contiguous_ready_frames: 5,
+            stop_reason: DataSqeStopReason::QueueEmpty,
+            data_sqe_inflight: 1,
+        });
+        {
+            use crate::wal::parallel_worker::{
+                DataWritevCoalesceEvent, DataWritevCoalesceReleaseReason,
+            };
+            handler.on_data_writev_coalesce_event(DataWritevCoalesceEvent::DeferredStart);
+            handler.on_data_writev_coalesce_event(DataWritevCoalesceEvent::Released {
+                reason: DataWritevCoalesceReleaseReason::TargetMet,
+                wait_ns: 4_000,
+            });
+            handler.on_data_writev_coalesce_event(DataWritevCoalesceEvent::Released {
+                reason: DataWritevCoalesceReleaseReason::DeadlineExpired,
+                wait_ns: 10_000,
+            });
+            handler.on_data_writev_coalesce_event(DataWritevCoalesceEvent::Released {
+                reason: DataWritevCoalesceReleaseReason::InflightZero,
+                wait_ns: 2_000,
+            });
+            handler.on_data_writev_coalesce_event(DataWritevCoalesceEvent::Released {
+                reason: DataWritevCoalesceReleaseReason::NoAdmittedPending,
+                wait_ns: 1_000,
+            });
+            handler.on_data_writev_coalesce_event(DataWritevCoalesceEvent::Released {
+                reason: DataWritevCoalesceReleaseReason::FlushOrStop,
+                wait_ns: 500,
+            });
+        }
 
         let c = &handler.durability_counters;
+        assert_eq!(c.writev_len_hist[2].load(Ordering::Relaxed), 1);
         assert_eq!(c.writev_len_hist[3].load(Ordering::Relaxed), 1);
+        assert_eq!(c.writev_len_hist[5].load(Ordering::Relaxed), 1);
         assert_eq!(c.writev_len_hist[16].load(Ordering::Relaxed), 1);
-        assert_eq!(c.ready_frames_at_submit_sum.load(Ordering::Relaxed), 25);
+        assert_eq!(c.ready_frames_at_submit_sum.load(Ordering::Relaxed), 32);
         assert_eq!(c.ready_frames_at_submit_max.load(Ordering::Relaxed), 20);
-        assert_eq!(c.contiguous_ready_frames_sum.load(Ordering::Relaxed), 23);
+        assert_eq!(c.contiguous_ready_frames_sum.load(Ordering::Relaxed), 30);
         assert_eq!(c.contiguous_ready_frames_max.load(Ordering::Relaxed), 20);
-        assert_eq!(c.admitted_not_ready_tickets_sum.load(Ordering::Relaxed), 4);
+        assert_eq!(c.admitted_not_ready_tickets_sum.load(Ordering::Relaxed), 8);
         assert_eq!(c.admitted_not_ready_tickets_max.load(Ordering::Relaxed), 2);
         assert_eq!(
             c.admitted_not_ready_nonzero_submits.load(Ordering::Relaxed),
-            2
+            4
         );
         assert_eq!(c.submit_reason_offset_gap.load(Ordering::Relaxed), 1);
         assert_eq!(c.submit_reason_max_iovecs.load(Ordering::Relaxed), 1);
-        assert_eq!(c.data_sqe_inflight_at_submit_sum.load(Ordering::Relaxed), 2);
+        assert_eq!(c.submit_reason_queue_empty.load(Ordering::Relaxed), 2);
+        assert_eq!(c.data_sqe_inflight_at_submit_sum.load(Ordering::Relaxed), 4);
         assert_eq!(c.data_sqe_inflight_at_submit_max.load(Ordering::Relaxed), 2);
         assert_eq!(c.data_sqe_inflight_zero_submits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            c.writev_joint_defer_eligible_lt4_submits
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            c.writev_joint_defer_eligible_lt8_submits
+                .load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(c.writev_coalesce_defer_starts.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            c.writev_coalesce_release_target_met.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            c.writev_coalesce_release_deadline_expired
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            c.writev_coalesce_release_inflight_zero
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            c.writev_coalesce_release_no_admitted
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            c.writev_coalesce_release_flush_or_stop
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(c.writev_coalesce_wait_ns.load(Ordering::Relaxed), 17_500);
+        Ok(())
+    }
+
+    #[test]
+    fn writev_coalesce_env_parser_and_config_validation() -> Result<()> {
+        use std::ffi::OsStr;
+
+        assert_eq!(data_writev_coalesce_target_from_value(None)?, 0);
+        assert_eq!(
+            data_writev_coalesce_target_from_value(Some(OsStr::new("0")))?,
+            0
+        );
+        assert_eq!(
+            data_writev_coalesce_target_from_value(Some(OsStr::new("4")))?,
+            4
+        );
+        assert_eq!(
+            data_writev_coalesce_target_from_value(Some(OsStr::new("16")))?,
+            16
+        );
+        assert!(data_writev_coalesce_target_from_value(Some(OsStr::new("1"))).is_err());
+        assert!(data_writev_coalesce_target_from_value(Some(OsStr::new("17"))).is_err());
+        assert!(data_writev_coalesce_target_from_value(Some(OsStr::new("bad"))).is_err());
+
+        assert_eq!(data_writev_coalesce_max_wait_us_from_value(None)?, 0);
+        assert_eq!(
+            data_writev_coalesce_max_wait_us_from_value(Some(OsStr::new("0")))?,
+            0
+        );
+        assert_eq!(
+            data_writev_coalesce_max_wait_us_from_value(Some(OsStr::new("5")))?,
+            5
+        );
+        assert_eq!(
+            data_writev_coalesce_max_wait_us_from_value(Some(OsStr::new("1000")))?,
+            1000
+        );
+        assert!(data_writev_coalesce_max_wait_us_from_value(Some(OsStr::new("1001"))).is_err());
+        assert!(data_writev_coalesce_max_wait_us_from_value(Some(OsStr::new("bad"))).is_err());
+
+        validate_data_writev_coalesce_config(0, 0, false, 1)?;
+        validate_data_writev_coalesce_config(4, 5, true, 16)?;
+        validate_data_writev_coalesce_config(8, 20, true, 16)?;
+        assert!(validate_data_writev_coalesce_config(4, 0, true, 16).is_err());
+        assert!(validate_data_writev_coalesce_config(0, 10, true, 16).is_err());
+        assert!(validate_data_writev_coalesce_config(4, 10, false, 16).is_err());
+        assert!(validate_data_writev_coalesce_config(4, 10, true, 1).is_err());
+        assert!(validate_data_writev_coalesce_config(8, 10, true, 4).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn writev_coalesce_real_io_worker_completes_c1_and_concurrent_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("writev-coalesce-real-worker.wal");
+        let mut packed_header = header();
+        packed_header.flags = super::super::codec::WAL_V8_HEADER_FLAG_PACKED_DATA;
+        let installed = install_empty(&path, packed_header)?;
+        let limit = 256 * 1024;
+        let window = 4 * FRAME_LEN_U64;
+        let mut req = WalV8RequestedConfig::native_async();
+        req.deferred_placement = WalV8ToggleConfig::Enabled;
+        req.page_packing = WalV8ToggleConfig::Enabled;
+        req.data_writev_coalesce_target = 4;
+        req.data_writev_coalesce_max_wait_us = 10;
+        let (writer, _quota, _extent) = match with_v8_requested_config_for_test(req, || {
+            open_extent_accounted_parallel_writer_with_lookahead(
+                &path,
+                &installed,
+                limit,
+                limit * 4,
+                window,
+                true,
+            )
+        }) {
+            Ok(v) => v,
+            Err(e)
+                if std::env::var_os("TOYKV_REQUIRE_IO_URING").is_none()
+                    && is_io_uring_unavailable_error(&e) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let owner = WalV8ParallelOwner::open(writer)?;
+
+        let submit_one = |commit_ts: u64| -> Result<u64> {
+            let b = batch(commit_ts);
+            let mut s = WalV8PointAdmissionScratch::new(owner.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?);
+            owner.prepare_point_admission_resources(&mut s)?;
+            let job = owner.admit_prepared_point_batch(s, b.commit_ts, b.recorded_at)?;
+            let ticket = job.assignment().segment_ticket;
+            job.finish()?;
+            Ok(ticket)
+        };
+
+        let wait_with_timeout = |tickets: Vec<u64>| -> Result<()> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let writer_arc = Arc::clone(&owner.writer);
+            std::thread::spawn(move || {
+                let res = tickets
+                    .into_iter()
+                    .try_for_each(|t| writer_arc.wait_durable(t).map(|_| ()));
+                let _ = tx.send(res);
+            });
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|e| anyhow::anyhow!("timed out waiting for writev coalesce worker: {e}"))?
+        };
+
+        // C=1 single write must complete without waiting for coalescing target.
+        let t_c1 = submit_one(10)?;
+        wait_with_timeout(vec![t_c1])?;
+
+        // Concurrent burst of 8 writes must coalesce/drain and shut down cleanly.
+        let mut tickets = Vec::with_capacity(8);
+        for i in 1..=8_u64 {
+            tickets.push(submit_one(10 + i * 10)?);
+        }
+        wait_with_timeout(tickets)?;
+        drop(owner);
         Ok(())
     }
 
