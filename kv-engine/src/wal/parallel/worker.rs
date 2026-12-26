@@ -1381,6 +1381,11 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
         let _ = buffers;
     }
 
+    #[cfg(feature = "bench")]
+    fn on_data_sqe_staged(&mut self, diag: DataSqeStageDiagnostics) {
+        let _ = diag;
+    }
+
     #[cfg(test)]
     fn record_test_data_writev_sqe(&mut self, _buffers: usize) {}
 
@@ -1532,6 +1537,27 @@ pub(crate) struct WorkerRebaseCursor {
     pub(crate) generation: u64,
 }
 
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DataSqeStopReason {
+    MaxIovecs,
+    QueueEmpty,
+    OffsetGap,
+    MaxBytes,
+    Poisoned,
+    WritevDisabled,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DataSqeStageDiagnostics {
+    pub(crate) frames_in_sqe: usize,
+    pub(crate) ready_frames_before: usize,
+    pub(crate) contiguous_ready_frames: usize,
+    pub(crate) stop_reason: DataSqeStopReason,
+    pub(crate) data_sqe_inflight: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WriteSubmission {
     request_id: RequestId,
@@ -1542,6 +1568,8 @@ pub(crate) struct WriteSubmission {
     write_len: usize,
     iovecs_ptr: Option<*const libc::iovec>,
     iovecs_len: u32,
+    #[cfg(feature = "bench")]
+    writev_diag: DataSqeStageDiagnostics,
 }
 
 struct CoalescedDataSqe {
@@ -1790,6 +1818,8 @@ pub(crate) struct WorkerCore<B: WorkerBuffer> {
     outstanding_sqes: usize,
     poison_ticket: Option<u64>,
     last_rebase_generation: Option<u64>,
+    #[cfg(feature = "bench")]
+    ready_write_count: usize,
 }
 
 impl<B: WorkerBuffer> WorkerCore<B> {
@@ -1828,6 +1858,8 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             outstanding_sqes: 0,
             poison_ticket: None,
             last_rebase_generation: None,
+            #[cfg(feature = "bench")]
+            ready_write_count: 0,
         }
     }
 
@@ -2024,6 +2056,10 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     ticket_timeline: write.ticket_timeline,
                 },
             );
+            #[cfg(feature = "bench")]
+            {
+                self.ready_write_count += 1;
+            }
         }
 
         self.next_group_id = next_group_id;
@@ -2166,6 +2202,10 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             let Some((index, group_id, request_id, next_ready_index)) = selected else {
                 break;
             };
+            #[cfg(feature = "bench")]
+            let ready_frames_before = self.ready_write_count;
+            #[cfg(feature = "bench")]
+            let data_sqe_inflight = self.inflight_data_sqe_count();
             let (lead_buffer_id, lead_buffer_ptr, lead_file_offset, lead_write_len) = {
                 let write = self
                     .writes
@@ -2173,6 +2213,10 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     .expect("selected write exists");
                 let buffer = write.buffer.as_ref().expect("ready write owns buffer");
                 write.state = WriteState::Staged;
+                #[cfg(feature = "bench")]
+                {
+                    self.ready_write_count -= 1;
+                }
                 (
                     write.buffer_id,
                     buffer.as_ptr(),
@@ -2184,6 +2228,8 @@ impl<B: WorkerBuffer> WorkerCore<B> {
 
             let mut total_write_len = lead_write_len;
             let mut last_group_id = group_id;
+            #[cfg(feature = "bench")]
+            let writev_diag_stop_info: (usize, usize, DataSqeStopReason);
             let (iovecs_ptr, iovecs_len) = if self.data_writev_max_iovecs > 1 {
                 let mut coalesced: Option<CoalescedDataSqe> = None;
                 let mut cur_end = lead_file_offset.saturating_add(lead_write_len as u64);
@@ -2233,6 +2279,10 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                                 .expect("ready write owns buffer")
                                 .as_ptr();
                             write.state = WriteState::Staged;
+                            #[cfg(feature = "bench")]
+                            {
+                                core.ready_write_count -= 1;
+                            }
                             buf_ptr
                         };
                         core.advance_group_next_ready(gid, *cur_end, next_idx);
@@ -2304,6 +2354,138 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     );
                 }
 
+                #[cfg(feature = "bench")]
+                {
+                    let frames_in_sqe = coalesced.as_ref().map_or(1, |c| c.members.len());
+                    let (contiguous_ready_frames, stop_reason) = if frames_in_sqe
+                        >= self.data_writev_max_iovecs
+                    {
+                        const MAX_EXTRA_SCAN: usize = 256;
+                        let mut extra = 0usize;
+                        let mut scan_end = cur_end;
+                        let mut scan_gid = last_group_id;
+                        let mut scan_idx =
+                            self.groups.get(&scan_gid).map_or(0, |g| g.next_ready_index);
+                        while extra < MAX_EXTRA_SCAN {
+                            let next_in_group = self.groups.get(&scan_gid).and_then(|g| {
+                                if self.poison_ticket.is_some_and(|p| g.tickets.start >= p) {
+                                    return None;
+                                }
+                                let glen = (g.request_ids.end - g.request_ids.start) as usize;
+                                if scan_idx >= glen {
+                                    return None;
+                                }
+                                let rid = RequestId(g.request_ids.start + scan_idx as u64);
+                                self.writes.get(&rid).and_then(|w| {
+                                    (w.state == WriteState::Ready && w.file_offset == scan_end)
+                                        .then_some(w.write_len)
+                                })
+                            });
+                            if let Some(wlen) = next_in_group {
+                                scan_end = scan_end.saturating_add(wlen as u64);
+                                scan_idx += 1;
+                                extra += 1;
+                                continue;
+                            }
+                            let Some(next_gid) = self.ready_by_offset.get(&scan_end).copied()
+                            else {
+                                break;
+                            };
+                            if next_gid == scan_gid {
+                                break;
+                            }
+                            let next_group =
+                                self.groups.get(&next_gid).expect("indexed group exists");
+                            if self
+                                .poison_ticket
+                                .is_some_and(|p| next_group.tickets.start >= p)
+                            {
+                                break;
+                            }
+                            scan_gid = next_gid;
+                            scan_idx = next_group.next_ready_index;
+                            let glen = (next_group.request_ids.end - next_group.request_ids.start)
+                                as usize;
+                            if scan_idx >= glen {
+                                break;
+                            }
+                            let rid = RequestId(next_group.request_ids.start + scan_idx as u64);
+                            let Some(wlen) = self.writes.get(&rid).and_then(|w| {
+                                (w.state == WriteState::Ready && w.file_offset == scan_end)
+                                    .then_some(w.write_len)
+                            }) else {
+                                break;
+                            };
+                            scan_end = scan_end.saturating_add(wlen as u64);
+                            scan_idx += 1;
+                            extra += 1;
+                        }
+                        (frames_in_sqe + extra, DataSqeStopReason::MaxIovecs)
+                    } else if self.ready_write_count == 0 {
+                        (frames_in_sqe, DataSqeStopReason::QueueEmpty)
+                    } else {
+                        let group_reason = self.groups.get(&last_group_id).and_then(|g| {
+                            let glen = (g.request_ids.end - g.request_ids.start) as usize;
+                            if g.next_ready_index >= glen {
+                                return None;
+                            }
+                            if self.poison_ticket.is_some_and(|p| g.tickets.start >= p) {
+                                return Some(DataSqeStopReason::Poisoned);
+                            }
+                            let rid = RequestId(g.request_ids.start + g.next_ready_index as u64);
+                            self.writes.get(&rid).and_then(|w| {
+                                if w.state != WriteState::Ready {
+                                    return None;
+                                }
+                                if w.file_offset != cur_end {
+                                    Some(DataSqeStopReason::OffsetGap)
+                                } else if total_write_len
+                                    .checked_add(w.write_len)
+                                    .is_none_or(|n| n > i32::MAX as usize)
+                                {
+                                    Some(DataSqeStopReason::MaxBytes)
+                                } else {
+                                    Some(DataSqeStopReason::OffsetGap)
+                                }
+                            })
+                        });
+                        let reason = if let Some(r) = group_reason {
+                            r
+                        } else if let Some(&next_gid) = self.ready_by_offset.get(&cur_end) {
+                            let g = self.groups.get(&next_gid).expect("indexed group exists");
+                            if self.poison_ticket.is_some_and(|p| g.tickets.start >= p) {
+                                DataSqeStopReason::Poisoned
+                            } else {
+                                let rid =
+                                    RequestId(g.request_ids.start + g.next_ready_index as u64);
+                                if self.writes.get(&rid).is_some_and(|w| {
+                                    w.state == WriteState::Ready
+                                        && w.file_offset == cur_end
+                                        && total_write_len
+                                            .checked_add(w.write_len)
+                                            .is_none_or(|n| n > i32::MAX as usize)
+                                }) {
+                                    DataSqeStopReason::MaxBytes
+                                } else {
+                                    DataSqeStopReason::OffsetGap
+                                }
+                            }
+                        } else if let Some(poison) = self.poison_ticket
+                            && self.group_order.iter().any(|gid| {
+                                self.groups.get(gid).is_some_and(|g| {
+                                    g.tickets.start >= poison && g.file_range.start == cur_end
+                                })
+                            })
+                        {
+                            DataSqeStopReason::Poisoned
+                        } else {
+                            DataSqeStopReason::OffsetGap
+                        };
+                        (frames_in_sqe, reason)
+                    };
+                    writev_diag_stop_info = (frames_in_sqe, contiguous_ready_frames, stop_reason);
+                }
+
                 if let Some(mut coalesced) = coalesced {
                     coalesced.total_write_len = total_write_len;
                     let ptr = coalesced.iovecs.as_ptr();
@@ -2314,9 +2496,24 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     (None, 0)
                 }
             } else {
+                #[cfg(feature = "bench")]
+                {
+                    writev_diag_stop_info = (1, 1, DataSqeStopReason::WritevDisabled);
+                }
                 (None, 0)
             };
 
+            #[cfg(feature = "bench")]
+            let writev_diag = {
+                let (frames_in_sqe, contiguous_ready_frames, stop_reason) = writev_diag_stop_info;
+                DataSqeStageDiagnostics {
+                    frames_in_sqe,
+                    ready_frames_before,
+                    contiguous_ready_frames,
+                    stop_reason,
+                    data_sqe_inflight,
+                }
+            };
             let submission = WriteSubmission {
                 request_id,
                 group_id,
@@ -2326,6 +2523,8 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 write_len: total_write_len,
                 iovecs_ptr,
                 iovecs_len,
+                #[cfg(feature = "bench")]
+                writev_diag,
             };
             self.staged_sqes += 1;
             let last_group_index = if last_group_id == group_id {
@@ -2973,6 +3172,10 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     .expect("group write exists");
                 if write.state == WriteState::Ready {
                     write.state = WriteState::Cancelled;
+                    #[cfg(feature = "bench")]
+                    {
+                        self.ready_write_count -= 1;
+                    }
                     if self.data_writev_max_iovecs > 1 {
                         self.ready_by_offset.remove(&write.file_offset);
                     }
@@ -3109,6 +3312,10 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             }
         }
         self.ready_by_offset.clear();
+        #[cfg(feature = "bench")]
+        {
+            self.ready_write_count = 0;
+        }
         for (group_id, cancelled_writes) in cancelled_by_group {
             let group = self
                 .groups
@@ -3304,6 +3511,14 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             debug_assert!(self.active_durability_op_count() <= self.max_active_durability_ops);
             debug_assert!(self.staged_sqes + self.outstanding_sqes <= MAX_OUTSTANDING_SQES);
             debug_assert!(self.stage_cursor < self.group_order.len().max(1));
+            #[cfg(feature = "bench")]
+            debug_assert_eq!(
+                self.ready_write_count,
+                self.writes
+                    .values()
+                    .filter(|w| w.state == WriteState::Ready)
+                    .count()
+            );
 
             if self.allow_out_of_order_groups {
                 for (index, first_id) in self.group_order.iter().enumerate() {
@@ -4730,6 +4945,12 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                 handler.on_test_sqes_staged(&staged_sqes);
             }
             for staged in staged_sqes.drain(..) {
+                #[cfg(feature = "bench")]
+                if let StagedSqe::Data(ref submission) = staged
+                    && let Some(handler) = durability_handler.as_deref_mut()
+                {
+                    handler.on_data_sqe_staged(submission.writev_diag);
+                }
                 #[cfg(test)]
                 if let StagedSqe::Data(ref submission) = staged
                     && submission.iovecs_ptr.is_some()
@@ -10951,6 +11172,14 @@ mod tests {
             write_len: DIRECT_IO_ALIGNMENT,
             iovecs_ptr: None,
             iovecs_len: 0,
+            #[cfg(feature = "bench")]
+            writev_diag: super::DataSqeStageDiagnostics {
+                frames_in_sqe: 1,
+                ready_frames_before: 1,
+                contiguous_ready_frames: 1,
+                stop_reason: super::DataSqeStopReason::WritevDisabled,
+                data_sqe_inflight: 0,
+            },
         });
         let (_, buffered_data_sqe) =
             super::build_staged_sqe(data, None, super::WalSqeDurabilityMode::BufferedFsync)?;
@@ -10965,6 +11194,14 @@ mod tests {
             write_len: DIRECT_IO_ALIGNMENT,
             iovecs_ptr: None,
             iovecs_len: 0,
+            #[cfg(feature = "bench")]
+            writev_diag: super::DataSqeStageDiagnostics {
+                frames_in_sqe: 1,
+                ready_frames_before: 1,
+                contiguous_ready_frames: 1,
+                stop_reason: super::DataSqeStopReason::WritevDisabled,
+                data_sqe_inflight: 0,
+            },
         });
         let (_, direct_data_sqe) =
             super::build_staged_sqe(data_dsync, None, super::WalSqeDurabilityMode::DirectDsync)?;
@@ -11614,6 +11851,135 @@ mod tests {
             .map_err(|e| anyhow!("stage 600: {e:?}"))?;
         assert_eq!(staged.len(), super::MAX_OUTSTANDING_SQES);
         assert_eq!(core.staged_sqes, super::MAX_OUTSTANDING_SQES);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn writev_stage_diagnostics_classify_reasons_contiguity_and_inflight() -> Result<()> {
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        // 1) WritevDisabled
+        let mut core_off = WorkerCore::with_limits(true, 16);
+        core_off
+            .enqueue(make_group(0..1, 4096, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue off: {e:?}"))?;
+        let off_staged = core_off
+            .stage_writes(1)
+            .map_err(|e| anyhow!("stage off: {e:?}"))?;
+        assert_eq!(
+            off_staged[0].writev_diag,
+            super::DataSqeStageDiagnostics {
+                frames_in_sqe: 1,
+                ready_frames_before: 1,
+                contiguous_ready_frames: 1,
+                stop_reason: super::DataSqeStopReason::WritevDisabled,
+                data_sqe_inflight: 0,
+            }
+        );
+
+        // 2) QueueEmpty (2 contiguous frames drained together, inflight=0)
+        let mut core_empty = WorkerCore::with_limits(true, 16);
+        core_empty.set_data_writev_max_iovecs(4);
+        core_empty
+            .enqueue(make_group(0..1, 4096, 2, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue empty: {e:?}"))?;
+        let empty_staged = core_empty
+            .stage_writes(1)
+            .map_err(|e| anyhow!("stage empty: {e:?}"))?;
+        assert_eq!(
+            empty_staged[0].writev_diag,
+            super::DataSqeStageDiagnostics {
+                frames_in_sqe: 2,
+                ready_frames_before: 2,
+                contiguous_ready_frames: 2,
+                stop_reason: super::DataSqeStopReason::QueueEmpty,
+                data_sqe_inflight: 0,
+            }
+        );
+
+        // 3) OffsetGap (Case A: 3 ready frames total, 2 contiguous + 1 gapped)
+        let mut core_gap = WorkerCore::with_limits(true, 16);
+        core_gap.set_data_writev_max_iovecs(4);
+        core_gap
+            .enqueue(make_group(0..1, 4096, 2, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue gap0: {e:?}"))?;
+        core_gap
+            .enqueue(make_group(1..2, 16384, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue gap1: {e:?}"))?;
+        let gap_staged = core_gap
+            .stage_writes(1)
+            .map_err(|e| anyhow!("stage gap: {e:?}"))?;
+        assert_eq!(
+            gap_staged[0].writev_diag,
+            super::DataSqeStageDiagnostics {
+                frames_in_sqe: 2,
+                ready_frames_before: 3,
+                contiguous_ready_frames: 2,
+                stop_reason: super::DataSqeStopReason::OffsetGap,
+                data_sqe_inflight: 0,
+            }
+        );
+        // Mark first SQE submitted so next stage observes data_sqe_inflight == 1.
+        core_gap
+            .mark_submitted(gap_staged[0].request_id)
+            .map_err(|e| anyhow!("mark submitted: {e:?}"))?;
+        let gap_staged2 = core_gap
+            .stage_writes(1)
+            .map_err(|e| anyhow!("stage gap2: {e:?}"))?;
+        assert_eq!(gap_staged2[0].writev_diag.data_sqe_inflight, 1);
+        assert_eq!(
+            gap_staged2[0].writev_diag.stop_reason,
+            super::DataSqeStopReason::QueueEmpty
+        );
+
+        // 4) MaxIovecs with contiguous_ready_frames (5) > max_iovecs (2)
+        let mut core_cap = WorkerCore::with_limits(true, 16);
+        core_cap.set_data_writev_max_iovecs(2);
+        core_cap
+            .enqueue(make_group(0..1, 4096, 3, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue cap0: {e:?}"))?;
+        core_cap
+            .enqueue(make_group(1..2, 16384, 2, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue cap1: {e:?}"))?;
+        let cap_staged = core_cap
+            .stage_writes(1)
+            .map_err(|e| anyhow!("stage cap: {e:?}"))?;
+        assert_eq!(
+            cap_staged[0].writev_diag,
+            super::DataSqeStageDiagnostics {
+                frames_in_sqe: 2,
+                ready_frames_before: 5,
+                contiguous_ready_frames: 5,
+                stop_reason: super::DataSqeStopReason::MaxIovecs,
+                data_sqe_inflight: 0,
+            }
+        );
+
+        // 5) Poisoned contiguous successor stops coalescing with StopReason::Poisoned
+        let mut core_poison = WorkerCore::with_limits(true, 16);
+        core_poison.set_data_writev_max_iovecs(4);
+        core_poison
+            .enqueue(make_group(0..1, 4096, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue p0: {e:?}"))?;
+        core_poison
+            .enqueue(make_group(1..2, 8192, 1, 4096, &drops))
+            .map_err(|e| anyhow!("enqueue p1: {e:?}"))?;
+        core_poison.poison_ticket = Some(1);
+        core_poison.ready_by_offset.remove(&8192);
+        let poison_staged = core_poison
+            .stage_writes(1)
+            .map_err(|e| anyhow!("stage poison: {e:?}"))?;
+        assert_eq!(
+            poison_staged[0].writev_diag,
+            super::DataSqeStageDiagnostics {
+                frames_in_sqe: 1,
+                ready_frames_before: 2,
+                contiguous_ready_frames: 1,
+                stop_reason: super::DataSqeStopReason::Poisoned,
+                data_sqe_inflight: 0,
+            }
+        );
         Ok(())
     }
 }
