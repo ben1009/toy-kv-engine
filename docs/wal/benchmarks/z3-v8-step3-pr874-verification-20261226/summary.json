@@ -1,0 +1,63 @@
+{
+  "complete": true,
+  "planned_runs": 22,
+  "completed_runs": 22,
+  "source_sha_a": "bb4a74f958812113b0c91db7ae40a41d3003e031",
+  "source_sha_b": "b4ef08bf34bf995c0662d0c96f95d982f3fb7edd",
+  "source_sha_c": "b23c53e1f06ce08a47bfa0b6c2fc5884364c6f8a",
+  "builds": {
+    "a_release": {
+      "arm": "a",
+      "sha": "bb4a74f958812113b0c91db7ae40a41d3003e031",
+      "path": "/mnt/test-ssd/work/bins/write-perf-bb4a74f9-a_release",
+      "sha256": "e1c524c511a432d0560d124f8e12d0ba7bdee04ed633ad3041a587be6209cd21",
+      "build_secs": 54.38,
+      "feature_args": [
+        "--no-default-features"
+      ]
+    },
+    "b_release": {
+      "arm": "b",
+      "sha": "b4ef08bf34bf995c0662d0c96f95d982f3fb7edd",
+      "path": "/mnt/test-ssd/work/bins/write-perf-b4ef08bf-b_release",
+      "sha256": "2f478f247935b8bd201a4a36e89e970c63194cd7acded64a7848cfc95dbc43b1",
+      "build_secs": 37.22,
+      "feature_args": [
+        "--no-default-features"
+      ]
+    },
+    "b_bench": {
+      "arm": "b",
+      "sha": "b4ef08bf34bf995c0662d0c96f95d982f3fb7edd",
+      "path": "/mnt/test-ssd/work/bins/write-perf-b4ef08bf-b_bench",
+      "sha256": "4d9509a6e50e3c7caa5c7eda794814f27244e50302ff4caca5aa2e66ccaecad7",
+      "build_secs": 46.77,
+      "feature_args": [
+        "--features",
+        "bench"
+      ]
+    },
+    "c_release": {
+      "arm": "c",
+      "sha": "b23c53e1f06ce08a47bfa0b6c2fc5884364c6f8a",
+      "path": "/mnt/test-ssd/work/bins/write-perf-b23c53e1-c_release",
+      "sha256": "830c18e08a2d4c21dbc5df9745eb4243f722e2f5fbf3a2d3f1541bfb18ea1921",
+      "build_secs": 37.67,
+      "feature_args": [
+        "--no-default-features"
+      ]
+    },
+    "c_bench": {
+      "arm": "c",
+      "sha": "b23c53e1f06ce08a47bfa0b6c2fc5884364c6f8a",
+      "path": "/mnt/test-ssd/work/bins/write-perf-b23c53e1-c_bench",
+      "sha256": "af43712516cd0553832bda5de0c5e443b568b5bccaec3602a343ebeefa3c4c76",
+      "build_secs": 41.17,
+      "feature_args": [
+        "--features",
+        "bench"
+      ]
+    }
+  },
+  "timestamp_utc": "2026-12-26T02:20:43.163234+00:00"
+}
