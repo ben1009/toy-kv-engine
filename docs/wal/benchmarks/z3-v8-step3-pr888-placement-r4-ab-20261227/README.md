@@ -12,11 +12,11 @@ See [PR #887](../z3-v8-step3-pr886-retire-r3-ab-20261226/README.md) for R3, [PR 
 1. **R4 measurably lowered placement CPU per ticket, while overall Release TPS stayed flat (`−0.86%` to `+1.02%`)**:
    - On un-sampled diagnostics (`wal_io_end − wal_io_start`), `worker_deferred_placement_cpu_ns / placed_tickets` dropped **`−5.09%`** on `1 KiB` (`715.85 → 679.44 ns/ticket`) and **`−4.33%`** on `256 B` (`618.25 → 591.50 ns/ticket`).
    - In Suite 3 Release `perf` (`wal-io-worker` user-space self weight), `drain_contiguous_packed_nonblocking` fell from **`0.29%` (`3.33%` norm) → `0.19%` (`2.21%` norm)** on `1 KiB` and **`0.32%` (`4.14%` norm) → `0.10%` (`1.24%` norm)** on `256 B`; `try_place_admitted_tickets_batch` fell from **`0.12%` (`1.38%` norm) → `0.05%` (`0.58%` norm)** and **`0.15%` (`1.94%` norm) → `0.08%` (`0.99%` norm)**; `SmallVec` dropped off the `1 KiB` symbol list (`0.02% → not listed`).
-   - On `1 KiB C512 T12` diagnostics, faster placement caused the worker loop to drain slightly smaller batches (`queue_empty` `99.67% → 99.87%`), emitting **`+12.84%` more DATA SQEs** (`39,675 → 44,771`, `frames/SQE` `4.22 → 3.75`), **`+6.26%` more `fdatasync`s** (`10,515 → 11,173`, `tickets/durability_group` `46.34 → 43.45`), and **`+35.09%` more solo frames** (`778 → 1,051`), which offset the ~36 ns/ticket placement saving.
+   - On `1 KiB C512 T12` diagnostics (`n = 1`), the Arm B run showed `queue_empty` `99.67% → 99.87%`, **`+12.84%` more DATA SQEs** (`39,675 → 44,771`, `frames/SQE` `4.22 → 3.75`), **`+6.26%` more `fdatasync`s** (`10,515 → 11,173`, `tickets/durability_group` `46.34 → 43.45`), and **`+35.09%` more solo frames** (`778 → 1,051`). These single-run observations are consistent with a batching-regression hypothesis (faster local processing draining smaller batches per submit, with extra I/O overhead offsetting the ~36 ns/ticket placement saving), though `n = 1` diagnostics alone do not conclusively prove placement speedup directly caused the SQE increase.
 2. **Release A/B summary (3 interleaved pairs per cell)**:
    - `c512_1k_t8`: **`+1.02%`** TPS (`2/3`), P99 `−1.36%` (`2/3`), Worker µs/op `−1.26%` (`2/3`).
    - `c16_1k`: **`+0.34%`** TPS (`2/3`), P99 `−1.83%` (`3/3`), Max `−26.54%` (`3/3`).
-   - `pitr_c512_1k_512m_t8`: **`+0.08%`** TPS (`2/3`), P99 `−2.64%` (`3/3`), Max `+8.82%` (`0/3`).
+   - `pitr_c512_1k_512m_t8`: **`+0.08%`** TPS (`2/3`), P99 `−2.64%` (`3/3`); watch item: `P99.9` (`+2.64%`, `0/3`, `39.10 → 40.13 ms`) and `Max` (`+8.82%`, `0/3`, `49.61 → 53.98 ms`) both regressed and should continue to be monitored in the next round.
    - `c512_256b_t12`: **`−0.27%`** TPS (`1/3`), P99 `+2.13%` (`1/3`), Max `−17.09%` (`3/3`).
    - `c512_1k_t12`: **`−0.86%`** TPS (`1/3`), P99 `+2.55%` (`1/3`), Max `−4.31%` (`2/3`).
 3. **Saturation, in-flight load, and SSD headroom (`C512 T12`)**:
@@ -40,7 +40,7 @@ See [PR #887](../z3-v8-step3-pr886-retire-r3-ab-20261226/README.md) for R3, [PR 
   - `b_release` (`--no-default-features`): `sha256=83e2f916ac27eae735caea69e58db43f3769977a81e2732153f875accba99569` (`47.99s`)
   - `a_bench` (`--features bench`): `sha256=02c0197f46688466c197cc1ed447b26a1728697fccb08c72a8e606c34bd6371e` (`51.63s`)
   - `b_bench` (`--features bench`): `sha256=bd17c6779fdfd61a59f5f90f9fea83c262767b889997ebc9a3c82034c66a0ffa` (`51.81s`)
-- **Runner**: `run_r4_ab_z3.py` (38 planned / 38 completed runs, `rc = 0`; `builds.json`, `runs.csv`, and `summary.json` copied verbatim from the verified archive; `runs.csv` cross-checked against `result.json` with `0` mismatches across `38/38` rows).
+- **Runner & archived counters**: `run_r4_ab_z3.py` (38 planned / 38 completed runs, `rc = 0`; `builds.json`, `runs.csv`, and `summary.json` copied verbatim from the verified archive; `runs.csv` cross-checked against `result.json` with `0` mismatches across `38/38` rows; [`diag_counters.json`](diag_counters.json) archives the raw un-sampled `wal_io_end − wal_io_start` deltas, pipeline saturation fields, and 19-stage `worker_cpu` snapshots for all 4 diagnostic runs so Suite 2 tables can be independently recomputed from the repository).
 - **Verified archive (retained locally off-repo)**: `step3-r4-ab-z3-results.tar.gz` (`116 KiB`, `sha256sum = 3023d614922d5582d3df9b27578d2849f61458788889852acfce270834244ef5`; `complete: true`, `failed: false`, `runs_started: 38`, `38/38` `result.json` + `run-metadata.json` verified `rc = 0`, `4/4` `perf-worker-self.txt` reports non-empty).
 - **Cloud cleanup verification**: `terraform destroy` reported `Destroy complete! Resources: 5 destroyed.`; all 5 `gcloud` checks (`instances`, `disks`, `firewall-rules`, `networks`, `networks subnets`) returned empty.
 
@@ -67,7 +67,7 @@ Per-rep TPS values (from `runs.csv`):
 
 ## Suite 2: Diagnostics (`--features bench`, 4 runs, `n = 1`)
 
-> Diagnostic runs (`--profile --mutex-lock-sample-every 64`, `TOYKV_WAL_V8_WORKER_CPU_SAMPLE_EVERY=64`) are strictly for internal attribution, not unprofiled throughput scores.
+> Diagnostic runs (`--profile --mutex-lock-sample-every 64`, `TOYKV_WAL_V8_WORKER_CPU_SAMPLE_EVERY=64`) are strictly for internal attribution, not unprofiled throughput scores. Raw deltas, saturation fields, and 19-stage `worker_cpu` snapshots are archived in [`diag_counters.json`](diag_counters.json).
 
 ### Un-sampled Placement, Encode & Batching Counters (`wal_io_end − wal_io_start`)
 
@@ -144,8 +144,10 @@ User-space `cpu-clock:u` at `397 Hz` with `dwarf,8192` (~`4K` samples per run, `
 
 ## Next Steps
 
-1. **Keep R4 as a clean placement cleanup** (reusable scratch buffers, stack-borrowed packed records, single-modulo contiguous ring updates). Defer per-ticket `cell.payload` mutex locking in `TicketProgressRing::update_placed_cell` for later progress-ring evaluation.
-2. **Continue single-worker optimization** (`1 KiB` Release worker cost is **`3,401 ns/op`**; reaching 350k TPS on one core requires **`≤ 2,857 ns/op`**, a further **`−16.0%`** reduction):
-   - **R5 — decompose `other`** (`12.42%` / `15.73%`, constant **`~5,281–5,320 ns/loop`**): attribute uninstrumented worker-loop overhead before optimizing.
-   - **R6 — `io_uring` submit/durability/completion** (`~27%–29%` combined: `ring_submit` `10.37%` / `10.50%`, `durability` `8.05%` / `10.25%`, `completion` `9.04%` / `8.73%`): investigate fixed per-submit/per-reap costs and why faster placement increased DATA SQEs by `+12.84%` and `fdatasync`s by `+6.26%`.
-   - **R7 — `wakeup`** (`5.45%` / `6.49%`, `302.0` / `332.9 ns/ticket`): reduce per-ticket wakeup overhead.
+1. **Keep R4 as a clean placement cleanup** (reusable scratch buffers, stack-borrowed packed records, single-modulo contiguous ring updates).
+2. **Continue single-worker optimization with adjusted priorities** (`1 KiB` Release worker cost is **`3,401 ns/op`**; reaching 350k TPS on one core requires **`≤ 2,857 ns/op`**, a further **`−16.0%`** reduction):
+   - **R5 — decompose `other`** (`12.42%` / `15.73%`, constant **`~5,281–5,320 ns/loop`**): clarify remaining unattributed worker-loop CPU before further optimizing.
+   - **R6 — `io_uring` submission & batching efficiency** (`ring_submit` + `durability` + `completion` combined **`27.47%`** on `1 KiB` [`10.37%` + `8.05%` + `9.04%`, `27.46%` from rounded shares] and **`29.48%`** on `256 B` [`10.50%` + `10.25%` + `8.73%`]): reduce per-ticket cost while preserving sufficiently large submission batches.
+   - **R7 — `wakeup` & per-ticket lock overhead** (`wakeup` `5.45%` / `6.49%`, `302.0` / `332.9 ns/ticket`, plus per-ticket `cell.payload` mutex lock/unlock in `TicketProgressRing::update_placed_cell`).
+   - **RFC — single-WAL multi-worker hardware scaling design**: explicitly design around preserving batching efficiency as worker count grows.
+3. **Tail-latency watch item**: monitor `pitr_c512_1k_512m_t8` `P99.9` (`+2.64%`, `0/3`) and `Max` (`+8.82%`, `0/3`) in the next round.
