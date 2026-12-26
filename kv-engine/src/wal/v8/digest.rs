@@ -4,7 +4,7 @@ use anyhow::{Result, bail, ensure};
 use blake3::Hasher;
 
 #[cfg(all(feature = "bench", target_os = "linux"))]
-pub(crate) fn thread_cpu_time_ns() -> u64 {
+pub(crate) fn thread_cpu_time_ns_raw() -> u64 {
     let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
     // SAFETY: `clock_gettime` initializes the supplied timespec on success.
     if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr()) } != 0 {
@@ -20,8 +20,14 @@ pub(crate) fn thread_cpu_time_ns() -> u64 {
 }
 
 #[cfg(all(feature = "bench", not(target_os = "linux")))]
-pub(crate) fn thread_cpu_time_ns() -> u64 {
+pub(crate) fn thread_cpu_time_ns_raw() -> u64 {
     0
+}
+
+#[cfg(feature = "bench")]
+pub(crate) fn thread_cpu_time_ns() -> u64 {
+    crate::wal::worker_cpu::record_auxiliary_clock_read();
+    thread_cpu_time_ns_raw()
 }
 
 pub(crate) const WAL_V8_DIGEST_LEN: usize = 32;

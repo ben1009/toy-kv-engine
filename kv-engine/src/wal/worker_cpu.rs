@@ -1,5 +1,5 @@
 //! Exclusive thread CPU samples over whole worker iterations.
-use super::v8::digest::thread_cpu_time_ns;
+use super::v8::digest::{thread_cpu_time_ns, thread_cpu_time_ns_raw};
 use parking_lot::Mutex;
 use std::{
     cell::RefCell,
@@ -25,7 +25,8 @@ pub struct Work {
     pub buffer_recycles: u64,
     pub wakeups: u64,
     pub empty_cq_polls: u64,
-    pub clock_reads: u64,
+    pub sampler_clock_reads: u64,
+    pub auxiliary_clock_reads: u64,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -131,7 +132,7 @@ impl Sample {
     }
 
     fn finish(mut self, now: u64) -> Option<Snapshot> {
-        self.total.work.clock_reads += 1;
+        self.total.work.sampler_clock_reads += 1;
         self.switch(|s| &mut s.other, now);
         if !self.valid {
             return None;
@@ -143,14 +144,22 @@ impl Sample {
 }
 thread_local! {static ACTIVE:RefCell<Option<Sample>>=const {RefCell::new(None)};}
 
+pub(crate) fn record_auxiliary_clock_read() {
+    ACTIVE.with_borrow_mut(|slot| {
+        if let Some(s) = slot {
+            s.total.work.auxiliary_clock_reads += 1;
+        }
+    });
+}
+
 // A nested scope pauses its parent until drop, including early returns.
 pub(crate) struct Scope(Option<Select>);
 pub(crate) fn enter(stage: Select) -> Scope {
     Scope(ACTIVE.with_borrow_mut(|slot| {
         slot.as_mut().map(|s| {
             stage(&mut s.total.stages).calls += 1;
-            s.total.work.clock_reads += 1;
-            s.switch(stage, thread_cpu_time_ns())
+            s.total.work.sampler_clock_reads += 1;
+            s.switch(stage, thread_cpu_time_ns_raw())
         })
     }))
 }
@@ -161,8 +170,8 @@ impl Scope {
             ACTIVE.with_borrow_mut(|slot| {
                 if let Some(s) = slot {
                     next(&mut s.total.stages).calls += 1;
-                    s.total.work.clock_reads += 1;
-                    s.switch(next, thread_cpu_time_ns());
+                    s.total.work.sampler_clock_reads += 1;
+                    s.switch(next, thread_cpu_time_ns_raw());
                 }
             });
         }
@@ -174,8 +183,8 @@ impl Drop for Scope {
         if let Some(stage) = self.0 {
             ACTIVE.with_borrow_mut(|slot| {
                 if let Some(s) = slot {
-                    s.total.work.clock_reads += 1;
-                    s.switch(stage, thread_cpu_time_ns());
+                    s.total.work.sampler_clock_reads += 1;
+                    s.switch(stage, thread_cpu_time_ns_raw());
                 }
             });
         }
@@ -185,19 +194,12 @@ impl Drop for Scope {
 // Reuse the two existing codec clock reads. Split the enclosing placement
 // interval at those timestamps so codec time never appears in both stages.
 pub(crate) fn codec_elapsed(stage: Select, start: u64) -> u64 {
-    codec_interval_impl(stage, start, thread_cpu_time_ns(), true)
+    codec_interval(stage, start, thread_cpu_time_ns())
 }
-#[cfg(test)]
 fn codec_interval(stage: Select, start: u64, end: u64) -> u64 {
-    codec_interval_impl(stage, start, end, false)
-}
-fn codec_interval_impl(stage: Select, start: u64, end: u64, count_clock_read: bool) -> u64 {
     ACTIVE.with_borrow_mut(|slot| {
         if let Some(s) = slot {
             stage(&mut s.total.stages).calls += 1;
-            if count_clock_read {
-                s.total.work.clock_reads += 1;
-            }
             let parent = s.switch(stage, start);
             s.switch(parent, end);
         }
@@ -209,16 +211,16 @@ fn calibrate_clock_read_ns() -> u64 {
     const WARMUP: usize = 16;
     const SAMPLES: u64 = 256;
     for _ in 0..WARMUP {
-        std::hint::black_box(thread_cpu_time_ns());
+        std::hint::black_box(thread_cpu_time_ns_raw());
     }
-    let start = thread_cpu_time_ns();
+    let start = thread_cpu_time_ns_raw();
     if start == 0 {
         return 0;
     }
     for _ in 0..SAMPLES {
-        std::hint::black_box(thread_cpu_time_ns());
+        std::hint::black_box(thread_cpu_time_ns_raw());
     }
-    let end = thread_cpu_time_ns();
+    let end = thread_cpu_time_ns_raw();
     end.saturating_sub(start) / (SAMPLES + 1)
 }
 
@@ -274,9 +276,9 @@ impl Sampler {
             return None;
         }
         let wall = Instant::now();
-        let start = thread_cpu_time_ns();
+        let start = thread_cpu_time_ns_raw();
         let mut total = self.total;
-        total.work.clock_reads += 1;
+        total.work.sampler_clock_reads += 1;
         ACTIVE.set(Some(Sample {
             start,
             last: start,
@@ -295,7 +297,7 @@ pub(crate) struct Iteration<'a> {
 
 impl Drop for Iteration<'_> {
     fn drop(&mut self) {
-        let end = thread_cpu_time_ns();
+        let end = thread_cpu_time_ns_raw();
         if let Some(mut total) = ACTIVE.take().and_then(|s| s.finish(end)) {
             total.wall_ns += self.wall.elapsed().as_nanos() as u64;
             self.owner.total = total;
@@ -457,7 +459,23 @@ mod tests {
         );
         // begin (1) + enter(loop_glue) (2) + enter(cq_reap) (3) + transition(completion) (4)
         // + drop(cq) (5) + drop(loop_glue) (6) + finish (7)
-        assert_eq!(snapshot.work.clock_reads, 7);
+        assert_eq!(snapshot.work.sampler_clock_reads, 7);
+        assert_eq!(snapshot.work.auxiliary_clock_reads, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auxiliary_clock_reads_tracks_direct_and_codec_reads() {
+        let snapshot = capture_for_test(|| {
+            let _placement = enter(|s| &mut s.placement);
+            let start = thread_cpu_time_ns();
+            codec_elapsed(|s| &mut s.encode, start);
+        });
+        assert_eq!(snapshot.clock_errors, 0);
+        // begin (1) + enter(placement) (2) + drop(placement) (3) + finish (4)
+        assert_eq!(snapshot.work.sampler_clock_reads, 4);
+        // direct start read (1) + codec_elapsed end read (2)
+        assert_eq!(snapshot.work.auxiliary_clock_reads, 2);
     }
 
     #[test]
