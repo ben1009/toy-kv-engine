@@ -50385,9 +50385,17 @@ mod tests {
         }
         drop(prep_lock);
 
-        // Even before deadline elapses, once prepared_end advances, the fast-path guard opens
-        // and the ticket drains immediately.
+        // Even before deadline elapses, once prepared_end advances and the background worker
+        // releases state, the fast-path guard opens and the ticket drains immediately.
         preallocator.ensure_prepared_through(installed.image_len + FRAME_LEN_U64)?;
+        let settle_deadline = Instant::now() + Duration::from_secs(2);
+        while preallocator.state.lock().background_request_pending {
+            assert!(
+                Instant::now() < settle_deadline,
+                "extent lookahead worker did not settle after preparation completed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let (ready_groups, _) =
             handler.poll_deferred_data_groups(8, now + Duration::from_micros(60))?;
         assert_eq!(ready_groups.len(), 1);
