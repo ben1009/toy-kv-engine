@@ -5250,6 +5250,8 @@ impl WalV8ExtentPreallocator {
                     state.background_request_pending = true;
                 }
                 state.requested_end = required_end;
+                self.requested_end_atomic
+                    .fetch_max(required_end, std::sync::atomic::Ordering::Release);
             }
             return Ok(ExtentReadiness::BackgroundPending);
         }
@@ -5261,6 +5263,18 @@ impl WalV8ExtentPreallocator {
     fn has_failed_fast(&self) -> bool {
         self.failed_atomic
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn is_preparation_requested_fast(&self, required_end: u64) -> bool {
+        required_end
+            <= self
+                .requested_end_atomic
+                .load(std::sync::atomic::Ordering::Acquire)
+            || required_end
+                <= self
+                    .speculative_requested_end_atomic
+                    .load(std::sync::atomic::Ordering::Acquire)
     }
 
     #[inline]
@@ -15932,6 +15946,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 && now < deadline
                 && let Some(preallocator) = &self.extent_preallocator
                 && !preallocator.is_prepared_fast(front.data_end)
+                && preallocator.is_preparation_requested_fast(front.data_end)
                 && !preallocator.has_failed_fast()
             {
                 #[cfg(feature = "bench")]
@@ -50296,20 +50311,51 @@ mod tests {
             },
         });
 
+        // 1) Lock contention before preparation is requested must NOT trigger fast-skip, so the
+        //    next poll after lock release can request preparation promptly.
         let extent_lock = preallocator.state.lock();
         let now = Instant::now();
         let (groups, _) = handler.poll_deferred_data_groups(8, now)?;
         assert!(groups.is_empty());
-        let first_deadline = handler
+        assert!(handler.deferred_extent_pending_deadline.is_some());
+        let (groups_contended, _) =
+            handler.poll_deferred_data_groups(8, now + Duration::from_micros(10))?;
+        assert!(groups_contended.is_empty());
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(
+                handler
+                    .durability_counters
+                    .deferred_extent_pending_stalls
+                    .load(Ordering::Relaxed),
+                2
+            );
+            assert_eq!(
+                handler
+                    .durability_counters
+                    .deferred_extent_pending_fast_skips
+                    .load(Ordering::Relaxed),
+                0
+            );
+        }
+        drop(extent_lock);
+
+        // 2) Hold preparation_lock so try_check acquires state, queues background preparation
+        //    (requested_end_atomic >= front.data_end), and returns BackgroundPending.
+        let prep_lock = preallocator.preparation_lock.lock();
+        let (groups_queued, _) =
+            handler.poll_deferred_data_groups(8, now + Duration::from_micros(20))?;
+        assert!(groups_queued.is_empty());
+        let queued_deadline = handler
             .deferred_extent_pending_deadline
-            .expect("deadline armed on BackgroundPending");
+            .expect("deadline armed on BackgroundPending after queueing preparation");
         #[cfg(feature = "bench")]
         assert_eq!(
             handler
                 .durability_counters
                 .deferred_extent_pending_stalls
                 .load(Ordering::Relaxed),
-            1
+            3
         );
 
         // Repeated poll before deadline must skip re-check, preserve deadline, and not bump stalls.
@@ -50318,7 +50364,7 @@ mod tests {
         assert!(groups_mid.is_empty());
         assert_eq!(
             handler.deferred_extent_pending_deadline,
-            Some(first_deadline)
+            Some(queued_deadline)
         );
         #[cfg(feature = "bench")]
         {
@@ -50327,7 +50373,7 @@ mod tests {
                     .durability_counters
                     .deferred_extent_pending_stalls
                     .load(Ordering::Relaxed),
-                1
+                3
             );
             assert_eq!(
                 handler
@@ -50337,7 +50383,7 @@ mod tests {
                 1
             );
         }
-        drop(extent_lock);
+        drop(prep_lock);
 
         // Even before deadline elapses, once prepared_end advances, the fast-path guard opens
         // and the ticket drains immediately.
