@@ -14685,6 +14685,8 @@ impl WalV8WorkerDurabilityHandler {
             let retire_res_started = publish_started.map(|_| Instant::now());
             #[cfg(feature = "bench")]
             let _cpu_retirement = cpu::enter(|s| &mut s.retirement);
+            #[cfg(feature = "bench")]
+            let retire_profile = progress.profile();
             #[cfg(test)]
             let _ = WalV8ParallelWriter::retire_frontier_resources_from_inner(
                 has_reservation_owner,
@@ -14693,7 +14695,7 @@ impl WalV8WorkerDurabilityHandler {
                 cycle.ticket_end,
                 false,
                 #[cfg(feature = "bench")]
-                None,
+                retire_profile.as_deref(),
                 |ticket| {
                     worker_local_for_retire
                         .is_some_and(|local| local.is_ticket_data_reclaimed(ticket))
@@ -14712,7 +14714,7 @@ impl WalV8WorkerDurabilityHandler {
                 cycle.ticket_end,
                 false,
                 #[cfg(feature = "bench")]
-                None,
+                retire_profile.as_deref(),
                 |ticket| {
                     worker_local_for_retire
                         .is_some_and(|local| local.is_ticket_data_reclaimed(ticket))
@@ -39213,6 +39215,82 @@ mod tests {
         assert_eq!(snap.wal_sync_count, 1);
         assert_eq!(snap.wal_sync_groups_total, 1);
         assert!(snap.wal_fdatasync_ns > 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_durability_records_r1_retirement_diagnostics() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("r1-worker-retire-profile.wal");
+        let installed = install_empty(&path, header())?;
+        let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let (leader, _owner_ledger) = open_accounted_writer(
+            &path,
+            &installed,
+            256 * 1024,
+            1024 * 1024,
+            FRAME_LEN_U64,
+            sync_file,
+        )?;
+        let worker_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)?;
+        let writer = match leader.into_parallel_with_worker_file_config_and_overrides(
+            worker_file,
+            WalV8RequestedConfig::candidate().with_worker_durability(true),
+            None,
+            None,
+        ) {
+            Ok(writer) => writer,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let owner = match WalV8ParallelOwner::open(writer) {
+            Ok(owner) => owner,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let profile = Arc::new(crate::mem_table::WriteProfile::default());
+        owner.set_write_profile(Arc::clone(&profile))?;
+
+        let expected_tickets = 4_u64;
+        let mut last_ticket = 0;
+        for key_seed in 1..=expected_tickets {
+            let b = batch(key_seed);
+            let p = owner.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = owner.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p),
+                key_seed,
+                b.recorded_at,
+            )?;
+            last_ticket = job.assignment().segment_ticket;
+            job.finish()?;
+        }
+        owner.wait_durable(last_ticket)?;
+        owner.close_segment_driver()?;
+
+        let snap = profile.snapshot();
+        assert!(snap.retire_owner_batch_count > 0);
+        assert!(snap.retire_ledger_entries >= expected_tickets);
+        assert_eq!(
+            snap.retire_owner_batch_len_hist.iter().sum::<u64>(),
+            snap.retire_owner_batch_count
+        );
+        assert_eq!(snap.retire_items_spills, 0);
+        assert!(snap.retire_durable_fast_path_count >= expected_tickets);
         Ok(())
     }
 
