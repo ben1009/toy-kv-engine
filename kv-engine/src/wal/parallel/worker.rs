@@ -1604,6 +1604,22 @@ fn clear_writev_coalesce_state_as_flush_or_stop(
     }
 }
 
+fn merge_writev_coalesce_wake_deadline(
+    durability_deadline: Option<Instant>,
+    coalesce_deadline: Option<Instant>,
+    outstanding_sqes: usize,
+) -> Option<Instant> {
+    if outstanding_sqes >= MAX_OUTSTANDING_SQES {
+        return durability_deadline;
+    }
+    match (durability_deadline, coalesce_deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct WritevCoalesceState {
     deadline: Option<Instant>,
@@ -5397,10 +5413,11 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                 &mut on_coalesce_event,
             );
         }
-        if let Some(coalesce_deadline) = writev_coalesce_state.deadline() {
-            durability_deadline =
-                Some(durability_deadline.map_or(coalesce_deadline, |d| d.min(coalesce_deadline)));
-        }
+        durability_deadline = merge_writev_coalesce_wake_deadline(
+            durability_deadline,
+            writev_coalesce_state.deadline(),
+            core.outstanding_sqe_count(),
+        );
 
         if *stopping
             && core.is_idle()
@@ -12733,6 +12750,168 @@ mod tests {
                         wait_ns: 2_000,
                     },
                 ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn writev_coalesce_full_sqe_slots_omits_wake_deadline_and_preserves_original_deadline()
+    -> Result<()> {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let policy = super::DataWritevCoalescePolicy {
+            target_frames: 4,
+            max_wait: Duration::from_micros(10),
+        };
+        let t0 = std::time::Instant::now();
+        let mut core = WorkerCore::with_limits(true, super::MAX_OUTSTANDING_SQES + 4);
+        core.set_data_writev_max_iovecs(16);
+        let mut state = super::WritevCoalesceState::default();
+        let mut staged = Vec::new();
+        #[cfg(feature = "bench")]
+        let mut events = Vec::new();
+
+        // Fill MAX_OUTSTANDING_SQES - 1 DATA SQEs with gapped offsets so each stays 1 SQE.
+        for i in 0..(super::MAX_OUTSTANDING_SQES - 1) {
+            let ticket = i as u64;
+            let offset = (i as u64) * 8192 + 4096;
+            core.enqueue(make_group(ticket..(ticket + 1), offset, 1, 4096, &drops))
+                .map_err(|e| anyhow!("enqueue fill {i}: {e:?}"))?;
+            // Submit with coalescing disabled for fill setup.
+            core.stage_sqes_into(1, &mut staged)
+                .map_err(|e| anyhow!("stage fill {i}: {e:?}"))?;
+            let rid = match staged[0] {
+                super::StagedSqe::Data(sub) => sub.request_id,
+                super::StagedSqe::Durability(_) => anyhow::bail!("expected Data SQE"),
+            };
+            core.mark_submitted(rid)
+                .map_err(|e| anyhow!("mark_submitted fill {i}: {e:?}"))?;
+        }
+        assert_eq!(
+            core.outstanding_sqe_count(),
+            super::MAX_OUTSTANDING_SQES - 1
+        );
+
+        // Enqueue 1 ready frame (ready == 1 < 4) while inflight > 0 -> defer with deadline = t0 +
+        // 10us.
+        let tail_ticket = (super::MAX_OUTSTANDING_SQES - 1) as u64;
+        let tail_offset = tail_ticket * 8192 + 4096;
+        core.enqueue(make_group(
+            tail_ticket..(tail_ticket + 1),
+            tail_offset,
+            1,
+            4096,
+            &drops,
+        ))
+        .map_err(|e| anyhow!("enqueue tail: {e:?}"))?;
+        core.stage_sqes_into_with_coalescing(
+            16,
+            &mut staged,
+            policy,
+            &mut state,
+            true,
+            false,
+            Some(t0),
+            #[cfg(feature = "bench")]
+            &mut |ev| events.push(ev),
+        )
+        .map_err(|e| anyhow!("stage tail defer: {e:?}"))?;
+        assert!(staged.is_empty());
+        let expected_deadline = t0 + Duration::from_micros(10);
+        assert_eq!(state.deadline(), Some(expected_deadline));
+
+        // Durability Fsync consumes the last SQE slot.
+        core.enqueue_durability_fsync(42)
+            .map_err(|e| anyhow!("enqueue fsync: {e:?}"))?;
+        core.stage_sqes_into_with_coalescing(
+            16,
+            &mut staged,
+            policy,
+            &mut state,
+            true,
+            false,
+            Some(t0 + Duration::from_micros(2)),
+            #[cfg(feature = "bench")]
+            &mut |ev| events.push(ev),
+        )
+        .map_err(|e| anyhow!("stage fsync: {e:?}"))?;
+        assert_eq!(staged.len(), 1);
+        assert!(matches!(staged[0], super::StagedSqe::Durability(_)));
+        core.mark_tag_submitted(super::WorkerSqeTag::fsync(42))
+            .map_err(|e| anyhow!("mark fsync submitted: {e:?}"))?;
+        assert_eq!(core.outstanding_sqe_count(), super::MAX_OUTSTANDING_SQES);
+
+        // Past deadline with 0 free slots: wake deadline excludes coalesce_deadline,
+        // and original deadline is preserved without staging or resetting.
+        let dur_deadline = t0 + Duration::from_millis(5);
+        assert_eq!(
+            super::merge_writev_coalesce_wake_deadline(
+                None,
+                state.deadline(),
+                core.outstanding_sqe_count()
+            ),
+            None
+        );
+        assert_eq!(
+            super::merge_writev_coalesce_wake_deadline(
+                Some(dur_deadline),
+                state.deadline(),
+                core.outstanding_sqe_count()
+            ),
+            Some(dur_deadline)
+        );
+        let expired_now = t0 + Duration::from_micros(20);
+        core.stage_sqes_into_with_coalescing(
+            16,
+            &mut staged,
+            policy,
+            &mut state,
+            true,
+            false,
+            Some(expired_now),
+            #[cfg(feature = "bench")]
+            &mut |ev| events.push(ev),
+        )
+        .map_err(|e| anyhow!("stage while full: {e:?}"))?;
+        assert!(staged.is_empty());
+        assert_eq!(state.deadline(), Some(expected_deadline));
+
+        // Completing Fsync frees 1 slot -> wake deadline includes coalesce_deadline again,
+        // and staging immediately releases on the preserved expired deadline.
+        core.complete_durability_op(super::WorkerSqeTag::fsync(42), 0)
+            .map_err(|e| anyhow!("complete fsync: {e:?}"))?;
+        assert_eq!(
+            super::merge_writev_coalesce_wake_deadline(
+                None,
+                state.deadline(),
+                core.outstanding_sqe_count()
+            ),
+            Some(expected_deadline)
+        );
+        core.stage_sqes_into_with_coalescing(
+            16,
+            &mut staged,
+            policy,
+            &mut state,
+            true,
+            false,
+            Some(expired_now),
+            #[cfg(feature = "bench")]
+            &mut |ev| events.push(ev),
+        )
+        .map_err(|e| anyhow!("stage after slot freed: {e:?}"))?;
+        assert_eq!(staged.len(), 1);
+        assert_eq!(state.deadline(), None);
+
+        #[cfg(feature = "bench")]
+        {
+            use super::{DataWritevCoalesceEvent as Ev, DataWritevCoalesceReleaseReason as R};
+            assert_eq!(
+                events.last(),
+                Some(&Ev::Released {
+                    reason: R::DeadlineExpired,
+                    wait_ns: 20_000,
+                })
             );
         }
         Ok(())
