@@ -14220,6 +14220,12 @@ struct WorkerDurabilityCounters {
     packed_encode_cpu_ns: AtomicU64,
 }
 
+#[derive(Default)]
+struct WalV8RetirementScratch {
+    extracted: Vec<(WalV7OwnedBatchReservation, bool)>,
+    batch_ops: super::super::v7::admission::WalV7RetirementScratch,
+}
+
 struct WalV8WorkerDurabilityHandler {
     state_machine: WalV8DurabilityStateMachine,
     pending_data_completions: Vec<std::ops::Range<u64>>,
@@ -14296,6 +14302,7 @@ struct WalV8WorkerDurabilityHandler {
     deferred_hol_blocked_since: Option<Instant>,
     #[cfg(feature = "bench")]
     durability_counters: Arc<WorkerDurabilityCounters>,
+    retirement_scratch: WalV8RetirementScratch,
 }
 
 impl WalV8WorkerDurabilityHandler {
@@ -14387,6 +14394,7 @@ impl WalV8WorkerDurabilityHandler {
             deferred_hol_blocked_since: None,
             #[cfg(feature = "bench")]
             durability_counters: Arc::new(WorkerDurabilityCounters::default()),
+            retirement_scratch: WalV8RetirementScratch::default(),
         }
     }
 
@@ -14650,6 +14658,7 @@ impl WalV8WorkerDurabilityHandler {
         #[cfg(feature = "bench")]
         let worker_local_for_trace = self.worker_local.as_ref();
         let worker_local_for_retire = self.worker_local.as_ref();
+        let retirement_scratch = &mut self.retirement_scratch;
         #[cfg(feature = "bench")]
         let mut cycle_trace_published: Option<(
             Instant,
@@ -14696,6 +14705,7 @@ impl WalV8WorkerDurabilityHandler {
                 false,
                 #[cfg(feature = "bench")]
                 retire_profile.as_deref(),
+                retirement_scratch,
                 |ticket| {
                     worker_local_for_retire
                         .is_some_and(|local| local.is_ticket_data_reclaimed(ticket))
@@ -14715,6 +14725,7 @@ impl WalV8WorkerDurabilityHandler {
                 false,
                 #[cfg(feature = "bench")]
                 retire_profile.as_deref(),
+                retirement_scratch,
                 |ticket| {
                     worker_local_for_retire
                         .is_some_and(|local| local.is_ticket_data_reclaimed(ticket))
@@ -21843,6 +21854,7 @@ impl WalV8ParallelWriter {
         ticket_end: u64,
         sample: bool,
     ) -> Result<WalV8RetirementObservation> {
+        let mut scratch = WalV8RetirementScratch::default();
         #[cfg(test)]
         {
             Self::retire_frontier_resources_from_inner(
@@ -21853,6 +21865,7 @@ impl WalV8ParallelWriter {
                 sample,
                 #[cfg(feature = "bench")]
                 self.profile.load_full().as_deref(),
+                &mut scratch,
                 |_| false,
                 || {
                     if let Some(hook) = self.before_off_lock_resource_retire_hook.lock().take() {
@@ -21871,11 +21884,13 @@ impl WalV8ParallelWriter {
                 sample,
                 #[cfg(feature = "bench")]
                 self.profile.load_full().as_deref(),
+                &mut scratch,
                 |_| false,
             )
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn retire_frontier_resources_from(
         has_reservation_owner: bool,
         ticket_resources: &Mutex<BTreeMap<u64, WalV8TicketResources>>,
@@ -21883,6 +21898,7 @@ impl WalV8ParallelWriter {
         ticket_end: u64,
         sample: bool,
         #[cfg(feature = "bench")] profile: Option<&crate::mem_table::WriteProfile>,
+        scratch: &mut WalV8RetirementScratch,
         is_ticket_data_reclaimed: impl Fn(u64) -> bool,
     ) -> Result<WalV8RetirementObservation> {
         Self::retire_frontier_resources_from_inner(
@@ -21893,6 +21909,7 @@ impl WalV8ParallelWriter {
             sample,
             #[cfg(feature = "bench")]
             profile,
+            scratch,
             is_ticket_data_reclaimed,
             || {},
         )
@@ -21906,9 +21923,17 @@ impl WalV8ParallelWriter {
         ticket_end: u64,
         sample: bool,
         #[cfg(feature = "bench")] profile: Option<&crate::mem_table::WriteProfile>,
+        scratch: &mut WalV8RetirementScratch,
         is_ticket_data_reclaimed: impl Fn(u64) -> bool,
         on_before_retire: impl FnOnce() -> G,
     ) -> Result<WalV8RetirementObservation> {
+        struct ClearVecGuard<'a, T>(&'a mut Vec<T>);
+        impl<T> Drop for ClearVecGuard<'_, T> {
+            fn drop(&mut self) {
+                self.0.clear();
+            }
+        }
+
         #[cfg(not(feature = "bench"))]
         let _ = sample;
         #[cfg(feature = "bench")]
@@ -21925,8 +21950,19 @@ impl WalV8ParallelWriter {
         if expected == 0 {
             return Ok(WalV8RetirementObservation::default());
         }
-        let mut extracted =
-            smallvec::SmallVec::<[(WalV7OwnedBatchReservation, bool); 16]>::with_capacity(expected);
+        scratch.extracted.clear();
+        let extracted = ClearVecGuard(&mut scratch.extracted);
+        #[cfg(feature = "bench")]
+        let prev_extracted_cap = extracted.0.capacity();
+        #[cfg(feature = "bench")]
+        let mut extracted_grows = 0_u64;
+        if expected > extracted.0.capacity() {
+            extracted.0.reserve(expected);
+            #[cfg(feature = "bench")]
+            if extracted.0.capacity() > prev_extracted_cap {
+                extracted_grows = 1;
+            }
+        }
         #[cfg(feature = "bench")]
         let lock_wait_started = sample.then(Instant::now);
         #[cfg(feature = "bench")]
@@ -21970,7 +22006,9 @@ impl WalV8ParallelWriter {
                 .reservation
                 .take()
                 .context("v8 Parallel resource reservation disappeared")?;
-            extracted.push((reservation, is_ticket_data_reclaimed(*ticket)));
+            extracted
+                .0
+                .push((reservation, is_ticket_data_reclaimed(*ticket)));
         }
         #[cfg(feature = "bench")]
         let remove_cpu_ns = remove_started
@@ -21990,16 +22028,15 @@ impl WalV8ParallelWriter {
 
         #[cfg(feature = "bench")]
         let finish_started = sample.then(digest::thread_cpu_time_ns);
-        #[cfg(feature = "bench")]
-        let extracted_spills = u64::from(extracted.spilled());
-        let (counts, result) = WalV7OwnedBatchReservation::retire_durable_batch_with_data_credits(
-            extracted
-                .into_iter()
-                .enumerate()
-                .map(|(index, (reservation, release_unused_data))| {
-                    (reservation, index > 0, release_unused_data)
-                }),
-        );
+        let (counts, result) =
+            WalV7OwnedBatchReservation::retire_durable_batch_with_data_credits_using_scratch(
+                extracted.0.drain(..).enumerate().map(
+                    |(index, (reservation, release_unused_data))| {
+                        (reservation, index > 0, release_unused_data)
+                    },
+                ),
+                &mut scratch.batch_ops,
+            );
         #[cfg(feature = "bench")]
         let finish_cpu_ns = finish_started
             .map(|t| digest::thread_cpu_time_ns().saturating_sub(t))
@@ -22009,10 +22046,11 @@ impl WalV8ParallelWriter {
         if (counts.consolidated_fast_path > 0
             || counts.pinned_fallback > 0
             || counts.diag.owner_batch_count > 0
-            || extracted_spills > 0)
+            || extracted_grows > 0
+            || counts.diag.batch_ops_grows > 0)
             && let Some(profile) = profile
         {
-            profile.record_wal_v8_retire_durable_counts(counts, extracted_spills);
+            profile.record_wal_v8_retire_durable_counts(counts, 0, extracted_grows);
         }
         #[cfg(not(feature = "bench"))]
         let _ = counts;
@@ -35682,6 +35720,7 @@ mod tests {
             .reservation = saved_res_t2;
 
         let mut hook_ran = false;
+        let mut scratch = WalV8RetirementScratch::default();
         WalV8ParallelWriter::retire_frontier_resources_from_inner(
             writer.reservation_owner.is_some(),
             &writer.ticket_resources,
@@ -35690,6 +35729,7 @@ mod tests {
             false,
             #[cfg(feature = "bench")]
             writer.profile.load_full().as_deref(),
+            &mut scratch,
             |_| false,
             || {
                 hook_ran = true;
@@ -39290,7 +39330,279 @@ mod tests {
             snap.retire_owner_batch_count
         );
         assert_eq!(snap.retire_items_spills, 0);
+        assert_eq!(snap.retire_extracted_spills, 0);
+        assert_eq!(snap.retire_batch_ops_spills, 0);
+        assert!(snap.retire_extracted_grows >= 1);
+        assert!(snap.retire_batch_ops_grows >= 1);
+        assert!(snap.retire_extracted_grows <= snap.retire_owner_batch_count);
         assert!(snap.retire_durable_fast_path_count >= expected_tickets);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn worker_durability_r3_reuses_retirement_scratch_across_batches() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("r3-worker-retire-scratch.wal");
+        let installed = install_empty(&path, header())?;
+        let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let (leader, _owner_ledger) = open_accounted_writer(
+            &path,
+            &installed,
+            256 * 1024,
+            1024 * 1024,
+            FRAME_LEN_U64,
+            sync_file,
+        )?;
+        let worker_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)?;
+        let writer = match leader.into_parallel_with_worker_file_config_and_overrides(
+            worker_file,
+            WalV8RequestedConfig::candidate().with_worker_durability(true),
+            None,
+            None,
+        ) {
+            Ok(writer) => writer,
+            Err(error)
+                if is_io_uring_unavailable_error(&error)
+                    && std::env::var_os("TOYKV_REQUIRE_IO_URING").is_none() =>
+            {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let owner = match WalV8ParallelOwner::open(writer) {
+            Ok(owner) => owner,
+            Err(error)
+                if is_io_uring_unavailable_error(&error)
+                    && std::env::var_os("TOYKV_REQUIRE_IO_URING").is_none() =>
+            {
+                eprintln!("skipping test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let profile = Arc::new(crate::mem_table::WriteProfile::default());
+        owner.set_write_profile(Arc::clone(&profile))?;
+
+        let mut next_seed = 1_u64;
+        // Initial wave of 4 tickets warms scratch capacity.
+        let mut last_ticket = 0_u64;
+        for _ in 0..4 {
+            let b = batch(next_seed);
+            let p = owner.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = owner.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p),
+                next_seed,
+                b.recorded_at,
+            )?;
+            last_ticket = job.assignment().segment_ticket;
+            job.finish()?;
+            next_seed += 1;
+        }
+        owner.wait_durable(last_ticket)?;
+
+        // Follow with 4 single-ticket durable waves that must reuse scratch storage.
+        for _ in 0..4 {
+            let b = batch(next_seed);
+            let p = owner.preflight_batch_with_write_class(
+                &b,
+                LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Point,
+            )?;
+            let job = owner.admit_prepared_point_batch(
+                WalV8PointAdmissionScratch::new(p),
+                next_seed,
+                b.recorded_at,
+            )?;
+            let ticket = job.assignment().segment_ticket;
+            job.finish()?;
+            owner.wait_durable(ticket)?;
+            next_seed += 1;
+        }
+        owner.close_segment_driver()?;
+
+        let snap = profile.snapshot();
+        assert!(snap.retire_owner_batch_count >= 5);
+        assert_eq!(snap.retire_extracted_spills, 0);
+        assert_eq!(snap.retire_batch_ops_spills, 0);
+        assert!(snap.retire_extracted_grows >= 1);
+        assert!(snap.retire_batch_ops_grows >= 1);
+        assert!(snap.retire_extracted_grows < snap.retire_owner_batch_count);
+        assert!(snap.retire_batch_ops_grows < snap.retire_owner_batch_count);
+        Ok(())
+    }
+
+    #[test]
+    fn retire_frontier_resources_r3_reuses_scratch_and_clears_on_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("r3-deterministic-scratch.wal");
+        let installed = install_empty(&path, header())?;
+        let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let (_leader, owner_ledger) = open_accounted_writer(
+            &path,
+            &installed,
+            256 * 1024,
+            1024 * 1024,
+            FRAME_LEN_U64,
+            sync_file,
+        )?;
+        let wal_header = header();
+        let durable_prefix_digest = wal_header.initial_prefix_digest()?;
+        let coord = WalV8ParallelCoordinator::new(
+            wal_header,
+            WalV8ParallelConfig {
+                next_ticket: 0,
+                next_data_offset: HEADER_LEN_U64 + FRAME_LEN_U64,
+                last_commit_ts: 0,
+                last_recorded_at: None,
+                durable_prefix_digest,
+                max_inflight_tickets: 16,
+                max_inflight_bytes: 16 * 1024 * 1024,
+                max_file_size: MAX_WAL_FILE_SIZE,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )?;
+        let admit_entry = |seed: u64| -> Result<(u64, WalV8TicketResources)> {
+            let b = batch(seed);
+            let guard = PreparedWalV8Batch::<()>::preflight(&b, LIVE_WAL_V5_LIMITS, |_| Ok(()))?
+                .admit(&coord)?
+                .encode()?
+                .into_durability_guard();
+            let mut reservation = owner_ledger.image_owner().reserve_batch(FRAME_LEN_U64)?;
+            reservation.mark_admitted();
+            Ok((
+                guard.segment_ticket(),
+                WalV8TicketResources {
+                    reservation: Some(reservation),
+                    guard: Some(guard),
+                },
+            ))
+        };
+
+        let map = Mutex::new(BTreeMap::new());
+        let mut scratch = WalV8RetirementScratch::default();
+        #[cfg(feature = "bench")]
+        let profile = crate::mem_table::WriteProfile::default();
+
+        // Batch 1: 3 tickets warms both scratch buffers.
+        let mut t1 = Vec::new();
+        for seed in 1..=3_u64 {
+            let (ticket, entry) = admit_entry(seed)?;
+            map.lock().insert(ticket, entry);
+            t1.push(ticket);
+        }
+        WalV8ParallelWriter::retire_frontier_resources_from_inner(
+            true,
+            &map,
+            t1[0],
+            t1[2] + 1,
+            false,
+            #[cfg(feature = "bench")]
+            Some(&profile),
+            &mut scratch,
+            |_| false,
+            || {},
+        )?;
+        assert!(scratch.extracted.is_empty());
+        assert!(scratch.extracted.capacity() >= 3);
+        assert!(scratch.batch_ops.is_empty());
+        assert!(scratch.batch_ops.capacity() >= 3);
+        let cap_after_first_ext = scratch.extracted.capacity();
+        let cap_after_first_ops = scratch.batch_ops.capacity();
+        #[cfg(feature = "bench")]
+        {
+            let snap1 = profile.snapshot();
+            assert_eq!(snap1.retire_extracted_spills, 0);
+            assert_eq!(snap1.retire_batch_ops_spills, 0);
+            assert_eq!(snap1.retire_extracted_grows, 1);
+            assert_eq!(snap1.retire_batch_ops_grows, 1);
+        }
+
+        // Batch 2: 3 tickets reuses capacity with zero grows.
+        let mut t2 = Vec::new();
+        for seed in 4..=6_u64 {
+            let (ticket, entry) = admit_entry(seed)?;
+            map.lock().insert(ticket, entry);
+            t2.push(ticket);
+        }
+        WalV8ParallelWriter::retire_frontier_resources_from_inner(
+            true,
+            &map,
+            t2[0],
+            t2[2] + 1,
+            false,
+            #[cfg(feature = "bench")]
+            Some(&profile),
+            &mut scratch,
+            |_| false,
+            || {},
+        )?;
+        assert!(scratch.extracted.is_empty());
+        assert_eq!(scratch.extracted.capacity(), cap_after_first_ext);
+        assert!(scratch.batch_ops.is_empty());
+        assert_eq!(scratch.batch_ops.capacity(), cap_after_first_ops);
+        #[cfg(feature = "bench")]
+        {
+            let snap2 = profile.snapshot();
+            assert_eq!(snap2.retire_extracted_grows, 1);
+            assert_eq!(snap2.retire_batch_ops_grows, 1);
+        }
+
+        // Batch 3: missing mid-prefix reservation fails cleanly without polluting scratch.
+        let mut t3 = Vec::new();
+        for seed in 7..=9_u64 {
+            let (ticket, entry) = admit_entry(seed)?;
+            map.lock().insert(ticket, entry);
+            t3.push(ticket);
+        }
+        let saved = map
+            .lock()
+            .get_mut(&t3[1])
+            .expect("mid entry")
+            .reservation
+            .take();
+        let err = WalV8ParallelWriter::retire_frontier_resources_from_inner(
+            true,
+            &map,
+            t3[0],
+            t3[2] + 1,
+            false,
+            #[cfg(feature = "bench")]
+            Some(&profile),
+            &mut scratch,
+            |_| false,
+            || {},
+        );
+        assert!(err.is_err());
+        assert!(scratch.extracted.is_empty());
+        assert!(scratch.batch_ops.is_empty());
+        assert_eq!(scratch.extracted.capacity(), cap_after_first_ext);
+        map.lock().get_mut(&t3[1]).expect("mid entry").reservation = saved;
+        // Clean up remaining reservations.
+        WalV8ParallelWriter::retire_frontier_resources_from_inner(
+            true,
+            &map,
+            t3[0],
+            t3[2] + 1,
+            false,
+            #[cfg(feature = "bench")]
+            Some(&profile),
+            &mut scratch,
+            |_| false,
+            || {},
+        )?;
+        assert!(scratch.extracted.is_empty());
+        assert!(scratch.batch_ops.is_empty());
+        assert_eq!(owner_ledger.image_owner().snapshot().buffer_memory_bytes, 0);
         Ok(())
     }
 

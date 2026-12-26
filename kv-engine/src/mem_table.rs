@@ -447,10 +447,14 @@ pub struct WriteProfile {
     /// Histogram of owner batch lengths (`1`, `2..=4`, `5..=8`, `9..=16`, `17..=32`, `33..=64`,
     /// `65..=128`, `129+`).
     pub retire_owner_batch_len_hist: [AtomicU64; 8],
-    /// Retire calls whose `extracted` SmallVec spilled onto the heap.
+    /// Retire calls whose `extracted` buffer spilled onto the heap (always 0 after R3).
     pub retire_extracted_spills: AtomicU64,
-    /// Retire calls whose `batch_ops` SmallVec spilled onto the heap.
+    /// Retire calls whose `batch_ops` buffer spilled onto the heap (always 0 after R3).
     pub retire_batch_ops_spills: AtomicU64,
+    /// Number of times the reusable `extracted` retirement scratch Vec grew capacity.
+    pub retire_extracted_grows: AtomicU64,
+    /// Number of times the reusable `batch_ops` retirement scratch Vec grew capacity.
+    pub retire_batch_ops_grows: AtomicU64,
     /// Retire calls whose `items` repack SmallVec spilled (always 0 after R1).
     pub retire_items_spills: AtomicU64,
     /// Owner switches observed while grouping fast-path reservations.
@@ -2057,6 +2061,8 @@ impl WriteProfile {
         }
         self.retire_extracted_spills.store(0, o);
         self.retire_batch_ops_spills.store(0, o);
+        self.retire_extracted_grows.store(0, o);
+        self.retire_batch_ops_grows.store(0, o);
         self.retire_items_spills.store(0, o);
         self.retire_owner_switches.store(0, o);
         self.retire_ledger_entries.store(0, o);
@@ -2286,6 +2292,8 @@ impl WriteProfile {
             }),
             retire_extracted_spills: self.retire_extracted_spills.load(o),
             retire_batch_ops_spills: self.retire_batch_ops_spills.load(o),
+            retire_extracted_grows: self.retire_extracted_grows.load(o),
+            retire_batch_ops_grows: self.retire_batch_ops_grows.load(o),
             retire_items_spills: self.retire_items_spills.load(o),
             retire_owner_switches: self.retire_owner_switches.load(o),
             retire_ledger_entries: self.retire_ledger_entries.load(o),
@@ -3771,6 +3779,7 @@ impl WriteProfile {
         &self,
         counts: crate::wal::v7::admission::WalV7DurableBatchRetirementCounts,
         extracted_spills: u64,
+        extracted_grows: u64,
     ) {
         let o = std::sync::atomic::Ordering::Relaxed;
         if counts.consolidated_fast_path > 0 {
@@ -3796,6 +3805,13 @@ impl WriteProfile {
         if counts.diag.batch_ops_spills > 0 {
             self.retire_batch_ops_spills
                 .fetch_add(counts.diag.batch_ops_spills, o);
+        }
+        if extracted_grows > 0 {
+            self.retire_extracted_grows.fetch_add(extracted_grows, o);
+        }
+        if counts.diag.batch_ops_grows > 0 {
+            self.retire_batch_ops_grows
+                .fetch_add(counts.diag.batch_ops_grows, o);
         }
         if counts.diag.items_spills > 0 {
             self.retire_items_spills
@@ -4047,6 +4063,8 @@ pub struct WriteProfileSnapshot {
     pub retire_owner_batch_len_hist: [u64; 8],
     pub retire_extracted_spills: u64,
     pub retire_batch_ops_spills: u64,
+    pub retire_extracted_grows: u64,
+    pub retire_batch_ops_grows: u64,
     pub retire_items_spills: u64,
     pub retire_owner_switches: u64,
     pub retire_ledger_entries: u64,
@@ -4438,6 +4456,12 @@ impl WriteProfileSnapshot {
             retire_batch_ops_spills: self
                 .retire_batch_ops_spills
                 .saturating_sub(before.retire_batch_ops_spills),
+            retire_extracted_grows: self
+                .retire_extracted_grows
+                .saturating_sub(before.retire_extracted_grows),
+            retire_batch_ops_grows: self
+                .retire_batch_ops_grows
+                .saturating_sub(before.retire_batch_ops_grows),
             retire_items_spills: self
                 .retire_items_spills
                 .saturating_sub(before.retire_items_spills),

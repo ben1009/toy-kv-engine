@@ -912,6 +912,8 @@ pub(crate) struct WalV7DurableBatchRetirementDiag {
     /// `4: 17..=32`, `5: 33..=64`, `6: 65..=128`, `7: 129+`.
     pub(crate) owner_batch_len_hist: [u64; 8],
     pub(crate) batch_ops_spills: u64,
+    /// Number of times the reusable `batch_ops` scratch buffer grew its heap capacity.
+    pub(crate) batch_ops_grows: u64,
     /// Always `0` after removing the intermediate `items` repack buffer.
     pub(crate) items_spills: u64,
     pub(crate) owner_switches: u64,
@@ -940,6 +942,36 @@ pub(crate) struct WalV7DurableBatchRetirementCounts {
     pub(crate) pinned_fallback: u64,
     #[cfg(feature = "bench")]
     pub(crate) diag: WalV7DurableBatchRetirementDiag,
+}
+
+/// Reusable worker-owned scratch storage for durable reservation retirement.
+#[derive(Default)]
+pub(crate) struct WalV7RetirementScratch {
+    batch_ops: Vec<(WalV7BatchOperation, WalV7DurableRetirementCredits)>,
+}
+
+impl WalV7RetirementScratch {
+    pub(crate) fn clear(&mut self) {
+        self.batch_ops.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.batch_ops.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.batch_ops.is_empty()
+    }
+}
+
+struct ClearVecGuard<'a, T>(&'a mut Vec<T>);
+
+impl<T> Drop for ClearVecGuard<'_, T> {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
 }
 
 impl WalV7OwnedBatchReservation {
@@ -1055,9 +1087,27 @@ impl WalV7OwnedBatchReservation {
         WalV7DurableBatchRetirementCounts,
         Result<(), WalV7ReservationError>,
     ) {
+        Self::retire_durable_batch_with_data_credits_using_scratch(
+            reservations,
+            &mut WalV7RetirementScratch::default(),
+        )
+    }
+
+    /// Batch-retire durable reservations using caller-owned reusable scratch storage.
+    pub(crate) fn retire_durable_batch_with_data_credits_using_scratch(
+        reservations: impl IntoIterator<Item = (Self, bool, bool)>,
+        scratch: &mut WalV7RetirementScratch,
+    ) -> (
+        WalV7DurableBatchRetirementCounts,
+        Result<(), WalV7ReservationError>,
+    ) {
         let mut counts = WalV7DurableBatchRetirementCounts::default();
-        let mut batch_ops =
-            smallvec::SmallVec::<[(WalV7BatchOperation, WalV7DurableRetirementCredits); 16]>::new();
+        scratch.clear();
+        let batch_ops = ClearVecGuard(&mut scratch.batch_ops);
+        #[cfg(feature = "bench")]
+        let mut prev_cap = batch_ops.0.capacity();
+        #[cfg(feature = "bench")]
+        let mut batch_ops_grows = 0_u64;
         let mut first_error = None;
         let mut record_err = |err: WalV7ReservationError| {
             if first_error.is_none() {
@@ -1065,9 +1115,10 @@ impl WalV7OwnedBatchReservation {
             }
         };
 
-        for (reservation, release_unused_frontier_credit, release_unused_data_credit) in
-            reservations
-        {
+        let iter = reservations.into_iter();
+        let mut initial_reserve_hint = iter.size_hint().0;
+
+        for (reservation, release_unused_frontier_credit, release_unused_data_credit) in iter {
             if !reservation.operation.admitted.load(Ordering::Acquire) {
                 // Dropping the unadmitted reservation rolls back its pre-admission
                 // charge; keep processing queued and remaining reservations so
@@ -1085,7 +1136,20 @@ impl WalV7OwnedBatchReservation {
             );
             match Arc::try_unwrap(reservation.operation) {
                 Ok(operation) => {
+                    if initial_reserve_hint > 0 {
+                        let needed = initial_reserve_hint;
+                        initial_reserve_hint = 0;
+                        if needed > batch_ops.0.capacity() {
+                            batch_ops.0.reserve(needed);
+                            #[cfg(feature = "bench")]
+                            if batch_ops.0.capacity() > prev_cap {
+                                batch_ops_grows += 1;
+                                prev_cap = batch_ops.0.capacity();
+                            }
+                        }
+                    }
                     if batch_ops
+                        .0
                         .first()
                         .is_some_and(|(first, _)| !Arc::ptr_eq(&first.owner, &operation.owner))
                     {
@@ -1093,14 +1157,19 @@ impl WalV7OwnedBatchReservation {
                         {
                             counts.diag.owner_switches += 1;
                         }
-                        if let Err(err) = flush_durable_batch(&mut batch_ops, &mut counts) {
+                        if let Err(err) = flush_durable_batch(batch_ops.0, &mut counts) {
                             record_err(err);
                         }
                     }
-                    batch_ops.push((operation, credits));
+                    batch_ops.0.push((operation, credits));
+                    #[cfg(feature = "bench")]
+                    if batch_ops.0.capacity() > prev_cap {
+                        batch_ops_grows += 1;
+                        prev_cap = batch_ops.0.capacity();
+                    }
                 }
                 Err(operation) => {
-                    if let Err(err) = flush_durable_batch(&mut batch_ops, &mut counts) {
+                    if let Err(err) = flush_durable_batch(batch_ops.0, &mut counts) {
                         record_err(err);
                     }
                     let mut pinned = Self {
@@ -1129,19 +1198,19 @@ impl WalV7OwnedBatchReservation {
             }
         }
 
-        if let Err(err) = flush_durable_batch(&mut batch_ops, &mut counts) {
+        if let Err(err) = flush_durable_batch(batch_ops.0, &mut counts) {
             record_err(err);
         }
         #[cfg(feature = "bench")]
         {
-            counts.diag.batch_ops_spills += u64::from(batch_ops.spilled());
+            counts.diag.batch_ops_grows += batch_ops_grows;
         }
         (counts, first_error.map_or(Ok(()), Err))
     }
 }
 
 fn flush_durable_batch(
-    batch_ops: &mut smallvec::SmallVec<[(WalV7BatchOperation, WalV7DurableRetirementCredits); 16]>,
+    batch_ops: &mut Vec<(WalV7BatchOperation, WalV7DurableRetirementCredits)>,
     counts: &mut WalV7DurableBatchRetirementCounts,
 ) -> Result<(), WalV7ReservationError> {
     if batch_ops.is_empty() {
@@ -4051,7 +4120,8 @@ mod tests {
             WalV7DurableBatchRetirementDiag {
                 owner_batch_count: 1,
                 owner_batch_len_hist: [0, 0, 0, 0, 1, 0, 0, 0],
-                batch_ops_spills: 1,
+                batch_ops_spills: 0,
+                batch_ops_grows: 1,
                 items_spills: 0,
                 owner_switches: 0,
                 ledger_entries: 20,
@@ -4134,6 +4204,7 @@ mod tests {
                 owner_batch_count: 3,
                 owner_batch_len_hist: [2, 1, 0, 0, 0, 0, 0, 0],
                 batch_ops_spills: 0,
+                batch_ops_grows: 1,
                 items_spills: 0,
                 owner_switches: 1,
                 ledger_entries: 4,
@@ -4194,7 +4265,8 @@ mod tests {
             WalV7DurableBatchRetirementDiag {
                 owner_batch_count: 1,
                 owner_batch_len_hist: [0, 0, 0, 0, 1, 0, 0, 0],
-                batch_ops_spills: 1,
+                batch_ops_spills: 0,
+                batch_ops_grows: 1,
                 items_spills: 0,
                 owner_switches: 0,
                 ledger_entries: 18,
@@ -4430,5 +4502,136 @@ mod tests {
         owner.release_logical_after_archive(1).unwrap();
         owner.retire_after_durable_cleanup().unwrap();
         assert_eq!(ledger.snapshot(), WalV7ResourceCharge::default());
+    }
+
+    #[test]
+    fn retire_durable_batch_r3_scratch_reuse_zero_grows_and_error_clears_elements() {
+        let ledger = WalV7ResourceLedger::new(WalV7ResourceLimits {
+            max_logical_wal_bytes: 16 * 1024 * 1024,
+            max_source_spool_bytes: 16 * 1024 * 1024,
+            max_recovery_workspace_bytes: 16 * 1024 * 1024,
+            max_buffer_memory_bytes: 16 * 1024 * 1024,
+            max_seal_index_bytes: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        let owner = Arc::new(WalV7ReservationOwner {
+            ledger: ledger.clone(),
+            retained_resources: None,
+            installed_dev: 0,
+            installed_ino: 0,
+            state: Mutex::new(WalV7ReservationOwnerState {
+                retired: false,
+                active_batch_operations: 0,
+                active_source_spool_preparations: 0,
+                durable_retained_id: None,
+                reservations: AHashMap::new(),
+            }),
+        });
+        let mut scratch = WalV7RetirementScratch::default();
+
+        // 1. First 20-item batch allocates once.
+        let mut batch1 = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let mut r = owner.reserve_batch(4096).unwrap();
+            r.mark_admitted();
+            batch1.push(r);
+        }
+        let (counts1, res1) =
+            WalV7OwnedBatchReservation::retire_durable_batch_with_data_credits_using_scratch(
+                batch1
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, r)| (r, i > 0, false)),
+                &mut scratch,
+            );
+        res1.unwrap();
+        assert_eq!(counts1.consolidated_fast_path, 20);
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(counts1.diag.batch_ops_spills, 0);
+            assert_eq!(counts1.diag.batch_ops_grows, 1);
+        }
+        assert!(scratch.is_empty());
+        assert!(scratch.capacity() >= 20);
+
+        // 2. Second 20-item batch reuses capacity with zero grows.
+        let mut batch2 = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let mut r = owner.reserve_batch(4096).unwrap();
+            r.mark_admitted();
+            batch2.push(r);
+        }
+        let (counts2, res2) =
+            WalV7OwnedBatchReservation::retire_durable_batch_with_data_credits_using_scratch(
+                batch2
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, r)| (r, i > 0, false)),
+                &mut scratch,
+            );
+        res2.unwrap();
+        assert_eq!(counts2.consolidated_fast_path, 20);
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(counts2.diag.batch_ops_spills, 0);
+            assert_eq!(counts2.diag.batch_ops_grows, 0);
+        }
+        assert!(scratch.is_empty());
+        assert!(scratch.capacity() >= 20);
+
+        // 3. Error batch (mid-batch underflow) clears elements without leaking and keeps capacity.
+        let mut batch3 = Vec::with_capacity(18);
+        for i in 0..18 {
+            let mut r = owner.reserve_batch(4096).unwrap();
+            r.mark_admitted();
+            if i == 9 {
+                r.frontier_source_credit = 1024 * 1024;
+            }
+            batch3.push(r);
+        }
+        let (counts3, res3) =
+            WalV7OwnedBatchReservation::retire_durable_batch_with_data_credits_using_scratch(
+                batch3
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, r)| (r, i > 0, false)),
+                &mut scratch,
+            );
+        assert_eq!(res3, Err(WalV7ReservationError::AccountingUnderflow));
+        assert_eq!(counts3.consolidated_fast_path, 17);
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(counts3.diag.batch_ops_spills, 0);
+            assert_eq!(counts3.diag.batch_ops_grows, 0);
+        }
+        assert!(scratch.is_empty());
+        assert!(scratch.capacity() >= 20);
+        assert_eq!(owner.state.lock().active_batch_operations, 0);
+        assert_eq!(ledger.snapshot().buffer_memory_bytes, 0);
+
+        // 4. Larger 40-item batch grows exactly once.
+        let mut batch4 = Vec::with_capacity(40);
+        for _ in 0..40 {
+            let mut r = owner.reserve_batch(4096).unwrap();
+            r.mark_admitted();
+            batch4.push(r);
+        }
+        let (counts4, res4) =
+            WalV7OwnedBatchReservation::retire_durable_batch_with_data_credits_using_scratch(
+                batch4
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, r)| (r, i > 0, false)),
+                &mut scratch,
+            );
+        res4.unwrap();
+        assert_eq!(counts4.consolidated_fast_path, 40);
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(counts4.diag.batch_ops_spills, 0);
+            assert_eq!(counts4.diag.batch_ops_grows, 1);
+        }
+        assert!(scratch.is_empty());
+        assert!(scratch.capacity() >= 40);
     }
 }
