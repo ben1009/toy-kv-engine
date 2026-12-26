@@ -28,6 +28,7 @@ PITR_TARGET_SST_SIZE = 512 * 1024 * 1024  # 512 MiB
 
 CLK_TCK = float(os.sysconf("SC_CLK_TCK"))
 TOKIO_PREFIXES = ("tokio-rt-worker", "tokio-runtime-w")
+EXPECTED_CPUS = frozenset(range(16))
 
 WAL_IO_DELTA_KEYS = [
     "worker_data_sqes_submitted",
@@ -239,8 +240,14 @@ def compute_thread_stats(s0, s1) -> dict:
     }
 
 
-def pin_cpus() -> None:
-    os.sched_setaffinity(0, set(range(16)))
+def pin_cpus() -> list[int]:
+    os.sched_setaffinity(0, EXPECTED_CPUS)
+    actual = os.sched_getaffinity(0)
+    if actual != EXPECTED_CPUS:
+        raise RuntimeError(
+            f"Unexpected CPU affinity: expected {sorted(EXPECTED_CPUS)}, got {sorted(actual)}"
+        )
+    return sorted(actual)
 
 
 def run_cmd_with_rusage(cmd, *, env, stdout_path: Path, stderr_path: Path, sample_start_s: float, sample_end_s: float):
@@ -460,6 +467,7 @@ def main() -> int:
 
     try:
         mount_src, dev = detect_single_nvme()
+        effective_cpus = pin_cpus()
         (RESULTS_DIR / "host-metadata.json").write_text(json.dumps(collect_host_metadata(mount_src, dev, sha_b, sha_c), indent=2) + "\n")
         plan = build_plan(sha_b, sha_c)
         (RESULTS_DIR / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
@@ -535,7 +543,7 @@ def main() -> int:
             ds_after = read_diskstats(dev)
             disk_delta = diff_diskstats(ds_before, ds_after)
 
-            meta = {"run_id": run_id, "suite": entry["suite"], "bench": entry["bench"], "arm": entry["arm"], "cell": entry["cell"], "cmd": cmd, "build": entry["build"], "binary_sha256": binfo["sha256"], "source_sha": binfo["sha"], "rc": rc, "wall_s": wall_s, "peak_rss_kib": peak_rss_kib, "diskstats_before": ds_before, "diskstats_after": ds_after, "diskstats_delta": disk_delta, "thread_stats": t_stats, "toykv_env": entry["toykv_env"]}
+            meta = {"run_id": run_id, "suite": entry["suite"], "bench": entry["bench"], "arm": entry["arm"], "cell": entry["cell"], "cmd": cmd, "build": entry["build"], "binary_sha256": binfo["sha256"], "source_sha": binfo["sha"], "rc": rc, "wall_s": wall_s, "peak_rss_kib": peak_rss_kib, "effective_cpus": effective_cpus, "diskstats_before": ds_before, "diskstats_after": ds_after, "diskstats_delta": disk_delta, "thread_stats": t_stats, "toykv_env": entry["toykv_env"]}
             (run_dir / "run-metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
             if rc != 0:
                 stderr_tail = (run_dir / "stderr.log").read_text()[-1500:]
