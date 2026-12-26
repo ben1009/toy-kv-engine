@@ -3341,6 +3341,7 @@ struct WalIoDiagnosticsRecord {
     worker_data_sqe_inflight_zero_submits: u64,
     worker_writev_joint_defer_eligible_lt4_submits: u64,
     worker_writev_joint_defer_eligible_lt8_submits: u64,
+    worker_writev_coalesce_decision_eligible_polls: u64,
     worker_writev_coalesce_defer_starts: u64,
     worker_writev_coalesce_release_target_met: u64,
     worker_writev_coalesce_release_deadline_expired: u64,
@@ -3609,6 +3610,8 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
                 .worker_writev_joint_defer_eligible_lt4_submits,
             worker_writev_joint_defer_eligible_lt8_submits: diagnostics
                 .worker_writev_joint_defer_eligible_lt8_submits,
+            worker_writev_coalesce_decision_eligible_polls: diagnostics
+                .worker_writev_coalesce_decision_eligible_polls,
             worker_writev_coalesce_defer_starts: diagnostics.worker_writev_coalesce_defer_starts,
             worker_writev_coalesce_release_target_met: diagnostics
                 .worker_writev_coalesce_release_target_met,
@@ -16168,6 +16171,7 @@ mod tests {
                         worker_data_sqe_inflight_zero_submits: 0,
                         worker_writev_joint_defer_eligible_lt4_submits: 0,
                         worker_writev_joint_defer_eligible_lt8_submits: 0,
+                        worker_writev_coalesce_decision_eligible_polls: 0,
                         worker_writev_coalesce_defer_starts: 0,
                         worker_writev_coalesce_release_target_met: 0,
                         worker_writev_coalesce_release_deadline_expired: 0,
@@ -16313,6 +16317,7 @@ mod tests {
                         worker_data_sqe_inflight_zero_submits: 0,
                         worker_writev_joint_defer_eligible_lt4_submits: 0,
                         worker_writev_joint_defer_eligible_lt8_submits: 0,
+                        worker_writev_coalesce_decision_eligible_polls: 0,
                         worker_writev_coalesce_defer_starts: 0,
                         worker_writev_coalesce_release_target_met: 0,
                         worker_writev_coalesce_release_deadline_expired: 0,

@@ -14192,6 +14192,7 @@ struct WorkerDurabilityCounters {
     data_sqe_inflight_zero_submits: AtomicU64,
     writev_joint_defer_eligible_lt4_submits: AtomicU64,
     writev_joint_defer_eligible_lt8_submits: AtomicU64,
+    writev_coalesce_decision_eligible_polls: AtomicU64,
     writev_coalesce_defer_starts: AtomicU64,
     writev_coalesce_release_target_met: AtomicU64,
     writev_coalesce_release_deadline_expired: AtomicU64,
@@ -15355,6 +15356,11 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         };
         let counters = &self.durability_counters;
         match event {
+            DataWritevCoalesceEvent::DecisionEligible => {
+                counters
+                    .writev_coalesce_decision_eligible_polls
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             DataWritevCoalesceEvent::DeferredStart => {
                 counters
                     .writev_coalesce_defer_starts
@@ -17434,6 +17440,7 @@ impl WalV8LeaderWriter {
             worker_data_sqe_inflight_zero_submits: 0,
             worker_writev_joint_defer_eligible_lt4_submits: 0,
             worker_writev_joint_defer_eligible_lt8_submits: 0,
+            worker_writev_coalesce_decision_eligible_polls: 0,
             worker_writev_coalesce_defer_starts: 0,
             worker_writev_coalesce_release_target_met: 0,
             worker_writev_coalesce_release_deadline_expired: 0,
@@ -19134,6 +19141,10 @@ impl WalV8ParallelWriter {
         diagnostics.worker_writev_joint_defer_eligible_lt8_submits = self
             .worker_durability_counters
             .writev_joint_defer_eligible_lt8_submits
+            .load(Ordering::Relaxed);
+        diagnostics.worker_writev_coalesce_decision_eligible_polls = self
+            .worker_durability_counters
+            .writev_coalesce_decision_eligible_polls
             .load(Ordering::Relaxed);
         diagnostics.worker_writev_coalesce_defer_starts = self
             .worker_durability_counters
@@ -51240,6 +51251,7 @@ mod tests {
             use crate::wal::parallel_worker::{
                 DataWritevCoalesceEvent, DataWritevCoalesceReleaseReason,
             };
+            handler.on_data_writev_coalesce_event(DataWritevCoalesceEvent::DecisionEligible);
             handler.on_data_writev_coalesce_event(DataWritevCoalesceEvent::DeferredStart);
             handler.on_data_writev_coalesce_event(DataWritevCoalesceEvent::Released {
                 reason: DataWritevCoalesceReleaseReason::TargetMet,
@@ -51293,6 +51305,11 @@ mod tests {
             c.writev_joint_defer_eligible_lt8_submits
                 .load(Ordering::Relaxed),
             2
+        );
+        assert_eq!(
+            c.writev_coalesce_decision_eligible_polls
+                .load(Ordering::Relaxed),
+            1
         );
         assert_eq!(c.writev_coalesce_defer_starts.load(Ordering::Relaxed), 1);
         assert_eq!(

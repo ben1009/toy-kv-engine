@@ -231,6 +231,7 @@ pub struct WalIoDiagnostics {
     pub worker_data_sqe_inflight_zero_submits: u64,
     pub worker_writev_joint_defer_eligible_lt4_submits: u64,
     pub worker_writev_joint_defer_eligible_lt8_submits: u64,
+    pub worker_writev_coalesce_decision_eligible_polls: u64,
     pub worker_writev_coalesce_defer_starts: u64,
     pub worker_writev_coalesce_release_target_met: u64,
     pub worker_writev_coalesce_release_deadline_expired: u64,
