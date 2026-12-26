@@ -222,6 +222,8 @@ def compute_thread_stats(s0, s1) -> dict:
         if pct >= 1.0:
             per_tid.append({"tid": tid, "comm": comm, "cpu_pct": round(pct, 2)})
     per_tid.sort(key=lambda x: x["cpu_pct"], reverse=True)
+    exited = [(tid, comm) for tid, (comm, _) in d0.items() if tid not in d1]
+    exited_wal_worker_count = sum(1 for _, comm in exited if "wal-io-worker" in comm)
     return {
         "sample_ok": True,
         "sample_dt_s": round(dt, 4),
@@ -230,6 +232,9 @@ def compute_thread_stats(s0, s1) -> dict:
         "tokio_worker_cpu_max_pct": round(max(tokio_pcts), 2) if tokio_pcts else 0.0,
         "tokio_worker_count": len(tokio_pcts),
         "all_threads_cpu_sum_pct": round(total_pct, 2),
+        "exited_thread_count": len(exited),
+        "exited_wal_io_worker_count": exited_wal_worker_count,
+        "cpu_sample_incomplete": len(exited) > 0,
         "top_threads": per_tid[:10],
     }
 
@@ -292,7 +297,12 @@ def summarize_run(entry, raw, disk_delta, peak_rss_kib, wall_s, t_stats):
         cpu_us_per_op = round(((cpu_u or 0.0) + (cpu_s or 0.0)) * 1000.0 / ops, 3)
 
     bytes_written = disk_delta["sectors_written"] * 512
-    bytes_per_op = round(bytes_written / ops, 2) if isinstance(ops, (int, float)) and ops > 0 else None
+    warmup_secs = entry.get("warmup_secs") or 0
+    bytes_per_op = (
+        round(bytes_written / ops, 2)
+        if warmup_secs == 0 and isinstance(ops, (int, float)) and ops > 0
+        else None
+    )
     occ_sum = wal.get("v8_inflight_tickets_event_sampled_occupancy_sum") or 0
     occ_n = wal.get("v8_inflight_tickets_event_sampled_occupancy_samples") or 0
 
@@ -325,6 +335,7 @@ def summarize_run(entry, raw, disk_delta, peak_rss_kib, wall_s, t_stats):
         "dev_avg_qd": round(disk_delta["weighted_io_ms"] / (wall_s * 1000.0), 4) if wall_s > 0 else None,
         "wal_io_worker_cpu_pct": t_stats.get("wal_io_worker_cpu_pct"),
         "tokio_worker_cpu_sum_pct": t_stats.get("tokio_worker_cpu_sum_pct"),
+        "cpu_sample_incomplete": t_stats.get("cpu_sample_incomplete"),
         "commit_groups": wal.get("commit_groups"),
         "commit_buffers": wal.get("commit_buffers"),
         "cqe_count": wal.get("cqe_count"),
