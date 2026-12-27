@@ -1,0 +1,20 @@
+{
+  "timestamp_utc": "2026-12-27T07:54:57.905955+00:00",
+  "kernel": "7.0.0-1022-gcp",
+  "arch": "x86_64",
+  "cpu_count": 16,
+  "cpu_model": "Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz",
+  "mem_total_kib": "131895664",
+  "mount_point": "/mnt/test-ssd",
+  "mount_source": "/dev/nvme1n1",
+  "block_device": "nvme1n1",
+  "mount_opts": "/dev/nvme1n1 ext4   rw,noatime",
+  "arm_a_sha": "b0a3d03cdddaf97406bb598a7a26a79c991e7ca1",
+  "arm_b_sha": "b0a3d03cdddaf97406bb598a7a26a79c991e7ca1",
+  "source_patch_sha256": null,
+  "bench_patch_sha256": "a1d8bb26fb5c87261ec252d2dc0eebc608c4fb7f899dbc0751ceee958b2853c7",
+  "perf_prefix": [
+    "sudo",
+    "-n"
+  ]
+}
