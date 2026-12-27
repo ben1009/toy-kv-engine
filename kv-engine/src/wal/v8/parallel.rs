@@ -9014,6 +9014,13 @@ impl CoordinatorInner {
                 self.credit_waiters_pending
                     .fetch_sub(granted, Ordering::SeqCst);
             }
+            if !notify_blocking
+                && !credit.waiters.is_empty()
+                && self.credit_tickets_in_use() == 0
+                && credit.waiters.values().any(|waiter| waiter.waker.is_none())
+            {
+                notify_blocking = true;
+            }
         }
         (waking, notify_blocking)
     }
@@ -16316,6 +16323,39 @@ mod tests {
         for mut f in backlog {
             assert!(matches!(Pin::new(&mut f).poll(&mut cx), Poll::Ready(Ok(_))));
         }
+        assert_eq!(c.inner.credit_in_use(), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_blocking_credit_wakes_when_last_ticket_releases() -> Result<()> {
+        let c = coordinator_with_byte_limit(2, 8)?;
+        let held = c.acquire_resource_credit_blocking(4)?;
+        let prep = c.reserve_preparation(4)?;
+        let other = c.clone();
+        let (send, recv) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            send.send(other.acquire_resource_credit_blocking(5))
+                .unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while c.inner.credit_sync.state.lock().waiters.len() != 1 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(held);
+        let Err(err) = recv
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stalled blocking credit waiter must wake when last ticket releases")
+        else {
+            panic!("request exceeding remaining free bytes with zero tickets must fail");
+        };
+        assert!(
+            err.to_string().contains("buffer reservation is full"),
+            "unexpected error: {err:#}"
+        );
+        waiter.join().unwrap();
+        drop(prep);
         assert_eq!(c.inner.credit_in_use(), (0, 0));
         Ok(())
     }
