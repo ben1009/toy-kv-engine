@@ -45803,6 +45803,9 @@ mod tests {
             let key = format!("point-{index:03}");
             assert_eq!(engine.get(key.as_bytes())?.as_deref(), Some(VALUE));
         }
+        drop(v8_memtables);
+        drop(memtables);
+        drop(initial);
         engine.close()?;
         drop(engine);
 

@@ -862,8 +862,13 @@ impl TicketProgressRing {
             None
         };
         #[cfg(feature = "bench")]
-        let producer_inputs_ready_at =
-            self.decode_ns(cell.producer_inputs_ready_ns.load(Ordering::Relaxed));
+        let producer_inputs_ready_at = if st & (CELL_DIGEST_READY | CELL_FRAMES_READY)
+            == (CELL_DIGEST_READY | CELL_FRAMES_READY)
+        {
+            self.decode_ns(cell.producer_inputs_ready_ns.load(Ordering::Relaxed))
+        } else {
+            None
+        };
 
         TicketProgressPayload {
             identity: Some(TicketCellIdentity {
@@ -895,11 +900,6 @@ impl TicketProgressRing {
         loop {
             let w1 = cell.state_seq.load(Ordering::Acquire);
             if w1 & SEQ_ODD_BIT != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            fence(Ordering::Acquire);
-            if cell.state_seq.load(Ordering::Relaxed) & SEQ_MASK != w1 & SEQ_MASK {
                 std::hint::spin_loop();
                 continue;
             }
