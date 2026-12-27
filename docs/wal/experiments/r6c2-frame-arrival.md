@@ -24,8 +24,9 @@ may differ from hardware activity.
 - queue_empty counts DATA staging decisions that exhausted ready writes.
   The first such event and every 64th thereafter in each row start a sample.
 - contiguous_ns_hist measures elapsed wall time from the staging callback
-  to successful enqueue of the next deferred group whose first byte matches
-  the prior SQE's exclusive end. The first successor consumes the sample.
+  to successful enqueue of the next deferred group whose first DATA byte matches
+  the prior SQE's exclusive end. A leading FRONTIER counts as a gap.
+  The first successor consumes the sample.
   A discontinuity (including a frontier hole) increments offset_gap instead.
   Time includes intervening submission, CQE processing and placement work.
   It measures availability in WorkerCore, not producer completion time.
@@ -33,7 +34,8 @@ may differ from hardware activity.
 - Divide backlog sums by empty_samples. unplaced_sum covers admitted tickets
   without placement. incoming_sum counts published tickets awaiting drain,
   buffered_sum counts tickets in the placement ring and pending_extent_sum
-  counts the placed backlog awaiting extent processing. The latter can
+  counts logical tickets awaiting extent processing. Each packed unit
+  contributes its exclusive ticket end minus its ticket start. This backlog can
   include work ready for the next drain. unpublished_estimate_sum accumulates
   max(0, unplaced − incoming − buffered) per sample. Concurrent publication
   makes it an estimate that includes preparation and handoff.

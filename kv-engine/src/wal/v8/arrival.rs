@@ -54,6 +54,19 @@ pub(crate) struct Row {
     contiguous: [AtomicU64; 9],
 }
 
+impl Row {
+    pub fn record_pending_extent<'a, B: 'a>(
+        &self,
+        pending: impl Iterator<Item = &'a super::placement::PlacedDataTicket<B>>,
+    ) {
+        // One packed frame may represent multiple logical tickets.
+        let tickets: u64 = pending
+            .map(|item| item.ticket_end - item.ticket_start)
+            .sum();
+        self.pending_extent_sum.fetch_add(tickets, Relaxed);
+    }
+}
+
 fn bucket(ns: u64) -> usize {
     [1000, 2000, 5000, 10000, 20000, 50000, 100000, 1000000].partition_point(|&upper| upper < ns)
 }
@@ -163,6 +176,23 @@ mod tests {
         assert_eq!(s.inflight.offset_gap, 1);
         assert_eq!(s.inflight.contiguous_ns_hist, [0; 9]);
         assert_eq!(s.idle.empty_samples, 0);
+    }
+
+    #[test]
+    fn arrival_pending_extent_counts_logical_tickets() {
+        let counters = Counters::default();
+        let placed = |ticket_start, ticket_end, first_data_offset| {
+            crate::wal::v8::placement::PlacedDataTicket {
+                ticket_start,
+                ticket_end,
+                first_data_offset,
+                data_end: first_data_offset + 4096,
+                frames: (),
+            }
+        };
+        let pending = [placed(10, 13, 4096), placed(13, 14, 8192)];
+        counters.rows[Durability::Ready as usize].record_pending_extent(pending.iter());
+        assert_eq!(counters.snapshot().ready.pending_extent_sum, 4);
     }
 
     #[test]

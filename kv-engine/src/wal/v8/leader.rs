@@ -15526,8 +15526,7 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 .saturating_sub(buffered),
             Ordering::Relaxed,
         );
-        row.pending_extent_sum
-            .fetch_add(self.pending_extent_tickets.len() as u64, Ordering::Relaxed);
+        row.record_pending_extent(self.pending_extent_tickets.iter());
         row.head_buffered
             .fetch_add(u64::from(queue.head_buffered()), Ordering::Relaxed);
         row.tail_held.fetch_add(
