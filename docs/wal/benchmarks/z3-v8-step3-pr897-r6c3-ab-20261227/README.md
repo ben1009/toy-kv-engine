@@ -12,11 +12,11 @@
 
 R6c-3 adds a strictly bounded, zero-sleep, single-pass pre-stage `incoming` top-up inside V8 deferred placement (with `pass1_busy` guard, strict `pack_count >= 2 && !another_same_size_fits` full-page emission, and summed-ticket 128-ticket budget accounting).
 
-**Bottom line: Do not expect a reliable Release TPS win on `C512 T12` as currently gated.**
+**Close #897 without merging.** Neither C512 T12 workload showed a reliable Release throughput gain. Keep the existing single pass and archive the candidate branch.
 
-- **`c512_1k_t12` (1 KiB)**: Top-up worked mechanically — `43,608` attempts placed `38,945` exact 3-ticket pages (`116,835` tickets, **89.3% hit rate**), raising `frames/SQE` **`3.058 → 3.452` (`+12.86%`)**, cutting `DATA SQE / 1k` **`114.20 → 100.71` (`−11.81%`)**, cutting `fsync` **`12,032 → 11,464` (`−4.72%`)**, and lifting solo-inclusive `tickets/group` **`39.221 → 41.578` (`+6.01%`)**. However, **Release TPS stayed flat (`268,425.1 → 267,672.0`, `−0.28%`, 1/3 wins; `w_ns/op` `+1.21%`, 0/3)** because per-iteration sampled loop wall time rose **`42.58 → 48.88 µs` (`+14.79%`)** and CPU shifted into `placement` (`+2.561pp`, `+19.76%` rel.) and `incoming_reorder` (`+0.727pp`, `+34.34%` rel.), absorbing the savings from `ring_submit` (`−0.944pp`), `loop_glue` (`−1.291pp`), and `completion` (`−0.657pp`).
-- **`c512_256b_t12` (256 B)**: `61,922` top-up attempts produced only **`348` exact 11-ticket pages (`3,828` tickets, 0.56% hit rate)**, confirming the empty-scan cost (`placement` `+1.550pp` / `+13.20%` rel., `incoming_reorder` `+0.975pp` / `+41.96%` rel., sampled `loop_wall_us/iter` **`34.51 → 37.11 µs`, `+7.52%`**). **Page density did not regress** (`packed_tickets / packed_frame`: `6.010 → 6.233`, `+3.72%`, Diag `bytes/op` `−2.66%`). Release showed high 2 s run-to-run variance (`−1.89%`, 1/3 here vs `+3.33%`, 3/3 in the preliminary pre-fix run on `a100f81e` — see Appendix).
-- **`c512_1k_t8` & `c16_1k`**: Zero regression and modest, consistent improvements (`c512_1k_t8`: `+0.82%` TPS 2/3, `w_ns/op` `−1.73%` 3/3, `cpu_us/op` `−0.79%` 3/3, `bytes/op` `−0.60%` 3/3; `c16_1k`: `+0.53%` TPS 3/3, `cpu_us/op` `−0.55%` 3/3, `bytes/op` `−0.47%` 3/3).
+- **`c512_1k_t12` (1 KiB)**: Top-up worked mechanically — `43,608` attempts placed `38,945` exact 3-ticket pages (`116,835` tickets, **0.893 frames/attempt**), raising `frames/SQE` **`3.058 → 3.452` (`+12.86%`)**, cutting `DATA SQE / 1k` **`114.20 → 100.71` (`−11.81%`)**, cutting `fsync` **`12,032 → 11,464` (`−4.72%`)**, and lifting solo-inclusive `tickets/group` **`39.221 → 41.578` (`+6.01%`)**. However, **Release TPS stayed flat (`268,425.1 → 267,672.0`, `−0.28%`, 1/3 wins; `w_ns/op` `+1.21%`, 0/3)**. In the separate diagnostic run, sampled wall time rose from 41.26 to 48.44 µs per loop (+17.41%). The CPU shares of placement and incoming reorder increased by 2.561 and 0.727 percentage points. Extra placement work may have offset submission savings. A single instrumented run per arm cannot establish the cause of the Release result.
+- **`c512_256b_t12` (256 B)**: `61,922` top-up attempts produced only **`348` exact 11-ticket pages (`3,828` tickets, 0.0056 frames/attempt)**, with higher sampled CPU shares (`placement` `+1.550pp` / `+13.20%` rel., `incoming_reorder` `+0.975pp` / `+41.96%` rel., sampled `loop_wall_us/iter` **`34.19 → 36.65 µs`, `+7.20%`**). **Page density did not regress** (`packed_tickets / packed_frame`: `6.010 → 6.233`, `+3.72%`, Diag `bytes/op` `−2.66%`). Release showed high 2 s run-to-run variance (`−1.89%`, 1/3 here vs `+3.33%`, 3/3 in the preliminary pre-fix run on `a100f81e` — see Appendix).
+- **C512 1 KiB T8 and C16** gained 0.82% and 0.53% throughput respectively. T8 P99.9 rose 3.84% (worse in all three pairs) and mean run maximum rose 10.97%. C16 worker ns/op rose 0.54%.
 - **`pitr_c512_1k_512m_t8` (10 s rotation)**: Flat TPS (`226,450.3 → 226,338.3`, `−0.05%`, 2/3), `P99.9` `39.33 → 38.93 ms` (`−1.02%`, 2/3), `Max` `55.42 → 59.99 ms` (`+8.24%`, 0/3).
 
 ## Suite 1: Release A/B Summary (`--no-default-features`, 3 interleaved pairs)
@@ -72,7 +72,9 @@ Pure WAL runs use `warmup_secs = 0, measurement_secs = 2`; PITR runs use `warmup
 
 Diagnostic cells are `n = 1` per arm; do not use bench-instrumented TPS as Release performance claims. All `6/6` runs passed `wal_io_stable = true`, `clock_errors = 0`, and exact 21-stage CPU summation (raw deltas retained in `diag_counters.json`).
 
-*(Note on `loop_wall_us / iter`: `worker_cpu.wall_ns` and `worker_cpu.cpu_ns` accumulate only on `1/64` sampled iterations, so true per-sampled-iteration times below are `(wall_ns / loop_iterations) * 64`. The raw `worker_cpu_loop_wall_ns_per_iter` / `worker_cpu_ns_per_iter` columns in `runs.csv` are unscaled `total / loop_iterations`.)*
+Divide sampled wall time, CPU time and placed tickets by the recorded `worker_cpu.work.sampled_loops` in [diag_counters.json](diag_counters.json). The sampling interval of 64 does not determine the exact count. The archived CSV retains the original sampled totals divided by all loop iterations.
+
+Frames per attempt measures output. One attempt can place multiple frames. The fraction of productive attempts at 256 B is at most 348 / 61,922 (about 0.562%). Exact success counts were not collected.
 
 | Metric | `c512_1k_t12` A → B (`Δ`) | `c512_256b_t12` A → B (`Δ`) | `c16_1k` A → B (`Δ`) |
 |---|---:|---:|---:|
@@ -91,10 +93,12 @@ Diagnostic cells are `n = 1` per arm; do not use bench-instrumented TPS as Relea
 | `frames_per_1k_ops` | `349.27 → 347.60` (`−0.48%`) | `167.97 → 162.41` (`−3.31%`) | `491.58 → 488.21` (`−0.69%`) |
 | `bytes_per_op` (Diag) | `3,177.56 → 3,148.59` (`−0.91%`) | `1,668.58 → 1,624.26` (`−2.66%`) | `5,474.54 → 5,442.25` (`−0.59%`) |
 | `top_up_attempts` | `43,608` | `61,922` | `17,494` |
-| `top_up_placed_frames` / `tickets` | `38,945` / `116,835` (`3.000`/f, `89.3%` hit) | `348` / `3,828` (`11.000`/f, `0.56%` hit) | `2,317` / `6,951` (`3.000`/f, `13.2%` hit) |
+| `top_up_placed_frames` / `tickets` | `38,945` / `116,835` (`3.000`/f, 0.893 frames/attempt) | `348` / `3,828` (`11.000`/f, 0.0056 frames/attempt) | `2,317` / `6,951` (`3.000`/f, 0.1324 frames/attempt) |
 | `loop_iterations` | `81,422 → 74,085` (`−9.01%`) | `109,671 → 103,148` (`−5.95%`) | `154,147 → 153,349` (`−0.52%`) |
-| `loop_wall_us / iter` (`×64`) | **`42.58 → 48.88 µs` (`+14.79%`)** | **`34.51 → 37.11 µs` (`+7.52%`)** | `21.16 → 21.08 µs` (`−0.37%`) |
-| `loop_cpu_us / iter` (`×64`) | `40.56 → 46.77 µs` (`+15.32%`) | `33.07 → 35.68 µs` (`+7.91%`) | `17.35 → 17.43 µs` (`+0.46%`) |
+| Sampled loops | 1,313 → 1,168 | 1,730 → 1,632 | 2,430 → 2,424 |
+| Wall µs / sampled loop | `41.26 → 48.44` (+17.41%) | `34.19 → 36.65` (+7.20%) | `20.97 → 20.84` (−0.64%) |
+| CPU µs / sampled loop | `39.30 → 46.35` (+17.96%) | `32.75 → 35.24` (+7.59%) | `17.20 → 17.23` (+0.18%) |
+| Placed tickets / sampled loop | `6.07 → 7.83` (+28.93%) | `5.50 → 5.65` (+2.77%) | `1.00 → 1.05` (+5.42%) |
 | `allocator_busy_retries` | `1,106 → 1,089` (`−1.54%`) | `2,686 → 965` (`−64.07%`) | `273 → 214` (`−21.61%`) |
 | `hol_blocked_polls` | `872 → 1,322` (`+51.61%`) | `1,243 → 1,891` (`+52.13%`) | `165 → 298` (`+80.61%`) |
 | `inflight_incoming_mean` | `4.094 → 1.729` (`−57.77%`) | `2.512 → 0.647` (`−74.24%`) | `0.611 → 0.155` (`−74.63%`) |
@@ -132,13 +136,12 @@ Sampled total CPU (`cpu_ns` over 1/64 iterations): `c512_1k_t12` A=`51,595,375` 
 
 ## Caveats & Open Items
 
-- PR #897 (`c167f6e2`) is **not merged** and has 1 open Minor CodeRabbit review comment at `kv-engine/src/wal/v8/placement.rs:622` (mixed-size `[49 B, 2000 B]` followed by a missing ticket checks `another_same_size_fits` against `last_len = 2000` instead of `WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1`).
+- The unmerged candidate also has a mixed-size boundary case at `placement.rs:622`. The fill check uses the last record size, which can exceed the smallest legal next record.
 - 2 s pure-WAL runs exhibit noticeable variance on `c512_256b_t12` (Arm A averaged `302.5k` here vs `292.3k` in the preliminary pre-fix run). Longer measurement windows (e.g., 5–10 s) would narrow confidence intervals if re-testing.
 - **Appendix — Preliminary pre-fix v1 run (`960b2e8e` vs `a100f81e`, not included in `runs.csv`)**: Before the 3 review fixes in `c167f6e2`, an initial 36-run Z3 A/B (SHA-256 `d2e928320e051ac04cad3d0c61b2a8059a820c2ac903f169620f4f599b32c067`) recorded Release TPS deltas of `c512_1k_t12` `−0.81%` (1/3), `c512_256b_t12` `+3.33%` (3/3, `bytes/op −5.18%`), `c512_1k_t8` `+0.25%` (2/3), `c16_1k` `+0.42%` (3/3), and `pitr_c512_1k_512m_t8` `+1.29%` (3/3); Diag `c512_1k_t12` showed `frames/SQE 3.125 → 3.746` (`+19.88%`) and `c512_256b_t12` showed `packed_tickets/packed_frame 5.963 → 6.514` (`+9.25%`).
 
-## Next Steps
+## Decision and follow-up
 
-1. Decide whether to:
-   - **Drop/close PR #897** (no reliable Release TPS gain on `C512 T12`) and proceed to `R6a-2` / `R6b` (`IOSQE_IO_LINK` + `defer_taskrun`) / `R7` (wakeup + progress-ring mutex); or
-   - **Add a cheaper Pass 2 gate** (skip Pass 2 planning when `incoming + buffered` cannot fill a packed page, plus fix `placement.rs:622`) and re-validate with longer measurement windows; or
-   - **Fix `placement.rs:622` and merge PR #897** for its `c512_1k_t8` / `c16_1k` / batching improvements.
+At 1 KiB, sampled placement calls rose from 911 to 1,541. Placed tickets increased from 7,971 to 9,142, so tickets per placement call fell from 8.75 to 5.93 even as tickets per sampled loop increased. At 256 B the second pass rarely produced a frame. Together with the [short-wait results](../z3-v8-step3-r6c1-coalescing-20261227/README.md), the Release results do not justify another Z3 gate trial or the maintenance cost of a second pass. This decision covers the tested designs.
+
+Prioritize R6b. Compare linked FRONTIER write and DATASYNC against the existing sequence, then independently compare DEFER_TASKRUN against the same baseline. Check short writes, partial submissions, cancellation, CQE order, buffer lifetime, poison propagation and recovery before benchmarking. Measure actual submissions, wakeups and durable latency. Track R6a-2 group scans and R7 wakeups and progress-ring locking separately.
