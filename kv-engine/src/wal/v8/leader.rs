@@ -36778,7 +36778,7 @@ mod tests {
     ) -> Result<()> {
         let buffer_pool = crossbeam_queue::ArrayQueue::new(1);
         let slots = crate::wal::parallel_worker::GroupSlots::new();
-        let mut group_permits = std::collections::HashMap::new();
+        let mut group_permits = ahash::AHashMap::new();
         let (tx, _rx) = crossbeam_channel::unbounded();
         let completion_tx = crate::wal::parallel_worker::WorkerCompletionSender::Relay(tx);
         let io_event = sync_progress.begin_io_event();
@@ -37316,7 +37316,7 @@ mod tests {
         // Completing the CQE without a handler reclaims the buffer and allows clean close().
         let buffer_pool = crossbeam_queue::ArrayQueue::new(1);
         let slots = crate::wal::parallel_worker::GroupSlots::new();
-        let mut group_permits = std::collections::HashMap::new();
+        let mut group_permits = ahash::AHashMap::new();
         let (tx, _rx) = crossbeam_channel::unbounded();
         let completion_tx = crate::wal::parallel_worker::WorkerCompletionSender::Relay(tx);
         let io_event = sync_progress.begin_io_event();
@@ -42339,7 +42339,7 @@ mod tests {
         let io_event = progress.begin_io_event();
         let slots = GroupSlots::new();
         let buffer_pool = ArrayQueue::new(8);
-        let mut group_permits = std::collections::HashMap::new();
+        let mut group_permits = ahash::AHashMap::new();
         let (tx, _rx) = crossbeam_channel::unbounded();
         let completion_tx = WorkerCompletionSender::Relay(tx);
         let mut core = WorkerCore::<DummyBuf>::new();
