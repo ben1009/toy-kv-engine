@@ -1,6 +1,6 @@
 //! Cache only a negative maintenance decision. The three inputs share a revision
 //! so the slow path can sample them without acquiring multiple locks together.
-use super::MemTable;
+use super::LsmStorageState;
 use parking_lot::{Mutex, MutexGuard};
 use std::ops::{Deref, DerefMut};
 use std::sync::{
@@ -17,7 +17,7 @@ pub(super) struct MaintenanceCache {
 
 struct Hint {
     revision: u64,
-    active: Weak<MemTable>,
+    storage: Weak<LsmStorageState>,
     deadline: Instant,
     max_bytes: u64,
 }
@@ -30,7 +30,7 @@ impl MaintenanceCache {
     pub(super) fn remember(
         &self,
         revision: u64,
-        active: &Arc<MemTable>,
+        storage: &Arc<LsmStorageState>,
         deadline: Instant,
         max_bytes: u64,
     ) {
@@ -39,21 +39,24 @@ impl MaintenanceCache {
         if revision != u64::MAX && revision == self.revision() {
             self.hint.store(Some(Arc::new(Hint {
                 revision,
-                active: Arc::downgrade(active),
+                storage: Arc::downgrade(storage),
                 deadline,
                 max_bytes,
             })));
         }
     }
 
-    pub(super) fn can_skip(&self, active: &Arc<MemTable>) -> bool {
+    pub(super) fn can_skip(&self, storage: &Arc<LsmStorageState>) -> bool {
         self.hint.load().as_ref().is_some_and(|hint| {
-            // Weak keeps the address unique without pinning a retired WAL.
-            hint.active.as_ptr() == Arc::as_ptr(active)
-                && active
+            // Match the snapshot that proved every source was live. Flush can
+            // remove a source without changing the active memtable or revision.
+            // Weak prevents address reuse without retaining retired tables.
+            hint.storage.as_ptr() == Arc::as_ptr(storage)
+                && storage
+                    .memtable
                     .wal_logical_length()
                     .is_some_and(|length| length < hint.max_bytes)
-                && !active.pitr_rotation_needed()
+                && !storage.memtable.pitr_rotation_needed()
                 && Instant::now() < hint.deadline
                 && self.revision() == hint.revision
         })
