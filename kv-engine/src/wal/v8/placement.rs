@@ -608,7 +608,6 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                             scan_slot = next_slot(scan_slot);
                         }
                         if full_packed_pages_only {
-                            let next_ticket = cursor + u64::try_from(pack_count)?;
                             let next_dir_end = WAL_V8_PACKED_HEADER_LEN
                                 + (pack_count + 2) * WAL_V8_PACKED_OFFSET_ENTRY_LEN;
                             let another_same_size_fits = pack_count
@@ -617,11 +616,10 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                                     .saturating_add(total_payload_bytes)
                                     .saturating_add(last_len)
                                     <= WAL_V8_FRAME_BODY_CAPACITY;
-                            let stopped_by_non_packable =
-                                self.slots[scan_slot].as_ref().is_some_and(|item| {
-                                    item.ticket == next_ticket && inspect_packable(item).is_none()
-                                });
-                            let page_full = !another_same_size_fits || stopped_by_non_packable;
+                            // Require at least two packed records and a full page so a
+                            // non-packable delimiter or oversized singleton stays queued
+                            // for the normal drain instead of emitting a partial frame.
+                            let page_full = pack_count >= 2 && !another_same_size_fits;
                             if !page_full {
                                 if !planned_units.is_empty() {
                                     stop_after_commit = true;
@@ -2508,6 +2506,152 @@ mod tests {
         assert!(!out.head_missing);
         assert_eq!(placed.len(), 1);
         assert_eq!(queue.buffered_len(), 3);
+        drop(guards);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_drain_full_pages_only_holds_partial_before_non_packable_and_large_singleton()
+    -> Result<()> {
+        let capacity = 16;
+        let coord = test_coordinator(32)?;
+        let phys = [0x55_u8; 32];
+        let p0: WalV8Digest = [0x66_u8; 32];
+        let mut queue = WalV8DeferredPlacementQueue::<Vec<u8>>::new(0, capacity);
+        let mut guards = Vec::new();
+        let make_compact = |ticket: u64, payload_len: usize| -> DeferredDataTicket<Vec<u8>> {
+            let mut logical_record =
+                vec![(ticket & 0xff) as u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + payload_len];
+            logical_record[0..8].copy_from_slice(&ticket.to_le_bytes());
+            DeferredDataTicket {
+                ticket,
+                payload: DeferredTicketPayload::CompactPackable {
+                    logical_record,
+                    write_class: WalV8WriteClass::Point,
+                    frame_ready_at: None,
+                },
+            }
+        };
+
+        // 1) 1 x 256 B packable followed by a non-packable PreencodedFrames ticket.
+        let (_, g0) = coord.admit_deferred_with_credit(deferred_plan(1, 1), None)?;
+        let (_, g1) = coord.admit_deferred_with_credit(deferred_plan(2, 1), None)?;
+        guards.extend([g0, g1]);
+        queue.enqueue(make_compact(0, 256))?;
+        queue.enqueue(encode_deferred_ticket(phys, 1, 1)?)?;
+        let mut registered = false;
+        let out = queue.drain_contiguous_packed_nonblocking_with_options(
+            &coord,
+            phys,
+            &p0,
+            16,
+            usize::MAX,
+            true,
+            true,
+            |_| true,
+            |_, _, _| {
+                registered = true;
+                Ok(true)
+            },
+            |_, _| vec![0_u8; WAL_V8_FRAME_LEN],
+            |_| Ok(()),
+        )?;
+        assert_eq!(out.placed_count, 0);
+        assert!(!registered);
+        assert_eq!(queue.buffered_len(), 2);
+        let normal = queue.drain_contiguous_packed_nonblocking(
+            &coord,
+            phys,
+            &p0,
+            16,
+            false,
+            |_| true,
+            |_, _, _| Ok(true),
+            |_, _| vec![0_u8; WAL_V8_FRAME_LEN],
+            |_| Ok(()),
+        )?;
+        assert_eq!(normal.placed_count, 2);
+        assert!(queue.is_empty());
+
+        // 2) 2 x 256 B packable followed by a non-packable PreencodedFrames ticket.
+        for t in 2..5_u64 {
+            let (_, g) = coord.admit_deferred_with_credit(deferred_plan(t + 1, 1), None)?;
+            guards.push(g);
+        }
+        queue.enqueue(make_compact(2, 256))?;
+        queue.enqueue(make_compact(3, 256))?;
+        queue.enqueue(encode_deferred_ticket(phys, 4, 1)?)?;
+        registered = false;
+        let out2 = queue.drain_contiguous_packed_nonblocking_with_options(
+            &coord,
+            phys,
+            &p0,
+            16,
+            usize::MAX,
+            true,
+            true,
+            |_| true,
+            |_, _, _| {
+                registered = true;
+                Ok(true)
+            },
+            |_, _| vec![0_u8; WAL_V8_FRAME_LEN],
+            |_| Ok(()),
+        )?;
+        assert_eq!(out2.placed_count, 0);
+        assert!(!registered);
+        assert_eq!(queue.buffered_len(), 3);
+        let normal2 = queue.drain_contiguous_packed_nonblocking(
+            &coord,
+            phys,
+            &p0,
+            16,
+            false,
+            |_| true,
+            |_, _, _| Ok(true),
+            |_, _| vec![0_u8; WAL_V8_FRAME_LEN],
+            |_| Ok(()),
+        )?;
+        assert_eq!(normal2.placed_count, 3);
+        assert!(queue.is_empty());
+
+        // 3) 1 x oversized packable (2500 B; two do not fit in a single frame body).
+        let (_, g5) = coord.admit_deferred_with_credit(deferred_plan(6, 1), None)?;
+        guards.push(g5);
+        queue.enqueue(make_compact(5, 2500))?;
+        registered = false;
+        let out3 = queue.drain_contiguous_packed_nonblocking_with_options(
+            &coord,
+            phys,
+            &p0,
+            16,
+            usize::MAX,
+            true,
+            true,
+            |_| true,
+            |_, _, _| {
+                registered = true;
+                Ok(true)
+            },
+            |_, _| vec![0_u8; WAL_V8_FRAME_LEN],
+            |_| Ok(()),
+        )?;
+        assert_eq!(out3.placed_count, 0);
+        assert!(!registered);
+        assert_eq!(queue.buffered_len(), 1);
+        let normal3 = queue.drain_contiguous_packed_nonblocking(
+            &coord,
+            phys,
+            &p0,
+            16,
+            false,
+            |_| true,
+            |_, _, _| Ok(true),
+            |_, _| vec![0_u8; WAL_V8_FRAME_LEN],
+            |_| Ok(()),
+        )?;
+        assert_eq!(normal3.placed_count, 1);
+        assert!(queue.is_empty());
         drop(guards);
         Ok(())
     }
