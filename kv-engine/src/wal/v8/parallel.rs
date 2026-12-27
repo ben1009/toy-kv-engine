@@ -12,9 +12,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{
-            AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
-        },
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
     },
     task::{self, Poll, Waker},
     time::{Duration, Instant},
@@ -647,11 +645,16 @@ pub(crate) struct TicketCellIdentity {
     pub(crate) ticket: u64,
 }
 
-const CELL_OCCUPIED: u8 = 1 << 0;
-const CELL_WRITE_CLASS_BATCH: u8 = 1 << 1;
-const CELL_FRAMES_READY: u8 = 1 << 2;
-const CELL_DIGEST_WRITING: u8 = 1 << 3;
-const CELL_DIGEST_READY: u8 = 1 << 4;
+const STATE_MASK: u64 = 0xFF;
+const SEQ_STEP: u64 = 1 << 8;
+const SEQ_ODD_BIT: u64 = 1 << 8;
+const SEQ_MASK: u64 = !STATE_MASK;
+
+const CELL_OCCUPIED: u64 = 1 << 0;
+const CELL_WRITE_CLASS_BATCH: u64 = 1 << 1;
+const CELL_FRAMES_READY: u64 = 1 << 2;
+const CELL_PRODUCER_WRITING: u64 = 1 << 3;
+const CELL_DIGEST_READY: u64 = 1 << 4;
 
 struct TicketProgressRing {
     segment_incarnation: [u8; 16],
@@ -664,12 +667,15 @@ struct TicketProgressRing {
     poisoned: AtomicBool,
 }
 
-/// Lock-free per-ticket progress cell using a sequence lock for structural
-/// mutations (`initialize`, `update_placed_cell`, `retire_prefix`) and atomic
-/// state bits for concurrent producer digest/frame readiness publication.
+/// Lock-free per-ticket progress cell packing state flags (bits 0..8) and a
+/// seqlock version counter (bit 8 = odd flag, bits 9..64 = version) into a
+/// single `AtomicU64` so producer CAS operations cannot suffer ABA across slot
+/// retirement and reuse. Aligned to two clean 64-byte cache lines to eliminate
+/// false sharing between adjacent tickets.
+#[repr(C, align(64))]
 struct TicketProgressCell {
-    seq: AtomicU64,
-    state: AtomicU8,
+    // Cache line 0 (64 bytes): hot metadata read by workers and pass-1 retirement.
+    state_seq: AtomicU64,
     ticket: AtomicU64,
     logical_batch_bytes: AtomicU64,
     first_data_offset: AtomicU64,
@@ -677,17 +683,23 @@ struct TicketProgressCell {
     reserved_bytes: AtomicU64,
     commit_ts: AtomicU64,
     recorded_at_secs: AtomicI64,
-    recorded_at_nanos: AtomicU32,
+    // Cache line 1 (64 bytes): digest payload and cold fields.
     batch_digest: [AtomicU64; 4],
     #[cfg(feature = "bench")]
     producer_inputs_ready_ns: AtomicU64,
+    recorded_at_nanos: AtomicU32,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::align_of::<TicketProgressCell>() == 64);
+    assert!(std::mem::size_of::<TicketProgressCell>() == 128);
+};
 
 impl Default for TicketProgressCell {
     fn default() -> Self {
         Self {
-            seq: AtomicU64::new(0),
-            state: AtomicU8::new(0),
+            state_seq: AtomicU64::new(0),
             ticket: AtomicU64::new(0),
             logical_batch_bytes: AtomicU64::new(0),
             first_data_offset: AtomicU64::new(0),
@@ -695,7 +707,6 @@ impl Default for TicketProgressCell {
             reserved_bytes: AtomicU64::new(0),
             commit_ts: AtomicU64::new(0),
             recorded_at_secs: AtomicI64::new(0),
-            recorded_at_nanos: AtomicU32::new(0),
             batch_digest: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -704,6 +715,7 @@ impl Default for TicketProgressCell {
             ],
             #[cfg(feature = "bench")]
             producer_inputs_ready_ns: AtomicU64::new(0),
+            recorded_at_nanos: AtomicU32::new(0),
         }
     }
 }
@@ -816,7 +828,7 @@ impl TicketProgressRing {
             .context("v8 progress ring index is outside its capacity")
     }
 
-    fn reconstruct_payload(&self, cell: &TicketProgressCell, st: u8) -> TicketProgressPayload {
+    fn reconstruct_payload(&self, cell: &TicketProgressCell, st: u64) -> TicketProgressPayload {
         if st & CELL_OCCUPIED == 0 {
             let mut payload = TicketProgressPayload::default();
             if st & CELL_FRAMES_READY != 0 {
@@ -881,18 +893,20 @@ impl TicketProgressRing {
     fn ensure_free(&self, ticket: u64) -> Result<()> {
         let cell = self.cell(ticket)?;
         loop {
-            let s1 = cell.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
+            let w1 = cell.state_seq.load(Ordering::Acquire);
+            if w1 & SEQ_ODD_BIT != 0 {
                 std::hint::spin_loop();
                 continue;
             }
-            let st = cell.state.load(Ordering::Acquire);
             fence(Ordering::Acquire);
-            if cell.seq.load(Ordering::Relaxed) != s1 {
+            if cell.state_seq.load(Ordering::Relaxed) & SEQ_MASK != w1 & SEQ_MASK {
                 std::hint::spin_loop();
                 continue;
             }
-            ensure!(st == 0, "v8 progress ring slot is still occupied");
+            ensure!(
+                w1 & STATE_MASK == 0,
+                "v8 progress ring slot is still occupied"
+            );
             return Ok(());
         }
     }
@@ -913,11 +927,15 @@ impl TicketProgressRing {
             u64::try_from(plan.logical_batch_bytes).context("v8 logical batch size exceeds u64")?;
         let cell = self.cell(assignment.segment_ticket)?;
         ensure!(
-            cell.state.load(Ordering::Acquire) == 0,
+            cell.state_seq.load(Ordering::Acquire) & STATE_MASK == 0,
             "v8 progress ring slot is still occupied"
         );
-        let seq = cell.seq.fetch_add(1, Ordering::AcqRel);
-        debug_assert_eq!(seq & 1, 0, "v8 progress ring cell sequence must be even");
+        let entering = cell.state_seq.fetch_add(SEQ_STEP, Ordering::AcqRel);
+        debug_assert_eq!(
+            entering & SEQ_ODD_BIT,
+            0,
+            "v8 progress ring cell sequence must be even"
+        );
         cell.ticket
             .store(assignment.segment_ticket, Ordering::Relaxed);
         cell.logical_batch_bytes
@@ -935,12 +953,14 @@ impl TicketProgressRing {
             .store(assignment.recorded_at.nanos, Ordering::Relaxed);
         #[cfg(feature = "bench")]
         cell.producer_inputs_ready_ns.store(0, Ordering::Relaxed);
-        let mut st = CELL_OCCUPIED;
+        let mut initial_state = CELL_OCCUPIED;
         if plan.write_class == WalV8WriteClass::Batch {
-            st |= CELL_WRITE_CLASS_BATCH;
+            initial_state |= CELL_WRITE_CLASS_BATCH;
         }
-        cell.state.store(st, Ordering::Release);
-        cell.seq.store(seq.wrapping_add(2), Ordering::Release);
+        cell.state_seq.store(
+            (entering & SEQ_MASK).wrapping_add(SEQ_STEP.wrapping_mul(2)) | initial_state,
+            Ordering::Release,
+        );
         Ok(())
     }
 
@@ -951,34 +971,39 @@ impl TicketProgressRing {
         first_data_offset: u64,
         actual_frame_buffer_bytes: usize,
     ) -> Result<()> {
-        let s1 = loop {
-            let s = cell.seq.load(Ordering::Acquire);
-            if s & 1 == 0 {
-                break s;
+        let (st, cell_ticket, prev_offset) = loop {
+            let w1 = cell.state_seq.load(Ordering::Acquire);
+            if w1 & SEQ_ODD_BIT != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let cell_ticket = cell.ticket.load(Ordering::Relaxed);
+            let prev_offset = cell.first_data_offset.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if cell.state_seq.load(Ordering::Relaxed) & SEQ_MASK == w1 & SEQ_MASK {
+                break (w1 & STATE_MASK, cell_ticket, prev_offset);
             }
             std::hint::spin_loop();
         };
-        let st = cell.state.load(Ordering::Acquire);
-        let cell_ticket = cell.ticket.load(Ordering::Relaxed);
-        let prev_offset = cell.first_data_offset.load(Ordering::Relaxed);
-        fence(Ordering::Acquire);
         ensure!(
-            cell.seq.load(Ordering::Relaxed) == s1
-                && st & CELL_OCCUPIED != 0
-                && cell_ticket == ticket,
+            st & CELL_OCCUPIED != 0 && cell_ticket == ticket,
             "v8 progress ring slot identity mismatch during placement"
         );
         ensure!(
             prev_offset == 0,
             "v8 progress ring slot already has a physical DATA offset"
         );
-        let seq = cell.seq.fetch_add(1, Ordering::AcqRel);
-        debug_assert_eq!(seq & 1, 0, "v8 progress ring cell sequence must be even");
+        let entering = cell.state_seq.fetch_add(SEQ_STEP, Ordering::AcqRel);
+        debug_assert_eq!(
+            entering & SEQ_ODD_BIT,
+            0,
+            "v8 progress ring cell sequence must be even"
+        );
         cell.frame_buffer_bytes
             .store(actual_frame_buffer_bytes, Ordering::Relaxed);
         cell.first_data_offset
             .store(first_data_offset, Ordering::Release);
-        cell.seq.store(seq.wrapping_add(2), Ordering::Release);
+        cell.state_seq.fetch_add(SEQ_STEP, Ordering::Release);
         Ok(())
     }
 
@@ -1075,18 +1100,18 @@ impl TicketProgressRing {
                 !self.poisoned.load(Ordering::Acquire),
                 "v8 Parallel coordinator is poisoned"
             );
-            let s1 = cell.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
+            let w1 = cell.state_seq.load(Ordering::Acquire);
+            if w1 & SEQ_ODD_BIT != 0 {
                 std::hint::spin_loop();
                 continue;
             }
-            let st = cell.state.load(Ordering::Acquire);
+            let st = w1 & STATE_MASK;
             let cell_ticket = cell.ticket.load(Ordering::Relaxed);
             let cell_len = cell.logical_batch_bytes.load(Ordering::Relaxed);
             if st & CELL_DIGEST_READY != 0 {
                 let existing = cell.load_digest();
                 fence(Ordering::Acquire);
-                if cell.seq.load(Ordering::Relaxed) != s1 {
+                if cell.state_seq.load(Ordering::Relaxed) & SEQ_MASK != w1 & SEQ_MASK {
                     std::hint::spin_loop();
                     continue;
                 }
@@ -1107,7 +1132,7 @@ impl TicketProgressRing {
                 return Ok(false);
             }
             fence(Ordering::Acquire);
-            if cell.seq.load(Ordering::Relaxed) != s1 {
+            if cell.state_seq.load(Ordering::Relaxed) & SEQ_MASK != w1 & SEQ_MASK {
                 std::hint::spin_loop();
                 continue;
             }
@@ -1121,15 +1146,15 @@ impl TicketProgressRing {
                 cell_len == digest.logical_batch_bytes,
                 "v8 progress ring digest length differs from its admitted ticket"
             );
-            if st & CELL_DIGEST_WRITING != 0 {
+            if st & CELL_PRODUCER_WRITING != 0 {
                 std::hint::spin_loop();
                 continue;
             }
             if cell
-                .state
+                .state_seq
                 .compare_exchange_weak(
-                    st,
-                    st | CELL_DIGEST_WRITING,
+                    w1,
+                    w1 | CELL_PRODUCER_WRITING,
                     Ordering::Acquire,
                     Ordering::Relaxed,
                 )
@@ -1148,10 +1173,11 @@ impl TicketProgressRing {
                     .store(self.encode_now_ns(), Ordering::Relaxed);
             }
             let _ = cell
-                .state
+                .state_seq
                 .try_update(Ordering::Release, Ordering::Relaxed, |cur| {
-                    Some((cur & !CELL_DIGEST_WRITING) | CELL_DIGEST_READY)
-                });
+                    Some((cur & !CELL_PRODUCER_WRITING) | CELL_DIGEST_READY)
+                })
+                .expect("try_update closure always returns Some");
             return Ok(true);
         }
     }
@@ -1167,18 +1193,18 @@ impl TicketProgressRing {
                 !self.poisoned.load(Ordering::Acquire),
                 "v8 Parallel coordinator is poisoned"
             );
-            let s1 = cell.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
+            let w1 = cell.state_seq.load(Ordering::Acquire);
+            if w1 & SEQ_ODD_BIT != 0 {
                 std::hint::spin_loop();
                 continue;
             }
-            let st = cell.state.load(Ordering::Acquire);
+            let st = w1 & STATE_MASK;
             let cell_ticket = cell.ticket.load(Ordering::Relaxed);
             let cell_len = cell.logical_batch_bytes.load(Ordering::Relaxed);
             if st & CELL_DIGEST_READY != 0 {
                 let existing = cell.load_digest();
                 fence(Ordering::Acquire);
-                if cell.seq.load(Ordering::Relaxed) != s1 {
+                if cell.state_seq.load(Ordering::Relaxed) & SEQ_MASK != w1 & SEQ_MASK {
                     std::hint::spin_loop();
                     continue;
                 }
@@ -1200,17 +1226,41 @@ impl TicketProgressRing {
                     return Ok(false);
                 }
                 #[cfg(feature = "bench")]
-                if capture_trace_timestamps
-                    && cell.producer_inputs_ready_ns.load(Ordering::Relaxed) == 0
-                {
-                    cell.producer_inputs_ready_ns
-                        .store(self.encode_now_ns(), Ordering::Relaxed);
+                if capture_trace_timestamps {
+                    if st & CELL_PRODUCER_WRITING != 0 {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    if cell
+                        .state_seq
+                        .compare_exchange_weak(
+                            w1,
+                            w1 | CELL_PRODUCER_WRITING,
+                            Ordering::Acquire,
+                            Ordering::Relaxed,
+                        )
+                        .is_err()
+                    {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    if cell.producer_inputs_ready_ns.load(Ordering::Relaxed) == 0 {
+                        cell.producer_inputs_ready_ns
+                            .store(self.encode_now_ns(), Ordering::Relaxed);
+                    }
+                    let prev = cell
+                        .state_seq
+                        .try_update(Ordering::Release, Ordering::Relaxed, |cur| {
+                            Some((cur & !CELL_PRODUCER_WRITING) | CELL_FRAMES_READY)
+                        })
+                        .expect("try_update closure always returns Some");
+                    return Ok(prev & CELL_FRAMES_READY == 0);
                 }
                 if cell
-                    .state
+                    .state_seq
                     .compare_exchange_weak(
-                        st,
-                        st | CELL_FRAMES_READY,
+                        w1,
+                        w1 | CELL_FRAMES_READY,
                         Ordering::Release,
                         Ordering::Relaxed,
                     )
@@ -1222,7 +1272,7 @@ impl TicketProgressRing {
                 continue;
             }
             fence(Ordering::Acquire);
-            if cell.seq.load(Ordering::Relaxed) != s1 {
+            if cell.state_seq.load(Ordering::Relaxed) & SEQ_MASK != w1 & SEQ_MASK {
                 std::hint::spin_loop();
                 continue;
             }
@@ -1236,15 +1286,15 @@ impl TicketProgressRing {
                 cell_len == digest.logical_batch_bytes,
                 "v8 progress ring digest length differs from its admitted ticket"
             );
-            if st & CELL_DIGEST_WRITING != 0 {
+            if st & CELL_PRODUCER_WRITING != 0 {
                 std::hint::spin_loop();
                 continue;
             }
             if cell
-                .state
+                .state_seq
                 .compare_exchange_weak(
-                    st,
-                    st | CELL_DIGEST_WRITING,
+                    w1,
+                    w1 | CELL_PRODUCER_WRITING,
                     Ordering::Acquire,
                     Ordering::Relaxed,
                 )
@@ -1261,12 +1311,13 @@ impl TicketProgressRing {
                 cell.producer_inputs_ready_ns
                     .store(self.encode_now_ns(), Ordering::Relaxed);
             }
-            let _ = cell
-                .state
+            let prev = cell
+                .state_seq
                 .try_update(Ordering::Release, Ordering::Relaxed, |cur| {
-                    Some((cur & !CELL_DIGEST_WRITING) | CELL_DIGEST_READY | CELL_FRAMES_READY)
-                });
-            return Ok(st & CELL_FRAMES_READY == 0);
+                    Some((cur & !CELL_PRODUCER_WRITING) | CELL_DIGEST_READY | CELL_FRAMES_READY)
+                })
+                .expect("try_update closure always returns Some");
+            return Ok(prev & CELL_FRAMES_READY == 0);
         }
     }
 
@@ -1282,15 +1333,15 @@ impl TicketProgressRing {
                 !self.poisoned.load(Ordering::Acquire),
                 "v8 Parallel coordinator is poisoned"
             );
-            let s1 = cell.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
+            let w1 = cell.state_seq.load(Ordering::Acquire);
+            if w1 & SEQ_ODD_BIT != 0 {
                 std::hint::spin_loop();
                 continue;
             }
-            let st = cell.state.load(Ordering::Acquire);
+            let st = w1 & STATE_MASK;
             let cell_ticket = cell.ticket.load(Ordering::Relaxed);
             fence(Ordering::Acquire);
-            if cell.seq.load(Ordering::Relaxed) != s1 {
+            if cell.state_seq.load(Ordering::Relaxed) & SEQ_MASK != w1 & SEQ_MASK {
                 std::hint::spin_loop();
                 continue;
             }
@@ -1305,22 +1356,42 @@ impl TicketProgressRing {
             }
             #[cfg(feature = "bench")]
             if capture_trace_timestamps {
-                if st & CELL_DIGEST_WRITING != 0 {
+                if st & CELL_PRODUCER_WRITING != 0 {
                     std::hint::spin_loop();
                     continue;
                 }
-                if st & CELL_DIGEST_READY != 0
-                    && cell.producer_inputs_ready_ns.load(Ordering::Relaxed) == 0
-                {
-                    cell.producer_inputs_ready_ns
-                        .store(self.encode_now_ns(), Ordering::Relaxed);
+                if st & CELL_DIGEST_READY != 0 {
+                    if cell
+                        .state_seq
+                        .compare_exchange_weak(
+                            w1,
+                            w1 | CELL_PRODUCER_WRITING,
+                            Ordering::Acquire,
+                            Ordering::Relaxed,
+                        )
+                        .is_err()
+                    {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    if cell.producer_inputs_ready_ns.load(Ordering::Relaxed) == 0 {
+                        cell.producer_inputs_ready_ns
+                            .store(self.encode_now_ns(), Ordering::Relaxed);
+                    }
+                    let prev = cell
+                        .state_seq
+                        .try_update(Ordering::Release, Ordering::Relaxed, |cur| {
+                            Some((cur & !CELL_PRODUCER_WRITING) | CELL_FRAMES_READY)
+                        })
+                        .expect("try_update closure always returns Some");
+                    return Ok(prev & CELL_FRAMES_READY == 0);
                 }
             }
             if cell
-                .state
+                .state_seq
                 .compare_exchange_weak(
-                    st,
-                    st | CELL_FRAMES_READY,
+                    w1,
+                    w1 | CELL_FRAMES_READY,
                     Ordering::Release,
                     Ordering::Relaxed,
                 )
@@ -1335,15 +1406,15 @@ impl TicketProgressRing {
     fn validate_data_completion(&self, segment_incarnation: [u8; 16], ticket: u64) -> Result<()> {
         let cell = self.cell(ticket)?;
         loop {
-            let s1 = cell.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
+            let w1 = cell.state_seq.load(Ordering::Acquire);
+            if w1 & SEQ_ODD_BIT != 0 {
                 std::hint::spin_loop();
                 continue;
             }
-            let st = cell.state.load(Ordering::Acquire);
+            let st = w1 & STATE_MASK;
             let cell_ticket = cell.ticket.load(Ordering::Relaxed);
             fence(Ordering::Acquire);
-            if cell.seq.load(Ordering::Relaxed) != s1 {
+            if cell.state_seq.load(Ordering::Relaxed) & SEQ_MASK != w1 & SEQ_MASK {
                 std::hint::spin_loop();
                 continue;
             }
@@ -1361,15 +1432,15 @@ impl TicketProgressRing {
     fn read(&self, segment_incarnation: [u8; 16], ticket: u64) -> Result<TicketProgressPayload> {
         let cell = self.cell(ticket)?;
         loop {
-            let s1 = cell.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
+            let w1 = cell.state_seq.load(Ordering::Acquire);
+            if w1 & SEQ_ODD_BIT != 0 {
                 std::hint::spin_loop();
                 continue;
             }
-            let st = cell.state.load(Ordering::Acquire);
+            let st = w1 & STATE_MASK;
             let payload = self.reconstruct_payload(cell, st);
             fence(Ordering::Acquire);
-            if cell.seq.load(Ordering::Relaxed) != s1 {
+            if cell.state_seq.load(Ordering::Relaxed) & SEQ_MASK != w1 & SEQ_MASK {
                 std::hint::spin_loop();
                 continue;
             }
@@ -1408,23 +1479,30 @@ impl TicketProgressRing {
 
         // Pass 1: validate the entire durable prefix before mutating any cell.
         // Once a cell has OCCUPIED | FRAMES_READY | DIGEST_READY (and not
-        // DIGEST_WRITING), producers never write to it again, so a failed
-        // validation leaves the entire prefix untouched with zero scratch copy.
+        // PRODUCER_WRITING or odd seq), producers never write to it again, so a
+        // failed validation leaves the entire prefix untouched with zero copy.
         let required = CELL_OCCUPIED | CELL_FRAMES_READY | CELL_DIGEST_READY;
         for (ticket, cell) in (ticket_start..ticket_end).zip(cells()) {
-            let st = cell.state.load(Ordering::Acquire);
+            let w = cell.state_seq.load(Ordering::Acquire);
+            let st = w & STATE_MASK;
             let cell_ticket = cell.ticket.load(Ordering::Relaxed);
             ensure!(
-                st & required == required && st & CELL_DIGEST_WRITING == 0 && cell_ticket == ticket,
+                w & SEQ_ODD_BIT == 0
+                    && st & required == required
+                    && st & CELL_PRODUCER_WRITING == 0
+                    && cell_ticket == ticket,
                 "v8 progress ring durable prefix contains an incomplete ticket"
             );
         }
 
         // Pass 2: clear every validated cell under its sequence lock.
         for cell in cells() {
-            let seq = cell.seq.fetch_add(1, Ordering::AcqRel);
-            debug_assert_eq!(seq & 1, 0, "v8 progress ring cell sequence must be even");
-            cell.state.store(0, Ordering::Relaxed);
+            let entering = cell.state_seq.fetch_add(SEQ_STEP, Ordering::AcqRel);
+            debug_assert_eq!(
+                entering & SEQ_ODD_BIT,
+                0,
+                "v8 progress ring cell sequence must be even"
+            );
             cell.ticket.store(0, Ordering::Relaxed);
             cell.logical_batch_bytes.store(0, Ordering::Relaxed);
             cell.first_data_offset.store(0, Ordering::Relaxed);
@@ -1435,7 +1513,10 @@ impl TicketProgressRing {
             cell.recorded_at_nanos.store(0, Ordering::Relaxed);
             #[cfg(feature = "bench")]
             cell.producer_inputs_ready_ns.store(0, Ordering::Relaxed);
-            cell.seq.store(seq.wrapping_add(2), Ordering::Release);
+            cell.state_seq.store(
+                (entering & SEQ_MASK).wrapping_add(SEQ_STEP.wrapping_mul(2)),
+                Ordering::Release,
+            );
         }
         Ok(())
     }
@@ -1447,15 +1528,15 @@ impl TicketProgressRing {
         );
         let cell = self.cell(ticket)?;
         loop {
-            let s1 = cell.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
+            let w1 = cell.state_seq.load(Ordering::Acquire);
+            if w1 & SEQ_ODD_BIT != 0 {
                 std::hint::spin_loop();
                 continue;
             }
-            let st = cell.state.load(Ordering::Acquire);
+            let st = w1 & STATE_MASK;
             let cell_ticket = cell.ticket.load(Ordering::Relaxed);
             fence(Ordering::Acquire);
-            if cell.seq.load(Ordering::Relaxed) != s1 {
+            if cell.state_seq.load(Ordering::Relaxed) & SEQ_MASK != w1 & SEQ_MASK {
                 std::hint::spin_loop();
                 continue;
             }
@@ -1480,12 +1561,12 @@ impl TicketProgressRing {
         );
         let cell = self.cell(ticket)?;
         loop {
-            let s1 = cell.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
+            let w1 = cell.state_seq.load(Ordering::Acquire);
+            if w1 & SEQ_ODD_BIT != 0 {
                 std::hint::spin_loop();
                 continue;
             }
-            let st = cell.state.load(Ordering::Acquire);
+            let st = w1 & STATE_MASK;
             let cell_ticket = cell.ticket.load(Ordering::Relaxed);
             let logical_batch_bytes = cell.logical_batch_bytes.load(Ordering::Relaxed);
             let digest = if st & CELL_DIGEST_READY != 0 {
@@ -1494,7 +1575,7 @@ impl TicketProgressRing {
                 None
             };
             fence(Ordering::Acquire);
-            if cell.seq.load(Ordering::Relaxed) != s1 {
+            if cell.state_seq.load(Ordering::Relaxed) & SEQ_MASK != w1 & SEQ_MASK {
                 std::hint::spin_loop();
                 continue;
             }
@@ -1524,15 +1605,15 @@ impl TicketProgressRing {
         );
         let cell = self.cell(ticket)?;
         loop {
-            let s1 = cell.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
+            let w1 = cell.state_seq.load(Ordering::Acquire);
+            if w1 & SEQ_ODD_BIT != 0 {
                 std::hint::spin_loop();
                 continue;
             }
-            let st = cell.state.load(Ordering::Acquire);
+            let st = w1 & STATE_MASK;
             let payload = self.reconstruct_payload(cell, st);
             fence(Ordering::Acquire);
-            if cell.seq.load(Ordering::Relaxed) != s1 {
+            if cell.state_seq.load(Ordering::Relaxed) & SEQ_MASK != w1 & SEQ_MASK {
                 std::hint::spin_loop();
                 continue;
             }
@@ -1563,15 +1644,15 @@ impl TicketProgressRing {
     fn snapshot_raw_for_test(&self, ticket: u64) -> Result<TicketProgressPayload> {
         let cell = self.cell(ticket)?;
         loop {
-            let s1 = cell.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
+            let w1 = cell.state_seq.load(Ordering::Acquire);
+            if w1 & SEQ_ODD_BIT != 0 {
                 std::hint::spin_loop();
                 continue;
             }
-            let st = cell.state.load(Ordering::Acquire);
+            let st = w1 & STATE_MASK;
             let payload = self.reconstruct_payload(cell, st);
             fence(Ordering::Acquire);
-            if cell.seq.load(Ordering::Relaxed) == s1 {
+            if cell.state_seq.load(Ordering::Relaxed) & SEQ_MASK == w1 & SEQ_MASK {
                 return Ok(payload);
             }
         }
@@ -1580,38 +1661,39 @@ impl TicketProgressRing {
     #[cfg(test)]
     fn set_frames_ready_for_test(&self, ticket: u64, ready: bool) -> Result<()> {
         let cell = self.cell(ticket)?;
-        let seq = cell.seq.fetch_add(1, Ordering::AcqRel);
+        let _ = cell.state_seq.fetch_add(SEQ_STEP, Ordering::AcqRel);
         let _ = cell
-            .state
-            .try_update(Ordering::Release, Ordering::Relaxed, |st| {
+            .state_seq
+            .try_update(Ordering::Release, Ordering::Relaxed, |w| {
                 Some(if ready {
-                    st | CELL_FRAMES_READY
+                    w | CELL_FRAMES_READY
                 } else {
-                    st & !CELL_FRAMES_READY
+                    w & !CELL_FRAMES_READY
                 })
-            });
-        cell.seq.store(seq.wrapping_add(2), Ordering::Release);
+            })
+            .expect("try_update closure always returns Some");
+        cell.state_seq.fetch_add(SEQ_STEP, Ordering::Release);
         Ok(())
     }
 
     #[cfg(test)]
     fn set_identity_for_test(&self, ticket: u64) -> Result<()> {
         let cell = self.cell(ticket)?;
-        let seq = cell.seq.fetch_add(1, Ordering::AcqRel);
+        let _ = cell.state_seq.fetch_add(SEQ_STEP, Ordering::AcqRel);
         cell.ticket.store(ticket, Ordering::Relaxed);
-        cell.state.fetch_or(CELL_OCCUPIED, Ordering::Release);
-        cell.seq.store(seq.wrapping_add(2), Ordering::Release);
+        cell.state_seq.fetch_or(CELL_OCCUPIED, Ordering::Release);
+        cell.state_seq.fetch_add(SEQ_STEP, Ordering::Release);
         Ok(())
     }
 
     #[cfg(test)]
     fn set_first_data_offset_for_test(&self, ticket: u64, offset: u64) -> Result<()> {
         let cell = self.cell(ticket)?;
-        let seq = cell.seq.fetch_add(1, Ordering::AcqRel);
-        if cell.state.load(Ordering::Relaxed) & CELL_OCCUPIED != 0 {
+        let _ = cell.state_seq.fetch_add(SEQ_STEP, Ordering::AcqRel);
+        if cell.state_seq.load(Ordering::Relaxed) & CELL_OCCUPIED != 0 {
             cell.first_data_offset.store(offset, Ordering::Release);
         }
-        cell.seq.store(seq.wrapping_add(2), Ordering::Release);
+        cell.state_seq.fetch_add(SEQ_STEP, Ordering::Release);
         Ok(())
     }
 }
@@ -17107,6 +17189,159 @@ mod tests {
         for ticket in 0..(capacity as u64) {
             ring.ensure_free(ticket)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn progress_ring_concurrent_merged_and_frames_ready_returns_true_once() -> Result<()> {
+        let iterations = 256_u64;
+        let h = header();
+        let p0 = h.physical_digest()?;
+        let d0 = h.initial_prefix_digest()?;
+        let ring = Arc::new(TicketProgressRing::new(4, h.incarnation, p0, d0)?);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        for ticket in 0..iterations {
+            let assignment = WalV8BatchAssignment {
+                segment_ticket: ticket,
+                commit_ts: ticket + 1,
+                recorded_at: RecordedAt {
+                    secs: 2_000,
+                    nanos: u32::try_from(ticket).unwrap(),
+                },
+                first_data_offset: DATA_START,
+                segment_incarnation: h.incarnation,
+                physical_header_digest: p0,
+                initial_prefix_digest: d0,
+            };
+            let plan = WalV8AdmissionPlan {
+                commit_ts: ticket + 1,
+                recorded_at: RecordedAt {
+                    secs: 2_000,
+                    nanos: u32::try_from(ticket).unwrap(),
+                },
+                write_class: WalV8WriteClass::Point,
+                logical_batch_bytes: 64,
+                #[cfg(feature = "bench")]
+                operation_count: 1,
+                fragment_count: 1,
+                frame_buffer_bytes: WAL_V8_FRAME_LEN,
+                holds_preparation_bytes: false,
+            };
+            ring.initialize(assignment, &plan, 128)?;
+
+            let digest = WalV8DigestReady {
+                segment_incarnation: h.incarnation,
+                segment_ticket: ticket,
+                logical_batch_bytes: 64,
+                batch_digest: [u8::try_from(ticket & 0xFF).unwrap(); 32],
+            };
+            let ring_a = Arc::clone(&ring);
+            let bar_a = Arc::clone(&barrier);
+            let t_merged = std::thread::spawn(move || {
+                bar_a.wait();
+                ring_a.publish_digest_and_frames_ready(
+                    digest,
+                    #[cfg(feature = "bench")]
+                    true,
+                )
+            });
+            barrier.wait();
+            let changed_frames = ring.mark_frames_ready(
+                h.incarnation,
+                ticket,
+                #[cfg(feature = "bench")]
+                true,
+            )?;
+            let changed_merged = t_merged.join().expect("merged publisher panicked")?;
+            assert!(
+                changed_merged ^ changed_frames,
+                "ticket {ticket}: merged={changed_merged}, frames={changed_frames}"
+            );
+            ring.retire_prefix(ticket, ticket + 1)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn progress_ring_stale_producer_rejected_after_retire_and_slot_reuse() -> Result<()> {
+        let capacity = 4_u64;
+        let h = header();
+        let p0 = h.physical_digest()?;
+        let d0 = h.initial_prefix_digest()?;
+        let ring = TicketProgressRing::new(capacity as usize, h.incarnation, p0, d0)?;
+        let make_assignment = |ticket: u64| WalV8BatchAssignment {
+            segment_ticket: ticket,
+            commit_ts: ticket + 1,
+            recorded_at: RecordedAt {
+                secs: 3_000,
+                nanos: u32::try_from(ticket).unwrap(),
+            },
+            first_data_offset: DATA_START,
+            segment_incarnation: h.incarnation,
+            physical_header_digest: p0,
+            initial_prefix_digest: d0,
+        };
+        let make_plan = |ticket: u64| WalV8AdmissionPlan {
+            commit_ts: ticket + 1,
+            recorded_at: RecordedAt {
+                secs: 3_000,
+                nanos: u32::try_from(ticket).unwrap(),
+            },
+            write_class: WalV8WriteClass::Point,
+            logical_batch_bytes: 64,
+            #[cfg(feature = "bench")]
+            operation_count: 1,
+            fragment_count: 1,
+            frame_buffer_bytes: WAL_V8_FRAME_LEN,
+            holds_preparation_bytes: false,
+        };
+
+        // Ticket 0 completes and retires.
+        ring.initialize(make_assignment(0), &make_plan(0), 128)?;
+        let stale_digest = WalV8DigestReady {
+            segment_incarnation: h.incarnation,
+            segment_ticket: 0,
+            logical_batch_bytes: 64,
+            batch_digest: [0x11; 32],
+        };
+        assert!(ring.publish_digest_and_frames_ready(
+            stale_digest,
+            #[cfg(feature = "bench")]
+            true,
+        )?);
+        ring.retire_prefix(0, 1)?;
+
+        // Slot 0 is reused by ticket `capacity` (4).
+        ring.initialize(make_assignment(capacity), &make_plan(capacity), 256)?;
+        let before = ring.snapshot(capacity)?;
+
+        assert!(
+            ring.publish_digest(
+                stale_digest,
+                #[cfg(feature = "bench")]
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            ring.publish_digest_and_frames_ready(
+                stale_digest,
+                #[cfg(feature = "bench")]
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            ring.mark_frames_ready(
+                h.incarnation,
+                0,
+                #[cfg(feature = "bench")]
+                true,
+            )
+            .is_err()
+        );
+        assert_eq!(ring.snapshot(capacity)?, before);
         Ok(())
     }
 }
