@@ -1,0 +1,611 @@
+{
+  "schema": "toy-kv-engine-diag-counters/v2",
+  "source_archive": "step3-r6a-ab-z3-results.tar.gz",
+  "source_archive_sha256": "dddcce9c40cb08a9b39239be3f9ed76e19db7575e55d23d1a42e0c3d587d16bd",
+  "runs": {
+    "diag_c512_1k_t12_a_r1": {
+      "source_sha": "f85eda40c8111079fd382ac103f457526538e7e2",
+      "ops": 474953,
+      "ops_total_including_drain": 475465,
+      "ops_per_sec": 237392.72612478875,
+      "wall_s": 2.392,
+      "dev_bw_mib_s": 593.82,
+      "dev_avg_qd": 1.0159,
+      "wal_io_worker_cpu_pct": 94.67,
+      "wal_io_deltas": {
+        "worker_deferred_placement_cpu_ns": 331548858,
+        "worker_packed_encode_cpu_ns": 203785902,
+        "worker_deferred_stamp_cpu_ns": 1281376,
+        "worker_packed_tickets": 474883,
+        "worker_packed_data_frames": 163582,
+        "worker_solo_deferred_data_frames": 1042,
+        "worker_data_sqes_submitted": 45148,
+        "worker_data_writev_sqe_count": 36433,
+        "worker_data_writev_buffers_coalesced": 155909,
+        "worker_fsync_sqe_count": 11246,
+        "worker_submit_reason_queue_empty": 45085,
+        "worker_deferred_allocator_busy_retries": 820,
+        "worker_deferred_extent_pending_stalls": 226,
+        "worker_deferred_extent_pending_wait_ns": 6429636,
+        "worker_deferred_hol_blocked_polls": 637,
+        "worker_deferred_hol_blocked_wall_ns": 21441248,
+        "worker_ready_frames_at_submit_sum": 164971,
+        "worker_contiguous_ready_frames_sum": 164906
+      },
+      "pipeline_saturation": {
+        "v8_inflight_tickets_event_sampled_occupancy_sum": 49867226,
+        "v8_inflight_tickets_event_sampled_occupancy_samples": 487049,
+        "v8_inflight_tickets_max": 512,
+        "inflight_groups_max": 36,
+        "outstanding_write_sqes_max": 37,
+        "native_async_credit_wait_ns": 136499624,
+        "native_async_credit_wait_count": 475478,
+        "worker_group_slot_waits": 0
+      },
+      "worker_cpu": {
+        "clock_read_ns_calibrated": 247,
+        "sample_every": 64,
+        "loop_iterations": 69970,
+        "clock_errors": 0,
+        "cpu_ns": 48958506,
+        "wall_ns": 51687723,
+        "work": {
+          "sampled_loops": 1096,
+          "incoming_tickets": 8260,
+          "placed_tickets": 8167,
+          "placed_frames": 2818,
+          "groups_built": 718,
+          "groups_enqueued": 718,
+          "data_sqes": 720,
+          "cqes": 1400,
+          "durability_groups": 210,
+          "retired_tickets": 9742,
+          "buffer_recycles": 3401,
+          "wakeups": 9742,
+          "empty_cq_polls": 332,
+          "sampler_clock_reads": 36353,
+          "auxiliary_clock_reads": 7130
+        },
+        "stages": {
+          "command_drain": {
+            "cpu_ns": 1269367,
+            "calls": 1096
+          },
+          "incoming_reorder": {
+            "cpu_ns": 1080424,
+            "calls": 748
+          },
+          "placement": {
+            "cpu_ns": 6466565,
+            "calls": 747
+          },
+          "encode": {
+            "cpu_ns": 3500265,
+            "calls": 2807
+          },
+          "stamp": {
+            "cpu_ns": 13234,
+            "calls": 11
+          },
+          "extent": {
+            "cpu_ns": 1304019,
+            "calls": 1495
+          },
+          "group_build": {
+            "cpu_ns": 521966,
+            "calls": 718
+          },
+          "group_enqueue": {
+            "cpu_ns": 588136,
+            "calls": 718
+          },
+          "sqe_stage": {
+            "cpu_ns": 1499391,
+            "calls": 1096
+          },
+          "ring_submit": {
+            "cpu_ns": 4738003,
+            "calls": 1063
+          },
+          "cq_reap": {
+            "cpu_ns": 555851,
+            "calls": 1096
+          },
+          "completion": {
+            "cpu_ns": 4189830,
+            "calls": 1096
+          },
+          "digest": {
+            "cpu_ns": 2573676,
+            "calls": 228
+          },
+          "durability": {
+            "cpu_ns": 4195667,
+            "calls": 1517
+          },
+          "retirement": {
+            "cpu_ns": 5500313,
+            "calls": 420
+          },
+          "buffer_recycle": {
+            "cpu_ns": 1331653,
+            "calls": 3401
+          },
+          "wakeup": {
+            "cpu_ns": 2985159,
+            "calls": 420
+          },
+          "poll": {
+            "cpu_ns": 242489,
+            "calls": 331
+          },
+          "deferred_poll_glue": {
+            "cpu_ns": 1963585,
+            "calls": 1090
+          },
+          "loop_glue": {
+            "cpu_ns": 3377214,
+            "calls": 1096
+          },
+          "other": {
+            "cpu_ns": 1061699,
+            "calls": 0
+          }
+        }
+      }
+    },
+    "diag_c512_1k_t12_b_r1": {
+      "source_sha": "639ee45966b61f74ba077e8aac085b3136eaf896",
+      "ops": 467291,
+      "ops_total_including_drain": 467803,
+      "ops_per_sec": 233540.73514422908,
+      "wall_s": 2.4003,
+      "dev_bw_mib_s": 593.33,
+      "dev_avg_qd": 1.1157,
+      "wal_io_worker_cpu_pct": 94.06,
+      "wal_io_deltas": {
+        "worker_deferred_placement_cpu_ns": 331162257,
+        "worker_packed_encode_cpu_ns": 202526869,
+        "worker_deferred_stamp_cpu_ns": 1833804,
+        "worker_packed_tickets": 466706,
+        "worker_packed_data_frames": 162227,
+        "worker_solo_deferred_data_frames": 1559,
+        "worker_data_sqes_submitted": 57133,
+        "worker_data_writev_sqe_count": 38476,
+        "worker_data_writev_buffers_coalesced": 145130,
+        "worker_fsync_sqe_count": 12371,
+        "worker_submit_reason_queue_empty": 57086,
+        "worker_deferred_allocator_busy_retries": 670,
+        "worker_deferred_extent_pending_stalls": 332,
+        "worker_deferred_extent_pending_wait_ns": 6378808,
+        "worker_deferred_hol_blocked_polls": 934,
+        "worker_deferred_hol_blocked_wall_ns": 22063670,
+        "worker_ready_frames_at_submit_sum": 164178,
+        "worker_contiguous_ready_frames_sum": 164077
+      },
+      "pipeline_saturation": {
+        "v8_inflight_tickets_event_sampled_occupancy_sum": 44797649,
+        "v8_inflight_tickets_event_sampled_occupancy_samples": 480501,
+        "v8_inflight_tickets_max": 512,
+        "inflight_groups_max": 31,
+        "outstanding_write_sqes_max": 32,
+        "native_async_credit_wait_ns": 129968322,
+        "native_async_credit_wait_count": 467819,
+        "worker_group_slot_waits": 0
+      },
+      "worker_cpu": {
+        "clock_read_ns_calibrated": 238,
+        "sample_every": 64,
+        "loop_iterations": 85913,
+        "clock_errors": 0,
+        "cpu_ns": 53305828,
+        "wall_ns": 56061996,
+        "work": {
+          "sampled_loops": 1386,
+          "incoming_tickets": 8524,
+          "placed_tickets": 8481,
+          "placed_frames": 2944,
+          "groups_built": 942,
+          "groups_enqueued": 942,
+          "data_sqes": 943,
+          "cqes": 1903,
+          "durability_groups": 250,
+          "retired_tickets": 9510,
+          "buffer_recycles": 3860,
+          "wakeups": 9510,
+          "empty_cq_polls": 385,
+          "sampler_clock_reads": 45141,
+          "auxiliary_clock_reads": 7848
+        },
+        "stages": {
+          "command_drain": {
+            "cpu_ns": 1365920,
+            "calls": 1386
+          },
+          "incoming_reorder": {
+            "cpu_ns": 1087724,
+            "calls": 983
+          },
+          "placement": {
+            "cpu_ns": 7049092,
+            "calls": 980
+          },
+          "encode": {
+            "cpu_ns": 3727201,
+            "calls": 2929
+          },
+          "stamp": {
+            "cpu_ns": 21932,
+            "calls": 15
+          },
+          "extent": {
+            "cpu_ns": 1521334,
+            "calls": 1963
+          },
+          "group_build": {
+            "cpu_ns": 657801,
+            "calls": 942
+          },
+          "group_enqueue": {
+            "cpu_ns": 611609,
+            "calls": 942
+          },
+          "sqe_stage": {
+            "cpu_ns": 1226404,
+            "calls": 1386
+          },
+          "ring_submit": {
+            "cpu_ns": 5595916,
+            "calls": 1337
+          },
+          "cq_reap": {
+            "cpu_ns": 708295,
+            "calls": 1386
+          },
+          "completion": {
+            "cpu_ns": 3990612,
+            "calls": 1386
+          },
+          "digest": {
+            "cpu_ns": 2356996,
+            "calls": 267
+          },
+          "durability": {
+            "cpu_ns": 4714656,
+            "calls": 1895
+          },
+          "retirement": {
+            "cpu_ns": 5615385,
+            "calls": 500
+          },
+          "buffer_recycle": {
+            "cpu_ns": 1530857,
+            "calls": 3860
+          },
+          "wakeup": {
+            "cpu_ns": 3144817,
+            "calls": 500
+          },
+          "poll": {
+            "cpu_ns": 251775,
+            "calls": 383
+          },
+          "deferred_poll_glue": {
+            "cpu_ns": 2450495,
+            "calls": 1377
+          },
+          "loop_glue": {
+            "cpu_ns": 4279951,
+            "calls": 1386
+          },
+          "other": {
+            "cpu_ns": 1397056,
+            "calls": 0
+          }
+        }
+      }
+    },
+    "diag_c512_256b_t12_a_r1": {
+      "source_sha": "f85eda40c8111079fd382ac103f457526538e7e2",
+      "ops": 513014,
+      "ops_total_including_drain": 513525,
+      "ops_per_sec": 256372.51800107487,
+      "wall_s": 2.4038,
+      "dev_bw_mib_s": 319.48,
+      "dev_avg_qd": 0.9502,
+      "wal_io_worker_cpu_pct": 94.69,
+      "wal_io_deltas": {
+        "worker_deferred_placement_cpu_ns": 298132661,
+        "worker_packed_encode_cpu_ns": 102593098,
+        "worker_deferred_stamp_cpu_ns": 915361,
+        "worker_packed_tickets": 513133,
+        "worker_packed_data_frames": 80008,
+        "worker_solo_deferred_data_frames": 767,
+        "worker_data_sqes_submitted": 65701,
+        "worker_data_writev_sqe_count": 12641,
+        "worker_data_writev_buffers_coalesced": 27716,
+        "worker_fsync_sqe_count": 13805,
+        "worker_submit_reason_queue_empty": 65697,
+        "worker_deferred_allocator_busy_retries": 1072,
+        "worker_deferred_extent_pending_stalls": 168,
+        "worker_deferred_extent_pending_wait_ns": 2153488,
+        "worker_deferred_hol_blocked_polls": 1011,
+        "worker_deferred_hol_blocked_wall_ns": 27587331,
+        "worker_ready_frames_at_submit_sum": 80785,
+        "worker_contiguous_ready_frames_sum": 80776
+      },
+      "pipeline_saturation": {
+        "v8_inflight_tickets_event_sampled_occupancy_sum": 48094630,
+        "v8_inflight_tickets_event_sampled_occupancy_samples": 527704,
+        "v8_inflight_tickets_max": 446,
+        "inflight_groups_max": 37,
+        "outstanding_write_sqes_max": 38,
+        "native_async_credit_wait_ns": 122082135,
+        "native_async_credit_wait_count": 513533,
+        "worker_group_slot_waits": 0
+      },
+      "worker_cpu": {
+        "clock_read_ns_calibrated": 247,
+        "sample_every": 64,
+        "loop_iterations": 97919,
+        "clock_errors": 0,
+        "cpu_ns": 54079560,
+        "wall_ns": 56865098,
+        "work": {
+          "sampled_loops": 1550,
+          "incoming_tickets": 9574,
+          "placed_tickets": 9422,
+          "placed_frames": 1341,
+          "groups_built": 1050,
+          "groups_enqueued": 1050,
+          "data_sqes": 1050,
+          "cqes": 2206,
+          "durability_groups": 287,
+          "retired_tickets": 10520,
+          "buffer_recycles": 1973,
+          "wakeups": 10520,
+          "empty_cq_polls": 496,
+          "sampler_clock_reads": 46103,
+          "auxiliary_clock_reads": 4878
+        },
+        "stages": {
+          "command_drain": {
+            "cpu_ns": 1593168,
+            "calls": 1550
+          },
+          "incoming_reorder": {
+            "cpu_ns": 1326068,
+            "calls": 1099
+          },
+          "placement": {
+            "cpu_ns": 6314899,
+            "calls": 1098
+          },
+          "encode": {
+            "cpu_ns": 1787778,
+            "calls": 1337
+          },
+          "stamp": {
+            "cpu_ns": 4769,
+            "calls": 4
+          },
+          "extent": {
+            "cpu_ns": 1342582,
+            "calls": 2197
+          },
+          "group_build": {
+            "cpu_ns": 675060,
+            "calls": 1050
+          },
+          "group_enqueue": {
+            "cpu_ns": 777000,
+            "calls": 1050
+          },
+          "sqe_stage": {
+            "cpu_ns": 1489525,
+            "calls": 1550
+          },
+          "ring_submit": {
+            "cpu_ns": 5538738,
+            "calls": 1491
+          },
+          "cq_reap": {
+            "cpu_ns": 798922,
+            "calls": 1550
+          },
+          "completion": {
+            "cpu_ns": 4557398,
+            "calls": 1550
+          },
+          "digest": {
+            "cpu_ns": 2862151,
+            "calls": 320
+          },
+          "durability": {
+            "cpu_ns": 5470622,
+            "calls": 2167
+          },
+          "retirement": {
+            "cpu_ns": 5744904,
+            "calls": 574
+          },
+          "buffer_recycle": {
+            "cpu_ns": 861768,
+            "calls": 1973
+          },
+          "wakeup": {
+            "cpu_ns": 3538965,
+            "calls": 574
+          },
+          "poll": {
+            "cpu_ns": 334408,
+            "calls": 495
+          },
+          "deferred_poll_glue": {
+            "cpu_ns": 2732887,
+            "calls": 1537
+          },
+          "loop_glue": {
+            "cpu_ns": 4832418,
+            "calls": 1550
+          },
+          "other": {
+            "cpu_ns": 1495530,
+            "calls": 0
+          }
+        }
+      }
+    },
+    "diag_c512_256b_t12_b_r1": {
+      "source_sha": "639ee45966b61f74ba077e8aac085b3136eaf896",
+      "ops": 514077,
+      "ops_total_including_drain": 514589,
+      "ops_per_sec": 256926.47620247857,
+      "wall_s": 2.4062,
+      "dev_bw_mib_s": 343.44,
+      "dev_avg_qd": 1.0382,
+      "wal_io_worker_cpu_pct": 95.25,
+      "wal_io_deltas": {
+        "worker_deferred_placement_cpu_ns": 318115327,
+        "worker_packed_encode_cpu_ns": 108385953,
+        "worker_deferred_stamp_cpu_ns": 993222,
+        "worker_packed_tickets": 514129,
+        "worker_packed_data_frames": 86512,
+        "worker_solo_deferred_data_frames": 861,
+        "worker_data_sqes_submitted": 74385,
+        "worker_data_writev_sqe_count": 11447,
+        "worker_data_writev_buffers_coalesced": 24435,
+        "worker_fsync_sqe_count": 14615,
+        "worker_submit_reason_queue_empty": 74377,
+        "worker_deferred_allocator_busy_retries": 1291,
+        "worker_deferred_extent_pending_stalls": 201,
+        "worker_deferred_extent_pending_wait_ns": 2387790,
+        "worker_deferred_hol_blocked_polls": 1187,
+        "worker_deferred_hol_blocked_wall_ns": 25842953,
+        "worker_ready_frames_at_submit_sum": 87387,
+        "worker_contiguous_ready_frames_sum": 87373
+      },
+      "pipeline_saturation": {
+        "v8_inflight_tickets_event_sampled_occupancy_sum": 45506234,
+        "v8_inflight_tickets_event_sampled_occupancy_samples": 529583,
+        "v8_inflight_tickets_max": 465,
+        "inflight_groups_max": 55,
+        "outstanding_write_sqes_max": 56,
+        "native_async_credit_wait_ns": 121906971,
+        "native_async_credit_wait_count": 514592,
+        "worker_group_slot_waits": 0
+      },
+      "worker_cpu": {
+        "clock_read_ns_calibrated": 267,
+        "sample_every": 64,
+        "loop_iterations": 109671,
+        "clock_errors": 0,
+        "cpu_ns": 56896507,
+        "wall_ns": 59619748,
+        "work": {
+          "sampled_loops": 1730,
+          "incoming_tickets": 8978,
+          "placed_tickets": 9041,
+          "placed_frames": 1415,
+          "groups_built": 1192,
+          "groups_enqueued": 1192,
+          "data_sqes": 1192,
+          "cqes": 2552,
+          "durability_groups": 319,
+          "retired_tickets": 11299,
+          "buffer_recycles": 2186,
+          "wakeups": 11299,
+          "empty_cq_polls": 562,
+          "sampler_clock_reads": 51542,
+          "auxiliary_clock_reads": 5314
+        },
+        "stages": {
+          "command_drain": {
+            "cpu_ns": 1596546,
+            "calls": 1730
+          },
+          "incoming_reorder": {
+            "cpu_ns": 1309235,
+            "calls": 1242
+          },
+          "placement": {
+            "cpu_ns": 6705173,
+            "calls": 1242
+          },
+          "encode": {
+            "cpu_ns": 1825944,
+            "calls": 1406
+          },
+          "stamp": {
+            "cpu_ns": 9913,
+            "calls": 9
+          },
+          "extent": {
+            "cpu_ns": 1434526,
+            "calls": 2484
+          },
+          "group_build": {
+            "cpu_ns": 784551,
+            "calls": 1192
+          },
+          "group_enqueue": {
+            "cpu_ns": 700417,
+            "calls": 1192
+          },
+          "sqe_stage": {
+            "cpu_ns": 1307958,
+            "calls": 1730
+          },
+          "ring_submit": {
+            "cpu_ns": 5897157,
+            "calls": 1667
+          },
+          "cq_reap": {
+            "cpu_ns": 901018,
+            "calls": 1730
+          },
+          "completion": {
+            "cpu_ns": 4020283,
+            "calls": 1730
+          },
+          "digest": {
+            "cpu_ns": 2958360,
+            "calls": 357
+          },
+          "durability": {
+            "cpu_ns": 5866062,
+            "calls": 2387
+          },
+          "retirement": {
+            "cpu_ns": 6247381,
+            "calls": 638
+          },
+          "buffer_recycle": {
+            "cpu_ns": 914567,
+            "calls": 2186
+          },
+          "wakeup": {
+            "cpu_ns": 3874241,
+            "calls": 638
+          },
+          "poll": {
+            "cpu_ns": 417470,
+            "calls": 560
+          },
+          "deferred_poll_glue": {
+            "cpu_ns": 3079109,
+            "calls": 1713
+          },
+          "loop_glue": {
+            "cpu_ns": 5372811,
+            "calls": 1730
+          },
+          "other": {
+            "cpu_ns": 1673785,
+            "calls": 0
+          }
+        }
+      }
+    }
+  }
+}
