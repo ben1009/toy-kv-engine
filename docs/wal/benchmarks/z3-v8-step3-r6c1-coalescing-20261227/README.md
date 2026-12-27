@@ -26,12 +26,12 @@ One bench run per arm and C512 cell with CPU and mutex sampling every 64. DATA a
 
 | Size | Arm | DATA | Frames/SQE | Sync | Tickets/sync | Defers | Mean µs | Target % | Expired % | Inflight zero % | Completion ns/CQE |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 KiB | A | 107.95 | 3.225 | 23.95 | 41.84 | 0 | — | — | — | — | 2231 |
+| 1 KiB | A | 107.95 | 3.225 | 23.94 | 41.84 | 0 | — | — | — | — | 2231 |
 | | B | 96.16 | 3.673 | 26.10 | 38.39 | 27981 | 16.85 | 16.20 | 77.64 | 5.37 | 2628 |
 | | C | 84.58 | 4.144 | 24.72 | 40.53 | 21878 | 19.36 | 21.42 | 71.64 | 6.25 | 2798 |
-| 256 B | A | 143.11 | 1.182 | 27.45 | 36.50 | 0 | — | — | — | — | 1571 |
+| 256 B | A | 143.11 | 1.182 | 27.44 | 36.50 | 0 | — | — | — | — | 1571 |
 | | B | 104.47 | 1.806 | 28.05 | 35.72 | 48362 | 14.21 | 0.74 | 90.46 | 7.88 | 2115 |
-| | C | 97.95 | 1.934 | 28.51 | 35.14 | 44133 | 16.51 | 0.85 | 88.91 | 9.16 | 2153 |
+| | C | 97.95 | 1.934 | 28.51 | 35.14 | 44133 | 16.51 | 0.85 | 88.91 | 9.17 | 2153 |
 
 Release reasons use defer starts as denominator. Other releases include no pending admission. Flush/stop counts were zero during measurement, which excludes close. Elapsed defer time includes work between polls and can overlap I/O. A 2 µs deadline therefore does not guarantee service in 2 µs. At 256 B fewer than 1% reached four frames before another release condition won.
 
