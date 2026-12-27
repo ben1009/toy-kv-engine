@@ -401,6 +401,14 @@ struct CreditQueueState {
     next_waiter_id: u64,
 }
 
+#[repr(align(64))]
+struct CreditSync {
+    state: Mutex<CreditQueueState>,
+    changed: Condvar,
+}
+
+const _: () = assert!(std::mem::align_of::<CreditSync>() == 64);
+
 struct CreditStateGuard<'a> {
     #[cfg(all(test, loom))]
     credit_lock: Option<loom::sync::MutexGuard<'a, ()>>,
@@ -437,6 +445,7 @@ struct DurabilityStateGuard<'a> {
     post_drop_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     post_drop_frames_ready: Option<Arc<Condvar>>,
     lock_timer: Option<MutexLockTimer>,
+    credit_released: bool,
 }
 
 impl<'a> DurabilityStateGuard<'a> {
@@ -447,6 +456,7 @@ impl<'a> DurabilityStateGuard<'a> {
             post_drop_wake: None,
             post_drop_frames_ready: None,
             lock_timer: None,
+            credit_released: false,
         }
     }
 
@@ -460,7 +470,16 @@ impl<'a> DurabilityStateGuard<'a> {
             post_drop_wake: None,
             post_drop_frames_ready: None,
             lock_timer: Some(lock_timer),
+            credit_released: false,
         }
+    }
+
+    fn release_credit_atomic(&mut self, tickets: usize, bytes: u64) {
+        if tickets == 0 && bytes == 0 {
+            return;
+        }
+        self.inner.release_credit_atomic(tickets, bytes);
+        self.credit_released = true;
     }
 
     fn pause_for_condvar(&mut self) -> Option<Instant> {
@@ -535,7 +554,10 @@ impl Drop for DurabilityStateGuard<'_> {
                 .wake_offloader
                 .dispatch_iter(waking, wake_len, force_inline);
         }
-        if is_terminal || self.inner.credit_waiters_pending.load(Ordering::SeqCst) > 0 {
+        if is_terminal
+            || (self.credit_released
+                && self.inner.credit_waiters_pending.load(Ordering::SeqCst) > 0)
+        {
             self.inner.refill_or_drain_credit_queue(is_terminal);
         }
         if let Some(wake) = self.post_drop_wake.take() {
@@ -706,11 +728,11 @@ type TicketHookForTest = Arc<dyn Fn(u64) + Send + Sync>;
 struct CoordinatorInner {
     #[cfg(all(test, loom))]
     credit_lock: loom::sync::Mutex<()>,
-    /// Dedicated credit FIFO and grant table decoupled from `state` so
-    /// contended `C > W` credit acquisition never blocks admissions or
-    /// durability publication. Never held simultaneously with `state`.
-    credit_state: Mutex<CreditQueueState>,
-    credit_changed: Condvar,
+    /// Dedicated credit FIFO and grant table decoupled from `state` and
+    /// cache-line aligned so contended `C > W` credit acquisition never blocks
+    /// or false-shares with admissions or durability publication. Never held
+    /// simultaneously with `state`.
+    credit_sync: CreditSync,
     #[cfg(test)]
     ticket_admission_waiters: AtomicUsize,
     state: Mutex<CoordinatorState>,
@@ -3268,8 +3290,10 @@ impl WalV8ParallelCoordinator {
                 }),
                 #[cfg(all(test, loom))]
                 credit_lock: loom::sync::Mutex::new(()),
-                credit_state: Mutex::new(CreditQueueState::default()),
-                credit_changed: Condvar::new(),
+                credit_sync: CreditSync {
+                    state: Mutex::new(CreditQueueState::default()),
+                    changed: Condvar::new(),
+                },
                 #[cfg(test)]
                 ticket_admission_waiters: AtomicUsize::new(0),
                 state: Mutex::new(CoordinatorState {
@@ -5593,8 +5617,7 @@ impl WalV8ParallelCoordinator {
                 .saturating_sub(state.protocol.durable_ticket_end),
         )
         .expect("retired ticket count must fit in usize");
-        self.inner
-            .release_credit_atomic(retired_tickets, prefix_reserved_bytes);
+        state.release_credit_atomic(retired_tickets, prefix_reserved_bytes);
         #[cfg(feature = "bench")]
         let durable_ticket_start = state.protocol.durable_ticket_end;
         state.protocol.durable_ticket_end = reservation.ticket_end;
@@ -6993,7 +7016,8 @@ impl WalV8ParallelCoordinator {
             }
             self.inner.notify_worker_retry_if_interested();
             self.inner
-                .credit_changed
+                .credit_sync
+                .changed
                 .wait(credit.state.as_mut().unwrap());
         }
     }
@@ -7117,7 +7141,8 @@ impl WalV8ParallelCoordinator {
                 // progress.
                 self.inner.notify_worker_retry_if_interested();
                 self.inner
-                    .credit_changed
+                    .credit_sync
+                    .changed
                     .wait(credit_state.state.as_mut().unwrap());
                 #[cfg(test)]
                 self.inner
@@ -7363,7 +7388,7 @@ impl WalV8ParallelCoordinator {
                 .checked_sub(reserved_bytes)
                 .expect("v8 async resource credit must cover admitted batch bytes");
             if excess > 0 {
-                self.inner.release_credit_atomic(0, excess);
+                state.release_credit_atomic(0, excess);
             }
             credit.consumed = true;
         } else if let Some(guard) = uncredited_reservation.as_mut() {
@@ -7733,7 +7758,7 @@ impl WalV8ParallelCoordinator {
         state.protocol.last_recorded_at = Some(assignments[admitted_count - 1].recorded_at);
         state.resources.reserved_bytes = new_reserved_bytes;
         if total_excess_bytes > 0 {
-            self.inner.release_credit_atomic(0, total_excess_bytes);
+            state.release_credit_atomic(0, total_excess_bytes);
         }
         let current_inflight = state.protocol.inflight_tickets();
         debug_assert!(current_inflight <= self.inner.max_inflight_tickets);
@@ -7844,7 +7869,7 @@ impl Drop for WalV8PreparationReservation {
             return;
         };
         state.resources.reserved_preparation_bytes = remaining;
-        self.coordinator.inner.release_credit_atomic(0, self.bytes);
+        state.release_credit_atomic(0, self.bytes);
         signal_change(&self.coordinator.inner, &mut state);
     }
 }
@@ -8905,7 +8930,7 @@ impl CoordinatorInner {
     fn lock_credit_state(&self) -> CreditStateGuard<'_> {
         #[cfg(all(test, loom))]
         let credit_lock = self.credit_lock.lock().unwrap();
-        let state = self.credit_state.lock();
+        let state = self.credit_sync.state.lock();
         CreditStateGuard {
             #[cfg(all(test, loom))]
             credit_lock: Some(credit_lock),
@@ -8999,7 +9024,7 @@ impl CoordinatorInner {
         notify_blocking: bool,
     ) {
         if notify_blocking {
-            self.credit_changed.notify_all();
+            self.credit_sync.changed.notify_all();
         }
         let wake_len = waking.len();
         if wake_len > 0 {
@@ -15667,7 +15692,7 @@ mod tests {
         // Releasing all 128 credits grants at most MAX_UNCLAIMED_CREDIT_GRANTS.
         drop(held);
         assert_eq!(
-            coord.inner.credit_state.lock().grants.len(),
+            coord.inner.credit_sync.state.lock().grants.len(),
             MAX_UNCLAIMED_CREDIT_GRANTS
         );
         assert_eq!(
@@ -15685,7 +15710,7 @@ mod tests {
         // Cancelling 10 granted futures promotes 10 more FIFO waiters.
         drop(futures.drain(..10));
         assert_eq!(
-            coord.inner.credit_state.lock().grants.len(),
+            coord.inner.credit_sync.state.lock().grants.len(),
             MAX_UNCLAIMED_CREDIT_GRANTS
         );
         assert_eq!(
@@ -15708,7 +15733,7 @@ mod tests {
             };
             claimed.push(credit);
         }
-        assert!(coord.inner.credit_state.lock().grants.is_empty());
+        assert!(coord.inner.credit_sync.state.lock().grants.is_empty());
         assert_eq!(coord.async_credit_waiters_len_for_test(), 0);
         assert_eq!(coord.inner.credit_in_use(), (90, 90));
         drop(claimed);
@@ -15726,7 +15751,7 @@ mod tests {
         }
         drop(held);
         assert_eq!(
-            coord.inner.credit_state.lock().grants.len(),
+            coord.inner.credit_sync.state.lock().grants.len(),
             MAX_UNCLAIMED_CREDIT_GRANTS
         );
         assert_eq!(
@@ -15735,7 +15760,7 @@ mod tests {
         );
 
         coord.close();
-        assert!(coord.inner.credit_state.lock().grants.is_empty());
+        assert!(coord.inner.credit_sync.state.lock().grants.is_empty());
         assert_eq!(coord.async_credit_waiters_len_for_test(), 0);
         assert_eq!(coord.inner.credit_in_use(), (0, 0));
         for mut f in futures {
@@ -15827,7 +15852,7 @@ mod tests {
         let other = c.clone();
         let writer = std::thread::spawn(move || other.acquire_resource_credit_blocking(2));
         let deadline = Instant::now() + Duration::from_secs(2);
-        while c.inner.credit_state.lock().waiters.len() != 2 {
+        while c.inner.credit_sync.state.lock().waiters.len() != 2 {
             assert!(
                 !writer.is_finished(),
                 "fitting request failed or bypassed the FIFO"
@@ -16269,7 +16294,7 @@ mod tests {
                 .unwrap()
         });
         let deadline = Instant::now() + Duration::from_secs(2);
-        while c.inner.credit_state.lock().waiters.len() != 2 {
+        while c.inner.credit_sync.state.lock().waiters.len() != 2 {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
@@ -16566,7 +16591,7 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while coord.inner.credit_state.lock().waiters.len() < 2 {
+        while coord.inner.credit_sync.state.lock().waiters.len() < 2 {
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for uncredited admission to queue behind head"
