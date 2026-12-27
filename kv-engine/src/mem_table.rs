@@ -4924,6 +4924,7 @@ pub struct MemTable {
     map: Arc<SkipMap<Bytes, Bytes>>,
     wal: Option<Wal>,
     wal_path: Option<PathBuf>,
+    pitr_segment_id: OnceLock<Option<u64>>,
     /// True when this memtable's source image is an immutable or active v7
     /// PITR WAL. Sealed recovery retains the source without attaching a writer.
     wal_v7_source: bool,
@@ -5007,6 +5008,7 @@ impl MemTable {
             map: Arc::new(SkipMap::new()),
             wal: None,
             wal_path: None,
+            pitr_segment_id: OnceLock::new(),
             wal_v7_source: false,
             wal_v8_source: false,
             wal_v8_reservation_owner: None,
@@ -7256,6 +7258,20 @@ impl MemTable {
             .set_file_size_limit_for_test(limit)
     }
 
+    // The WAL path is fixed at construction, including for recovered sources
+    // without a live WAL. Cache negative lookups for ordinary WALs as well.
+    pub(crate) fn pitr_segment_id(&self) -> Option<u64> {
+        *self.pitr_segment_id.get_or_init(|| {
+            self.wal_path()?
+                .file_name()?
+                .to_str()?
+                .strip_prefix("pitr-")?
+                .strip_suffix(".wal")?
+                .parse()
+                .ok()
+        })
+    }
+
     pub(crate) fn wal_path(&self) -> Option<&Path> {
         self.wal_path.as_deref()
     }
@@ -8608,6 +8624,24 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     use crate::wal::v7::install::recover_sealing_active_with_limits;
+
+    #[test]
+    fn pitr_segment_cache_is_per_memtable_and_preserves_filename_rules() {
+        for (path, expected) in [
+            ("db/pitr-00042.wal", Some(42)),
+            ("db/pitr-43.wal", Some(43)),
+            ("db/42.wal", None),
+            ("db/pitr-42.wal.tmp", None),
+            ("db/pitr-18446744073709551616.wal", None),
+        ] {
+            let mut table = MemTable::create(7, false);
+            table.wal_path = Some(path.into());
+            assert_eq!(table.pitr_segment_id(), expected);
+            assert_eq!(table.pitr_segment_id.get(), Some(&expected));
+            assert_eq!(table.pitr_segment_id(), expected);
+        }
+        assert_eq!(MemTable::create(7, false).pitr_segment_id(), None);
+    }
 
     #[cfg(feature = "bench")]
     #[test]
