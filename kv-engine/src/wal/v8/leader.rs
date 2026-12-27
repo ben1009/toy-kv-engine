@@ -15493,16 +15493,19 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         &mut self,
         state: super::arrival::Durability,
         end: u64,
+        write_len: usize,
         diag: crate::wal::parallel_worker::DataSqeStageDiagnostics,
     ) {
         let (Some(queue), Some(incoming)) = (&self.deferred_queue, &self.deferred_incoming) else {
             return;
         };
+        debug_assert!(write_len.is_multiple_of(WAL_V8_FRAME_LEN));
+        let physical_frames = write_len / WAL_V8_FRAME_LEN;
         let counters = &self.durability_counters.arrival;
         let empty = diag.stop_reason == crate::wal::parallel_worker::DataSqeStopReason::QueueEmpty;
         if !self
             .arrival_probe
-            .stage(state, diag.frames_in_sqe, empty, end, counters)
+            .stage(state, physical_frames, empty, end, counters)
         {
             return;
         }
@@ -53770,6 +53773,66 @@ mod tests {
             );
         }
         reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn arrival_stage_counts_physical_frames_not_write_buffers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wal_path = dir.path().join("arrival_physical_frames.wal");
+        let installed = install_empty(&wal_path, header())?;
+        let writer = match open_parallel_with_progress_mode(
+            &wal_path,
+            &installed,
+            WalV8ProgressMode::Cursor,
+        ) {
+            Ok(writer) => writer,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping arrival physical frame count test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: writer.coordinator.clone(),
+            pending_frontier_offsets: Arc::clone(&writer.io.pending_frontier_offsets),
+            frames_ready: Arc::clone(&writer.io.frames_ready),
+            extent_preallocator: None,
+            extent_preparation: None,
+            progress: Arc::clone(&writer.io.progress),
+            ticket_resources: Arc::clone(&writer.ticket_resources),
+            frontier: Arc::clone(&writer.frontier),
+            has_reservation_owner: false,
+            physical_header_digest: writer.physical_header_digest,
+            initial_prefix_digest: writer.initial_prefix_digest,
+            max_file_size: writer.max_file_size,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Dynamic,
+            worker_coordinator_retry_us: 200,
+            worker_critical_path: None,
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        });
+        handler.enable_deferred_placement(Arc::new(crossbeam_queue::SegQueue::new()), 0, 16, true);
+        let diag = crate::wal::parallel_worker::DataSqeStageDiagnostics {
+            frames_in_sqe: 1,
+            ready_frames_before: 1,
+            contiguous_ready_frames: 1,
+            stop_reason: crate::wal::parallel_worker::DataSqeStopReason::QueueEmpty,
+            data_sqe_inflight: 0,
+        };
+        handler.on_arrival_stage(
+            crate::wal::v8::arrival::Durability::Idle,
+            4096 + 2 * FRAME_LEN_U64,
+            2 * WAL_V8_FRAME_LEN,
+            diag,
+        );
+        let snap = handler.durability_counters.arrival.snapshot();
+        assert_eq!(snap.idle.sqes, 1);
+        assert_eq!(snap.idle.frames, 2);
         Ok(())
     }
 }

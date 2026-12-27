@@ -1414,6 +1414,7 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
         &mut self,
         _state: crate::wal::v8::arrival::Durability,
         _end: u64,
+        _write_len: usize,
         _diag: DataSqeStageDiagnostics,
     ) {
     }
@@ -5339,6 +5340,7 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                     handler.on_arrival_stage(
                         state,
                         submission.file_offset + submission.write_len as u64,
+                        submission.write_len,
                         submission.writev_diag,
                     );
                     handler.on_data_sqe_staged(submission.writev_diag);

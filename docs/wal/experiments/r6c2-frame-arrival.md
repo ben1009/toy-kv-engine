@@ -21,8 +21,19 @@ ready classification. This measures worker state before submission, which
 may differ from hardware activity.
 
 - Divide frames by sqes for the mean DATA batch size in each state.
+  `frames` counts physical 4 KiB V8 DATA frames (`write_len / WAL_V8_FRAME_LEN`),
+  not `WriteBuffer` members.
+- Deferred placement must be enabled for arrival metrics to record. On buffered
+  fallback, native async can disable deferred placement, causing
+  `on_arrival_stage` to return early and report zero arrival rows even when
+  writes occur. Check the effective configuration before interpreting zero
+  arrival counts.
 - queue_empty counts DATA staging decisions that exhausted ready writes.
   The first such event and every 64th thereafter in each row start a sample.
+  When `worker_data_writev_max_iovecs` is 1, staging reports `WritevDisabled`
+  even when it exhausts ready writes; `sqes` still increments, but
+  `queue_empty` and `empty_samples` do not, so zero empty samples does not
+  establish that no empty decisions occurred.
 - contiguous_ns_hist measures elapsed wall time from the staging callback
   to successful enqueue of the next deferred group whose first DATA byte matches
   the prior SQE's exclusive end. A leading FRONTIER counts as a gap.
