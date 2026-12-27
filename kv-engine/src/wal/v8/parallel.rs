@@ -12,7 +12,9 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{
+            AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
+        },
     },
     task::{self, Poll, Waker},
     time::{Duration, Instant},
@@ -645,25 +647,86 @@ pub(crate) struct TicketCellIdentity {
     pub(crate) ticket: u64,
 }
 
+const CELL_OCCUPIED: u8 = 1 << 0;
+const CELL_WRITE_CLASS_BATCH: u8 = 1 << 1;
+const CELL_FRAMES_READY: u8 = 1 << 2;
+const CELL_DIGEST_WRITING: u8 = 1 << 3;
+const CELL_DIGEST_READY: u8 = 1 << 4;
+
 struct TicketProgressRing {
     segment_incarnation: [u8; 16],
+    physical_header_digest: [u8; 32],
+    initial_prefix_digest: WalV8Digest,
+    #[cfg(feature = "bench")]
+    created_at: Instant,
     cells: Box<[TicketProgressCell]>,
-    /// Preallocated scratch snapshot used by `retire_prefix` to roll back
-    /// partial retirements without allocating or putting a large array on stack.
-    retirement_scratch: Mutex<Box<[TicketProgressPayload]>>,
     /// Set only by the Coordinator's terminal poison transition.
     poisoned: AtomicBool,
 }
 
+/// Lock-free per-ticket progress cell using a sequence lock for structural
+/// mutations (`initialize`, `update_placed_cell`, `retire_prefix`) and atomic
+/// state bits for concurrent producer digest/frame readiness publication.
 struct TicketProgressCell {
-    payload: Mutex<TicketProgressPayload>,
+    seq: AtomicU64,
+    state: AtomicU8,
+    ticket: AtomicU64,
+    logical_batch_bytes: AtomicU64,
+    first_data_offset: AtomicU64,
+    frame_buffer_bytes: AtomicUsize,
+    reserved_bytes: AtomicU64,
+    commit_ts: AtomicU64,
+    recorded_at_secs: AtomicI64,
+    recorded_at_nanos: AtomicU32,
+    batch_digest: [AtomicU64; 4],
+    #[cfg(feature = "bench")]
+    producer_inputs_ready_ns: AtomicU64,
 }
 
 impl Default for TicketProgressCell {
     fn default() -> Self {
         Self {
-            payload: Mutex::new(TicketProgressPayload::default()),
+            seq: AtomicU64::new(0),
+            state: AtomicU8::new(0),
+            ticket: AtomicU64::new(0),
+            logical_batch_bytes: AtomicU64::new(0),
+            first_data_offset: AtomicU64::new(0),
+            frame_buffer_bytes: AtomicUsize::new(0),
+            reserved_bytes: AtomicU64::new(0),
+            commit_ts: AtomicU64::new(0),
+            recorded_at_secs: AtomicI64::new(0),
+            recorded_at_nanos: AtomicU32::new(0),
+            batch_digest: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            #[cfg(feature = "bench")]
+            producer_inputs_ready_ns: AtomicU64::new(0),
         }
+    }
+}
+
+impl TicketProgressCell {
+    #[inline]
+    fn store_digest(&self, digest: &WalV8Digest) {
+        for (i, slot) in self.batch_digest.iter().enumerate() {
+            let start = i * 8;
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&digest[start..start + 8]);
+            slot.store(u64::from_le_bytes(word), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn load_digest(&self) -> WalV8Digest {
+        let mut digest = [0u8; 32];
+        for (i, slot) in self.batch_digest.iter().enumerate() {
+            let start = i * 8;
+            digest[start..start + 8].copy_from_slice(&slot.load(Ordering::Relaxed).to_le_bytes());
+        }
+        digest
     }
 }
 
@@ -694,11 +757,16 @@ pub(crate) struct WalV8CompletedGroupEvent {
 }
 
 impl TicketProgressRing {
-    fn new(capacity: usize, segment_incarnation: [u8; 16]) -> Result<Self> {
+    fn new(
+        capacity: usize,
+        segment_incarnation: [u8; 16],
+        physical_header_digest: [u8; 32],
+        initial_prefix_digest: WalV8Digest,
+    ) -> Result<Self> {
         ensure!(capacity > 0, "v8 progress ring capacity must be nonempty");
         ensure!(
             capacity <= MAX_PARALLEL_INFLIGHT_TICKETS,
-            "v8 progress ring capacity exceeds the bounded retirement scratch capacity"
+            "v8 progress ring capacity exceeds the bounded progress ring capacity"
         );
         let mut cells = Vec::new();
         cells
@@ -708,14 +776,36 @@ impl TicketProgressRing {
 
         Ok(Self {
             segment_incarnation,
+            physical_header_digest,
+            initial_prefix_digest,
+            #[cfg(feature = "bench")]
+            created_at: Instant::now(),
             cells: cells.into_boxed_slice(),
-            retirement_scratch: Mutex::new(
-                vec![TicketProgressPayload::default(); capacity].into_boxed_slice(),
-            ),
             poisoned: AtomicBool::new(false),
         })
     }
 
+    #[cfg(feature = "bench")]
+    #[inline]
+    fn encode_now_ns(&self) -> u64 {
+        let elapsed = Instant::now().saturating_duration_since(self.created_at);
+        u64::try_from(elapsed.as_nanos())
+            .unwrap_or(u64::MAX - 1)
+            .saturating_add(1)
+    }
+
+    #[cfg(feature = "bench")]
+    #[inline]
+    fn decode_ns(&self, encoded: u64) -> Option<Instant> {
+        if encoded == 0 {
+            None
+        } else {
+            self.created_at
+                .checked_add(Duration::from_nanos(encoded - 1))
+        }
+    }
+
+    #[inline]
     fn cell(&self, ticket: u64) -> Result<&TicketProgressCell> {
         let capacity =
             u64::try_from(self.cells.len()).context("v8 progress ring capacity exceeds u64")?;
@@ -726,13 +816,85 @@ impl TicketProgressRing {
             .context("v8 progress ring index is outside its capacity")
     }
 
+    fn reconstruct_payload(&self, cell: &TicketProgressCell, st: u8) -> TicketProgressPayload {
+        if st & CELL_OCCUPIED == 0 {
+            let mut payload = TicketProgressPayload::default();
+            if st & CELL_FRAMES_READY != 0 {
+                payload.frames_ready = true;
+            }
+            return payload;
+        }
+        let ticket = cell.ticket.load(Ordering::Relaxed);
+        let logical_batch_bytes = cell.logical_batch_bytes.load(Ordering::Relaxed);
+        let reserved_bytes = cell.reserved_bytes.load(Ordering::Relaxed);
+        let frame_buffer_bytes = cell.frame_buffer_bytes.load(Ordering::Relaxed);
+        let first_data_offset = cell.first_data_offset.load(Ordering::Relaxed);
+        let commit_ts = cell.commit_ts.load(Ordering::Relaxed);
+        let recorded_at = RecordedAt {
+            secs: cell.recorded_at_secs.load(Ordering::Relaxed),
+            nanos: cell.recorded_at_nanos.load(Ordering::Relaxed),
+        };
+        let write_class = if st & CELL_WRITE_CLASS_BATCH != 0 {
+            WalV8WriteClass::Batch
+        } else {
+            WalV8WriteClass::Point
+        };
+        let digest_ready = if st & CELL_DIGEST_READY != 0 {
+            Some(WalV8DigestReady {
+                segment_incarnation: self.segment_incarnation,
+                segment_ticket: ticket,
+                logical_batch_bytes,
+                batch_digest: cell.load_digest(),
+            })
+        } else {
+            None
+        };
+        #[cfg(feature = "bench")]
+        let producer_inputs_ready_at =
+            self.decode_ns(cell.producer_inputs_ready_ns.load(Ordering::Relaxed));
+
+        TicketProgressPayload {
+            identity: Some(TicketCellIdentity {
+                segment_incarnation: self.segment_incarnation,
+                ticket,
+            }),
+            assignment: Some(WalV8BatchAssignment {
+                segment_ticket: ticket,
+                commit_ts,
+                recorded_at,
+                first_data_offset,
+                segment_incarnation: self.segment_incarnation,
+                physical_header_digest: self.physical_header_digest,
+                initial_prefix_digest: self.initial_prefix_digest,
+            }),
+            logical_batch_bytes: Some(logical_batch_bytes),
+            reserved_bytes,
+            frame_buffer_bytes,
+            write_class: Some(write_class),
+            digest_ready,
+            frames_ready: st & CELL_FRAMES_READY != 0,
+            #[cfg(feature = "bench")]
+            producer_inputs_ready_at,
+        }
+    }
+
     fn ensure_free(&self, ticket: u64) -> Result<()> {
-        let payload = self.cell(ticket)?.payload.lock();
-        ensure!(
-            *payload == TicketProgressPayload::default(),
-            "v8 progress ring slot is still occupied"
-        );
-        Ok(())
+        let cell = self.cell(ticket)?;
+        loop {
+            let s1 = cell.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let st = cell.state.load(Ordering::Acquire);
+            fence(Ordering::Acquire);
+            if cell.seq.load(Ordering::Relaxed) != s1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            ensure!(st == 0, "v8 progress ring slot is still occupied");
+            return Ok(());
+        }
     }
 
     fn initialize(
@@ -742,25 +904,43 @@ impl TicketProgressRing {
         reserved_bytes: u64,
     ) -> Result<()> {
         ensure!(
-            assignment.segment_incarnation == self.segment_incarnation,
+            assignment.segment_incarnation == self.segment_incarnation
+                && assignment.physical_header_digest == self.physical_header_digest
+                && assignment.initial_prefix_digest == self.initial_prefix_digest,
             "v8 progress ring assignment belongs to another segment"
         );
         let logical_batch_bytes =
             u64::try_from(plan.logical_batch_bytes).context("v8 logical batch size exceeds u64")?;
-        let mut payload = self.cell(assignment.segment_ticket)?.payload.lock();
+        let cell = self.cell(assignment.segment_ticket)?;
         ensure!(
-            *payload == TicketProgressPayload::default(),
+            cell.state.load(Ordering::Acquire) == 0,
             "v8 progress ring slot is still occupied"
         );
-        payload.identity = Some(TicketCellIdentity {
-            segment_incarnation: assignment.segment_incarnation,
-            ticket: assignment.segment_ticket,
-        });
-        payload.assignment = Some(assignment);
-        payload.logical_batch_bytes = Some(logical_batch_bytes);
-        payload.reserved_bytes = reserved_bytes;
-        payload.frame_buffer_bytes = plan.frame_buffer_bytes;
-        payload.write_class = Some(plan.write_class);
+        let seq = cell.seq.fetch_add(1, Ordering::AcqRel);
+        debug_assert_eq!(seq & 1, 0, "v8 progress ring cell sequence must be even");
+        cell.ticket
+            .store(assignment.segment_ticket, Ordering::Relaxed);
+        cell.logical_batch_bytes
+            .store(logical_batch_bytes, Ordering::Relaxed);
+        cell.first_data_offset
+            .store(assignment.first_data_offset, Ordering::Relaxed);
+        cell.frame_buffer_bytes
+            .store(plan.frame_buffer_bytes, Ordering::Relaxed);
+        cell.reserved_bytes.store(reserved_bytes, Ordering::Relaxed);
+        cell.commit_ts
+            .store(assignment.commit_ts, Ordering::Relaxed);
+        cell.recorded_at_secs
+            .store(assignment.recorded_at.secs, Ordering::Relaxed);
+        cell.recorded_at_nanos
+            .store(assignment.recorded_at.nanos, Ordering::Relaxed);
+        #[cfg(feature = "bench")]
+        cell.producer_inputs_ready_ns.store(0, Ordering::Relaxed);
+        let mut st = CELL_OCCUPIED;
+        if plan.write_class == WalV8WriteClass::Batch {
+            st |= CELL_WRITE_CLASS_BATCH;
+        }
+        cell.state.store(st, Ordering::Release);
+        cell.seq.store(seq.wrapping_add(2), Ordering::Release);
         Ok(())
     }
 
@@ -771,25 +951,34 @@ impl TicketProgressRing {
         first_data_offset: u64,
         actual_frame_buffer_bytes: usize,
     ) -> Result<()> {
-        let mut payload = cell.payload.lock();
+        let s1 = loop {
+            let s = cell.seq.load(Ordering::Acquire);
+            if s & 1 == 0 {
+                break s;
+            }
+            std::hint::spin_loop();
+        };
+        let st = cell.state.load(Ordering::Acquire);
+        let cell_ticket = cell.ticket.load(Ordering::Relaxed);
+        let prev_offset = cell.first_data_offset.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
         ensure!(
-            payload.identity
-                == Some(TicketCellIdentity {
-                    segment_incarnation: self.segment_incarnation,
-                    ticket,
-                }),
+            cell.seq.load(Ordering::Relaxed) == s1
+                && st & CELL_OCCUPIED != 0
+                && cell_ticket == ticket,
             "v8 progress ring slot identity mismatch during placement"
         );
-        let assignment = payload
-            .assignment
-            .as_mut()
-            .context("v8 progress ring slot is missing its assignment")?;
         ensure!(
-            assignment.first_data_offset == 0,
+            prev_offset == 0,
             "v8 progress ring slot already has a physical DATA offset"
         );
-        assignment.first_data_offset = first_data_offset;
-        payload.frame_buffer_bytes = actual_frame_buffer_bytes;
+        let seq = cell.seq.fetch_add(1, Ordering::AcqRel);
+        debug_assert_eq!(seq & 1, 0, "v8 progress ring cell sequence must be even");
+        cell.frame_buffer_bytes
+            .store(actual_frame_buffer_bytes, Ordering::Relaxed);
+        cell.first_data_offset
+            .store(first_data_offset, Ordering::Release);
+        cell.seq.store(seq.wrapping_add(2), Ordering::Release);
         Ok(())
     }
 
@@ -875,58 +1064,96 @@ impl TicketProgressRing {
         Ok(())
     }
 
-    fn validate_digest_locked(
-        &self,
-        payload: &TicketProgressPayload,
-        digest: WalV8DigestReady,
-        context: &str,
-    ) -> Result<()> {
-        ensure!(
-            !self.poisoned.load(Ordering::Acquire),
-            "v8 Parallel coordinator is poisoned"
-        );
-        ensure!(
-            digest.segment_incarnation == self.segment_incarnation
-                && payload.identity
-                    == Some(TicketCellIdentity {
-                        segment_incarnation: digest.segment_incarnation,
-                        ticket: digest.segment_ticket,
-                    }),
-            "{context}"
-        );
-        ensure!(
-            payload.logical_batch_bytes == Some(digest.logical_batch_bytes),
-            "v8 progress ring digest length differs from its admitted ticket"
-        );
-        if let Some(existing) = payload.digest_ready {
-            ensure!(existing == digest, "conflicting v8 progress ring digest");
-        }
-        Ok(())
-    }
-
     fn publish_digest(
         &self,
         digest: WalV8DigestReady,
         #[cfg(feature = "bench")] capture_trace_timestamps: bool,
     ) -> Result<bool> {
-        let mut payload = self.cell(digest.segment_ticket)?.payload.lock();
-        self.validate_digest_locked(
-            &payload,
-            digest,
-            "v8 progress ring digest names a stale or foreign ticket",
-        )?;
-        if payload.digest_ready.is_some() {
-            return Ok(false);
+        let cell = self.cell(digest.segment_ticket)?;
+        loop {
+            ensure!(
+                !self.poisoned.load(Ordering::Acquire),
+                "v8 Parallel coordinator is poisoned"
+            );
+            let s1 = cell.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let st = cell.state.load(Ordering::Acquire);
+            let cell_ticket = cell.ticket.load(Ordering::Relaxed);
+            let cell_len = cell.logical_batch_bytes.load(Ordering::Relaxed);
+            if st & CELL_DIGEST_READY != 0 {
+                let existing = cell.load_digest();
+                fence(Ordering::Acquire);
+                if cell.seq.load(Ordering::Relaxed) != s1 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                ensure!(
+                    digest.segment_incarnation == self.segment_incarnation
+                        && st & CELL_OCCUPIED != 0
+                        && cell_ticket == digest.segment_ticket,
+                    "v8 progress ring digest names a stale or foreign ticket"
+                );
+                ensure!(
+                    cell_len == digest.logical_batch_bytes,
+                    "v8 progress ring digest length differs from its admitted ticket"
+                );
+                ensure!(
+                    existing == digest.batch_digest,
+                    "conflicting v8 progress ring digest"
+                );
+                return Ok(false);
+            }
+            fence(Ordering::Acquire);
+            if cell.seq.load(Ordering::Relaxed) != s1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            ensure!(
+                digest.segment_incarnation == self.segment_incarnation
+                    && st & CELL_OCCUPIED != 0
+                    && cell_ticket == digest.segment_ticket,
+                "v8 progress ring digest names a stale or foreign ticket"
+            );
+            ensure!(
+                cell_len == digest.logical_batch_bytes,
+                "v8 progress ring digest length differs from its admitted ticket"
+            );
+            if st & CELL_DIGEST_WRITING != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if cell
+                .state
+                .compare_exchange_weak(
+                    st,
+                    st | CELL_DIGEST_WRITING,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+            {
+                std::hint::spin_loop();
+                continue;
+            }
+            cell.store_digest(&digest.batch_digest);
+            #[cfg(feature = "bench")]
+            if capture_trace_timestamps
+                && st & CELL_FRAMES_READY != 0
+                && cell.producer_inputs_ready_ns.load(Ordering::Relaxed) == 0
+            {
+                cell.producer_inputs_ready_ns
+                    .store(self.encode_now_ns(), Ordering::Relaxed);
+            }
+            let _ = cell
+                .state
+                .try_update(Ordering::Release, Ordering::Relaxed, |cur| {
+                    Some((cur & !CELL_DIGEST_WRITING) | CELL_DIGEST_READY)
+                });
+            return Ok(true);
         }
-        payload.digest_ready = Some(digest);
-        #[cfg(feature = "bench")]
-        if capture_trace_timestamps
-            && payload.frames_ready
-            && payload.producer_inputs_ready_at.is_none()
-        {
-            payload.producer_inputs_ready_at = Some(Instant::now());
-        }
-        Ok(true)
     }
 
     fn publish_digest_and_frames_ready(
@@ -934,24 +1161,113 @@ impl TicketProgressRing {
         digest: WalV8DigestReady,
         #[cfg(feature = "bench")] capture_trace_timestamps: bool,
     ) -> Result<bool> {
-        let mut payload = self.cell(digest.segment_ticket)?.payload.lock();
-        self.validate_digest_locked(
-            &payload,
-            digest,
-            "v8 progress ring digest and frame-ready event names a stale or foreign ticket",
-        )?;
-        if payload.digest_ready.is_none() {
-            payload.digest_ready = Some(digest);
+        let cell = self.cell(digest.segment_ticket)?;
+        loop {
+            ensure!(
+                !self.poisoned.load(Ordering::Acquire),
+                "v8 Parallel coordinator is poisoned"
+            );
+            let s1 = cell.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let st = cell.state.load(Ordering::Acquire);
+            let cell_ticket = cell.ticket.load(Ordering::Relaxed);
+            let cell_len = cell.logical_batch_bytes.load(Ordering::Relaxed);
+            if st & CELL_DIGEST_READY != 0 {
+                let existing = cell.load_digest();
+                fence(Ordering::Acquire);
+                if cell.seq.load(Ordering::Relaxed) != s1 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                ensure!(
+                    digest.segment_incarnation == self.segment_incarnation
+                        && st & CELL_OCCUPIED != 0
+                        && cell_ticket == digest.segment_ticket,
+                    "v8 progress ring digest and frame-ready event names a stale or foreign ticket"
+                );
+                ensure!(
+                    cell_len == digest.logical_batch_bytes,
+                    "v8 progress ring digest length differs from its admitted ticket"
+                );
+                ensure!(
+                    existing == digest.batch_digest,
+                    "conflicting v8 progress ring digest"
+                );
+                if st & CELL_FRAMES_READY != 0 {
+                    return Ok(false);
+                }
+                #[cfg(feature = "bench")]
+                if capture_trace_timestamps
+                    && cell.producer_inputs_ready_ns.load(Ordering::Relaxed) == 0
+                {
+                    cell.producer_inputs_ready_ns
+                        .store(self.encode_now_ns(), Ordering::Relaxed);
+                }
+                if cell
+                    .state
+                    .compare_exchange_weak(
+                        st,
+                        st | CELL_FRAMES_READY,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    return Ok(true);
+                }
+                std::hint::spin_loop();
+                continue;
+            }
+            fence(Ordering::Acquire);
+            if cell.seq.load(Ordering::Relaxed) != s1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            ensure!(
+                digest.segment_incarnation == self.segment_incarnation
+                    && st & CELL_OCCUPIED != 0
+                    && cell_ticket == digest.segment_ticket,
+                "v8 progress ring digest and frame-ready event names a stale or foreign ticket"
+            );
+            ensure!(
+                cell_len == digest.logical_batch_bytes,
+                "v8 progress ring digest length differs from its admitted ticket"
+            );
+            if st & CELL_DIGEST_WRITING != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if cell
+                .state
+                .compare_exchange_weak(
+                    st,
+                    st | CELL_DIGEST_WRITING,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+            {
+                std::hint::spin_loop();
+                continue;
+            }
+            cell.store_digest(&digest.batch_digest);
+            #[cfg(feature = "bench")]
+            if capture_trace_timestamps
+                && cell.producer_inputs_ready_ns.load(Ordering::Relaxed) == 0
+            {
+                cell.producer_inputs_ready_ns
+                    .store(self.encode_now_ns(), Ordering::Relaxed);
+            }
+            let _ = cell
+                .state
+                .try_update(Ordering::Release, Ordering::Relaxed, |cur| {
+                    Some((cur & !CELL_DIGEST_WRITING) | CELL_DIGEST_READY | CELL_FRAMES_READY)
+                });
+            return Ok(st & CELL_FRAMES_READY == 0);
         }
-        if payload.frames_ready {
-            return Ok(false);
-        }
-        payload.frames_ready = true;
-        #[cfg(feature = "bench")]
-        if capture_trace_timestamps && payload.producer_inputs_ready_at.is_none() {
-            payload.producer_inputs_ready_at = Some(Instant::now());
-        }
-        Ok(true)
     }
 
     fn mark_frames_ready(
@@ -960,61 +1276,114 @@ impl TicketProgressRing {
         ticket: u64,
         #[cfg(feature = "bench")] capture_trace_timestamps: bool,
     ) -> Result<bool> {
-        let mut payload = self.cell(ticket)?.payload.lock();
-        ensure!(
-            !self.poisoned.load(Ordering::Acquire),
-            "v8 Parallel coordinator is poisoned"
-        );
-        ensure!(
-            segment_incarnation == self.segment_incarnation
-                && payload.identity
-                    == Some(TicketCellIdentity {
-                        segment_incarnation,
-                        ticket,
-                    }),
-            "v8 progress ring frame-ready event names a stale or foreign ticket"
-        );
-        if payload.frames_ready {
-            return Ok(false);
+        let cell = self.cell(ticket)?;
+        loop {
+            ensure!(
+                !self.poisoned.load(Ordering::Acquire),
+                "v8 Parallel coordinator is poisoned"
+            );
+            let s1 = cell.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let st = cell.state.load(Ordering::Acquire);
+            let cell_ticket = cell.ticket.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if cell.seq.load(Ordering::Relaxed) != s1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            ensure!(
+                segment_incarnation == self.segment_incarnation
+                    && st & CELL_OCCUPIED != 0
+                    && cell_ticket == ticket,
+                "v8 progress ring frame-ready event names a stale or foreign ticket"
+            );
+            if st & CELL_FRAMES_READY != 0 {
+                return Ok(false);
+            }
+            #[cfg(feature = "bench")]
+            if capture_trace_timestamps {
+                if st & CELL_DIGEST_WRITING != 0 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                if st & CELL_DIGEST_READY != 0
+                    && cell.producer_inputs_ready_ns.load(Ordering::Relaxed) == 0
+                {
+                    cell.producer_inputs_ready_ns
+                        .store(self.encode_now_ns(), Ordering::Relaxed);
+                }
+            }
+            if cell
+                .state
+                .compare_exchange_weak(
+                    st,
+                    st | CELL_FRAMES_READY,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return Ok(true);
+            }
+            std::hint::spin_loop();
         }
-        payload.frames_ready = true;
-        #[cfg(feature = "bench")]
-        if capture_trace_timestamps
-            && payload.digest_ready.is_some()
-            && payload.producer_inputs_ready_at.is_none()
-        {
-            payload.producer_inputs_ready_at = Some(Instant::now());
-        }
-        Ok(true)
     }
 
     fn validate_data_completion(&self, segment_incarnation: [u8; 16], ticket: u64) -> Result<()> {
-        let payload = self.cell(ticket)?.payload.lock();
-        ensure!(
-            segment_incarnation == self.segment_incarnation
-                && payload.identity
-                    == Some(TicketCellIdentity {
-                        segment_incarnation,
-                        ticket,
-                    })
-                && payload.frames_ready,
-            "v8 DATA completion names a stale or frame-unready ticket"
-        );
-        Ok(())
+        let cell = self.cell(ticket)?;
+        loop {
+            let s1 = cell.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let st = cell.state.load(Ordering::Acquire);
+            let cell_ticket = cell.ticket.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if cell.seq.load(Ordering::Relaxed) != s1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            ensure!(
+                segment_incarnation == self.segment_incarnation
+                    && st & CELL_OCCUPIED != 0
+                    && cell_ticket == ticket
+                    && st & CELL_FRAMES_READY != 0,
+                "v8 DATA completion names a stale or frame-unready ticket"
+            );
+            return Ok(());
+        }
     }
 
     fn read(&self, segment_incarnation: [u8; 16], ticket: u64) -> Result<TicketProgressPayload> {
-        let payload = *self.cell(ticket)?.payload.lock();
-        ensure!(
-            segment_incarnation == self.segment_incarnation
-                && payload.identity
-                    == Some(TicketCellIdentity {
-                        segment_incarnation,
-                        ticket,
-                    }),
-            "v8 progress ring read names a stale or foreign ticket"
-        );
-        Ok(payload)
+        let cell = self.cell(ticket)?;
+        loop {
+            let s1 = cell.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let st = cell.state.load(Ordering::Acquire);
+            let payload = self.reconstruct_payload(cell, st);
+            fence(Ordering::Acquire);
+            if cell.seq.load(Ordering::Relaxed) != s1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            ensure!(
+                segment_incarnation == self.segment_incarnation
+                    && payload.identity
+                        == Some(TicketCellIdentity {
+                            segment_incarnation,
+                            ticket,
+                        }),
+                "v8 progress ring read names a stale or foreign ticket"
+            );
+            return Ok(payload);
+        }
     }
 
     fn retire_prefix(&self, ticket_start: u64, ticket_end: u64) -> Result<()> {
@@ -1032,33 +1401,120 @@ impl TicketProgressRing {
             "v8 progress ring retirement exceeds its capacity"
         );
 
-        // The Coordinator lock excludes admission and reuse. Once a cell
-        // validates here, producers can only repeat the accepted digest or
-        // frame event. Neither operation can change the payload. Keep a
-        // preallocated scratch snapshot so the successful path validates and clears
-        // each cell while holding its mutex once. If a later cell is invalid,
-        // restore the already-cleared prefix before returning the error,
-        // preserving all-or-nothing retirement.
-        let mut retired_payloads = self.retirement_scratch.lock();
         let capacity = u64::try_from(self.cells.len())?;
         let start = usize::try_from(ticket_start % capacity)?;
         let (before, after) = self.cells.split_at(start);
         let cells = || after.iter().chain(before).take(ticket_count);
-        for (offset, (ticket, cell)) in (ticket_start..ticket_end).zip(cells()).enumerate() {
-            let mut payload = cell.payload.lock();
-            if let Err(error) = self.validate_retiring_cell(ticket, &payload) {
-                drop(payload);
-                for (restore_cell, previous) in
-                    cells().take(offset).zip(retired_payloads[..offset].iter())
-                {
-                    *restore_cell.payload.lock() = *previous;
-                }
-                return Err(error);
-            }
-            retired_payloads[offset] = *payload;
-            *payload = TicketProgressPayload::default();
+
+        // Pass 1: validate the entire durable prefix before mutating any cell.
+        // Once a cell has OCCUPIED | FRAMES_READY | DIGEST_READY (and not
+        // DIGEST_WRITING), producers never write to it again, so a failed
+        // validation leaves the entire prefix untouched with zero scratch copy.
+        let required = CELL_OCCUPIED | CELL_FRAMES_READY | CELL_DIGEST_READY;
+        for (ticket, cell) in (ticket_start..ticket_end).zip(cells()) {
+            let st = cell.state.load(Ordering::Acquire);
+            let cell_ticket = cell.ticket.load(Ordering::Relaxed);
+            ensure!(
+                st & required == required && st & CELL_DIGEST_WRITING == 0 && cell_ticket == ticket,
+                "v8 progress ring durable prefix contains an incomplete ticket"
+            );
+        }
+
+        // Pass 2: clear every validated cell under its sequence lock.
+        for cell in cells() {
+            let seq = cell.seq.fetch_add(1, Ordering::AcqRel);
+            debug_assert_eq!(seq & 1, 0, "v8 progress ring cell sequence must be even");
+            cell.state.store(0, Ordering::Relaxed);
+            cell.ticket.store(0, Ordering::Relaxed);
+            cell.logical_batch_bytes.store(0, Ordering::Relaxed);
+            cell.first_data_offset.store(0, Ordering::Relaxed);
+            cell.frame_buffer_bytes.store(0, Ordering::Relaxed);
+            cell.reserved_bytes.store(0, Ordering::Relaxed);
+            cell.commit_ts.store(0, Ordering::Relaxed);
+            cell.recorded_at_secs.store(0, Ordering::Relaxed);
+            cell.recorded_at_nanos.store(0, Ordering::Relaxed);
+            #[cfg(feature = "bench")]
+            cell.producer_inputs_ready_ns.store(0, Ordering::Relaxed);
+            cell.seq.store(seq.wrapping_add(2), Ordering::Release);
         }
         Ok(())
+    }
+
+    fn try_read_frames_ready(&self, ticket: u64) -> Result<Option<bool>> {
+        ensure!(
+            !self.poisoned.load(Ordering::Acquire),
+            "v8 Parallel coordinator is poisoned"
+        );
+        let cell = self.cell(ticket)?;
+        loop {
+            let s1 = cell.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let st = cell.state.load(Ordering::Acquire);
+            let cell_ticket = cell.ticket.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if cell.seq.load(Ordering::Relaxed) != s1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if st & CELL_OCCUPIED == 0 {
+                return Ok(None);
+            }
+            if cell_ticket < ticket {
+                return Ok(None);
+            }
+            ensure!(
+                cell_ticket == ticket,
+                "v8 progress ring slot holds a future ticket"
+            );
+            return Ok(Some(st & CELL_FRAMES_READY != 0));
+        }
+    }
+
+    fn try_read_digest(&self, ticket: u64) -> Result<Option<Option<WalV8DigestReady>>> {
+        ensure!(
+            !self.poisoned.load(Ordering::Acquire),
+            "v8 Parallel coordinator is poisoned"
+        );
+        let cell = self.cell(ticket)?;
+        loop {
+            let s1 = cell.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let st = cell.state.load(Ordering::Acquire);
+            let cell_ticket = cell.ticket.load(Ordering::Relaxed);
+            let logical_batch_bytes = cell.logical_batch_bytes.load(Ordering::Relaxed);
+            let digest = if st & CELL_DIGEST_READY != 0 {
+                Some(cell.load_digest())
+            } else {
+                None
+            };
+            fence(Ordering::Acquire);
+            if cell.seq.load(Ordering::Relaxed) != s1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if st & CELL_OCCUPIED == 0 {
+                return Ok(None);
+            }
+            if cell_ticket < ticket {
+                return Ok(None);
+            }
+            ensure!(
+                cell_ticket == ticket,
+                "v8 progress ring slot holds a future ticket"
+            );
+            return Ok(Some(digest.map(|batch_digest| WalV8DigestReady {
+                segment_incarnation: self.segment_incarnation,
+                segment_ticket: cell_ticket,
+                logical_batch_bytes,
+                batch_digest,
+            })));
+        }
     }
 
     fn try_read_admitted(&self, ticket: u64) -> Result<Option<TicketProgressPayload>> {
@@ -1066,51 +1522,97 @@ impl TicketProgressRing {
             !self.poisoned.load(Ordering::Acquire),
             "v8 Parallel coordinator is poisoned"
         );
-        let payload = *self.cell(ticket)?.payload.lock();
-        let Some(identity) = payload.identity else {
-            return Ok(None);
-        };
-        ensure!(
-            identity.segment_incarnation == self.segment_incarnation,
-            "v8 progress ring slot belongs to another segment incarnation"
-        );
-        if identity.ticket < ticket {
-            return Ok(None);
+        let cell = self.cell(ticket)?;
+        loop {
+            let s1 = cell.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let st = cell.state.load(Ordering::Acquire);
+            let payload = self.reconstruct_payload(cell, st);
+            fence(Ordering::Acquire);
+            if cell.seq.load(Ordering::Relaxed) != s1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let Some(identity) = payload.identity else {
+                return Ok(None);
+            };
+            ensure!(
+                identity.segment_incarnation == self.segment_incarnation,
+                "v8 progress ring slot belongs to another segment incarnation"
+            );
+            if identity.ticket < ticket {
+                return Ok(None);
+            }
+            ensure!(
+                identity.ticket == ticket,
+                "v8 progress ring slot holds a future ticket"
+            );
+            return Ok(Some(payload));
         }
-        ensure!(
-            identity.ticket == ticket,
-            "v8 progress ring slot holds a future ticket"
-        );
-        Ok(Some(payload))
-    }
-
-    fn validate_retiring_cell(&self, ticket: u64, payload: &TicketProgressPayload) -> Result<()> {
-        ensure!(
-            payload.identity
-                == Some(TicketCellIdentity {
-                    segment_incarnation: self.segment_incarnation,
-                    ticket,
-                })
-                && payload.assignment.is_some_and(|assignment| {
-                    assignment.segment_incarnation == self.segment_incarnation
-                        && assignment.segment_ticket == ticket
-                })
-                && payload.write_class.is_some()
-                && payload.logical_batch_bytes.is_some()
-                && payload.frames_ready
-                && payload.digest_ready.is_some_and(|digest| {
-                    digest.segment_incarnation == self.segment_incarnation
-                        && digest.segment_ticket == ticket
-                        && Some(digest.logical_batch_bytes) == payload.logical_batch_bytes
-                }),
-            "v8 progress ring durable prefix contains an incomplete ticket"
-        );
-        Ok(())
     }
 
     #[cfg(test)]
     fn snapshot(&self, ticket: u64) -> Result<TicketProgressPayload> {
         self.read(self.segment_incarnation, ticket)
+    }
+
+    #[cfg(test)]
+    fn snapshot_raw_for_test(&self, ticket: u64) -> Result<TicketProgressPayload> {
+        let cell = self.cell(ticket)?;
+        loop {
+            let s1 = cell.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let st = cell.state.load(Ordering::Acquire);
+            let payload = self.reconstruct_payload(cell, st);
+            fence(Ordering::Acquire);
+            if cell.seq.load(Ordering::Relaxed) == s1 {
+                return Ok(payload);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn set_frames_ready_for_test(&self, ticket: u64, ready: bool) -> Result<()> {
+        let cell = self.cell(ticket)?;
+        let seq = cell.seq.fetch_add(1, Ordering::AcqRel);
+        let _ = cell
+            .state
+            .try_update(Ordering::Release, Ordering::Relaxed, |st| {
+                Some(if ready {
+                    st | CELL_FRAMES_READY
+                } else {
+                    st & !CELL_FRAMES_READY
+                })
+            });
+        cell.seq.store(seq.wrapping_add(2), Ordering::Release);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn set_identity_for_test(&self, ticket: u64) -> Result<()> {
+        let cell = self.cell(ticket)?;
+        let seq = cell.seq.fetch_add(1, Ordering::AcqRel);
+        cell.ticket.store(ticket, Ordering::Relaxed);
+        cell.state.fetch_or(CELL_OCCUPIED, Ordering::Release);
+        cell.seq.store(seq.wrapping_add(2), Ordering::Release);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn set_first_data_offset_for_test(&self, ticket: u64, offset: u64) -> Result<()> {
+        let cell = self.cell(ticket)?;
+        let seq = cell.seq.fetch_add(1, Ordering::AcqRel);
+        if cell.state.load(Ordering::Relaxed) & CELL_OCCUPIED != 0 {
+            cell.first_data_offset.store(offset, Ordering::Release);
+        }
+        cell.seq.store(seq.wrapping_add(2), Ordering::Release);
+        Ok(())
     }
 }
 
@@ -2084,6 +2586,23 @@ impl WalV8ParallelCoordinator {
             > 0
     }
 
+    pub(crate) fn try_read_progress_ring_frames_ready(&self, ticket: u64) -> Result<Option<bool>> {
+        let Some(progress_ring) = &self.inner.progress_ring else {
+            return Ok(None);
+        };
+        progress_ring.try_read_frames_ready(ticket)
+    }
+
+    pub(crate) fn try_read_progress_ring_digest(
+        &self,
+        ticket: u64,
+    ) -> Result<Option<Option<WalV8DigestReady>>> {
+        let Some(progress_ring) = &self.inner.progress_ring else {
+            return Ok(None);
+        };
+        progress_ring.try_read_digest(ticket)
+    }
+
     pub(crate) fn try_read_progress_ring_admitted(
         &self,
         ticket: u64,
@@ -2451,7 +2970,14 @@ impl WalV8ParallelCoordinator {
         let progress_ring = config
             .progress_mode
             .uses_ring()
-            .then(|| TicketProgressRing::new(config.max_inflight_tickets, header.incarnation))
+            .then(|| {
+                TicketProgressRing::new(
+                    config.max_inflight_tickets,
+                    header.incarnation,
+                    physical_header_digest,
+                    initial_prefix_digest,
+                )
+            })
             .transpose()?;
         let ready_cursor =
             (config.progress_mode == WalV8ProgressMode::Cursor).then_some(WalV8ReadyCursor {
@@ -2949,14 +3475,9 @@ impl WalV8ParallelCoordinator {
     #[cfg(test)]
     pub(crate) fn corrupt_progress_ring_offset_for_test(&self, ticket: u64) {
         if let Some(progress_ring) = &self.inner.progress_ring {
-            let mut payload = progress_ring
-                .cell(ticket)
-                .expect("test ticket cell")
-                .payload
-                .lock();
-            if let Some(assignment) = payload.assignment.as_mut() {
-                assignment.first_data_offset = DATA_START;
-            }
+            progress_ring
+                .set_first_data_offset_for_test(ticket, DATA_START)
+                .expect("test ticket cell");
         }
     }
 
@@ -5221,7 +5742,7 @@ impl WalV8ParallelCoordinator {
             .progress_ring
             .as_ref()
             .context("progress ring is not enabled")?;
-        ring.cell(ticket)?.payload.lock().frames_ready = true;
+        ring.set_frames_ready_for_test(ticket, true)?;
         Ok(())
     }
 
@@ -8946,15 +9467,7 @@ mod tests {
         let plan = admission_plan(&input)?;
         let mut registered = false;
         let result = coordinator.admit_and_publish_with(plan, |assignment| {
-            let mut payload = ring
-                .cell(assignment.segment_ticket)?
-                .payload
-                .try_lock()
-                .context("registration must run without holding the cell lock")?;
-            payload.identity = Some(TicketCellIdentity {
-                segment_incarnation: assignment.segment_incarnation,
-                ticket: assignment.segment_ticket,
-            });
+            ring.set_identity_for_test(assignment.segment_ticket)?;
             registered = true;
             Ok(())
         });
@@ -8990,7 +9503,7 @@ mod tests {
             .as_ref()
             .context("missing ring")?;
         let first_before = ring.snapshot(0)?;
-        ring.cell(1)?.payload.lock().frames_ready = false;
+        ring.set_frames_ready_for_test(1, false)?;
         assert!(coordinator.publish_durable_frontier(frontier).is_err());
         assert!(coordinator.is_poisoned());
         assert_eq!(coordinator.durable_ticket_end(), 0);
@@ -12974,7 +13487,7 @@ mod tests {
                 .progress_ring
                 .as_ref()
                 .expect("progress ring enabled");
-            ring.cell(0)?.payload.lock().frames_ready = true;
+            ring.set_frames_ready_for_test(0, true)?;
         }
 
         let batch0 = batch(10);
@@ -16110,43 +16623,37 @@ mod tests {
         // bytes.
         let ring = coord.inner.progress_ring.as_ref().expect("cursor ring");
         assert_eq!(
-            ring.cell(0)?
-                .payload
-                .lock()
+            ring.snapshot_raw_for_test(0)?
                 .assignment
                 .map(|a| a.first_data_offset),
             Some(DATA_START)
         );
-        assert_eq!(ring.cell(0)?.payload.lock().frame_buffer_bytes, 0);
-        assert_eq!(ring.cell(1)?.payload.lock().frame_buffer_bytes, 0);
+        assert_eq!(ring.snapshot_raw_for_test(0)?.frame_buffer_bytes, 0);
+        assert_eq!(ring.snapshot_raw_for_test(1)?.frame_buffer_bytes, 0);
         assert_eq!(
-            ring.cell(2)?.payload.lock().frame_buffer_bytes,
+            ring.snapshot_raw_for_test(2)?.frame_buffer_bytes,
             WAL_V8_FRAME_LEN
         );
         assert_eq!(
-            ring.cell(3)?
-                .payload
-                .lock()
+            ring.snapshot_raw_for_test(3)?
                 .assignment
                 .map(|a| a.first_data_offset),
             Some(DATA_START + FRAME_LEN_U64)
         );
-        assert_eq!(ring.cell(3)?.payload.lock().frame_buffer_bytes, 0);
-        assert_eq!(ring.cell(4)?.payload.lock().frame_buffer_bytes, 0);
+        assert_eq!(ring.snapshot_raw_for_test(3)?.frame_buffer_bytes, 0);
+        assert_eq!(ring.snapshot_raw_for_test(4)?.frame_buffer_bytes, 0);
         assert_eq!(
-            ring.cell(5)?.payload.lock().frame_buffer_bytes,
+            ring.snapshot_raw_for_test(5)?.frame_buffer_bytes,
             WAL_V8_FRAME_LEN
         );
         assert_eq!(
-            ring.cell(6)?
-                .payload
-                .lock()
+            ring.snapshot_raw_for_test(6)?
                 .assignment
                 .map(|a| a.first_data_offset),
             Some(DATA_START + 2 * FRAME_LEN_U64)
         );
         assert_eq!(
-            ring.cell(6)?.payload.lock().frame_buffer_bytes,
+            ring.snapshot_raw_for_test(6)?.frame_buffer_bytes,
             2 * WAL_V8_FRAME_LEN
         );
         drop(guards);
@@ -16284,7 +16791,7 @@ mod tests {
             ),
         ];
         for (ticket, exp_off, exp_buf) in expected {
-            let p = *ring.cell(ticket)?.payload.lock();
+            let p = ring.snapshot_raw_for_test(ticket)?;
             assert_eq!(
                 p.assignment.map(|a| a.first_data_offset),
                 Some(exp_off),
@@ -16293,6 +16800,313 @@ mod tests {
             assert_eq!(p.frame_buffer_bytes, exp_buf, "ticket {ticket}");
         }
         drop(guards);
+        Ok(())
+    }
+
+    #[test]
+    fn progress_ring_retire_prefix_partial_failure_leaves_all_cells_intact() -> Result<()> {
+        let h = header();
+        let p0 = h.physical_digest()?;
+        let d0 = h.initial_prefix_digest()?;
+        let ring = TicketProgressRing::new(8, h.incarnation, p0, d0)?;
+        let make_assignment = |ticket: u64| WalV8BatchAssignment {
+            segment_ticket: ticket,
+            commit_ts: ticket + 1,
+            recorded_at: RecordedAt {
+                secs: 100,
+                nanos: u32::try_from(ticket).unwrap(),
+            },
+            first_data_offset: DATA_START + ticket * FRAME_LEN_U64,
+            segment_incarnation: h.incarnation,
+            physical_header_digest: p0,
+            initial_prefix_digest: d0,
+        };
+        let make_plan = |ticket: u64| WalV8AdmissionPlan {
+            commit_ts: ticket + 1,
+            recorded_at: RecordedAt {
+                secs: 100,
+                nanos: u32::try_from(ticket).unwrap(),
+            },
+            write_class: WalV8WriteClass::Point,
+            logical_batch_bytes: 64,
+            #[cfg(feature = "bench")]
+            operation_count: 1,
+            fragment_count: 1,
+            frame_buffer_bytes: WAL_V8_FRAME_LEN,
+            holds_preparation_bytes: false,
+        };
+        for ticket in 0..4_u64 {
+            ring.initialize(make_assignment(ticket), &make_plan(ticket), 128)?;
+            let digest = WalV8DigestReady {
+                segment_incarnation: h.incarnation,
+                segment_ticket: ticket,
+                logical_batch_bytes: 64,
+                batch_digest: [u8::try_from(ticket + 1).unwrap(); 32],
+            };
+            assert!(ring.publish_digest(
+                digest,
+                #[cfg(feature = "bench")]
+                true,
+            )?);
+            if ticket != 2 {
+                assert!(ring.mark_frames_ready(
+                    h.incarnation,
+                    ticket,
+                    #[cfg(feature = "bench")]
+                    true,
+                )?);
+            }
+        }
+        let before = (0..4_u64)
+            .map(|t| ring.snapshot(t))
+            .collect::<Result<Vec<_>>>()?;
+        let err = ring
+            .retire_prefix(0, 4)
+            .expect_err("ticket 2 lacks frames_ready");
+        assert!(
+            err.to_string()
+                .contains("v8 progress ring durable prefix contains an incomplete ticket")
+        );
+        for (ticket, prev) in before.into_iter().enumerate() {
+            assert_eq!(ring.snapshot(ticket as u64)?, prev);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn progress_ring_duplicate_and_conflicting_digest_publish_without_mutation() -> Result<()> {
+        let h = header();
+        let p0 = h.physical_digest()?;
+        let d0 = h.initial_prefix_digest()?;
+        let ring = TicketProgressRing::new(4, h.incarnation, p0, d0)?;
+        let assignment = WalV8BatchAssignment {
+            segment_ticket: 0,
+            commit_ts: 1,
+            recorded_at: RecordedAt {
+                secs: 100,
+                nanos: 1,
+            },
+            first_data_offset: DATA_START,
+            segment_incarnation: h.incarnation,
+            physical_header_digest: p0,
+            initial_prefix_digest: d0,
+        };
+        let plan = WalV8AdmissionPlan {
+            commit_ts: 1,
+            recorded_at: RecordedAt {
+                secs: 100,
+                nanos: 1,
+            },
+            write_class: WalV8WriteClass::Point,
+            logical_batch_bytes: 64,
+            #[cfg(feature = "bench")]
+            operation_count: 1,
+            fragment_count: 1,
+            frame_buffer_bytes: WAL_V8_FRAME_LEN,
+            holds_preparation_bytes: false,
+        };
+        ring.initialize(assignment, &plan, 128)?;
+        let digest = WalV8DigestReady {
+            segment_incarnation: h.incarnation,
+            segment_ticket: 0,
+            logical_batch_bytes: 64,
+            batch_digest: [0xAB; 32],
+        };
+        assert!(ring.publish_digest(
+            digest,
+            #[cfg(feature = "bench")]
+            false,
+        )?);
+        let snap1 = ring.snapshot(0)?;
+        assert!(!ring.publish_digest(
+            digest,
+            #[cfg(feature = "bench")]
+            false,
+        )?);
+        assert_eq!(ring.snapshot(0)?, snap1);
+
+        let conflicting = WalV8DigestReady {
+            batch_digest: [0xCD; 32],
+            ..digest
+        };
+        let err = ring
+            .publish_digest(
+                conflicting,
+                #[cfg(feature = "bench")]
+                false,
+            )
+            .expect_err("conflicting digest must fail");
+        assert!(
+            err.to_string()
+                .contains("conflicting v8 progress ring digest")
+        );
+        assert_eq!(ring.snapshot(0)?, snap1);
+
+        assert!(ring.mark_frames_ready(
+            h.incarnation,
+            0,
+            #[cfg(feature = "bench")]
+            false,
+        )?);
+        let snap2 = ring.snapshot(0)?;
+        assert!(!ring.mark_frames_ready(
+            h.incarnation,
+            0,
+            #[cfg(feature = "bench")]
+            false,
+        )?);
+        assert!(!ring.publish_digest_and_frames_ready(
+            digest,
+            #[cfg(feature = "bench")]
+            false,
+        )?);
+        assert_eq!(ring.snapshot(0)?, snap2);
+        Ok(())
+    }
+
+    #[test]
+    fn progress_ring_lockfree_concurrent_admit_place_publish_read_and_retire() -> Result<()> {
+        let capacity = 32_usize;
+        let total_tickets = 512_u64;
+        let h = header();
+        let p0 = h.physical_digest()?;
+        let d0 = h.initial_prefix_digest()?;
+        let ring = Arc::new(TicketProgressRing::new(capacity, h.incarnation, p0, d0)?);
+        let admitted_end = Arc::new(AtomicU64::new(0));
+        let retired_end = Arc::new(AtomicU64::new(0));
+        let published_count = Arc::new(AtomicU64::new(0));
+
+        let ring_admit = Arc::clone(&ring);
+        let admitted_admit = Arc::clone(&admitted_end);
+        let retired_admit = Arc::clone(&retired_end);
+        let admitter = std::thread::spawn(move || -> Result<()> {
+            for ticket in 0..total_tickets {
+                while ticket.saturating_sub(retired_admit.load(Ordering::Acquire))
+                    >= capacity as u64
+                {
+                    std::hint::spin_loop();
+                }
+                ring_admit.ensure_free(ticket)?;
+                let assignment = WalV8BatchAssignment {
+                    segment_ticket: ticket,
+                    commit_ts: ticket + 1,
+                    recorded_at: RecordedAt {
+                        secs: 1_000,
+                        nanos: u32::try_from(ticket).unwrap(),
+                    },
+                    first_data_offset: 0,
+                    segment_incarnation: h.incarnation,
+                    physical_header_digest: p0,
+                    initial_prefix_digest: d0,
+                };
+                let plan = WalV8AdmissionPlan {
+                    commit_ts: ticket + 1,
+                    recorded_at: RecordedAt {
+                        secs: 1_000,
+                        nanos: u32::try_from(ticket).unwrap(),
+                    },
+                    write_class: if ticket.is_multiple_of(5) {
+                        WalV8WriteClass::Batch
+                    } else {
+                        WalV8WriteClass::Point
+                    },
+                    logical_batch_bytes: 64 + usize::try_from(ticket).unwrap(),
+                    #[cfg(feature = "bench")]
+                    operation_count: 1,
+                    fragment_count: 1,
+                    frame_buffer_bytes: WAL_V8_FRAME_LEN,
+                    holds_preparation_bytes: false,
+                };
+                ring_admit.initialize(assignment, &plan, 128 + ticket)?;
+                admitted_admit.store(ticket + 1, Ordering::Release);
+            }
+            Ok(())
+        });
+
+        let ring_pub = Arc::clone(&ring);
+        let admitted_pub = Arc::clone(&admitted_end);
+        let published_pub = Arc::clone(&published_count);
+        let publisher = std::thread::spawn(move || -> Result<()> {
+            for ticket in 0..total_tickets {
+                while admitted_pub.load(Ordering::Acquire) <= ticket {
+                    std::hint::spin_loop();
+                }
+                let mut batch_digest = [0u8; 32];
+                batch_digest[..8].copy_from_slice(&ticket.to_le_bytes());
+                let digest = WalV8DigestReady {
+                    segment_incarnation: h.incarnation,
+                    segment_ticket: ticket,
+                    logical_batch_bytes: 64 + ticket,
+                    batch_digest,
+                };
+                let changed = ring_pub.publish_digest_and_frames_ready(
+                    digest,
+                    #[cfg(feature = "bench")]
+                    true,
+                )?;
+                assert!(changed);
+                published_pub.store(ticket + 1, Ordering::Release);
+            }
+            Ok(())
+        });
+
+        let ring_retire = Arc::clone(&ring);
+        let admitted_retire = Arc::clone(&admitted_end);
+        let published_retire = Arc::clone(&published_count);
+        let retired_retire = Arc::clone(&retired_end);
+        let worker = std::thread::spawn(move || -> Result<()> {
+            let mut next_place = 0_u64;
+            let mut next_retire = 0_u64;
+            let mut offset = DATA_START;
+            while next_retire < total_tickets {
+                let adm = admitted_retire.load(Ordering::Acquire);
+                while next_place < adm {
+                    let count = (adm - next_place).min(3);
+                    let units = [WalV8PlacementUnit {
+                        ticket_start: next_place,
+                        ticket_count: count,
+                        actual_data_bytes: FRAME_LEN_U64,
+                    }];
+                    ring_retire.update_placed_batch(&units, offset)?;
+                    offset += FRAME_LEN_U64;
+                    next_place += count;
+                }
+                let ready_end = published_retire.load(Ordering::Acquire).min(next_place);
+                if ready_end > next_retire {
+                    for ticket in next_retire..ready_end {
+                        assert_eq!(ring_retire.try_read_frames_ready(ticket)?, Some(true));
+                        let Some(Some(digest)) = ring_retire.try_read_digest(ticket)? else {
+                            anyhow::bail!("expected digest for ticket {ticket}");
+                        };
+                        let mut expected_digest = [0u8; 32];
+                        expected_digest[..8].copy_from_slice(&ticket.to_le_bytes());
+                        assert_eq!(digest.batch_digest, expected_digest);
+                        let Some(payload) = ring_retire.try_read_admitted(ticket)? else {
+                            anyhow::bail!("expected payload for ticket {ticket}");
+                        };
+                        assert_eq!(payload.reserved_bytes, 128 + ticket);
+                        assert!(
+                            payload
+                                .assignment
+                                .is_some_and(|a| a.first_data_offset >= DATA_START)
+                        );
+                    }
+                    ring_retire.retire_prefix(next_retire, ready_end)?;
+                    next_retire = ready_end;
+                    retired_retire.store(next_retire, Ordering::Release);
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+            Ok(())
+        });
+
+        admitter.join().expect("admitter panicked")?;
+        publisher.join().expect("publisher panicked")?;
+        worker.join().expect("worker panicked")?;
+        for ticket in 0..(capacity as u64) {
+            ring.ensure_free(ticket)?;
+        }
         Ok(())
     }
 }
