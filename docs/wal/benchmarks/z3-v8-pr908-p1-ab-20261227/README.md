@@ -37,6 +37,29 @@ costs use sampled thread CPU divided by run throughput. At C512 1 KiB,
 device writes averaged 676 → 697 MiB/s and QD 1.20 → 1.21. These are
 whole-run diskstats including setup and drain.
 
+## Peak memory regression
+
+B used more peak RSS in **all nine T12 Release pairs**, including the
+two 256 B rounds where it completed fewer operations. In those rounds, B wrote more bytes in round 2 and fewer in round 3.
+The largest increase was 546.81 MiB (+115.30%). Account for this memory
+cost alongside the throughput and latency gains. Values below are means of
+three process high-water marks (wait4 ru_maxrss), in MiB.
+
+| Release workload | A | B | B − A | Change |
+|---|---:|---:|---:|---:|
+| C512 1 KiB T12 | 726.18 | 1008.94 | +282.75 | +38.94% |
+| C512 256 B T12 | 474.24 | 1021.05 | +546.81 | +115.30% |
+| C1024 1 KiB T12 | 633.59 | 968.79 | +335.21 | +52.91% |
+| C16 1 KiB T8 | 207.89 | 210.57 | +2.68 | +1.29% |
+| PITR C512 1 KiB T8 | 1413.46 | 1504.63 | +91.17 | +6.45% |
+
+Deltas use unrounded means. Separate single-run 1 KiB diagnostics also
+rose at C512 (670.48 → 752.05 MiB) and C1024 (682.73 → 785.47 MiB).
+Peak RSS alone cannot distinguish live objects, allocator retention or a
+leak. The T8 workloads differ in more than thread count. Compare #906,
+#907 and #908 at matched work with allocator statistics before attributing
+the regression to either change.
+
 ## Attribution
 
 One [bench diagnostic](diag_counters.json) per arm and concurrency, 1 KiB T12.
