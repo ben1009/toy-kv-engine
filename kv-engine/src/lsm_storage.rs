@@ -14413,12 +14413,7 @@ impl LsmStorageInner {
     /// recovered as a legacy WAL, and a record claiming a segment for it would
     /// name a file recovery never reads for that memtable.
     pub(crate) fn pitr_segment_of(memtable: &mem_table::MemTable) -> Option<u64> {
-        let name = memtable.wal_path()?.file_name()?.to_str()?;
-
-        name.strip_prefix("pitr-")?
-            .strip_suffix(".wal")?
-            .parse()
-            .ok()
+        memtable.pitr_segment_id()
     }
 
     /// The segment mapping a snapshot has to carry for the memtables it lists.
@@ -22410,86 +22405,102 @@ impl LsmStorageInner {
         &self,
         state: &crate::pitr::manifest::PitrState,
     ) -> bool {
+        self.pitr_obligations_need_work(
+            state.mode,
+            state.obligations.iter().map(|(&id, ob)| (id, ob.state)),
+            |_| false,
+        )
+    }
+
+    fn pitr_obligations_need_work(
+        &self,
+        mode: crate::pitr::manifest::PitrMode,
+        mut obligations: impl Iterator<Item = (u64, crate::pitr::manifest::ObligationState)>,
+        archive_in_progress: impl Fn(u64) -> bool,
+    ) -> bool {
         use crate::pitr::manifest::{ObligationState, PitrMode};
 
-        if state.mode == PitrMode::PublicationUncertain {
+        if mode == PitrMode::PublicationUncertain {
             return true;
         }
+        if obligations.size_hint().1 == Some(0) {
+            return false;
+        }
         let storage_state = self.state.load();
-
-        state.obligations.iter().any(|(&segment_id, obligation)| {
-            if obligation.state != ObligationState::Reclaimable {
-                return true;
-            }
-
-            // A flushed source may still need unlink/directory-sync retry even
-            // when archival is durable and the successor has no writes. Live
-            // memtables retain their sources until the flush path retires them.
-            !std::iter::once(storage_state.memtable.as_ref())
+        obligations.any(|(segment_id, state)| match state {
+            ObligationState::Sealed => !archive_in_progress(segment_id),
+            // Retry source removal after flush even if the successor is empty.
+            ObligationState::Reclaimable => !std::iter::once(storage_state.memtable.as_ref())
                 .chain(storage_state.imm_memtables.iter().map(AsRef::as_ref))
-                .any(|memtable| Self::pitr_segment_of(memtable) == Some(segment_id))
+                .any(|mt| Self::pitr_segment_of(mt) == Some(segment_id)),
+            _ => true,
         })
     }
 
     fn maybe_queue_pitr_maintenance(&self, check_size: bool) -> Result<()> {
-        let state = self.pitr_state.lock().clone();
-        if !matches!(
-            state.mode,
-            crate::pitr::manifest::PitrMode::Enabled
-                | crate::pitr::manifest::PitrMode::PublicationUncertain
-        ) {
-            return Ok(());
-        }
-        let config = state
-            .config
-            .as_ref()
-            .ok_or_else(|| anyhow!("enabled PITR state has no configuration"))?;
+        use crate::pitr::manifest::{ObligationState, PitrMode};
+
+        // Take a coherent snapshot without cloning chain anchors or obligation payloads.
+        // Release the manifest lock before consulting the archive worker and resume state.
+        let (mode, active_segment_id, interval_ms, max_bytes, obligations) = {
+            let state = self.pitr_state.lock();
+            if !matches!(
+                state.mode,
+                PitrMode::Enabled | PitrMode::PublicationUncertain
+            ) {
+                return Ok(());
+            }
+            let config = state
+                .config
+                .as_ref()
+                .ok_or_else(|| anyhow!("enabled PITR state has no configuration"))?;
+            let obligations: smallvec::SmallVec<[(u64, ObligationState); 8]> = state
+                .obligations
+                .iter()
+                .map(|(&id, ob)| (id, ob.state))
+                .collect();
+            (
+                state.mode,
+                state.active_segment_id,
+                config.archive_interval_ms,
+                config.max_segment_bytes,
+                obligations,
+            )
+        };
         let memtable = self.state.load().memtable.clone();
         if !memtable.uses_pitr_batch_wal() {
             return Ok(());
         }
-        let has_pending_obligation =
-            if memtable.uses_v8_wal() && v8_async_archive_enabled_from_env() {
-                let worker = self
-                    .weak_engine
-                    .get()
-                    .and_then(std::sync::Weak::upgrade)
-                    .map(|engine| Arc::clone(&engine.pitr_archive_worker));
-                let storage_state = self.state.load();
-                state.mode == crate::pitr::manifest::PitrMode::PublicationUncertain
-                    || state.obligations.iter().any(|(&seg_id, obligation)| {
-                        if obligation.state == crate::pitr::manifest::ObligationState::Sealed
-                            && worker.as_ref().is_some_and(|w| w.contains_segment(seg_id))
-                        {
-                            false
-                        } else if obligation.state
-                            != crate::pitr::manifest::ObligationState::Reclaimable
-                        {
-                            true
-                        } else {
-                            // Preserve flushed-source cleanup retries even when
-                            // the successor WAL is empty.
-                            !std::iter::once(storage_state.memtable.as_ref())
-                                .chain(storage_state.imm_memtables.iter().map(AsRef::as_ref))
-                                .any(|mt| Self::pitr_segment_of(mt) == Some(seg_id))
-                        }
-                    })
-            } else {
-                self.pitr_maintenance_needs_reconciliation(&state)
-            };
-        let pending_v8_resume = memtable.uses_v8_wal()
-            && self
-                .weak_engine
-                .get()
-                .and_then(std::sync::Weak::upgrade)
-                .is_some_and(|engine| engine.pitr_v8_pending_resume.lock().is_some());
         if memtable.uses_v8_wal()
-            && state.obligations.values().any(|obligation| {
-                obligation.state == crate::pitr::manifest::ObligationState::Sealing
-            })
+            && obligations
+                .iter()
+                .any(|&(_, state)| state == ObligationState::Sealing)
         {
             return Ok(());
         }
+        let (has_pending_obligation, pending_v8_resume) = {
+            let owner = if memtable.uses_v8_wal() {
+                self.weak_engine.get().and_then(std::sync::Weak::upgrade)
+            } else {
+                None
+            };
+            let archive_worker = owner
+                .as_ref()
+                .filter(|_| {
+                    obligations
+                        .iter()
+                        .any(|&(_, state)| state == ObligationState::Sealed)
+                        && v8_async_archive_enabled_from_env()
+                })
+                .map(|engine| &engine.pitr_archive_worker);
+            let pending = self.pitr_obligations_need_work(mode, obligations.into_iter(), |id| {
+                archive_worker.is_some_and(|worker| worker.contains_segment(id))
+            });
+            let resume = owner
+                .as_ref()
+                .is_some_and(|engine| engine.pitr_v8_pending_resume.lock().is_some());
+            (pending, resume)
+        };
         if memtable.is_empty() && !has_pending_obligation && !pending_v8_resume {
             return Ok(());
         }
@@ -22498,11 +22509,10 @@ impl LsmStorageInner {
             .ok_or_else(|| anyhow!("active PITR WAL has no logical length"))?;
         let now = std::time::Instant::now();
         let timer_due = self.pitr_active_started_at.lock().is_some_and(|started| {
-            now.saturating_duration_since(started)
-                >= Duration::from_millis(config.archive_interval_ms)
+            now.saturating_duration_since(started) >= Duration::from_millis(interval_ms)
         });
-        let size_due = check_size
-            && (logical_length >= config.max_segment_bytes || memtable.pitr_rotation_needed());
+        let size_due =
+            check_size && (logical_length >= max_bytes || memtable.pitr_rotation_needed());
         if !has_pending_obligation && !pending_v8_resume && !timer_due && !size_due {
             return Ok(());
         }
@@ -22525,8 +22535,7 @@ impl LsmStorageInner {
                     .ok_or_else(|| anyhow!("background runtime is shutting down"))?
                     .spawn_pitr_maintenance(
                         engine,
-                        state
-                            .active_segment_id
+                        active_segment_id
                             .ok_or_else(|| anyhow!("enabled PITR state has no active segment"))?,
                         timer_due || size_due,
                     )
@@ -29679,6 +29688,27 @@ mod tests {
             },
             segment_id,
         ))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pitr_maintenance_keeps_live_sources_and_retries_missing_ones() -> anyhow::Result<()> {
+        use crate::pitr::manifest::{ObligationState as O, PitrMode as M};
+        let directory = tempdir()?;
+        let (options, id) = active_v8_recovery_test_database(directory.path(), true)?;
+        let engine = KvEngine::open(directory.path().join("db"), options)?;
+        let needs = |mode, state, segment, queued| {
+            engine
+                .inner
+                .pitr_obligations_need_work(mode, std::iter::once((segment, state)), |_| queued)
+        };
+        assert!(!needs(M::Enabled, O::Reclaimable, id, false));
+        assert!(needs(M::Enabled, O::Reclaimable, id + 1, false));
+        assert!(!needs(M::Enabled, O::Sealed, id, true));
+        assert!(needs(M::Enabled, O::Sealed, id, false));
+        assert!(needs(M::PublicationUncertain, O::Sealed, id, true));
+        assert!(needs(M::Enabled, O::Archived, id, true));
+        engine.close()
     }
 
     #[cfg(target_os = "linux")]
