@@ -1,0 +1,10 @@
+{
+  "complete": true,
+  "planned_runs": 36,
+  "completed_runs": 36,
+  "arm_a_sha": "960b2e8eab384755bce1c1694eed6e4e993b8fbd",
+  "arm_b_sha": "c167f6e2cac0ccab7191425b7ff6de96ecb01f6f",
+  "runs_started": 36,
+  "failed": false,
+  "error": null
+}
