@@ -86,9 +86,9 @@ on 1 KiB, `7.26% → 7.30%` on 256 B of total process samples):
 | `push_remote_task` + `transition_to_notified_by_val` | 2.82% → 2.51% | 2.21% → 4.38% |
 
 With `TicketProgressRing` locks eliminated, wakeup overhead
-(`push_remote_task` + `transition_to_notified_by_val` at `4.38%` of user-only
-samples on 256 B; `wakeup` at `5.66%–6.44%` of sampled worker CPU) stands out as
-the next self-contained single-worker target.
+(`push_remote_task` + `transition_to_notified_by_val` at `4.38%` of resolved
+`wal-io-worker` user-only samples on 256 B; `wakeup` at `5.66%–6.44%` of
+sampled worker CPU) stands out as the next self-contained single-worker target.
 
 ## Reproduction, verification, and cleanup
 
