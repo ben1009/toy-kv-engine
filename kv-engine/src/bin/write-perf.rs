@@ -3335,6 +3335,8 @@ struct WalIoDiagnosticsRecord {
     worker_data_writev_coalesce_max_wait_us: u64,
     worker_data_writev_sqe_count: u64,
     worker_data_writev_buffers_coalesced: u64,
+    #[cfg(feature = "bench")]
+    worker_arrival: kv_engine_wrapper::wal::ArrivalDiagnostics,
     worker_writev_len_hist: [u64; 17],
     worker_ready_frames_at_submit_sum: u64,
     worker_ready_frames_at_submit_max: u64,
@@ -3599,6 +3601,7 @@ impl From<WalIoDiagnostics> for WalIoDiagnosticsRecord {
                 .worker_data_writev_coalesce_max_wait_us,
             worker_data_writev_sqe_count: diagnostics.worker_data_writev_sqe_count,
             worker_data_writev_buffers_coalesced: diagnostics.worker_data_writev_buffers_coalesced,
+            worker_arrival: diagnostics.worker_arrival,
             worker_writev_len_hist: diagnostics.worker_writev_len_hist,
             worker_ready_frames_at_submit_sum: diagnostics.worker_ready_frames_at_submit_sum,
             worker_ready_frames_at_submit_max: diagnostics.worker_ready_frames_at_submit_max,
@@ -16188,6 +16191,8 @@ mod tests {
                         worker_data_writev_coalesce_max_wait_us: 0,
                         worker_data_writev_sqe_count: 0,
                         worker_data_writev_buffers_coalesced: 0,
+                        #[cfg(feature = "bench")]
+                        worker_arrival: Default::default(),
                         worker_writev_len_hist: [0; 17],
                         worker_ready_frames_at_submit_sum: 0,
                         worker_ready_frames_at_submit_max: 0,
@@ -16336,6 +16341,8 @@ mod tests {
                         worker_data_writev_coalesce_max_wait_us: 0,
                         worker_data_writev_sqe_count: 3,
                         worker_data_writev_buffers_coalesced: 9,
+                        #[cfg(feature = "bench")]
+                        worker_arrival: Default::default(),
                         worker_writev_len_hist: [0; 17],
                         worker_ready_frames_at_submit_sum: 0,
                         worker_ready_frames_at_submit_max: 0,

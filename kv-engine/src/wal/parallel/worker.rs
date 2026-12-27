@@ -1398,6 +1398,18 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
     }
 
     #[cfg(feature = "bench")]
+    fn on_deferred_enqueue(&mut self, _offset: u64) {}
+
+    #[cfg(feature = "bench")]
+    fn on_arrival_stage(
+        &mut self,
+        _state: crate::wal::v8::arrival::Durability,
+        _end: u64,
+        _diag: DataSqeStageDiagnostics,
+    ) {
+    }
+
+    #[cfg(feature = "bench")]
     fn on_data_sqe_staged(&mut self, diag: DataSqeStageDiagnostics) {
         let _ = diag;
     }
@@ -5233,6 +5245,8 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                     #[cfg(not(feature = "bench"))]
                     let timeline_sample_every = 0;
                     for group in deferred_groups {
+                        #[cfg(feature = "bench")]
+                        let offset = group.allocation_range.start;
                         enqueue_worker_placed_group(
                             group,
                             core,
@@ -5241,6 +5255,7 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                         )?;
                         #[cfg(feature = "bench")]
                         {
+                            handler.on_deferred_enqueue(offset);
                             drained_data_groups += 1;
                         }
                     }
@@ -5280,6 +5295,17 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                     handler.on_data_writev_coalesce_event(event);
                 }
             };
+            #[cfg(feature = "bench")]
+            let state = {
+                use crate::wal::v8::arrival::Durability;
+                if core.has_ready_durability_op() {
+                    Durability::Ready
+                } else if core.has_active_durability_op() {
+                    Durability::Inflight
+                } else {
+                    Durability::Idle
+                }
+            };
             core.stage_sqes_into_with_coalescing(
                 available,
                 &mut staged_sqes,
@@ -5301,6 +5327,11 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                 if let StagedSqe::Data(ref submission) = staged
                     && let Some(handler) = durability_handler.as_deref_mut()
                 {
+                    handler.on_arrival_stage(
+                        state,
+                        submission.file_offset + submission.write_len as u64,
+                        submission.writev_diag,
+                    );
                     handler.on_data_sqe_staged(submission.writev_diag);
                 }
                 #[cfg(test)]

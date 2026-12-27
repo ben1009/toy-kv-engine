@@ -151,6 +151,9 @@ impl WalIoHandleMetadata {
     }
 }
 
+#[cfg(feature = "bench")]
+pub use v8::arrival::{ArrivalDiagnostics, ArrivalRow};
+
 /// V8 WAL handle metadata captured for benchmark diagnostics.
 #[cfg(feature = "bench")]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -215,6 +218,7 @@ pub struct WalIoDiagnostics {
     pub worker_data_writev_coalesce_max_wait_us: u64,
     pub worker_data_writev_sqe_count: u64,
     pub worker_data_writev_buffers_coalesced: u64,
+    pub worker_arrival: ArrivalDiagnostics,
     pub worker_writev_len_hist: [u64; 17],
     pub worker_ready_frames_at_submit_sum: u64,
     pub worker_ready_frames_at_submit_max: u64,
