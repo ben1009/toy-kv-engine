@@ -10,10 +10,12 @@ use std::{
     time::Duration,
 };
 
+mod maintenance;
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, anyhow, ensure};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
+use maintenance::{MaintenanceCache, MaintenanceInput};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -2108,7 +2110,7 @@ pub(crate) struct LsmStorageInner {
     pub(crate) v8_native_batch_sequencer: bool,
     pub(crate) v8_native_batch_sequencer_max: usize,
     pub(crate) compaction_controller: CompactionController,
-    pub(crate) pitr_state: Mutex<crate::pitr::manifest::PitrState>,
+    pub(crate) pitr_state: MaintenanceInput<crate::pitr::manifest::PitrState>,
     pub(crate) pitr_next_segment_id: AtomicU64,
     pub(crate) manifest: Option<Manifest>,
     pub(crate) mvcc: Option<Arc<LsmMvccInner>>,
@@ -2135,7 +2137,7 @@ pub(crate) struct LsmStorageInner {
     flush_wakeup_notify: Arc<tokio::sync::Notify>,
     background_flush_running: AtomicBool,
     last_background_flush_error: Mutex<Option<String>>,
-    pitr_active_started_at: Mutex<Option<std::time::Instant>>,
+    pitr_active_started_at: MaintenanceInput<Option<std::time::Instant>>,
     /// Dynamic background-task submission handle, cleared during shutdown.
     pub(crate) background_tasks: Mutex<Option<BackgroundTaskSubmitter>>,
     /// Cumulative write-path profiling counters (persists across memtable freezes).
@@ -3793,7 +3795,7 @@ pub struct KvEngine {
     pitr_publication_unknown: Arc<AtomicBool>,
     /// Identity of a v8 resume attempt that owns the stopped admission fence
     /// while retrying previously authorized archive obligations.
-    pitr_v8_pending_resume: Mutex<Option<PitrV8PendingResume>>,
+    pitr_v8_pending_resume: MaintenanceInput<Option<PitrV8PendingResume>>,
     /// Persisted PITR state snapshot used by the status projection.
     pitr_manifest_state: Arc<Mutex<crate::pitr::manifest::PitrState>>,
     /// Independent PITR segment lifecycle, reconstructed from persisted state.
@@ -4203,13 +4205,13 @@ impl KvEngine {
         let background_workers = BackgroundWorkers::start(Arc::clone(&inner))?;
 
         let engine = Arc::new(Self {
+            pitr_v8_pending_resume: MaintenanceInput::new(None, &inner.pitr_state.cache),
             inner,
             background_workers,
             async_close: async_close::AsyncClose::default(),
             pitr_runtime: Mutex::new(None),
             pitr_operation_lock: Mutex::new(()),
             pitr_publication_unknown: Arc::new(AtomicBool::new(false)),
-            pitr_v8_pending_resume: Mutex::new(None),
             pitr_manifest_state: Arc::new(Mutex::new(pitr_state)),
             pitr_segments: Mutex::new(None),
             #[cfg(target_os = "linux")]
@@ -12868,13 +12870,13 @@ impl KvEngine {
         let background_workers = BackgroundWorkers::start(Arc::clone(&inner))?;
 
         let engine = Arc::new(Self {
+            pitr_v8_pending_resume: MaintenanceInput::new(None, &inner.pitr_state.cache),
             inner,
             background_workers,
             async_close: async_close::AsyncClose::default(),
             pitr_runtime: Mutex::new(None),
             pitr_operation_lock: Mutex::new(()),
             pitr_publication_unknown: Arc::new(AtomicBool::new(false)),
-            pitr_v8_pending_resume: Mutex::new(None),
             pitr_manifest_state: Arc::new(Mutex::new(pitr_state)),
             pitr_segments: Mutex::new(None),
             #[cfg(target_os = "linux")]
@@ -17660,6 +17662,7 @@ impl LsmStorageInner {
             || plan.state.memtable.uses_v8_wal())
             && !plan.state.memtable.is_empty())
         .then(std::time::Instant::now);
+        let maintenance_cache = Arc::new(MaintenanceCache::default());
         let storage = Self {
             state: ArcSwap::from_pointee(plan.state),
             state_lock: Mutex::new(()),
@@ -17687,7 +17690,7 @@ impl LsmStorageInner {
             block_cache: plan.block_cache,
             next_sst_id: AtomicUsize::new(plan.max_id + 1),
             compaction_controller: plan.compaction_controller,
-            pitr_state: Mutex::new(plan.pitr_state),
+            pitr_state: MaintenanceInput::new(plan.pitr_state, &maintenance_cache),
             pitr_next_segment_id: AtomicU64::new(pitr_next_segment_id),
             repaired_memtable_ids: plan.repaired_memtable_ids,
             manifest: Some(plan.manifest),
@@ -17728,7 +17731,10 @@ impl LsmStorageInner {
             flush_wakeup_notify: Arc::new(tokio::sync::Notify::new()),
             background_flush_running: AtomicBool::new(false),
             last_background_flush_error: Mutex::new(None),
-            pitr_active_started_at: Mutex::new(pitr_active_started_at),
+            pitr_active_started_at: MaintenanceInput::new(
+                pitr_active_started_at,
+                &maintenance_cache,
+            ),
             background_tasks: Mutex::new(None),
             write_profile: Arc::new(crate::mem_table::WriteProfile::default()),
             #[cfg(feature = "bench")]
@@ -21667,10 +21673,8 @@ impl LsmStorageInner {
         // maintenance and capacity retries establish the immutable segment
         // boundary before installing a successor.
         if state.memtable.uses_pitr_batch_wal() {
-            if !state.memtable.is_empty() {
-                self.pitr_active_started_at
-                    .lock()
-                    .get_or_insert_with(std::time::Instant::now);
+            if self.pitr_write_can_skip_maintenance(&state.memtable) {
+                return Ok(());
             }
             drop(state);
             return self.maybe_queue_pitr_maintenance(true);
@@ -21691,13 +21695,27 @@ impl LsmStorageInner {
         Ok(())
     }
 
+    fn pitr_write_can_skip_maintenance(&self, active: &Arc<MemTable>) -> bool {
+        if active.is_empty() {
+            return false;
+        }
+        if self.pitr_state.cache.can_skip(active)
+            && Arc::ptr_eq(active, &self.state.load().memtable)
+        {
+            return true;
+        }
+        let mut started = self.pitr_active_started_at.lock();
+        if started.is_none() {
+            *started = Some(std::time::Instant::now());
+        }
+        false
+    }
+
     pub(super) fn try_queue_pitr_maintenance_after_write(&self) -> Result<()> {
         let state = self.state.load();
         if state.memtable.uses_pitr_batch_wal() {
-            if !state.memtable.is_empty() {
-                self.pitr_active_started_at
-                    .lock()
-                    .get_or_insert_with(std::time::Instant::now);
+            if self.pitr_write_can_skip_maintenance(&state.memtable) {
+                return Ok(());
             }
             drop(state);
 
@@ -22440,6 +22458,7 @@ impl LsmStorageInner {
     fn maybe_queue_pitr_maintenance(&self, check_size: bool) -> Result<()> {
         use crate::pitr::manifest::{ObligationState, PitrMode};
 
+        let revision = self.pitr_state.cache.revision();
         // Take a coherent snapshot without cloning chain anchors or obligation payloads.
         // Release the manifest lock before consulting the archive worker and resume state.
         let (mode, active_segment_id, interval_ms, max_bytes, obligations) = {
@@ -22478,7 +22497,8 @@ impl LsmStorageInner {
         {
             return Ok(());
         }
-        let (has_pending_obligation, pending_v8_resume) = {
+        let clean = obligations.is_empty() && mode == PitrMode::Enabled;
+        let (has_pending_obligation, pending_v8_resume, has_owner) = {
             let owner = if memtable.uses_v8_wal() {
                 self.weak_engine.get().and_then(std::sync::Weak::upgrade)
             } else {
@@ -22499,7 +22519,7 @@ impl LsmStorageInner {
             let resume = owner
                 .as_ref()
                 .is_some_and(|engine| engine.pitr_v8_pending_resume.lock().is_some());
-            (pending, resume)
+            (pending, resume, owner.is_some())
         };
         if memtable.is_empty() && !has_pending_obligation && !pending_v8_resume {
             return Ok(());
@@ -22508,12 +22528,25 @@ impl LsmStorageInner {
             .wal_logical_length()
             .ok_or_else(|| anyhow!("active PITR WAL has no logical length"))?;
         let now = std::time::Instant::now();
-        let timer_due = self.pitr_active_started_at.lock().is_some_and(|started| {
+        let started = *self.pitr_active_started_at.lock();
+        let timer_due = started.is_some_and(|started| {
             now.saturating_duration_since(started) >= Duration::from_millis(interval_ms)
         });
         let size_due =
             check_size && (logical_length >= max_bytes || memtable.pitr_rotation_needed());
         if !has_pending_obligation && !pending_v8_resume && !timer_due && !size_due {
+            if check_size
+                && clean
+                && has_owner
+                && active_segment_id.is_some()
+                && active_segment_id == memtable.pitr_segment_id()
+                && let Some(deadline) =
+                    started.and_then(|t| t.checked_add(Duration::from_millis(interval_ms)))
+            {
+                self.pitr_state
+                    .cache
+                    .remember(revision, &memtable, deadline, max_bytes);
+            }
             return Ok(());
         }
         if self
@@ -29709,6 +29742,94 @@ mod tests {
         assert!(needs(M::PublicationUncertain, O::Sealed, id, true));
         assert!(needs(M::Enabled, O::Archived, id, true));
         engine.close()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pitr_maintenance_warm_writes_bypass_busy_locks() -> anyhow::Result<()> {
+        let directory = tempdir()?;
+        let (options, _) = active_v8_recovery_test_database(directory.path(), true)?;
+        let engine = KvEngine::open(directory.path().join("db"), options)?;
+        let inner = &engine.inner;
+        inner.try_queue_pitr_maintenance_after_write()?;
+        let active = inner.state.load().memtable.clone();
+        assert!(inner.pitr_state.cache.can_skip(&active));
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let timer = inner.pitr_active_started_at.lock();
+            let state = inner.pitr_state.lock();
+            let pending = engine.pitr_v8_pending_resume.lock();
+            for _ in 0..4 {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    inner.try_queue_pitr_maintenance_after_write().unwrap();
+                    inner.try_freeze_memtable().unwrap();
+                    tx.send(()).unwrap();
+                });
+            }
+            for _ in 0..4 {
+                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            }
+            drop((pending, state, timer));
+        });
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pitr_maintenance_invalidates_stale_decisions() -> anyhow::Result<()> {
+        let directory = tempdir()?;
+        let (options, id) = active_v8_recovery_test_database(directory.path(), true)?;
+        let engine = KvEngine::open(directory.path().join("db"), options)?;
+        let inner = &engine.inner;
+        let cache = &inner.pitr_state.cache;
+        let active = inner.state.load().memtable.clone();
+        inner.try_queue_pitr_maintenance_after_write()?;
+        assert!(cache.can_skip(&active));
+        let old = cache.revision();
+        let state = inner.pitr_state.lock().clone();
+        {
+            let mut pending = engine.pitr_v8_pending_resume.lock();
+            *pending = Some((
+                state.timeline_id.unwrap(),
+                state.archive_epoch_id.unwrap(),
+                id,
+                1,
+            ));
+            std::thread::scope(|scope| {
+                scope.spawn(|| assert!(!cache.can_skip(&active)));
+            });
+        }
+        cache.remember(
+            old,
+            &active,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            u64::MAX,
+        );
+        assert!(!cache.can_skip(&active));
+        *engine.pitr_v8_pending_resume.lock() = None;
+        inner.try_queue_pitr_maintenance_after_write()?;
+        assert!(cache.can_skip(&active));
+        *inner.pitr_active_started_at.lock() = None;
+        assert!(!cache.can_skip(&active));
+        inner.try_queue_pitr_maintenance_after_write()?;
+        assert!(cache.can_skip(&active));
+        inner.pitr_state.lock().config = None;
+        assert!(!cache.can_skip(&active));
+        let result = inner.try_queue_pitr_maintenance_after_write();
+        *inner.pitr_state.lock() = state;
+        assert!(result.unwrap_err().to_string().contains("no configuration"));
+        let now = std::time::Instant::now();
+        cache.remember(cache.revision(), &active, now, u64::MAX);
+        assert!(!cache.can_skip(&active));
+        cache.remember(
+            cache.revision(),
+            &active,
+            now + std::time::Duration::from_secs(60),
+            active.wal_logical_length().unwrap(),
+        );
+        assert!(!cache.can_skip(&active));
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
