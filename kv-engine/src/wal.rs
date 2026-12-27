@@ -207,6 +207,7 @@ pub struct WalIoDiagnostics {
     pub worker_durability_state_mode: &'static str,
     pub worker_fsync_mode: &'static str,
     pub worker_fsync_sqe_count: u64,
+    pub worker_linked_fsync_sqe_count: u64,
     pub worker_data_buffers_completed: u64,
     pub worker_data_sqes_submitted: u64,
     pub worker_data_cqes_completed: u64,
@@ -2893,10 +2894,11 @@ impl Wal {
     }
 
     #[cfg(feature = "bench")]
-    pub(crate) fn set_wal_v8_durability_cycle_trace_enabled(&self, enabled: bool) {
+    pub(crate) fn set_wal_v8_durability_cycle_trace_enabled(&self, enabled: bool) -> Result<()> {
         if let Some(writer) = &self.v8_parallel {
-            writer.set_wal_v8_durability_cycle_trace_enabled(enabled);
+            writer.set_wal_v8_durability_cycle_trace_enabled(enabled)?;
         }
+        Ok(())
     }
 
     #[cfg(feature = "bench")]

@@ -373,6 +373,8 @@ pub(crate) struct WalV8ParallelWriter {
     worker_durability_counters: Arc<WorkerDurabilityCounters>,
     point_buffer_preallocation_enabled: bool,
     effective_config: WalV8EffectiveConfig,
+    #[cfg(feature = "bench")]
+    link_frontier_sync: bool,
     #[cfg(test)]
     point_buffer_preallocation_test_override: AtomicBool,
     #[cfg(feature = "bench")]
@@ -14166,6 +14168,7 @@ impl Drop for WorkerCriticalPathCollector {
 #[cfg(feature = "bench")]
 #[derive(Default)]
 struct WorkerDurabilityCounters {
+    linked_fsync_sqe_count: AtomicU64,
     fsync_sqe_count: AtomicU64,
     data_buffers_completed: AtomicU64,
     data_sqes_submitted: AtomicU64,
@@ -14277,6 +14280,7 @@ struct WalV8WorkerDurabilityHandler {
     data_completion_deferred_count: usize,
     #[cfg(test)]
     shadow_local: Option<super::worker_durability::WorkerLocalDurabilityState>,
+    link_frontier_sync: bool,
     dsync_mode: bool,
     data_writev_max_iovecs: usize,
     data_writev_coalesce_policy: crate::wal::parallel_worker::DataWritevCoalescePolicy,
@@ -14377,6 +14381,7 @@ impl WalV8WorkerDurabilityHandler {
             data_completion_deferred_count: 0,
             #[cfg(test)]
             shadow_local,
+            link_frontier_sync: false,
             dsync_mode: false,
             data_writev_max_iovecs: 1,
             data_writev_coalesce_policy:
@@ -16232,6 +16237,17 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         deadline
     }
 
+    #[cfg(feature = "bench")]
+    fn on_linked_fsync_submitted(&mut self) {
+        self.durability_counters
+            .linked_fsync_sqe_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn link_frontier_sync(&self) -> bool {
+        self.link_frontier_sync
+    }
+
     fn max_active_durability_ops(&self) -> usize {
         self.state_machine.ring.window_size
     }
@@ -17543,6 +17559,7 @@ impl WalV8LeaderWriter {
             worker_durability_state_mode: "coordinator",
             worker_fsync_mode: "io_uring",
             worker_fsync_sqe_count: 0,
+            worker_linked_fsync_sqe_count: 0,
             worker_data_buffers_completed: 0,
             worker_data_sqes_submitted: 0,
             worker_data_cqes_completed: 0,
@@ -18159,6 +18176,21 @@ impl WalV8LeaderWriter {
         requested.validate_worker_window(worker_durability_enabled)?;
         let effective_page_packing =
             effective_config.page_packing && self.header.supports_packed_data();
+        const LINK_ENV: &str = "TOYKV_WAL_V8_LINK_FRONTIER_SYNC";
+        let link_frontier_sync =
+            wal_v8_bool_env_from_value(LINK_ENV, std::env::var_os(LINK_ENV).as_deref())?
+                && worker_durability_enabled
+                && effective_config.deferred_placement
+                && effective_config.frontier_mode == WalV8FrontierWriteMode::Direct;
+        #[cfg(feature = "bench")]
+        if link_frontier_sync {
+            ensure!(
+                requested.worker_durability_window == 1
+                    && requested.worker_fsync_mode == WalV8WorkerFsyncMode::IoUring
+                    && !requested.worker_critical_path_enabled,
+                "linked FRONTIER requires window 1, io_uring fsync and no critical path tracing"
+            );
+        }
         let deferred_incoming = effective_config
             .deferred_placement
             .then(|| Arc::new(crossbeam_queue::SegQueue::new()));
@@ -18284,6 +18316,7 @@ impl WalV8LeaderWriter {
                             .with_sync_fdatasync_fail_once(sync_fdatasync_fail_once_for_handler)
                             .with_sync_fdatasync_calls(sync_fdatasync_calls_for_handler);
                         let mut handler = Box::new(handler);
+                        handler.link_frontier_sync = link_frontier_sync;
                         handler.data_buffer_pool = Some(buffer_pool);
                         handler.durable_seal_end = durable_seal_end_for_handler;
                         handler.set_worker_durability_state_mode(worker_durability_state_mode);
@@ -18383,6 +18416,8 @@ impl WalV8LeaderWriter {
             worker_durability_counters,
             point_buffer_preallocation_enabled,
             effective_config,
+            #[cfg(feature = "bench")]
+            link_frontier_sync,
             #[cfg(test)]
             point_buffer_preallocation_test_override: AtomicBool::new(false),
             #[cfg(feature = "bench")]
@@ -19161,6 +19196,10 @@ impl WalV8ParallelWriter {
         diagnostics.worker_durability_state_mode =
             self.effective_config.worker_durability_state_mode.as_str();
         diagnostics.worker_fsync_mode = self.effective_config.worker_fsync_mode.as_str();
+        diagnostics.worker_linked_fsync_sqe_count = self
+            .worker_durability_counters
+            .linked_fsync_sqe_count
+            .load(Ordering::Relaxed);
         diagnostics.worker_fsync_sqe_count = self
             .worker_durability_counters
             .fsync_sqe_count
@@ -19475,6 +19514,7 @@ impl WalV8ParallelWriter {
             profile.validate_v8_progress_ring_compatibility()?;
         }
 
+        self.validate_cycle_trace(profile.wal_v8_durability_cycle_trace_enabled())?;
         self.io.set_profile(Arc::clone(&profile));
         if let Some(preallocator) = self.io.extent_preallocator.as_ref() {
             preallocator.set_extent_pending_profile(Some(Arc::clone(&profile)));
@@ -19496,8 +19536,19 @@ impl WalV8ParallelWriter {
     }
 
     #[cfg(feature = "bench")]
-    pub(crate) fn set_wal_v8_durability_cycle_trace_enabled(&self, enabled: bool) {
+    fn validate_cycle_trace(&self, enabled: bool) -> Result<()> {
+        ensure!(
+            !enabled || !self.link_frontier_sync,
+            "linked FRONTIER is incompatible with WAL V8 durability cycle tracing"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn set_wal_v8_durability_cycle_trace_enabled(&self, enabled: bool) -> Result<()> {
+        self.validate_cycle_trace(enabled)?;
         self.coordinator.set_durability_cycle_trace_enabled(enabled);
+        Ok(())
     }
 
     #[cfg(feature = "bench")]
@@ -28238,6 +28289,38 @@ mod tests {
     }
 
     #[cfg(feature = "bench")]
+    #[cfg(feature = "bench")]
+    #[test]
+    fn linked_frontier_rejects_dynamic_and_inherited_cycle_trace() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("linked-trace.wal");
+        let installed = install_empty(&path, header())?;
+        let mut writer = open_parallel_with_direct_completion(
+            &path,
+            &installed,
+            WalV8ProgressMode::Cursor,
+            None,
+        )?;
+        writer.link_frontier_sync = true;
+        let profile = Arc::new(crate::mem_table::WriteProfile::default());
+        writer.set_write_profile(Arc::clone(&profile))?;
+        writer.set_wal_v8_durability_cycle_trace_enabled(false)?;
+        assert!(
+            writer
+                .set_wal_v8_durability_cycle_trace_enabled(true)
+                .is_err()
+        );
+        assert!(!writer.coordinator.durability_cycle_trace_enabled());
+        let inherited = Arc::new(crate::mem_table::WriteProfile::default());
+        inherited.set_wal_v8_durability_cycle_trace(true, 1);
+        assert!(writer.set_write_profile(inherited).is_err());
+        assert!(Arc::ptr_eq(&profile, &writer.profile.load_full().unwrap()));
+        writer.link_frontier_sync = false;
+        writer.set_wal_v8_durability_cycle_trace_enabled(true)?;
+        assert!(writer.coordinator.durability_cycle_trace_enabled());
+        Ok(())
+    }
+
     #[test]
     fn solo_parallel_writer_enforces_lease_and_rejects_batch_without_poison() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");

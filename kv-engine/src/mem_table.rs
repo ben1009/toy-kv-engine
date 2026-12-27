@@ -8107,10 +8107,10 @@ impl MemTable {
         client_sample_every: u64,
     ) -> Result<()> {
         let profile = self.write_profile.load_full();
-        profile.set_wal_v8_durability_cycle_trace(enabled, client_sample_every);
         if let Some(wal) = &self.wal {
-            wal.set_wal_v8_durability_cycle_trace_enabled(enabled);
+            wal.set_wal_v8_durability_cycle_trace_enabled(enabled)?;
         }
+        profile.set_wal_v8_durability_cycle_trace(enabled, client_sample_every);
         Ok(())
     }
 
