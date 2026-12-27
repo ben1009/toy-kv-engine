@@ -19,6 +19,7 @@ use std::{
 };
 
 use crate::sync_primitives as credit_sync;
+use ahash::AHashMap;
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -393,12 +394,45 @@ impl WalV8WorkerCompletionHandle {
     }
 }
 
+#[derive(Default)]
+struct CreditQueueState {
+    waiters: BTreeMap<u64, ResourceCreditWaiter>,
+    grants: AHashMap<u64, CreditGrant>,
+    next_waiter_id: u64,
+}
+
+struct CreditStateGuard<'a> {
+    #[cfg(all(test, loom))]
+    credit_lock: Option<loom::sync::MutexGuard<'a, ()>>,
+    state: Option<MutexGuard<'a, CreditQueueState>>,
+}
+
+impl<'a> Deref for CreditStateGuard<'a> {
+    type Target = CreditQueueState;
+
+    fn deref(&self) -> &Self::Target {
+        self.state.as_ref().unwrap()
+    }
+}
+
+impl<'a> DerefMut for CreditStateGuard<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.state.as_mut().unwrap()
+    }
+}
+
+impl Drop for CreditStateGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.state.take());
+        #[cfg(all(test, loom))]
+        drop(self.credit_lock.take());
+    }
+}
+
 /// Releases the coordinator mutex before waking futures extracted by durability
 /// publication or poison. Closing admission alone leaves uncovered waiters queued.
 struct DurabilityStateGuard<'a> {
     inner: &'a CoordinatorInner,
-    #[cfg(all(test, loom))]
-    credit_lock: Option<loom::sync::MutexGuard<'a, ()>>,
     state: Option<MutexGuard<'a, CoordinatorState>>,
     post_drop_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     post_drop_frames_ready: Option<Arc<Condvar>>,
@@ -406,28 +440,9 @@ struct DurabilityStateGuard<'a> {
 }
 
 impl<'a> DurabilityStateGuard<'a> {
-    // Mirror the parking_lot critical section so Loom can schedule contenders
-    // without blocking its scheduler inside a native mutex. Only the async
-    // credit paths and terminal transitions participate in these models.
-    #[inline]
-    fn lock_credit(inner: &'a CoordinatorInner) -> Self {
-        #[cfg(all(test, loom))]
-        let lock = inner.credit_lock.lock().unwrap();
-        let guard = Self::new(inner, inner.state.lock());
-        #[cfg(all(test, loom))]
-        let guard = {
-            let mut guard = guard;
-            guard.credit_lock = Some(lock);
-            guard
-        };
-        guard
-    }
-
     fn new(inner: &'a CoordinatorInner, state: MutexGuard<'a, CoordinatorState>) -> Self {
         Self {
             inner,
-            #[cfg(all(test, loom))]
-            credit_lock: None,
             state: Some(state),
             post_drop_wake: None,
             post_drop_frames_ready: None,
@@ -441,8 +456,6 @@ impl<'a> DurabilityStateGuard<'a> {
     ) -> Self {
         Self {
             inner,
-            #[cfg(all(test, loom))]
-            credit_lock: None,
             state: Some(state),
             post_drop_wake: None,
             post_drop_frames_ready: None,
@@ -512,76 +525,8 @@ impl Drop for DurabilityStateGuard<'_> {
                     .store(true, Ordering::Release);
             }
         }
-        let mut granted_blocking = false;
-        let protocol = &mut state.protocol;
-        if protocol.poisoned || protocol.closed {
-            let pending = std::mem::take(&mut protocol.credit_waiters);
-            if !pending.is_empty() {
-                self.inner
-                    .credit_waiters_pending
-                    .fetch_sub(pending.len(), Ordering::SeqCst);
-                waking.extend(pending.into_values().filter_map(|waiter| waiter.waker));
-            }
-            // A grant owns capacity until claimed, cancelled, or revoked here.
-            for grant in std::mem::take(&mut protocol.credit_grants).into_values() {
-                self.inner.release_credit_atomic(1, grant.bytes);
-            }
-        } else if !protocol.credit_waiters.is_empty() {
-            let before = protocol.credit_waiters.len();
-
-            while protocol.credit_grants.len() < MAX_UNCLAIMED_CREDIT_GRANTS
-                && let Some((&id, head)) = protocol.credit_waiters.first_key_value()
-            {
-                if self.inner.try_reserve_credit_atomic(head.bytes).is_err() {
-                    break;
-                }
-                let (_, waiter) = protocol.credit_waiters.pop_first().unwrap();
-                protocol.credit_grants.insert(
-                    id,
-                    CreditGrant {
-                        #[cfg(feature = "bench")]
-                        granted_at: Instant::now(),
-                        bytes: waiter.bytes,
-                    },
-                );
-                if let Some(waker) = waiter.waker {
-                    waking.push(waker);
-                } else {
-                    granted_blocking = true;
-                }
-            }
-            let granted = before - protocol.credit_waiters.len();
-            if granted > 0 {
-                #[cfg(feature = "bench")]
-                if let Some(profile) = self.inner.profile.load().as_ref() {
-                    let unclaimed = protocol.credit_grants.len() as u64;
-                    profile
-                        .wal_v8_credit_grant_batches
-                        .fetch_add(1, Ordering::Relaxed);
-                    profile
-                        .wal_v8_credit_grants
-                        .fetch_add(granted as u64, Ordering::Relaxed);
-                    profile
-                        .wal_v8_credit_grant_batch_max
-                        .fetch_max(granted as u64, Ordering::Relaxed);
-                    profile
-                        .wal_v8_credit_unclaimed_sum
-                        .fetch_add(unclaimed, Ordering::Relaxed);
-                    profile
-                        .wal_v8_credit_unclaimed_max
-                        .fetch_max(unclaimed, Ordering::Relaxed);
-                }
-                self.inner
-                    .credit_waiters_pending
-                    .fetch_sub(granted, Ordering::SeqCst);
-            }
-        }
+        let is_terminal = state.protocol.poisoned || state.protocol.closed;
         drop(state);
-        if granted_blocking {
-            self.inner.changed.notify_all();
-        }
-        #[cfg(all(test, loom))]
-        drop(self.credit_lock.take());
         drop(self.lock_timer.take());
         let wake_len = waking.len();
         if wake_len > 0 {
@@ -589,6 +534,9 @@ impl Drop for DurabilityStateGuard<'_> {
             self.inner
                 .wake_offloader
                 .dispatch_iter(waking, wake_len, force_inline);
+        }
+        if is_terminal || self.inner.credit_waiters_pending.load(Ordering::SeqCst) > 0 {
+            self.inner.refill_or_drain_credit_queue(is_terminal);
         }
         if let Some(wake) = self.post_drop_wake.take() {
             wake();
@@ -758,6 +706,13 @@ type TicketHookForTest = Arc<dyn Fn(u64) + Send + Sync>;
 struct CoordinatorInner {
     #[cfg(all(test, loom))]
     credit_lock: loom::sync::Mutex<()>,
+    /// Dedicated credit FIFO and grant table decoupled from `state` so
+    /// contended `C > W` credit acquisition never blocks admissions or
+    /// durability publication. Never held simultaneously with `state`.
+    credit_state: Mutex<CreditQueueState>,
+    credit_changed: Condvar,
+    #[cfg(test)]
+    ticket_admission_waiters: AtomicUsize,
     state: Mutex<CoordinatorState>,
     /// Minimal allocator and FRONTIER reservation state (RFC 034 U4.2).
     /// Lock order: `frontier` -> `state` -> `allocator` (never reversed).
@@ -2208,9 +2163,6 @@ struct SharedProtocolState {
     follower_waiters: FollowerRegistry,
     async_waiters: BTreeMap<(u64, u64), Waker>,
     next_async_waiter_id: u64,
-    credit_waiters: BTreeMap<u64, ResourceCreditWaiter>,
-    credit_grants: BTreeMap<u64, CreditGrant>,
-    next_credit_waiter_id: u64,
     segment_driver_wakes: Option<Vec<Waker>>,
     closed: bool,
     poisoned: bool,
@@ -2218,8 +2170,6 @@ struct SharedProtocolState {
     durability_notification_generation: u64,
     #[cfg(feature = "bench")]
     durable_publish_sample_timestamps: BTreeMap<u64, Instant>,
-    #[cfg(test)]
-    ticket_admission_waiters: usize,
     #[cfg(test)]
     frontier_coalesce_waiters: usize,
     #[cfg(test)]
@@ -2870,10 +2820,8 @@ impl WalV8ParallelCoordinator {
     #[cfg(test)]
     pub(crate) fn async_credit_waiters_len_for_test(&self) -> usize {
         self.inner
-            .state
-            .lock()
-            .protocol
-            .credit_waiters
+            .lock_credit_state()
+            .waiters
             .values()
             .filter(|w| w.waker.is_some())
             .count()
@@ -3320,6 +3268,10 @@ impl WalV8ParallelCoordinator {
                 }),
                 #[cfg(all(test, loom))]
                 credit_lock: loom::sync::Mutex::new(()),
+                credit_state: Mutex::new(CreditQueueState::default()),
+                credit_changed: Condvar::new(),
+                #[cfg(test)]
+                ticket_admission_waiters: AtomicUsize::new(0),
                 state: Mutex::new(CoordinatorState {
                     protocol: SharedProtocolState {
                         durable_ticket_end: config.next_ticket,
@@ -3335,9 +3287,6 @@ impl WalV8ParallelCoordinator {
                         follower_waiters: SmallVec::new(),
                         async_waiters: BTreeMap::new(),
                         next_async_waiter_id: 0,
-                        credit_waiters: BTreeMap::new(),
-                        credit_grants: BTreeMap::new(),
-                        next_credit_waiter_id: 0,
                         segment_driver_wakes: None,
                         closed: false,
                         poisoned: false,
@@ -3345,8 +3294,6 @@ impl WalV8ParallelCoordinator {
                         durability_notification_generation: 0,
                         #[cfg(feature = "bench")]
                         durable_publish_sample_timestamps: BTreeMap::new(),
-                        #[cfg(test)]
-                        ticket_admission_waiters: 0,
                         #[cfg(test)]
                         frontier_coalesce_waiters: 0,
                         #[cfg(test)]
@@ -5939,7 +5886,7 @@ impl WalV8ParallelCoordinator {
 
     /// Stop new admissions and wake packer/durability waiters.
     pub(crate) fn close(&self) {
-        let mut state = DurabilityStateGuard::lock_credit(&self.inner);
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
 
         if !state.protocol.closed {
             state.protocol.closed = true;
@@ -5961,7 +5908,7 @@ impl WalV8ParallelCoordinator {
 
     /// Poison the admission window after an uncertain write, marker, or sync.
     pub(crate) fn poison(&self) {
-        let mut state = DurabilityStateGuard::lock_credit(&self.inner);
+        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
         poison_locked(&self.inner, &mut state);
     }
 
@@ -6737,7 +6684,7 @@ impl WalV8ParallelCoordinator {
 
     #[cfg(test)]
     fn ticket_admission_waiter_count(&self) -> usize {
-        self.inner.state.lock().protocol.ticket_admission_waiters
+        self.inner.ticket_admission_waiters.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -7019,25 +6966,35 @@ impl WalV8ParallelCoordinator {
         if let Some(credit) = self.inner.try_acquire_credit_uncontended(self, bytes) {
             return Ok(credit);
         }
-        let mut state = DurabilityStateGuard::new(&self.inner, self.inner.state.lock());
+        let mut credit = self.inner.lock_credit_state();
         let mut waiter = None;
         loop {
-            if self
+            match self
                 .inner
-                .try_blocking_credit(&mut state.protocol, bytes, &mut waiter, false)?
+                .try_blocking_credit(&mut credit, bytes, &mut waiter, false)
             {
-                return Ok(WalV8AsyncResourceCredit {
-                    coordinator: self.clone(),
-                    bytes,
-                    consumed: false,
-                });
+                Ok(true) => {
+                    if waiter.is_some() {
+                        self.inner.refill_and_drop_credit_state(credit);
+                    } else {
+                        drop(credit);
+                    }
+                    return Ok(WalV8AsyncResourceCredit {
+                        coordinator: self.clone(),
+                        bytes,
+                        consumed: false,
+                    });
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    self.inner.refill_and_drop_credit_state(credit);
+                    return Err(err);
+                }
             }
             self.inner.notify_worker_retry_if_interested();
-            let condvar_started = state.pause_for_condvar();
-            state.protocol.changed_waiters += 1;
-            self.inner.changed.wait(&mut state);
-            state.protocol.changed_waiters -= 1;
-            state.resume_after_condvar(condvar_started);
+            self.inner
+                .credit_changed
+                .wait(credit.state.as_mut().unwrap());
         }
     }
 
@@ -7108,27 +7065,32 @@ impl WalV8ParallelCoordinator {
             );
         }
 
-        #[cfg(feature = "bench")]
-        let coord_lock_timer = crate::mem_table::AdmissionSubstageTimer::start(
-            crate::mem_table::AdmissionSubstage::CoordinatorEnterAndAllocLock,
-        );
-        let mut state = DurabilityStateGuard::new_with_timer(
-            &self.inner,
-            mutex_diagnostics::lock(
-                &self.inner.state,
-                MutexLockKind::V8CoordinatorStateAdmission,
-            ),
-        );
         let mut uncredited_reservation = if credit.is_none() {
+            let mut credit_state = self.inner.lock_credit_state();
             let mut waiter = None;
             #[cfg(feature = "bench")]
             let mut entered_full_wait = false;
-            while !self.inner.try_blocking_credit(
-                &mut state.protocol,
-                reserved_bytes,
-                &mut waiter,
-                plan.holds_preparation_bytes,
-            )? {
+            loop {
+                match self.inner.try_blocking_credit(
+                    &mut credit_state,
+                    reserved_bytes,
+                    &mut waiter,
+                    plan.holds_preparation_bytes,
+                ) {
+                    Ok(true) => {
+                        if waiter.is_some() {
+                            self.inner.refill_and_drop_credit_state(credit_state);
+                        } else {
+                            drop(credit_state);
+                        }
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.inner.refill_and_drop_credit_state(credit_state);
+                        return Err(err);
+                    }
+                }
                 // Ticket capacity is a backpressure boundary, not a failed write.
                 // The durability worker frees slots and signals this condition
                 // after publishing a successful FRONTIER.
@@ -7147,22 +7109,20 @@ impl WalV8ParallelCoordinator {
                     }
                 }
                 #[cfg(test)]
-                {
-                    state.protocol.ticket_admission_waiters += 1;
-                }
+                self.inner
+                    .ticket_admission_waiters
+                    .fetch_add(1, Ordering::SeqCst);
                 // Best-effort pre-wait wake: `wait()` releases the mutex internally, so a
                 // worker waking immediately may re-contend once; the fallback timer guarantees
                 // progress.
                 self.inner.notify_worker_retry_if_interested();
-                let condvar_started = state.pause_for_condvar();
-                state.protocol.changed_waiters += 1;
-                self.inner.changed.wait(&mut state);
-                state.protocol.changed_waiters -= 1;
-                state.resume_after_condvar(condvar_started);
+                self.inner
+                    .credit_changed
+                    .wait(credit_state.state.as_mut().unwrap());
                 #[cfg(test)]
-                {
-                    state.protocol.ticket_admission_waiters -= 1;
-                }
+                self.inner
+                    .ticket_admission_waiters
+                    .fetch_sub(1, Ordering::SeqCst);
                 #[cfg(feature = "bench")]
                 {
                     self.inner
@@ -7192,6 +7152,17 @@ impl WalV8ParallelCoordinator {
         } else {
             None
         };
+        #[cfg(feature = "bench")]
+        let coord_lock_timer = crate::mem_table::AdmissionSubstageTimer::start(
+            crate::mem_table::AdmissionSubstage::CoordinatorEnterAndAllocLock,
+        );
+        let mut state = DurabilityStateGuard::new_with_timer(
+            &self.inner,
+            mutex_diagnostics::lock(
+                &self.inner.state,
+                MutexLockKind::V8CoordinatorStateAdmission,
+            ),
+        );
         ensure!(
             !state.protocol.poisoned,
             "v8 Parallel coordinator is poisoned"
@@ -7915,8 +7886,7 @@ impl Drop for WalV8AsyncResourceCredit {
             .load(Ordering::SeqCst)
             > 0
         {
-            let mut state = DurabilityStateGuard::lock_credit(&self.coordinator.inner);
-            signal_change(&self.coordinator.inner, &mut state);
+            self.coordinator.inner.refill_or_drain_credit_queue(false);
         }
     }
 }
@@ -7955,12 +7925,19 @@ impl std::future::Future for WalV8AsyncResourceCreditFuture {
             return std::task::Poll::Ready(Ok(credit));
         }
 
-        let mut state = DurabilityStateGuard::lock_credit(&coordinator.inner);
-        if state.protocol.poisoned || state.protocol.closed {
-            // The terminal guard drains pending waiters and revokes unclaimed grants.
+        let mut credit = coordinator.inner.lock_credit_state();
+        let flags = coordinator.inner.lifecycle_flags.load(Ordering::SeqCst);
+        if (flags & (COORDINATOR_FLAG_POISONED | COORDINATOR_FLAG_CLOSED)) != 0 {
+            let (waking, notify_blocking) = coordinator
+                .inner
+                .refill_or_drain_credit_locked(&mut credit, true);
+            drop(credit);
+            coordinator
+                .inner
+                .dispatch_credit_wakeups(waking, notify_blocking);
             this.completed = true;
             this.waiter_id = None;
-            return std::task::Poll::Ready(Err(if state.protocol.poisoned {
+            return std::task::Poll::Ready(Err(if (flags & COORDINATOR_FLAG_POISONED) != 0 {
                 anyhow::anyhow!("v8 Parallel coordinator is poisoned")
             } else {
                 anyhow::Error::new(WalV8CoordinatorClosedError)
@@ -7968,7 +7945,7 @@ impl std::future::Future for WalV8AsyncResourceCreditFuture {
         }
 
         let acquired = if let Some(id) = this.waiter_id {
-            let grant = state.protocol.credit_grants.remove(&id);
+            let grant = credit.grants.remove(&id);
             #[cfg(feature = "bench")]
             if let Some(grant) = &grant
                 && let Some(profile) = coordinator.inner.profile.load().as_ref()
@@ -7983,15 +7960,33 @@ impl std::future::Future for WalV8AsyncResourceCreditFuture {
             }
             grant.is_some()
         } else {
-            state.protocol.credit_waiters.is_empty()
+            credit.waiters.is_empty()
                 && coordinator
                     .inner
                     .try_reserve_credit_atomic(this.bytes)
                     .is_ok()
         };
         if acquired {
+            let claimed_grant = this.waiter_id.is_some();
             this.waiter_id = None;
             this.completed = true;
+            let (waking, notify_blocking) = if claimed_grant
+                && coordinator
+                    .inner
+                    .credit_waiters_pending
+                    .load(Ordering::SeqCst)
+                    > 0
+            {
+                coordinator
+                    .inner
+                    .refill_or_drain_credit_locked(&mut credit, false)
+            } else {
+                (SmallVec::new(), false)
+            };
+            drop(credit);
+            coordinator
+                .inner
+                .dispatch_credit_wakeups(waking, notify_blocking);
             return std::task::Poll::Ready(Ok(WalV8AsyncResourceCredit {
                 coordinator: coordinator.clone(),
                 bytes: this.bytes,
@@ -8004,21 +7999,20 @@ impl std::future::Future for WalV8AsyncResourceCreditFuture {
             waker: Some(cx.waker().clone()),
         };
         if let Some(id) = this.waiter_id {
-            state.protocol.credit_waiters.insert(id, waiter);
+            credit.waiters.insert(id, waiter);
         } else {
-            let id = state.protocol.next_credit_waiter_id;
-            state.protocol.next_credit_waiter_id = id.wrapping_add(1);
+            let id = credit.next_waiter_id;
+            credit.next_waiter_id = id.wrapping_add(1);
             coordinator
                 .inner
                 .credit_waiters_pending
                 .fetch_add(1, Ordering::SeqCst);
             #[cfg(all(test, loom))]
             credit_sync::model_sc_pair();
-            state.protocol.credit_waiters.insert(id, waiter);
+            credit.waiters.insert(id, waiter);
             this.waiter_id = Some(id);
-            let is_now_head = state
-                .protocol
-                .credit_waiters
+            let is_now_head = credit
+                .waiters
                 .first_key_value()
                 .is_some_and(|(first_id, _)| *first_id == id);
             if is_now_head
@@ -8027,7 +8021,7 @@ impl std::future::Future for WalV8AsyncResourceCreditFuture {
                     .try_reserve_credit_atomic(this.bytes)
                     .is_ok()
             {
-                state.protocol.credit_waiters.remove(&id);
+                credit.waiters.remove(&id);
                 coordinator
                     .inner
                     .credit_waiters_pending
@@ -8050,17 +8044,37 @@ impl Drop for WalV8AsyncResourceCreditFuture {
         if !self.completed
             && let Some(id) = self.waiter_id.take()
         {
-            let mut state = DurabilityStateGuard::lock_credit(&self.coordinator.inner);
-            if let Some(grant) = state.protocol.credit_grants.remove(&id) {
+            let mut credit = self.coordinator.inner.lock_credit_state();
+            let need_refill = if let Some(grant) = credit.grants.remove(&id) {
                 self.coordinator.inner.release_credit_atomic(1, grant.bytes);
-                signal_change(&self.coordinator.inner, &mut state);
-            } else if state.protocol.credit_waiters.remove(&id).is_some() {
+                true
+            } else if credit.waiters.remove(&id).is_some() {
                 self.coordinator
                     .inner
                     .credit_waiters_pending
                     .fetch_sub(1, Ordering::SeqCst);
-                signal_change(&self.coordinator.inner, &mut state);
-            }
+                true
+            } else {
+                false
+            };
+            let (waking, notify_blocking) = if need_refill
+                && self
+                    .coordinator
+                    .inner
+                    .credit_waiters_pending
+                    .load(Ordering::SeqCst)
+                    > 0
+            {
+                self.coordinator
+                    .inner
+                    .refill_or_drain_credit_locked(&mut credit, false)
+            } else {
+                (SmallVec::new(), false)
+            };
+            drop(credit);
+            self.coordinator
+                .inner
+                .dispatch_credit_wakeups(waking, notify_blocking);
         }
     }
 }
@@ -8811,9 +8825,7 @@ impl Drop for CreditReservationGuard<'_> {
         if self.armed {
             self.inner.release_credit_atomic(1, self.bytes);
             if self.inner.credit_waiters_pending.load(Ordering::SeqCst) > 0 {
-                // Best-effort wakeup on rollback; callers that already hold `state`
-                // signal directly before returning.
-                self.inner.changed.notify_all();
+                self.inner.refill_or_drain_credit_queue(false);
             }
         }
     }
@@ -8886,32 +8898,165 @@ impl CoordinatorInner {
         }
     }
 
+    // Mirror the parking_lot critical section so Loom can schedule contenders
+    // without blocking its scheduler inside a native mutex. Only the async
+    // credit paths and terminal transitions participate in these models.
+    #[inline]
+    fn lock_credit_state(&self) -> CreditStateGuard<'_> {
+        #[cfg(all(test, loom))]
+        let credit_lock = self.credit_lock.lock().unwrap();
+        let state = self.credit_state.lock();
+        CreditStateGuard {
+            #[cfg(all(test, loom))]
+            credit_lock: Some(credit_lock),
+            state: Some(state),
+        }
+    }
+
+    fn refill_or_drain_credit_locked(
+        &self,
+        credit: &mut CreditQueueState,
+        force_terminal_check: bool,
+    ) -> (SmallVec<[Waker; MAX_UNCLAIMED_CREDIT_GRANTS]>, bool) {
+        let mut waking: SmallVec<[Waker; MAX_UNCLAIMED_CREDIT_GRANTS]> = SmallVec::new();
+        let mut notify_blocking = false;
+        let flags = self.lifecycle_flags.load(Ordering::SeqCst);
+        let is_terminal = (flags & (COORDINATOR_FLAG_POISONED | COORDINATOR_FLAG_CLOSED)) != 0;
+        if is_terminal {
+            let pending = std::mem::take(&mut credit.waiters);
+            if !pending.is_empty() {
+                self.credit_waiters_pending
+                    .fetch_sub(pending.len(), Ordering::SeqCst);
+                for waiter in pending.into_values() {
+                    if let Some(waker) = waiter.waker {
+                        waking.push(waker);
+                    } else {
+                        notify_blocking = true;
+                    }
+                }
+            }
+            // A grant owns capacity until claimed, cancelled, or revoked here.
+            for grant in std::mem::take(&mut credit.grants).into_values() {
+                self.release_credit_atomic(1, grant.bytes);
+            }
+            if force_terminal_check {
+                notify_blocking = true;
+            }
+        } else if !credit.waiters.is_empty() {
+            let before = credit.waiters.len();
+            while credit.grants.len() < MAX_UNCLAIMED_CREDIT_GRANTS
+                && let Some((&id, head)) = credit.waiters.first_key_value()
+            {
+                if self.try_reserve_credit_atomic(head.bytes).is_err() {
+                    break;
+                }
+                let (_, waiter) = credit.waiters.pop_first().unwrap();
+                credit.grants.insert(
+                    id,
+                    CreditGrant {
+                        #[cfg(feature = "bench")]
+                        granted_at: Instant::now(),
+                        bytes: waiter.bytes,
+                    },
+                );
+                if let Some(waker) = waiter.waker {
+                    waking.push(waker);
+                } else {
+                    notify_blocking = true;
+                }
+            }
+            let granted = before - credit.waiters.len();
+            if granted > 0 {
+                #[cfg(feature = "bench")]
+                if let Some(profile) = self.profile.load().as_ref() {
+                    let unclaimed = credit.grants.len() as u64;
+                    profile
+                        .wal_v8_credit_grant_batches
+                        .fetch_add(1, Ordering::Relaxed);
+                    profile
+                        .wal_v8_credit_grants
+                        .fetch_add(granted as u64, Ordering::Relaxed);
+                    profile
+                        .wal_v8_credit_grant_batch_max
+                        .fetch_max(granted as u64, Ordering::Relaxed);
+                    profile
+                        .wal_v8_credit_unclaimed_sum
+                        .fetch_add(unclaimed, Ordering::Relaxed);
+                    profile
+                        .wal_v8_credit_unclaimed_max
+                        .fetch_max(unclaimed, Ordering::Relaxed);
+                }
+                self.credit_waiters_pending
+                    .fetch_sub(granted, Ordering::SeqCst);
+            }
+        }
+        (waking, notify_blocking)
+    }
+
+    fn dispatch_credit_wakeups(
+        &self,
+        waking: SmallVec<[Waker; MAX_UNCLAIMED_CREDIT_GRANTS]>,
+        notify_blocking: bool,
+    ) {
+        if notify_blocking {
+            self.credit_changed.notify_all();
+        }
+        let wake_len = waking.len();
+        if wake_len > 0 {
+            let force_inline = self.should_force_inline_wake();
+            self.wake_offloader
+                .dispatch_iter(waking, wake_len, force_inline);
+        }
+    }
+
+    fn refill_and_drop_credit_state(&self, mut credit: CreditStateGuard<'_>) {
+        let (waking, notify_blocking) = if self.credit_waiters_pending.load(Ordering::SeqCst) > 0 {
+            self.refill_or_drain_credit_locked(&mut credit, false)
+        } else {
+            (SmallVec::new(), false)
+        };
+        drop(credit);
+        self.dispatch_credit_wakeups(waking, notify_blocking);
+    }
+
+    fn refill_or_drain_credit_queue(&self, force_terminal_check: bool) {
+        let mut credit = self.lock_credit_state();
+        let (waking, notify_blocking) =
+            self.refill_or_drain_credit_locked(&mut credit, force_terminal_check);
+        drop(credit);
+        self.dispatch_credit_wakeups(waking, notify_blocking);
+    }
+
     /// Both blocking acquisition paths join the same FIFO as futures. A
     /// notification alone never entitles a caller to skip an older request.
     fn try_blocking_credit(
         &self,
-        protocol: &mut SharedProtocolState,
+        credit: &mut CreditQueueState,
         bytes: u64,
         waiter: &mut Option<u64>,
         holds_preparation_bytes: bool,
     ) -> Result<bool> {
-        ensure!(!protocol.poisoned, "v8 Parallel coordinator is poisoned");
-        if protocol.closed {
+        let flags = self.lifecycle_flags.load(Ordering::SeqCst);
+        ensure!(
+            (flags & COORDINATOR_FLAG_POISONED) == 0,
+            "v8 Parallel coordinator is poisoned"
+        );
+        if (flags & COORDINATOR_FLAG_CLOSED) != 0 {
             return Err(anyhow::Error::new(WalV8CoordinatorClosedError));
         }
         if let Some(id) = *waiter {
-            if protocol.credit_grants.remove(&id).is_some() {
+            if credit.grants.remove(&id).is_some() {
                 return Ok(true);
             }
         } else {
-            if protocol.credit_waiters.is_empty() && self.try_reserve_credit_atomic(bytes).is_ok() {
+            if credit.waiters.is_empty() && self.try_reserve_credit_atomic(bytes).is_ok() {
                 return Ok(true);
             }
-            let id = protocol.next_credit_waiter_id;
-            protocol.next_credit_waiter_id = id.wrapping_add(1);
+            let id = credit.next_waiter_id;
+            credit.next_waiter_id = id.wrapping_add(1);
             self.credit_waiters_pending.fetch_add(1, Ordering::SeqCst);
-            protocol
-                .credit_waiters
+            credit
+                .waiters
                 .insert(id, ResourceCreditWaiter { bytes, waker: None });
             *waiter = Some(id);
         }
@@ -8919,8 +9064,8 @@ impl CoordinatorInner {
         // releases. Preparation alone can fill the byte window indefinitely.
         let id = waiter.unwrap();
         let (tickets, used) = self.credit_in_use();
-        let acquired = protocol
-            .credit_waiters
+        let acquired = credit
+            .waiters
             .first_key_value()
             .is_some_and(|(&head, _)| head == id)
             && self.try_reserve_credit_atomic(bytes).is_ok();
@@ -8932,12 +9077,12 @@ impl CoordinatorInner {
         let stalled = tickets == 0
             && (bytes > free
                 || (holds_preparation_bytes
-                    && protocol
-                        .credit_waiters
+                    && credit
+                        .waiters
                         .first_key_value()
                         .is_some_and(|(_, head)| head.bytes > free)));
         if acquired || stalled {
-            protocol.credit_waiters.remove(&id);
+            credit.waiters.remove(&id);
             self.credit_waiters_pending.fetch_sub(1, Ordering::SeqCst);
             ensure!(acquired, "v8 Parallel buffer reservation is full");
         }
@@ -9004,8 +9149,7 @@ impl CoordinatorInner {
         if self.lifecycle_flags.load(Ordering::SeqCst) != 0 {
             self.release_credit_atomic(1, bytes);
             if self.credit_waiters_pending.load(Ordering::SeqCst) > 0 {
-                let mut state = DurabilityStateGuard::lock_credit(self);
-                signal_change(self, &mut state);
+                self.refill_or_drain_credit_queue(false);
             }
             return None;
         }
@@ -14342,7 +14486,7 @@ mod tests {
             admit(&b5, &coord_bg)?.encode()
         });
         let wait_deadline = Instant::now() + Duration::from_secs(5);
-        while coord.inner.state.lock().protocol.ticket_admission_waiters == 0 {
+        while coord.inner.ticket_admission_waiters.load(Ordering::Acquire) == 0 {
             ensure!(
                 Instant::now() < wait_deadline,
                 "timed out waiting for 5th admission to hit ticket window backpressure"
@@ -14528,7 +14672,7 @@ mod tests {
             admit(&b5, &coord_bg)?.encode()
         });
         let wait_deadline = Instant::now() + Duration::from_secs(5);
-        while coord.inner.state.lock().protocol.ticket_admission_waiters == 0 {
+        while coord.inner.ticket_admission_waiters.load(Ordering::Acquire) == 0 {
             ensure!(
                 Instant::now() < wait_deadline,
                 "timed out waiting for 5th admission in WorkerLocal mode"
@@ -15523,7 +15667,7 @@ mod tests {
         // Releasing all 128 credits grants at most MAX_UNCLAIMED_CREDIT_GRANTS.
         drop(held);
         assert_eq!(
-            coord.inner.state.lock().protocol.credit_grants.len(),
+            coord.inner.credit_state.lock().grants.len(),
             MAX_UNCLAIMED_CREDIT_GRANTS
         );
         assert_eq!(
@@ -15541,7 +15685,7 @@ mod tests {
         // Cancelling 10 granted futures promotes 10 more FIFO waiters.
         drop(futures.drain(..10));
         assert_eq!(
-            coord.inner.state.lock().protocol.credit_grants.len(),
+            coord.inner.credit_state.lock().grants.len(),
             MAX_UNCLAIMED_CREDIT_GRANTS
         );
         assert_eq!(
@@ -15564,7 +15708,7 @@ mod tests {
             };
             claimed.push(credit);
         }
-        assert!(coord.inner.state.lock().protocol.credit_grants.is_empty());
+        assert!(coord.inner.credit_state.lock().grants.is_empty());
         assert_eq!(coord.async_credit_waiters_len_for_test(), 0);
         assert_eq!(coord.inner.credit_in_use(), (90, 90));
         drop(claimed);
@@ -15582,7 +15726,7 @@ mod tests {
         }
         drop(held);
         assert_eq!(
-            coord.inner.state.lock().protocol.credit_grants.len(),
+            coord.inner.credit_state.lock().grants.len(),
             MAX_UNCLAIMED_CREDIT_GRANTS
         );
         assert_eq!(
@@ -15591,7 +15735,7 @@ mod tests {
         );
 
         coord.close();
-        assert!(coord.inner.state.lock().protocol.credit_grants.is_empty());
+        assert!(coord.inner.credit_state.lock().grants.is_empty());
         assert_eq!(coord.async_credit_waiters_len_for_test(), 0);
         assert_eq!(coord.inner.credit_in_use(), (0, 0));
         for mut f in futures {
@@ -15673,17 +15817,17 @@ mod tests {
         let mut cx = task::Context::from_waker(task::Waker::noop());
         assert!(Pin::new(&mut head).poll(&mut cx).is_pending());
         {
-            let mut state = DurabilityStateGuard::lock_credit(&c.inner);
+            let mut credit = c.inner.lock_credit_state();
             let err = c
                 .inner
-                .try_blocking_credit(&mut state.protocol, 2, &mut None, true)
+                .try_blocking_credit(&mut credit, 2, &mut None, true)
                 .unwrap_err();
             assert!(err.to_string().contains("buffer reservation is full"));
         }
         let other = c.clone();
         let writer = std::thread::spawn(move || other.acquire_resource_credit_blocking(2));
         let deadline = Instant::now() + Duration::from_secs(2);
-        while c.inner.state.lock().protocol.credit_waiters.len() != 2 {
+        while c.inner.credit_state.lock().waiters.len() != 2 {
             assert!(
                 !writer.is_finished(),
                 "fitting request failed or bypassed the FIFO"
@@ -16125,7 +16269,7 @@ mod tests {
                 .unwrap()
         });
         let deadline = Instant::now() + Duration::from_secs(2);
-        while c.inner.state.lock().protocol.credit_waiters.len() != 2 {
+        while c.inner.credit_state.lock().waiters.len() != 2 {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
@@ -16422,7 +16566,7 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while coord.inner.state.lock().protocol.credit_waiters.len() < 2 {
+        while coord.inner.credit_state.lock().waiters.len() < 2 {
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for uncredited admission to queue behind head"

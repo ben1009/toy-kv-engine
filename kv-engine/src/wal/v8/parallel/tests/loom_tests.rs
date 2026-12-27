@@ -182,10 +182,15 @@ fn mixed_fifo_grant_races_async_cancellation() {
         // the native condvar sleep, which Loom cannot schedule directly.
         let mut waiter = None;
         let reserve = |waiter: &mut Option<u64>| {
-            let mut state = DurabilityStateGuard::lock_credit(&c.inner);
-            c.inner
-                .try_blocking_credit(&mut state.protocol, 4, waiter, false)
-                .unwrap()
+            let mut credit = c.inner.lock_credit_state();
+            let acquired = c
+                .inner
+                .try_blocking_credit(&mut credit, 4, waiter, false)
+                .unwrap();
+            if acquired && waiter.is_some() {
+                c.inner.refill_and_drop_credit_state(credit);
+            }
+            acquired
         };
         assert!(!reserve(&mut waiter));
         let mut last = c.acquire_async_resource_credit(5);
