@@ -1,0 +1,12 @@
+{
+  "bench": {
+    "sha": "97165d9c052a24ad68c63444ff767f97b8196f5f",
+    "path": "/mnt/test-ssd/work/bins/write-perf-97165d9c-bench",
+    "sha256": "becc88d0ec99d9ae626d736cef695b1a022e877f4b8912b807631c666b2d05ce",
+    "build_secs": 61.61,
+    "feature_args": [
+      "--features",
+      "bench"
+    ]
+  }
+}
