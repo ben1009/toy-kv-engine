@@ -5,9 +5,11 @@ reclaimable source cache),
 [PR #911](https://github.com/ben1009/toy-kv-engine/pull/911) (P2-1
 `InlineOrDetach` eliminating per-op `tokio::spawn`), and
 [PR #912](https://github.com/ben1009/toy-kv-engine/pull/912) (P2-2 zero-copy
-borrowed point put & lazy `NativeAdmission`) delivered strong throughput, CPU,
-latency, and Peak RSS gains across every non-oversubscribed workload on one
-Z3 Local NVMe SSD:
+borrowed point put & lazy `NativeAdmission`) delivered strong throughput and
+process CPU gains across every non-oversubscribed workload on one Z3 Local NVMe
+SSD, while latency and Peak RSS were mixed across workloads (large reductions
+on T12 pure WAL, small Peak RSS increases on C16 and PITR, and slight PITR tail
+upticks):
 
 - **`c512_1k_t12` broke 309k mean / 313.1k peak TPS** (+5.98%, 3/3 wins),
   process CPU/op −9.70% (3/3), Worker ns/op −4.78% (3/3, first time under
@@ -25,9 +27,12 @@ Z3 Local NVMe SSD:
 - **`c1024_w512_1k_t12` (`C > W` oversubscribed)** cut Peak RSS −50.34%
   (3/3, `985.43 → 489.37 MiB`), process CPU/op −5.49% (3/3), P99 −1.68%
   (3/3), and P99.9 −4.57% (3/3), while TPS dipped −2.81% (0/3,
-  `185,641 → 180,416`) as `tokio-rt-worker` `RawMutex::lock_slow` jumped from
-  5.94% to 8.87% raw (+2.93 pp), isolating **P3 (Credit Admission decoupling)**
-  as the next bottleneck for oversubscribed concurrency.
+  `185,641 → 180,416`) as `tokio-rt-worker` `RawMutex::lock_slow` rose from
+  5.94% to 8.87% raw (+2.93 pp). Because `perf_self.json` contains flat
+  self-time rows without caller chains and `diag_counters.json` lacks a
+  dedicated credit-wait counter, this rise is an unverified inference consistent
+  with P3 (Credit Admission decoupling) or another `parking_lot::Mutex` on the
+  hot path; a caller-attributed profile is needed to confirm the lock owner.
 
 These combined comparisons cannot separate the individual contributions of
 #910, #911, and #912. No production defaults changed in this report PR.
@@ -45,7 +50,7 @@ percentiles, not pooled percentiles.
 |---|---:|---:|---|---|---|---:|
 | C512 1 KiB T12 | 292,144 | 309,614 | +5.98% (3/3) | +5.76, +7.49, +4.70 | 38.87 → 35.10 (−9.70%) | 3,127 → 2,978 (−4.78%) |
 | C512 256 B T12 | 303,841 | 313,777 | +3.27% (3/3) | +1.33, +4.42, +4.09 | 35.74 → 32.71 (−8.48%) | 3,020 → 2,932 (−2.93%) |
-| C1024 W512 1 KiB T12 | 185,641 | 180,416 | −2.81% (0/3) | −5.74, −0.30, −2.37 | 51.97 → 49.12 (−5.49%) | 4,679 → 4,723 (+0.95%) |
+| C1024 W512 1 KiB T12 | 185,641 | 180,416 | −2.81% (0/3) | −5.74, −0.30, −2.37 | 51.97 → 49.11 (−5.49%) | 4,679 → 4,723 (+0.95%) |
 | C16 1 KiB T8 | 72,578 | 74,811 | +3.08% (3/3) | +2.09, +3.78, +3.38 | 40.68 → 36.85 (−9.41%) | 7,933 → 7,749 (−2.31%) |
 | PITR C512 1 KiB T8 | 255,071 | 269,682 | +5.73% (3/3) | +5.18, +5.01, +7.01 | 39.30 → 36.74 (−6.53%) | omitted |
 
@@ -55,7 +60,11 @@ Per-round throughput (TPS):
 - `pitr_c512_1k_512m_t8`: A `[256,139.1, 256,063.7, 253,008.7]` vs B `[269,415.4, 268,881.7, 270,747.4]`.
 
 All six PITR worker snapshots were incomplete across segment rotation, so PITR
-worker CPU and warmup-inclusive `bytes/op` are omitted.
+worker CPU and warmup-inclusive `bytes/op` are omitted. For non-PITR workloads,
+`worker_cpu_ns_per_op` divides the runner's `0.25–1.85 s` `Popen`-relative
+thread CPU sample by the run's 2 s measured TPS, so the numerator and
+denominator cover different intervals and are directional rather than strictly
+aligned per-op costs.
 
 ## Latency and peak RSS (`wait4 ru_maxrss`, MiB)
 
@@ -144,7 +153,8 @@ C1024), `push_remote_task` fell `0.19% → 0.07%` (C512) and `0.17% → 0.09%`
 - After verification, Terraform destroyed 5 managed resources and 5/5 `gcloud`
   inventory checks confirmed absence of the VM, boot disk, SSH rule, VPC, and
   subnet.
-- **Next step**: tackle **P3 (Credit Admission decoupling)** to resolve the
-  `C1024/W512` `RawMutex::lock_slow` cliff (8.87% raw / 11.33% normalized
-  within `tokio-rt-worker`), alongside evaluating whether `DeferredBatchPublish`
-  single-entry `Vec` removal is worthwhile.
+- **Next step**: evaluate **P3 (Credit Admission decoupling)** alongside a
+  caller-attributed profile to confirm the owner of the `C1024/W512`
+  `RawMutex::lock_slow` rise (8.87% raw / 11.33% normalized within
+  `tokio-rt-worker`), and check whether `DeferredBatchPublish` single-entry
+  `Vec` removal is worthwhile.
