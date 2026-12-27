@@ -8,7 +8,7 @@ use std::ops::Range;
 use anyhow::{Context, Result, ensure};
 
 use super::digest::{self, WalV8Digest};
-use super::parallel::{TicketCellIdentity, WalV8ParallelCoordinator};
+use super::parallel::WalV8ParallelCoordinator;
 use super::prepare::{WalV8BatchAssignment, WalV8WriteClass};
 
 /// Immutable validated ready-prefix descriptor produced by `IoWorker` for
@@ -276,16 +276,12 @@ impl WorkerLocalDurabilityState {
         let mut all_complete = true;
         let mut any_complete = false;
         for ticket in tickets.clone() {
-            let Some(payload) = coordinator.try_read_progress_ring_admitted(ticket)? else {
+            let Some(frames_ready) = coordinator.try_read_progress_ring_frames_ready(ticket)?
+            else {
                 anyhow::bail!("v8 DATA-completion group names an unknown or uninitialized ticket");
             };
             ensure!(
-                payload.identity
-                    == Some(TicketCellIdentity {
-                        segment_incarnation: self.segment_incarnation,
-                        ticket,
-                    })
-                    && payload.frames_ready,
+                frames_ready,
                 "v8 DATA-completion group does not match ready admitted tickets"
             );
             let complete = self.is_data_complete(ticket);
@@ -367,10 +363,8 @@ impl WorkerLocalDurabilityState {
         // 1. Fold contiguous producer digests in strict ticket order.
         loop {
             let ticket = self.folded_ticket_end;
-            let Some(payload) = coordinator.try_read_progress_ring_admitted(ticket)? else {
-                break;
-            };
-            let Some(digest_ready) = payload.digest_ready else {
+            let Some(Some(digest_ready)) = coordinator.try_read_progress_ring_digest(ticket)?
+            else {
                 break;
             };
             if steps_used >= max_steps {
@@ -378,17 +372,8 @@ impl WorkerLocalDurabilityState {
                 return Ok(outcome);
             }
             ensure!(
-                payload.identity
-                    == Some(TicketCellIdentity {
-                        segment_incarnation: self.segment_incarnation,
-                        ticket,
-                    }),
-                "worker-local digest fold encountered mismatched cell identity"
-            );
-            ensure!(
                 digest_ready.segment_incarnation == self.segment_incarnation
-                    && digest_ready.segment_ticket == ticket
-                    && payload.logical_batch_bytes == Some(digest_ready.logical_batch_bytes),
+                    && digest_ready.segment_ticket == ticket,
                 "worker-local digest fold encountered invalid digest metadata"
             );
             let next_prefix = digest::advance_prefix(
