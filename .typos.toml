@@ -4,6 +4,7 @@
 # Preserve literal Linux thread names and the quoted prefix used by affinity audits.
 extend-ignore-re = [
     '\bwal-v8-completi\b',
+    '\btoy-kv-v8-exten\b',
     '\biou-wrk-(?:[0-9]+|\*)',
     '"iou-wrk-"',
 ]
