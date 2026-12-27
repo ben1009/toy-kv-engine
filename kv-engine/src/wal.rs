@@ -2894,10 +2894,11 @@ impl Wal {
     }
 
     #[cfg(feature = "bench")]
-    pub(crate) fn set_wal_v8_durability_cycle_trace_enabled(&self, enabled: bool) {
+    pub(crate) fn set_wal_v8_durability_cycle_trace_enabled(&self, enabled: bool) -> Result<()> {
         if let Some(writer) = &self.v8_parallel {
-            writer.set_wal_v8_durability_cycle_trace_enabled(enabled);
+            writer.set_wal_v8_durability_cycle_trace_enabled(enabled)?;
         }
+        Ok(())
     }
 
     #[cfg(feature = "bench")]

@@ -373,6 +373,8 @@ pub(crate) struct WalV8ParallelWriter {
     worker_durability_counters: Arc<WorkerDurabilityCounters>,
     point_buffer_preallocation_enabled: bool,
     effective_config: WalV8EffectiveConfig,
+    #[cfg(feature = "bench")]
+    link_frontier_sync: bool,
     #[cfg(test)]
     point_buffer_preallocation_test_override: AtomicBool,
     #[cfg(feature = "bench")]
@@ -18414,6 +18416,8 @@ impl WalV8LeaderWriter {
             worker_durability_counters,
             point_buffer_preallocation_enabled,
             effective_config,
+            #[cfg(feature = "bench")]
+            link_frontier_sync,
             #[cfg(test)]
             point_buffer_preallocation_test_override: AtomicBool::new(false),
             #[cfg(feature = "bench")]
@@ -19510,6 +19514,7 @@ impl WalV8ParallelWriter {
             profile.validate_v8_progress_ring_compatibility()?;
         }
 
+        self.validate_cycle_trace(profile.wal_v8_durability_cycle_trace_enabled())?;
         self.io.set_profile(Arc::clone(&profile));
         if let Some(preallocator) = self.io.extent_preallocator.as_ref() {
             preallocator.set_extent_pending_profile(Some(Arc::clone(&profile)));
@@ -19531,8 +19536,19 @@ impl WalV8ParallelWriter {
     }
 
     #[cfg(feature = "bench")]
-    pub(crate) fn set_wal_v8_durability_cycle_trace_enabled(&self, enabled: bool) {
+    fn validate_cycle_trace(&self, enabled: bool) -> Result<()> {
+        ensure!(
+            !enabled || !self.link_frontier_sync,
+            "linked FRONTIER is incompatible with WAL V8 durability cycle tracing"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn set_wal_v8_durability_cycle_trace_enabled(&self, enabled: bool) -> Result<()> {
+        self.validate_cycle_trace(enabled)?;
         self.coordinator.set_durability_cycle_trace_enabled(enabled);
+        Ok(())
     }
 
     #[cfg(feature = "bench")]
@@ -28273,6 +28289,38 @@ mod tests {
     }
 
     #[cfg(feature = "bench")]
+    #[cfg(feature = "bench")]
+    #[test]
+    fn linked_frontier_rejects_dynamic_and_inherited_cycle_trace() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("linked-trace.wal");
+        let installed = install_empty(&path, header())?;
+        let mut writer = open_parallel_with_direct_completion(
+            &path,
+            &installed,
+            WalV8ProgressMode::Cursor,
+            None,
+        )?;
+        writer.link_frontier_sync = true;
+        let profile = Arc::new(crate::mem_table::WriteProfile::default());
+        writer.set_write_profile(Arc::clone(&profile))?;
+        writer.set_wal_v8_durability_cycle_trace_enabled(false)?;
+        assert!(
+            writer
+                .set_wal_v8_durability_cycle_trace_enabled(true)
+                .is_err()
+        );
+        assert!(!writer.coordinator.durability_cycle_trace_enabled());
+        let inherited = Arc::new(crate::mem_table::WriteProfile::default());
+        inherited.set_wal_v8_durability_cycle_trace(true, 1);
+        assert!(writer.set_write_profile(inherited).is_err());
+        assert!(Arc::ptr_eq(&profile, &writer.profile.load_full().unwrap()));
+        writer.link_frontier_sync = false;
+        writer.set_wal_v8_durability_cycle_trace_enabled(true)?;
+        assert!(writer.coordinator.durability_cycle_trace_enabled());
+        Ok(())
+    }
+
     #[test]
     fn solo_parallel_writer_enforces_lease_and_rejects_batch_without_poison() -> Result<()> {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/wal-v8-tests");
