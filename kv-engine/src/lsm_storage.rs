@@ -35572,6 +35572,7 @@ mod tests {
             },
             WalIoMode::Leader,
         )?;
+        suspend_pitr_maintenance_for_test(&reopened);
         assert!(reopened.inner.state.load().memtable.uses_v8_wal());
         assert_eq!(
             reopened.get(b"v8-key")?,
@@ -35589,6 +35590,10 @@ mod tests {
         let generation = (0..10_000)
             .find(|&generation| !owner.source_spool_generation_changed(generation))
             .expect("source spool generation is bounded in this fixture");
+        reopened
+            .inner
+            .pitr_maintenance_queued
+            .store(false, std::sync::atomic::Ordering::Release);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
