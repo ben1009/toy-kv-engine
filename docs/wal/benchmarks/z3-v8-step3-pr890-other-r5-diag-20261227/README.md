@@ -6,14 +6,14 @@ See [PR #889](../z3-v8-step3-pr888-placement-r4-ab-20261227/README.md) for R4, [
 
 ## Executive Summary
 
-1. **The constant `~5,300 ns/loop` `other` stage is overwhelmingly `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` self-overhead, not a hidden Release bottleneck**:
+1. **Current data strongly supports `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` sampling self-overhead as the primary contributor to the prior `~5,300 ns/loop` `other` stage, though true glue cost is not yet fully separated**:
    - Splitting `other` into boundary `other`, `loop_glue`, and `deferred_poll_glue` reduced boundary `other` to **`950.2–1,019.7 ns/loop` (`2.16%–2.74%`)**, closely matching the 4 boundary clock reads (`Sampler::begin`, `enter(loop_glue)`, `drop(loop_glue)`, `Iteration::drop`).
    - Across all 8 sampled runs, one-time back-to-back calibration measured `clock_read_ns_calibrated = 246–293 ns/read` (`247–256 ns/read` at `1/64`), while `sampler_clock_reads` averaged **`29.76–33.23 reads/loop`** (`7,347–9,735 ns/loop` estimated sampler clock cost) plus **`3.18–6.80`** `auxiliary_clock_reads/loop` (`785–1,888 ns/loop`).
-   - Because back-to-back calibration is an estimate, treat these totals as approximate; `sum3` (`other + loop_glue + deferred_poll_glue` = **`5,664.2–6,045.8 ns/loop`**) is smaller than the estimated sampler clock cost because child stages (`buffer_recycle`, `encode`, `extent`, `durability`, etc.) absorb the remaining sampler clock reads.
+   - Because back-to-back calibration is an estimate and part of the sampler clock cost is absorbed inside child stages (`encode`, `placement`, `completion`, `buffer_recycle`, `extent`, `durability`, etc.), `sum3` (`other + loop_glue + deferred_poll_glue` = **`5,664.2–6,045.8 ns/loop`**) being smaller than the total estimated sampler clock cost does not by itself prove 100% of `other` / `loop_glue` / `deferred_poll_glue` is clock reads; true glue cost remains partially unseparated.
 2. **Almost all of the `~9%–11%` TPS gap vs Release comes from `--features bench`, not from `worker_cpu` sampling**:
    - `c512_1k_t12`: `rel` `272,504.4` → `bench_noprof` `243,223.0` (**`−10.75%`**) → `diag_off` `242,627.7` (`−10.96%`) → `diag_256` `240,446.6` (`−11.76%`) → `diag_64` `244,199.5` (`−10.39%`).
    - `c512_256b_t12`: `rel` `286,809.3` → `bench_noprof` `261,349.2` (**`−8.88%`**) → `diag_off` `258,087.8` (`−10.01%`) → `diag_256` `259,817.8` (`−9.41%`) → `diag_64` `257,117.8` (`−10.35%`).
-   - Across both cells, `diag_off`, `diag_256`, and `diag_64` sit within `±1.2%` of each other, confirming `1/64` loop sampling adds minimal incremental perturbation on top of `--features bench`.
+   - Relative to `diag_off` (`242,627.7` on `1 KiB`, `258,087.8` on `256 B`), both `diag_256` (`−0.90%` / `+0.67%`) and `diag_64` (`+0.65%` / `−0.38%`) sit within **`±1%`** (note: `diag_256` vs `diag_64` differ by `1.56%` on `1 KiB`), confirming `1/64` loop sampling adds minimal incremental perturbation on top of `--features bench`. Performance acceptance must continue using unprofiled Release builds.
 3. **Top remaining Release single-core slices (`diag_64` pooled `r1 + r2`)**:
    - **`io_uring` (`ring_submit + completion + durability`)**: **`26.95%`** on `1 KiB` (`9.84% + 8.64% + 8.47%`) and **`28.49%`** on `256 B` (`10.10% + 8.65% + 9.73%`, `28.48%` from rounded shares).
    - **`placement`**: **`13.66%`** / **`11.99%`**.
@@ -100,7 +100,7 @@ Per-rep TPS values (from `runs.csv`):
 
 ## Next Steps
 
-1. **Close R5**: `other` (`~5,300 ns/loop`) is conclusively explained by `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` sampling self-overhead (`~247–256 ns/read` across `~30–33` reads/loop), with no hidden Release bottleneck.
-2. **R6 — `io_uring` submission & batching efficiency** (`ring_submit + completion + durability` = **`26.95%`** on `1 KiB`, **`28.49%`** on `256 B` unrounded): reduce per-ticket cost while preserving sufficiently large submission batches.
+1. **Close R5**: current data strongly supports `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` sampling self-overhead (`~247–256 ns/read` at `1/64` across `~30–33` reads/loop) as the primary contributor to the prior `~5,300 ns/loop` `other` stage, though true glue cost is not yet fully separated from child-stage clock reads.
+2. **R6 — `io_uring` submission & batching efficiency** (`ring_submit + completion + durability` = **`26.95%`** on `1 KiB`, **`28.49%`** on `256 B` unrounded): analyze actual CPU cost per `io_uring_enter`, SQEs per submit, CQEs per reap, DATA `writev` batching efficiency, and Durability Group batching efficiency, and focus on preventing premature small-batch splits as worker speed improves.
 3. **R7 — `wakeup` & per-ticket lock overhead** (`wakeup` `6.16%` / `5.91%`, plus per-ticket `cell.payload` mutex locking in `TicketProgressRing::update_placed_cell`).
 4. **RFC — single-WAL multi-worker hardware scaling design**: explicitly treat hardware scaling and batching efficiency across workers as core acceptance criteria.
