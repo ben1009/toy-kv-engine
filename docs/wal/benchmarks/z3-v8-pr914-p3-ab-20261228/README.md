@@ -18,7 +18,7 @@ Percentages compare unrounded means. Individual pairs are in round order.
 | 16 | 76,219 | 76,934 | +0.94% | +1.21, +0.56, +1.05 | 0.463 → 0.462 | 0.726 → 0.663 |
 | 512 | 317,308 | 304,367 | −4.08% | +0.43, −5.85, −6.72 | 2.587 → 2.726 | 3.331 → 3.702 |
 | 1024 | 178,530 | 296,705 | +66.19% | +63.49, +65.76, +69.23 | 7.492 → 5.055 | 8.405 → 6.089 |
-| 2048 | 178,439 | 303,233 | +69.94% | +69.65, +70.71, +69.46 | 13.411 → 8.409 | 14.307 → 9.595 |
+| 2048 | 178,439 | 303,233 | +69.94% | +69.65, +70.71, +69.46 | 13.411 → 8.409 | 14.306 → 9.594 |
 | 4096 | 174,151 | 291,682 | +67.49% | +70.04, +57.13, +76.04 | 25.108 → 15.779 | 25.692 → 16.661 |
 
 | Writers | Process µs/op A → B | Worker ns/op A → B | Peak RSS MiB A → B | Device QD A → B |
@@ -46,7 +46,9 @@ dedicated mutex on B. These are call-site populations and may differ in
 frequency. Credit hold fields are unusable because the diagnostic timer
 does not follow the returned guard. Grant latency divides grant-to-poll
 nanoseconds by grant polls. C512 recorded no credit queue acquisitions
-or grants in either diagnostic.
+or grants in either diagnostic. Sequencer hold comes from the
+`seq_hold_us` field of each `direct_tokio` log line in diag_counters.json.
+The mutex sampling histograms are separate.
 
 | Writers | Coordinator wait ns A → B | Credit wait ns A → B | Grant to poll µs A → B | Sequencer hold µs A → B |
 |---:|---|---|---|---|
