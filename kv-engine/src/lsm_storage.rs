@@ -13130,19 +13130,18 @@ impl KvEngine {
                 inner
                     .write_profile
                     .record_batch_build_ns(started.elapsed().as_nanos() as u64);
-                // Dropping the JoinHandle detaches the owned commit. Close drains
-                // its admission guard; runtime cancellation settles its reservation.
+                // Poll inline on the caller's task; dropping before completion
+                // detaches the owned commit onto `runtime`. Close drains its
+                // admission guard; runtime cancellation settles its reservation.
                 // Retain the public owner too: its synchronous Drop must not wait
                 // for a native task on the same executor that still needs polling.
-                return runtime
-                    .spawn(async move {
-                        owner
-                            .inner
-                            .write_entries_native_with_origin(entries, shared, guard, origin)
-                            .await
-                    })
-                    .await
-                    .context("native async commit task failed")?;
+                return crate::future_ext::InlineOrDetach::new(runtime, async move {
+                    owner
+                        .inner
+                        .write_entries_native_with_origin(entries, shared, guard, origin)
+                        .await
+                })
+                .await;
             }
             // Moving out of the original Arc invalidates its weak owner. The
             // blocking path keeps storage and admission alive without making
@@ -13183,15 +13182,13 @@ impl KvEngine {
                             ));
                         }
                     }
-                    return runtime
-                        .spawn(async move {
-                            owner
-                                .inner
-                                .write_ranges_native(ranges, guard, preparation_reservation)
-                                .await
-                        })
-                        .await
-                        .context("native async range commit task failed")?;
+                    return crate::future_ext::InlineOrDetach::new(runtime, async move {
+                        owner
+                            .inner
+                            .write_ranges_native(ranges, guard, preparation_reservation)
+                            .await
+                    })
+                    .await;
                 }
             }
             // A moved engine has no public weak owner to retain. Continue on
@@ -13217,10 +13214,10 @@ impl KvEngine {
                 .map(|(start, end)| (start.as_ref(), end.as_ref()))
                 .collect();
             inner.validate_range_batch_entries(&borrowed)?;
-            return runtime
-                .spawn(async move { owner.inner.write_ranges_native_v8(ranges, guard).await })
-                .await
-                .context("native async V8 range commit task failed")?;
+            return crate::future_ext::InlineOrDetach::new(runtime, async move {
+                owner.inner.write_ranges_native_v8(ranges, guard).await
+            })
+            .await;
         }
         let owned: Vec<WriteBatchRecord<Vec<u8>>> = batch
             .iter()

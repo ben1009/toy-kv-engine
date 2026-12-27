@@ -684,7 +684,9 @@ impl Transaction {
                 let (initial_memtable, initial_credit) =
                     acquire_v8_txn_credit(&owned.inner, reserved_bytes).await?;
                 claim_guard.disarm();
-                return tokio::spawn(async move {
+                return crate::future_ext::InlineOrDetach::new(
+                    tokio::runtime::Handle::current(),
+                    async move {
                     let _engine_owner = engine_owner;
                     let allow_lifecycle_closing = owned.lifecycle_guard.lock().is_some();
                     let mut initial = Some((initial_memtable, initial_credit));
@@ -863,15 +865,15 @@ impl Transaction {
                             }
                         }
                     }
-                })
-                .await
-                .expect("transaction commit coordinator panicked");
+                },
+                )
+                .await;
             }
-            // Preserve the existing pre-dispatch admission point. Once the
-            // coordinator is spawned, it owns the transaction across quota
-            // waits and retries even if the caller drops its JoinHandle.
+            // Preserve the existing pre-dispatch admission point. Poll inline
+            // and detach on caller drop so the coordinator owns the transaction
+            // across quota waits and retries even after caller cancellation.
             let preparation = acquire_native_preparation(Arc::clone(&owned.inner)).await?;
-            tokio::spawn(async move {
+            crate::future_ext::InlineOrDetach::new(tokio::runtime::Handle::current(), async move {
                 let _engine_owner = engine_owner;
                 let mut preparation = preparation;
                 let mut already_claimed = false;
@@ -915,7 +917,6 @@ impl Transaction {
                 }
             })
             .await
-            .expect("transaction commit coordinator panicked")
         }
     }
 
