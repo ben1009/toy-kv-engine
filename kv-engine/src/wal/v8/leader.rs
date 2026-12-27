@@ -14214,6 +14214,9 @@ struct WorkerDurabilityCounters {
     deferred_extent_pending_stalls: AtomicU64,
     deferred_extent_pending_wait_ns: AtomicU64,
     deferred_extent_pending_fast_skips: AtomicU64,
+    deferred_top_up_attempts: AtomicU64,
+    deferred_top_up_placed_frames: AtomicU64,
+    deferred_top_up_placed_tickets: AtomicU64,
     deferred_allocator_busy_retries: AtomicU64,
     cpu_sink: cpu::Sink,
     deferred_placement_cpu_ns: AtomicU64,
@@ -14271,6 +14274,8 @@ struct WalV8WorkerDurabilityHandler {
     before_off_lock_resource_retire_hook: Arc<WalV8DriverTestHook>,
     #[cfg(test)]
     on_data_completion_deferred_hook: Arc<WalV8DriverTestHook>,
+    #[cfg(test)]
+    after_deferred_pass1_hook: Option<Box<dyn FnMut() + Send>>,
     #[cfg(test)]
     test_data_writev_sqe_count: Arc<AtomicU64>,
     #[cfg(test)]
@@ -14372,6 +14377,8 @@ impl WalV8WorkerDurabilityHandler {
             #[cfg(test)]
             on_data_completion_deferred_hook: config.on_data_completion_deferred_hook,
             #[cfg(test)]
+            after_deferred_pass1_hook: None,
+            #[cfg(test)]
             test_data_writev_sqe_count: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             data_completion_deferred_count: 0,
@@ -14435,6 +14442,11 @@ impl WalV8WorkerDurabilityHandler {
     fn with_before_off_lock_resource_retire_hook(mut self, hook: Arc<WalV8DriverTestHook>) -> Self {
         self.before_off_lock_resource_retire_hook = hook;
         self
+    }
+
+    #[cfg(test)]
+    fn set_after_deferred_pass1_hook(&mut self, hook: Box<dyn FnMut() + Send>) {
+        self.after_deferred_pass1_hook = Some(hook);
     }
 
     #[cfg(test)]
@@ -16269,6 +16281,15 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
         max_groups: usize,
         now: Instant,
     ) -> Result<(Vec<WriteGroup<WalV8DataBuffer>>, bool)> {
+        self.poll_deferred_data_groups_with_headroom(max_groups, 0, now)
+    }
+
+    fn poll_deferred_data_groups_with_headroom(
+        &mut self,
+        max_groups: usize,
+        top_up_frame_headroom: usize,
+        now: Instant,
+    ) -> Result<(Vec<WriteGroup<WalV8DataBuffer>>, bool)> {
         if max_groups == 0 || self.is_durability_poisoned() {
             return Ok((
                 Vec::new(),
@@ -16630,6 +16651,284 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 Vec::new(),
                 budget_exhausted && self.pending_extent_tickets.is_empty(),
             ));
+        }
+
+        #[cfg(test)]
+        if let Some(hook) = self.after_deferred_pass1_hook.as_mut() {
+            hook();
+        }
+
+        // Bounded 1-pass pre-stage top-up: when Pass 1 produced DATA frames and
+        // `incoming` already holds newly arrived tickets (measured in R6c-2 at
+        // ~4.20 tickets on 1 KiB and ~2.52 tickets on 256 B), run at most one
+        // additional placement pass that emits only full packed pages. This
+        // avoids adding sleep latency and avoids emitting half-empty 4 KiB
+        // pages on small values (e.g. 256 B).
+        if self.deferred_page_packing
+            && !extent_blocked
+            && self.pending_extent_tickets.is_empty()
+            && !budget_exhausted
+            && ready_tickets.len() < top_up_frame_headroom
+            && ready_tickets.len() < DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET
+            && self
+                .deferred_incoming
+                .as_ref()
+                .is_some_and(|incoming| !incoming.is_empty())
+            && self.deferred_queue.is_some()
+        {
+            #[cfg(feature = "bench")]
+            self.durability_counters
+                .deferred_top_up_attempts
+                .fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "bench")]
+            let mut _cpu_top_up_stage = cpu::enter(|s| &mut s.incoming_reorder);
+            let enqueue_err = {
+                let incoming = self.deferred_incoming.as_ref().expect("checked Some above");
+                let queue = self.deferred_queue.as_mut().expect("checked Some above");
+                let mut err = None;
+                while let Some(ticket) = incoming.pop() {
+                    #[cfg(feature = "bench")]
+                    cpu::count(|w| w.incoming_tickets += 1);
+                    if let Err(error) = queue.enqueue(ticket) {
+                        err = Some(error);
+                        break;
+                    }
+                }
+                err
+            };
+            if let Some(error) = enqueue_err {
+                self.state_machine.coordinator.poison();
+                self.poison_and_wake();
+                return Err(error);
+            }
+            let queue = self.deferred_queue.as_mut().expect("checked Some above");
+            #[cfg(feature = "bench")]
+            _cpu_top_up_stage.transition(|s| &mut s.placement);
+            let top_up_ticket_budget =
+                DEFAULT_WAL_V8_DEFERRED_PLACEMENT_DRAIN_BUDGET - ready_tickets.len();
+            let top_up_unit_budget = top_up_frame_headroom - ready_tickets.len();
+            let preallocator = self
+                .extent_preallocator
+                .as_deref()
+                .filter(|preallocator| preallocator.strategy.is_point_only());
+            let mut newly_placed = std::mem::take(&mut self.newly_placed_scratch);
+            newly_placed.clear();
+            #[cfg(feature = "bench")]
+            let drain_cpu_started = digest::thread_cpu_time_ns();
+            let data_buffer_pool = self.data_buffer_pool.as_deref();
+            let drain_result = queue.drain_contiguous_packed_nonblocking_with_options(
+                &self.state_machine.coordinator,
+                self.physical_header_digest,
+                &self.initial_prefix_digest,
+                top_up_ticket_budget,
+                top_up_unit_budget,
+                true,
+                true,
+                |buf| buf.write_class == WalV8WriteClass::Point,
+                |is_point_lookahead, start, end| {
+                    if let Some(preallocator) = preallocator {
+                        return preallocator.try_register_data_range_with_policy(
+                            start,
+                            end,
+                            is_point_lookahead,
+                        );
+                    }
+                    Ok(true)
+                },
+                |write_class, frame_ready_at| {
+                    let mut buffer =
+                        data_buffer_pool
+                            .and_then(ArrayQueue::pop)
+                            .unwrap_or_else(|| {
+                                let mut buf = DirectBuf::new(WAL_V8_FRAME_LEN);
+                                buf.set_len(WAL_V8_FRAME_LEN);
+                                WalV8DataBuffer(buf)
+                            });
+                    buffer.0.set_len(WAL_V8_FRAME_LEN);
+                    WalV8DeferredDataBuffer {
+                        buffer,
+                        write_class,
+                        frame_ready_at,
+                    }
+                },
+                |item| {
+                    newly_placed.push(item);
+                    Ok(())
+                },
+            );
+            let outcome = match drain_result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    newly_placed.clear();
+                    self.newly_placed_scratch = newly_placed;
+                    self.state_machine.coordinator.poison();
+                    self.poison_and_wake();
+                    return Err(error);
+                }
+            };
+            #[cfg(feature = "bench")]
+            {
+                let total_drain_cpu_ns =
+                    digest::thread_cpu_time_ns().saturating_sub(drain_cpu_started);
+                let placement_cpu_ns = total_drain_cpu_ns.saturating_sub(
+                    outcome
+                        .stamp_cpu_ns
+                        .saturating_add(outcome.packed_encode_cpu_ns),
+                );
+                self.durability_counters
+                    .deferred_placement_cpu_ns
+                    .fetch_add(placement_cpu_ns, Ordering::Relaxed);
+                self.durability_counters
+                    .deferred_stamp_cpu_ns
+                    .fetch_add(outcome.stamp_cpu_ns, Ordering::Relaxed);
+                self.durability_counters
+                    .packed_encode_cpu_ns
+                    .fetch_add(outcome.packed_encode_cpu_ns, Ordering::Relaxed);
+                if outcome.busy {
+                    self.durability_counters
+                        .deferred_allocator_busy_retries
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if (outcome.placed_count > 0 || !outcome.head_missing)
+                    && let Some(since) = self.deferred_hol_blocked_since.take()
+                {
+                    let wall_ns = now
+                        .saturating_duration_since(since)
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64;
+                    self.durability_counters
+                        .deferred_hol_blocked_wall_ns
+                        .fetch_add(wall_ns, Ordering::Relaxed);
+                }
+                if outcome.head_missing {
+                    self.durability_counters
+                        .deferred_hol_blocked_polls
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.deferred_hol_blocked_since.get_or_insert(now);
+                }
+                let mut top_up_frames = 0_u64;
+                let mut top_up_tickets = 0_u64;
+                for item in &newly_placed {
+                    let ticket_count = item.ticket_end.saturating_sub(item.ticket_start);
+                    let frames = (item.frames.buffer.len() / WAL_V8_FRAME_LEN) as u64;
+                    top_up_frames += frames;
+                    top_up_tickets += ticket_count;
+                    cpu::count(|w| {
+                        w.placed_tickets += ticket_count;
+                        w.placed_frames += frames;
+                    });
+                    if ticket_count >= 2 {
+                        self.durability_counters
+                            .packed_data_frames
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.durability_counters
+                            .packed_tickets
+                            .fetch_add(ticket_count, Ordering::Relaxed);
+                    } else {
+                        self.durability_counters
+                            .solo_deferred_data_frames
+                            .fetch_add(frames, Ordering::Relaxed);
+                    }
+                }
+                if top_up_frames > 0 {
+                    self.durability_counters
+                        .deferred_top_up_placed_frames
+                        .fetch_add(top_up_frames, Ordering::Relaxed);
+                    self.durability_counters
+                        .deferred_top_up_placed_tickets
+                        .fetch_add(top_up_tickets, Ordering::Relaxed);
+                }
+            }
+            budget_exhausted = outcome.budget_exhausted;
+            if outcome.tail_hold {
+                let held_ticket = queue.next_place_ticket();
+                let hold_deadline = match self.deferred_tail_hold_deadline {
+                    Some((t, d)) if t == held_ticket => d,
+                    _ => now + Duration::from_micros(DEFAULT_WAL_V8_TAIL_HOLD_US),
+                };
+                self.deferred_tail_hold_deadline = Some((held_ticket, hold_deadline));
+                self.deferred_retry_after = Some(if outcome.busy {
+                    hold_deadline.min(now + self.state_machine.coordinator_retry_budget())
+                } else {
+                    hold_deadline
+                });
+            } else {
+                if !outcome.busy
+                    || self
+                        .deferred_tail_hold_deadline
+                        .is_none_or(|(t, _)| t != queue.next_place_ticket())
+                {
+                    self.deferred_tail_hold_deadline = None;
+                }
+                self.deferred_retry_after = outcome
+                    .busy
+                    .then(|| now + self.state_machine.coordinator_retry_budget());
+            }
+
+            if !newly_placed.is_empty() {
+                #[cfg(feature = "bench")]
+                _cpu_top_up_stage.transition(|s| &mut s.extent);
+                let extent_result = (|| -> Result<()> {
+                    let mut iter = newly_placed.drain(..);
+                    while let Some(item) = iter.next() {
+                        let readiness = match try_check_extent_prepared_and_consume_credit_with(
+                            &self.extent_preallocator,
+                            #[cfg(feature = "bench")]
+                            &self.extent_preparation,
+                            item.first_data_offset,
+                            item.data_end,
+                        ) {
+                            Ok(readiness) => readiness,
+                            Err(error) => {
+                                self.state_machine.coordinator.poison();
+                                self.poison_and_wake();
+                                return Err(error);
+                            }
+                        };
+                        match readiness {
+                            ExtentReadiness::Ready => {
+                                self.deferred_extent_pending_deadline = None;
+                                if let Some(preallocator) = &self.extent_preallocator {
+                                    preallocator.maybe_queue_proactive_lookahead_with_class(
+                                        item.data_end,
+                                        item.frames.write_class,
+                                    );
+                                }
+                                ready_tickets.push(item);
+                            }
+                            ExtentReadiness::BackgroundPending => {
+                                #[cfg(feature = "bench")]
+                                {
+                                    self.durability_counters
+                                        .deferred_extent_pending_stalls
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.deferred_extent_pending_since.get_or_insert(now);
+                                }
+                                self.deferred_retry_after = None;
+                                self.deferred_extent_pending_deadline =
+                                    Some(now + Duration::from_micros(200));
+                                self.pending_extent_tickets.push_back(item);
+                                self.pending_extent_tickets.extend(iter);
+                                break;
+                            }
+                            ExtentReadiness::NeedsPreparation => {
+                                self.state_machine.coordinator.poison();
+                                self.poison_and_wake();
+                                anyhow::bail!(
+                                    "v8 deferred placement requires non-blocking extent preparation"
+                                );
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                newly_placed.clear();
+                self.newly_placed_scratch = newly_placed;
+                extent_result?;
+            } else {
+                newly_placed.clear();
+                self.newly_placed_scratch = newly_placed;
+            }
         }
 
         while let Some(offset) = self.pending_frontier_offsets.pop() {
@@ -17593,6 +17892,9 @@ impl WalV8LeaderWriter {
             worker_deferred_extent_pending_stalls: 0,
             worker_deferred_extent_pending_wait_ns: 0,
             worker_deferred_extent_pending_fast_skips: 0,
+            worker_deferred_top_up_attempts: 0,
+            worker_deferred_top_up_placed_frames: 0,
+            worker_deferred_top_up_placed_tickets: 0,
             worker_deferred_allocator_busy_retries: 0,
             worker_cpu: None,
             worker_deferred_placement_cpu_ns: 0,
@@ -19353,6 +19655,18 @@ impl WalV8ParallelWriter {
         diagnostics.worker_deferred_extent_pending_fast_skips = self
             .worker_durability_counters
             .deferred_extent_pending_fast_skips
+            .load(Ordering::Relaxed);
+        diagnostics.worker_deferred_top_up_attempts = self
+            .worker_durability_counters
+            .deferred_top_up_attempts
+            .load(Ordering::Relaxed);
+        diagnostics.worker_deferred_top_up_placed_frames = self
+            .worker_durability_counters
+            .deferred_top_up_placed_frames
+            .load(Ordering::Relaxed);
+        diagnostics.worker_deferred_top_up_placed_tickets = self
+            .worker_durability_counters
+            .deferred_top_up_placed_tickets
             .load(Ordering::Relaxed);
         diagnostics.worker_deferred_allocator_busy_retries = self
             .worker_durability_counters
@@ -53833,6 +54147,191 @@ mod tests {
         let snap = handler.durability_counters.arrival.snapshot();
         assert_eq!(snap.idle.sqes, 1);
         assert_eq!(snap.idle.frames, 2);
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn r6c3_top_up_merges_full_1k_page_into_same_group_and_skips_partial_256b() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wal_path = dir.path().join("r6c3_top_up.wal");
+        let installed = install_empty(&wal_path, header())?;
+        let max_file_size = 16 * 1024 * 1024;
+        let coordinator = WalV8ParallelCoordinator::new(
+            header(),
+            WalV8ParallelConfig {
+                next_ticket: 0,
+                next_data_offset: installed.image_len,
+                last_commit_ts: 0,
+                last_recorded_at: None,
+                durable_prefix_digest: installed.frontier.prefix_digest,
+                max_inflight_tickets: 32,
+                max_inflight_bytes: 16 * 1024 * 1024,
+                max_file_size,
+                progress_mode: WalV8ProgressMode::Cursor,
+            },
+        )?;
+        coordinator.set_worker_local_execution_mode()?;
+        let counters = Arc::new(WorkerDurabilityCounters::default());
+        let incoming = Arc::new(crossbeam_queue::SegQueue::new());
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: coordinator.clone(),
+            pending_frontier_offsets: Arc::new(crossbeam_queue::SegQueue::new()),
+            frames_ready: Arc::new(Condvar::new()),
+            extent_preallocator: None,
+            extent_preparation: None,
+            progress: Arc::new(crate::wal::parallel_worker::WalSyncProgress::default()),
+            ticket_resources: Arc::new(Mutex::new(BTreeMap::new())),
+            frontier: Arc::new(Mutex::new(WalV8ParallelFrontier {
+                frontier: installed.frontier,
+                offset: installed.frontier_offset,
+                digest: installed.frontier_digest,
+                last_sync_latency: None,
+            })),
+            has_reservation_owner: false,
+            physical_header_digest: installed.header_digest,
+            initial_prefix_digest: coordinator.initial_prefix_digest(),
+            max_file_size,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Dynamic,
+            worker_coordinator_retry_us: 200,
+            worker_critical_path: None,
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        })
+        .with_durability_counters(Arc::clone(&counters));
+        handler.set_worker_durability_state_mode(WalV8WorkerDurabilityStateMode::WorkerLocal);
+        handler.enable_deferred_placement(Arc::clone(&incoming), 0, 32, true);
+
+        let make_ticket = |ticket: u64,
+                           value_len: usize|
+         -> Result<(
+            super::super::placement::DeferredDataTicket<WalV8DeferredDataBuffer>,
+            WalV8ParallelAdmissionGuard,
+        )> {
+            let b = batch(ticket + 10);
+            let p = PreparedWalV8Batch::preflight(&b, LIVE_WAL_V5_LIMITS, |_| Ok(()))?;
+            let (_assign, guard) = coordinator.admit_deferred_with_credit(
+                WalV8AdmissionPlan {
+                    commit_ts: b.commit_ts,
+                    recorded_at: b.recorded_at,
+                    write_class: WalV8WriteClass::Point,
+                    logical_batch_bytes: p.logical_batch_bytes(),
+                    #[cfg(feature = "bench")]
+                    operation_count: 1,
+                    fragment_count: p.fragment_count(),
+                    frame_buffer_bytes: p.frame_buffer_bytes(),
+                    holds_preparation_bytes: false,
+                },
+                None,
+            )?;
+            let entry_bytes = vec![0x5a_u8; value_len];
+            let entry_crc = crc32fast::hash(&entry_bytes);
+            let hdr = super::super::codec::WalV8LogicalBatchHeader {
+                segment_ticket: ticket,
+                commit_ts: ticket + 10,
+                recorded_at_secs: i64::try_from(ticket + 10)?,
+                recorded_at_nanos: 0,
+                entry_count: 1,
+            }
+            .encode_with_data_crc(entry_bytes.len(), entry_crc, LIVE_WAL_V5_LIMITS)?;
+            let mut logical_record = Vec::with_capacity(hdr.len() + entry_bytes.len());
+            logical_record.extend_from_slice(&hdr);
+            logical_record.extend_from_slice(&entry_bytes);
+            Ok((
+                super::super::placement::DeferredDataTicket {
+                    ticket,
+                    payload: super::super::placement::DeferredTicketPayload::CompactPackable {
+                        logical_record,
+                        write_class: WalV8WriteClass::Point,
+                        frame_ready_at: None,
+                    },
+                },
+                guard,
+            ))
+        };
+
+        // 1) 1 KiB Pass 1 has 3 tickets (1 full page); hook injects 3 more 1 KiB tickets. Pass 2
+        //    merges the second full page into the SAME WriteGroup (writes.len() == 2).
+        let mut guards = Vec::new();
+        for t in 0..3_u64 {
+            let (dt, g) = make_ticket(t, 1024)?;
+            guards.push(g);
+            incoming.push(dt);
+        }
+        let mut inject_1k = Vec::new();
+        for t in 3..6_u64 {
+            let (dt, g) = make_ticket(t, 1024)?;
+            guards.push(g);
+            inject_1k.push(dt);
+        }
+        let incoming_for_hook = Arc::clone(&incoming);
+        handler.set_after_deferred_pass1_hook(Box::new(move || {
+            for dt in inject_1k.drain(..) {
+                incoming_for_hook.push(dt);
+            }
+        }));
+        let (groups, has_more) =
+            handler.poll_deferred_data_groups_with_headroom(8, 8, Instant::now())?;
+        assert!(!has_more);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].tickets(), 0..6);
+        assert_eq!(groups[0].writes_len(), 2);
+        assert_eq!(counters.deferred_top_up_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            counters
+                .deferred_top_up_placed_frames
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            counters
+                .deferred_top_up_placed_tickets
+                .load(Ordering::Relaxed),
+            3
+        );
+
+        // 2) 256 B Pass 1 has 3 tickets; hook injects 3 more 256 B tickets (not a full page). Pass
+        //    2 must attempt top-up but place 0 partial pages, leaving them for next poll.
+        for t in 6..9_u64 {
+            let (dt, g) = make_ticket(t, 256)?;
+            guards.push(g);
+            incoming.push(dt);
+        }
+        let mut inject_256 = Vec::new();
+        for t in 9..12_u64 {
+            let (dt, g) = make_ticket(t, 256)?;
+            guards.push(g);
+            inject_256.push(dt);
+        }
+        let incoming_for_hook = Arc::clone(&incoming);
+        handler.set_after_deferred_pass1_hook(Box::new(move || {
+            for dt in inject_256.drain(..) {
+                incoming_for_hook.push(dt);
+            }
+        }));
+        let (groups_256, has_more_256) =
+            handler.poll_deferred_data_groups_with_headroom(8, 8, Instant::now())?;
+        assert!(!has_more_256);
+        assert_eq!(groups_256.len(), 1);
+        assert_eq!(groups_256[0].tickets(), 6..9);
+        assert_eq!(groups_256[0].writes_len(), 1);
+        assert_eq!(counters.deferred_top_up_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            counters
+                .deferred_top_up_placed_frames
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        // Next poll drains the held 256 B tickets cleanly. With headroom == 0, top-up is skipped.
+        handler.set_after_deferred_pass1_hook(Box::new(|| {}));
+        let (groups_next, _) =
+            handler.poll_deferred_data_groups_with_headroom(8, 0, Instant::now())?;
+        assert_eq!(groups_next.len(), 1);
+        assert_eq!(groups_next[0].tickets(), 9..12);
+        assert_eq!(counters.deferred_top_up_attempts.load(Ordering::Relaxed), 2);
+        drop(guards);
         Ok(())
     }
 }

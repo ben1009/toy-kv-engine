@@ -404,6 +404,43 @@ impl<B> WalV8DeferredPlacementQueue<B> {
         A: FnMut(WalV8WriteClass, Option<std::time::Instant>) -> B,
         G: FnMut(PlacedDataTicket<B>) -> Result<()>,
     {
+        self.drain_contiguous_packed_nonblocking_with_options(
+            coordinator,
+            physical_header_digest,
+            initial_prefix_digest,
+            max_tickets,
+            usize::MAX,
+            allow_head_tail_hold,
+            false,
+            is_point_buffer,
+            register,
+            alloc_frame_buf,
+            on_placed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn drain_contiguous_packed_nonblocking_with_options<P, F, A, G>(
+        &mut self,
+        coordinator: &WalV8ParallelCoordinator,
+        physical_header_digest: [u8; 32],
+        initial_prefix_digest: &WalV8Digest,
+        max_tickets: usize,
+        max_units: usize,
+        allow_head_tail_hold: bool,
+        full_packed_pages_only: bool,
+        is_point_buffer: P,
+        register: F,
+        alloc_frame_buf: A,
+        on_placed: G,
+    ) -> Result<DeferredPlacementDrainOutcome>
+    where
+        B: DerefMut<Target = [u8]>,
+        P: Fn(&B) -> bool,
+        F: FnMut(bool, u64, u64) -> Result<bool>,
+        A: FnMut(WalV8WriteClass, Option<std::time::Instant>) -> B,
+        G: FnMut(PlacedDataTicket<B>) -> Result<()>,
+    {
         let mut planned_units = std::mem::take(&mut self.planned_units);
         let mut placement_units = std::mem::take(&mut self.placement_units);
         planned_units.clear();
@@ -413,7 +450,9 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             physical_header_digest,
             initial_prefix_digest,
             max_tickets,
+            max_units,
             allow_head_tail_hold,
+            full_packed_pages_only,
             is_point_buffer,
             register,
             alloc_frame_buf,
@@ -435,7 +474,9 @@ impl<B> WalV8DeferredPlacementQueue<B> {
         physical_header_digest: [u8; 32],
         initial_prefix_digest: &WalV8Digest,
         max_tickets: usize,
+        max_units: usize,
         allow_head_tail_hold: bool,
+        full_packed_pages_only: bool,
         is_point_buffer: P,
         mut register: F,
         mut alloc_frame_buf: A,
@@ -454,6 +495,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
         let capacity = u64::try_from(cap_usize)?;
         let next_slot = |idx: usize| if idx + 1 == cap_usize { 0 } else { idx + 1 };
         let mut placed_count = 0_usize;
+        let mut placed_units = 0_usize;
         #[cfg(feature = "bench")]
         let mut stamp_cpu_ns = 0_u64;
         #[cfg(feature = "bench")]
@@ -481,6 +523,19 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             if head_ticket != self.next_place_ticket {
                 break;
             }
+            if placed_units >= max_units {
+                return Ok(DeferredPlacementDrainOutcome {
+                    placed_count,
+                    busy: false,
+                    budget_exhausted: false,
+                    head_missing: false,
+                    tail_hold: false,
+                    #[cfg(feature = "bench")]
+                    stamp_cpu_ns,
+                    #[cfg(feature = "bench")]
+                    packed_encode_cpu_ns,
+                });
+            }
             if placed_count >= max_tickets {
                 return Ok(DeferredPlacementDrainOutcome {
                     placed_count,
@@ -502,9 +557,12 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             let mut cursor_slot = usize::try_from(cursor % capacity)?;
             let mut planned_tickets = 0_usize;
             let mut batch_policy: Option<bool> = None;
+            let mut stop_after_commit = false;
             let remaining_budget = max_tickets - placed_count;
 
-            while planned_tickets < remaining_budget {
+            while planned_tickets < remaining_budget
+                && placed_units + planned_units.len() < max_units
+            {
                 let Some(head_item) = self.slots[cursor_slot].as_ref() else {
                     break;
                 };
@@ -516,6 +574,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                 let (planned_unit, placement_unit, unit_policy, unit_tickets, next_cursor_slot) =
                     if let Some((len0, is_point0)) = inspect_packable(head_item) {
                         let mut total_payload_bytes = len0;
+                        let mut last_len = len0;
                         let mut pack_count = 1_usize;
                         let mut all_point = is_point0;
                         let max_pack = WAL_V8_PACKED_MAX_RECORDS_PER_FRAME.min(unit_budget);
@@ -543,9 +602,67 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                                 break;
                             }
                             total_payload_bytes = candidate_payload;
+                            last_len = next_len;
                             all_point &= next_is_point;
                             pack_count += 1;
                             scan_slot = next_slot(scan_slot);
+                        }
+                        if full_packed_pages_only {
+                            let next_ticket = cursor + u64::try_from(pack_count)?;
+                            let next_dir_end = WAL_V8_PACKED_HEADER_LEN
+                                + (pack_count + 2) * WAL_V8_PACKED_OFFSET_ENTRY_LEN;
+                            let another_same_size_fits = pack_count
+                                < WAL_V8_PACKED_MAX_RECORDS_PER_FRAME
+                                && next_dir_end
+                                    .saturating_add(total_payload_bytes)
+                                    .saturating_add(last_len)
+                                    <= WAL_V8_FRAME_BODY_CAPACITY;
+                            let stopped_by_non_packable =
+                                self.slots[scan_slot].as_ref().is_some_and(|item| {
+                                    item.ticket == next_ticket && inspect_packable(item).is_none()
+                                });
+                            let page_full = !another_same_size_fits || stopped_by_non_packable;
+                            if !page_full {
+                                if !planned_units.is_empty() {
+                                    stop_after_commit = true;
+                                    break;
+                                }
+                                let tail_hold = if pack_count == 1 {
+                                    const MIN_SECOND_RECORD_BYTES: usize =
+                                        WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1;
+                                    let can_fit_second = WAL_V8_PACKED_HEADER_LEN
+                                        .saturating_add(3 * WAL_V8_PACKED_OFFSET_ENTRY_LEN)
+                                        .saturating_add(len0)
+                                        .saturating_add(MIN_SECOND_RECORD_BYTES)
+                                        <= WAL_V8_FRAME_BODY_CAPACITY;
+                                    let hold_next_ticket = cursor
+                                        .checked_add(1)
+                                        .context("deferred placement tail-hold cursor overflows")?;
+                                    let hold_next_slot = next_slot(cursor_slot);
+                                    let next_missing = !self.slots[hold_next_slot]
+                                        .as_ref()
+                                        .is_some_and(|item| item.ticket == hold_next_ticket);
+                                    can_fit_second
+                                        && next_missing
+                                        && coordinator.admitted_ticket_end() > hold_next_ticket
+                                        && !coordinator.is_closed()
+                                        && !coordinator.is_poisoned()
+                                        && (placed_count > 0 || allow_head_tail_hold)
+                                } else {
+                                    false
+                                };
+                                return Ok(DeferredPlacementDrainOutcome {
+                                    placed_count,
+                                    busy: false,
+                                    budget_exhausted: false,
+                                    head_missing: false,
+                                    tail_hold,
+                                    #[cfg(feature = "bench")]
+                                    stamp_cpu_ns,
+                                    #[cfg(feature = "bench")]
+                                    packed_encode_cpu_ns,
+                                });
+                            }
                         }
                         if pack_count >= 2 {
                             (
@@ -617,6 +734,23 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                             )
                         }
                     } else {
+                        if full_packed_pages_only {
+                            if !planned_units.is_empty() {
+                                stop_after_commit = true;
+                                break;
+                            }
+                            return Ok(DeferredPlacementDrainOutcome {
+                                placed_count,
+                                busy: false,
+                                budget_exhausted: false,
+                                head_missing: false,
+                                tail_hold: false,
+                                #[cfg(feature = "bench")]
+                                stamp_cpu_ns,
+                                #[cfg(feature = "bench")]
+                                packed_encode_cpu_ns,
+                            });
+                        }
                         let (frame_count, is_point) = match &head_item.payload {
                             DeferredTicketPayload::PreencodedFrames {
                                 base_frame_crcs,
@@ -684,6 +818,7 @@ impl<B> WalV8DeferredPlacementQueue<B> {
             // Phase 3: dequeue and encode each committed unit; any error poisons coordinator.
             let mut unit_offset = batch_start;
             let mut batch_placed = 0_usize;
+            let batch_units = planned_units.len();
             let mut unit_slot = usize::try_from(self.next_place_ticket % capacity)?;
             for (planned_unit, placement_unit) in
                 planned_units.drain(..).zip(placement_units.drain(..))
@@ -894,6 +1029,20 @@ impl<B> WalV8DeferredPlacementQueue<B> {
                 }
             }
             placed_count += batch_placed;
+            placed_units += batch_units;
+            if stop_after_commit || placed_units >= max_units {
+                return Ok(DeferredPlacementDrainOutcome {
+                    placed_count,
+                    busy: false,
+                    budget_exhausted: false,
+                    head_missing: false,
+                    tail_hold: false,
+                    #[cfg(feature = "bench")]
+                    stamp_cpu_ns,
+                    #[cfg(feature = "bench")]
+                    packed_encode_cpu_ns,
+                });
+            }
         }
 
         Ok(DeferredPlacementDrainOutcome {
@@ -2211,6 +2360,154 @@ mod tests {
         assert!(queue.placement_units.is_empty());
         assert_eq!(queue.planned_units.capacity(), cap_planned);
         assert_eq!(queue.placement_units.capacity(), cap_placement);
+        drop(guards);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_drain_full_pages_only_emits_full_1k_page_and_holds_partial_256b() -> Result<()> {
+        let capacity = 16;
+        let coord = test_coordinator(32)?;
+        let phys = [0x11_u8; 32];
+        let p0: WalV8Digest = [0x22_u8; 32];
+        let mut queue = WalV8DeferredPlacementQueue::<Vec<u8>>::new(0, capacity);
+        let mut guards = Vec::new();
+        let make_compact =
+            |ticket: u64, payload_len: usize| -> Result<DeferredDataTicket<Vec<u8>>> {
+                let mut logical_record =
+                    vec![(ticket & 0xff) as u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + payload_len];
+                logical_record[0..8].copy_from_slice(&ticket.to_le_bytes());
+                Ok(DeferredDataTicket {
+                    ticket,
+                    payload: DeferredTicketPayload::CompactPackable {
+                        logical_record,
+                        write_class: WalV8WriteClass::Point,
+                        frame_ready_at: None,
+                    },
+                })
+            };
+
+        // 5 x 1 KiB tickets: 3 fill one 4 KiB page, trailing 2 stay buffered.
+        for i in 0..5_u64 {
+            let (_, guard) = coord.admit_deferred_with_credit(deferred_plan(i + 1, 1), None)?;
+            guards.push(guard);
+            queue.enqueue(make_compact(i, 1024)?)?;
+        }
+        let mut placed = Vec::new();
+        let out = queue.drain_contiguous_packed_nonblocking_with_options(
+            &coord,
+            phys,
+            &p0,
+            16,
+            usize::MAX,
+            true,
+            true,
+            |_| true,
+            |_, _, _| Ok(true),
+            |_, _| vec![0_u8; WAL_V8_FRAME_LEN],
+            |item| {
+                placed.push(item);
+                Ok(())
+            },
+        )?;
+        assert_eq!(out.placed_count, 3);
+        assert!(!out.budget_exhausted);
+        assert!(!out.head_missing);
+        assert!(!out.tail_hold);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].ticket_start..placed[0].ticket_end, 0..3);
+        assert_eq!(queue.buffered_len(), 2);
+
+        // Drain remaining 2 x 1 KiB normally, then test 3 x 256 B (partial page -> 0 placed, no
+        // lock).
+        let out_rest = queue.drain_contiguous_packed_nonblocking(
+            &coord,
+            phys,
+            &p0,
+            16,
+            false,
+            |_| true,
+            |_, _, _| Ok(true),
+            |_, _| vec![0_u8; WAL_V8_FRAME_LEN],
+            |_| Ok(()),
+        )?;
+        assert_eq!(out_rest.placed_count, 2);
+        assert!(queue.is_empty());
+
+        for i in 5..8_u64 {
+            let (_, guard) = coord.admit_deferred_with_credit(deferred_plan(i + 1, 1), None)?;
+            guards.push(guard);
+            queue.enqueue(make_compact(i, 256)?)?;
+        }
+        let mut locked = false;
+        let out_256 = queue.drain_contiguous_packed_nonblocking_with_options(
+            &coord,
+            phys,
+            &p0,
+            16,
+            usize::MAX,
+            true,
+            true,
+            |_| true,
+            |_, _, _| {
+                locked = true;
+                Ok(true)
+            },
+            |_, _| vec![0_u8; WAL_V8_FRAME_LEN],
+            |_| Ok(()),
+        )?;
+        assert_eq!(out_256.placed_count, 0);
+        assert!(!out_256.tail_hold);
+        assert!(!locked);
+        assert_eq!(queue.buffered_len(), 3);
+        drop(guards);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_drain_full_pages_only_respects_max_units_cap() -> Result<()> {
+        let capacity = 16;
+        let coord = test_coordinator(32)?;
+        let phys = [0x33_u8; 32];
+        let p0: WalV8Digest = [0x44_u8; 32];
+        let mut queue = WalV8DeferredPlacementQueue::<Vec<u8>>::new(0, capacity);
+        let mut guards = Vec::new();
+        for i in 0..6_u64 {
+            let (_, guard) = coord.admit_deferred_with_credit(deferred_plan(i + 1, 1), None)?;
+            guards.push(guard);
+            let mut logical_record = vec![0x55_u8; WAL_V8_LOGICAL_BATCH_HEADER_LEN + 1024];
+            logical_record[0..8].copy_from_slice(&i.to_le_bytes());
+            queue.enqueue(DeferredDataTicket {
+                ticket: i,
+                payload: DeferredTicketPayload::CompactPackable {
+                    logical_record,
+                    write_class: WalV8WriteClass::Point,
+                    frame_ready_at: None,
+                },
+            })?;
+        }
+        let mut placed = Vec::new();
+        let out = queue.drain_contiguous_packed_nonblocking_with_options(
+            &coord,
+            phys,
+            &p0,
+            16,
+            1,
+            true,
+            true,
+            |_| true,
+            |_, _, _| Ok(true),
+            |_, _| vec![0_u8; WAL_V8_FRAME_LEN],
+            |item| {
+                placed.push(item);
+                Ok(())
+            },
+        )?;
+        assert_eq!(out.placed_count, 3);
+        assert!(!out.budget_exhausted);
+        assert!(!out.head_missing);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(queue.buffered_len(), 3);
         drop(guards);
         Ok(())
     }

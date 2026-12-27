@@ -1053,6 +1053,16 @@ impl<B> WriteGroup<B> {
             .file_offset
     }
 
+    #[cfg(test)]
+    pub(crate) fn tickets(&self) -> Range<u64> {
+        self.tickets.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writes_len(&self) -> usize {
+        self.writes.len()
+    }
+
     /// Build a group whose reserved physical span is tiled by DATA writes and
     /// the listed FRONTIER frames. The offsets must be the complete reserved
     /// marker list for this span. Marker writes are completed separately by the
@@ -1317,6 +1327,15 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
     ) -> Result<(Vec<WriteGroup<B>>, bool)> {
         let _ = (max_groups, now);
         Ok((Vec::new(), false))
+    }
+
+    fn poll_deferred_data_groups_with_headroom(
+        &mut self,
+        max_groups: usize,
+        _top_up_frame_headroom: usize,
+        now: Instant,
+    ) -> Result<(Vec<WriteGroup<B>>, bool)> {
+        self.poll_deferred_data_groups(max_groups, now)
     }
 
     fn has_pending_deferred_data(&self) -> bool {
@@ -3680,6 +3699,14 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         Ok(events)
     }
 
+    pub(crate) fn ready_write_count(&self) -> usize {
+        self.ready_write_count
+    }
+
+    pub(crate) fn data_writev_max_iovecs(&self) -> usize {
+        self.data_writev_max_iovecs
+    }
+
     fn has_ready_writes(&self) -> bool {
         self.writes
             .values()
@@ -5247,8 +5274,18 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                     .map_or(usize::MAX, |cap| cap.saturating_sub(drained_data_groups))
                     .min(core.available_group_slots());
                 if remaining_cap > 0 {
-                    let (deferred_groups, has_more) =
-                        handler.poll_deferred_data_groups(remaining_cap, Instant::now())?;
+                    let top_up_frame_headroom = if !core.has_ready_durability_op() {
+                        core.data_writev_max_iovecs()
+                            .saturating_sub(core.ready_write_count())
+                    } else {
+                        0
+                    };
+                    let (deferred_groups, has_more) = handler
+                        .poll_deferred_data_groups_with_headroom(
+                            remaining_cap,
+                            top_up_frame_headroom,
+                            Instant::now(),
+                        )?;
                     deferred_has_more_work = has_more;
                     #[cfg(feature = "bench")]
                     let timeline_sample_every = sync_progress.completion_timeline_sample_every();
