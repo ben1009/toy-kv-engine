@@ -1206,6 +1206,45 @@ struct OwnedWrite<B> {
     ticket_timeline: Option<WalWorkerTicketTimelineSeed>,
 }
 
+// The transport uses the FRONTIER token for both physical tags (distinct kinds).
+// Only the coordinator may allocate a logical Fsync token, after a full FRONTIER CQE.
+struct LinkedPair<B> {
+    token: u64,
+    first: Option<CompletedDurabilityOp<B>>,
+}
+
+impl<B> LinkedPair<B> {
+    fn collect(
+        &mut self,
+        op: CompletedDurabilityOp<B>,
+    ) -> Result<Option<(CompletedDurabilityOp<B>, CompletedDurabilityOp<B>)>> {
+        ensure!(op.token == self.token, "stale linked durability CQE");
+        let Some(first) = self.first.take() else {
+            self.first = Some(op);
+            return Ok(None);
+        };
+        ensure!(first.kind != op.kind, "duplicate linked durability CQE");
+        Ok(Some(if first.kind == DurabilitySqeKind::FrontierWrite {
+            (first, op)
+        } else {
+            (op, first)
+        }))
+    }
+}
+
+fn finish_linked_sync<B: WorkerBuffer>(
+    handler: &mut dyn DurabilityCqeHandler<B>,
+    next: DurabilityNextOp<B>,
+    mut sync: CompletedDurabilityOp<B>,
+) -> Result<DurabilityNextOp<B>> {
+    // EINTR on FRONTIER retries the head with a fresh token. Its cancelled tail cannot publish.
+    let DurabilityNextOp::EnqueueFsync { token } = next else {
+        return Ok(next);
+    };
+    sync.token = token;
+    handler.on_durability_terminal(DurabilityTerminal::Completed(sync))
+}
+
 struct OwnedDurabilityOp<B> {
     kind: WorkerSqeKind,
     token: u64,
@@ -1328,6 +1367,13 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
     }
 
     fn on_shutdown_abandon_unrunnable_deferred(&mut self) {}
+
+    #[cfg(feature = "bench")]
+    fn on_linked_fsync_submitted(&mut self) {}
+
+    fn link_frontier_sync(&self) -> bool {
+        false
+    }
 
     fn max_active_durability_ops(&self) -> usize {
         1
@@ -1940,6 +1986,8 @@ pub(crate) struct WorkerCore<B: WorkerBuffer> {
     data_writev_max_iovecs: usize,
     durability_ops: [Option<OwnedDurabilityOp<B>>; MAX_INFLIGHT_DURABILITY_OPS],
     max_active_durability_ops: usize,
+    link_frontier_sync: bool,
+    linked_pair: Option<LinkedPair<B>>,
     max_inflight_groups: usize,
     allow_out_of_order_groups: bool,
     next_ticket: Option<u64>,
@@ -1980,6 +2028,8 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             data_writev_max_iovecs: 1,
             durability_ops: std::array::from_fn(|_| None),
             max_active_durability_ops: 1,
+            link_frontier_sync: false,
+            linked_pair: None,
             max_inflight_groups,
             allow_out_of_order_groups,
             next_ticket: None,
@@ -2827,6 +2877,26 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             .collect())
     }
 
+    fn enable_linked_frontier(&mut self) {
+        // Two physical slots still represent a single logical cycle.
+        self.link_frontier_sync = true;
+        self.set_max_active_durability_ops(2);
+    }
+
+    fn check_linked_prefix(&self, staged: &VecDeque<WorkerSqeTag>, submitted: usize) -> Result<()> {
+        if let Some(pair) = &self.linked_pair
+            && submitted > 0
+        {
+            // A later submit would lose the kernel ordering dependency. Leave both tags
+            // untouched for the worker's ambiguous-submit shutdown path.
+            ensure!(
+                staged[submitted - 1] != WorkerSqeTag::frontier_write(pair.token),
+                "partial WAL submission split a linked durability pair"
+            );
+        }
+        Ok(())
+    }
+
     fn active_durability_op_count(&self) -> usize {
         self.durability_ops.iter().filter(|op| op.is_some()).count()
     }
@@ -2836,6 +2906,9 @@ impl<B: WorkerBuffer> WorkerCore<B> {
     }
 
     fn can_accept_durability_op(&self) -> bool {
+        if self.link_frontier_sync {
+            return !self.has_active_durability_op();
+        }
         self.active_durability_op_count() < self.max_active_durability_ops
     }
 
@@ -2925,7 +2998,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
 
     /// Enqueue a `DATASYNC` fsync for the current durability cycle.
     ///
-    /// Precondition: the caller must only enqueue `Fsync` after the
+    /// Except for the adjacent physical tail of an IO_LINK pair, only enqueue `Fsync` after the
     /// corresponding `FrontierWrite` CQE has already completed. Under this
     /// RFC 033 invariant, prioritizing the `Ready` `Fsync` SQE ahead of newer
     /// DATA writes prevents starvation without ever syncing ahead of covered
@@ -3018,6 +3091,17 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         let limit = available.min(free_slots);
         if limit == 0 {
             return Ok(());
+        }
+        // Link only a whole pair. A single remaining SQ slot uses the original two-step protocol.
+        if self.link_frontier_sync
+            && limit >= 2
+            && let [Some(head), None] = &self.durability_ops
+            && head.kind == WorkerSqeKind::FrontierWrite
+            && head.state == WriteState::Ready
+        {
+            let token = head.token;
+            self.enqueue_durability_fsync(token)?;
+            self.linked_pair = Some(LinkedPair { token, first: None });
         }
         for op in self.durability_ops.iter_mut().flatten() {
             if staged.len() >= limit {
@@ -5044,6 +5128,14 @@ fn run_worker<B: WorkerBuffer>(
     let mut core = WorkerCore::<B>::with_limits(allow_out_of_order_groups, slots.limit());
     if let Some(handler) = durability_handler.as_deref() {
         core.set_max_active_durability_ops(handler.max_active_durability_ops());
+        if handler.link_frontier_sync() {
+            ensure!(
+                core.max_active_durability_ops == 1
+                    && handler.sqe_durability_mode() == WalSqeDurabilityMode::BufferedFsync,
+                "linked FRONTIER requires one durability cycle and io_uring DATASYNC"
+            );
+            core.enable_linked_frontier();
+        }
         core.set_data_writev_max_iovecs(handler.data_writev_max_iovecs());
     }
     let mut group_permits = AHashMap::<GroupId, GroupPermit>::new();
@@ -5354,6 +5446,12 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                     handler.record_test_data_writev_sqe(submission.iovecs_len as usize);
                 }
                 let (tag, sqe) = build_staged_sqe(staged, async_write_min_bytes, durability_mode)?;
+                let sqe = if tag.kind == WorkerSqeKind::FrontierWrite && core.linked_pair.is_some()
+                {
+                    sqe.flags(io_uring::squeue::Flags::IO_LINK)
+                } else {
+                    sqe
+                };
                 // SAFETY: `core` owns the DirectBuf and retains it until its CQE is
                 // consumed. The ring is private to this worker thread and has no
                 // SQPOLL mode, so a pushed SQE cannot outlive this ownership path.
@@ -6407,6 +6505,7 @@ fn mark_submitted_prefix<'h, B: WorkerBuffer>(
         submitted <= staged.len(),
         "io_uring submitted more WAL writes than the worker staged"
     );
+    core.check_linked_prefix(staged, submitted)?;
     for _ in 0..submitted {
         let tag = staged
             .pop_front()
@@ -6428,6 +6527,9 @@ fn mark_submitted_prefix<'h, B: WorkerBuffer>(
                 WorkerSqeKind::Fsync => {
                     #[cfg(feature = "bench")]
                     handler.on_durability_sqe_submitted_count(DurabilitySqeKind::Fsync);
+                    if core.linked_pair.is_some() {
+                        handler.on_linked_fsync_submitted();
+                    }
                     if let Some((submit_started_at, submit_done_at)) = submit_window {
                         handler.on_durability_sqe_submitted(
                             DurabilitySqeKind::Fsync,
@@ -6460,6 +6562,7 @@ fn mark_submitted_prefix<B: WorkerBuffer>(
         submitted <= staged.len(),
         "io_uring submitted more WAL writes than the worker staged"
     );
+    core.check_linked_prefix(staged, submitted)?;
     for _ in 0..submitted {
         let tag = staged
             .pop_front()
@@ -6619,6 +6722,16 @@ fn process_completions_impl<'h, B: WorkerBuffer>(
                             anyhow!("invalid or stale WAL durability completion: {error:?}")
                         })?;
                     if let Some(handler) = durability_handler.as_deref_mut() {
+                        let (completed_durability, linked_sync) =
+                            if let Some(pair) = &mut core.linked_pair {
+                                let Some((head, tail)) = pair.collect(completed_durability)? else {
+                                    continue;
+                                };
+                                core.linked_pair = None;
+                                (head, Some(tail))
+                            } else {
+                                (completed_durability, None)
+                            };
                         #[cfg(feature = "bench")]
                         let cq_len_if_enabled = if handler.worker_critical_path_enabled() {
                             handler.on_durability_cqe_reaped(
@@ -6639,6 +6752,10 @@ fn process_completions_impl<'h, B: WorkerBuffer>(
                         let next_op = handler.on_durability_terminal(
                             DurabilityTerminal::Completed(completed_durability),
                         )?;
+                        let next_op = match linked_sync {
+                            Some(sync) => finish_linked_sync(handler, next_op, sync)?,
+                            None => next_op,
+                        };
                         let op_id = next_op.identity();
                         if let Err(error) = core.apply_durability_next_op(next_op) {
                             if let Some((kind, token)) = op_id {
@@ -10326,61 +10443,194 @@ mod tests {
         Ok(())
     }
 
+    struct EintrRetryHandler {
+        observed: Vec<(super::DurabilitySqeKind, u64, i32, usize)>,
+    }
+
+    impl super::DurabilityCqeHandler<DropProbe> for EintrRetryHandler {
+        fn on_durability_terminal(
+            &mut self,
+            terminal: super::DurabilityTerminal<DropProbe>,
+        ) -> Result<super::DurabilityNextOp<DropProbe>> {
+            let super::DurabilityTerminal::Completed(completed) = terminal else {
+                anyhow::bail!("unexpected cancellation in EintrRetryHandler");
+            };
+            self.observed.push((
+                completed.kind,
+                completed.token,
+                completed.result,
+                completed.write_len,
+            ));
+            match (completed.kind, completed.result) {
+                (super::DurabilitySqeKind::FrontierWrite, r) if r == -libc::EINTR => {
+                    let buffer = completed
+                        .buffer
+                        .context("EINTR frontier retry requires owned buffer")?;
+                    Ok(super::DurabilityNextOp::EnqueueFrontierWrite {
+                        token: completed.token + 1,
+                        file_offset: 4096,
+                        buffer,
+                    })
+                }
+                (super::DurabilitySqeKind::FrontierWrite, 4096) => {
+                    Ok(super::DurabilityNextOp::EnqueueFsync {
+                        token: completed.token + 1,
+                    })
+                }
+                (super::DurabilitySqeKind::Fsync, r) if r == -libc::EINTR => {
+                    Ok(super::DurabilityNextOp::EnqueueFsync {
+                        token: completed.token + 1,
+                    })
+                }
+                (super::DurabilitySqeKind::Fsync, 0) => Ok(super::DurabilityNextOp::None),
+                other => anyhow::bail!("unexpected durability CQE in handler: {other:?}"),
+            }
+        }
+
+        fn on_durability_enqueue_failed(&mut self, _kind: super::DurabilitySqeKind, _token: u64) {
+            panic!("unexpected enqueue failure in EintrRetryHandler");
+        }
+    }
+
+    #[test]
+    fn linked_frontier_waits_for_both_cqes_and_validates_results() -> Result<()> {
+        for (head, tail, reverse, failed) in [
+            (4096, 0, false, false),
+            (4096, 0, true, false),
+            (4095, 0, true, true),
+            (-libc::EIO, -libc::ECANCELED, false, true),
+            (4096, -libc::ECANCELED, true, true),
+            (4096, -libc::EIO, false, true),
+            (-libc::EINTR, -libc::ECANCELED, true, false),
+            (4096, -libc::EINTR, false, false),
+        ] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let mut core = WorkerCore::new();
+            let buffer_pool = ArrayQueue::new(1);
+            let slots = Arc::new(GroupSlots::new());
+            let mut group_permits = ahash::AHashMap::new();
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let completion_tx = WorkerCompletionSender::Relay(tx);
+            let sync_progress = WalSyncProgress::default();
+            let io_event = sync_progress.begin_io_event();
+            let mut handler = EintrRetryHandler {
+                observed: Vec::new(),
+            };
+
+            core.enable_linked_frontier();
+            core.enqueue_durability_frontier_write(
+                1,
+                4096,
+                DropProbe::new_filled(4096, 0x33, Arc::clone(&drops)),
+            )
+            .map_err(|e| anyhow!("enqueue frontier: {e:?}"))?;
+            let mut staged = Vec::new();
+            core.stage_sqes_into(4, &mut staged)
+                .map_err(|e| anyhow!("stage frontier 1: {e:?}"))?;
+            core.mark_tag_submitted(WorkerSqeTag::frontier_write(1))
+                .map_err(|e| anyhow!("submit frontier 1: {e:?}"))?;
+
+            assert_eq!(staged.len(), 2);
+            core.mark_tag_submitted(WorkerSqeTag::fsync(1)).unwrap();
+            let mut events = [
+                (WorkerSqeTag::frontier_write(1).encode().unwrap(), head),
+                (WorkerSqeTag::fsync(1).encode().unwrap(), tail),
+            ];
+            if reverse {
+                events.reverse();
+            }
+            process_completions(
+                vec![events[0]],
+                &mut core,
+                &buffer_pool,
+                &mut group_permits,
+                &completion_tx,
+                &slots,
+                &io_event,
+                Some(&mut handler),
+            )?;
+            assert!(handler.observed.is_empty());
+            assert!(!core.can_accept_durability_op());
+            assert_eq!(drops.load(Ordering::Acquire), 0);
+            let result = process_completions(
+                vec![events[1]],
+                &mut core,
+                &buffer_pool,
+                &mut group_permits,
+                &completion_tx,
+                &slots,
+                &io_event,
+                Some(&mut handler),
+            );
+            assert_eq!(result.is_err(), failed);
+            assert_eq!(
+                handler.observed[0],
+                (super::DurabilitySqeKind::FrontierWrite, 1, head, 4096)
+            );
+            if head == 4096 {
+                assert_eq!(
+                    handler.observed[1],
+                    (super::DurabilitySqeKind::Fsync, 2, tail, 0)
+                );
+            } else {
+                assert_eq!(handler.observed.len(), 1);
+            }
+            assert_eq!(
+                drops.load(Ordering::Acquire),
+                usize::from(head != -libc::EINTR)
+            );
+            assert_eq!(
+                core.has_active_durability_op(),
+                head == -libc::EINTR || tail == -libc::EINTR
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linked_frontier_requires_adjacent_slots_and_unsplit_submit() {
+        for limit in [1, 2] {
+            let mut core = WorkerCore::new();
+            core.enable_linked_frontier();
+            core.enqueue_durability_frontier_write(
+                1,
+                4096,
+                DropProbe::new_filled(4096, 0x33, Arc::new(AtomicUsize::new(0))),
+            )
+            .unwrap();
+            let mut staged = Vec::new();
+            core.stage_sqes_into(limit, &mut staged).unwrap();
+            assert_eq!(staged.len(), limit);
+            assert_eq!(core.linked_pair.is_some(), limit == 2);
+            let mut tags = [WorkerSqeTag::frontier_write(1), WorkerSqeTag::fsync(1)]
+                .into_iter()
+                .take(limit)
+                .collect();
+            assert!(core.check_linked_prefix(&tags, 0).is_ok());
+            assert_eq!(core.check_linked_prefix(&tags, 1).is_err(), limit == 2);
+            assert!(core.check_linked_prefix(&tags, limit).is_ok());
+            if limit == 2 {
+                let mut calls = 0;
+                let result = super::flush_staged_writes(
+                    &mut tags,
+                    &mut core,
+                    &WalSyncProgress::default(),
+                    || {
+                        calls += 1;
+                        Ok(1)
+                    },
+                );
+                assert!(result.unwrap_err().to_string().contains("split a linked"));
+                assert_eq!(calls, 1);
+                assert_eq!(tags.len(), 2);
+                core.mark_staged_tags_ambiguous(tags.make_contiguous())
+                    .unwrap();
+            }
+        }
+    }
+
     #[test]
     fn process_completions_hands_raw_eintr_cqe_and_buffer_to_handler() -> Result<()> {
-        struct EintrRetryHandler {
-            observed: Vec<(super::DurabilitySqeKind, u64, i32, usize)>,
-        }
-
-        impl super::DurabilityCqeHandler<DropProbe> for EintrRetryHandler {
-            fn on_durability_terminal(
-                &mut self,
-                terminal: super::DurabilityTerminal<DropProbe>,
-            ) -> Result<super::DurabilityNextOp<DropProbe>> {
-                let super::DurabilityTerminal::Completed(completed) = terminal else {
-                    anyhow::bail!("unexpected cancellation in EintrRetryHandler");
-                };
-                self.observed.push((
-                    completed.kind,
-                    completed.token,
-                    completed.result,
-                    completed.write_len,
-                ));
-                match (completed.kind, completed.result) {
-                    (super::DurabilitySqeKind::FrontierWrite, r) if r == -libc::EINTR => {
-                        let buffer = completed
-                            .buffer
-                            .context("EINTR frontier retry requires owned buffer")?;
-                        Ok(super::DurabilityNextOp::EnqueueFrontierWrite {
-                            token: completed.token + 1,
-                            file_offset: 4096,
-                            buffer,
-                        })
-                    }
-                    (super::DurabilitySqeKind::FrontierWrite, 4096) => {
-                        Ok(super::DurabilityNextOp::EnqueueFsync {
-                            token: completed.token + 1,
-                        })
-                    }
-                    (super::DurabilitySqeKind::Fsync, r) if r == -libc::EINTR => {
-                        Ok(super::DurabilityNextOp::EnqueueFsync {
-                            token: completed.token + 1,
-                        })
-                    }
-                    (super::DurabilitySqeKind::Fsync, 0) => Ok(super::DurabilityNextOp::None),
-                    other => anyhow::bail!("unexpected durability CQE in handler: {other:?}"),
-                }
-            }
-
-            fn on_durability_enqueue_failed(
-                &mut self,
-                _kind: super::DurabilitySqeKind,
-                _token: u64,
-            ) {
-                panic!("unexpected enqueue failure in EintrRetryHandler");
-            }
-        }
-
         let drops = Arc::new(AtomicUsize::new(0));
         let mut core = WorkerCore::new();
         let buffer_pool = ArrayQueue::new(1);

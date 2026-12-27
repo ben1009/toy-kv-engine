@@ -207,6 +207,7 @@ pub struct WalIoDiagnostics {
     pub worker_durability_state_mode: &'static str,
     pub worker_fsync_mode: &'static str,
     pub worker_fsync_sqe_count: u64,
+    pub worker_linked_fsync_sqe_count: u64,
     pub worker_data_buffers_completed: u64,
     pub worker_data_sqes_submitted: u64,
     pub worker_data_cqes_completed: u64,
