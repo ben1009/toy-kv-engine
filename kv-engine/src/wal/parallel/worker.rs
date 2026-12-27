@@ -6,7 +6,7 @@
 #[cfg(feature = "bench")]
 use crate::wal::worker_cpu as cpu;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     fs::File,
     io,
     marker::PhantomData,
@@ -20,9 +20,10 @@ use std::{
 };
 
 #[cfg(feature = "bench")]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
+use ahash::AHashMap;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use crossbeam_queue::ArrayQueue;
@@ -1907,11 +1908,12 @@ const MAX_INFLIGHT_DURABILITY_OPS: usize = 2;
 /// one SQE identity to one owned buffer, so a buffer cannot leave the worker
 /// before its terminal CQE.
 pub(crate) struct WorkerCore<B: WorkerBuffer> {
-    groups: HashMap<GroupId, GroupState>,
+    groups: AHashMap<GroupId, GroupState>,
     group_order: VecDeque<GroupId>,
-    writes: HashMap<RequestId, OwnedWrite<B>>,
-    ready_by_offset: HashMap<u64, GroupId>,
-    coalesced_sqes: HashMap<RequestId, CoalescedDataSqe>,
+    completed_groups_scratch: Vec<GroupId>,
+    writes: AHashMap<RequestId, OwnedWrite<B>>,
+    ready_by_offset: AHashMap<u64, GroupId>,
+    coalesced_sqes: AHashMap<RequestId, CoalescedDataSqe>,
     coalesced_sqe_pool: Vec<CoalescedDataSqe>,
     data_writev_max_iovecs: usize,
     durability_ops: [Option<OwnedDurabilityOp<B>>; MAX_INFLIGHT_DURABILITY_OPS],
@@ -1946,11 +1948,12 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             "WAL worker max_inflight_groups must be within 1..={MAX_INFLIGHT_GROUPS}"
         );
         Self {
-            groups: HashMap::new(),
+            groups: AHashMap::new(),
             group_order: VecDeque::new(),
-            writes: HashMap::new(),
-            ready_by_offset: HashMap::new(),
-            coalesced_sqes: HashMap::new(),
+            completed_groups_scratch: Vec::new(),
+            writes: AHashMap::new(),
+            ready_by_offset: AHashMap::new(),
+            coalesced_sqes: AHashMap::new(),
             coalesced_sqe_pool: Vec::new(),
             data_writev_max_iovecs: 1,
             durability_ops: std::array::from_fn(|_| None),
@@ -3262,11 +3265,24 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         Ok(events)
     }
 
+    #[cfg(test)]
     fn complete_write(
         &mut self,
         request_id: RequestId,
         cqe_result: i32,
     ) -> Result<Vec<WorkerEvent<B>>, WorkerError> {
+        let mut events = Vec::new();
+        self.complete_write_into(request_id, cqe_result, &mut events)?;
+        Ok(events)
+    }
+
+    fn complete_write_into(
+        &mut self,
+        request_id: RequestId,
+        cqe_result: i32,
+        events: &mut Vec<WorkerEvent<B>>,
+    ) -> Result<(), WorkerError> {
+        events.clear();
         if !self.coalesced_sqes.is_empty()
             && let Some(coalesced) = self.coalesced_sqes.remove(&request_id)
         {
@@ -3293,7 +3309,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     coalesced.total_write_len
                 ))
             };
-            let mut events = Vec::with_capacity(coalesced.members.len());
+            events.reserve(coalesced.members.len());
             let mut min_failed_ticket: Option<u64> = None;
             for &member_id in &coalesced.members {
                 let (group_id, retired_buffer) = {
@@ -3346,10 +3362,10 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 self.poison_at(failed_ticket);
             }
             self.recycle_coalesced_sqe(coalesced);
-            events.extend(self.cancel_poisoned_ready_writes());
-            events.extend(self.finish_completed_groups());
+            self.cancel_poisoned_ready_writes_into(events);
+            self.finish_completed_groups_into(events);
             self.assert_invariants();
-            return Ok(events);
+            return Ok(());
         }
 
         let (group_id, write_len, state) = self
@@ -3406,7 +3422,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             self.poison_at(failed_ticket);
         }
 
-        let mut events = vec![WorkerEvent::BufferRetired(retired_buffer)];
+        events.push(WorkerEvent::BufferRetired(retired_buffer));
         let group = self
             .groups
             .get_mut(&group_id)
@@ -3415,16 +3431,22 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             .remaining_writes
             .checked_sub(1)
             .expect("outstanding write contributes to group count");
-        events.extend(self.cancel_poisoned_ready_writes());
-        events.extend(self.finish_completed_groups());
+        self.cancel_poisoned_ready_writes_into(events);
+        self.finish_completed_groups_into(events);
         self.assert_invariants();
 
-        Ok(events)
+        Ok(())
     }
 
     fn cancel_poisoned_ready_writes(&mut self) -> Vec<WorkerEvent<B>> {
+        let mut events = Vec::new();
+        self.cancel_poisoned_ready_writes_into(&mut events);
+        events
+    }
+
+    fn cancel_poisoned_ready_writes_into(&mut self, events: &mut Vec<WorkerEvent<B>>) {
         let Some(poison_ticket) = self.poison_ticket else {
-            return Vec::new();
+            return;
         };
 
         let poisoned_groups = self
@@ -3437,7 +3459,6 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                     .is_some_and(|group| group.tickets.start >= poison_ticket)
             })
             .collect::<Vec<_>>();
-        let mut events = Vec::new();
 
         for group_id in poisoned_groups {
             let request_ids = self
@@ -3479,24 +3500,32 @@ impl<B: WorkerBuffer> WorkerCore<B> {
                 .checked_sub(cancelled_writes)
                 .expect("cancelled writes contribute to group count");
         }
-
-        events
     }
 
     fn finish_completed_groups(&mut self) -> Vec<WorkerEvent<B>> {
-        let completed = self
-            .group_order
-            .iter()
-            .copied()
-            .filter(|group_id| {
-                self.groups
-                    .get(group_id)
-                    .is_some_and(|group| group.remaining_writes == 0)
-            })
-            .collect::<Vec<_>>();
-        let mut events = Vec::with_capacity(completed.len());
+        let mut events = Vec::new();
+        self.finish_completed_groups_into(&mut events);
+        events
+    }
 
-        for group_id in completed {
+    fn finish_completed_groups_into(&mut self, events: &mut Vec<WorkerEvent<B>>) {
+        let mut completed = std::mem::take(&mut self.completed_groups_scratch);
+        completed.clear();
+        let groups = &self.groups;
+        self.group_order.retain(|group_id| {
+            if groups
+                .get(group_id)
+                .is_some_and(|group| group.remaining_writes == 0)
+            {
+                completed.push(*group_id);
+                false
+            } else {
+                true
+            }
+        });
+        events.reserve(completed.len());
+
+        for group_id in completed.drain(..) {
             let group = self
                 .groups
                 .remove(&group_id)
@@ -3504,7 +3533,6 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             debug_assert!(!self.ready_by_offset.values().any(|&gid| gid == group_id));
             let write_count = group.request_ids.end - group.request_ids.start;
             let write_bytes = group.write_bytes;
-            self.group_order.retain(|queued_id| *queued_id != group_id);
             for request_id in group.request_ids.clone().map(RequestId) {
                 let write = self.writes.remove(&request_id);
                 debug_assert!(write.is_some_and(|write| write.state.is_terminal()));
@@ -3570,8 +3598,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
         } else {
             self.stage_cursor % self.group_order.len()
         };
-
-        events
+        self.completed_groups_scratch = completed;
     }
 
     pub(crate) fn close(&mut self) -> Result<Vec<WorkerEvent<B>>, WorkerError> {
@@ -3588,7 +3615,7 @@ impl<B: WorkerBuffer> WorkerCore<B> {
             return Err(WorkerError::RequestNotOutstanding);
         }
 
-        let mut cancelled_by_group = HashMap::<GroupId, usize>::new();
+        let mut cancelled_by_group = AHashMap::<GroupId, usize>::new();
         for write in self.writes.values_mut() {
             if write.state == WriteState::Ready {
                 write.state = WriteState::Cancelled;
@@ -4997,7 +5024,7 @@ fn run_worker<B: WorkerBuffer>(
         core.set_max_active_durability_ops(handler.max_active_durability_ops());
         core.set_data_writev_max_iovecs(handler.data_writev_max_iovecs());
     }
-    let mut group_permits = HashMap::<GroupId, GroupPermit>::new();
+    let mut group_permits = AHashMap::<GroupId, GroupPermit>::new();
     let mut ring_staged = VecDeque::<WorkerSqeTag>::new();
     let mut shutdown_reply = None;
     let mut stopping = false;
@@ -5089,7 +5116,7 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
     sync_progress: &WalSyncProgress,
     async_write_min_bytes: Option<usize>,
     core: &mut WorkerCore<B>,
-    group_permits: &mut HashMap<GroupId, GroupPermit>,
+    group_permits: &mut AHashMap<GroupId, GroupPermit>,
     ring_staged: &mut VecDeque<WorkerSqeTag>,
     shutdown_reply: &mut Option<Sender<Result<(), String>>>,
     stopping: &mut bool,
@@ -5099,6 +5126,7 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
     let mut deferred_lowest_group_completions = Vec::new();
     let mut staged_sqes = Vec::<StagedSqe>::with_capacity(RING_SIZE);
     let mut completed_cqes = Vec::<(u64, i32)>::with_capacity(RING_SIZE);
+    let mut worker_events = Vec::<WorkerEvent<B>>::with_capacity(RING_SIZE);
     let durability_ready_data_drain_cap = durability_handler
         .as_deref()
         .and_then(|handler| handler.durability_ready_data_drain_cap());
@@ -5359,7 +5387,7 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                     })
             };
             #[cfg(feature = "bench")]
-            let completion_result = process_completions_with_cq_len(
+            let completion_result = process_completions_impl(
                 &completed_cqes,
                 core,
                 buffer_pool,
@@ -5368,12 +5396,13 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                 slots,
                 &completion_event,
                 durability_handler.as_deref_mut(),
+                &mut worker_events,
                 // SAFETY: The worker thread exclusively owns `ring` and does not
-                // mutate the completion queue while `process_completions_with_cq_len` runs.
+                // mutate the completion queue while `process_completions_impl` runs.
                 Some(&|| unsafe { ring.completion_shared().len() }),
             );
             #[cfg(not(feature = "bench"))]
-            let completion_result = process_completions(
+            let completion_result = process_completions_impl(
                 &completed_cqes,
                 core,
                 buffer_pool,
@@ -5382,6 +5411,7 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                 slots,
                 &completion_event,
                 durability_handler.as_deref_mut(),
+                &mut worker_events,
             );
             #[cfg(feature = "bench")]
             if let Some(sample) = cpu_sample.as_mut()
@@ -5834,7 +5864,7 @@ fn handle_rebase_command<B: WorkerBuffer>(
     cursor: WorkerRebaseCursor,
     core: &mut WorkerCore<B>,
     ring_staged: &VecDeque<WorkerSqeTag>,
-    group_permits: &HashMap<GroupId, GroupPermit>,
+    group_permits: &AHashMap<GroupId, GroupPermit>,
     completions: &WorkerCompletionSender,
     sync_progress: &WalSyncProgress,
     stopping: bool,
@@ -5860,7 +5890,7 @@ fn enqueue_group_command<B: WorkerBuffer>(
     group: WriteGroup<B>,
     permit: GroupPermit,
     core: &mut WorkerCore<B>,
-    group_permits: &mut HashMap<GroupId, GroupPermit>,
+    group_permits: &mut AHashMap<GroupId, GroupPermit>,
     completions: &WorkerCompletionSender,
     timeline_sample_every: u64,
 ) -> Result<()> {
@@ -6415,12 +6445,13 @@ pub(crate) fn process_completions<'h, B: WorkerBuffer>(
     completed: impl AsRef<[(u64, i32)]>,
     core: &mut WorkerCore<B>,
     buffer_pool: &ArrayQueue<B>,
-    group_permits: &mut HashMap<GroupId, GroupPermit>,
+    group_permits: &mut AHashMap<GroupId, GroupPermit>,
     completion_tx: &WorkerCompletionSender,
     slots: &GroupSlots,
     io_event: &WalIoEvent<'_>,
     durability_handler: Option<&mut (dyn DurabilityCqeHandler<B> + 'h)>,
 ) -> Result<()> {
+    let mut events_scratch = Vec::new();
     process_completions_impl(
         completed.as_ref(),
         core,
@@ -6430,6 +6461,7 @@ pub(crate) fn process_completions<'h, B: WorkerBuffer>(
         slots,
         io_event,
         durability_handler,
+        &mut events_scratch,
         #[cfg(feature = "bench")]
         None,
     )
@@ -6441,13 +6473,14 @@ pub(crate) fn process_completions_with_cq_len<'h, B: WorkerBuffer>(
     completed: impl AsRef<[(u64, i32)]>,
     core: &mut WorkerCore<B>,
     buffer_pool: &ArrayQueue<B>,
-    group_permits: &mut HashMap<GroupId, GroupPermit>,
+    group_permits: &mut AHashMap<GroupId, GroupPermit>,
     completion_tx: &WorkerCompletionSender,
     slots: &GroupSlots,
     io_event: &WalIoEvent<'_>,
     durability_handler: Option<&mut (dyn DurabilityCqeHandler<B> + 'h)>,
     cq_ring_len: Option<&dyn Fn() -> usize>,
 ) -> Result<()> {
+    let mut events_scratch = Vec::new();
     process_completions_impl(
         completed.as_ref(),
         core,
@@ -6457,6 +6490,7 @@ pub(crate) fn process_completions_with_cq_len<'h, B: WorkerBuffer>(
         slots,
         io_event,
         durability_handler,
+        &mut events_scratch,
         Some(cq_ring_len).flatten(),
     )
 }
@@ -6466,11 +6500,12 @@ fn process_completions_impl<'h, B: WorkerBuffer>(
     completed: &[(u64, i32)],
     core: &mut WorkerCore<B>,
     buffer_pool: &ArrayQueue<B>,
-    group_permits: &mut HashMap<GroupId, GroupPermit>,
+    group_permits: &mut AHashMap<GroupId, GroupPermit>,
     completion_tx: &WorkerCompletionSender,
     slots: &GroupSlots,
     io_event: &WalIoEvent<'_>,
     mut durability_handler: Option<&mut (dyn DurabilityCqeHandler<B> + 'h)>,
+    events_scratch: &mut Vec<WorkerEvent<B>>,
     #[cfg(feature = "bench")] cq_ring_len: Option<&dyn Fn() -> usize>,
 ) -> Result<()> {
     #[cfg(feature = "bench")]
@@ -6506,14 +6541,13 @@ fn process_completions_impl<'h, B: WorkerBuffer>(
                     };
                     #[cfg(feature = "bench")]
                     let expected_write_len = core.data_sqe_expected_write_len(request_id);
-                    let events = match core.complete_write(request_id, cqe_result) {
-                        Ok(events) => events,
-                        Err(error) => {
-                            return Err(anyhow!(
-                                "invalid or stale WAL io_uring completion: {error:?}"
-                            ));
-                        }
-                    };
+                    if let Err(error) =
+                        core.complete_write_into(request_id, cqe_result, events_scratch)
+                    {
+                        return Err(anyhow!(
+                            "invalid or stale WAL io_uring completion: {error:?}"
+                        ));
+                    }
                     #[cfg(feature = "bench")]
                     if let Some(handler) = durability_handler.as_deref_mut() {
                         let succeeded = expected_write_len.is_some_and(|expected| {
@@ -6525,7 +6559,7 @@ fn process_completions_impl<'h, B: WorkerBuffer>(
                         close_group_admission(slots);
                     }
                     process_worker_events(
-                        events,
+                        events_scratch.drain(..),
                         buffer_pool,
                         group_permits,
                         completion_tx,
@@ -6664,9 +6698,9 @@ pub(crate) fn settle_durability_events<B: WorkerBuffer>(
 }
 
 fn process_worker_events<'h, B: WorkerBuffer>(
-    events: Vec<WorkerEvent<B>>,
+    events: impl IntoIterator<Item = WorkerEvent<B>>,
     buffer_pool: &ArrayQueue<B>,
-    group_permits: &mut HashMap<GroupId, GroupPermit>,
+    group_permits: &mut AHashMap<GroupId, GroupPermit>,
     completion_tx: &WorkerCompletionSender,
     io_event: &WalIoEvent<'_>,
     batch: &mut CompletionBatch,
@@ -6858,7 +6892,7 @@ mod tests {
         drops: &Arc<AtomicUsize>,
     ) -> anyhow::Result<()> {
         let group_id = GroupId(1);
-        let mut group_permits = std::collections::HashMap::new();
+        let mut group_permits = ahash::AHashMap::new();
         slots.active_groups.fetch_add(1, Ordering::AcqRel);
         group_permits.insert(
             group_id,
@@ -7991,7 +8025,7 @@ mod tests {
         });
         let (tx, _rx) = crossbeam_channel::unbounded();
         let sender = WorkerCompletionSender::Relay(tx);
-        let mut permits = std::collections::HashMap::new();
+        let mut permits = ahash::AHashMap::new();
         let snapshot = crate::wal::worker_cpu::capture_for_test(|| {
             enqueue_group_command(
                 GroupId(0),
@@ -8059,7 +8093,7 @@ mod tests {
         };
         let (completion_tx, completion_rx) = crossbeam_channel::unbounded();
         let completion_sender = WorkerCompletionSender::Relay(completion_tx);
-        let mut group_permits = std::collections::HashMap::new();
+        let mut group_permits = ahash::AHashMap::new();
         enqueue_group_command(
             GroupId(2),
             make_group(2..3, 12_288, 1, 4096, &drops),
@@ -8200,7 +8234,7 @@ mod tests {
             .expect("enqueue group");
         let requests = submitted_ids(&mut core, 1);
         let buffer_pool = ArrayQueue::new(1);
-        let mut group_permits = std::collections::HashMap::new();
+        let mut group_permits = ahash::AHashMap::new();
         let (completion_tx, completion_rx) = crossbeam_channel::unbounded();
         let completion_sender = WorkerCompletionSender::Relay(completion_tx);
         let slots = GroupSlots::new();
@@ -8547,7 +8581,7 @@ mod tests {
         let slots = direct_completion_slots();
         slots.active_groups.store(2, Ordering::Release);
         let mut core = WorkerCore::new();
-        let mut permits = std::collections::HashMap::new();
+        let mut permits = ahash::AHashMap::new();
         for ticket in 0..2 {
             let group = core
                 .enqueue(make_group(
@@ -9646,7 +9680,7 @@ mod tests {
         let mut core = WorkerCore::new();
         let buffer_pool = ArrayQueue::new(4);
         let slots = Arc::new(GroupSlots::new());
-        let mut group_permits = std::collections::HashMap::new();
+        let mut group_permits = ahash::AHashMap::new();
         let (tx, rx) = crossbeam_channel::unbounded();
         let completion_tx = WorkerCompletionSender::Relay(tx);
         let sync_progress = WalSyncProgress::default();
@@ -10074,7 +10108,7 @@ mod tests {
         let mut core = WorkerCore::<DirectBuf>::new();
         let buffer_pool = ArrayQueue::<DirectBuf>::new(4);
         let slots = Arc::new(GroupSlots::new());
-        let mut group_permits = std::collections::HashMap::new();
+        let mut group_permits = ahash::AHashMap::new();
         let (tx, rx) = crossbeam_channel::unbounded();
         let completion_tx = WorkerCompletionSender::Relay(tx);
         let sync_progress = WalSyncProgress::default();
@@ -10287,7 +10321,7 @@ mod tests {
         let mut core = WorkerCore::new();
         let buffer_pool = ArrayQueue::new(1);
         let slots = Arc::new(GroupSlots::new());
-        let mut group_permits = std::collections::HashMap::new();
+        let mut group_permits = ahash::AHashMap::new();
         let (tx, _rx) = crossbeam_channel::unbounded();
         let completion_tx = WorkerCompletionSender::Relay(tx);
         let sync_progress = WalSyncProgress::default();
@@ -10422,7 +10456,7 @@ mod tests {
         let mut core = WorkerCore::new();
         let buffer_pool = ArrayQueue::new(1);
         let slots = Arc::new(GroupSlots::new());
-        let mut group_permits = std::collections::HashMap::new();
+        let mut group_permits = ahash::AHashMap::new();
         let (tx, _rx) = crossbeam_channel::unbounded();
         let completion_tx = WorkerCompletionSender::Relay(tx);
         let sync_progress = WalSyncProgress::default();
@@ -10661,7 +10695,7 @@ mod tests {
         let slots = GroupSlots::new();
         let wake = WorkerWake::new()?;
         let sync_progress = WalSyncProgress::default();
-        let mut group_permits = std::collections::HashMap::new();
+        let mut group_permits = ahash::AHashMap::new();
         let mut ring_staged = VecDeque::new();
         let (shutdown_tx, shutdown_rx) = bounded(1);
         cmd_tx
@@ -10854,7 +10888,7 @@ mod tests {
         let slots = Arc::new(GroupSlots::with_limit(64));
         let wake = WorkerWake::new()?;
         let sync_progress = WalSyncProgress::default();
-        let mut group_permits = std::collections::HashMap::new();
+        let mut group_permits = ahash::AHashMap::new();
         let mut ring_staged = VecDeque::new();
 
         for idx in 0..queued_groups {
@@ -11136,7 +11170,7 @@ mod tests {
         let slots = Arc::new(GroupSlots::with_limit(16));
         let wake = WorkerWake::new()?;
         let sync_progress = WalSyncProgress::default();
-        let mut group_permits = std::collections::HashMap::new();
+        let mut group_permits = ahash::AHashMap::new();
         slots.active_groups.fetch_add(1, Ordering::AcqRel);
         group_permits.insert(
             pre_id,
@@ -11436,7 +11470,7 @@ mod tests {
         let wake = Arc::new(WorkerWake::new()?);
         let wake_for_thread = Arc::clone(&wake);
         let sync_progress = WalSyncProgress::default();
-        let mut group_permits = std::collections::HashMap::new();
+        let mut group_permits = ahash::AHashMap::new();
         let mut ring_staged = VecDeque::new();
         let mut shutdown_reply = None;
         let mut stopping = false;
@@ -13021,6 +13055,81 @@ mod tests {
                 })
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn complete_write_into_reuses_event_and_completed_group_scratch() -> Result<()> {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut core = WorkerCore::with_limits(true, 16);
+        core.set_data_writev_max_iovecs(4);
+
+        let mut events_scratch = Vec::with_capacity(8);
+        let init_events_cap = events_scratch.capacity();
+
+        // Warm up with a 3-group coalesced writev CQE so both scratch buffers hold capacity >= 3.
+        for t in 0..3_u64 {
+            core.enqueue(make_group(t..(t + 1), 4096 + t * 4096, 1, 4096, &drops))
+                .map_err(|e| anyhow!("enqueue g{t}: {e:?}"))?;
+        }
+        let mut staged = Vec::new();
+        core.stage_sqes_into(4, &mut staged)
+            .map_err(|e| anyhow!("stage warmup: {e:?}"))?;
+        assert_eq!(staged.len(), 1);
+        let super::StagedSqe::Data(sub) = &staged[0] else {
+            anyhow::bail!("expected coalesced DATA SQE");
+        };
+        assert_eq!(sub.iovecs_len, 3);
+        let req0 = sub.request_id;
+        core.mark_submitted(req0)
+            .map_err(|e| anyhow!("mark warmup: {e:?}"))?;
+        core.complete_write_into(req0, 3 * 4096, &mut events_scratch)
+            .map_err(|e| anyhow!("complete warmup: {e:?}"))?;
+        let finished: Vec<u64> = events_scratch
+            .iter()
+            .filter_map(|ev| match ev {
+                super::WorkerEvent::GroupFinished(r) => Some(r.tickets.start),
+                _ => None,
+            })
+            .collect();
+        let retired = events_scratch
+            .iter()
+            .filter(|ev| matches!(ev, super::WorkerEvent::BufferRetired(_)))
+            .count();
+        assert_eq!(retired, 3);
+        assert_eq!(finished, vec![0, 1, 2]);
+        let completed_cap = core.completed_groups_scratch.capacity();
+        assert!(completed_cap >= 3);
+        events_scratch.clear();
+
+        // Complete a second multi-group writev CQE and verify FIFO order + zero capacity growth.
+        for t in 3..6_u64 {
+            core.enqueue(make_group(t..(t + 1), 4096 + t * 4096, 1, 4096, &drops))
+                .map_err(|e| anyhow!("enqueue g{t}: {e:?}"))?;
+        }
+        core.stage_sqes_into(4, &mut staged)
+            .map_err(|e| anyhow!("stage second: {e:?}"))?;
+        assert_eq!(staged.len(), 1);
+        let super::StagedSqe::Data(sub2) = &staged[0] else {
+            anyhow::bail!("expected second coalesced DATA SQE");
+        };
+        let req1 = sub2.request_id;
+        core.mark_submitted(req1)
+            .map_err(|e| anyhow!("mark second: {e:?}"))?;
+        core.complete_write_into(req1, 3 * 4096, &mut events_scratch)
+            .map_err(|e| anyhow!("complete second: {e:?}"))?;
+        let finished2: Vec<u64> = events_scratch
+            .iter()
+            .filter_map(|ev| match ev {
+                super::WorkerEvent::GroupFinished(r) => Some(r.tickets.start),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finished2, vec![3, 4, 5]);
+        assert_eq!(events_scratch.capacity(), init_events_cap);
+        assert_eq!(core.completed_groups_scratch.capacity(), completed_cap);
+        assert!(core.group_order.is_empty());
+        assert_eq!(core.group_count(), 0);
         Ok(())
     }
 }
