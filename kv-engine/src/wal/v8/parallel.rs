@@ -59,6 +59,215 @@ pub(crate) const MAX_PARALLEL_INFLIGHT_TICKETS: usize = 1024;
 /// window inside unpolled Tokio tasks; `DurabilityStateGuard::drop` refills in
 /// strict FIFO order on every claim, cancel, or release to preserve liveness.
 const MAX_UNCLAIMED_CREDIT_GRANTS: usize = 64;
+/// Default minimum batch size required to offload async `Waker::wake()` calls
+/// onto the lazy `"wal-waker"` helper thread. Small batches (C=1 / C=16) wake
+/// inline with zero cross-thread handoff latency.
+const DEFAULT_WAKE_OFFLOAD_THRESHOLD: usize = 4;
+const WAKE_OFFLOAD_THRESHOLD_ENV: &str = "TOYKV_WAL_V8_WAKE_OFFLOAD_THRESHOLD";
+
+fn wake_offload_threshold_from_environment() -> usize {
+    #[cfg(loom)]
+    {
+        0
+    }
+    #[cfg(not(loom))]
+    {
+        match std::env::var(WAKE_OFFLOAD_THRESHOLD_ENV) {
+            Ok(raw) => match raw.trim().parse::<usize>() {
+                Ok(value) => value,
+                Err(_) => {
+                    log::warn!(
+                        "invalid {WAKE_OFFLOAD_THRESHOLD_ENV}={raw:?}; using default {DEFAULT_WAKE_OFFLOAD_THRESHOLD}"
+                    );
+                    DEFAULT_WAKE_OFFLOAD_THRESHOLD
+                }
+            },
+            Err(_) => DEFAULT_WAKE_OFFLOAD_THRESHOLD,
+        }
+    }
+}
+
+#[derive(Default)]
+struct WakeOffloaderQueue {
+    pending: Vec<Waker>,
+    spare: Vec<Waker>,
+    closed: bool,
+}
+
+struct WakeOffloaderState {
+    queue: Mutex<WakeOffloaderQueue>,
+    cvar: Condvar,
+}
+
+/// Lazily spawned helper thread that drains large batches of async `Waker`s
+/// off the hot `wal-io-worker` thread using double-buffered `Vec<Waker>` reuse.
+/// Small batches and close/poison wakeups always run inline.
+struct WalWakeOffloader {
+    threshold: usize,
+    state: Arc<WakeOffloaderState>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    spawned: AtomicBool,
+}
+
+impl WalWakeOffloader {
+    fn new(threshold: usize) -> Self {
+        Self {
+            threshold,
+            state: Arc::new(WakeOffloaderState {
+                queue: Mutex::new(WakeOffloaderQueue::default()),
+                cvar: Condvar::new(),
+            }),
+            thread: Mutex::new(None),
+            spawned: AtomicBool::new(false),
+        }
+    }
+
+    fn wake_inline<I>(waking: I)
+    where
+        I: IntoIterator<Item = Waker>,
+    {
+        for waker in waking {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake())).is_err() {
+                log::error!("v8 segment durability waiter panicked during wake");
+            }
+        }
+    }
+
+    fn ensure_spawned(&self) -> bool {
+        if self.spawned.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut handle = self.thread.lock();
+        if self.spawned.load(Ordering::Relaxed) {
+            return true;
+        }
+        let state = Arc::clone(&self.state);
+        match std::thread::Builder::new()
+            .name("wal-waker".to_string())
+            .spawn(move || Self::worker_loop(state))
+        {
+            Ok(join) => {
+                *handle = Some(join);
+                self.spawned.store(true, Ordering::Release);
+                true
+            }
+            Err(error) => {
+                log::warn!(
+                    "failed to spawn wal-waker thread; falling back to inline wake: {error}"
+                );
+                false
+            }
+        }
+    }
+
+    fn worker_loop(state: Arc<WakeOffloaderState>) {
+        let mut local: Vec<Waker> = Vec::new();
+        loop {
+            {
+                let mut guard = state.queue.lock();
+                while guard.pending.is_empty() && !guard.closed {
+                    state.cvar.wait(&mut guard);
+                }
+                if guard.pending.is_empty() && guard.closed {
+                    break;
+                }
+                std::mem::swap(&mut guard.pending, &mut local);
+            }
+            Self::wake_inline(local.drain(..));
+            {
+                let mut guard = state.queue.lock();
+                if local.capacity() > guard.spare.capacity() {
+                    std::mem::swap(&mut local, &mut guard.spare);
+                    local.clear();
+                }
+            }
+        }
+    }
+
+    fn take_spare(&self) -> Vec<Waker> {
+        if self.threshold == 0 || !self.spawned.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut guard = self.state.queue.lock();
+        std::mem::take(&mut guard.spare)
+    }
+
+    fn dispatch_vec(&self, mut waking: Vec<Waker>, force_inline: bool) {
+        if waking.is_empty() {
+            return;
+        }
+        if force_inline
+            || self.threshold == 0
+            || waking.len() <= self.threshold
+            || !self.ensure_spawned()
+        {
+            Self::wake_inline(waking);
+            return;
+        }
+        let mut guard = self.state.queue.lock();
+        if guard.closed {
+            drop(guard);
+            Self::wake_inline(waking);
+            return;
+        }
+        let was_empty = guard.pending.is_empty();
+        if was_empty {
+            std::mem::swap(&mut guard.pending, &mut waking);
+        } else {
+            guard.pending.append(&mut waking);
+        }
+        if waking.capacity() > guard.spare.capacity() {
+            guard.spare = waking;
+        }
+        drop(guard);
+        if was_empty {
+            self.state.cvar.notify_one();
+        }
+    }
+
+    fn dispatch_iter<I>(&self, waking: I, len: usize, force_inline: bool)
+    where
+        I: IntoIterator<Item = Waker>,
+    {
+        if len == 0 {
+            return;
+        }
+        if force_inline || self.threshold == 0 || len <= self.threshold || !self.ensure_spawned() {
+            Self::wake_inline(waking);
+            return;
+        }
+        let mut guard = self.state.queue.lock();
+        if guard.closed {
+            drop(guard);
+            Self::wake_inline(waking);
+            return;
+        }
+        let was_empty = guard.pending.is_empty();
+        guard.pending.extend(waking);
+        drop(guard);
+        if was_empty {
+            self.state.cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for WalWakeOffloader {
+    fn drop(&mut self) {
+        if !self.spawned.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut guard = self.state.queue.lock();
+            guard.closed = true;
+        }
+        self.state.cvar.notify_all();
+        if let Some(handle) = self.thread.get_mut().take()
+            && let Err(panic) = handle.join()
+        {
+            log::error!("wal-waker thread panicked during shutdown: {panic:?}");
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WalV8ProgressTokenWait {
@@ -275,7 +484,7 @@ impl DerefMut for DurabilityStateGuard<'_> {
 impl Drop for DurabilityStateGuard<'_> {
     fn drop(&mut self) {
         let mut state = self.state.take().unwrap();
-        let mut waking = Vec::new();
+        let mut waking: SmallVec<[Waker; MAX_UNCLAIMED_CREDIT_GRANTS]> = SmallVec::new();
         if !state.protocol.async_waiters.is_empty() {
             if state.protocol.poisoned {
                 waking.extend(std::mem::take(&mut state.protocol.async_waiters).into_values());
@@ -293,7 +502,7 @@ impl Drop for DurabilityStateGuard<'_> {
             if let Some(deferred) = &mut state.protocol.segment_driver_wakes
                 && !waking.is_empty()
             {
-                deferred.append(&mut waking);
+                deferred.extend(waking.drain(..));
                 self.inner
                     .segment_driver_wakes_pending
                     .store(true, Ordering::Release);
@@ -370,8 +579,12 @@ impl Drop for DurabilityStateGuard<'_> {
         #[cfg(all(test, loom))]
         drop(self.credit_lock.take());
         drop(self.lock_timer.take());
-        for waker in waking {
-            waker.wake();
+        let wake_len = waking.len();
+        if wake_len > 0 {
+            let force_inline = self.inner.should_force_inline_wake();
+            self.inner
+                .wake_offloader
+                .dispatch_iter(waking, wake_len, force_inline);
         }
         if let Some(wake) = self.post_drop_wake.take() {
             wake();
@@ -615,6 +828,7 @@ struct CoordinatorInner {
     worker_retry_interest: AtomicBool,
     worker_retry_notified: AtomicBool,
     legacy_driver_state_enabled: AtomicBool,
+    wake_offloader: WalWakeOffloader,
     #[cfg(feature = "bench")]
     progress_token_attempts: AtomicU64,
     #[cfg(feature = "bench")]
@@ -3211,6 +3425,7 @@ impl WalV8ParallelCoordinator {
                 worker_retry_interest: AtomicBool::new(false),
                 worker_retry_notified: AtomicBool::new(false),
                 legacy_driver_state_enabled: AtomicBool::new(true),
+                wake_offloader: WalWakeOffloader::new(wake_offload_threshold_from_environment()),
                 #[cfg(feature = "bench")]
                 progress_token_attempts: AtomicU64::new(0),
                 #[cfg(feature = "bench")]
@@ -5976,20 +6191,22 @@ impl WalV8ParallelCoordinator {
         {
             return;
         }
-        let waking = {
+        let mut waking = self.inner.wake_offloader.take_spare();
+        {
             let mut state = self.inner.state.lock();
             self.inner
                 .segment_driver_wakes_pending
                 .store(false, Ordering::Release);
-            std::mem::take(
+            std::mem::swap(
+                &mut waking,
                 state
                     .protocol
                     .segment_driver_wakes
                     .as_mut()
                     .expect("segment driver must own async wake dispatch"),
-            )
-        };
-        Self::dispatch_segment_driver_wakers(waking);
+            );
+        }
+        self.dispatch_segment_driver_wakers(waking);
     }
 
     pub(crate) fn wake_segment_driver_waiters_if_enabled(&self) {
@@ -6000,30 +6217,30 @@ impl WalV8ParallelCoordinator {
         {
             return;
         }
-        let Some(waking) = ({
+        let mut waking = self.inner.wake_offloader.take_spare();
+        let enabled = {
             let mut state = self.inner.state.lock();
             self.inner
                 .segment_driver_wakes_pending
                 .store(false, Ordering::Release);
-            state
-                .protocol
-                .segment_driver_wakes
-                .as_mut()
-                .map(std::mem::take)
-        }) else {
-            return;
+            if let Some(deferred) = state.protocol.segment_driver_wakes.as_mut() {
+                std::mem::swap(&mut waking, deferred);
+                true
+            } else {
+                false
+            }
         };
-        Self::dispatch_segment_driver_wakers(waking);
+        if !enabled {
+            return;
+        }
+        self.dispatch_segment_driver_wakers(waking);
     }
 
-    fn dispatch_segment_driver_wakers(waking: Vec<Waker>) {
+    fn dispatch_segment_driver_wakers(&self, waking: Vec<Waker>) {
         #[cfg(feature = "bench")]
         crate::wal::worker_cpu::count(|w| w.wakeups += waking.len() as u64);
-        for waker in waking {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake())).is_err() {
-                log::error!("v8 segment durability waiter panicked during wake");
-            }
-        }
+        let force_inline = self.inner.should_force_inline_wake();
+        self.inner.wake_offloader.dispatch_vec(waking, force_inline);
     }
 
     #[cfg(test)]
@@ -8793,6 +9010,14 @@ impl CoordinatorInner {
             bytes,
             consumed: false,
         })
+    }
+
+    #[inline]
+    fn should_force_inline_wake(&self) -> bool {
+        self.legacy_driver_state_enabled.load(Ordering::Acquire)
+            || (self.lifecycle_flags.load(Ordering::Acquire)
+                & (COORDINATOR_FLAG_CLOSED | COORDINATOR_FLAG_POISONED))
+                != 0
     }
 
     fn notify_worker_retry_if_interested(&self) {
@@ -17343,5 +17568,86 @@ mod tests {
         );
         assert_eq!(ring.snapshot(capacity)?, before);
         Ok(())
+    }
+
+    #[test]
+    fn wake_offloader_wakes_small_batches_inline_without_spawning_thread() {
+        struct CountWake(Arc<std::sync::atomic::AtomicUsize>);
+        impl std::task::Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let offloader = WalWakeOffloader::new(4);
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let batch: Vec<Waker> = (0..4)
+            .map(|_| Waker::from(Arc::new(CountWake(Arc::clone(&hits)))))
+            .collect();
+        offloader.dispatch_vec(batch, false);
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        assert!(!offloader.spawned.load(Ordering::Acquire));
+
+        let iter_batch: Vec<Waker> = (0..3)
+            .map(|_| Waker::from(Arc::new(CountWake(Arc::clone(&hits)))))
+            .collect();
+        offloader.dispatch_iter(iter_batch, 3, false);
+        assert_eq!(hits.load(Ordering::SeqCst), 7);
+        assert!(!offloader.spawned.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn wake_offloader_offloads_large_batches_and_drains_cleanly_on_drop() {
+        struct CountWake(Arc<std::sync::atomic::AtomicUsize>);
+        impl std::task::Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let offloader = WalWakeOffloader::new(4);
+        for _ in 0..3 {
+            let mut batch = offloader.take_spare();
+            batch.extend((0..16).map(|_| Waker::from(Arc::new(CountWake(Arc::clone(&hits))))));
+            offloader.dispatch_vec(batch, false);
+        }
+        let iter_batch: Vec<Waker> = (0..12)
+            .map(|_| Waker::from(Arc::new(CountWake(Arc::clone(&hits)))))
+            .collect();
+        offloader.dispatch_iter(iter_batch, 12, false);
+        assert!(offloader.spawned.load(Ordering::Acquire));
+        // Dropping joins `wal-waker` after draining every queued waker.
+        drop(offloader);
+        assert_eq!(hits.load(Ordering::SeqCst), 3 * 16 + 12);
+    }
+
+    #[test]
+    fn wake_offloader_force_inline_and_panic_isolation() {
+        struct CountWake(Arc<std::sync::atomic::AtomicUsize>);
+        impl std::task::Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        struct PanicWake;
+        impl std::task::Wake for PanicWake {
+            fn wake(self: Arc<Self>) {
+                panic!("simulated waker panic");
+            }
+        }
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let offloader = WalWakeOffloader::new(2);
+        let inline_batch: Vec<Waker> = (0..8)
+            .map(|_| Waker::from(Arc::new(CountWake(Arc::clone(&hits)))))
+            .collect();
+        offloader.dispatch_vec(inline_batch, true);
+        assert_eq!(hits.load(Ordering::SeqCst), 8);
+        assert!(!offloader.spawned.load(Ordering::Acquire));
+
+        let mut panic_batch: Vec<Waker> = vec![Waker::from(Arc::new(PanicWake))];
+        panic_batch.extend((0..8).map(|_| Waker::from(Arc::new(CountWake(Arc::clone(&hits))))));
+        offloader.dispatch_vec(panic_batch, false);
+        assert!(offloader.spawned.load(Ordering::Acquire));
+        drop(offloader);
+        assert_eq!(hits.load(Ordering::SeqCst), 16);
     }
 }
