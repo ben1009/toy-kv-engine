@@ -15,18 +15,18 @@ See [PR #891](../z3-v8-step3-pr890-other-r5-diag-20261227/README.md) for R5, [PR
    - `c16_1k`: **`70,314.1 → 70,599.2 TPS` (`+0.41%`, `2/3`)**, `worker_cpu_ns_per_op` **`8,631.34 → 8,360.19 ns/op` (`−3.14%`, `3/3`)**, `Max` **`1.130 → 0.942 ms` (`−16.62%`, `2/3`)**.
    - `c512_1k_t8`: **`242,035.2 → 240,556.8 TPS` (`−0.61%`, `1/3`)**, `worker_cpu_ns_per_op` flat (`3,680.15 → 3,677.35 ns/op`, `−0.08%`, `2/3`).
    - `pitr_c512_1k_512m_t8` (watch item): **`226,016.6 → 226,123.3 TPS` (`+0.05%`, `1/3`)**, `P99.9` **`39.126 → 39.133 ms` (`+0.02%`, `1/3`)**, `Max` **`52.885 → 54.763 ms` (`+3.55%`, `1/3`)**.
-2. **Completion and map-heavy stages dropped sharply in Suite 2 diagnostics (`n = 1`)**:
-   - **`completion_ns_per_cqe`**: **`2,992.74 → 2,097.01 ns/CQE` (`−29.9%`)** on `1 KiB`, **`2,065.91 → 1,575.35 ns/CQE` (`−23.7%`)** on `256 B`.
+2. **Completion and map-heavy stages dropped sharply in Suite 2 diagnostics (`n = 1`)** *(R6a evaluated `AHashMap`, scratch reuse, and single-pass `retain` together; individual contributions were not isolated)*:
+   - **`completion_ns_per_cqe`**: **`2,992.74 → 2,097.01 ns/CQE` (`−29.9%`)** on `1 KiB`, **`2,065.91 → 1,575.35 ns/CQE` (`−23.7%`)** on `256 B`. Normalized by sampled `retired_tickets` (`n = 1`, subject to sampling skew), `completion` fell **`430.08 → 419.62 ns/retired_ticket` (`−2.4%`)** on `1 KiB` and **`433.21 → 355.81 ns/retired_ticket` (`−17.9%`)** on `256 B`.
    - **`sqe_stage` (`data_sqes`)**: **`2,082.5 → 1,300.5 ns` (`−37.5%`)** on `1 KiB`, **`1,418.6 → 1,097.3 ns` (`−22.7%`)** on `256 B`.
    - **`group_enqueue` (`groups_enqueued`)**: **`819.1 → 649.3 ns` (`−20.7%`)** on `1 KiB`, **`740.0 → 587.6 ns` (`−20.6%`)** on `256 B`.
    - **`ring_submit` (`data_sqes`)**: **`6,580.6 → 5,934.2 ns` (`−9.8%`)** on `1 KiB`, **`5,275.0 → 4,947.3 ns` (`−6.2%`)** on `256 B`.
    - **`durability` (`durability_groups`)**: **`19,979.4 → 18,858.6 ns` (`−5.6%`)** on `1 KiB`, **`19,061.4 → 18,388.9 ns` (`−3.5%`)** on `256 B`.
-   - Consistent with earlier faster-worker runs (R4), the single-run diagnostics also showed smaller batches per submit/sync: `frames/SQE` **`3.6463 → 2.8667`** (`1 KiB`) / **`1.2294 → 1.1746`** (`256 B`), `tickets/group` **`42.23 → 37.73`** / **`37.17 → 35.18`**, and `fdatasync` **`11,246 → 12,371`** / **`13,805 → 14,615`**. These `n = 1` diagnostics are compatible with the hypothesis that faster completion drains smaller batches and partially offsets CPU savings, which is why R6c batching co-design matters alongside R6a-2 / R6b.
+   - Consistent with earlier faster-worker runs (#872, #889), the single-run diagnostics also showed smaller batches per submit/sync: `DATA SQEs / 1,000 ops` **`95.06 → 122.26` (`+28.6%`)** on `1 KiB` and **`128.07 → 144.70` (`+13.0%`)** on `256 B`, `frames/SQE` **`3.6463 → 2.8667`** (`1 KiB`) / **`1.2294 → 1.1746`** (`256 B`), `tickets/group` (solo-inclusive single-frame point writes: `(packed_tickets + solo_frames) / fsync`) **`42.32 → 37.85` (`−10.6%`)** / **`37.23 → 35.24` (`−5.3%`)**, and `fdatasync` **`11,246 → 12,371`** / **`13,805 → 14,615`**. These `n = 1` diagnostics are compatible with the hypothesis that faster completion drains smaller batches and partially offsets CPU savings (explaining why `−29.9%` per-CQE became `+1.37%` Release TPS), which elevates **R6c** batching co-design to the top priority.
 3. **Release `perf` confirms SipHash-1-3 is completely eliminated**:
    - `<std::hash::random::RandomState as BuildHasher>::hash_one::<&RequestId>` and `<Hasher<Sip13Rounds> as Hasher>::write` dropped from **`0.61%` self (`6.80%` norm user)** on `1 KiB` and **`0.24%` self (`2.96%` norm user)** on `256 B` to **absent (`0.00%`)** in Arm B.
    - Total HashMap/SipHash/AHash self weight (excluding `crc32fast::Hasher`) fell **`0.92% → 0.21%` (`10.27% → 2.70%` norm user, `−73.7%`)** on `1 KiB` and **`0.40% → 0.16%` (`4.93% → 2.16%` norm user, `−56.2%`)** on `256 B`.
    - Allocator (`libc` + `__rustc::__rdl_`/`__rust_`) self weight stayed in the `0.29%–0.37%` range (`3.24% → 4.37%` norm user on `1 KiB`; `4.07% → 4.99%` on `256 B`), dominated by `cfree` (`0.23%–0.28%` self).
-4. **Recommendation**: Keep R6a merged. Proceed next with **R6a-2** (eliminate per-CQE full `group_order` scan in `finish_completed_groups_into`; `RawIterRange` / `group_order` remain visible in `perf`) and then **R6b** (`FrontierWrite` + `Fsync` `IOSQE_IO_LINK` and `setup_defer_taskrun()`) + **R6c** (submit/batching co-design to capture the CPU headroom without shrinking `frames/SQE` and `tickets/group`). No R6a-2 or R6b code changes are included in this PR.
+4. **Recommendation**: Keep R6a merged. Given three rounds of observed batching shrinkage alongside worker speedups (#872, #889, #893), reprioritize the roadmap to **R6c → R6a-2 → R6b → R7 → RFC**: decouple worker CPU speed from I/O submission/batching first (R6c), then eliminate full scans in both Completion (`group_order.retain`) and Enqueue (`self.groups.values().any()`) (R6a-2), followed by independent `IOSQE_IO_LINK` / `setup_defer_taskrun()` evaluation (R6b), `wakeup`/per-ticket lock (R7), and single-WAL multi-worker scaling (RFC). No R6a-2 or R6b code changes are included in this PR.
 
 ## Environment & Provenance
 
@@ -82,12 +82,14 @@ PITR watch item (`pitr_c512_1k_512m_t8`, per-rep):
 | --- | ---: | ---: | ---: | ---: |
 | Diag TPS | 237,392.7 → 233,540.7 | −1.62% | 256,372.5 → 256,926.5 | +0.22% |
 | `completion_ns_per_cqe` (`worker_cpu`) | 2,992.74 → **2,097.01 ns** | **−29.9%** | 2,065.91 → **1,575.35 ns** | **−23.7%** |
+| `completion_ns / retired_ticket` (`worker_cpu`)* | 430.08 → 419.62 ns | −2.4% | 433.21 → **355.81 ns** | −17.9% |
 | `completion` share of `worker_cpu` | 8.56% → **7.49%** | −1.07 pp | 8.43% → **7.07%** | −1.36 pp |
 | `retire_ns_per_ticket` (`worker_cpu`) | 564.60 → 590.47 ns | +4.6% | 546.09 → 552.91 ns | +1.2% |
 | `data_sqes_submitted` | 45,148 → 57,133 | +26.5% | 65,701 → 74,385 | +13.2% |
+| `DATA SQEs / 1,000 ops` | 95.06 → 122.26 | +28.6% | 128.07 → 144.70 | +13.0% |
 | `frames / SQE` | 3.6463 → 2.8667 | −21.4% | 1.2294 → 1.1746 | −4.5% |
 | `fsync_sqe_count` (`fdatasync`) | 11,246 → 12,371 | +10.0% | 13,805 → 14,615 | +5.9% |
-| `tickets / group` | 42.2268 → 37.7258 | −10.7% | 37.1701 → 35.1782 | −5.4% |
+| `tickets / group` (solo-inclusive)† | 42.32 → 37.85 | −10.6% | 37.23 → 35.24 | −5.3% |
 | `worker_solo_deferred_data_frames` | 1,042 → 1,559 | +49.6% | 767 → 861 | +12.3% |
 | `queue_empty` submits | 99.86% → 99.92% | — | 99.99% → 99.99% | — |
 | `inflight_tickets` mean / max | 102.39 / 512 → 93.23 / 512 | — | 91.14 / 446 → 85.93 / 465 | — |
@@ -102,6 +104,9 @@ PITR watch item (`pitr_c512_1k_512m_t8`, per-rep):
 | Sampled `cpu_ns / wall_ns` (busy%) | 94.72% → 95.08% | — | 95.10% → 95.43% | — |
 | Idle `(wall − cpu) / loop` | 2,490.2 → 1,988.6 ns | −20.1% | 1,797.1 → 1,574.1 ns | −12.4% |
 | `cal_ns` (`s_reads/loop`, `a_reads/loop`) | 247 (33.17, 6.51) → 238 (32.57, 5.66) | — | 247 (29.74, 3.15) → 267 (29.79, 3.07) | — |
+
+*\*`completion_ns / retired_ticket` divides sampled `stages.completion.cpu_ns` by sampled `work.retired_tickets` (`n = 1` diag, subject to sampling skew).*
+*†`tickets / group` above uses `(worker_packed_tickets + worker_solo_deferred_data_frames) / worker_fsync_sqe_count`, which is exact here because all runs in this suite are single-frame `wal_async_point` writes (`ops / fsync` is `42.23 → 37.77` on `1 KiB` and `37.16 → 35.17` on `256 B`). Verbatim `runs.csv` preserves the original run's `packed_tickets / fsync` column (`42.2268 → 37.7258` / `37.1701 → 35.1782`). `run_r6a_ab_z3.py` has been updated for future runs to prefer an un-sampled `worker_placed_tickets` counter when available and otherwise fall back to `ops / fsync` so solo tickets are not omitted and multi-frame workloads remain accurate.*
 
 ### Full 21-Stage Worker CPU Attribution (Arm A → Arm B, sorted by `1 KiB` Arm B share)
 
@@ -147,6 +152,8 @@ Remaining `HashMap` / `RawTable` symbols in Arm B:
 - `1 KiB` B (`0.21%` self / `2.70%` norm user): `RawTable<(RequestId, OwnedWrite)>::remove` (`0.05%`), `RawTable<(u64, WalV7Reservation)>::remove` (`0.05%`), `RawTable<(u64, WalV7ResourceCharge)>::remove` (`0.05%`), `HashMap<GroupId, GroupState>` (`0.02%`), `HashMap<RequestId, OwnedWrite>` (`0.02%`), `RawIterRange<(GroupId, GroupState)>` (`0.02%`).
 - `256 B` B (`0.16%` self / `2.16%` norm user): `RawIterRange<(GroupId, GroupState)>` (`0.06%`), `RawTable<(u64, WalV7Reservation)>::remove` (`0.04%`), `HashMap<RequestId, OwnedWrite>` (`0.02%`), `HashMap<u64, GroupId, ahash::RandomState>` (`0.02%`), `RawTable<(u64, WalV7ResourceCharge)>::remove` (`0.02%`).
 
+*Note on `RawIterRange<(GroupId, GroupState)>` attribution*: In `kv-engine/src/wal/parallel/worker.rs`, `enqueue_group` performs two full-map `self.groups.values().any(...)` scans (`worker.rs:2102, 2108`), whereas `finish_completed_groups_into` runs `self.group_order.retain(...)` (`worker.rs:3515`) with per-element `HashMap::get` lookups. `RawIterRange<(GroupId, GroupState)>` is therefore more likely coming from the two `self.groups.values().any(...)` scans in `enqueue_group` rather than from `group_order.retain()` in Completion; this `perf` report cannot directly attribute it to Completion's `group_order` scan.
+
 Top remaining `wal-io-worker` symbols on `1 KiB` Arm B (`perf_c512_1k_t12_b_r1`):
 1. `flush_durable_batch` — `0.51%` (`6.56%` norm user)
 2. `_blake3_compress_in_place_avx512` — `0.47%` (`6.04%`)
@@ -159,8 +166,14 @@ Top remaining `wal-io-worker` symbols on `1 KiB` Arm B (`perf_c512_1k_t12_b_r1`)
 
 ## Next Steps
 
-1. Keep **R6a** (PR #892) as-is; it delivered measurable Release TPS (`+1.37%` / `+1.36%`), lower `worker_cpu_ns_per_op` (`−2.24%` / `−1.16%`), and completely eliminated SipHash-1-3 from the worker loop.
-2. **R6a-2** (next): eliminate per-CQE full `group_order` scan in `finish_completed_groups_into`.
-3. **R6b**: link `FrontierWrite` + `Fsync(DATASYNC)` via `IOSQE_IO_LINK` (with careful short-write, chained-cancel, and error-propagation audit) and evaluate `setup_defer_taskrun()`.
-4. **R6c**: submit/batching co-design so faster worker completion does not shrink `frames/SQE` and `tickets/group`.
-5. Instrument `inflight_groups_mean` in `write-perf` if future rounds need mean group concurrency alongside `inflight_groups_max`.
+Keep **R6a** (PR #892) as-is; it delivered measurable Release TPS (`+1.37%` / `+1.36%`), lower `worker_cpu_ns_per_op` (`−2.24%` / `−1.16%`), and completely eliminated SipHash-1-3 from the worker loop. After observing batching shrinkage across #872, #889, and #893, the revised priority order is:
+
+| Priority | Item | Scope |
+| --- | --- | --- |
+| **1 — R6c** | `writev` & Group Commit batching efficiency | Decouple worker CPU speed from I/O submission/batching so faster workers stop shrinking `frames/SQE` and `tickets/group` (and multiplying `fdatasync` / DATA SQEs per 1,000 ops). |
+| **2 — R6a-2** | Eliminate full scans in Completion & Enqueue | Remove both the per-CQE `group_order.retain()` scan (`worker.rs:3515`) and the two `self.groups.values().any(...)` overlap scans in `enqueue_group` (`worker.rs:2102, 2108`). |
+| **3 — R6b** | `IOSQE_IO_LINK` & `setup_defer_taskrun()` | Independently evaluate linking `FrontierWrite` + `Fsync(DATASYNC)` (with short-write, chained-cancel, and error-propagation audit) and `setup_defer_taskrun()`. |
+| **4 — R7** | `wakeup` & per-ticket lock | Reduce `wakeup` overhead and per-ticket `cell.payload` mutex locking in `TicketProgressRing::update_placed_cell`. |
+| **5 — RFC** | Single-WAL multi-worker | Hardware scaling design with batching efficiency as a core acceptance criterion. |
+
+Instrumentation follow-ups for future runners: emit `inflight_groups_mean` (alongside `inflight_groups_max`) and an un-sampled `worker_placed_tickets` counter in `write-perf`.

@@ -386,7 +386,7 @@ def summarize_worker_cpu_stages(wal: dict) -> dict:
     return out
 
 
-def summarize_wal_batching_deltas(wal: dict) -> dict:
+def summarize_wal_batching_deltas(wal: dict, ops: int | float | None = None) -> dict:
     if not wal.get("wal_io_stable"):
         return {}
     s = wal.get("wal_io_start")
@@ -404,16 +404,22 @@ def summarize_wal_batching_deltas(wal: dict) -> dict:
     data_sqes = delta("worker_data_sqes_submitted")
     packed_frames = delta("worker_packed_data_frames")
     solo_frames = delta("worker_solo_deferred_data_frames")
-    packed_tickets = delta("worker_packed_tickets")
+    placed_tickets = delta("worker_placed_tickets")
     fsync_sqes = delta("worker_fsync_sqe_count")
 
     frames_per_sqe = None
     if data_sqes and data_sqes > 0 and packed_frames is not None and solo_frames is not None:
         frames_per_sqe = round((packed_frames + solo_frames) / data_sqes, 4)
 
+    # worker_packed_tickets omits solo-path tickets, so prefer an un-sampled
+    # placed-ticket counter when available and otherwise fall back to ops / fsync
+    # (which also avoids assuming solo_frames == solo_tickets on multi-frame batches).
     tickets_per_group = None
-    if fsync_sqes and fsync_sqes > 0 and packed_tickets is not None:
-        tickets_per_group = round(packed_tickets / fsync_sqes, 4)
+    if fsync_sqes and fsync_sqes > 0:
+        if placed_tickets is not None:
+            tickets_per_group = round(placed_tickets / fsync_sqes, 4)
+        elif isinstance(ops, (int, float)) and ops > 0:
+            tickets_per_group = round(ops / fsync_sqes, 4)
 
     return {
         "data_sqes_submitted": data_sqes,
@@ -460,7 +466,7 @@ def summarize_run(entry, raw, disk_delta, peak_rss_kib, wall_s, t_stats):
         else None
     )
     stage_stats = summarize_worker_cpu_stages(wal) if entry["suite"] == "diag" else {}
-    batch_stats = summarize_wal_batching_deltas(wal) if entry["suite"] == "diag" else {}
+    batch_stats = summarize_wal_batching_deltas(wal, ops) if entry["suite"] == "diag" else {}
     cpu_ns_per = wal.get("worker_cpu_ns_per") or {}
     occ_samples = wal.get("v8_inflight_tickets_event_sampled_occupancy_samples")
     occ_sum = wal.get("v8_inflight_tickets_event_sampled_occupancy_sum")
