@@ -1044,6 +1044,15 @@ impl<B> WriteGroup<B> {
         Self::new_with_frontiers(tickets, writes, first_offset..allocation_end, &[])
     }
 
+    #[cfg(feature = "bench")]
+    fn first_data_offset(&self) -> u64 {
+        // A reserved FRONTIER may precede the first DATA write.
+        self.writes
+            .first()
+            .expect("validated group has DATA writes")
+            .file_offset
+    }
+
     /// Build a group whose reserved physical span is tiled by DATA writes and
     /// the listed FRONTIER frames. The offsets must be the complete reserved
     /// marker list for this span. Marker writes are completed separately by the
@@ -1395,6 +1404,19 @@ pub(crate) trait DurabilityCqeHandler<B: WorkerBuffer> {
     #[cfg(feature = "bench")]
     fn on_data_sqe_submitted(&mut self, buffers: usize) {
         let _ = buffers;
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_deferred_enqueue(&mut self, _offset: u64) {}
+
+    #[cfg(feature = "bench")]
+    fn on_arrival_stage(
+        &mut self,
+        _state: crate::wal::v8::arrival::Durability,
+        _end: u64,
+        _write_len: usize,
+        _diag: DataSqeStageDiagnostics,
+    ) {
     }
 
     #[cfg(feature = "bench")]
@@ -5233,6 +5255,8 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                     #[cfg(not(feature = "bench"))]
                     let timeline_sample_every = 0;
                     for group in deferred_groups {
+                        #[cfg(feature = "bench")]
+                        let offset = group.first_data_offset();
                         enqueue_worker_placed_group(
                             group,
                             core,
@@ -5241,6 +5265,7 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                         )?;
                         #[cfg(feature = "bench")]
                         {
+                            handler.on_deferred_enqueue(offset);
                             drained_data_groups += 1;
                         }
                     }
@@ -5280,6 +5305,17 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                     handler.on_data_writev_coalesce_event(event);
                 }
             };
+            #[cfg(feature = "bench")]
+            let state = {
+                use crate::wal::v8::arrival::Durability;
+                if core.has_ready_durability_op() {
+                    Durability::Ready
+                } else if core.has_active_durability_op() {
+                    Durability::Inflight
+                } else {
+                    Durability::Idle
+                }
+            };
             core.stage_sqes_into_with_coalescing(
                 available,
                 &mut staged_sqes,
@@ -5301,6 +5337,12 @@ fn run_worker_loop<'h, B: WorkerBuffer>(
                 if let StagedSqe::Data(ref submission) = staged
                     && let Some(handler) = durability_handler.as_deref_mut()
                 {
+                    handler.on_arrival_stage(
+                        state,
+                        submission.file_offset + submission.write_len as u64,
+                        submission.write_len,
+                        submission.writev_diag,
+                    );
                     handler.on_data_sqe_staged(submission.writev_diag);
                 }
                 #[cfg(test)]
@@ -7394,6 +7436,28 @@ mod tests {
             Err(WorkerError::InvalidWriteRange)
         ));
         assert_eq!(core.group_count(), 1);
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn arrival_leading_frontier_is_a_gap_between_data_writes() {
+        use crate::wal::v8::arrival::{Counters, Durability, Probe};
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let group = WriteGroup::new_with_frontiers(
+            1..2,
+            vec![WriteBuffer::new(DropProbe::new(4096, drops), 8192, 4096)],
+            4096..12288,
+            &[4096],
+        )
+        .expect("valid leading FRONTIER");
+        let counters = Counters::default();
+        let mut probe = Probe::default();
+        assert!(probe.stage(Durability::Idle, 1, true, 4096, &counters));
+        probe.enqueue(group.first_data_offset(), &counters);
+        let row = counters.snapshot().idle;
+        assert_eq!(row.offset_gap, 1);
+        assert_eq!(row.contiguous_ns_hist, [0; 9]);
     }
 
     #[test]

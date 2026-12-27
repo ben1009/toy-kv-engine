@@ -14175,6 +14175,7 @@ struct WorkerDurabilityCounters {
     durability_completion_count: AtomicU64,
     data_writev_sqe_count: AtomicU64,
     data_writev_buffers_coalesced: AtomicU64,
+    arrival: super::arrival::Counters,
     writev_len_hist: [AtomicU64; 17],
     ready_frames_at_submit_sum: AtomicU64,
     ready_frames_at_submit_max: AtomicU64,
@@ -14294,6 +14295,8 @@ struct WalV8WorkerDurabilityHandler {
     deferred_frontier_offsets: BTreeSet<u64>,
     next_deferred_file_offset: Option<u64>,
     deferred_retry_after: Option<Instant>,
+    #[cfg(feature = "bench")]
+    arrival_probe: super::arrival::Probe,
     deferred_tail_hold_deadline: Option<(u64, Instant)>,
     deferred_extent_pending_deadline: Option<Instant>,
     #[cfg(feature = "bench")]
@@ -14387,6 +14390,8 @@ impl WalV8WorkerDurabilityHandler {
             deferred_frontier_offsets: BTreeSet::new(),
             next_deferred_file_offset: None,
             deferred_retry_after: None,
+            #[cfg(feature = "bench")]
+            arrival_probe: Default::default(),
             deferred_tail_hold_deadline: None,
             deferred_extent_pending_deadline: None,
             #[cfg(feature = "bench")]
@@ -15405,6 +15410,10 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                         &counters.writev_coalesce_release_target_met
                     }
                     DataWritevCoalesceReleaseReason::DeadlineExpired => {
+                        counters.arrival.expired(
+                            wait_ns,
+                            self.data_writev_coalesce_policy.max_wait.as_nanos() as u64,
+                        );
                         &counters.writev_coalesce_release_deadline_expired
                     }
                     DataWritevCoalesceReleaseReason::InflightZero => {
@@ -15471,6 +15480,62 @@ impl DurabilityCqeHandler<WalV8DataBuffer> for WalV8WorkerDurabilityHandler {
                 .data_writev_buffers_coalesced
                 .fetch_add(buffers as u64, Ordering::Relaxed);
         }
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_deferred_enqueue(&mut self, offset: u64) {
+        self.arrival_probe
+            .enqueue(offset, &self.durability_counters.arrival);
+    }
+
+    #[cfg(feature = "bench")]
+    fn on_arrival_stage(
+        &mut self,
+        state: super::arrival::Durability,
+        end: u64,
+        write_len: usize,
+        diag: crate::wal::parallel_worker::DataSqeStageDiagnostics,
+    ) {
+        let (Some(queue), Some(incoming)) = (&self.deferred_queue, &self.deferred_incoming) else {
+            return;
+        };
+        debug_assert!(write_len.is_multiple_of(WAL_V8_FRAME_LEN));
+        let physical_frames = write_len / WAL_V8_FRAME_LEN;
+        let counters = &self.durability_counters.arrival;
+        let empty = diag.stop_reason == crate::wal::parallel_worker::DataSqeStopReason::QueueEmpty;
+        if !self
+            .arrival_probe
+            .stage(state, physical_frames, empty, end, counters)
+        {
+            return;
+        }
+        let row = &counters.rows[state as usize];
+        let coordinator = &self.state_machine.coordinator;
+        let unplaced = coordinator
+            .admitted_ticket_end()
+            .saturating_sub(coordinator.placed_ticket_end());
+        row.unplaced_sum.fetch_add(unplaced, Ordering::Relaxed);
+        row.no_unplaced
+            .fetch_add(u64::from(unplaced == 0), Ordering::Relaxed);
+        let incoming_count = incoming.len() as u64;
+        let buffered = queue.buffered_len() as u64;
+        row.incoming_sum
+            .fetch_add(incoming_count, Ordering::Relaxed);
+        row.buffered_sum.fetch_add(buffered, Ordering::Relaxed);
+        // Producers can publish between cursor and queue observations.
+        row.unpublished_estimate_sum.fetch_add(
+            unplaced
+                .saturating_sub(incoming_count)
+                .saturating_sub(buffered),
+            Ordering::Relaxed,
+        );
+        row.record_pending_extent(self.pending_extent_tickets.iter());
+        row.head_buffered
+            .fetch_add(u64::from(queue.head_buffered()), Ordering::Relaxed);
+        row.tail_held.fetch_add(
+            u64::from(self.deferred_tail_hold_deadline.is_some()),
+            Ordering::Relaxed,
+        );
     }
 
     #[cfg(feature = "bench")]
@@ -17489,6 +17554,7 @@ impl WalV8LeaderWriter {
             worker_data_writev_coalesce_max_wait_us: 0,
             worker_data_writev_sqe_count: 0,
             worker_data_writev_buffers_coalesced: 0,
+            worker_arrival: Default::default(),
             worker_writev_len_hist: [0; 17],
             worker_ready_frames_at_submit_sum: 0,
             worker_ready_frames_at_submit_max: 0,
@@ -19147,6 +19213,7 @@ impl WalV8ParallelWriter {
             .worker_durability_counters
             .ready_frames_at_submit_max
             .load(Ordering::Relaxed);
+        diagnostics.worker_arrival = self.worker_durability_counters.arrival.snapshot();
         diagnostics.worker_contiguous_ready_frames_sum = self
             .worker_durability_counters
             .contiguous_ready_frames_sum
@@ -53706,6 +53773,66 @@ mod tests {
             );
         }
         reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn arrival_stage_counts_physical_frames_not_write_buffers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wal_path = dir.path().join("arrival_physical_frames.wal");
+        let installed = install_empty(&wal_path, header())?;
+        let writer = match open_parallel_with_progress_mode(
+            &wal_path,
+            &installed,
+            WalV8ProgressMode::Cursor,
+        ) {
+            Ok(writer) => writer,
+            Err(error) if is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping arrival physical frame count test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut handler = WalV8WorkerDurabilityHandler::new(WalV8WorkerDurabilityConfig {
+            coordinator: writer.coordinator.clone(),
+            pending_frontier_offsets: Arc::clone(&writer.io.pending_frontier_offsets),
+            frames_ready: Arc::clone(&writer.io.frames_ready),
+            extent_preallocator: None,
+            extent_preparation: None,
+            progress: Arc::clone(&writer.io.progress),
+            ticket_resources: Arc::clone(&writer.ticket_resources),
+            frontier: Arc::clone(&writer.frontier),
+            has_reservation_owner: false,
+            physical_header_digest: writer.physical_header_digest,
+            initial_prefix_digest: writer.initial_prefix_digest,
+            max_file_size: writer.max_file_size,
+            coalesce_policy: WalV8CoalesceTargetPolicy::Disabled,
+            worker_coalesce_mode: WalV8WorkerCoalesceMode::Dynamic,
+            worker_coordinator_retry_us: 200,
+            worker_critical_path: None,
+            after_publish_before_frontier_update_hook: Arc::new(Mutex::new(None)),
+            on_data_completion_deferred_hook: Arc::new(Mutex::new(None)),
+        });
+        handler.enable_deferred_placement(Arc::new(crossbeam_queue::SegQueue::new()), 0, 16, true);
+        let diag = crate::wal::parallel_worker::DataSqeStageDiagnostics {
+            frames_in_sqe: 1,
+            ready_frames_before: 1,
+            contiguous_ready_frames: 1,
+            stop_reason: crate::wal::parallel_worker::DataSqeStopReason::QueueEmpty,
+            data_sqe_inflight: 0,
+        };
+        handler.on_arrival_stage(
+            crate::wal::v8::arrival::Durability::Idle,
+            4096 + 2 * FRAME_LEN_U64,
+            2 * WAL_V8_FRAME_LEN,
+            diag,
+        );
+        let snap = handler.durability_counters.arrival.snapshot();
+        assert_eq!(snap.idle.sqes, 1);
+        assert_eq!(snap.idle.frames, 2);
         Ok(())
     }
 }

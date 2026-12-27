@@ -4,6 +4,8 @@
 //! preserve the embedded-frontier recovery and compatibility contracts.
 #![allow(dead_code)]
 
+#[cfg(feature = "bench")]
+pub(crate) mod arrival;
 pub(crate) mod codec;
 pub(crate) mod digest;
 pub(crate) mod install;

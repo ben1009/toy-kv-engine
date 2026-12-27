@@ -120,6 +120,11 @@ impl<B> WalV8DeferredPlacementQueue<B> {
         self.next_place_ticket
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) fn head_buffered(&self) -> bool {
+        self.slots[(self.next_place_ticket % self.slots.len() as u64) as usize].is_some()
+    }
+
     pub(crate) fn buffered_len(&self) -> usize {
         self.buffered
     }
