@@ -267,14 +267,12 @@ pub(crate) fn v8_native_batch_sequencer_max_from_env() -> anyhow::Result<usize> 
 }
 
 struct PreparedV8PointPut<'a> {
-    prefixed: Vec<u8>,
     point_scratch: crate::wal::v8::leader::WalV8PointAdmissionScratch<'a>,
     point_buffer_preallocated: bool,
 }
 
 struct AdmittedV8PointPut<'mvcc, 'mem> {
     commit_ts: u64,
-    prefixed: Vec<u8>,
     ticket: Option<u64>,
     frame_job: Option<crate::wal::v8::leader::WalV8FrameJob<'mem>>,
     _unwind_guard: VersionedCommitUnwindGuard<'mvcc>,
@@ -2063,29 +2061,10 @@ impl LsmMvccInner {
         Ok((commit_ts, encoded_key, prefixed, ticket))
     }
 
-    /// Preflight v8 canonical bytes before taking the sequencer, then release
-    /// it immediately after ticket admission so producer hashing and DATA I/O
-    /// can overlap with later commits.
-    fn build_v8_point_batch(user_key: &[u8], value: &[u8]) -> (Vec<u8>, crate::pitr::WalBatch) {
-        let mut prefixed = Vec::with_capacity(1 + value.len());
-        prefixed.push(crate::vlog::KvKind::Inline as u8);
-        prefixed.extend_from_slice(value);
-        let batch = crate::pitr::WalBatch {
-            commit_ts: 1,
-            recorded_at: crate::pitr::RecordedAt { secs: 0, nanos: 0 },
-            entries: vec![crate::pitr::WalEntry::Put {
-                key: user_key.to_vec(),
-                value: prefixed.clone(),
-            }],
-        };
-
-        (prefixed, batch)
-    }
-
     fn prepare_v8_point_put<'a>(
         &self,
-        batch: &'a crate::pitr::WalBatch,
-        prefixed: Vec<u8>,
+        user_key: &'a [u8],
+        prefixed: &'a [u8],
         memtable: &MemTable,
         #[cfg(feature = "bench")] cpu_attribution: &mut Option<
             crate::mem_table::WalCpuAttributionSample<'_>,
@@ -2093,10 +2072,10 @@ impl LsmMvccInner {
     ) -> Result<PreparedV8PointPut<'a>, anyhow::Error> {
         #[cfg(feature = "bench")]
         let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
-        let prepared_result = memtable.prepare_v8_pitr_wal_batch_with_write_class(
-            batch,
+        let prepared_result = memtable.prepare_v8_pitr_wal_point_put(
+            user_key,
+            prefixed,
             crate::pitr::LIVE_WAL_V5_LIMITS,
-            crate::wal::v8::prepare::WalV8WriteClass::Point,
         );
         #[cfg(feature = "bench")]
         if let Some(sample) = cpu_attribution.as_mut() {
@@ -2126,7 +2105,6 @@ impl LsmMvccInner {
         }
 
         Ok(PreparedV8PointPut {
-            prefixed,
             point_scratch,
             point_buffer_preallocated,
         })
@@ -2182,7 +2160,6 @@ impl LsmMvccInner {
         >,
     ) -> Result<AdmittedV8PointPut<'mvcc, 'mem>, anyhow::Error> {
         let PreparedV8PointPut {
-            prefixed,
             point_scratch,
             point_buffer_preallocated,
         } = prepared;
@@ -2296,7 +2273,6 @@ impl LsmMvccInner {
 
         Ok(AdmittedV8PointPut {
             commit_ts,
-            prefixed,
             ticket,
             frame_job,
             _unwind_guard: unwind_guard,
@@ -2311,10 +2287,9 @@ impl LsmMvccInner {
         #[cfg(feature = "bench")] cpu_attribution: &mut Option<
             crate::mem_table::WalCpuAttributionSample<'_>,
         >,
-    ) -> Result<WalPublish, anyhow::Error> {
+    ) -> Result<(u64, Vec<u8>, Option<u64>), anyhow::Error> {
         let AdmittedV8PointPut {
             commit_ts,
-            prefixed,
             ticket,
             frame_job,
             _unwind_guard,
@@ -2373,7 +2348,7 @@ impl LsmMvccInner {
             sample.mark_completed();
         }
 
-        Ok((commit_ts, encoded_key, prefixed, ticket))
+        Ok((commit_ts, encoded_key, ticket))
     }
 
     #[cfg(test)]
@@ -2408,10 +2383,19 @@ impl LsmMvccInner {
         prefixed: Vec<u8>,
         shared_publish_bytes: bool,
     ) -> DeferredBatchPublish {
-        let entry = (
-            bytes::Bytes::from(encoded_key),
+        Self::build_deferred_point_publish_bytes(
+            encoded_key,
             bytes::Bytes::from(prefixed),
-        );
+            shared_publish_bytes,
+        )
+    }
+
+    pub(crate) fn build_deferred_point_publish_bytes(
+        encoded_key: Vec<u8>,
+        prefixed: bytes::Bytes,
+        shared_publish_bytes: bool,
+    ) -> DeferredBatchPublish {
+        let entry = (bytes::Bytes::from(encoded_key), prefixed);
         if shared_publish_bytes {
             DeferredBatchPublish::from_entries_without_refs(vec![entry])
         } else {
@@ -2470,7 +2454,9 @@ impl LsmMvccInner {
         let mut cpu_attribution = profile.begin_wal_cpu_attribution_sample(8, 1);
         #[cfg(feature = "bench")]
         let phase_timer = WalCpuPhaseTimer::start(cpu_attribution.is_some());
-        let (prefixed, batch) = Self::build_v8_point_batch(user_key, value);
+        let mut prefixed = Vec::with_capacity(1 + value.len());
+        prefixed.push(crate::vlog::KvKind::Inline as u8);
+        prefixed.extend_from_slice(value);
         #[cfg(feature = "bench")]
         if let Some(sample) = cpu_attribution.as_mut() {
             let (wall_ns, cpu_ns) = phase_timer.finish();
@@ -2479,8 +2465,8 @@ impl LsmMvccInner {
         }
 
         let mut prepared = self.prepare_v8_point_put(
-            &batch,
-            prefixed,
+            user_key,
+            &prefixed,
             memtable,
             #[cfg(feature = "bench")]
             &mut cpu_attribution,
@@ -2506,13 +2492,14 @@ impl LsmMvccInner {
         )?;
         on_admitted(admitted.commit_ts);
 
-        self.finish_v8_point_put_submission(
+        let (commit_ts, encoded_key, ticket) = self.finish_v8_point_put_submission(
             user_key,
             admitted,
             memtable,
             #[cfg(feature = "bench")]
             &mut cpu_attribution,
-        )
+        )?;
+        Ok((commit_ts, encoded_key, prefixed, ticket))
     }
 
     async fn admit_v8_point_put_batched<'mvcc, 'mem>(
@@ -2617,7 +2604,6 @@ impl LsmMvccInner {
                         mvcc_guard.disarm();
                         return Ok(AdmittedV8PointPut {
                             commit_ts,
-                            prefixed: prepared.prefixed,
                             ticket,
                             frame_job,
                             _unwind_guard: unwind_guard,
@@ -2911,7 +2897,6 @@ impl LsmMvccInner {
                 mvcc_guard.disarm();
                 Ok(AdmittedV8PointPut {
                     commit_ts: base_ts,
-                    prefixed: prepared.prefixed,
                     ticket,
                     frame_job,
                     _unwind_guard: unwind_guard,
@@ -2927,16 +2912,27 @@ impl LsmMvccInner {
     /// Execute a V8 Native Async point put directly on the Tokio task using the
     /// original synchronous `Mutex` sequencer, offloading only slow tail
     /// reclamation and pending extent preparation to `BlockingExecutor::run_wal_io`.
+    ///
+    /// `input.1` must already be prefixed with [`crate::vlog::KvKind::Inline`].
     pub(crate) async fn write_v8_point_direct_tokio(
         &self,
         storage: &crate::lsm_storage::LsmStorageInner,
         memtable: &Arc<MemTable>,
         input: (&[u8], &[u8]),
         credit: crate::wal::v8::parallel::WalV8AsyncResourceCredit,
-        admission: &Arc<crate::lsm_storage::AdmissionGuard>,
+        admission: &mut crate::lsm_storage::native_write::NativeAdmission,
         on_admitted: impl FnOnce(),
-    ) -> anyhow::Result<Option<(WalPublish, crate::lsm_storage::write_gate::MemtableLease)>> {
-        let (key, value) = input;
+    ) -> anyhow::Result<
+        Option<(
+            (u64, Vec<u8>, Option<u64>),
+            crate::lsm_storage::write_gate::MemtableLease,
+        )>,
+    > {
+        let (key, prefixed) = input;
+        debug_assert!(
+            prefixed.first() == Some(&(crate::vlog::KvKind::Inline as u8)),
+            "write_v8_point_direct_tokio expects inline-prefixed value bytes"
+        );
         let Some(lease) = storage.active_memtable_lock.try_read_lease() else {
             drop(credit);
             return Ok(None);
@@ -2946,11 +2942,10 @@ impl LsmMvccInner {
             drop(lease);
             return Ok(None);
         }
-        let (prefixed, batch) = Self::build_v8_point_batch(key, value);
         #[cfg(feature = "bench")]
         let prep_started = std::time::Instant::now();
         let mut prepared = self.prepare_v8_point_put(
-            &batch,
+            key,
             prefixed,
             memtable,
             #[cfg(feature = "bench")]
@@ -2964,7 +2959,7 @@ impl LsmMvccInner {
                     .write_profile
                     .direct_tokio_reclaim_dispatches
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let io_admission = Arc::clone(admission);
+                let io_admission = admission.share();
                 let (resources, lease) = storage
                     .blocking
                     .run_wal_io(move || {
@@ -3081,7 +3076,7 @@ impl LsmMvccInner {
                         .direct_tokio_extent_miss_dispatches
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let work = pending.into_work();
-                    let io_admission = Arc::clone(admission);
+                    let io_admission = admission.share();
                     let (result, returned_lease) = storage
                         .blocking
                         .run_wal_io_with_slot(slot, move || {

@@ -365,6 +365,44 @@ impl<'a, R> PreparedWalV8Batch<'a, R> {
         })
     }
 
+    pub(crate) fn preflight_point_put<F>(
+        key: &'a [u8],
+        value: &'a [u8],
+        limits: WalV5Limits,
+        reserve_preparation: F,
+    ) -> Result<PreparedWalV8Batch<'a, R>>
+    where
+        F: FnOnce(u64) -> Result<R>,
+    {
+        let preparation_reservation = reserve_preparation(0)?;
+        let canonical = CanonicalWalEntryStream::new_point_put(key, value, limits)?;
+        let logical_batch_bytes = codec::WAL_V8_LOGICAL_BATCH_HEADER_LEN
+            .checked_add(canonical.data_len())
+            .context("v8 logical batch length overflows")?;
+        let logical_batch_bytes_u64 =
+            u64::try_from(logical_batch_bytes).context("v8 logical batch length exceeds u64")?;
+        let fragment_count = codec::data_fragment_count(logical_batch_bytes_u64)
+            .context("v8 logical batch length is outside wire bounds")?;
+        let frame_buffer_bytes = usize::try_from(fragment_count)?
+            .checked_mul(codec::WAL_V8_FRAME_LEN)
+            .context("v8 DATA frame buffer length overflows")?;
+
+        Ok(PreparedWalV8Batch {
+            canonical,
+            limits,
+            commit_ts: 1,
+            recorded_at: RecordedAt { secs: 0, nanos: 0 },
+            write_class: WalV8WriteClass::Point,
+            logical_batch_bytes,
+            preparation_buffer_bytes: 0,
+            #[cfg(feature = "bench")]
+            operation_count: 1,
+            fragment_count,
+            frame_buffer_bytes,
+            preparation_reservation,
+        })
+    }
+
     pub(crate) fn logical_batch_bytes(&self) -> usize {
         self.logical_batch_bytes
     }
