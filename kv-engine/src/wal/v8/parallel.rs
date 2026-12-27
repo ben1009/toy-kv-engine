@@ -60,9 +60,12 @@ pub(crate) const MAX_PARALLEL_INFLIGHT_TICKETS: usize = 1024;
 /// strict FIFO order on every claim, cancel, or release to preserve liveness.
 const MAX_UNCLAIMED_CREDIT_GRANTS: usize = 64;
 /// Default minimum batch size required to offload async `Waker::wake()` calls
-/// onto the lazy `"wal-waker"` helper thread. Small batches (C=1 / C=16) wake
-/// inline with zero cross-thread handoff latency.
-const DEFAULT_WAKE_OFFLOAD_THRESHOLD: usize = 4;
+/// onto the lazy `"wal-waker"` helper thread. Disabled (`0`, wake inline) by
+/// default after the R7b Z3 single-SSD A/B
+/// (`docs/wal/benchmarks/z3-v8-step3-pr904-r7b-ab-20261227/`), which showed
+/// offloading regressed 256 B (−4.36%) and C16 (−4.33%) release throughput;
+/// remains opt-in via `TOYKV_WAL_V8_WAKE_OFFLOAD_THRESHOLD`.
+const DEFAULT_WAKE_OFFLOAD_THRESHOLD: usize = 0;
 const WAKE_OFFLOAD_THRESHOLD_ENV: &str = "TOYKV_WAL_V8_WAKE_OFFLOAD_THRESHOLD";
 
 fn wake_offload_threshold_from_environment() -> usize {
@@ -262,6 +265,7 @@ impl Drop for WalWakeOffloader {
         }
         self.state.cvar.notify_all();
         if let Some(handle) = self.thread.get_mut().take()
+            && handle.thread().id() != std::thread::current().id()
             && let Err(panic) = handle.join()
         {
             log::error!("wal-waker thread panicked during shutdown: {panic:?}");
@@ -17649,5 +17653,24 @@ mod tests {
         assert!(offloader.spawned.load(Ordering::Acquire));
         drop(offloader);
         assert_eq!(hits.load(Ordering::SeqCst), 16);
+    }
+
+    #[test]
+    fn wake_offloader_default_disables_offloading_and_wakes_inline() {
+        struct CountWake(Arc<std::sync::atomic::AtomicUsize>);
+        impl std::task::Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        assert_eq!(DEFAULT_WAKE_OFFLOAD_THRESHOLD, 0);
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let offloader = WalWakeOffloader::new(DEFAULT_WAKE_OFFLOAD_THRESHOLD);
+        let batch: Vec<Waker> = (0..16)
+            .map(|_| Waker::from(Arc::new(CountWake(Arc::clone(&hits)))))
+            .collect();
+        offloader.dispatch_vec(batch, false);
+        assert_eq!(hits.load(Ordering::SeqCst), 16);
+        assert!(!offloader.spawned.load(Ordering::Acquire));
     }
 }
