@@ -283,7 +283,7 @@ def run_cmd_with_rusage(cmd, *, env, stdout_path: Path, stderr_path: Path, sampl
         else:
             perf_prefix, perf_data_path, perf_log_path, delay_s, dur_s = perf_attach
             time.sleep(delay_s)
-            if proc.poll() is None:
+            if proc_alive_not_zombie(proc.pid):
                 with perf_data_path.open("wb") as pdata_f, perf_log_path.open("w") as plog_f:
                     rec = subprocess.Popen(
                         [
@@ -430,18 +430,22 @@ def summarize_wal_batching_deltas(wal: dict, ops: int | float | None = None) -> 
 
 
 def extract_mutex_stats(raw: dict) -> dict:
-    md = raw.get("record", {}).get("mutex_lock_diagnostics") or raw.get("mutex_lock_diagnostics") or {}
-    kinds = md.get("kinds") if isinstance(md, dict) else None
+    res = raw.get("record", {}).get("result") or raw.get("result") or raw
+    md = (
+        res.get("mutex_lock_diagnostics")
+        or raw.get("record", {}).get("mutex_lock_diagnostics")
+        or raw.get("mutex_lock_diagnostics")
+        or {}
+    )
+    locks = md.get("locks") if isinstance(md, dict) else None
     out = {}
-    if isinstance(kinds, list):
-        for k in kinds:
-            name = k.get("kind")
-            if name in ("ReservationOwnerRetire", "ResourceLedgerRetire"):
-                out[name] = k
-    elif isinstance(kinds, dict):
-        for name in ("ReservationOwnerRetire", "ResourceLedgerRetire"):
-            if name in kinds:
-                out[name] = kinds[name]
+    if isinstance(locks, list):
+        for entry in locks:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            if name in ("reservation_owner_retire", "resource_ledger_retire"):
+                out[name] = entry
     return out
 
 
@@ -720,9 +724,15 @@ def main() -> int:
             disk_delta = diff_diskstats(ds_before, ds_after)
 
             perf_self_bytes = 0
+            perf_children_bytes = 0
+            perf_report_rcs: dict[str, int] = {}
+            perf_ok = True
+            perf_data_preserved_path = None
             if is_perf and perf_root is not None:
+                perf_ok = False
                 pdata = perf_root / "perf.data"
-                if pdata.exists() and pdata.stat().st_size > 0:
+                pdata_has_bytes = pdata.exists() and pdata.stat().st_size > 0
+                if perf_rc == 0 and pdata_has_bytes:
                     for fname, extra_args in (
                         ("perf-worker-self.txt", ["--no-children"]),
                         ("perf-worker-children.txt", ["--children", "--percent-limit", "0.5"]),
@@ -733,14 +743,34 @@ def main() -> int:
                                 ["perf", "report", "--stdio", *extra_args, "--comms", "wal-io-worker", "--demangle", "-i", str(pdata)],
                                 stdout=rep_f, stderr=rep_err_f, check=False,
                             )
-                        if rr.returncode != 0 or out_rep.stat().st_size == 0:
+                        final_rc = rr.returncode
+                        if final_rc != 0 or out_rep.stat().st_size == 0:
                             with out_rep.open("w") as rep_f, (run_dir / "perf-report.stderr").open("a") as rep_err_f:
-                                subprocess.run(
+                                rr2 = subprocess.run(
                                     [*perf_prefix, "perf", "report", "-f", "--stdio", *extra_args, "--comms", "wal-io-worker", "--demangle", "-i", str(pdata)],
                                     stdout=rep_f, stderr=rep_err_f, check=False,
                                 )
-                    perf_self_bytes = (run_dir / "perf-worker-self.txt").stat().st_size
-                shutil.rmtree(perf_root, ignore_errors=True)
+                            final_rc = rr2.returncode
+                        perf_report_rcs[fname] = final_rc
+                    self_path = run_dir / "perf-worker-self.txt"
+                    children_path = run_dir / "perf-worker-children.txt"
+                    perf_self_bytes = self_path.stat().st_size if self_path.exists() else 0
+                    perf_children_bytes = children_path.stat().st_size if children_path.exists() else 0
+                    perf_ok = (
+                        perf_report_rcs.get("perf-worker-self.txt") == 0
+                        and perf_report_rcs.get("perf-worker-children.txt") == 0
+                        and perf_self_bytes > 0
+                        and perf_children_bytes > 0
+                    )
+                if perf_ok:
+                    shutil.rmtree(perf_root, ignore_errors=True)
+                elif pdata_has_bytes:
+                    preserved = run_dir / "perf.data"
+                    shutil.move(str(pdata), str(preserved))
+                    perf_data_preserved_path = str(preserved)
+                    shutil.rmtree(perf_root, ignore_errors=True)
+                else:
+                    shutil.rmtree(perf_root, ignore_errors=True)
 
             meta = {
                 "run_id": run_id,
@@ -754,6 +784,8 @@ def main() -> int:
                 "source_sha": binfo["sha"],
                 "rc": rc,
                 "perf_rc": perf_rc,
+                "perf_ok": perf_ok,
+                "perf_report_rcs": perf_report_rcs,
                 "wall_s": wall_s,
                 "peak_rss_kib": peak_rss_kib,
                 "effective_cpus": effective_cpus,
@@ -763,13 +795,24 @@ def main() -> int:
                 "thread_stats": t_stats,
                 "toykv_env": entry["toykv_env"],
                 "perf_self_bytes": perf_self_bytes,
+                "perf_children_bytes": perf_children_bytes,
+                "perf_data_preserved_path": perf_data_preserved_path,
             }
             (run_dir / "run-metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
-            if rc != 0:
+            if rc != 0 or (is_perf and not perf_ok):
                 stderr_tail = (run_dir / "stderr.log").read_text()[-1500:]
                 failed = True
-                error_msg = f"Run {run_id} rc={rc}: {stderr_tail}" if error_msg is None else f"{error_msg} | {run_id} rc={rc}"
-                print(f"  -> {run_id}: FAILED rc={rc}", flush=True)
+                reason = (
+                    f"rc={rc}: {stderr_tail}"
+                    if rc != 0
+                    else (
+                        f"perf failed (perf_rc={perf_rc}, report_rcs={perf_report_rcs}, "
+                        f"self_b={perf_self_bytes}, children_b={perf_children_bytes}, "
+                        f"preserved={perf_data_preserved_path})"
+                    )
+                )
+                error_msg = f"Run {run_id} {reason}" if error_msg is None else f"{error_msg} | {run_id} {reason}"
+                print(f"  -> {run_id}: FAILED ({reason[:200]})", flush=True)
                 shutil.rmtree(db_dir, ignore_errors=True)
                 continue
             raw = extract_json_stdout((run_dir / "stdout.json").read_text())
