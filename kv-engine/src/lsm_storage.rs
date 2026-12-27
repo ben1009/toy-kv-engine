@@ -12997,11 +12997,48 @@ impl KvEngine {
                 value != crate::mvcc::TOMBSTONE_VALUE,
                 "value must not be the tombstone marker byte (0x02)"
             );
+            LsmStorageInner::validate_key_size(key)?;
+            let guard = self.inner.lifecycle.admit_write()?;
+            if let Some(owner) = self
+                .inner
+                .weak_engine
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+            {
+                let runtime = tokio::runtime::Handle::try_current()
+                    .context("native async writes require an active Tokio runtime")?;
+                let shared = LsmStorageInner::use_owned_batch_publish(1);
+                #[cfg(feature = "bench")]
+                let started = std::time::Instant::now();
+                let key = Bytes::copy_from_slice(key);
+                let mut prefixed_buf = Vec::with_capacity(1 + value.len());
+                prefixed_buf.push(crate::vlog::KvKind::Inline as u8);
+                prefixed_buf.extend_from_slice(value);
+                let prefixed = Bytes::from(prefixed_buf);
+                #[cfg(feature = "bench")]
+                owner
+                    .inner
+                    .write_profile
+                    .record_batch_build_ns(started.elapsed().as_nanos() as u64);
+                return crate::future_ext::InlineOrDetach::new(runtime, async move {
+                    owner
+                        .inner
+                        .write_point_put_native_owned(key, prefixed, shared, guard)
+                        .await
+                })
+                .await;
+            }
+            let inner = self.inner.clone();
+            let key = key.to_vec();
+            let value = value.to_vec();
             return self
-                .write_batch_async_with_origin(
-                    &[WriteBatchRecord::Put(key, value)],
-                    native_write::NativeWriteOrigin::PointPut,
-                )
+                .inner
+                .blocking
+                .run_result(move || {
+                    let _guard = guard;
+
+                    inner.put_admitted(&key, &value)
+                })
                 .await;
         }
         let guard = self.inner.lifecycle.admit_write()?;

@@ -3479,6 +3479,23 @@ impl Wal {
         self.preflight_v8_leader_batch_with_write_class_and_credit(batch, limits, write_class, None)
     }
 
+    pub(crate) fn preflight_v8_leader_point_put<'a>(
+        &self,
+        key: &'a [u8],
+        value: &'a [u8],
+        limits: crate::pitr::WalV5Limits,
+    ) -> Result<v8::leader::WalV8PreparedBatch<'a>> {
+        ensure!(
+            self.format_version == WAL_FORMAT_VERSION_V8,
+            "v8 point put preflight selected for format {}",
+            self.format_version
+        );
+        self.v8_parallel
+            .as_ref()
+            .context("v8 point put preflight requires a Parallel v8 WAL")?
+            .preflight_point_put(key, value, limits, None)
+    }
+
     pub(crate) fn preflight_v8_leader_batch_with_write_class_and_credit<'a>(
         &self,
         batch: &'a crate::pitr::WalBatch,

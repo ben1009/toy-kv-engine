@@ -19652,6 +19652,38 @@ impl WalV8ParallelWriter {
         })
     }
 
+    pub(crate) fn preflight_point_put<'a>(
+        &self,
+        key: &'a [u8],
+        value: &'a [u8],
+        limits: WalV5Limits,
+        credit: Option<&mut crate::wal::v8::parallel::WalV8AsyncResourceCredit>,
+    ) -> Result<WalV8PreparedBatch<'a>> {
+        ensure!(!self.is_poisoned(), "v8 Parallel WAL is poisoned");
+        let limits = bounded_limits(limits);
+
+        WalV8PreparedBatch::preflight_point_put(key, value, limits, |bytes| {
+            ensure!(
+                bytes <= self.max_file_size,
+                WalV8LeaderCapacityError::GroupExceedsAdmissionWindow
+            );
+            let source = self
+                .reservation_owner
+                .as_ref()
+                .map(|owner| owner.reserve_preparation_buffer(bytes))
+                .transpose()?
+                .flatten();
+            let coordinator = self
+                .coordinator
+                .reserve_preparation_with_credit(bytes, credit)?;
+
+            Ok(WalV8PreflightReservation {
+                _coordinator: coordinator,
+                _source: source,
+            })
+        })
+    }
+
     /// Admit, encode and write one ticket without serializing it behind other
     /// producers. The caller returns only after its ticket is covered by a
     /// successful embedded FRONTIER and WAL sync.

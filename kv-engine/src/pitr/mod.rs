@@ -492,10 +492,15 @@ pub(crate) fn encode_v5_batch_into(
 }
 
 /// A validated, borrowed canonical RFC 023 entry stream for a v7 logical batch.
+enum CanonicalWalSource<'a> {
+    Batch(&'a WalBatch),
+    PointPut { key: &'a [u8], value: &'a [u8] },
+}
+
 /// Only the bounded point-operation index is allocated during preparation;
 /// surviving keys and values are checked before allocating any encoded bytes.
 pub(crate) struct CanonicalWalEntryStream<'a> {
-    batch: &'a WalBatch,
+    source: CanonicalWalSource<'a>,
     last_point: Vec<(&'a [u8], usize)>,
     data_len: usize,
     entry_count: u32,
@@ -544,6 +549,33 @@ impl<'a> CanonicalWalEntryStream<'a> {
             .count())
     }
 
+    pub(crate) fn new_point_put(
+        key: &'a [u8],
+        value: &'a [u8],
+        limits: WalV5Limits,
+    ) -> Result<Self> {
+        let limits = limits.validate()?;
+        ensure!(
+            1 <= limits.max_input_entry_count,
+            "v5 input entry count exceeds configured limit"
+        );
+        ensure!(
+            1 <= limits.max_entry_count,
+            "v5 entry count exceeds configured limit"
+        );
+        let data_len = encoded_put_len(key, value, limits)?;
+        ensure!(
+            data_len <= limits.max_batch_data_bytes,
+            "v5 batch data exceeds configured limit"
+        );
+        Ok(Self {
+            source: CanonicalWalSource::PointPut { key, value },
+            last_point: Vec::new(),
+            data_len,
+            entry_count: 1,
+        })
+    }
+
     pub(crate) fn new(batch: &'a WalBatch, limits: WalV5Limits) -> Result<Self> {
         let limits = limits.validate()?;
         let point_index_capacity = Self::point_index_capacity(batch, limits)?;
@@ -582,7 +614,7 @@ impl<'a> CanonicalWalEntryStream<'a> {
             last_point.truncate(write);
         }
         let mut stream = Self {
-            batch,
+            source: CanonicalWalSource::Batch(batch),
             last_point,
             data_len: 0,
             entry_count: 0,
@@ -618,8 +650,11 @@ impl<'a> CanonicalWalEntryStream<'a> {
     }
 
     fn entries(&self) -> impl Iterator<Item = &WalEntry> {
-        self.batch
-            .entries
+        let entries = match self.source {
+            CanonicalWalSource::Batch(batch) => batch.entries.as_slice(),
+            CanonicalWalSource::PointPut { .. } => &[],
+        };
+        entries
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| match entry {
@@ -645,10 +680,18 @@ impl<'a> CanonicalWalEntryStream<'a> {
         );
 
         let mut hasher = crc32fast::Hasher::new();
-        let mut pos = 0;
-        for entry in self.entries() {
-            pos = write_entry_into(dst, pos, entry, &mut hasher)?;
-        }
+        let pos = match self.source {
+            CanonicalWalSource::Batch(_) => {
+                let mut pos = 0;
+                for entry in self.entries() {
+                    pos = write_entry_into(dst, pos, entry, &mut hasher)?;
+                }
+                pos
+            }
+            CanonicalWalSource::PointPut { key, value } => {
+                write_kind_fields_into(dst, 0, 1, &[key, value], &mut hasher)?
+            }
+        };
         ensure!(
             pos == self.data_len,
             "v5 entry stream length changed while encoding"
@@ -677,11 +720,18 @@ impl<'a> CanonicalWalEntryStream<'a> {
         let mut crc = crc32fast::Hasher::new();
         let mut pos = 0;
         let mut observed_pos = 0;
-        for entry in self.entries() {
-            pos = write_entry_into(dst, pos, entry, &mut crc)?;
-            if pos - observed_pos >= WAL_V8_OBSERVER_CHUNK_BYTES {
-                observe(&dst[observed_pos..pos])?;
-                observed_pos = pos;
+        match self.source {
+            CanonicalWalSource::Batch(_) => {
+                for entry in self.entries() {
+                    pos = write_entry_into(dst, pos, entry, &mut crc)?;
+                    if pos - observed_pos >= WAL_V8_OBSERVER_CHUNK_BYTES {
+                        observe(&dst[observed_pos..pos])?;
+                        observed_pos = pos;
+                    }
+                }
+            }
+            CanonicalWalSource::PointPut { key, value } => {
+                pos = write_kind_fields_into(dst, 0, 1, &[key, value], &mut crc)?;
             }
         }
         if observed_pos < pos {
@@ -728,6 +778,16 @@ fn write_entry_into(
         WalEntry::PointDelete { key } => (2, &[key.as_slice()]),
         WalEntry::RangeDelete { start, end } => (3, &[start.as_slice(), end.as_slice()]),
     };
+    write_kind_fields_into(dst, pos, kind, fields, hasher)
+}
+
+fn write_kind_fields_into(
+    dst: &mut [u8],
+    pos: usize,
+    kind: u8,
+    fields: &[&[u8]],
+    hasher: &mut crc32fast::Hasher,
+) -> Result<usize> {
     let payload_len: usize = fields.iter().map(|field| 4 + field.len()).sum();
     let mut header = [0_u8; 6];
     header[0] = kind;
@@ -1261,15 +1321,19 @@ fn batch_data_len(batch: &WalBatch, limits: WalV5Limits) -> Result<usize> {
     Ok(data_len)
 }
 
+fn encoded_put_len(key: &[u8], value: &[u8], limits: WalV5Limits) -> Result<usize> {
+    validate_field_len(key, limits.max_key_bytes, "key")?;
+    validate_field_len(value, limits.max_value_bytes, "value")?;
+    let payload_len = 8_usize
+        .checked_add(key.len())
+        .and_then(|length| length.checked_add(value.len()))
+        .context("v5 entry payload size overflow")?;
+    payload_len.checked_add(6).context("v5 entry size overflow")
+}
+
 fn encoded_entry_len(entry: &WalEntry, limits: WalV5Limits) -> Result<usize> {
     let payload_len = match entry {
-        WalEntry::Put { key, value } => {
-            validate_field_len(key, limits.max_key_bytes, "key")?;
-            validate_field_len(value, limits.max_value_bytes, "value")?;
-            8_usize
-                .checked_add(key.len())
-                .and_then(|length| length.checked_add(value.len()))
-        }
+        WalEntry::Put { key, value } => return encoded_put_len(key, value, limits),
         WalEntry::PointDelete { key } => {
             validate_field_len(key, limits.max_key_bytes, "key")?;
             4_usize.checked_add(key.len())
@@ -2226,5 +2290,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn canonical_wal_entry_stream_point_put_matches_batch_byte_for_byte() {
+        let key = b"point-key";
+        let value = b"\x00inline-value-payload";
+        let limits = LIVE_WAL_V5_LIMITS;
+        let batch = WalBatch {
+            commit_ts: 1,
+            recorded_at: RecordedAt { secs: 0, nanos: 0 },
+            entries: vec![WalEntry::Put {
+                key: key.to_vec(),
+                value: value.to_vec(),
+            }],
+        };
+
+        let from_batch = CanonicalWalEntryStream::new(&batch, limits).unwrap();
+        let from_point = CanonicalWalEntryStream::new_point_put(key, value, limits).unwrap();
+        assert_eq!(from_point.data_len(), from_batch.data_len());
+        assert_eq!(from_point.entry_count(), from_batch.entry_count());
+
+        let mut buf_batch = vec![0_u8; from_batch.data_len()];
+        let mut buf_point = vec![0_u8; from_point.data_len()];
+        assert_eq!(
+            from_point.encode_into(&mut buf_point).unwrap(),
+            from_batch.encode_into(&mut buf_batch).unwrap()
+        );
+        assert_eq!(buf_point, buf_batch);
+
+        let mut obs_batch = Vec::new();
+        let mut obs_point = Vec::new();
+        let mut out_batch = vec![0_u8; from_batch.data_len()];
+        let mut out_point = vec![0_u8; from_point.data_len()];
+        let res_batch = from_batch
+            .encode_into_with_observer(&mut out_batch, |chunk| {
+                obs_batch.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        let res_point = from_point
+            .encode_into_with_observer(&mut out_point, |chunk| {
+                obs_point.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(res_point, res_batch);
+        assert_eq!(out_point, out_batch);
+        assert_eq!(obs_point, obs_batch);
     }
 }

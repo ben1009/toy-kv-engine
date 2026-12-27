@@ -33,6 +33,39 @@ impl Drop for AdmittedCommit {
     }
 }
 
+/// Holds a write admission guard uniquely on the fast path and promotes it to
+/// `Arc<AdmissionGuard>` only when work is offloaded to a blocking executor or
+/// retried through a shared path.
+pub(crate) enum NativeAdmission {
+    Owned(Option<AdmissionGuard>),
+    Shared(Arc<AdmissionGuard>),
+}
+
+impl NativeAdmission {
+    pub(crate) fn new(guard: AdmissionGuard) -> Self {
+        Self::Owned(Some(guard))
+    }
+
+    pub(crate) fn share(&mut self) -> Arc<AdmissionGuard> {
+        match self {
+            Self::Owned(slot) => {
+                let guard = slot.take().expect("NativeAdmission guard already consumed");
+                let shared = Arc::new(guard);
+                *self = Self::Shared(Arc::clone(&shared));
+                shared
+            }
+            Self::Shared(shared) => Arc::clone(shared),
+        }
+    }
+
+    pub(crate) fn into_arc(self) -> Arc<AdmissionGuard> {
+        match self {
+            Self::Owned(slot) => Arc::new(slot.expect("NativeAdmission guard already consumed")),
+            Self::Shared(shared) => shared,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NativeWriteOrigin {
     PointPut,
@@ -227,18 +260,18 @@ impl LsmStorageInner {
         Ok(())
     }
 
-    async fn write_point_put_native_v8(
+    async fn write_point_put_native_v8_owned(
         self: &Arc<Self>,
         mvcc: &Arc<LsmMvccInner>,
-        entries: &[(Bytes, Bytes, BatchEntryKind)],
+        key: &Bytes,
+        prefixed: &Bytes,
         shared_publish_bytes: bool,
-        admission: &Arc<AdmissionGuard>,
+        admission: &mut NativeAdmission,
     ) -> Result<bool> {
-        let (key, value) = extract_inline_point_put_entry(entries)?;
         let reserved_bytes =
             crate::wal::v8::prepare::PreparedWalV8Batch::<()>::point_put_reserved_bytes(
                 key.len(),
-                value.len(),
+                prefixed.len() - 1,
             )?;
         let mut retries = 0;
 
@@ -304,7 +337,7 @@ impl LsmStorageInner {
                     .write_v8_point_direct_tokio(
                         self,
                         &snapshot_memtable,
-                        (&key, &value),
+                        (key.as_ref(), prefixed.as_ref()),
                         credit,
                         admission,
                         || {
@@ -314,15 +347,15 @@ impl LsmStorageInner {
                     )
                     .await;
                 match result {
-                    Ok(Some(((timestamp, encoded_key, prefixed, ticket), lease))) => {
+                    Ok(Some(((timestamp, encoded_key, ticket), lease))) => {
                         let commit = AdmittedCommit {
                             mvcc: Arc::clone(mvcc),
                             timestamp,
                             finished: false,
                         };
-                        let data = LsmMvccInner::build_deferred_point_publish(
+                        let data = LsmMvccInner::build_deferred_point_publish_bytes(
                             encoded_key,
-                            prefixed,
+                            prefixed.clone(),
                             shared_publish_bytes,
                         );
                         NativeV8PointAttempt::Admitted {
@@ -348,9 +381,9 @@ impl LsmStorageInner {
             } else {
                 let inner = Arc::clone(self);
                 let append_mvcc = Arc::clone(mvcc);
-                let append_admission = Arc::clone(admission);
+                let append_admission = admission.share();
                 let append_key = key.clone();
-                let append_value = value.clone();
+                let append_value = prefixed.slice(1..);
                 self.blocking
                     .run(move || {
                         let _admission = append_admission;
@@ -463,7 +496,7 @@ impl LsmStorageInner {
                             memtable,
                             generation,
                             false,
-                            Some(admission),
+                            Some(&admission.share()),
                         )
                         .await?;
                         continue;
@@ -488,12 +521,12 @@ impl LsmStorageInner {
                             memtable,
                             retries,
                             true,
-                            Arc::clone(admission),
+                            admission.share(),
                         )
                         .await?
                     } else {
                         let inner = Arc::clone(self);
-                        let rotation_admission = Arc::clone(admission);
+                        let rotation_admission = admission.share();
                         self.blocking
                             .run_result_with_reserved_capacity(move || {
                                 let _admission = rotation_admission;
@@ -549,6 +582,42 @@ impl LsmStorageInner {
         .await
     }
 
+    pub(super) async fn write_point_put_native_owned(
+        self: &Arc<Self>,
+        key: Bytes,
+        prefixed: Bytes,
+        shared_publish_bytes: bool,
+        admission: AdmissionGuard,
+    ) -> Result<()> {
+        let mut admission = NativeAdmission::new(admission);
+        let mvcc = self.mvcc.as_ref().context("native writes require MVCC")?;
+        if !v8_async_point_blocking_mode_enabled() {
+            let snapshot_memtable = self.state.load().memtable.clone();
+            if snapshot_memtable.uses_v8_wal()
+                && snapshot_memtable.uses_parallel_wal()
+                && snapshot_memtable.supports_v8_native_async_point_put()
+                && self
+                    .write_point_put_native_v8_owned(
+                        mvcc,
+                        &key,
+                        &prefixed,
+                        shared_publish_bytes,
+                        &mut admission,
+                    )
+                    .await?
+            {
+                return Ok(());
+            }
+        }
+        self.write_entries_native_with_origin_admission(
+            vec![(key, prefixed, BatchEntryKind::PutPrefixed)],
+            shared_publish_bytes,
+            admission.into_arc(),
+            NativeWriteOrigin::PointPut,
+        )
+        .await
+    }
+
     pub(super) async fn write_entries_native_with_origin(
         self: &Arc<Self>,
         entries: Vec<(Bytes, Bytes, BatchEntryKind)>,
@@ -556,7 +625,22 @@ impl LsmStorageInner {
         admission: AdmissionGuard,
         origin: NativeWriteOrigin,
     ) -> Result<()> {
-        let admission = Arc::new(admission);
+        self.write_entries_native_with_origin_admission(
+            entries,
+            shared_publish_bytes,
+            Arc::new(admission),
+            origin,
+        )
+        .await
+    }
+
+    async fn write_entries_native_with_origin_admission(
+        self: &Arc<Self>,
+        entries: Vec<(Bytes, Bytes, BatchEntryKind)>,
+        shared_publish_bytes: bool,
+        admission: Arc<AdmissionGuard>,
+        origin: NativeWriteOrigin,
+    ) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -566,11 +650,25 @@ impl LsmStorageInner {
             if snapshot_memtable.uses_v8_wal()
                 && snapshot_memtable.uses_parallel_wal()
                 && snapshot_memtable.supports_v8_native_async_point_put()
-                && self
-                    .write_point_put_native_v8(mvcc, &entries, shared_publish_bytes, &admission)
-                    .await?
             {
-                return Ok(());
+                let (key, value) = extract_inline_point_put_entry(&entries)?;
+                let mut prefixed_buf = Vec::with_capacity(1 + value.len());
+                prefixed_buf.push(crate::vlog::KvKind::Inline as u8);
+                prefixed_buf.extend_from_slice(&value);
+                let prefixed = Bytes::from(prefixed_buf);
+                let mut native_admission = NativeAdmission::Shared(Arc::clone(&admission));
+                if self
+                    .write_point_put_native_v8_owned(
+                        mvcc,
+                        &key,
+                        &prefixed,
+                        shared_publish_bytes,
+                        &mut native_admission,
+                    )
+                    .await?
+                {
+                    return Ok(());
+                }
             }
         }
         let mut encoded_size = None;
@@ -596,8 +694,20 @@ impl LsmStorageInner {
                     && memtable.uses_parallel_wal()
                     && memtable.supports_v8_native_async_point_put()
                 {
+                    let (key, value) = extract_inline_point_put_entry(&entries)?;
+                    let mut prefixed_buf = Vec::with_capacity(1 + value.len());
+                    prefixed_buf.push(crate::vlog::KvKind::Inline as u8);
+                    prefixed_buf.extend_from_slice(&value);
+                    let prefixed = Bytes::from(prefixed_buf);
+                    let mut native_admission = NativeAdmission::Shared(Arc::clone(&admission));
                     if self
-                        .write_point_put_native_v8(mvcc, &entries, shared_publish_bytes, &admission)
+                        .write_point_put_native_v8_owned(
+                            mvcc,
+                            &key,
+                            &prefixed,
+                            shared_publish_bytes,
+                            &mut native_admission,
+                        )
                         .await?
                     {
                         return Ok(());
@@ -4965,13 +5075,13 @@ mod tests {
             .await
             .unwrap();
         {
-            let admission = Arc::new(engine.inner.lifecycle.admit_write().unwrap());
+            let mut admission = NativeAdmission::new(engine.inner.lifecycle.admit_write().unwrap());
             let fut = mvcc.write_v8_point_direct_tokio(
                 &engine.inner,
                 &memtable,
-                (b"cancel-k", b"cancel-v"),
+                (b"cancel-k", b"\x00cancel-v"),
                 credit,
-                &admission,
+                &mut admission,
                 || panic!("unexpected admission while unpolled"),
             );
             drop(fut);
@@ -4984,13 +5094,13 @@ mod tests {
             .unwrap();
         {
             let _lease_hold = engine.inner.active_memtable_lock.write();
-            let admission = Arc::new(engine.inner.lifecycle.admit_write().unwrap());
+            let mut admission = NativeAdmission::new(engine.inner.lifecycle.admit_write().unwrap());
             let mut fut = Box::pin(mvcc.write_v8_point_direct_tokio(
                 &engine.inner,
                 &memtable,
-                (b"cancel-k", b"cancel-v"),
+                (b"cancel-k", b"\x00cancel-v"),
                 credit,
-                &admission,
+                &mut admission,
                 || panic!("unexpected admission while memtable gate is held"),
             ));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -5127,15 +5237,15 @@ mod tests {
         let writer_engine = Arc::clone(&engine);
         let writer_mvcc = Arc::clone(&mvcc);
         let writer_memtable = Arc::clone(&memtable);
-        let admission = Arc::new(engine.inner.lifecycle.admit_write().unwrap());
+        let mut admission = NativeAdmission::new(engine.inner.lifecycle.admit_write().unwrap());
         let writer = tokio::spawn(async move {
             writer_mvcc
                 .write_v8_point_direct_tokio(
                     &writer_engine.inner,
                     &writer_memtable,
-                    (b"extent-cancel-k", b"extent-cancel-v"),
+                    (b"extent-cancel-k", b"\x00extent-cancel-v"),
                     credit,
-                    &admission,
+                    &mut admission,
                     || {},
                 )
                 .await
@@ -5340,14 +5450,15 @@ mod tests {
         let writer_engine = Arc::clone(&engine);
         let writer_mvcc = Arc::clone(&mvcc);
         let writer_memtable = Arc::clone(&memtable);
+        let mut admission = NativeAdmission::Shared(admission);
         let writer = tokio::spawn(async move {
             writer_mvcc
                 .write_v8_point_direct_tokio(
                     &writer_engine.inner,
                     &writer_memtable,
-                    (b"inner-abort-k", b"inner-abort-v"),
+                    (b"inner-abort-k", b"\x00inner-abort-v"),
                     credit,
-                    &admission,
+                    &mut admission,
                     || {},
                 )
                 .await
@@ -5497,14 +5608,15 @@ mod tests {
         let follower_engine = Arc::clone(&engine);
         let follower_mvcc = Arc::clone(&mvcc);
         let follower_memtable = Arc::clone(&memtable);
+        let mut admission = NativeAdmission::Shared(admission);
         let follower = tokio::spawn(async move {
             follower_mvcc
                 .write_v8_point_direct_tokio(
                     &follower_engine.inner,
                     &follower_memtable,
-                    (b"pre-drain-k", b"pre-drain-v"),
+                    (b"pre-drain-k", b"\x00pre-drain-v"),
                     credit,
-                    &admission,
+                    &mut admission,
                     || {},
                 )
                 .await
@@ -5603,14 +5715,15 @@ mod tests {
         let b_engine = Arc::clone(&engine);
         let b_mvcc = Arc::clone(&mvcc);
         let b_memtable = Arc::clone(&memtable);
+        let mut admission = NativeAdmission::Shared(admission);
         let follower_b = tokio::spawn(async move {
             b_mvcc
                 .write_v8_point_direct_tokio(
                     &b_engine.inner,
                     &b_memtable,
-                    (b"handoff-cancel-k", b"handoff-cancel-v"),
+                    (b"handoff-cancel-k", b"\x00handoff-cancel-v"),
                     credit,
-                    &admission,
+                    &mut admission,
                     || {},
                 )
                 .await
@@ -5750,14 +5863,15 @@ mod tests {
         let c_engine = Arc::clone(&engine);
         let c_mvcc = Arc::clone(&mvcc);
         let c_memtable = Arc::clone(&memtable);
+        let mut admission = NativeAdmission::Shared(admission);
         let follower = tokio::spawn(async move {
             c_mvcc
                 .write_v8_point_direct_tokio(
                     &c_engine.inner,
                     &c_memtable,
-                    (b"assigned-cancel-k", b"assigned-cancel-v"),
+                    (b"assigned-cancel-k", b"\x00assigned-cancel-v"),
                     credit,
-                    &admission,
+                    &mut admission,
                     || {},
                 )
                 .await
