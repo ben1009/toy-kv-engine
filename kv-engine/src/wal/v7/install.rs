@@ -357,6 +357,8 @@ pub(crate) fn create_empty_active_image(
         last_commit_ts: 0,
         prefix_digest: header_digest,
         wal_header_flags: 0,
+        lane_id: 0,
+        lane_count: 0,
     };
 
     Ok(WalV7InstalledRecovery {
@@ -1849,6 +1851,8 @@ mod tests {
                 last_commit_ts: batch.commit_ts,
                 prefix_digest,
                 wal_header_flags: 0,
+                lane_id: 0,
+                lane_count: 0,
             },
         ))
     }
@@ -2847,6 +2851,8 @@ mod tests {
             last_commit_ts: 0,
             prefix_digest: header_digest,
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let selection = active_selection(&path, anchor)?;
 

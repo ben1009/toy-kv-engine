@@ -1106,6 +1106,8 @@ fn select_active_candidate_inner<R: Read + Seek>(
         incarnation: header.incarnation,
         wal_format: crate::pitr::manifest::PitrWalFormat::V8,
         wal_header_flags: header.flags,
+        lane_id: header.lane_id,
+        lane_count: header.lane_count,
         ticket_end: candidate.frontier.ticket_end,
         durable_end: candidate.frontier.durable_end,
         last_commit_ts: candidate.frontier.last_commit_ts,
@@ -1675,6 +1677,8 @@ mod tests {
             predecessor: crate::pitr::ChainAnchor::Genesis { archive_epoch_id },
             incarnation: [0x44; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         }
     }
 
@@ -1869,6 +1873,8 @@ mod tests {
             last_commit_ts: frontier.last_commit_ts,
             prefix_digest: frontier.prefix_digest,
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         }
     }
 
@@ -3607,6 +3613,8 @@ mod tests {
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
             prefix_digest: header.initial_prefix_digest()?,
+            lane_id: 0,
+            lane_count: 0,
         };
         assert!(
             crate::wal::v8::install::recover_and_install_active(
@@ -3665,6 +3673,8 @@ mod tests {
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
             prefix_digest: p0,
+            lane_id: 0,
+            lane_count: 0,
         };
         // Format contract violation: must fail closed without rewriting the WAL.
         assert!(
@@ -3755,6 +3765,8 @@ mod tests {
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
             prefix_digest: p0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let rec = crate::wal::v8::install::recover_and_install_active(
             &path,
@@ -3850,6 +3862,8 @@ mod tests {
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
             prefix_digest: p0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let rec = crate::wal::v8::install::recover_and_install_active(
             &corrupt_path,
@@ -4001,6 +4015,8 @@ mod tests {
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
             prefix_digest: p0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (selection, tickets) = select_active_candidate_for_replay(
             &mut std::io::Cursor::new(&img),

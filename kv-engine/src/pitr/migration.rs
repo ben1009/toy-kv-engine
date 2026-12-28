@@ -1207,6 +1207,8 @@ mod tests {
             last_commit_ts: u64::MAX,
             prefix_digest: [u8::MAX; 32],
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let recorded_at = PersistedRecordedAt {
             secs: i64::MIN,

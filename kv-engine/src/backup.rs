@@ -7590,6 +7590,8 @@ mod tests {
                 last_commit_ts: 20,
                 prefix_digest: [7; 32],
                 wal_header_flags: 0,
+                lane_id: 0,
+                lane_count: 0,
             },
             sealed_end: 4 * 4096,
             terminal_frontier_digest: [8; 32],

@@ -860,6 +860,8 @@ pub(crate) fn select_recovery_candidate_with_limits<R: Read + Seek>(
                 last_commit_ts: selected.frontier.last_commit_ts,
                 prefix_digest: selected.frontier.prefix_digest,
                 wal_header_flags: 0,
+                lane_id: 0,
+                lane_count: 0,
             };
             active_boundary.validate()?;
             let diagnostics = recovery_diagnostics(
@@ -1551,6 +1553,8 @@ mod tests {
             last_commit_ts: frontier.last_commit_ts,
             prefix_digest: frontier.prefix_digest,
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         }
     }
 

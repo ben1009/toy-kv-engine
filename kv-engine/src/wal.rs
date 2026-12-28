@@ -6182,6 +6182,8 @@ mod v8_wait_tests {
             predecessor: ChainAnchor::Genesis { archive_epoch_id },
             incarnation: [0x44; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let boundary = v8::install::create_empty_active_image(&path, header)?;
         let installed = v8::install::recover_and_install_active(

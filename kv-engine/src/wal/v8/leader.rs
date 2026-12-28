@@ -18986,6 +18986,8 @@ impl WalV8LeaderWriter {
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
             prefix_digest: self.initial_prefix_digest,
+            lane_id: 0,
+            lane_count: 0,
         };
         let active = crate::pitr::manifest::ActiveBoundary {
             ticket_end: self.frontier.ticket_end,
@@ -22678,6 +22680,8 @@ impl WalV8ParallelWriter {
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
             prefix_digest: self.initial_prefix_digest,
+            lane_id: 0,
+            lane_count: 0,
         };
         let active = crate::pitr::manifest::ActiveBoundary {
             ticket_end: frontier.frontier.ticket_end,
@@ -24897,6 +24901,8 @@ mod tests {
             predecessor: ChainAnchor::Genesis { archive_epoch_id },
             incarnation: [0x44; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         }
     }
 
@@ -26510,6 +26516,8 @@ mod tests {
             last_commit_ts: frontier.last_commit_ts,
             prefix_digest: frontier.prefix_digest,
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         }
     }
 

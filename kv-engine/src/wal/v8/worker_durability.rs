@@ -751,6 +751,8 @@ mod tests {
             predecessor: ChainAnchor::Genesis { archive_epoch_id },
             incarnation: [incarnation_byte; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         }
     }
 

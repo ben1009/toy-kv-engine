@@ -363,6 +363,8 @@ impl SegmentMetadata {
                 predecessor: self.predecessor,
                 incarnation: active.incarnation,
                 flags: active.wal_header_flags,
+                lane_id: active.lane_id,
+                lane_count: active.lane_count,
             };
             ensure!(
                 active.prefix_digest == header.initial_prefix_digest()?,
@@ -1417,6 +1419,8 @@ fn decode_immutable_boundary(
         last_commit_ts,
         prefix_digest,
         wal_header_flags,
+        lane_id: 0,
+        lane_count: 0,
     };
     let boundary = ImmutableBoundary {
         active,
@@ -1678,6 +1682,8 @@ mod tests {
                 last_commit_ts: segment_id * 10,
                 prefix_digest: [12; 32],
                 wal_header_flags: 0,
+                lane_id: 0,
+                lane_count: 0,
             },
             sealed_end: 4 * 4096,
             terminal_frontier_digest: [13; 32],
@@ -1727,6 +1733,8 @@ mod tests {
                 last_commit_ts: segment_id * 10,
                 prefix_digest: [16; 32],
                 wal_header_flags: 0,
+                lane_id: 0,
+                lane_count: 0,
             },
             sealed_end: 4 * 4096,
             terminal_frontier_digest: [17; 32],
@@ -1787,6 +1795,8 @@ mod tests {
             last_commit_ts: 0,
             prefix_digest: header_digest,
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (seal, seal_bytes) =
             crate::pitr::seal::build_v7_seal(&wal, active, predecessor).unwrap();
@@ -1930,6 +1940,8 @@ mod tests {
             predecessor: metadata.predecessor,
             incarnation: active.incarnation,
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         }
         .initial_prefix_digest()
         .unwrap();

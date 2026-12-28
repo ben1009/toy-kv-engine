@@ -773,6 +773,8 @@ mod tests {
                 last_commit_ts: 0,
                 prefix_digest: header.digest()?,
                 wal_header_flags: 0,
+                lane_id: 0,
+                lane_count: 0,
             },
         )
     }
