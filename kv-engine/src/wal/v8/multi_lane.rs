@@ -158,7 +158,7 @@ impl LaneSelector {
         &self,
         lane_count: usize,
         preferred: usize,
-        probe: impl Fn(usize) -> LaneProbe,
+        probe: impl Fn(usize, bool) -> LaneProbe,
     ) -> std::result::Result<usize, LaneSelectionError> {
         if lane_count == 0 {
             return Err(LaneSelectionError::NoLanes);
@@ -169,14 +169,15 @@ impl LaneSelector {
         let mut first_routable = None;
         for offset in 0..lane_count {
             let idx = (start + offset) % lane_count;
-            let state = probe(idx);
+            let need_credit = first_with_credit.is_none();
+            let state = probe(idx, need_credit);
             if state.poisoned {
                 return Err(LaneSelectionError::LanePoisoned);
             }
             if !state.routable {
                 continue;
             }
-            if state.available_credit_tickets > 0 && first_with_credit.is_none() {
+            if need_credit && state.available_credit_tickets > 0 {
                 first_with_credit = Some(idx);
             }
             if first_routable.is_none() {
@@ -297,19 +298,23 @@ impl MultiLaneV8Wal {
         &self,
         preferred: usize,
     ) -> std::result::Result<(u8, &Arc<WalV8ParallelOwner>), LaneSelectionError> {
-        if self.any_poisoned() {
-            return Err(LaneSelectionError::LanePoisoned);
-        }
         let idx = self
             .selector
-            .select_from(self.lanes.len(), preferred, |i| {
+            .select_from(self.lanes.len(), preferred, |i, need_credit| {
                 let slot = &self.lanes[i];
                 let availability =
                     LaneAvailability::from_u8(slot.availability.load(Ordering::Acquire));
+                let poisoned = slot.owner.is_poisoned();
+                let routable = availability.is_routable();
+                let available_credit_tickets = if need_credit && !poisoned && routable {
+                    slot.owner.available_credit_tickets()
+                } else {
+                    0
+                };
                 LaneProbe {
-                    routable: availability.is_routable(),
-                    poisoned: slot.owner.is_poisoned(),
-                    available_credit_tickets: slot.owner.available_credit_tickets(),
+                    routable,
+                    poisoned,
+                    available_credit_tickets,
                 }
             })?;
         let slot = &self.lanes[idx];
@@ -320,11 +325,29 @@ impl MultiLaneV8Wal {
     pub(crate) fn set_lane_availability(
         &self,
         lane_id: u8,
-        availability: LaneAvailability,
+        target: LaneAvailability,
     ) -> Result<()> {
         let slot = self.slot(lane_id)?;
         slot.availability
-            .store(availability as u8, Ordering::Release);
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |raw| {
+                let current = LaneAvailability::from_u8(raw);
+                let allowed = match (current, target) {
+                    (LaneAvailability::Closed, LaneAvailability::Closed) => true,
+                    (LaneAvailability::Closed, _) => false,
+                    (
+                        LaneAvailability::Draining,
+                        LaneAvailability::Active | LaneAvailability::Rotating,
+                    ) => false,
+                    _ => true,
+                };
+                allowed.then_some(target as u8)
+            })
+            .map_err(|raw| {
+                anyhow::anyhow!(
+                    "invalid V8 WAL lane {lane_id} availability transition {:?} -> {target:?}",
+                    LaneAvailability::from_u8(raw)
+                )
+            })?;
 
         Ok(())
     }
@@ -493,23 +516,32 @@ mod tests {
     fn lane_selector_credit_probe_saturation_and_failover() {
         let selector = LaneSelector;
         assert_eq!(
-            selector.select_from(0, 0, |_| unreachable!()),
+            selector.select_from(0, 0, |_, _| unreachable!()),
             Err(LaneSelectionError::NoLanes)
         );
 
-        // Preferred lane has credit -> pick preferred.
+        // Preferred lane has credit -> pick preferred and stop requesting credit
+        // for subsequent lanes while still probing them for poison.
+        let credit_probes = std::cell::RefCell::new(Vec::new());
         let picked = selector
-            .select_from(4, 2, |i| LaneProbe {
-                routable: true,
-                poisoned: false,
-                available_credit_tickets: if i == 2 { 1 } else { 10 },
+            .select_from(4, 2, |i, need_credit| {
+                credit_probes.borrow_mut().push((i, need_credit));
+                LaneProbe {
+                    routable: true,
+                    poisoned: false,
+                    available_credit_tickets: if i == 2 { 1 } else { 10 },
+                }
             })
             .unwrap();
         assert_eq!(picked, 2);
+        assert_eq!(
+            *credit_probes.borrow(),
+            vec![(2, true), (3, false), (0, false), (1, false)]
+        );
 
         // Preferred lane saturated -> spill to next healthy lane with credit.
         let spilled = selector
-            .select_from(4, 1, |i| LaneProbe {
+            .select_from(4, 1, |i, _| LaneProbe {
                 routable: true,
                 poisoned: false,
                 available_credit_tickets: usize::from(i == 3),
@@ -519,7 +551,7 @@ mod tests {
 
         // All routable lanes saturated -> fall back to first routable lane.
         let fallback = selector
-            .select_from(3, 1, |i| LaneProbe {
+            .select_from(3, 1, |i, _| LaneProbe {
                 routable: i != 1,
                 poisoned: false,
                 available_credit_tickets: 0,
@@ -529,7 +561,7 @@ mod tests {
 
         // Skip rotating/draining/closed lanes.
         let failover = selector
-            .select_from(4, 0, |i| match i {
+            .select_from(4, 0, |i, _| match i {
                 0 | 1 => LaneProbe {
                     routable: false,
                     poisoned: false,
@@ -546,7 +578,7 @@ mod tests {
 
         // All unavailable (none poisoned).
         assert_eq!(
-            selector.select_from(2, 0, |_| LaneProbe {
+            selector.select_from(2, 0, |_, _| LaneProbe {
                 routable: false,
                 poisoned: false,
                 available_credit_tickets: 10,
@@ -556,7 +588,7 @@ mod tests {
 
         // Fail closed if any lane is poisoned, whether preferred or non-preferred.
         assert_eq!(
-            selector.select_from(2, 0, |i| LaneProbe {
+            selector.select_from(2, 0, |i, _| LaneProbe {
                 routable: true,
                 poisoned: i == 0,
                 available_credit_tickets: 10,
@@ -564,7 +596,7 @@ mod tests {
             Err(LaneSelectionError::LanePoisoned)
         );
         assert_eq!(
-            selector.select_from(2, 0, |i| LaneProbe {
+            selector.select_from(2, 0, |i, _| LaneProbe {
                 routable: true,
                 poisoned: i == 1,
                 available_credit_tickets: 10,
@@ -618,9 +650,36 @@ mod tests {
 
         multi.quiesce_extent_preparation();
         multi.sync_all()?;
+
+        // Draining cannot revert to Active or Rotating.
+        multi.set_lane_availability(1, LaneAvailability::Draining)?;
+        assert!(
+            multi
+                .set_lane_availability(1, LaneAvailability::Active)
+                .is_err()
+        );
+        assert!(
+            multi
+                .set_lane_availability(1, LaneAvailability::Rotating)
+                .is_err()
+        );
+
         multi.close_all()?;
         assert_eq!(multi.lane_availability(0)?, LaneAvailability::Closed);
         assert_eq!(multi.lane_availability(1)?, LaneAvailability::Closed);
+
+        // Closed is terminal (idempotent Close allowed, reactivation rejected).
+        assert!(
+            multi
+                .set_lane_availability(0, LaneAvailability::Active)
+                .is_err()
+        );
+        assert!(
+            multi
+                .set_lane_availability(0, LaneAvailability::Rotating)
+                .is_err()
+        );
+        multi.set_lane_availability(0, LaneAvailability::Closed)?;
 
         Ok(())
     }
