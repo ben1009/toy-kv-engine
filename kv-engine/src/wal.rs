@@ -1431,6 +1431,8 @@ pub struct Wal {
     v8_leader: Option<Mutex<v8::leader::WalV8LeaderWriter>>,
     /// Concurrent v8 writer for the embedded-frontier Parallel pipeline.
     v8_parallel: Option<v8::leader::WalV8ParallelOwner>,
+    /// Multi-lane v8 Parallel WAL container (RFC 041, `L >= 2`).
+    v8_multi_lane: Option<Arc<v8::multi_lane::MultiLaneV8Wal>>,
     /// Whether this WAL uses v3 typed entries (kind prefix).
     /// Only meaningful when `mvcc_format` is true. When false, the WAL uses v2
     /// untyped entries. Preserved from recovery so appended records match the
@@ -1791,6 +1793,7 @@ impl Wal {
                 v7_leader: None,
                 v8_leader: None,
                 v8_parallel: None,
+                v8_multi_lane: None,
                 is_v3,
                 direct_file: Some(direct_file),
                 ring: Mutex::new(ring),
@@ -1824,6 +1827,7 @@ impl Wal {
                 v7_leader: None,
                 v8_leader: None,
                 v8_parallel: None,
+                v8_multi_lane: None,
                 is_v3,
                 direct_file: None,
                 ring: Mutex::new(None),
@@ -2166,6 +2170,7 @@ impl Wal {
             v7_leader: None,
             v8_leader: None,
             v8_parallel: None,
+            v8_multi_lane: None,
             is_v3: true,
             direct_file: Some(direct_file),
             ring: Mutex::new(ring),
@@ -2225,6 +2230,7 @@ impl Wal {
             v7_leader: None,
             v8_leader: None,
             v8_parallel: None,
+            v8_multi_lane: None,
             is_v3: true,
             direct_file: Some(direct_file),
             ring: Mutex::new(Some(ring)),
@@ -2271,6 +2277,7 @@ impl Wal {
             v7_leader: Some(Mutex::new(writer)),
             v8_leader: None,
             v8_parallel: None,
+            v8_multi_lane: None,
             is_v3: true,
             direct_file: None,
             ring: Mutex::new(None),
@@ -2323,6 +2330,7 @@ impl Wal {
             v7_leader: None,
             v8_leader: Some(Mutex::new(writer)),
             v8_parallel: None,
+            v8_multi_lane: None,
             is_v3: true,
             direct_file: None,
             ring: Mutex::new(None),
@@ -2379,6 +2387,7 @@ impl Wal {
             v7_leader: None,
             v8_leader: None,
             v8_parallel: Some(writer),
+            v8_multi_lane: None,
             is_v3: true,
             direct_file: None,
             ring: Mutex::new(None),
@@ -2400,6 +2409,56 @@ impl Wal {
             pitr_seal: None,
             pitr_seal_append: Mutex::new(()),
         })
+    }
+
+    /// Wrap a validated multi-lane V8 Parallel WAL container (RFC 041).
+    #[allow(dead_code)]
+    pub(crate) fn from_v8_multi_lane(multi_lane: v8::multi_lane::MultiLaneV8Wal) -> Result<Self> {
+        let lane0 = multi_lane.lane(0)?;
+        let buffered_file = lane0.try_clone_sync_file()?;
+        let data_start = u64::try_from(v8::WAL_V8_HEADER_LEN + v8::codec::WAL_V8_FRAME_LEN)?;
+
+        Ok(Self {
+            buffered_file: Arc::new(Mutex::new(BufWriter::new(buffered_file))),
+            mvcc_format: true,
+            format_version: WAL_FORMAT_VERSION_V8,
+            io_mode: WalIoMode::Parallel,
+            parallel_runtime: None,
+            v7_leader: None,
+            v8_leader: None,
+            v8_parallel: None,
+            v8_multi_lane: Some(Arc::new(multi_lane)),
+            is_v3: true,
+            direct_file: None,
+            ring: Mutex::new(None),
+            direct_buf_pool: Self::new_direct_buf_pool(false),
+            pending: Mutex::new(Vec::new()),
+            next_ticket: AtomicU64::new(0),
+            alloc_offset: AtomicU64::new(data_start),
+            preallocated_size: AtomicU64::new(data_start),
+            completion_state: CompletionState::new(),
+            submitting: AtomicBool::new(false),
+            #[cfg(feature = "bench")]
+            last_release_ns: AtomicU64::new(0),
+            poisoned: AtomicBool::new(false),
+            pitr_max_segment_bytes: AtomicU64::new(u64::MAX),
+            pitr_max_unarchived_bytes: AtomicU64::new(u64::MAX),
+            pitr_segment_start: AtomicU64::new(data_start),
+            pitr_reserved_end: Mutex::new(data_start),
+            pitr_rotation_needed: AtomicBool::new(false),
+            pitr_seal: None,
+            pitr_seal_append: Mutex::new(()),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn v8_multi_lane(&self) -> Option<&Arc<v8::multi_lane::MultiLaneV8Wal>> {
+        self.v8_multi_lane.as_ref()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_v8_multi_lane(&self) -> bool {
+        self.v8_multi_lane.is_some()
     }
 
     /// Attach a recovered v7 Active WAL to a Parallel runtime.
@@ -2458,6 +2517,7 @@ impl Wal {
             v7_leader: None,
             v8_leader: None,
             v8_parallel: None,
+            v8_multi_lane: None,
             is_v3: true,
             direct_file: Some(direct_file),
             ring: Mutex::new(None),
@@ -2514,7 +2574,11 @@ impl Wal {
             .v8_parallel
             .as_ref()
             .is_some_and(|writer| writer.is_poisoned());
-        if leader_poisoned || parallel_poisoned {
+        let multi_lane_poisoned = self
+            .v8_multi_lane
+            .as_ref()
+            .is_some_and(|multi| multi.any_poisoned());
+        if leader_poisoned || parallel_poisoned || multi_lane_poisoned {
             self.poisoned.store(true, Ordering::Release);
         }
 
@@ -2569,6 +2633,9 @@ impl Wal {
     pub(crate) fn quiesce_v8_extent_preparation(&self) {
         if let Some(writer) = &self.v8_parallel {
             writer.quiesce_extent_preparation();
+        }
+        if let Some(multi) = &self.v8_multi_lane {
+            multi.quiesce_extent_preparation();
         }
     }
 
@@ -2663,7 +2730,9 @@ impl Wal {
     }
 
     pub(crate) fn is_parallel(&self) -> bool {
-        self.parallel_runtime.is_some() || self.v8_parallel.is_some()
+        self.parallel_runtime.is_some()
+            || self.v8_parallel.is_some()
+            || self.v8_multi_lane.is_some()
     }
 
     #[cfg(test)]
@@ -2951,6 +3020,11 @@ impl Wal {
     }
 
     pub(crate) fn supports_v8_native_async_point_put(&self) -> bool {
+        if let Some(multi) = &self.v8_multi_lane {
+            return multi
+                .lanes()
+                .all(|(_, owner)| owner.supports_native_async_point_put());
+        }
         self.v8_parallel
             .as_ref()
             .is_some_and(|writer| writer.supports_native_async_point_put())
@@ -5282,6 +5356,13 @@ impl Wal {
         if let Some(writer) = &self.v7_leader {
             return self.wait_for_v7_leader(writer, None);
         }
+        if let Some(multi) = &self.v8_multi_lane {
+            let result = multi.sync_all();
+            if result.is_err() {
+                self.poisoned.store(true, Ordering::Release);
+            }
+            return result;
+        }
         if let Some(writer) = &self.v8_parallel {
             return self.wait_for_v8_parallel(writer, None);
         }
@@ -5315,6 +5396,13 @@ impl Wal {
         }
         if let Some(writer) = &self.v7_leader {
             return self.wait_for_v7_leader(writer, None);
+        }
+        if let Some(multi) = &self.v8_multi_lane {
+            let result = multi.close_all();
+            if result.is_err() {
+                self.poisoned.store(true, Ordering::Release);
+            }
+            return result;
         }
         if let Some(writer) = &self.v8_parallel {
             writer.close_solo_writer();

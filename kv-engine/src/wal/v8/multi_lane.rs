@@ -368,6 +368,146 @@ impl MultiLaneV8Wal {
         self.lanes.iter().any(|slot| slot.owner.is_poisoned())
     }
 
+    /// Re-verify that `lane_id` is still routable and no lane has been poisoned.
+    ///
+    /// Callers must check this after waiting on credit (and again under the
+    /// shared MVCC sequencer lock before allocating `commit_ts`).
+    pub(crate) fn check_lane_routable(
+        &self,
+        lane_id: u8,
+    ) -> std::result::Result<(), LaneSelectionError> {
+        if self.any_poisoned() {
+            return Err(LaneSelectionError::LanePoisoned);
+        }
+        let Ok(availability) = self.lane_availability(lane_id) else {
+            return Err(LaneSelectionError::AllLanesUnavailable);
+        };
+        if !availability.is_routable() {
+            return Err(LaneSelectionError::AllLanesUnavailable);
+        }
+
+        Ok(())
+    }
+
+    /// Acquire blocking resource credit on a healthy lane, dropping the credit
+    /// and rerouting if the chosen lane stops being routable while waiting.
+    pub(crate) fn acquire_lane_credit_blocking(
+        &self,
+        reserved_bytes: u64,
+    ) -> Result<(
+        u8,
+        Arc<WalV8ParallelOwner>,
+        crate::wal::v8::parallel::WalV8AsyncResourceCredit,
+    )> {
+        self.acquire_lane_credit_blocking_from(self.selector.preferred_lane(), reserved_bytes)
+    }
+
+    pub(crate) fn acquire_lane_credit_blocking_from(
+        &self,
+        preferred: usize,
+        reserved_bytes: u64,
+    ) -> Result<(
+        u8,
+        Arc<WalV8ParallelOwner>,
+        crate::wal::v8::parallel::WalV8AsyncResourceCredit,
+    )> {
+        let max_retries = usize::from(self.lane_count).saturating_mul(4);
+        for _ in 0..max_retries {
+            let (lane_id, owner) = self.select_lane_from(preferred)?;
+            let owner = Arc::clone(owner);
+            let credit = match owner.acquire_resource_credit_blocking(reserved_bytes) {
+                Ok(credit) => credit,
+                Err(error) => {
+                    if self.any_poisoned() {
+                        return Err(LaneSelectionError::LanePoisoned.into());
+                    }
+                    if self
+                        .lane_availability(lane_id)
+                        .ok()
+                        .is_some_and(|availability| {
+                            !availability.is_routable() && availability != LaneAvailability::Closed
+                        })
+                    {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            match self.check_lane_routable(lane_id) {
+                Ok(()) => return Ok((lane_id, owner, credit)),
+                Err(LaneSelectionError::LanePoisoned) => {
+                    drop(credit);
+                    return Err(LaneSelectionError::LanePoisoned.into());
+                }
+                Err(LaneSelectionError::AllLanesUnavailable | LaneSelectionError::NoLanes) => {
+                    drop(credit);
+                }
+            }
+        }
+
+        Err(LaneSelectionError::AllLanesUnavailable.into())
+    }
+
+    /// Acquire async resource credit on a healthy lane, dropping the credit and
+    /// rerouting if the chosen lane stops being routable while awaiting.
+    pub(crate) async fn acquire_lane_credit_async(
+        &self,
+        reserved_bytes: u64,
+    ) -> Result<(
+        u8,
+        Arc<WalV8ParallelOwner>,
+        crate::wal::v8::parallel::WalV8AsyncResourceCredit,
+    )> {
+        self.acquire_lane_credit_async_from(self.selector.preferred_lane(), reserved_bytes)
+            .await
+    }
+
+    pub(crate) async fn acquire_lane_credit_async_from(
+        &self,
+        preferred: usize,
+        reserved_bytes: u64,
+    ) -> Result<(
+        u8,
+        Arc<WalV8ParallelOwner>,
+        crate::wal::v8::parallel::WalV8AsyncResourceCredit,
+    )> {
+        let max_retries = usize::from(self.lane_count).saturating_mul(4);
+        for _ in 0..max_retries {
+            let (lane_id, owner) = self.select_lane_from(preferred)?;
+            let owner = Arc::clone(owner);
+            let credit = match owner.acquire_async_resource_credit(reserved_bytes).await {
+                Ok(credit) => credit,
+                Err(error) => {
+                    if self.any_poisoned() {
+                        return Err(LaneSelectionError::LanePoisoned.into());
+                    }
+                    if self
+                        .lane_availability(lane_id)
+                        .ok()
+                        .is_some_and(|availability| {
+                            !availability.is_routable() && availability != LaneAvailability::Closed
+                        })
+                    {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            match self.check_lane_routable(lane_id) {
+                Ok(()) => return Ok((lane_id, owner, credit)),
+                Err(LaneSelectionError::LanePoisoned) => {
+                    drop(credit);
+                    return Err(LaneSelectionError::LanePoisoned.into());
+                }
+                Err(LaneSelectionError::AllLanesUnavailable | LaneSelectionError::NoLanes) => {
+                    drop(credit);
+                }
+            }
+        }
+
+        Err(LaneSelectionError::AllLanesUnavailable.into())
+    }
+
     pub(crate) fn active_boundaries(&self) -> Result<BTreeMap<u8, ActiveBoundary>> {
         let mut boundaries = BTreeMap::new();
         for slot in &self.lanes {
@@ -401,11 +541,13 @@ impl MultiLaneV8Wal {
         }
         let mut first_error = None;
         for slot in &self.lanes {
+            slot.owner.close_solo_writer();
             if let Err(error) = slot.owner.close_segment_driver()
                 && first_error.is_none()
             {
                 first_error = Some(error);
             }
+            slot.owner.finish_close_parallel_backend();
         }
         if let Some(error) = first_error {
             return Err(error);
