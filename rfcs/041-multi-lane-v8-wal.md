@@ -122,10 +122,32 @@ Each lane `l ∈ 0..L` independently executes existing V8 Active recovery:
 2. Validate the prefix above lane `l`'s manifest hard `ActiveBoundary` anchor, verify `FRONTIER` links and BLAKE3 `prefix_digest`, and normalize the active inode.
 3. Replay all durable batches from all `L` lanes into the `MemTable`, keyed by `(user_key, commit_ts)`.
 
-Because `LsmMvccInner` already tolerates sparse `commit_ts` holes (from retired/aborted commits) and no un-published/un-ACKed write can have causal dependents, the union of durable batches across all `L` lanes forms a valid, linearizable MVCC prefix. Recovery resumes with:
+Because `LsmMvccInner` already tolerates sparse `commit_ts` holes (from retired/aborted commits), the union of durable batches across all `L` lanes forms a valid, linearizable MVCC prefix provided four invariants hold:
+
+1. **No visible dependency on unpublished writes**: readers and OCC/SSI conflict checks only observe commits `<= next_to_publish - 1`. An un-durable write on one lane can never be read by a later transaction on another lane.
+2. **Single-lane atomicity**: every atomic `WriteBatch` or `Transaction` writes all of its entries into a single lane (never split across lanes).
+3. **No loss of ACKed commits**: client ACK waits for `next_to_publish`, so no commit at `T` is ACKed until every timestamp `<= T` across all `L` lanes is durable or retired.
+4. **Fail-closed publication on uncertainty**: an ambiguous durability failure or poison on any lane halts global `next_to_publish` at or before that timestamp so no subsequent commit can be published or ACKed.
+
+Example crash matrix:
+
+| `commit_ts` | Lane | Pre-crash State | Visible / ACKed Pre-crash? | Recovered State |
+| --- | --- | --- | --- | --- |
+| `100` | `0` | Durable | Yes | Recovered |
+| `101` | `1` | Un-durable | No | Dropped (equivalent to abort) |
+| `102` | `0` | Durable | No (blocked behind `101`) | Recovered |
+| `103` | `0` | Durable | No (blocked behind `101`) | Recovered |
+
+Because `101` was neither visible nor ACKed, `102` and `103` have no read dependency on `101`; recovering `{100, 102, 103}` preserves serializability and linearizability.
+
+Recovery preserves every existing timestamp lower bound (`kv-engine/src/lsm_storage.rs:17405`):
 
 ```text
-current_ts      = max(recovered_commit_ts across all lanes)
+current_ts      = max(
+    max_recovered_wal_ts,       // across all L lanes
+    max_recovered_sst_ts,       // flushed SSTs (lsm_storage.rs:17405)
+    persisted_commit_ts_floor,  // manifest / PITR high-water anchor
+)
 next_to_publish = current_ts + 1
 ```
 
@@ -141,15 +163,21 @@ next_to_publish = current_ts + 1
 - **Consistent recovery point (`create_recovery_point`)**: drains commit
   admission (`stop_commit_admission`), seals all `L` lanes at one consistent
   barrier, and persists the multi-lane manifest snapshot.
-- **Archive safe-restore watermark (`restore_to_ts(T)`)**: for non-barrier
-  archive restore, the maximum safely recoverable timestamp is
-  **`min_{l in 0..L}(archived_max_ts_l)`** (the minimum archived high-water
-  mark across all `L` lanes) — or an explicit `create_recovery_point` barrier
-  — never `max`. If lane 0 is archived through `T = 1000` while lane 1 is only
-  archived through `T = 999`, restoring to `1000` would silently drop committed
-  writes on lane 1. Restore replays sealed segments from all `L` lanes with
-  records `<= target_commit_ts` in ascending `commit_ts` order (k-way merge
-  across lanes, or direct MVCC insertion keyed by `(user_key, commit_ts)`).
+- **Archive safe-restore watermark (`restore_to_ts(T)`)**: track two distinct
+  timestamps per lane to prevent an idle lane from stalling PITR recoverability:
+  - `archived_max_commit_ts`: highest actual write timestamp archived on lane `l`.
+  - `archived_resolved_ts`: highest timestamp durably proven to have no omitted
+    writes on lane `l` (advanced for idle lanes via durable barrier records,
+    empty-range seals, or `create_recovery_point` once commit admission has
+    passed `T` without assigning any ticket `<= T` to lane `l`).
+  For non-barrier archive restore, the maximum safely recoverable timestamp is
+  **`min_{l in 0..L}(lane.archived_resolved_ts)`** (or an explicit
+  `create_recovery_point` barrier) — never `max`. If lane 0 is archived through
+  `T = 1000` while lane 1's `archived_resolved_ts` is `999`, restoring to
+  `1000` would risk silently dropping committed writes on lane 1. Restore
+  replays sealed segments from all `L` lanes with records `<= target_commit_ts`
+  in ascending `commit_ts` order (k-way merge across lanes, or direct MVCC
+  insertion keyed by `(user_key, commit_ts)`).
 
 ## 4. Wire Format, Header Flags, Manifest & Rotation
 
@@ -201,9 +229,9 @@ Validation invariants:
 
 Bump `PITR_MANIFEST_FORMAT_VERSION` in `kv-engine/src/pitr/manifest.rs:18` from `10` to `11`:
 
-- Extend `PitrState` with per-lane state:
-  - `lane_boundaries: BTreeMap<u8, ActiveBoundary>`
-  - `lane_obligations: BTreeMap<(u8, u64), PitrObligation>`
+- Extend `PitrState` with JSON-serializable per-lane state (`manifest.rs:1485` uses `serde_json::to_vec`, which rejects tuple map keys):
+  - `lane_boundaries: BTreeMap<u8, ActiveBoundary>` (scalar `u8` keys serialize cleanly in JSON)
+  - Keep `obligations: BTreeMap<u64, PitrObligation>` (leveraging globally unique `segment_id`) and add `#[serde(default)] lane_id: u8` on `PitrObligation`
   - `wal_lane_count: u8` (default `1` for legacy v10 snapshots)
 - Extend `SegmentKey` / `SegmentMetadata` with `lane_id: u8` (default `0`).
 - Legacy v10 snapshots decode cleanly as single-lane (`lane_count = 1`, `lane_id = 0`).
@@ -251,11 +279,21 @@ Because `next_to_publish` waits on all in-flight timestamps across lanes, draini
 | Milestone | Scope | Verification / Exit Criteria |
 | --- | --- | --- |
 | **M0** | This RFC (`rfcs/041-multi-lane-v8-wal.md`) | Design review sign-off |
-| **M1** | `WalV8Header` `MULTI_LANE` flag + `lane_id`/`lane_count`, `MultiLaneV8Wal` wrapper on `MemTable`, lane routing, `L` independent `WalV8ParallelWriter` workers, coordinated rotation/flush, multi-lane recovery | Unit tests, crash-recovery tests (partial writes & missing lanes), `loom`, ASan/LSan; `L = 1` byte-for-byte identical |
-| **M2** | PITR Manifest v11, per-lane `ActiveBoundary` & `PitrObligation`, catalog/archive naming, `restore_to_ts` multi-lane merge replay | v10 → v11 upgrade tests, fail-closed v10 reader tests, PITR backup/restore equivalence across `L = 1, 2, 4` |
+| **M1** | `WalV8Header` `MULTI_LANE` flag + `lane_id`/`lane_count`, `MultiLaneV8Wal` wrapper on `MemTable`, lane routing, `L` independent `WalV8ParallelWriter` workers, coordinated rotation/flush, multi-lane recovery | Unit tests, crash-recovery tests (partial writes & missing lanes, preserving SST/manifest TS floor), `loom`, ASan/LSan; `L = 1` byte-for-byte identical |
+| **M1.5** | Early single-SSD Z3 `L = 1` vs `L = 2` steady-state scaling check | Measure TPS, `write_lock` contention, `MemTable` / `WalV7ResourceLedger` contention, `Frames/SQE`, and per-worker CPU% before investing in M2/M3 |
+| **M2** | PITR Manifest v11 (`obligations` with `lane_id`), per-lane `ActiveBoundary`, idle-lane `archived_resolved_ts` watermark, catalog/archive naming, `restore_to_ts` multi-lane merge replay | v10 → v11 upgrade tests, fail-closed v10 reader tests, idle-lane watermark progression tests, PITR backup/restore equivalence across `L = 1, 2, 4` |
 | **M3** | `wal_v8_lane_dirs` multi-NVMe placement + independent per-lane rotation (route-around `Rotating` lane) | Rotation under load keeps `L - 1` lanes serving with zero global 25 ms stall; fault-injection tests during per-lane seal |
 | **M4** | Z3 Release scaling benchmark (`z3-highmem-16-highlssd`): `L = 1` vs `L = 2` vs `L = 4` on **1 NVMe** and **2 NVMe** (`C512/C1024`, `1 KiB` & `256 B`, plus `seg1g` PITR rotation, plus `C1/C16` latency check) | Record TPS, P99/P99.9/Max, `Frames/SQE`, `Tickets/fsync`, per-worker CPU%, `write_lock` contention, `WalV7ResourceLedger` contention, Peak RSS |
 | **M5** | Production default decision | Keep `L = 1` default or promote `L = 2/4` opt-in for multi-core/multi-NVMe hosts based strictly on M4 evidence |
+
+### Preliminary Scaling Estimates (Unverified — to be tested in M1.5 / M4)
+
+| Configuration (`z3-highmem-16-highlssd`, `1 KiB`) | Ideal Linear Ceiling | Engineering Estimate |
+| --- | ---: | ---: |
+| 1 Lane, 1 SSD | 309k TPS | **309k TPS (measured, PR #913)** |
+| 2 Lanes, 1 SSD | 618k TPS | ~430k–530k TPS |
+| 2 Lanes, 2 SSDs | 618k TPS | ~480k–580k TPS |
+| 4 Lanes, 2 SSDs | 1.24M TPS | ~600k–850k TPS |
 
 ## 7. Risks, Mitigations & Open Questions
 
