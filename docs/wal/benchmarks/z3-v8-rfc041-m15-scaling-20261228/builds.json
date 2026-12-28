@@ -1,0 +1,12 @@
+{
+  "release": {
+    "sha": "3e4d255ca22ab5686bdb590d45b71ef8f1983db3",
+    "path": "/mnt/test-ssd/work/bins/write-perf-3e4d255c-release",
+    "sha256": "25cd4499618780e1b223247c4819f4945795a277db1304e7cb7e6eb60c0ff35e",
+    "build_secs": 0.08,
+    "feature_args": [
+      "--no-default-features"
+    ],
+    "source_patch_sha256": null
+  }
+}
