@@ -3306,6 +3306,20 @@ impl LsmMvccInner {
         prefixed_value: bytes::Bytes,
         memtable: &MemTable,
     ) -> anyhow::Result<u64> {
+        self.write_v8_multi_lane_point_async_with_hook(user_key, prefixed_value, memtable, |_| {})
+            .await
+    }
+
+    async fn write_v8_multi_lane_point_async_with_hook<F>(
+        &self,
+        user_key: &[u8],
+        prefixed_value: bytes::Bytes,
+        memtable: &MemTable,
+        mut on_before_write_lock: F,
+    ) -> anyhow::Result<u64>
+    where
+        F: FnMut(u8),
+    {
         use crate::wal::v8::{
             leader::WalV8PointAdmissionScratch, multi_lane::LaneSelectionError,
             prepare::PreparedWalV8Batch,
@@ -3327,6 +3341,7 @@ impl LsmMvccInner {
         for _ in 0..max_retries {
             let (lane_id, owner, mut credit) =
                 multi_lane.acquire_lane_credit_async(reserved_bytes).await?;
+            let preparation = self.v8_native_preparation_permit().await?;
             let prepared = owner.preflight_point_put(
                 user_key,
                 &prefixed_value,
@@ -3345,6 +3360,7 @@ impl LsmMvccInner {
                 scratch = scratch.with_async_credit(Some(credit));
                 scratch.restore_resources(resources);
             }
+            on_before_write_lock(lane_id);
 
             let (commit_ts, ticket, mut cancel_guard) = {
                 let write_lock_guard = self.write_lock.lock();
@@ -3353,11 +3369,13 @@ impl LsmMvccInner {
                     Err(LaneSelectionError::LanePoisoned) => {
                         drop(write_lock_guard);
                         drop(scratch);
+                        drop(preparation);
                         return Err(LaneSelectionError::LanePoisoned.into());
                     }
                     Err(LaneSelectionError::AllLanesUnavailable | LaneSelectionError::NoLanes) => {
                         drop(write_lock_guard);
                         drop(scratch);
+                        drop(preparation);
                         let _ = multi_lane.select_lane()?;
                         continue;
                     }
@@ -3380,11 +3398,16 @@ impl LsmMvccInner {
                             } else {
                                 self.retire_commit_ts(commit_ts);
                             }
+                            drop(write_lock_guard);
+                            drop(preparation);
                             return Err(error);
                         }
                     };
                 let ticket = frame_job.assignment().segment_ticket;
                 drop(write_lock_guard);
+                // Release the global preparation permit immediately after
+                // admission, matching single-lane write_v8_point_direct_tokio.
+                drop(preparation);
 
                 if let Err(error) = frame_job.finish() {
                     cancel_guard.active = false;
@@ -6711,6 +6734,186 @@ mod v8_native_async_tests {
         assert!(healthy.ensure_publication_healthy().is_ok());
         assert_eq!(healthy.latest_commit_ts(), 1);
 
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn multi_lane_async_preparation_semaphore_caps_concurrency_and_reclaims_permits()
+    -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir()?;
+        let (memtable, _) = open_test_multi_lane_memtable(dir.path(), 2)?;
+        let mvcc = Arc::new(super::LsmMvccInner::new_with_v8_native_prep_permits(0, 2));
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), 2);
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..6usize {
+            let mvcc = Arc::clone(&mvcc);
+            let memtable = Arc::clone(&memtable);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let entered = Arc::clone(&entered);
+            let gate = Arc::clone(&gate);
+            set.spawn(async move {
+                let key = format!("prep-{i:02}");
+                let mut prefixed = Vec::with_capacity(1 + 8);
+                prefixed.push(crate::vlog::KvKind::Inline as u8);
+                prefixed.extend_from_slice(format!("val-{i:02}").as_bytes());
+                let res = mvcc
+                    .write_v8_multi_lane_point_async_with_hook(
+                        key.as_bytes(),
+                        bytes::Bytes::from(prefixed),
+                        &memtable,
+                        |_| {
+                            let idx = entered.fetch_add(1, Ordering::SeqCst);
+                            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(cur, Ordering::SeqCst);
+                            if idx < 2 {
+                                let (lock, cvar) = &*gate;
+                                let mut released = lock.lock().unwrap();
+                                let deadline = Instant::now() + Duration::from_secs(5);
+                                while !*released {
+                                    let wait = deadline
+                                        .checked_duration_since(Instant::now())
+                                        .expect("prep semaphore gate timed out");
+                                    let (next, _) = cvar.wait_timeout(released, wait).unwrap();
+                                    released = next;
+                                }
+                            }
+                            active.fetch_sub(1, Ordering::SeqCst);
+                        },
+                    )
+                    .await;
+                res.unwrap();
+            });
+        }
+
+        // Wait until the first 2 tasks enter preparation and consume both permits.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while entered.load(Ordering::SeqCst) < 2 {
+            assert!(Instant::now() < deadline, "timed out waiting for 2 tasks");
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(active.load(Ordering::SeqCst), 2);
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        assert_eq!(entered.load(Ordering::SeqCst), 2);
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), 0);
+
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        while let Some(res) = set.join_next().await {
+            res.unwrap();
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(mvcc.latest_commit_ts(), 6);
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), 2);
+
+        memtable.v8_multi_lane().unwrap().close_all()?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_lane_async_preparation_permit_reclaimed_on_cancel_reroute_and_error()
+    -> anyhow::Result<()> {
+        use std::future::Future as _;
+        use std::task::{Context, Poll, Waker};
+
+        use crate::wal::v8::multi_lane::LaneAvailability;
+
+        let dir = tempfile::tempdir()?;
+        let (memtable, _) = open_test_multi_lane_memtable(dir.path(), 2)?;
+        let mvcc = super::LsmMvccInner::new_with_v8_native_prep_permits(0, 2);
+        let multi = memtable.v8_multi_lane().unwrap();
+        let make_val = |s: &[u8]| {
+            let mut v = Vec::with_capacity(1 + s.len());
+            v.push(crate::vlog::KvKind::Inline as u8);
+            v.extend_from_slice(s);
+            bytes::Bytes::from(v)
+        };
+
+        // 1. Cancellation while waiting for the global preparation permit.
+        let p1 = mvcc.v8_native_preparation_permit().await?;
+        let p2 = mvcc.v8_native_preparation_permit().await?;
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), 0);
+        {
+            let mut fut = std::pin::pin!(mvcc.write_v8_multi_lane_point_async(
+                b"cancelled",
+                make_val(b"cv"),
+                &memtable,
+            ));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        }
+        drop(p1);
+        drop(p2);
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), 2);
+        let ts_after_cancel = mvcc
+            .write_v8_multi_lane_point_async(b"ok-after-cancel", make_val(b"ok"), &memtable)
+            .await?;
+        assert_eq!(ts_after_cancel, 1);
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), 2);
+
+        // 2. Reroute drops the preparation permit before retrying the other lane.
+        let mut attempts = Vec::new();
+        let mut flipped_lane = None;
+        let ts_rerouted = mvcc
+            .write_v8_multi_lane_point_async_with_hook(
+                b"reroute",
+                make_val(b"rv"),
+                &memtable,
+                |lane_id| {
+                    assert_eq!(mvcc.v8_native_preparation_available_permits(), 1);
+                    attempts.push(lane_id);
+                    if flipped_lane.is_none() {
+                        flipped_lane = Some(lane_id);
+                        multi
+                            .set_lane_availability(lane_id, LaneAvailability::Rotating)
+                            .unwrap();
+                    }
+                },
+            )
+            .await?;
+        let chosen = flipped_lane.expect("hook must observe first lane");
+        assert_eq!(attempts, vec![chosen, 1 - chosen]);
+        assert_eq!(ts_rerouted, 2);
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), 2);
+
+        // 3. Error after acquiring permit releases the permit cleanly.
+        multi.set_lane_availability(chosen, LaneAvailability::Active)?;
+        let err = mvcc
+            .write_v8_multi_lane_point_async_with_hook(
+                b"error-case",
+                make_val(b"ev"),
+                &memtable,
+                |_| {
+                    assert_eq!(mvcc.v8_native_preparation_available_permits(), 1);
+                    multi
+                        .set_lane_availability(0, LaneAvailability::Rotating)
+                        .unwrap();
+                    multi
+                        .set_lane_availability(1, LaneAvailability::Rotating)
+                        .unwrap();
+                },
+            )
+            .await;
+        assert!(err.is_err());
+        assert_eq!(mvcc.v8_native_preparation_available_permits(), 2);
+
+        multi.close_all()?;
         Ok(())
     }
 }
