@@ -1,0 +1,656 @@
+{
+  "B": {
+    "run_id": "perf_c1024_B",
+    "event": "cpu-clock:u",
+    "freq_hz": 397,
+    "call_graph": "dwarf,8192",
+    "top_symbols": [
+      {
+        "overhead_pct": 6.6,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "_blake3_compress_in_place_avx512"
+      },
+      {
+        "overhead_pct": 5.19,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<parking_lot::raw_mutex::RawMutex>::lock_slow"
+      },
+      {
+        "overhead_pct": 5.03,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>"
+      },
+      {
+        "overhead_pct": 4.87,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll"
+      },
+      {
+        "overhead_pct": 3.5,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "0x000000000019838d"
+      },
+      {
+        "overhead_pct": 3.08,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::poll_notified"
+      },
+      {
+        "overhead_pct": 2.72,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "malloc"
+      },
+      {
+        "overhead_pct": 2.38,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}"
+      },
+      {
+        "overhead_pct": 1.82,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8AsyncDurabilityWaiter as core::future::future::Future>::poll"
+      },
+      {
+        "overhead_pct": 1.8,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::mvcc::LsmMvccInner>::publish_commit_ts_async::{closure#0}"
+      },
+      {
+        "overhead_pct": 1.8,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<std::sys::sync::mutex::futex::Mutex>::lock_contended"
+      },
+      {
+        "overhead_pct": 1.41,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v8::leader::WalV8FrameJob>::finish"
+      },
+      {
+        "overhead_pct": 1.41,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "crc32fast::baseline::update_fast_16"
+      },
+      {
+        "overhead_pct": 1.37,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::sync::batch_semaphore::Acquire as core::future::future::Future>::poll"
+      },
+      {
+        "overhead_pct": 1.17,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8ParallelCoordinator>::admit_deferred_with_credit"
+      },
+      {
+        "overhead_pct": 1.12,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8AsyncResourceCreditFuture as core::future::future::Future>::poll"
+      },
+      {
+        "overhead_pct": 0.99,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v7::admission::WalV7ResourceLedger>::reserve_with_priority"
+      },
+      {
+        "overhead_pct": 0.99,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "write_perf::run_wal_async_point::{closure#0}::{closure#0}"
+      },
+      {
+        "overhead_pct": 0.97,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<std::thread::local::LocalKey<core::cell::RefCell<alloc::vec::Vec<u8>>>>::with::<<kv_engine::mem_table::MemTable>::publish_raw_batch::{closure#0}, ()>"
+      },
+      {
+        "overhead_pct": 0.9,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::runtime::scheduler::multi_thread::worker::Context>::run"
+      },
+      {
+        "overhead_pct": 0.85,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "0x00000000001a1313"
+      },
+      {
+        "overhead_pct": 0.85,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::sync::batch_semaphore::Semaphore>::add_permits_locked"
+      },
+      {
+        "overhead_pct": 0.81,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "__sched_yield"
+      },
+      {
+        "overhead_pct": 0.76,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v8::multi_lane::MultiLaneV8Wal>::select_lane_from"
+      },
+      {
+        "overhead_pct": 0.72,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "syscall"
+      },
+      {
+        "overhead_pct": 0.72,
+        "comm": "wal-io-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "kv_engine::wal::v7::admission::flush_durable_batch"
+      },
+      {
+        "overhead_pct": 0.7,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "realloc"
+      },
+      {
+        "overhead_pct": 0.7,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<blake3::Hasher>::update"
+      },
+      {
+        "overhead_pct": 0.67,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::drop_notified"
+      },
+      {
+        "overhead_pct": 0.65,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "0x00000000000a99dd"
+      },
+      {
+        "overhead_pct": 0.65,
+        "comm": "wal-io-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "kv_engine::wal::parallel_worker::run_worker_loop::<kv_engine::wal::v8::leader::WalV8DataBuffer>"
+      },
+      {
+        "overhead_pct": 0.63,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::lsm_storage::write_gate::ActiveMemtableGate>::read_async::{closure#0}"
+      },
+      {
+        "overhead_pct": 0.61,
+        "comm": "wal-io-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "sha2::sha256::x86::digest_blocks"
+      },
+      {
+        "overhead_pct": 0.58,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert_internal::<<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert::{closure#0}, <crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert::{closure#1}>"
+      },
+      {
+        "overhead_pct": 0.58,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::runtime::scheduler::multi_thread::worker::Context>::run_task"
+      }
+    ]
+  },
+  "C": {
+    "run_id": "perf_c1024_C",
+    "event": "cpu-clock:u",
+    "freq_hz": 397,
+    "call_graph": "dwarf,8192",
+    "top_symbols": [
+      {
+        "overhead_pct": 6.18,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "_blake3_compress_in_place_avx512"
+      },
+      {
+        "overhead_pct": 5.18,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>"
+      },
+      {
+        "overhead_pct": 4.82,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll"
+      },
+      {
+        "overhead_pct": 3.82,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<parking_lot::raw_mutex::RawMutex>::lock_slow"
+      },
+      {
+        "overhead_pct": 3.28,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "0x000000000019838d"
+      },
+      {
+        "overhead_pct": 2.71,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "malloc"
+      },
+      {
+        "overhead_pct": 2.62,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::poll_notified"
+      },
+      {
+        "overhead_pct": 2.06,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}"
+      },
+      {
+        "overhead_pct": 1.88,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::mvcc::LsmMvccInner>::publish_commit_ts_async::{closure#0}"
+      },
+      {
+        "overhead_pct": 1.45,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8AsyncDurabilityWaiter as core::future::future::Future>::poll"
+      },
+      {
+        "overhead_pct": 1.45,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<std::sys::sync::mutex::futex::Mutex>::lock_contended"
+      },
+      {
+        "overhead_pct": 1.4,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "crc32fast::baseline::update_fast_16"
+      },
+      {
+        "overhead_pct": 1.31,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::sync::batch_semaphore::Acquire as core::future::future::Future>::poll"
+      },
+      {
+        "overhead_pct": 1.22,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<std::thread::local::LocalKey<core::cell::RefCell<alloc::vec::Vec<u8>>>>::with::<<kv_engine::mem_table::MemTable>::publish_raw_batch::{closure#0}, ()>"
+      },
+      {
+        "overhead_pct": 1.22,
+        "comm": "wal-io-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "kv_engine::wal::parallel_worker::run_worker_loop::<kv_engine::wal::v8::leader::WalV8DataBuffer>"
+      },
+      {
+        "overhead_pct": 1.13,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v8::leader::WalV8FrameJob>::finish"
+      },
+      {
+        "overhead_pct": 1.11,
+        "comm": "wal-io-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "sha2::sha256::x86::digest_blocks"
+      },
+      {
+        "overhead_pct": 0.97,
+        "comm": "wal-io-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "kv_engine::wal::v7::admission::flush_durable_batch"
+      },
+      {
+        "overhead_pct": 0.95,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "write_perf::run_wal_async_point::{closure#0}::{closure#0}"
+      },
+      {
+        "overhead_pct": 0.9,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8AsyncResourceCreditFuture as core::future::future::Future>::poll"
+      },
+      {
+        "overhead_pct": 0.9,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::drop_notified"
+      },
+      {
+        "overhead_pct": 0.88,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8ParallelCoordinator>::admit_deferred_with_credit"
+      },
+      {
+        "overhead_pct": 0.86,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "__sched_yield"
+      },
+      {
+        "overhead_pct": 0.75,
+        "comm": "wal-io-worker",
+        "dso": "libc.so.6",
+        "symbol": "cfree"
+      },
+      {
+        "overhead_pct": 0.72,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "0x00000000000a99dd"
+      },
+      {
+        "overhead_pct": 0.7,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "syscall"
+      },
+      {
+        "overhead_pct": 0.66,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "0x00000000001a1313"
+      },
+      {
+        "overhead_pct": 0.66,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v7::admission::WalV7ResourceLedger>::reserve_with_priority"
+      },
+      {
+        "overhead_pct": 0.63,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::runtime::scheduler::multi_thread::worker::Context>::run"
+      },
+      {
+        "overhead_pct": 0.63,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::sync::batch_semaphore::Semaphore>::add_permits_locked"
+      },
+      {
+        "overhead_pct": 0.61,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "cfree"
+      },
+      {
+        "overhead_pct": 0.61,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "0x00000000000ab5d5"
+      },
+      {
+        "overhead_pct": 0.57,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::runtime::scheduler::multi_thread::worker::Context>::run_task"
+      },
+      {
+        "overhead_pct": 0.54,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v8::multi_lane::MultiLaneV8Wal>::select_lane_from"
+      },
+      {
+        "overhead_pct": 0.52,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<alloc::collections::btree::map::BTreeMap<u64, alloc::collections::btree::set_val::SetValZST>>::insert"
+      }
+    ]
+  },
+  "E": {
+    "run_id": "perf_c1024_E",
+    "event": "cpu-clock:u",
+    "freq_hz": 397,
+    "call_graph": "dwarf,8192",
+    "top_symbols": [
+      {
+        "overhead_pct": 6.2,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "_blake3_compress_in_place_avx512"
+      },
+      {
+        "overhead_pct": 5.55,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>"
+      },
+      {
+        "overhead_pct": 5.29,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll"
+      },
+      {
+        "overhead_pct": 3.89,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<parking_lot::raw_mutex::RawMutex>::lock_slow"
+      },
+      {
+        "overhead_pct": 3.01,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "0x000000000019838d"
+      },
+      {
+        "overhead_pct": 2.91,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "malloc"
+      },
+      {
+        "overhead_pct": 2.17,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}"
+      },
+      {
+        "overhead_pct": 2.12,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::poll_notified"
+      },
+      {
+        "overhead_pct": 1.7,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8AsyncDurabilityWaiter as core::future::future::Future>::poll"
+      },
+      {
+        "overhead_pct": 1.4,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::mvcc::LsmMvccInner>::publish_commit_ts_async::{closure#0}"
+      },
+      {
+        "overhead_pct": 1.37,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v8::leader::WalV8FrameJob>::finish"
+      },
+      {
+        "overhead_pct": 1.35,
+        "comm": "wal-io-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "kv_engine::wal::v7::admission::flush_durable_batch"
+      },
+      {
+        "overhead_pct": 1.31,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<std::sys::sync::mutex::futex::Mutex>::lock_contended"
+      },
+      {
+        "overhead_pct": 1.31,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::sync::batch_semaphore::Acquire as core::future::future::Future>::poll"
+      },
+      {
+        "overhead_pct": 1.31,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "crc32fast::baseline::update_fast_16"
+      },
+      {
+        "overhead_pct": 1.17,
+        "comm": "wal-io-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "kv_engine::wal::parallel_worker::run_worker_loop::<kv_engine::wal::v8::leader::WalV8DataBuffer>"
+      },
+      {
+        "overhead_pct": 0.93,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::sync::batch_semaphore::Semaphore>::add_permits_locked"
+      },
+      {
+        "overhead_pct": 0.91,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "__sched_yield"
+      },
+      {
+        "overhead_pct": 0.89,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v8::parallel::WalV8ParallelCoordinator>::admit_deferred_with_credit"
+      },
+      {
+        "overhead_pct": 0.89,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "write_perf::run_wal_async_point::{closure#0}::{closure#0}"
+      },
+      {
+        "overhead_pct": 0.86,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<std::thread::local::LocalKey<core::cell::RefCell<alloc::vec::Vec<u8>>>>::with::<<kv_engine::mem_table::MemTable>::publish_raw_batch::{closure#0}, ()>"
+      },
+      {
+        "overhead_pct": 0.84,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v7::admission::WalV7ResourceLedger>::reserve_with_priority"
+      },
+      {
+        "overhead_pct": 0.84,
+        "comm": "wal-io-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "sha2::sha256::x86::digest_blocks"
+      },
+      {
+        "overhead_pct": 0.82,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "realloc"
+      },
+      {
+        "overhead_pct": 0.79,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "0x00000000000ab5d5"
+      },
+      {
+        "overhead_pct": 0.75,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::lsm_storage::write_gate::ActiveMemtableGate>::read_async::{closure#0}"
+      },
+      {
+        "overhead_pct": 0.75,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::sync::notify::NotifiedProject>::drop_notified"
+      },
+      {
+        "overhead_pct": 0.72,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "cfree"
+      },
+      {
+        "overhead_pct": 0.7,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "0x00000000000a99dd"
+      },
+      {
+        "overhead_pct": 0.7,
+        "comm": "wal-io-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "_blake3_compress_in_place_avx512"
+      },
+      {
+        "overhead_pct": 0.68,
+        "comm": "tokio-rt-worker",
+        "dso": "libc.so.6",
+        "symbol": "0x00000000001a1313"
+      },
+      {
+        "overhead_pct": 0.65,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::wal::v8::multi_lane::MultiLaneV8Wal>::select_lane_from"
+      },
+      {
+        "overhead_pct": 0.63,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<tokio::runtime::scheduler::multi_thread::worker::Context>::run_task"
+      },
+      {
+        "overhead_pct": 0.61,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<crossbeam_channel::flavors::list::Channel<kv_engine::wal::parallel_worker::WorkerCommand<kv_engine::wal::v8::leader::WalV8DataBuffer>>>::send"
+      },
+      {
+        "overhead_pct": 0.61,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<crossbeam_queue::seg_queue::SegQueue<kv_engine::wal::v8::placement::DeferredDataTicket<kv_engine::wal::v8::leader::WalV8DeferredDataBuffer>>>::push"
+      }
+    ]
+  }
+}

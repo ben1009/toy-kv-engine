@@ -1,0 +1,226 @@
+{
+  "B": {
+    "run_id": "perf_c1024_B",
+    "note": "Release binary without frame pointers produced shallow/truncated DWARF unwind chains; rely on diag_summary.json mutex_lock_diagnostics for exact per-lock attribution.",
+    "matches": [
+      {
+        "overhead_pct": 5.19,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<parking_lot::raw_mutex::RawMutex>::lock_slow",
+        "call_chain": [
+          "|",
+          "--0.56%--<parking_lot::raw_mutex::RawMutex>::lock_slow"
+        ]
+      },
+      {
+        "overhead_pct": 5.03,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 4.87,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 1.8,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::mvcc::LsmMvccInner>::publish_commit_ts_async::{closure#0}",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 1.8,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<std::sys::sync::mutex::futex::Mutex>::lock_contended",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 0.58,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert_internal::<<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert::{closure#0}, <crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert::{closure#1}>",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 0.22,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "core::ptr::drop_glue::<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}>>",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 0.02,
+        "comm": "wal-io-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<std::sys::sync::mutex::futex::Mutex>::lock_contended",
+        "call_chain": []
+      }
+    ]
+  },
+  "C": {
+    "run_id": "perf_c1024_C",
+    "note": "Release binary without frame pointers produced shallow/truncated DWARF unwind chains; rely on diag_summary.json mutex_lock_diagnostics for exact per-lock attribution.",
+    "matches": [
+      {
+        "overhead_pct": 5.18,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 4.82,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 3.82,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<parking_lot::raw_mutex::RawMutex>::lock_slow",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 1.88,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::mvcc::LsmMvccInner>::publish_commit_ts_async::{closure#0}",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 1.45,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<std::sys::sync::mutex::futex::Mutex>::lock_contended",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 0.5,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert_internal::<<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert::{closure#0}, <crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert::{closure#1}>",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 0.23,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "core::ptr::drop_glue::<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}>>",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 0.14,
+        "comm": "wal-io-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<std::sys::sync::mutex::futex::Mutex>::lock_contended",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 0.07,
+        "comm": "wal-io-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<parking_lot::raw_mutex::RawMutex>::lock_slow",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 0.02,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}>>::new",
+        "call_chain": []
+      }
+    ]
+  },
+  "E": {
+    "run_id": "perf_c1024_E",
+    "note": "Release binary without frame pointers produced shallow/truncated DWARF unwind chains; rely on diag_summary.json mutex_lock_diagnostics for exact per-lock attribution.",
+    "matches": [
+      {
+        "overhead_pct": 5.55,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>",
+        "call_chain": [
+          "|",
+          "--0.72%--0xfffffffe",
+          "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::search_position::<bytes::bytes::Bytes>"
+        ]
+      },
+      {
+        "overhead_pct": 5.29,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}> as core::future::future::Future>::poll",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 3.89,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<parking_lot::raw_mutex::RawMutex>::lock_slow",
+        "call_chain": [
+          "|",
+          "--0.61%--<parking_lot::raw_mutex::RawMutex>::lock_slow"
+        ]
+      },
+      {
+        "overhead_pct": 1.4,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::mvcc::LsmMvccInner>::publish_commit_ts_async::{closure#0}",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 1.31,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<std::sys::sync::mutex::futex::Mutex>::lock_contended",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 0.56,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert_internal::<<crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert::{closure#0}, <crossbeam_skiplist::base::SkipList<bytes::bytes::Bytes, bytes::bytes::Bytes>>::insert::{closure#1}>",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 0.16,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "core::ptr::drop_glue::<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}>>",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 0.16,
+        "comm": "wal-io-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<parking_lot::raw_mutex::RawMutex>::lock_slow",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 0.05,
+        "comm": "tokio-rt-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<kv_engine::future_ext::InlineOrDetach<<kv_engine::lsm_storage::KvEngine>::put_async::{closure#0}::{closure#0}>>::new",
+        "call_chain": []
+      },
+      {
+        "overhead_pct": 0.05,
+        "comm": "wal-io-worker",
+        "dso": "write-perf-release-d1432f33",
+        "symbol": "<std::sys::sync::mutex::futex::Mutex>::lock_contended",
+        "call_chain": []
+      }
+    ]
+  }
+}
