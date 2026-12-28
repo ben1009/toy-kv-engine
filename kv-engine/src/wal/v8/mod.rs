@@ -10,6 +10,7 @@ pub(crate) mod codec;
 pub(crate) mod digest;
 pub(crate) mod install;
 pub(crate) mod leader;
+pub(crate) mod multi_lane;
 pub(crate) mod parallel;
 pub(crate) mod placement;
 pub(crate) mod prepare;

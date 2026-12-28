@@ -22570,6 +22570,14 @@ impl WalV8ParallelWriter {
         self.coordinator.published_cursor()
     }
 
+    pub(crate) fn header(&self) -> WalV8Header {
+        self.header
+    }
+
+    pub(crate) fn available_credit_tickets(&self) -> usize {
+        self.coordinator.available_credit_tickets()
+    }
+
     pub(crate) fn is_poisoned(&self) -> bool {
         self.coordinator.is_poisoned()
     }

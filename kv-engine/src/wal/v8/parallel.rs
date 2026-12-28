@@ -2824,11 +2824,15 @@ impl WalV8ParallelCoordinator {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn remaining_inflight_tickets(&self) -> usize {
+    pub(crate) fn available_credit_tickets(&self) -> usize {
         self.inner
             .max_inflight_tickets
             .saturating_sub(self.inner.credit_tickets_in_use())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remaining_inflight_tickets(&self) -> usize {
+        self.available_credit_tickets()
     }
 
     #[cfg(test)]
