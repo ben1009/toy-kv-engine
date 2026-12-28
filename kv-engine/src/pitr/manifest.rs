@@ -535,7 +535,7 @@ impl PitrState {
                 self.active_segment_id.is_none()
                     && self.active_boundary.is_none()
                     && self.lane_boundaries.is_empty()
-                    && self.wal_lane_count == 1
+                    && self.wal_lane_count >= 1
                     && self.obligations.is_empty(),
                 "enabling PITR state has live segments"
             );
@@ -543,10 +543,12 @@ impl PitrState {
                 self.predecessor_anchor == self.epoch_genesis_anchor,
                 "enabling PITR predecessor is not Genesis"
             );
-            ensure!(
-                self.next_segment_id == 0,
-                "enabling PITR state has segment high-water"
-            );
+            if self.wal_lane_count == 1 {
+                ensure!(
+                    self.next_segment_id == 0,
+                    "enabling PITR state has segment high-water"
+                );
+            }
             ensure!(
                 self.last_recorded_at.is_none() && self.last_commit_anchor.is_none(),
                 "enabling PITR state has commit high-water"
@@ -965,6 +967,17 @@ pub(crate) enum PitrManifestRecord {
         archive_epoch_id: [u8; 16],
         config: PersistedPitrConfig,
     },
+    /// Begin enabling a multi-lane V8 PITR epoch, persisting `wal_lane_count`
+    /// before any `pitr-l{lane_id:02}-*.wal` segment file is created so crash
+    /// recovery can distinguish an interrupted multi-lane enable from a
+    /// single-lane epoch.
+    EnableIntentMultiLane {
+        repository_id: [u8; 16],
+        timeline_id: [u8; 16],
+        archive_epoch_id: [u8; 16],
+        config: PersistedPitrConfig,
+        wal_lane_count: u8,
+    },
     EnableComplete {
         active_segment_id: u64,
     },
@@ -1138,6 +1151,56 @@ fn replay_pitr_records_inner(
                     ..PitrState::default()
                 };
             }
+            PitrManifestRecord::EnableIntentMultiLane {
+                repository_id,
+                timeline_id,
+                archive_epoch_id,
+                config,
+                wal_lane_count,
+            } => {
+                ensure!(
+                    matches!(state.mode, PitrMode::Disabled) && state.timeline_id.is_none(),
+                    "enable intent overlaps existing PITR state"
+                );
+                ensure!(
+                    wal_lane_count >= 2,
+                    "multi-lane enable intent requires wal_lane_count >= 2"
+                );
+                ensure!(
+                    repository_id != [0; 16],
+                    "PITR repository identity is empty"
+                );
+                ensure!(timeline_id != [0; 16], "PITR timeline identity is empty");
+                ensure!(
+                    archive_epoch_id != [0; 16],
+                    "PITR archive epoch identity is empty"
+                );
+                ensure!(
+                    state
+                        .database_timeline_id
+                        .is_none_or(|known| known == timeline_id),
+                    "PITR enable changes the database timeline"
+                );
+                ensure!(
+                    state.archive_epoch_id != Some(archive_epoch_id),
+                    "PITR enable reuses the last archive epoch"
+                );
+                config.validate()?;
+                let genesis = PersistedChainAnchor::Genesis { archive_epoch_id };
+                state = PitrState {
+                    mode: PitrMode::Enabling,
+                    database_timeline_id: Some(timeline_id),
+                    repository_id: Some(repository_id),
+                    timeline_id: Some(timeline_id),
+                    archive_epoch_id: Some(archive_epoch_id),
+                    config: Some(config),
+                    epoch_genesis_anchor: Some(genesis),
+                    predecessor_anchor: Some(genesis),
+                    next_segment_id: state.next_segment_id,
+                    wal_lane_count,
+                    ..PitrState::default()
+                };
+            }
             PitrManifestRecord::EnableComplete { active_segment_id } => {
                 if state.mode == PitrMode::Enabled {
                     ensure!(
@@ -1178,6 +1241,10 @@ fn replay_pitr_records_inner(
                 ensure!(
                     state.mode == PitrMode::Enabling,
                     "multi-lane enable completion has no intent"
+                );
+                ensure!(
+                    state.wal_lane_count == 1 || state.wal_lane_count == lane_count,
+                    "multi-lane enable completion lane count does not match intent"
                 );
                 let mut seen_segment_ids = HashSet::new();
                 let mut max_segment_id = 0_u64;
@@ -1996,7 +2063,8 @@ pub(crate) fn decode_pitr_record(bytes: &[u8]) -> Result<PitrManifestRecord> {
         ensure!(
             !matches!(
                 record,
-                PitrManifestRecord::EnableCompleteMultiLane { .. }
+                PitrManifestRecord::EnableIntentMultiLane { .. }
+                    | PitrManifestRecord::EnableCompleteMultiLane { .. }
                     | PitrManifestRecord::LaneActiveBoundaryAdvanced { .. }
             ),
             "pre-v11 PITR manifest record cannot carry multi-lane variants"
@@ -5059,6 +5127,13 @@ mod tests {
         }
 
         for multi_record in [
+            PitrManifestRecord::EnableIntentMultiLane {
+                repository_id: [1; 16],
+                timeline_id: [2; 16],
+                archive_epoch_id: [3; 16],
+                config: config(),
+                wal_lane_count: 2,
+            },
             PitrManifestRecord::EnableCompleteMultiLane {
                 lane_boundaries: lanes.clone(),
             },
@@ -5077,6 +5152,29 @@ mod tests {
                 .contains("cannot carry multi-lane variants")
             );
         }
+
+        // V11 round-trip for EnableIntentMultiLane -> EnableCompleteMultiLane.
+        let intent_multi = PitrManifestRecord::EnableIntentMultiLane {
+            repository_id: [1; 16],
+            timeline_id: [2; 16],
+            archive_epoch_id: [3; 16],
+            config: config(),
+            wal_lane_count: 2,
+        };
+        let enabling = replay_pitr_records([intent_multi.clone()]).unwrap();
+        assert_eq!(enabling.mode, PitrMode::Enabling);
+        assert_eq!(enabling.wal_lane_count, 2);
+        let encoded_intent = encode_pitr_record(&intent_multi).unwrap();
+        assert_eq!(decode_pitr_record(&encoded_intent).unwrap(), intent_multi);
+        let completed = replay_pitr_records([
+            intent_multi,
+            PitrManifestRecord::EnableCompleteMultiLane {
+                lane_boundaries: lanes,
+            },
+        ])
+        .unwrap();
+        assert_eq!(completed.mode, PitrMode::Enabled);
+        assert_eq!(completed.wal_lane_count, 2);
     }
 
     #[test]

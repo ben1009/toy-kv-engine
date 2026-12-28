@@ -3814,18 +3814,33 @@ impl Wal {
         self.v8_parallel
             .as_ref()
             .map(|writer| writer.active_data_backend().as_str())
+            .or_else(|| {
+                self.v8_multi_lane
+                    .as_ref()
+                    .map(|multi| multi.active_data_backend().as_str())
+            })
     }
 
     pub(crate) fn v8_max_inflight_tickets(&self) -> Option<usize> {
         self.v8_parallel
             .as_ref()
             .map(|writer| writer.max_inflight_tickets())
+            .or_else(|| {
+                self.v8_multi_lane
+                    .as_ref()
+                    .map(|multi| multi.max_inflight_tickets())
+            })
     }
 
     pub(crate) fn active_v8_header_flags(&self) -> Option<u16> {
         self.v8_parallel
             .as_ref()
             .map(|writer| writer.header_flags())
+            .or_else(|| {
+                self.v8_multi_lane
+                    .as_ref()
+                    .map(|multi| multi.header_flags())
+            })
     }
 
     #[cfg(test)]
@@ -3854,6 +3869,11 @@ impl Wal {
         self.v8_parallel
             .as_ref()
             .map(|writer| writer.effective_config())
+            .or_else(|| {
+                self.v8_multi_lane
+                    .as_ref()
+                    .map(|multi| multi.effective_config())
+            })
     }
 
     #[cfg(test)]

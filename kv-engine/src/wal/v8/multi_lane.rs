@@ -508,6 +508,25 @@ impl MultiLaneV8Wal {
         Err(LaneSelectionError::AllLanesUnavailable.into())
     }
 
+    pub(crate) fn active_data_backend(&self) -> crate::wal::v8::leader::WalV8DataBackendKind {
+        self.lanes[0].owner.active_data_backend()
+    }
+
+    pub(crate) fn max_inflight_tickets(&self) -> usize {
+        self.lanes[0].owner.max_inflight_tickets()
+    }
+
+    pub(crate) fn header_flags(&self) -> u16 {
+        self.lanes
+            .iter()
+            .fold(0_u16, |acc, slot| acc | slot.owner.header_flags())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn effective_config(&self) -> crate::wal::v8::leader::WalV8EffectiveConfig {
+        self.lanes[0].owner.effective_config()
+    }
+
     pub(crate) fn active_boundaries(&self) -> Result<BTreeMap<u8, ActiveBoundary>> {
         let mut boundaries = BTreeMap::new();
         for slot in &self.lanes {

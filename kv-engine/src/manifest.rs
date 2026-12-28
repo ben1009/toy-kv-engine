@@ -1411,7 +1411,8 @@ impl ManifestRecord {
             } => state.wal_lane_count > 1,
             Self::Pitr(PitrManifestRecord::Snapshot(state)) => state.wal_lane_count > 1,
             Self::Pitr(
-                PitrManifestRecord::EnableCompleteMultiLane { .. }
+                PitrManifestRecord::EnableIntentMultiLane { .. }
+                | PitrManifestRecord::EnableCompleteMultiLane { .. }
                 | PitrManifestRecord::LaneActiveBoundaryAdvanced { .. },
             ) => true,
             _ => false,
