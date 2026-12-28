@@ -1,0 +1,46 @@
+diff --git a/kv-engine/src/wal/mutex_diagnostics.rs b/kv-engine/src/wal/mutex_diagnostics.rs
+index 66c8165626822c00faaf646842c39b40c2e511e5..c72c8d0d11f6923c9e10921f2a4236a6220180af 100644
+--- a/kv-engine/src/wal/mutex_diagnostics.rs
++++ b/kv-engine/src/wal/mutex_diagnostics.rs
+@@ -28,10 +28,11 @@ pub(crate) enum MutexLockKind {
+     V8TicketResourcesProducer,
+     V8TicketResourcesRetire,
+     V8DataSubmission,
++    V8CreditQueue,
+ }
+ 
+ #[cfg(any(feature = "bench", test))]
+-const LOCK_KIND_COUNT: usize = 15;
++const LOCK_KIND_COUNT: usize = 16;
+ #[cfg(feature = "bench")]
+ const HISTOGRAM_BUCKETS: usize = 64;
+ 
+@@ -186,6 +187,7 @@ fn lock_name(kind: MutexLockKind) -> &'static str {
+         MutexLockKind::V8FrontierAllocatorAdmission => "v8_frontier_allocator_admission",
+         MutexLockKind::V8TicketResourcesProducer => "v8_ticket_resources_producer",
+         MutexLockKind::V8TicketResourcesRetire => "v8_ticket_resources_retire",
++        MutexLockKind::V8CreditQueue => "v8_credit_queue",
+         MutexLockKind::V8DataSubmission => "v8_data_submission",
+     }
+ }
+@@ -862,6 +864,7 @@ pub fn snapshot() -> Option<MutexLockDiagnosticsSnapshot> {
+                 MutexLockKind::V8TicketResourcesProducer,
+                 MutexLockKind::V8TicketResourcesRetire,
+                 MutexLockKind::V8DataSubmission,
++                MutexLockKind::V8CreditQueue,
+             ]
+             .into_iter()
+             .map(|kind| snapshot_lock(kind, &threads))
+diff --git a/kv-engine/src/wal/v8/parallel.rs b/kv-engine/src/wal/v8/parallel.rs
+index e3b842049ee6e306698d047eaeca5409d92a1ca1..fa4333ec462f842ebea4626d89604f950273cc33 100644
+--- a/kv-engine/src/wal/v8/parallel.rs
++++ b/kv-engine/src/wal/v8/parallel.rs
+@@ -8930,7 +8930,7 @@ impl CoordinatorInner {
+     fn lock_credit_state(&self) -> CreditStateGuard<'_> {
+         #[cfg(all(test, loom))]
+         let credit_lock = self.credit_lock.lock().unwrap();
+-        let state = self.credit_sync.state.lock();
++        let (_timer, state) = mutex_diagnostics::lock(&self.credit_sync.state, MutexLockKind::V8CreditQueue);
+         CreditStateGuard {
+             #[cfg(all(test, loom))]
+             credit_lock: Some(credit_lock),

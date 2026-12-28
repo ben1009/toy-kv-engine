@@ -1,0 +1,46 @@
+diff --git a/kv-engine/src/wal/mutex_diagnostics.rs b/kv-engine/src/wal/mutex_diagnostics.rs
+index 66c8165626822c00faaf646842c39b40c2e511e5..c72c8d0d11f6923c9e10921f2a4236a6220180af 100644
+--- a/kv-engine/src/wal/mutex_diagnostics.rs
++++ b/kv-engine/src/wal/mutex_diagnostics.rs
+@@ -28,10 +28,11 @@ pub(crate) enum MutexLockKind {
+     V8TicketResourcesProducer,
+     V8TicketResourcesRetire,
+     V8DataSubmission,
++    V8CreditQueue,
+ }
+ 
+ #[cfg(any(feature = "bench", test))]
+-const LOCK_KIND_COUNT: usize = 15;
++const LOCK_KIND_COUNT: usize = 16;
+ #[cfg(feature = "bench")]
+ const HISTOGRAM_BUCKETS: usize = 64;
+ 
+@@ -186,6 +187,7 @@ fn lock_name(kind: MutexLockKind) -> &'static str {
+         MutexLockKind::V8FrontierAllocatorAdmission => "v8_frontier_allocator_admission",
+         MutexLockKind::V8TicketResourcesProducer => "v8_ticket_resources_producer",
+         MutexLockKind::V8TicketResourcesRetire => "v8_ticket_resources_retire",
++        MutexLockKind::V8CreditQueue => "v8_credit_queue",
+         MutexLockKind::V8DataSubmission => "v8_data_submission",
+     }
+ }
+@@ -862,6 +864,7 @@ pub fn snapshot() -> Option<MutexLockDiagnosticsSnapshot> {
+                 MutexLockKind::V8TicketResourcesProducer,
+                 MutexLockKind::V8TicketResourcesRetire,
+                 MutexLockKind::V8DataSubmission,
++                MutexLockKind::V8CreditQueue,
+             ]
+             .into_iter()
+             .map(|kind| snapshot_lock(kind, &threads))
+diff --git a/kv-engine/src/wal/v8/parallel.rs b/kv-engine/src/wal/v8/parallel.rs
+index 6ab0b1083a628f822bc712fea04c5dd6187079ca..4acf988b735799f13fb567ac075b915610b779f2 100644
+--- a/kv-engine/src/wal/v8/parallel.rs
++++ b/kv-engine/src/wal/v8/parallel.rs
+@@ -413,7 +413,7 @@ impl<'a> DurabilityStateGuard<'a> {
+     fn lock_credit(inner: &'a CoordinatorInner) -> Self {
+         #[cfg(all(test, loom))]
+         let lock = inner.credit_lock.lock().unwrap();
+-        let guard = Self::new(inner, inner.state.lock());
++        let guard = Self::new(inner, mutex_diagnostics::lock(&inner.state, MutexLockKind::V8CreditQueue).1);
+         #[cfg(all(test, loom))]
+         let guard = {
+             let mut guard = guard;
