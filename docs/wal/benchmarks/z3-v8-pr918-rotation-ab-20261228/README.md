@@ -87,10 +87,12 @@ while the eliminated encode/CRC and duplicate SHA-256 dropped cleanly out of
   - `seg1g` B: **8 / 0 / 0** (`est_mem_max` 107.64 MB, `tail_mean` 1,228.8 KB, `seal_bytes_mean` 28.94 MB)
   - `seg512m` A: 16 / 0 / 0 (`est_mem_max` 29.92 MB, `tail_mean` 952.3 KB, `seal_bytes_mean` 14.51 MB)
   - `seg512m` B: **16 / 0 / 0** (`est_mem_max` 53.84 MB, `tail_mean` 1,199.6 KB, `seal_bytes_mean` 14.57 MB)
-- **Zero-tail floor**: when the background scanner had already caught up at
-  gate close (`tail_bytes = 0`), Arm B hit `finish = 0.005 ms` and
-  `closed -> open = 41.30–42.36 ms` on `seg1g` (rep 4 had **1** op `>50 ms`) and
-  `22.11–23.25 ms` on `seg512m` (rep 4 had **0** ops `>50 ms`). Occasional
+- **Zero-tail floor**: when no unscanned bytes remained before `finish` after
+  stopping and joining the background scanner (`tail_bytes = 0`, measured as
+  `sealed_end - cursor_before_finish`), Arm B hit `finish = 0.005 ms` and
+  `closed -> open = 41.30–42.36 ms` on `seg1g` (all three zero-tail rotations;
+  rep 4 had **1** op `>50 ms`) and `22.11–23.93 ms` on `seg512m` (all seven
+  zero-tail rotations; rep 4 had **0** ops `>50 ms`). Occasional
   1.4–5.9 MiB residual tails lifted the mean `finish -> finished` interval to
   3.85 / 3.63 ms.
 - **Residual `sidecar_done -> manifest2` (3.12 ms / 0.89 ms)**: this interval
