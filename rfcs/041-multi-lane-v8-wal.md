@@ -168,7 +168,10 @@ next_to_publish = current_ts + 1
   barrier, and persists the multi-lane manifest snapshot along with a **per-lane
   base boundary** keyed by `lane_id` in `PitrBaseMetadata` (replacing the
   single `boundary_segment_id` / `boundary_anchor` at
-  `kv-engine/src/pitr/base.rs:67-68`).
+  `kv-engine/src/pitr/base.rs:67-68`). Backward-compatible decoding of legacy
+  `BackupMetadata` (`kv-engine/src/backup.rs:157-174`, `3224`) maps the old
+  single `boundary_segment_id` and `boundary_anchor` to `lane 0` in the
+  per-lane map so existing PITR bases remain readable.
 - **Archive safe-restore watermark (`restore_to_ts(T)`)**: track two distinct
   timestamps per lane to prevent an idle lane from stalling PITR recoverability:
   - `archived_max_commit_ts`: highest actual write timestamp archived on lane `l`.
@@ -180,15 +183,18 @@ next_to_publish = current_ts + 1
   **`min_{l in 0..L}(lane.archived_resolved_ts)`** (or an explicit
   `create_recovery_point` barrier) — never `max`. If lane 0 is archived through
   `T = 1000` while lane 1's `archived_resolved_ts` is `999`, restoring to
-  `1000` would risk silently dropping committed writes on lane 1. Restore
-  filters segments **per lane** against that lane's own base boundary and
-  validates each lane's predecessor chain independently before merging
-  batches (`kv-engine/src/pitr/restore.rs:1096-1107`), preventing a higher
-  global `segment_id` on one lane from dropping a lower-ID segment on another.
-  Entries are then replayed in ascending `commit_ts` order, keeping only
-  complete atomic batches with `commit_ts <= target_commit_ts` after per-lane
-  boundary filtering and chain validation (k-way merge across lanes, or direct
-  MVCC insertion keyed by `(user_key, commit_ts)`).
+  `1000` would risk silently dropping committed writes on lane 1. Before
+  filtering, `replay_catalog` (invoked by `plan_exact_restore`) keys
+  predecessor chains by `(timeline, epoch, lane_id)` rather than
+  `(timeline, epoch)` so sibling lanes' independent chains validate cleanly.
+  Restore then filters segments **per lane** against that lane's own base
+  boundary and validates each lane's predecessor chain independently before
+  merging batches (`kv-engine/src/pitr/restore.rs:1096-1107`), preventing a
+  higher global `segment_id` on one lane from dropping a lower-ID segment on
+  another. Entries are then replayed in ascending `commit_ts` order, keeping
+  only complete atomic batches with `commit_ts <= target_commit_ts` after
+  per-lane boundary filtering and chain validation (k-way merge across lanes,
+  or direct MVCC insertion keyed by `(user_key, commit_ts)`).
 
 ## 4. Wire Format, Header Flags, Manifest & Rotation
 
@@ -245,16 +251,26 @@ Bump `PITR_MANIFEST_FORMAT_VERSION` in `kv-engine/src/pitr/manifest.rs:18` from 
   - Keep `obligations: BTreeMap<u64, PitrObligation>` (leveraging globally unique `segment_id`) and add `#[serde(default)] lane_id: u8` on `PitrObligation`
   - `wal_lane_count: u8` (default `1` for legacy v10 snapshots)
 - Extend `SegmentKey` / `SegmentMetadata` with `lane_id: u8` (default `0`).
-- **v10 envelope & boundary migration**: both the snapshot and record decoders
-  (`kv-engine/src/pitr/manifest.rs:1520-1528`, `1589-1597`) keep version `10`
-  in their accepted-version sets alongside `11`. When decoding a v10 snapshot,
-  its single `active_boundary` is migrated into `lane_boundaries[0]` with
-  `wal_lane_count = 1`.
+- **v10 envelope, engine-manifest & boundary migration**: both the PITR
+  snapshot and record decoders (`kv-engine/src/pitr/manifest.rs:1520-1528`,
+  `1589-1597`) keep version `10` in their accepted-version sets alongside `11`,
+  migrating a decoded v10 snapshot's `active_boundary` into
+  `lane_boundaries[0]` with `wal_lane_count = 1`. The same migration applies
+  to `PitrState` embedded directly in `ManifestRecord::Snapshot` and subsequent
+  direct `ManifestRecord::Pitr` boundary-advance and seal records
+  (`kv-engine/src/lsm_storage.rs:1116-1156`, `1470-1479`), which bypass the
+  PITR envelope decoders.
 - Existing v10-only binaries reject v11 snapshots fail-closed.
 
 ### Rotation Strategy (Two Phases)
 
-- **Phase 1 (M1/M2 — Coordinated Rotation)**: reuse the existing `stop_commit_admission` gate to drain and rotate lanes together. Minimizes protocol surface so steady-state multi-lane scaling can be validated first.
+- **Phase 1 (M2 — Coordinated Rotation; gated out of M1)**: reuse the existing
+  `stop_commit_admission` gate to drain and rotate all lanes together once M2
+  adds per-lane `active_segment_id` and lane-aware seal obligations (current
+  `SealStarted` checks a single `active_segment_id` at
+  `kv-engine/src/pitr/manifest.rs:265-283`, `990-1019`). M1 intentionally gates
+  multi-lane PITR rotation until M2 so M1/M1.5 focus on steady-state writes,
+  `MemTable` flush, and active multi-lane crash recovery.
 - **Phase 2 (M3 — Independent Per-Lane Rotation)**: when lane `l` nears `max_segment_bytes`:
   1. Mark lane `l` as `Rotating` so the lane selector routes all new admissions to the remaining `L - 1` healthy lanes.
   2. Drain only lane `l`'s in-flight tickets (other lanes continue committing and publishing).
@@ -294,22 +310,22 @@ Because `next_to_publish` waits on all in-flight timestamps across lanes, draini
 | Milestone | Scope | Verification / Exit Criteria |
 | --- | --- | --- |
 | **M0** | This RFC (`rfcs/041-multi-lane-v8-wal.md`) | Design review sign-off |
-| **M1** | `WalV8Header` `MULTI_LANE` flag + `lane_id`/`lane_count`, minimal durable per-lane `ActiveBoundary` persistence (manifest v11 `lane_boundaries` + v10 accepted-version & `active_boundary -> lane_boundaries[0]` migration), `MultiLaneV8Wal` wrapper on `MemTable`, lane routing, `L` independent `WalV8ParallelWriter` workers, coordinated rotation/flush, multi-lane recovery | Unit tests, crash-recovery tests (partial writes & missing lanes with durable per-lane anchors, preserving SST/manifest TS floor), v10 → v11 boundary migration tests, `loom`, ASan/LSan; `L = 1` byte-for-byte identical |
+| **M1** | `WalV8Header` `MULTI_LANE` flag + `lane_id`/`lane_count`, minimal durable per-lane `ActiveBoundary` persistence (manifest v11 `lane_boundaries` + v10 envelope and engine-manifest `ManifestRecord::Snapshot`/`Pitr` migration to `lane_boundaries[0]`), `MultiLaneV8Wal` wrapper on `MemTable`, lane routing, `L` independent `WalV8ParallelWriter` workers, `MemTable` flush, multi-lane active crash recovery (**multi-lane PITR rotation gated until M2**) | Unit tests, crash-recovery tests (partial writes & missing lanes with durable per-lane anchors, preserving SST/manifest TS floor), v10 → v11 upgrade tests (including legacy `ManifestRecord::Pitr` records after a snapshot), `loom`, ASan/LSan; `L = 1` byte-for-byte identical |
 | **M1.5** | Early single-SSD Z3 `L = 1` vs `L = 2` steady-state scaling check | Measure TPS, `write_lock` contention, `MemTable` / `WalV7ResourceLedger` contention, `Frames/SQE`, and per-worker CPU% before investing in M2/M3 |
-| **M2** | Full PITR Manifest v11 (`obligations` with `lane_id`), per-lane `PitrBaseMetadata` base boundaries, idle-lane `archived_resolved_ts` watermark, catalog/archive naming, `restore_to_ts` per-lane base-boundary filtering + chain validation + `commit_ts <= target_commit_ts` merge replay | Fail-closed v10 reader tests, idle-lane watermark progression tests, multi-lane base-boundary restore tests (including lower global `segment_id` on a sibling lane), mid-segment `target_commit_ts` cross-lane restore tests, PITR backup/restore equivalence across `L = 1, 2, 4` |
+| **M2** | Full PITR Manifest v11 (per-lane `active_segment_id`, `obligations` with `lane_id`), coordinated multi-lane PITR rotation, lane-aware `replay_catalog`, per-lane `PitrBaseMetadata` base boundaries (with legacy `BackupMetadata` → lane 0 decode), idle-lane `archived_resolved_ts` watermark, catalog/archive naming, `restore_to_ts` per-lane base-boundary filtering + chain validation + `commit_ts <= target_commit_ts` merge replay | Fail-closed v10 reader tests, legacy `BackupMetadata` restore tests, lane-aware `replay_catalog` tests, idle-lane watermark progression tests, multi-lane base-boundary restore tests (including lower global `segment_id` on a sibling lane), mid-segment `target_commit_ts` cross-lane restore tests, PITR backup/restore equivalence across `L = 1, 2, 4` |
 | **M3** | `wal_v8_lane_dirs` multi-NVMe placement + independent per-lane rotation (route-around `Rotating` lane) | Rotation under load keeps `L - 1` lanes serving with zero global 25 ms stall; fault-injection tests during per-lane seal |
 | **M4** | Z3 Release scaling benchmark (`z3-highmem-16-highlssd`): `L = 1` vs `L = 2` vs `L = 4` on **1 NVMe** and **2 NVMe** (`C512/C1024`, `1 KiB` & `256 B`, plus `seg1g` PITR rotation, plus `C1/C16` latency check) | Record TPS, P99/P99.9/Max, `Frames/SQE`, `Tickets/fsync`, per-worker CPU%, `write_lock` contention, `WalV7ResourceLedger` contention, Peak RSS |
 | **M5** | Production default decision | Keep `L = 1` default or promote `L = 2/4` opt-in for multi-core/multi-NVMe hosts based strictly on M4 evidence |
 
 ### M1.5 Matrix & Go/No-Go Gates
 
-Run on a single Z3 SSD (`ext4 rw,noatime`) without rotation, holding the total preparation-permit budget constant, across `C512`, `C1024`, and `C2048`:
+Run on a single Z3 SSD (`ext4 rw,noatime`) without rotation, holding the total preparation-permit budget constant at `P_total = 4` (distinct from the `W` ticket-credit columns), across `C512`, `C1024`, and `C2048`:
 
-| Arm | Lanes (`L`) | `W_lane` | `W_total` | Purpose |
-| --- | ---: | ---: | ---: | --- |
-| **A** | 1 | 512 | 512 | Single-lane baseline |
-| **B** | 2 | 256 | 512 | Isolates multi-worker parallelism at fixed `W_total` |
-| **C** | 2 | 512 | 1,024 | Measures combined effect of `L = 2` and larger `W_total` |
+| Arm | Lanes (`L`) | `W_lane` | `W_total` | `P_lane` | `P_total` | Purpose |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **A** | 1 | 512 | 512 | 4 | 4 | Single-lane baseline |
+| **B** | 2 | 256 | 512 | 2 | 4 | Isolates multi-worker parallelism at fixed `W_total` and `P_total` |
+| **C** | 2 | 512 | 1,024 | 2 | 4 | Measures combined effect of `L = 2` and larger `W_total` at fixed `P_total` |
 
 Decision gates relative to Arm A (~309k TPS baseline):
 
