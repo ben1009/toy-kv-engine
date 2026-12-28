@@ -1,0 +1,294 @@
+diff --git a/kv-engine/src/bin/write-perf.rs b/kv-engine/src/bin/write-perf.rs
+index 83858af31b34e944c20a16e1bd3b900c7b7a7b57..a378b485ba9d0b3f2c8200aadeb48bd42b3627cb 100644
+--- a/kv-engine/src/bin/write-perf.rs
++++ b/kv-engine/src/bin/write-perf.rs
+@@ -7855,6 +7855,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             rot_retries: u64,
+             rot_wait_ns: u64,
+             samples: Vec<u64>,
++            slow: Vec<(u64, u64)>,
+         }
+         let phase = Arc::new(AtomicU8::new(0)); // 0=warmup, 1=measure, 2=stop
+         let warmup = Duration::from_secs(cfg.warmup_secs);
+@@ -7943,7 +7944,9 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+                             // Always record sampled latency for ops started during the window,
+                             // including slow tails that finish during post-deadline drain.
+                             if let Some(op_start) = op_start {
+-                                out.samples.push(op_start.elapsed().as_nanos() as u64);
++                                let ns=op_start.elapsed().as_nanos() as u64;
++                                if ns>50_000_000 {out.slow.push((op_start.duration_since(kv_engine_wrapper::rot_epoch()).as_nanos() as u64,ns));}
++                                out.samples.push(ns);
+                             }
+                         }
+                     }
+@@ -7968,6 +7971,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             let measure_start = Instant::now();
+             #[cfg(feature = "bench")]
+             engine.reset_rotation_flush_stall_profile_at(measure_start);
++            kv_engine_wrapper::rot_mark("start");
+             phase.store(1, Ordering::Release);
+             if !measure.is_zero() {
+                 tokio::time::sleep(measure).await;
+@@ -7975,6 +7979,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+ 
+             // Stop new requests first, then freeze the stall window, then sample CPU/counters.
+             phase.store(2, Ordering::Release);
++            kv_engine_wrapper::rot_mark("stop");
+             let measure_end = Instant::now();
+             let window_elapsed = measure_end.duration_since(measure_start);
+             #[cfg(feature = "bench")]
+@@ -7987,6 +7992,7 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             tokio::time::timeout(TIMED_DRAIN_TIMEOUT, async {
+                 while let Some(joined) = tasks.join_next().await {
+                     let part = joined.context("async writer task panicked")??;
++                    agg.slow.extend(part.slow);
+                     agg.ops_in_window += part.ops_in_window;
+                     agg.ops_total += part.ops_total;
+                     agg.barrier_retries += part.barrier_retries;
+@@ -8000,6 +8006,9 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
+             .await
+             .context("timed_steady post-deadline drain timed out")??;
+             let drain_elapsed = stop_start.elapsed();
++            for (t,n) in &agg.slow {eprintln!("SLOW {t} {n}");}
++            let mut v=agg.samples.clone();v.sort_unstable();
++            if !v.is_empty() {eprintln!("TAIL {} {} {}",v.len(),agg.slow.len(),v[(v.len()*9999).div_ceil(10000)-1]);} else {eprintln!("TAIL 0 {} 0", agg.slow.len());}
+ 
+             #[cfg(feature = "bench")]
+             let rfs_snap = Some(RotationFlushStallRecord::from(
+diff --git a/kv-engine/src/lib.rs b/kv-engine/src/lib.rs
+index f4794222e91dd85e048eec3c3855efc25573c1dd..8c9e006ce1bd3f58a8b39b6d2f187400a338400f 100644
+--- a/kv-engine/src/lib.rs
++++ b/kv-engine/src/lib.rs
+@@ -79,3 +79,11 @@ mod logforth_tests {
+         assert!(log::max_level() >= log::LevelFilter::Error);
+     }
+ }
++
++pub fn rot_epoch() -> std::time::Instant {
++    static T: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    *T.get_or_init(std::time::Instant::now)
++}
++pub fn rot_mark(label: &str) {
++    eprintln!("ROT {} {}", rot_epoch().elapsed().as_nanos(), label);
++}
+diff --git a/kv-engine/src/lsm_storage.rs b/kv-engine/src/lsm_storage.rs
+index cd9814cbc85b2dd2974ccccd4ec871de101144dc..70cd7e1cabab36baf4c1ce7e001e1017364407c8 100644
+--- a/kv-engine/src/lsm_storage.rs
++++ b/kv-engine/src/lsm_storage.rs
+@@ -226,7 +226,9 @@ impl PreparedV8PitrSeal<'_> {
+             .installed_identity
+             .take()
+             .ok_or_else(|| anyhow!("v8 PITR seal installed file identity is missing"))?;
++        crate::rot_mark("digest2");
+         let seal_digest: [u8; 32] = sha2::Sha256::digest(&self.bytes).into();
++        crate::rot_mark("digested2");
+         Ok(VerifiedLiveV8InstalledSeal {
+             segment_id: self.seal.header.segment_id.0,
+             timeline_id: self.seal.header.timeline_id.0,
+@@ -8699,7 +8701,9 @@ impl KvEngine {
+             .inner
+             .rotation_flush_stall
+             .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealSyncWal);
++        crate::rot_mark("sync");
+         active.sync_wal()?;
++        crate::rot_mark("synced");
+         #[cfg(feature = "bench")]
+         drop(_sync_wal_guard);
+         let source_owner = active
+@@ -8711,12 +8715,14 @@ impl KvEngine {
+             .inner
+             .rotation_flush_stall
+             .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealPersistActiveBoundary);
++        crate::rot_mark("boundary");
+         Self::persist_active_boundary(
+             &self.inner,
+             &self.pitr_manifest_state,
+             &self.pitr_publication_unknown,
+             boundaries,
+         )?;
++        crate::rot_mark("boundary_done");
+         #[cfg(feature = "bench")]
+         drop(_persist_boundary_guard);
+ 
+@@ -8784,9 +8790,11 @@ impl KvEngine {
+             .inner
+             .rotation_flush_stall
+             .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealPrepare);
++        crate::rot_mark("prepare");
+         let mut prepared = self
+             .inner
+             .prepare_v8_pitr_seal_for_active_wal(&state_lock, &active_memtable_guard)?;
++        crate::rot_mark("prepared");
+         #[cfg(feature = "bench")]
+         let _prepare_elapsed = _prepare_t0.elapsed();
+         #[cfg(feature = "bench")]
+@@ -8803,7 +8811,9 @@ impl KvEngine {
+             "prepared v8 seal differs from its recovery-point boundary"
+         );
+ 
++        crate::rot_mark("digest");
+         let seal_digest: [u8; 32] = sha2::Sha256::digest(prepared.encoded_bytes()).into();
++        crate::rot_mark("digested");
+         #[cfg(feature = "bench")]
+         let _incremental_seal_metrics = prepared.incremental_seal_metrics;
+         let seal_anchor = SegmentAnchor {
+@@ -8958,11 +8968,13 @@ impl KvEngine {
+                 .inner
+                 .rotation_flush_stall
+                 .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealPersistStarted);
++            crate::rot_mark("manifest1");
+             self.persist_pitr_lifecycle_with_state_guard(
+                 std::slice::from_ref(&seal_started),
+                 sealing_state.clone(),
+                 &state_lock,
+             )?;
++            crate::rot_mark("manifest1_done");
+             #[cfg(feature = "bench")]
+             drop(_persist_started_guard);
+             sealing_state
+@@ -8973,9 +8985,11 @@ impl KvEngine {
+             .inner
+             .rotation_flush_stall
+             .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealInstallSidecar);
++        crate::rot_mark("sidecar");
+         let install_res = self
+             .inner
+             .install_v8_pitr_seal_for_sealing_obligation(&mut prepared);
++        crate::rot_mark("sidecar_done");
+         #[cfg(feature = "bench")]
+         drop(_install_sidecar_guard);
+         if let Err(error) = install_res {
+@@ -9036,11 +9050,13 @@ impl KvEngine {
+             .inner
+             .rotation_flush_stall
+             .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealPersistSealed);
++        crate::rot_mark("manifest2");
+         self.persist_pitr_lifecycle_with_state_guard(
+             std::slice::from_ref(&sealed_record),
+             sealed_state.clone(),
+             &state_lock,
+         )?;
++        crate::rot_mark("manifest2_done");
+         #[cfg(feature = "bench")]
+         drop(_persist_sealed_guard);
+         *self.inner.pitr_active_started_at.lock() = None;
+@@ -9064,12 +9080,14 @@ impl KvEngine {
+             .inner
+             .rotation_flush_stall
+             .start_phase(crate::rotation_flush_stall::StallPhaseId::V8SealInstallSuccessor);
++        crate::rot_mark("successor");
+         let successor_owner = self.inner.install_pitr_v8_successor(
+             successor_header,
+             &state_lock,
+             retained_resources,
+             Some(&verified_live_seal),
+         )?;
++        crate::rot_mark("installed");
+         #[cfg(feature = "bench")]
+         let _install_succ_elapsed = _install_succ_t0.elapsed();
+         #[cfg(feature = "bench")]
+@@ -24549,6 +24567,7 @@ impl LsmStorageInner {
+                 crate::wal::v8::leader::WalV8RequestedConfig::default()
+             }
+         };
++        crate::rot_mark("create");
+         let (memtable, owner) = mem_table::MemTable::create_with_wal_v8_active(
+             self.next_sst_id(),
+             self.vlog.is_some(),
+@@ -24582,6 +24601,7 @@ impl LsmStorageInner {
+                 ))
+             },
+         )?;
++        crate::rot_mark("created");
+         #[cfg(test)]
+         if self
+             .point_buffer_preallocation_test_override
+@@ -24601,6 +24621,7 @@ impl LsmStorageInner {
+                     segment_id: successor_segment_id,
+                 },
+             )?;
++        crate::rot_mark("switch");
+         self.force_freeze_with_sealed_v8_successor_locked(
+             source_segment_id,
+             successor_segment_id,
+@@ -24608,6 +24629,7 @@ impl LsmStorageInner {
+             memtable,
+             &active_guard,
+         )?;
++        crate::rot_mark("switched");
+         self.pitr_next_segment_id
+             .fetch_max(next_segment_id, Ordering::AcqRel);
+ 
+@@ -24972,7 +24994,9 @@ impl LsmStorageInner {
+         // non-maintenance buffer reservations alive until rotation acquires its
+         // dedicated maintenance reservation so there is no uncharged handoff
+         // window.
++        crate::rot_mark("join");
+         let mut incremental_outcome = memtable.take_v8_incremental_seal_state();
++        crate::rot_mark("joined");
+         let preparation_memory = crate::pitr::seal::V8Seal::preparation_memory_bytes_for_flags(
+             sealed_end,
+             active_boundary.ticket_end,
+@@ -25005,6 +25029,8 @@ impl LsmStorageInner {
+             crate::pitr::seal::V8Seal::seal_read_buf_bytes(sealed_end),
+             wal,
+         );
++        crate::rot_mark("finish");
++        let mut inc_est_mem = 0_u64;
+         let (seal, bytes, incremental_seal_metrics) = match incremental_outcome {
+             None => {
+                 #[cfg(test)]
+@@ -25066,6 +25092,7 @@ impl LsmStorageInner {
+                             && inc.state.header() == header =>
+                     {
+                         let cursor_before_finish = inc.state.cursor();
++                        inc_est_mem = inc.state.estimated_memory_bytes();
+                         match inc.state.finish(
+                             &mut wal_reader,
+                             sealed_end,
+@@ -25141,6 +25168,17 @@ impl LsmStorageInner {
+                 }
+             }
+         };
++        crate::rot_mark("finished");
++        eprintln!(
++            "INC inc={} reason={:?} bg_bytes={} tail_bytes={} quota_pauses={} est_mem={} seal_bytes={}",
++            u8::from(incremental_seal_metrics.used_incremental),
++            incremental_seal_metrics.fallback_reason,
++            incremental_seal_metrics.background_scanned_bytes,
++            incremental_seal_metrics.rotation_tail_bytes,
++            incremental_seal_metrics.quota_pause_count,
++            inc_est_mem,
++            bytes.len(),
++        );
+         if let Some(obligation) = obligation {
+             ensure!(
+                 obligation.logical_length == seal.boundary.sealed_end
+diff --git a/kv-engine/src/mvcc.rs b/kv-engine/src/mvcc.rs
+index 53ce4f2456bd4f6134f8d30280fc6c659f24a896..5a987ad1eee89351def08e34928ed0acde37242d 100644
+--- a/kv-engine/src/mvcc.rs
++++ b/kv-engine/src/mvcc.rs
+@@ -930,6 +930,7 @@ impl LsmMvccInner {
+         // Before reading the drain target: a writer that still sees the gate
+         // open must have allocated below it. See `commit_gate`.
+         self.commit_gate.store(true, Ordering::SeqCst);
++        crate::rot_mark("closed");
+         publication.waiters += 1;
+         // Timed rather than indefinite: a writer that completes on the
+         // lock-free publication path decrements `in_flight` without taking
+@@ -941,6 +942,7 @@ impl LsmMvccInner {
+                 .wait_for(&mut publication, DRAIN_RECHECK);
+         }
+         publication.waiters -= 1;
++        crate::rot_mark("drained");
+         if publication.poisoned_at.is_some() {
+             publication.admission_open = true;
+             // The gate stays closed: a poisoned sequencer refuses writes until
+@@ -977,6 +979,7 @@ impl LsmMvccInner {
+         // poisoned one must keep refusing writes until it is reopened.
+         if publication.poisoned_at.is_none() {
+             self.commit_gate.store(false, Ordering::SeqCst);
++            crate::rot_mark("open");
+         }
+         self.publication_condvar.notify_all();
+         self.async_publication_changed.notify_waiters();
