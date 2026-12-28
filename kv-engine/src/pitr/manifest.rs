@@ -4398,22 +4398,6 @@ mod tests {
             last_commit_ts: 100,
             ..v8_zero
         };
-        let next_lane_id = ActiveBoundary {
-            lane_id: 1,
-            ticket_end: 200,
-            last_commit_ts: 200,
-            ..prev_multi
-        };
-        assert!(validate_active_boundary_advance(prev_multi, next_lane_id).is_err());
-
-        let next_lane_count = ActiveBoundary {
-            lane_count: 4,
-            ticket_end: 200,
-            last_commit_ts: 200,
-            ..prev_multi
-        };
-        assert!(validate_active_boundary_advance(prev_multi, next_lane_count).is_err());
-
         let next_same_lane = ActiveBoundary {
             ticket_end: 200,
             durable_end: 4 * 4096,
@@ -4422,5 +4406,27 @@ mod tests {
             ..prev_multi
         };
         validate_active_boundary_advance(prev_multi, next_same_lane).unwrap();
+
+        let next_lane_id = ActiveBoundary {
+            lane_id: 1,
+            ..next_same_lane
+        };
+        assert!(
+            validate_active_boundary_advance(prev_multi, next_lane_id)
+                .unwrap_err()
+                .to_string()
+                .contains("changes segment identity")
+        );
+
+        let next_lane_count = ActiveBoundary {
+            lane_count: 4,
+            ..next_same_lane
+        };
+        assert!(
+            validate_active_boundary_advance(prev_multi, next_lane_count)
+                .unwrap_err()
+                .to_string()
+                .contains("changes segment identity")
+        );
     }
 }
