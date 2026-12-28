@@ -1418,6 +1418,66 @@ mod v8_compatibility_guard_tests {
         append_half(&manifest, &make_completion());
         drop(manifest);
         assert!(Manifest::recover(&path).is_err());
+
+        // Case 5: Authorized repeated crash with intervening transitional NewMemtable.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("MANIFEST");
+        let manifest = Manifest::create(&path).unwrap();
+        manifest
+            .publish_multi_lane_compatibility_guard(multi_lane_snapshot(1))
+            .unwrap();
+        {
+            let guard = state_lock.lock();
+            manifest
+                .add_records(
+                    &guard,
+                    &[
+                        make_intent(),
+                        make_new_memtable(),
+                        ManifestRecord::NewMemtable(2),
+                        ManifestRecord::NewPitrMemtable {
+                            id: 3,
+                            segment_id: 0,
+                        },
+                    ],
+                )
+                .unwrap();
+        }
+        append_half(&manifest, &make_completion());
+        drop(manifest);
+        let (_, records) = Manifest::recover(&path).unwrap();
+        assert!(matches!(
+            records.last(),
+            Some(ManifestRecord::NewPitrMemtable {
+                id: 3,
+                segment_id: 0,
+            })
+        ));
+
+        // Case 6: Unauthorized torn EnableCompleteMultiLane with NewMemtable after already Enabled.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("MANIFEST");
+        let manifest = Manifest::create(&path).unwrap();
+        manifest
+            .publish_multi_lane_compatibility_guard(multi_lane_snapshot(1))
+            .unwrap();
+        {
+            let guard = state_lock.lock();
+            manifest
+                .add_records(
+                    &guard,
+                    &[
+                        make_intent(),
+                        make_new_memtable(),
+                        make_completion(),
+                        ManifestRecord::NewMemtable(2),
+                    ],
+                )
+                .unwrap();
+        }
+        append_half(&manifest, &make_completion());
+        drop(manifest);
+        assert!(Manifest::recover(&path).is_err());
     }
 }
 
@@ -2465,10 +2525,16 @@ impl Manifest {
             return false;
         }
 
+        let mut newer_memtable_id: Option<usize> = None;
         for record in records.iter().rev() {
             match record {
-                ManifestRecord::NewPitrMemtable { .. }
-                | ManifestRecord::MultiLaneCompatibilityGuard { .. }
+                ManifestRecord::NewPitrMemtable { id, .. } | ManifestRecord::NewMemtable(id) => {
+                    if newer_memtable_id.is_some_and(|newer| *id >= newer) {
+                        return false;
+                    }
+                    newer_memtable_id = Some(*id);
+                }
+                ManifestRecord::MultiLaneCompatibilityGuard { .. }
                 | ManifestRecord::V8CompatibilityGuard { .. } => {}
                 ManifestRecord::Pitr(PitrManifestRecord::EnableIntentMultiLane {
                     wal_lane_count,

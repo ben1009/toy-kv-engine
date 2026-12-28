@@ -57394,6 +57394,224 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn multi_lane_v8_repeated_interrupted_enable_crashes_recover_and_resume_cleanly()
+    -> anyhow::Result<()> {
+        use std::io::Write as _;
+
+        use super::{V8CompatibilityPublicationGuards, WalV7OpenLock};
+        use crate::wal::v8::{
+            codec::{WAL_V8_HEADER_FLAG_MULTI_LANE, WalV8Header},
+            install::create_empty_active_image,
+        };
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping repeated interrupted multi-lane enable test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let pitr_opts = crate::pitr::api::PitrOptions {
+            repository: repo.clone(),
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        };
+        let request = engine.prepare_pitr_enable_request(&pitr_opts)?;
+        let timeline_id = [71_u8; 16];
+        let archive_epoch_id = [82_u8; 16];
+        let intent = crate::pitr::manifest::PitrManifestRecord::EnableIntentMultiLane {
+            repository_id: request.repository_id,
+            timeline_id,
+            archive_epoch_id,
+            config: request.config,
+            wal_lane_count: 2,
+        };
+        let enabling_state = crate::pitr::manifest::replay_pitr_records([intent.clone()])?;
+        engine
+            .inner
+            .mvcc
+            .as_ref()
+            .unwrap()
+            .stop_commit_admission_and_capture()?;
+        {
+            let mut open_lock = engine.inner.wal_v7_open_lock.lock();
+            if open_lock.is_none() {
+                *open_lock = Some(WalV7OpenLock::acquire(&engine.inner.path)?);
+            }
+        }
+        {
+            let guards = V8CompatibilityPublicationGuards {
+                inner: engine.inner.as_ref(),
+                _operation_guard: engine.pitr_operation_lock.lock(),
+                _barrier_guard: engine.pitr_barrier_lock.lock(),
+            };
+            engine
+                .inner
+                .publish_multi_lane_compatibility_guard(&guards)?;
+        }
+        engine.persist_pitr_lifecycle(&[intent], enabling_state)?;
+
+        let lane0_path = db.join("pitr-l00-00000000000000000000.wal");
+        let make_lane0_header = |incarnation_byte: u8| WalV8Header {
+            timeline_id: crate::pitr::TimelineId(timeline_id),
+            archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+            segment_id: crate::pitr::SegmentId(0),
+            predecessor: crate::pitr::ChainAnchor::Genesis {
+                archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+            },
+            incarnation: [incarnation_byte; 16],
+            flags: WAL_V8_HEADER_FLAG_MULTI_LANE,
+            lane_id: 0,
+            lane_count: 2,
+        };
+        let make_completion = || {
+            let lane_boundaries = (0_u8..2_u8)
+                .map(|lane_id| {
+                    (
+                        lane_id,
+                        crate::pitr::manifest::ActiveBoundary {
+                            timeline_id,
+                            archive_epoch_id,
+                            segment_id: u64::from(lane_id),
+                            incarnation: [7 + lane_id; 16],
+                            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+                            wal_header_flags: WAL_V8_HEADER_FLAG_MULTI_LANE,
+                            lane_id,
+                            lane_count: 2,
+                            ticket_end: 0,
+                            durable_end: 4096,
+                            last_commit_ts: 0,
+                            prefix_digest: [70 + lane_id; 32],
+                        },
+                    )
+                })
+                .collect();
+            crate::manifest::ManifestRecord::Pitr(
+                crate::pitr::manifest::PitrManifestRecord::EnableCompleteMultiLane {
+                    lane_boundaries,
+                },
+            )
+        };
+        let append_torn_completion = || -> anyhow::Result<()> {
+            let encoded = serde_json::to_vec(&make_completion())?;
+            let mut manifest_file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(db.join("MANIFEST"))?;
+            manifest_file.write_all(&encoded[..encoded.len() / 2])?;
+            manifest_file.sync_all()?;
+            Ok(())
+        };
+
+        // Crash 1: NewPitrMemtable landed and EnableCompleteMultiLane was torn.
+        create_empty_active_image(&lane0_path, make_lane0_header(7))?;
+        let sst1 = engine.inner.next_sst_id();
+        {
+            let state_lock = engine.inner.state_lock.lock();
+            engine.inner.manifest.as_ref().unwrap().add_record(
+                &state_lock,
+                crate::manifest::ManifestRecord::NewPitrMemtable {
+                    id: sst1,
+                    segment_id: 0,
+                },
+            )?;
+        }
+        append_torn_completion()?;
+        engine.background_workers.begin_shutdown(&engine.inner);
+        engine.background_workers.join_blocking()?;
+        engine.inner.wal_v7_open_lock.lock().take();
+        drop(engine);
+
+        // First reopen cleans up lane 0 and appends a transitional NewMemtable.
+        let reopened1 =
+            KvEngine::open_with_wal_io_mode(&db, opts.clone(), crate::wal::WalIoMode::Parallel)?;
+        assert!(!lane0_path.exists());
+        assert_eq!(
+            reopened1.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabling
+        );
+        assert_eq!(reopened1.pitr_manifest_state.lock().wal_lane_count, 2);
+
+        // Crash 2: Simulate resume_pitr re-entering enable and tearing completion again
+        // after the transitional NewMemtable appended during reopen 1.
+        create_empty_active_image(&lane0_path, make_lane0_header(8))?;
+        let sst2 = reopened1.inner.next_sst_id();
+        {
+            let state_lock = reopened1.inner.state_lock.lock();
+            reopened1.inner.manifest.as_ref().unwrap().add_record(
+                &state_lock,
+                crate::manifest::ManifestRecord::NewPitrMemtable {
+                    id: sst2,
+                    segment_id: 0,
+                },
+            )?;
+        }
+        append_torn_completion()?;
+        reopened1
+            .background_workers
+            .begin_shutdown(&reopened1.inner);
+        reopened1.background_workers.join_blocking()?;
+        reopened1.inner.wal_v7_open_lock.lock().take();
+        drop(reopened1);
+
+        // Second reopen must still recover across NewMemtable and allow resume_pitr.
+        let reopened2 =
+            KvEngine::open_with_wal_io_mode(&db, opts.clone(), crate::wal::WalIoMode::Parallel)?;
+        assert!(!lane0_path.exists());
+        assert_eq!(
+            reopened2.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabling
+        );
+        assert_eq!(reopened2.pitr_manifest_state.lock().wal_lane_count, 2);
+        assert!(reopened2.put(b"blocked", b"v").is_err());
+
+        assert!(matches!(
+            reopened2.resume_pitr(&repo)?,
+            crate::pitr::api::PitrResumeOutcome::Resumed
+        ));
+        assert_eq!(
+            reopened2.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabled
+        );
+        assert!(db.join("pitr-l00-00000000000000000000.wal").exists());
+        assert!(db.join("pitr-l01-00000000000000000001.wal").exists());
+        reopened2.put(b"after-double-crash-resume", b"ok")?;
+        reopened2.close()?;
+
+        let final_engine =
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        assert_eq!(
+            final_engine.get(b"after-double-crash-resume")?,
+            Some(Bytes::from_static(b"ok"))
+        );
+        final_engine.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn multi_lane_v8_reports_backend_inflight_tickets_and_header_flags() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let db = dir.path().join("db");
