@@ -1,19 +1,21 @@
 # RFC 041 M1.5 Single-SSD Z3 Scaling Benchmark
 
-**Verdict: `B/A = 1.1235×–1.1872×` (below the 1.2× M1.5 gate).**
-Even without incremental `.seal` overhead on multi-lane arms, `L=2` plateaus around ~350k TPS on a single NVMe SSD, and enlarging the per-lane window (`C/B = 0.9758×–1.0148×`) provides no additional gain. Remove the shared serialization bottlenecks on the `tokio-rt-worker` path before investing in M2/M3.
+**Verdict: `B/A = 1.1235×–1.1872×` (below the 1.2× M1.5 gate), but two major confounds prevent concluding that the Shared Sequencer / Ledger / Publication architecture has hit its scaling ceiling.**
+`C/B = 0.9758×–1.0148×` shows no gain from doubling total window, and P99 regressed in 12/12 pairs while median latency improved. Fix the bypassed `P=4` preparation semaphore first before redesigning Sequencer, Ledger, or Publication.
 
-> **Important confound:** Arm A (`L=1`) runs background incremental `.seal` threads (`v8-inc-seal` + `v8-inc-seal-aux` = **12.24%** of process `perf` self samples), whereas M1 multi-lane (Arms B and C) does not yet enable incremental `.seal` (**0.00%**). Do not treat `B/A` as a `.seal`-matched scaling speedup; even with that advantage, `L=2` remained below 1.2×.
+> **Primary confound — multi-lane bypassed the `P=4` preparation semaphore:** In `3e4d255c`, single-lane acquires `mvcc.v8_native_preparation_permit().await?` (`kv-engine/src/lsm_storage/native_write.rs:315`), whereas multi-lane enters `mvcc.write_v8_multi_lane_point_async` (`native_write.rs:596`, `kv-engine/src/mvcc.rs:3328`) directly after acquiring lane credit without acquiring the semaphore. The runner validated the *configured* `v8_native_prep_permits == 4`, not runtime enforcement; Arms B and C therefore ran with unbounded preparation concurrency (analogous to the earlier #872 `P=4 → P=16` lock contention and tail-latency regression).
+>
+> **Secondary confound — incremental `.seal` mismatch:** Arm A (`L=1`) runs background incremental `.seal` threads (`v8-inc-seal` + `v8-inc-seal-aux` = **12.24%** of process `perf` self samples), whereas M1 multi-lane (Arms B and C) does not yet enable incremental `.seal` (**0.00%**). Do not treat `B/A` as a `.seal`- or `P`-matched scaling speedup.
 
 ## Experimental Matrix
 
 Single clean Release binary built from `main` commit `3e4d255ca22ab5686bdb590d45b71ef8f1983db3` (`--no-default-features --locked --release`, zero source patches, binary SHA-256 `25cd4499618780e1b223247c4819f4945795a277db1304e7cb7e6eb60c0ff35e`).
 
-| Arm | Lanes (`L`) | `W` / Lane | Total `W` | Total `P` | `v8_header_flags` | `v8_data_backend` |
-|---|---:|---:|---:|---:|---:|---|
-| **A** | 1 | 512 | 512 | 4 | `1` (`PACKED_DATA`) | `worker` |
-| **B** | 2 | 256 | 512 | 4 | `3` (`PACKED_DATA \| MULTI_LANE`) | `worker` |
-| **C** | 2 | 512 | 1024 | 4 | `3` (`PACKED_DATA \| MULTI_LANE`) | `worker` |
+| Arm | Lanes (`L`) | `W` / Lane | Total `W` | Configured `P` | Effective `P` | Incremental `.seal` | `v8_header_flags` | `v8_data_backend` |
+|---|---:|---:|---:|---:|---|---|---:|---|
+| **A** | 1 | 512 | 512 | 4 | `4` | On | `1` (`PACKED_DATA`) | `worker` |
+| **B** | 2 | 256 | 512 | 4 | Unbounded (bypassed) | Off | `3` (`PACKED_DATA \| MULTI_LANE`) | `worker` |
+| **C** | 2 | 512 | 1024 | 4 | Unbounded (bypassed) | Off | `3` (`PACKED_DATA \| MULTI_LANE`) | `worker` |
 
 - **Release suite (36 runs):** 4 counterbalanced rounds (`[A,B,C]`, `[B,C,A]`, `[C,A,B]`, `[A,C,B]`) × 3 concurrency levels (`C512`, `C1024`, `C2048`), 2 s steady measurement window, no warmup, 1 KiB values, 12 Tokio workers, 1 GiB segment / 2 GiB target SST (zero rotations), `latency-sample-every = 10`, CPUs 0–15.
 - **Diagnostic perf suite (3 runs):** `perf_c1024_{A,B,C}` (`cpu-clock:u`, `-F 397`, `--call-graph dwarf,8192`, 1.4 s attach). Diagnostic runs are excluded from throughput scores.
@@ -53,7 +55,7 @@ Latency split: in Arms B and C, median latency **improved** (e.g. C512 P50 `1.65
 
 Structured self-sample data is archived in [perf_self.json](perf_self.json) (0 lost samples in all three captures). Diagnostic run throughput (not unprofiled scores): A `292,371.9`, B `329,156.8`, C `332,099.3` TPS.
 
-Both `wal-io-worker` threads are unsaturated (~82–83% CPU each, **13.23%–13.30%** of process `perf`), while `tokio-rt-worker` accounts for **86.77%–86.91%** of all process CPU in B and C.
+Both `wal-io-worker` threads are unsaturated (~82–83% CPU each, **13.23%–13.30%** of process `perf`), while `tokio-rt-worker` accounts for **86.77%–86.91%** of all process CPU in B and C. These self-sample counts confirm elevated shared-path contention in B/C, **but do not isolate which specific lock is primary** (and direct NVMe saturation metrics were not collected in this run). Do not treat these samples alone as proof that Shared Sequencer, Ledger, or Publication architecture must be redesigned before enforcing `P`.
 
 | Category / Symbol (process self%) | A (`L=1`) | B (`L=2, W256`) | C (`L=2, W512`) |
 |---|---:|---:|---:|
@@ -71,11 +73,14 @@ Both `wal-io-worker` threads are unsaturated (~82–83% CPU each, **13.23%–13.
 
 ## Next Steps
 
-1. Reduce shared contention on the multi-lane `tokio-rt-worker` hot path before M2/M3:
-   - `parking_lot::RawMutex::lock_slow` / `unlock_slow` (shared MVCC write lock & ledger) and `futex::Mutex::lock_contended`.
-   - Cross-lane `publish_commit_ts_async` ordering/notification contention (`NotifiedProject::poll_notified` and `InlineOrDetach` polls).
-   - Shared `WalV7ResourceLedger` admission mutex across lanes.
-2. Re-test `L=1` vs `L=2` (and `L=4`) with matched `.seal` state once the shared bottlenecks are addressed.
+1. **Do not redesign Sequencer, Ledger, or Publication yet.** Restore the global preparation semaphore on the multi-lane async write path (`write_v8_multi_lane_point_async`): acquire the permit after lane credit and release it immediately after admission, matching the single-lane lifetime.
+2. Run a controlled follow-up A/B on Z3 comparing:
+   - **A:** `L=1`, `W=512`, `P=4`
+   - **B:** `L=2`, `W=256`/lane, `P=unbounded` (current bypassed path)
+   - **C:** `L=2`, `W=256`/lane, `P=4`
+   - **D:** `L=2`, `W=256`/lane, `P=6`
+   - **E:** `L=2`, `W=256`/lane, `P=8`
+   Measure TPS, P99, `write_lock` wait time, per-lane inflight depth, worker CPU, and publication wait (and match `.seal` state if comparing `L=1` vs `L=2` directly).
 
 ## Reproduction, Verification, and Cleanup
 
