@@ -5357,7 +5357,11 @@ impl Wal {
             return self.wait_for_v7_leader(writer, None);
         }
         if let Some(multi) = &self.v8_multi_lane {
-            return multi.sync_all();
+            let result = multi.sync_all();
+            if result.is_err() {
+                self.poisoned.store(true, Ordering::Release);
+            }
+            return result;
         }
         if let Some(writer) = &self.v8_parallel {
             return self.wait_for_v8_parallel(writer, None);

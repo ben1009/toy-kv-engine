@@ -3316,7 +3316,7 @@ impl LsmMvccInner {
         for _ in 0..max_retries {
             let (lane_id, owner, mut credit) =
                 multi_lane.acquire_lane_credit_async(reserved_bytes).await?;
-            let (commit_ts, ticket) = {
+            let (commit_ts, ticket, mut cancel_guard) = {
                 let prepared = owner.preflight_point_put(
                     user_key,
                     &prefixed_value,
@@ -3349,10 +3349,16 @@ impl LsmMvccInner {
 
                 let recorded_at = self.next_pitr_recorded_at(std::time::SystemTime::now())?;
                 let commit_ts = self.reserve_commit_ts()?;
+                let mut cancel_guard = MultiLaneAsyncCommitGuard {
+                    mvcc: self,
+                    commit_ts,
+                    active: true,
+                };
                 let frame_job =
                     match owner.admit_prepared_point_batch(scratch, commit_ts, recorded_at) {
                         Ok(job) => job,
                         Err(error) => {
+                            cancel_guard.active = false;
                             if owner.is_poisoned() {
                                 self.poison_commit_ts(commit_ts);
                             } else {
@@ -3365,18 +3371,14 @@ impl LsmMvccInner {
                 drop(write_lock_guard);
 
                 if let Err(error) = frame_job.finish() {
+                    cancel_guard.active = false;
                     self.poison_commit_ts(commit_ts);
                     return Err(error);
                 }
 
-                (commit_ts, ticket)
+                (commit_ts, ticket, cancel_guard)
             };
 
-            let mut cancel_guard = MultiLaneAsyncCommitGuard {
-                mvcc: self,
-                commit_ts,
-                active: true,
-            };
             if let Err(error) = owner.wait_durable_async(ticket).await {
                 cancel_guard.active = false;
                 self.poison_commit_ts(commit_ts);
@@ -3391,8 +3393,9 @@ impl LsmMvccInner {
                 self.poison_commit_ts(commit_ts);
                 return Err(error);
             }
-            self.publish_commit_ts_async(commit_ts).await?;
+            let publish_result = self.publish_commit_ts_async(commit_ts).await;
             cancel_guard.active = false;
+            publish_result?;
 
             return Ok(commit_ts);
         }
@@ -6396,7 +6399,7 @@ mod v8_native_async_tests {
         // Check both lanes received tickets and verify strict per-lane commit_ts monotonicity.
         let multi = memtable.v8_multi_lane().unwrap();
         let boundaries = multi.active_boundaries()?;
-        assert!(boundaries[&0].ticket_end > 0 || boundaries[&1].ticket_end > 0);
+        assert!(boundaries[&0].ticket_end > 0 && boundaries[&1].ticket_end > 0);
         multi.sync_all()?;
         multi.close_all()?;
 
@@ -6552,6 +6555,37 @@ mod v8_native_async_tests {
         assert_eq!(ts, 1);
         assert_eq!(mvcc.latest_commit_ts(), 1);
 
+        assert_eq!(
+            memtable.get_versioned_raw(b"b1", ts),
+            Some(bytes::Bytes::from_static(&[
+                crate::vlog::KvKind::Inline as u8,
+                b'1'
+            ]))
+        );
+        assert_eq!(
+            memtable.get_versioned_raw(b"b2", ts),
+            Some(bytes::Bytes::from_static(&[
+                crate::vlog::KvKind::Inline as u8,
+                b'2'
+            ]))
+        );
+        assert_eq!(
+            memtable.get_versioned_raw(b"b3", ts),
+            Some(bytes::Bytes::from_static(&[
+                crate::vlog::KvKind::Tombstone as u8
+            ]))
+        );
+        assert_eq!(
+            memtable.range_tombstones().newest_covering_ts(b"m5", ts),
+            Some(ts)
+        );
+        assert!(
+            memtable
+                .range_tombstones()
+                .newest_covering_ts(b"m9", ts)
+                .is_none()
+        );
+
         let multi = memtable.v8_multi_lane().unwrap();
         multi.sync_all()?;
         let boundaries = multi.active_boundaries()?;
@@ -6592,6 +6626,37 @@ mod v8_native_async_tests {
         );
         assert_eq!(mvcc.latest_commit_ts(), 0);
         assert_eq!(mvcc.in_flight_count_for_test(), 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn multi_lane_async_commit_guard_cancels_on_drop_and_not_when_disarmed() -> anyhow::Result<()> {
+        let mvcc = super::LsmMvccInner::new(0);
+        let ts1 = mvcc.reserve_commit_ts()?;
+        let ts2 = mvcc.reserve_commit_ts()?;
+        {
+            let _guard = super::MultiLaneAsyncCommitGuard {
+                mvcc: &mvcc,
+                commit_ts: ts1,
+                active: true,
+            };
+        }
+        assert!(mvcc.ensure_publication_healthy().is_err());
+        assert!(mvcc.publish_commit_ts(ts2).is_err());
+
+        let healthy = super::LsmMvccInner::new(0);
+        let ts = healthy.reserve_commit_ts()?;
+        let mut guard = super::MultiLaneAsyncCommitGuard {
+            mvcc: &healthy,
+            commit_ts: ts,
+            active: true,
+        };
+        healthy.publish_commit_ts(ts)?;
+        guard.active = false;
+        drop(guard);
+        assert!(healthy.ensure_publication_healthy().is_ok());
+        assert_eq!(healthy.latest_commit_ts(), 1);
 
         Ok(())
     }

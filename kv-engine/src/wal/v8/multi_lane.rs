@@ -415,7 +415,24 @@ impl MultiLaneV8Wal {
         for _ in 0..max_retries {
             let (lane_id, owner) = self.select_lane_from(preferred)?;
             let owner = Arc::clone(owner);
-            let credit = owner.acquire_resource_credit_blocking(reserved_bytes)?;
+            let credit = match owner.acquire_resource_credit_blocking(reserved_bytes) {
+                Ok(credit) => credit,
+                Err(error) => {
+                    if self.any_poisoned() {
+                        return Err(LaneSelectionError::LanePoisoned.into());
+                    }
+                    if self
+                        .lane_availability(lane_id)
+                        .ok()
+                        .is_some_and(|availability| {
+                            !availability.is_routable() && availability != LaneAvailability::Closed
+                        })
+                    {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
             match self.check_lane_routable(lane_id) {
                 Ok(()) => return Ok((lane_id, owner, credit)),
                 Err(LaneSelectionError::LanePoisoned) => {
@@ -458,7 +475,24 @@ impl MultiLaneV8Wal {
         for _ in 0..max_retries {
             let (lane_id, owner) = self.select_lane_from(preferred)?;
             let owner = Arc::clone(owner);
-            let credit = owner.acquire_async_resource_credit(reserved_bytes).await?;
+            let credit = match owner.acquire_async_resource_credit(reserved_bytes).await {
+                Ok(credit) => credit,
+                Err(error) => {
+                    if self.any_poisoned() {
+                        return Err(LaneSelectionError::LanePoisoned.into());
+                    }
+                    if self
+                        .lane_availability(lane_id)
+                        .ok()
+                        .is_some_and(|availability| {
+                            !availability.is_routable() && availability != LaneAvailability::Closed
+                        })
+                    {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
             match self.check_lane_routable(lane_id) {
                 Ok(()) => return Ok((lane_id, owner, credit)),
                 Err(LaneSelectionError::LanePoisoned) => {
