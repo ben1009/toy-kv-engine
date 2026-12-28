@@ -595,6 +595,9 @@ struct WalRunInfo {
     v8_native_direct_tokio_point: Option<bool>,
     v8_native_batch_sequencer: Option<bool>,
     v8_native_batch_sequencer_max: Option<usize>,
+    pitr_max_segment_bytes: Option<u64>,
+    pitr_max_unarchived_bytes: Option<u64>,
+    pitr_wal_lane_count: Option<u8>,
 }
 
 impl WalRunInfo {
@@ -609,6 +612,9 @@ impl WalRunInfo {
             v8_native_direct_tokio_point: None,
             v8_native_batch_sequencer: None,
             v8_native_batch_sequencer_max: None,
+            pitr_max_segment_bytes: None,
+            pitr_max_unarchived_bytes: None,
+            pitr_wal_lane_count: None,
         }
     }
 
@@ -776,6 +782,9 @@ struct Args {
     /// Explicit PITR max segment bytes override (defaults to workload-sized single segment).
     #[arg(long, requires = "pitr")]
     pitr_max_segment_bytes: Option<u64>,
+    /// Explicit PITR max unarchived/source-spool bytes override (defaults to 5 × segment × lanes).
+    #[arg(long, requires = "pitr")]
+    pitr_max_unarchived_bytes: Option<u64>,
     /// Run `wal_async_point` in fixed-window timed steady-state mode using `--warmup-secs` and
     /// `--measurement-secs`, separating in-window ops from post-deadline drain.
     #[arg(long)]
@@ -872,6 +881,7 @@ struct HarnessConfig {
     pitr: bool,
     pitr_format: Option<PitrFormatArg>,
     pitr_max_segment_bytes: Option<u64>,
+    pitr_max_unarchived_bytes: Option<u64>,
     timed_steady: bool,
     clients: usize,
     warmup_secs: u64,
@@ -1006,6 +1016,7 @@ impl HarnessConfig {
             pitr: args.pitr,
             pitr_format: args.pitr_format,
             pitr_max_segment_bytes: args.pitr_max_segment_bytes,
+            pitr_max_unarchived_bytes: args.pitr_max_unarchived_bytes,
             timed_steady: args.timed_steady,
             clients: args.clients.unwrap_or(clients),
             warmup_secs: args.warmup_secs.unwrap_or(warmup_secs),
@@ -1530,6 +1541,12 @@ struct MeasurementParams {
     v8_native_batch_sequencer: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     v8_native_batch_sequencer_max: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pitr_max_segment_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pitr_max_unarchived_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pitr_wal_lane_count: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wal_runtime_counters_available: Option<bool>,
     settle_timeout_secs: Option<u64>,
@@ -7166,55 +7183,109 @@ fn run_wal_throughput(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
     Ok(results)
 }
 
+fn resolve_pitr_wal_lane_count(env_override: Option<&str>) -> Result<u8> {
+    let Some(raw) = env_override else {
+        return Ok(1);
+    };
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "TOYKV_WAL_V8_LANES must not be empty");
+    let lanes = trimmed.parse::<u8>().with_context(|| {
+        format!("TOYKV_WAL_V8_LANES value '{trimmed}' is not a valid lane count")
+    })?;
+    ensure!(
+        (1..=16).contains(&lanes),
+        "TOYKV_WAL_V8_LANES must be in 1..=16, got {lanes}"
+    );
+    Ok(lanes)
+}
+
+fn resolve_pitr_wal_lane_count_from_env() -> Result<u8> {
+    match std::env::var("TOYKV_WAL_V8_LANES") {
+        Ok(value) => resolve_pitr_wal_lane_count(Some(&value)),
+        Err(std::env::VarError::NotPresent) => Ok(1),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("TOYKV_WAL_V8_LANES must be valid UTF-8")
+        }
+    }
+}
+
 /// Bound the planned PITR commits without relying on FRONTIER coalescing.
 fn pitr_workload_limits(cfg: &HarnessConfig, batch_size: usize) -> Result<(u64, u64)> {
+    let lane_count = resolve_pitr_wal_lane_count_from_env()?;
+    pitr_workload_limits_for_lanes(cfg, batch_size, lane_count)
+}
+
+fn pitr_workload_limits_for_lanes(
+    cfg: &HarnessConfig,
+    batch_size: usize,
+    lane_count: u8,
+) -> Result<(u64, u64)> {
     const MAX_SEGMENT_BYTES: u64 = 1 << 30;
-    if let Some(segment) = cfg.pitr_max_segment_bytes {
+    ensure!(
+        (1..=16).contains(&lane_count),
+        "PITR WAL lane count must be in 1..=16, got {lane_count}"
+    );
+    let segment = if let Some(segment) = cfg.pitr_max_segment_bytes {
         ensure!(
             segment > 0 && segment <= MAX_SEGMENT_BYTES,
             "--pitr-max-segment-bytes must be in 1..={MAX_SEGMENT_BYTES}"
         );
-        let budget = segment
-            .checked_mul(5)
-            .context("PITR workload unarchived budget overflow")?;
-        return Ok((segment, budget));
-    }
-    // V7 wire frames contain 4008 DATA payload bytes after their headers.
-    // Budget every commit's DATA frames and one uncoalesced FRONTIER, plus
-    // the file header/F0 and one spare DATA/FRONTIER pair. This also bounds v6.
-    const FRAME_BYTES: u64 = 4096;
-    const DATA_PAYLOAD_BYTES: u64 = 4008;
-    let batch_size = effective_wal_batch_size(cfg.num, cfg.threads, batch_size);
-    let batch_entries =
-        u64::try_from(batch_size).context("PITR workload batch entry count exceeds u64")?;
-    // A key, value tag, logical-entry framing, and a logical batch header fit
-    // within 128 bytes per entry, including the largest formatted usize key.
-    let logical_batch_bytes = u64::try_from(cfg.value_size)
-        .context("PITR workload value size exceeds u64")?
-        .checked_add(128)
-        .and_then(|bytes| bytes.checked_mul(batch_entries))
-        .context("PITR workload logical batch size overflow")?;
-    let per_batch = logical_batch_bytes
-        .div_ceil(DATA_PAYLOAD_BYTES)
-        .checked_add(1)
-        .and_then(|frames| frames.checked_mul(FRAME_BYTES))
-        .context("PITR workload physical batch size overflow")?;
-    let written = effective_wal_batch_commit_count(cfg.num, cfg.threads, batch_size)
-        .checked_mul(per_batch)
-        .context("PITR workload encoded size overflow")?;
-    let segment = written
-        .checked_add(4 * FRAME_BYTES)
-        .context("PITR workload segment size overflow")?
-        .max(256 * 1024 * 1024);
-    ensure!(
-        segment <= MAX_SEGMENT_BYTES,
-        "PITR workload requires a {segment}-byte segment, exceeding the 1 GiB WAL limit; reduce --num or --value-size, or use wal_batch_concurrent with a larger --wal-batch-size"
-    );
-    // Five segments cover retained legacy allocation, v7 source growth, the
-    // v8 image and recovery workspace, plus seals and transition headroom.
-    let budget = segment
+        segment
+    } else {
+        // V7 wire frames contain 4008 DATA payload bytes after their headers.
+        // Budget every commit's DATA frames and one uncoalesced FRONTIER, plus
+        // the file header/F0 and one spare DATA/FRONTIER pair. This also bounds v6.
+        const FRAME_BYTES: u64 = 4096;
+        const DATA_PAYLOAD_BYTES: u64 = 4008;
+        let batch_size = effective_wal_batch_size(cfg.num, cfg.threads, batch_size);
+        let batch_entries =
+            u64::try_from(batch_size).context("PITR workload batch entry count exceeds u64")?;
+        // A key, value tag, logical-entry framing, and a logical batch header fit
+        // within 128 bytes per entry, including the largest formatted usize key.
+        let logical_batch_bytes = u64::try_from(cfg.value_size)
+            .context("PITR workload value size exceeds u64")?
+            .checked_add(128)
+            .and_then(|bytes| bytes.checked_mul(batch_entries))
+            .context("PITR workload logical batch size overflow")?;
+        let per_batch = logical_batch_bytes
+            .div_ceil(DATA_PAYLOAD_BYTES)
+            .checked_add(1)
+            .and_then(|frames| frames.checked_mul(FRAME_BYTES))
+            .context("PITR workload physical batch size overflow")?;
+        let written = effective_wal_batch_commit_count(cfg.num, cfg.threads, batch_size)
+            .checked_mul(per_batch)
+            .context("PITR workload encoded size overflow")?;
+        let segment = written
+            .checked_add(4 * FRAME_BYTES)
+            .context("PITR workload segment size overflow")?
+            .max(256 * 1024 * 1024);
+        ensure!(
+            segment <= MAX_SEGMENT_BYTES,
+            "PITR workload requires a {segment}-byte segment, exceeding the 1 GiB WAL limit; reduce --num or --value-size, or use wal_batch_concurrent with a larger --wal-batch-size"
+        );
+        segment
+    };
+    let per_lane_total = segment
+        .checked_mul(u64::from(lane_count))
+        .context("PITR workload segment total overflow")?;
+    // Two segments per lane leave room for the recovery workspace plus planned writes.
+    let min_budget = per_lane_total
+        .checked_mul(2)
+        .context("PITR workload minimum unarchived budget overflow")?;
+    // Five segments per lane cover retained legacy allocation, v7 source growth,
+    // the v8 image and recovery workspace, plus seals and transition headroom.
+    let default_budget = per_lane_total
         .checked_mul(5)
         .context("PITR workload unarchived budget overflow")?;
+    let budget = if let Some(explicit) = cfg.pitr_max_unarchived_bytes {
+        ensure!(
+            explicit >= min_budget,
+            "--pitr-max-unarchived-bytes ({explicit}) must be at least 2 * segment * lanes ({min_budget})"
+        );
+        explicit
+    } else {
+        default_budget
+    };
 
     Ok((segment, budget))
 }
@@ -7229,6 +7300,9 @@ fn pitr_wal_run_info(
     v8_native_direct_tokio_point: Option<bool>,
     v8_native_batch_sequencer: Option<bool>,
     v8_native_batch_sequencer_max: Option<usize>,
+    pitr_max_segment_bytes: Option<u64>,
+    pitr_max_unarchived_bytes: Option<u64>,
+    pitr_wal_lane_count: Option<u8>,
 ) -> Result<WalRunInfo> {
     let format_version = status
         .active_wal_format_version
@@ -7250,6 +7324,9 @@ fn pitr_wal_run_info(
         v8_native_direct_tokio_point,
         v8_native_batch_sequencer,
         v8_native_batch_sequencer_max,
+        pitr_max_segment_bytes,
+        pitr_max_unarchived_bytes,
+        pitr_wal_lane_count,
     })
 }
 
@@ -7268,7 +7345,8 @@ fn enable_pitr_for_workload(
         "--expected-v8-data-backend requires PITR v8"
     );
     let engine = KvEngine::open_with_wal_io_mode(path, options.clone(), cfg.wal_io_mode.into())?;
-    let (segment, budget) = pitr_workload_limits(cfg, batch_size)?;
+    let lane_count = resolve_pitr_wal_lane_count_from_env()?;
+    let (segment, budget) = pitr_workload_limits_for_lanes(cfg, batch_size, lane_count)?;
     let repository = path.with_extension("pitr-repository");
     let _ = std::fs::remove_dir_all(&repository);
     ensure!(
@@ -7329,6 +7407,9 @@ fn enable_pitr_for_workload(
         Some(engine.v8_native_direct_tokio_point()),
         Some(engine.v8_native_batch_sequencer()),
         Some(engine.v8_native_batch_sequencer_max()),
+        Some(segment),
+        Some(budget),
+        Some(lane_count),
     )?;
     ensure!(
         actual.format_version == expected_version,
@@ -7714,6 +7795,9 @@ fn run_wal_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             v8_native_direct_tokio_point: wal_run_info.v8_native_direct_tokio_point,
             v8_native_batch_sequencer: wal_run_info.v8_native_batch_sequencer,
             v8_native_batch_sequencer_max: wal_run_info.v8_native_batch_sequencer_max,
+            pitr_max_segment_bytes: wal_run_info.pitr_max_segment_bytes,
+            pitr_max_unarchived_bytes: wal_run_info.pitr_max_unarchived_bytes,
+            pitr_wal_lane_count: wal_run_info.pitr_wal_lane_count,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -8224,6 +8308,9 @@ fn run_wal_async_point(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>> {
             v8_native_direct_tokio_point: wal_run_info.v8_native_direct_tokio_point,
             v8_native_batch_sequencer: wal_run_info.v8_native_batch_sequencer,
             v8_native_batch_sequencer_max: wal_run_info.v8_native_batch_sequencer_max,
+            pitr_max_segment_bytes: wal_run_info.pitr_max_segment_bytes,
+            pitr_max_unarchived_bytes: wal_run_info.pitr_max_unarchived_bytes,
+            pitr_wal_lane_count: wal_run_info.pitr_wal_lane_count,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -8499,6 +8586,9 @@ fn run_wal_batch_concurrent(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement>
             v8_native_direct_tokio_point: wal_run_info.v8_native_direct_tokio_point,
             v8_native_batch_sequencer: wal_run_info.v8_native_batch_sequencer,
             v8_native_batch_sequencer_max: wal_run_info.v8_native_batch_sequencer_max,
+            pitr_max_segment_bytes: wal_run_info.pitr_max_segment_bytes,
+            pitr_max_unarchived_bytes: wal_run_info.pitr_max_unarchived_bytes,
+            pitr_wal_lane_count: wal_run_info.pitr_wal_lane_count,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -8840,6 +8930,9 @@ fn run_wal_mixed_point_batch(cfg: &HarnessConfig) -> Result<Vec<BenchMeasurement
             v8_native_direct_tokio_point: wal_run_info.v8_native_direct_tokio_point,
             v8_native_batch_sequencer: wal_run_info.v8_native_batch_sequencer,
             v8_native_batch_sequencer_max: wal_run_info.v8_native_batch_sequencer_max,
+            pitr_max_segment_bytes: wal_run_info.pitr_max_segment_bytes,
+            pitr_max_unarchived_bytes: wal_run_info.pitr_max_unarchived_bytes,
+            pitr_wal_lane_count: wal_run_info.pitr_wal_lane_count,
             wal_runtime_counters_available: Some(wal_run_info.runtime_counters_available()),
             ..MeasurementParams::default()
         },
@@ -13866,6 +13959,9 @@ mod tests {
             v8_native_direct_tokio_point: None,
             v8_native_batch_sequencer: None,
             v8_native_batch_sequencer_max: None,
+            pitr_max_segment_bytes: None,
+            pitr_max_unarchived_bytes: None,
+            pitr_wal_lane_count: None,
         };
         assert_eq!(
             effective_wal_v8_durability_sample_every(None, Some(128), v8_parallel, true),
@@ -13895,6 +13991,9 @@ mod tests {
                     v8_native_direct_tokio_point: None,
                     v8_native_batch_sequencer: None,
                     v8_native_batch_sequencer_max: None,
+                    pitr_max_segment_bytes: None,
+                    pitr_max_unarchived_bytes: None,
+                    pitr_wal_lane_count: None,
                 },
                 false,
             ),
@@ -14069,12 +14168,14 @@ mod tests {
         let mut cfg = legacy_cfg();
         cfg.num = 20_000;
         cfg.value_size = 1024;
-        let (segment, budget) = pitr_workload_limits(&cfg, 1).expect("size small-value workload");
+        let (segment, budget) =
+            pitr_workload_limits_for_lanes(&cfg, 1, 1).expect("size small-value workload");
         assert!(segment > 8192 + 20_000 * 8192);
         assert_eq!(budget, segment * 5);
 
         cfg.value_size = 16 * 1024;
-        let (segment, budget) = pitr_workload_limits(&cfg, 1).expect("size large-value workload");
+        let (segment, budget) =
+            pitr_workload_limits_for_lanes(&cfg, 1, 1).expect("size large-value workload");
         // Each logical batch spans five DATA frames and needs its own FRONTIER.
         assert!(segment > 8192 + 20_000 * 24 * 1024);
         assert!(budget >= segment);
@@ -14082,7 +14183,7 @@ mod tests {
         cfg.num = 1;
         cfg.value_size = 1024;
         assert_eq!(
-            pitr_workload_limits(&cfg, 1).expect("keep minimum budget"),
+            pitr_workload_limits_for_lanes(&cfg, 1, 1).expect("keep minimum budget"),
             (256 * 1024 * 1024, 5 * 256 * 1024 * 1024)
         );
     }
@@ -14093,12 +14194,14 @@ mod tests {
         cfg.num = 32_768;
         cfg.threads = 1;
         cfg.value_size = 1024;
-        let (segment, _) = pitr_workload_limits(&cfg, 1).expect("cover single-writer frame pairs");
+        let (segment, _) =
+            pitr_workload_limits_for_lanes(&cfg, 1, 1).expect("cover single-writer frame pairs");
         // The old 256 MiB bound omitted the file header and generation-zero marker.
         assert!(segment > 8192 + 32_768 * 8192);
 
         cfg.value_size = 3950;
-        let (segment, _) = pitr_workload_limits(&cfg, 1).expect("cover DATA payload boundary");
+        let (segment, _) =
+            pitr_workload_limits_for_lanes(&cfg, 1, 1).expect("cover DATA payload boundary");
         // Logical framing pushes this value past the 4008-byte fragment capacity.
         assert!(segment > 8192 + 32_768 * 12_288);
     }
@@ -14117,7 +14220,7 @@ mod tests {
             select_workloads(Some("wal_batch_concurrent"), &cfg).expect("select batch comparison");
         validate_selected_workloads(&cfg, &workloads).expect("batching fits the same entry count");
         let (segment, _) =
-            pitr_workload_limits(&cfg, cfg.wal_batch_size).expect("size batched run");
+            pitr_workload_limits_for_lanes(&cfg, cfg.wal_batch_size, 1).expect("size batched run");
         assert!(segment <= 1 << 30);
     }
 
@@ -14126,7 +14229,42 @@ mod tests {
         let mut cfg = legacy_cfg();
         cfg.value_size = usize::MAX;
         cfg.num = usize::MAX;
-        assert!(pitr_workload_limits(&cfg, 1).is_err());
+        assert!(pitr_workload_limits_for_lanes(&cfg, 1, 1).is_err());
+    }
+
+    #[test]
+    fn pitr_workload_limits_scales_default_budget_by_lane_count_and_validates_override() {
+        let mut cfg = legacy_cfg();
+        cfg.pitr = true;
+        cfg.pitr_max_segment_bytes = Some(256 * 1024 * 1024);
+
+        let (seg1, bud1) =
+            pitr_workload_limits_for_lanes(&cfg, 1, 1).expect("single lane default budget");
+        assert_eq!((seg1, bud1), (256 * 1024 * 1024, 5 * 256 * 1024 * 1024));
+
+        let (seg4, bud4) =
+            pitr_workload_limits_for_lanes(&cfg, 1, 4).expect("four lane scaled budget");
+        assert_eq!((seg4, bud4), (256 * 1024 * 1024, 20 * 256 * 1024 * 1024));
+
+        cfg.pitr_max_unarchived_bytes = Some(8 * 256 * 1024 * 1024);
+        assert_eq!(
+            pitr_workload_limits_for_lanes(&cfg, 1, 4).expect("exact min override"),
+            (256 * 1024 * 1024, 8 * 256 * 1024 * 1024)
+        );
+
+        cfg.pitr_max_unarchived_bytes = Some(0);
+        assert!(pitr_workload_limits_for_lanes(&cfg, 1, 4).is_err());
+
+        cfg.pitr_max_unarchived_bytes = Some(8 * 256 * 1024 * 1024 - 1);
+        assert!(pitr_workload_limits_for_lanes(&cfg, 1, 4).is_err());
+
+        assert_eq!(resolve_pitr_wal_lane_count(None).unwrap(), 1);
+        assert_eq!(resolve_pitr_wal_lane_count(Some("4")).unwrap(), 4);
+        assert_eq!(resolve_pitr_wal_lane_count(Some(" 16 ")).unwrap(), 16);
+        assert!(resolve_pitr_wal_lane_count(Some("")).is_err());
+        assert!(resolve_pitr_wal_lane_count(Some("0")).is_err());
+        assert!(resolve_pitr_wal_lane_count(Some("17")).is_err());
+        assert!(resolve_pitr_wal_lane_count(Some("abc")).is_err());
     }
 
     #[test]
@@ -14306,6 +14444,9 @@ mod tests {
                 v8_native_direct_tokio_point: None,
                 v8_native_batch_sequencer: None,
                 v8_native_batch_sequencer_max: None,
+                pitr_max_segment_bytes: None,
+                pitr_max_unarchived_bytes: None,
+                pitr_wal_lane_count: None,
             }
             .runtime_counters_available(),
             cfg!(feature = "bench")
@@ -16060,6 +16201,7 @@ mod tests {
             pitr: false,
             pitr_format: None,
             pitr_max_segment_bytes: None,
+            pitr_max_unarchived_bytes: None,
             timed_steady: false,
             num: 1,
             reads: 1,
@@ -19013,6 +19155,7 @@ mod tests {
             pitr: false,
             pitr_format: None,
             pitr_max_segment_bytes: None,
+            pitr_max_unarchived_bytes: None,
             timed_steady: false,
             num: 0,
             reads: 1,
