@@ -13674,11 +13674,24 @@ impl KvEngine {
         let inner = self.inner.clone();
         let (has_range, _) = LsmStorageInner::validate_and_classify_write_batch(batch)?;
         if inner.state.load().memtable.is_v8_multi_lane() {
-            let entries = LsmStorageInner::collect_multi_lane_wal_entries(batch)?;
-            let write_set = inner
-                .options
-                .serializable
-                .then(|| LsmStorageInner::build_serializable_write_set(batch, None));
+            let (entries, write_set) = if has_range {
+                let range_entries = LsmStorageInner::collect_range_batch_entries(batch);
+                inner.validate_range_batch_entries(&range_entries)?;
+                (
+                    LsmStorageInner::collect_multi_lane_wal_entries(batch, None)?,
+                    None,
+                )
+            } else {
+                let dedup_indices = LsmStorageInner::dedup_write_batch_indices(batch);
+                let entries = LsmStorageInner::collect_multi_lane_wal_entries(
+                    batch,
+                    dedup_indices.as_deref(),
+                )?;
+                let write_set = inner.options.serializable.then(|| {
+                    LsmStorageInner::build_serializable_write_set(batch, dedup_indices.as_deref())
+                });
+                (entries, write_set)
+            };
             let blocking = inner.blocking.clone();
             return blocking
                 .run_result(move || {
@@ -20445,6 +20458,18 @@ impl LsmStorageInner {
         defer_source_spool_wait: bool,
     ) -> Result<MvccWriteBatchOutcome> {
         let mvcc = self.mvcc.as_ref().expect("mvcc_write_batch requires MVCC");
+        if self.state.load().memtable.is_v8_multi_lane() {
+            let _active_guard = self.active_memtable_lock.read();
+            let memtable = self.state.load().memtable.clone();
+            ensure!(
+                memtable.is_v8_multi_lane(),
+                "active memtable no longer uses a multi-lane V8 WAL"
+            );
+            let wal_entries = Self::wal_entries_from_mvcc_batch(entries);
+            mvcc.write_v8_multi_lane_batch_blocking(wal_entries, &memtable)
+                .map_err(Self::map_multi_lane_capacity_error)?;
+            return Ok(MvccWriteBatchOutcome::Complete);
+        }
         let mut retries = 0;
         loop {
             let expected_memtable = self.state.load().memtable.clone();
@@ -20770,7 +20795,7 @@ impl LsmStorageInner {
         let entries = Self::collect_range_batch_entries(batch);
         self.validate_range_batch_entries(&entries)?;
         if self.state.load().memtable.is_v8_multi_lane() {
-            let wal_entries = Self::collect_multi_lane_wal_entries(batch)?;
+            let wal_entries = Self::collect_multi_lane_wal_entries(batch, None)?;
             return self.write_multi_lane_wal_entries(wal_entries, None);
         }
 
@@ -21111,6 +21136,18 @@ impl LsmStorageInner {
             .mvcc
             .as_ref()
             .expect("mvcc_write_batch_inner requires MVCC");
+        if self.state.load().memtable.is_v8_multi_lane() {
+            let _active_guard = self.active_memtable_lock.read();
+            let memtable = self.state.load().memtable.clone();
+            ensure!(
+                memtable.is_v8_multi_lane(),
+                "active memtable no longer uses a multi-lane V8 WAL"
+            );
+            let wal_entries = Self::wal_entries_from_mvcc_batch(entries);
+            return mvcc
+                .write_v8_multi_lane_batch_blocking(wal_entries, &memtable)
+                .map_err(Self::map_multi_lane_capacity_error);
+        }
         let commit_ts = self.with_v8_execution_guard(
             crate::wal::v8::prepare::WalV8WriteClass::Batch,
             |guard, mut execution_guard| {
@@ -22048,11 +22085,12 @@ impl LsmStorageInner {
         if has_range {
             self.range_batch_write_with_lifecycle_admission(batch, allow_lifecycle_closing)?;
         } else if self.state.load().memtable.is_v8_multi_lane() {
-            let entries = Self::collect_multi_lane_wal_entries(batch)?;
+            let dedup_indices = Self::dedup_write_batch_indices(batch);
+            let entries = Self::collect_multi_lane_wal_entries(batch, dedup_indices.as_deref())?;
             let write_set = self
                 .options
                 .serializable
-                .then(|| Self::build_serializable_write_set(batch, None));
+                .then(|| Self::build_serializable_write_set(batch, dedup_indices.as_deref()));
             self.write_multi_lane_wal_entries(entries, write_set)?;
         } else {
             let mut retries = 0;
@@ -23577,6 +23615,24 @@ impl LsmStorageInner {
             "value must not be the tombstone marker byte (0x02)"
         );
         Self::validate_key_size(key)?;
+        if self.state.load().memtable.is_v8_multi_lane() {
+            let expire_at = crate::vlog::compute_expire_at(ttl);
+            let entries = vec![crate::pitr::WalEntry::Put {
+                key: key.to_vec(),
+                value: Self::encode_ttl_value_for_batch(
+                    crate::vlog::KvKind::TtlInline,
+                    expire_at,
+                    value,
+                    false,
+                ),
+            }];
+            let write_set = self.options.serializable.then(|| {
+                let mut set = std::collections::HashSet::with_capacity(1);
+                set.insert(Bytes::copy_from_slice(key));
+                set
+            });
+            return self.write_multi_lane_wal_entries(entries, write_set);
+        }
         // Hold commit_lock through record_write to prevent concurrent serializable
         // transactions from passing conflict checks before our write set is visible.
         let _commit_guard = self.mvcc.as_ref().and_then(|mvcc| {
@@ -23709,6 +23765,15 @@ impl LsmStorageInner {
 
     fn delete_once(&self, key: &[u8]) -> Result<()> {
         Self::validate_key_size(key)?;
+        if self.state.load().memtable.is_v8_multi_lane() {
+            let entries = vec![crate::pitr::WalEntry::PointDelete { key: key.to_vec() }];
+            let write_set = self.options.serializable.then(|| {
+                let mut set = std::collections::HashSet::with_capacity(1);
+                set.insert(Bytes::copy_from_slice(key));
+                set
+            });
+            return self.write_multi_lane_wal_entries(entries, write_set);
+        }
         // Hold commit_lock through record_write to prevent concurrent serializable
         // transactions from passing conflict checks before our write set is visible.
         let _commit_guard = self.mvcc.as_ref().and_then(|mvcc| {
@@ -23836,6 +23901,15 @@ impl LsmStorageInner {
     }
 
     fn delete_range_once(&self, start: &[u8], end: &[u8]) -> Result<()> {
+        if self.state.load().memtable.is_v8_multi_lane() {
+            return self.write_multi_lane_wal_entries(
+                vec![crate::pitr::WalEntry::RangeDelete {
+                    start: start.to_vec(),
+                    end: end.to_vec(),
+                }],
+                None,
+            );
+        }
         self.range_batch_write_attempt(&[(start, end)])?;
 
         self.try_freeze_memtable()
@@ -24351,12 +24425,45 @@ impl LsmStorageInner {
         ))
     }
 
+    fn wal_entries_from_mvcc_batch(
+        entries: &[(Bytes, Bytes, crate::mvcc::BatchEntryKind)],
+    ) -> Vec<crate::pitr::WalEntry> {
+        let mut wal_entries = Vec::with_capacity(entries.len());
+        for (key, value, kind) in entries {
+            match kind {
+                crate::mvcc::BatchEntryKind::PutRaw => {
+                    wal_entries.push(crate::pitr::WalEntry::Put {
+                        key: key.to_vec(),
+                        value: Self::encode_kind_value_for_batch(
+                            KvKind::Inline,
+                            value.as_ref(),
+                            false,
+                        ),
+                    });
+                }
+                crate::mvcc::BatchEntryKind::PutPrefixed => {
+                    wal_entries.push(crate::pitr::WalEntry::Put {
+                        key: key.to_vec(),
+                        value: value.to_vec(),
+                    });
+                }
+                crate::mvcc::BatchEntryKind::Delete => {
+                    wal_entries.push(crate::pitr::WalEntry::PointDelete { key: key.to_vec() });
+                }
+            }
+        }
+
+        wal_entries
+    }
+
     fn collect_multi_lane_wal_entries<T: AsRef<[u8]>>(
         batch: &[WriteBatchRecord<T>],
+        dedup_indices: Option<&[usize]>,
     ) -> Result<Vec<crate::pitr::WalEntry>> {
-        let mut entries = Vec::with_capacity(batch.len());
-        for record in batch {
-            match record {
+        let capacity = dedup_indices.map_or(batch.len(), <[usize]>::len);
+        let mut entries = Vec::with_capacity(capacity);
+        let push_record =
+            |record: &WriteBatchRecord<T>, entries: &mut Vec<crate::pitr::WalEntry>| match record {
                 WriteBatchRecord::Put(key, value) => {
                     entries.push(crate::pitr::WalEntry::Put {
                         key: key.as_ref().to_vec(),
@@ -24390,6 +24497,17 @@ impl LsmStorageInner {
                         start: start.as_ref().to_vec(),
                         end: end.as_ref().to_vec(),
                     });
+                }
+            };
+        match dedup_indices {
+            Some(indices) => {
+                for &idx in indices {
+                    push_record(&batch[idx], &mut entries);
+                }
+            }
+            None => {
+                for record in batch {
+                    push_record(record, &mut entries);
                 }
             }
         }
@@ -56374,6 +56492,192 @@ mod tests {
             crate::pitr::manifest::PitrMode::Enabled
         );
         engine.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_lane_v8_all_write_apis_and_batch_dedup_persist_across_reopen()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping multi-lane all-APIs test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+
+        // Sync APIs: put, delete, put_with_ttl, delete_range.
+        engine.put(b"s-put", b"sv")?;
+        engine.put(b"s-del", b"gone")?;
+        engine.delete(b"s-del")?;
+        engine.put_with_ttl(b"s-ttl", b"tv", std::time::Duration::from_secs(3600))?;
+        engine.put(b"sr-2", b"gone")?;
+        engine.delete_range(b"sr-0", b"sr-9")?;
+
+        // Async APIs: put_async, delete_async, put_with_ttl_async, delete_range_async.
+        engine.put_async(b"a-put", b"av").await?;
+        engine.put_async(b"a-del", b"gone").await?;
+        engine.delete_async(b"a-del").await?;
+        engine
+            .put_with_ttl_async(b"a-ttl", b"atv", std::time::Duration::from_secs(3600))
+            .await?;
+        engine.put_async(b"ar-2", b"gone").await?;
+        engine.delete_range_async(b"ar-0", b"ar-9").await?;
+
+        // Duplicate-key batches (sync + async) must preserve last-op-wins semantics.
+        engine.write_batch(&[
+            WriteBatchRecord::Put(b"dup-sync".as_slice(), b"v1".as_slice()),
+            WriteBatchRecord::Del(b"dup-sync".as_slice()),
+            WriteBatchRecord::Put(b"dup-sync".as_slice(), b"v2".as_slice()),
+            WriteBatchRecord::Put(b"dup-sync-del".as_slice(), b"v1".as_slice()),
+            WriteBatchRecord::Del(b"dup-sync-del".as_slice()),
+        ])?;
+        engine
+            .write_batch_async(&[
+                WriteBatchRecord::Put(b"dup-async".as_slice(), b"v1".as_slice()),
+                WriteBatchRecord::Del(b"dup-async".as_slice()),
+                WriteBatchRecord::Put(b"dup-async".as_slice(), b"v2".as_slice()),
+                WriteBatchRecord::Put(b"dup-async-del".as_slice(), b"v1".as_slice()),
+                WriteBatchRecord::Del(b"dup-async-del".as_slice()),
+            ])
+            .await?;
+
+        // Transaction commit() and commit_async().
+        let txn1 = engine.new_txn()?;
+        txn1.put(b"txn-sync", b"ts1")?;
+        txn1.delete(b"s-put")?;
+        txn1.commit()?;
+
+        let txn2 = engine.new_txn()?;
+        txn2.put(b"txn-async", b"ta1")?;
+        txn2.commit_async().await?;
+
+        let verify = |e: &KvEngine| -> anyhow::Result<()> {
+            assert_eq!(e.get(b"s-put")?, None);
+            assert_eq!(e.get(b"s-del")?, None);
+            assert_eq!(e.get(b"s-ttl")?, Some(Bytes::from_static(b"tv")));
+            assert_eq!(e.get(b"sr-2")?, None);
+            assert_eq!(e.get(b"a-put")?, Some(Bytes::from_static(b"av")));
+            assert_eq!(e.get(b"a-del")?, None);
+            assert_eq!(e.get(b"a-ttl")?, Some(Bytes::from_static(b"atv")));
+            assert_eq!(e.get(b"ar-2")?, None);
+            assert_eq!(e.get(b"dup-sync")?, Some(Bytes::from_static(b"v2")));
+            assert_eq!(e.get(b"dup-sync-del")?, None);
+            assert_eq!(e.get(b"dup-async")?, Some(Bytes::from_static(b"v2")));
+            assert_eq!(e.get(b"dup-async-del")?, None);
+            assert_eq!(e.get(b"txn-sync")?, Some(Bytes::from_static(b"ts1")));
+            assert_eq!(e.get(b"txn-async")?, Some(Bytes::from_static(b"ta1")));
+            Ok(())
+        };
+
+        verify(&engine)?;
+        engine.close()?;
+
+        let reopened = KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        verify(&reopened)?;
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_lane_v8_async_delete_range_rejects_serializable_without_panic()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            serializable: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping multi-lane serializable range-delete test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+
+        let async_err = engine
+            .delete_range_async(b"a", b"z")
+            .await
+            .expect_err("async delete_range must fail cleanly under serializable mode");
+        assert!(
+            async_err.to_string().contains("serializable"),
+            "unexpected async delete_range error: {async_err:#}"
+        );
+        let sync_err = engine
+            .delete_range(b"a", b"z")
+            .expect_err("sync delete_range must fail cleanly under serializable mode");
+        assert!(
+            sync_err.to_string().contains("serializable"),
+            "unexpected sync delete_range error: {sync_err:#}"
+        );
+        assert!(engine.delete_range_async(b"z", b"a").await.is_err());
+
+        let txn1 = engine.new_txn()?;
+        txn1.put(b"st-1", b"sv1")?;
+        txn1.commit()?;
+
+        let txn2 = engine.new_txn()?;
+        txn2.put(b"st-2", b"sv2")?;
+        txn2.commit_async().await?;
+
+        engine.close()?;
+
+        let reopened = KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        assert_eq!(reopened.get(b"st-1")?, Some(Bytes::from_static(b"sv1")));
+        assert_eq!(reopened.get(b"st-2")?, Some(Bytes::from_static(b"sv2")));
+        reopened.close()?;
         Ok(())
     }
 }
