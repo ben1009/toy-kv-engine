@@ -76,7 +76,7 @@ poisoned coordinator; a follow-up check on 2026-12-28 traced this to `/tmp`'s
 per-user quota (`622.094 MiB` / `652,312,576 B` writable headroom remaining
 despite `df` reporting `~6.86 GiB` global free), where both `posix_fallocate`
 and 4 KiB `write` fail with `EDQUOT` (`errno 122`). The same 256 MiB rotation
-workload failed `0/3` on `/tmp` (`min_free` dropped by exactly `652 MB`,
+workload failed `3/3` on `/tmp` (`min_free` dropped by exactly `652 MB`,
 surfacing `v8 Parallel coordinator/WAL is poisoned` without printing the inner
 worker message in that build) and passed `3/3` on `/dev/shm` (`~31.2 GiB` free,
 consuming `5.28–8.99 GB` peak, `rc=0`, `flags=1`). Under Linux
