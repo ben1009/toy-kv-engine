@@ -264,13 +264,17 @@ Bump `PITR_MANIFEST_FORMAT_VERSION` in `kv-engine/src/pitr/manifest.rs:18` from 
 
 ### Rotation Strategy (Two Phases)
 
-- **Phase 1 (M2 — Coordinated Rotation; gated out of M1)**: reuse the existing
-  `stop_commit_admission` gate to drain and rotate all lanes together once M2
-  adds per-lane `active_segment_id` and lane-aware seal obligations (current
-  `SealStarted` checks a single `active_segment_id` at
-  `kv-engine/src/pitr/manifest.rs:265-283`, `990-1019`). M1 intentionally gates
-  multi-lane PITR rotation until M2 so M1/M1.5 focus on steady-state writes,
-  `MemTable` flush, and active multi-lane crash recovery.
+- **Phase 1 (M2 — Coordinated Rotation & Flush; gated out of M1)**: reuse the
+  existing `stop_commit_admission` gate to drain and rotate all lanes together
+  once M2 adds per-lane `active_segment_id` and lane-aware seal obligations
+  (current `SealStarted` checks a single `active_segment_id` at
+  `kv-engine/src/pitr/manifest.rs:265-283`, `990-1019`). Because
+  `prepare_forced_memtable_freeze` (`kv-engine/src/lsm_storage.rs:23764`)
+  rejects ordinary forced freeze of a non-empty V8 Active `MemTable`, M1
+  intentionally gates both multi-lane PITR rotation **and** rotation-dependent
+  `MemTable` flush (returning an explicit capacity error when a lane segment
+  fills), focusing M1/M1.5 strictly on steady-state multi-lane writes and
+  active multi-lane crash recovery.
 - **Phase 2 (M3 — Independent Per-Lane Rotation)**: when lane `l` nears `max_segment_bytes`:
   1. Mark lane `l` as `Rotating` so the lane selector routes all new admissions to the remaining `L - 1` healthy lanes.
   2. Drain only lane `l`'s in-flight tickets (other lanes continue committing and publishing).
@@ -310,9 +314,9 @@ Because `next_to_publish` waits on all in-flight timestamps across lanes, draini
 | Milestone | Scope | Verification / Exit Criteria |
 | --- | --- | --- |
 | **M0** | This RFC (`rfcs/041-multi-lane-v8-wal.md`) | Design review sign-off |
-| **M1** | `WalV8Header` `MULTI_LANE` flag + `lane_id`/`lane_count`, minimal durable per-lane `ActiveBoundary` persistence (manifest v11 `lane_boundaries` + v10 envelope and engine-manifest `ManifestRecord::Snapshot`/`Pitr` migration to `lane_boundaries[0]`), `MultiLaneV8Wal` wrapper on `MemTable`, lane routing, `L` independent `WalV8ParallelWriter` workers, `MemTable` flush, multi-lane active crash recovery (**multi-lane PITR rotation gated until M2**) | Unit tests, crash-recovery tests (partial writes & missing lanes with durable per-lane anchors, preserving SST/manifest TS floor), v10 → v11 upgrade tests (including legacy `ManifestRecord::Pitr` records after a snapshot), `loom`, ASan/LSan; `L = 1` byte-for-byte identical |
+| **M1** | `WalV8Header` `MULTI_LANE` flag + `lane_id`/`lane_count`, minimal durable per-lane `ActiveBoundary` persistence (manifest v11 `lane_boundaries` + v10 envelope and engine-manifest `ManifestRecord::Snapshot`/`Pitr` migration to `lane_boundaries[0]`), `MultiLaneV8Wal` wrapper on `MemTable`, lane routing, `L` independent `WalV8ParallelWriter` workers, multi-lane active crash recovery (**multi-lane active rotation and rotation-dependent `MemTable` flush gated until M2; segment full returns an explicit capacity error**) | Unit tests, crash-recovery tests (partial writes & missing lanes with durable per-lane anchors, preserving SST/manifest TS floor), v10 → v11 upgrade tests (including legacy `ManifestRecord::Pitr` records after a snapshot), explicit capacity-error test on segment full, `loom`, ASan/LSan; `L = 1` byte-for-byte identical |
 | **M1.5** | Early single-SSD Z3 `L = 1` vs `L = 2` steady-state scaling check | Measure TPS, `write_lock` contention, `MemTable` / `WalV7ResourceLedger` contention, `Frames/SQE`, and per-worker CPU% before investing in M2/M3 |
-| **M2** | Full PITR Manifest v11 (per-lane `active_segment_id`, `obligations` with `lane_id`), coordinated multi-lane PITR rotation, lane-aware `replay_catalog`, per-lane `PitrBaseMetadata` base boundaries (with legacy `BackupMetadata` → lane 0 decode), idle-lane `archived_resolved_ts` watermark, catalog/archive naming, `restore_to_ts` per-lane base-boundary filtering + chain validation + `commit_ts <= target_commit_ts` merge replay | Fail-closed v10 reader tests, legacy `BackupMetadata` restore tests, lane-aware `replay_catalog` tests, idle-lane watermark progression tests, multi-lane base-boundary restore tests (including lower global `segment_id` on a sibling lane), mid-segment `target_commit_ts` cross-lane restore tests, PITR backup/restore equivalence across `L = 1, 2, 4` |
+| **M2** | Full PITR Manifest v11 (per-lane `active_segment_id`, `obligations` with `lane_id`), coordinated multi-lane PITR rotation and `MemTable` flush, lane-aware `replay_catalog`, per-lane `PitrBaseMetadata` base boundaries (with legacy `BackupMetadata` → lane 0 decode), idle-lane `archived_resolved_ts` watermark, catalog/archive naming, `restore_to_ts` per-lane base-boundary filtering + chain validation + `commit_ts <= target_commit_ts` merge replay | Fail-closed v10 reader tests, legacy `BackupMetadata` restore tests, lane-aware `replay_catalog` tests, idle-lane watermark progression tests, multi-lane base-boundary restore tests (including lower global `segment_id` on a sibling lane), mid-segment `target_commit_ts` cross-lane restore tests, PITR backup/restore equivalence across `L = 1, 2, 4` |
 | **M3** | `wal_v8_lane_dirs` multi-NVMe placement + independent per-lane rotation (route-around `Rotating` lane) | Rotation under load keeps `L - 1` lanes serving with zero global 25 ms stall; fault-injection tests during per-lane seal |
 | **M4** | Z3 Release scaling benchmark (`z3-highmem-16-highlssd`): `L = 1` vs `L = 2` vs `L = 4` on **1 NVMe** and **2 NVMe** (`C512/C1024`, `1 KiB` & `256 B`, plus `seg1g` PITR rotation, plus `C1/C16` latency check) | Record TPS, P99/P99.9/Max, `Frames/SQE`, `Tickets/fsync`, per-worker CPU%, `write_lock` contention, `WalV7ResourceLedger` contention, Peak RSS |
 | **M5** | Production default decision | Keep `L = 1` default or promote `L = 2/4` opt-in for multi-core/multi-NVMe hosts based strictly on M4 evidence |
@@ -327,7 +331,9 @@ Run on a single Z3 SSD (`ext4 rw,noatime`) without rotation, holding the total p
 | **B** | 2 | 256 | 512 | 2 | 4 | Isolates multi-worker parallelism at fixed `W_total` and `P_total` |
 | **C** | 2 | 512 | 1,024 | 2 | 4 | Measures combined effect of `L = 2` and larger `W_total` at fixed `P_total` |
 
-Decision gates relative to Arm A (~309k TPS baseline):
+Use **`B / A`** as the primary multi-worker scaling metric (fixed `W_total = 512`, `P_total = 4`) and **`C / B`** to isolate the incremental gain from doubling `W_total`.
+
+Decision gates on **`B / A`** relative to Arm A (~309k TPS baseline):
 
 - **`>= 1.5x` (~464k+ TPS)**: proceed directly to M2/M3.
 - **`1.2x–1.5x`**: profile and address shared lock bottlenecks (`write_lock`, `WalV7ResourceLedger`, `MemTable`) before expanding scope.
