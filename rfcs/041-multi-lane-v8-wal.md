@@ -185,8 +185,10 @@ next_to_publish = current_ts + 1
   validates each lane's predecessor chain independently before merging
   batches (`kv-engine/src/pitr/restore.rs:1096-1107`), preventing a higher
   global `segment_id` on one lane from dropping a lower-ID segment on another.
-  Entries are then replayed in ascending `commit_ts` order (k-way merge across
-  lanes, or direct MVCC insertion keyed by `(user_key, commit_ts)`).
+  Entries are then replayed in ascending `commit_ts` order, keeping only
+  complete atomic batches with `commit_ts <= target_commit_ts` after per-lane
+  boundary filtering and chain validation (k-way merge across lanes, or direct
+  MVCC insertion keyed by `(user_key, commit_ts)`).
 
 ## 4. Wire Format, Header Flags, Manifest & Rotation
 
@@ -294,7 +296,7 @@ Because `next_to_publish` waits on all in-flight timestamps across lanes, draini
 | **M0** | This RFC (`rfcs/041-multi-lane-v8-wal.md`) | Design review sign-off |
 | **M1** | `WalV8Header` `MULTI_LANE` flag + `lane_id`/`lane_count`, minimal durable per-lane `ActiveBoundary` persistence (manifest v11 `lane_boundaries` + v10 accepted-version & `active_boundary -> lane_boundaries[0]` migration), `MultiLaneV8Wal` wrapper on `MemTable`, lane routing, `L` independent `WalV8ParallelWriter` workers, coordinated rotation/flush, multi-lane recovery | Unit tests, crash-recovery tests (partial writes & missing lanes with durable per-lane anchors, preserving SST/manifest TS floor), v10 → v11 boundary migration tests, `loom`, ASan/LSan; `L = 1` byte-for-byte identical |
 | **M1.5** | Early single-SSD Z3 `L = 1` vs `L = 2` steady-state scaling check | Measure TPS, `write_lock` contention, `MemTable` / `WalV7ResourceLedger` contention, `Frames/SQE`, and per-worker CPU% before investing in M2/M3 |
-| **M2** | Full PITR Manifest v11 (`obligations` with `lane_id`), per-lane `PitrBaseMetadata` base boundaries, idle-lane `archived_resolved_ts` watermark, catalog/archive naming, `restore_to_ts` per-lane base-boundary filtering + chain validation + merge replay | Fail-closed v10 reader tests, idle-lane watermark progression tests, multi-lane base-boundary restore tests (including lower global `segment_id` on a sibling lane), PITR backup/restore equivalence across `L = 1, 2, 4` |
+| **M2** | Full PITR Manifest v11 (`obligations` with `lane_id`), per-lane `PitrBaseMetadata` base boundaries, idle-lane `archived_resolved_ts` watermark, catalog/archive naming, `restore_to_ts` per-lane base-boundary filtering + chain validation + `commit_ts <= target_commit_ts` merge replay | Fail-closed v10 reader tests, idle-lane watermark progression tests, multi-lane base-boundary restore tests (including lower global `segment_id` on a sibling lane), mid-segment `target_commit_ts` cross-lane restore tests, PITR backup/restore equivalence across `L = 1, 2, 4` |
 | **M3** | `wal_v8_lane_dirs` multi-NVMe placement + independent per-lane rotation (route-around `Rotating` lane) | Rotation under load keeps `L - 1` lanes serving with zero global 25 ms stall; fault-injection tests during per-lane seal |
 | **M4** | Z3 Release scaling benchmark (`z3-highmem-16-highlssd`): `L = 1` vs `L = 2` vs `L = 4` on **1 NVMe** and **2 NVMe** (`C512/C1024`, `1 KiB` & `256 B`, plus `seg1g` PITR rotation, plus `C1/C16` latency check) | Record TPS, P99/P99.9/Max, `Frames/SQE`, `Tickets/fsync`, per-worker CPU%, `write_lock` contention, `WalV7ResourceLedger` contention, Peak RSS |
 | **M5** | Production default decision | Keep `L = 1` default or promote `L = 2/4` opt-in for multi-core/multi-NVMe hosts based strictly on M4 evidence |
