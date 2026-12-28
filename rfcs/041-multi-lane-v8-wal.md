@@ -124,7 +124,9 @@ Each lane `l ∈ 0..L` independently executes existing V8 Active recovery:
 
 Because `LsmMvccInner` already tolerates sparse `commit_ts` holes (from retired/aborted commits), the union of durable batches across all `L` lanes forms a valid, linearizable MVCC prefix provided four invariants hold:
 
-1. **No visible dependency on unpublished writes**: readers and OCC/SSI conflict checks only observe commits `<= next_to_publish - 1`. An un-durable write on one lane can never be read by a later transaction on another lane.
+1. **No visible dependency on unpublished writes (and preserved OCC serialization)**:
+   - **Read visibility**: ordinary reads only observe published commits `<= next_to_publish - 1`, so an un-durable write on one lane can never become a visible read dependency for a later transaction on another lane.
+   - **Serializable OCC conflict checking**: M1 retains the existing `commit_lock` serialization in `kv-engine/src/mvcc/txn.rs:532` (serializing conflict validation, WAL write, and write-set registration), preventing lost updates between concurrent serializable transactions routed to different lanes. Any future parallelization of serializable commits must either validate against in-flight unpublished write sets or wait for conflicting unpublished commits to complete.
 2. **Single-lane atomicity**: every atomic `WriteBatch` or `Transaction` writes all of its entries into a single lane (never split across lanes).
 3. **No loss of ACKed commits**: client ACK waits for `next_to_publish`, so no commit at `T` is ACKed until every timestamp `<= T` across all `L` lanes is durable or retired.
 4. **Fail-closed publication on uncertainty**: an ambiguous durability failure or poison on any lane halts global `next_to_publish` at or before that timestamp so no subsequent commit can be published or ACKed.
@@ -285,6 +287,22 @@ Because `next_to_publish` waits on all in-flight timestamps across lanes, draini
 | **M3** | `wal_v8_lane_dirs` multi-NVMe placement + independent per-lane rotation (route-around `Rotating` lane) | Rotation under load keeps `L - 1` lanes serving with zero global 25 ms stall; fault-injection tests during per-lane seal |
 | **M4** | Z3 Release scaling benchmark (`z3-highmem-16-highlssd`): `L = 1` vs `L = 2` vs `L = 4` on **1 NVMe** and **2 NVMe** (`C512/C1024`, `1 KiB` & `256 B`, plus `seg1g` PITR rotation, plus `C1/C16` latency check) | Record TPS, P99/P99.9/Max, `Frames/SQE`, `Tickets/fsync`, per-worker CPU%, `write_lock` contention, `WalV7ResourceLedger` contention, Peak RSS |
 | **M5** | Production default decision | Keep `L = 1` default or promote `L = 2/4` opt-in for multi-core/multi-NVMe hosts based strictly on M4 evidence |
+
+### M1.5 Matrix & Go/No-Go Gates
+
+Run on a single Z3 SSD (`ext4 rw,noatime`) without rotation, holding the total preparation-permit budget constant, across `C512`, `C1024`, and `C2048`:
+
+| Arm | Lanes (`L`) | `W_lane` | `W_total` | Purpose |
+| --- | ---: | ---: | ---: | --- |
+| **A** | 1 | 512 | 512 | Single-lane baseline |
+| **B** | 2 | 256 | 512 | Isolates multi-worker parallelism at fixed `W_total` |
+| **C** | 2 | 512 | 1,024 | Measures combined effect of `L = 2` and larger `W_total` |
+
+Decision gates relative to Arm A (~309k TPS baseline):
+
+- **`>= 1.5x` (~464k+ TPS)**: proceed directly to M2/M3.
+- **`1.2x–1.5x`**: profile and address shared lock bottlenecks (`write_lock`, `WalV7ResourceLedger`, `MemTable`) before expanding scope.
+- **`< 1.2x`**: re-evaluate sequencer and resource-management architecture.
 
 ### Preliminary Scaling Estimates (Unverified — to be tested in M1.5 / M4)
 
