@@ -5057,6 +5057,19 @@ impl MemTable {
     }
 
     #[allow(dead_code)]
+    pub(crate) fn with_v8_multi_lane_wal(
+        id: usize,
+        vlog_enabled: bool,
+        multi_lane: crate::wal::v8::multi_lane::MultiLaneV8Wal,
+    ) -> Result<Self> {
+        let mut ret = Self::create(id, vlog_enabled);
+        ret.wal = Some(Wal::from_v8_multi_lane(multi_lane)?);
+        ret.wal_v8_source = true;
+
+        Ok(ret)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn create_with_wal_v5(
         id: usize,
         vlog_enabled: bool,
@@ -6992,6 +7005,16 @@ impl MemTable {
 
     pub(crate) fn uses_v8_wal(&self) -> bool {
         self.wal_v8_source || self.wal.as_ref().is_some_and(Wal::is_v8)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn v8_multi_lane(&self) -> Option<&Arc<crate::wal::v8::multi_lane::MultiLaneV8Wal>> {
+        self.wal.as_ref().and_then(Wal::v8_multi_lane)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_v8_multi_lane(&self) -> bool {
+        self.wal.as_ref().is_some_and(Wal::is_v8_multi_lane)
     }
 
     pub(crate) fn supports_v8_native_async_point_put(&self) -> bool {

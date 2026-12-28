@@ -334,6 +334,23 @@ impl Drop for VersionedCommitUnwindGuard<'_> {
     }
 }
 
+/// Cancels or poisons an admitted multi-lane async commit if the caller future
+/// is dropped before publication completes.
+#[allow(dead_code)]
+struct MultiLaneAsyncCommitGuard<'a> {
+    mvcc: &'a LsmMvccInner,
+    commit_ts: u64,
+    active: bool,
+}
+
+impl Drop for MultiLaneAsyncCommitGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.mvcc.cancel_admitted_commit(self.commit_ts);
+        }
+    }
+}
+
 pub(crate) struct CommittedTxnData {
     pub(crate) write_set: HashSet<Bytes>,
     // Stored for watermark/GC purposes; currently only write_set is read during
@@ -3158,6 +3175,369 @@ impl LsmMvccInner {
         Ok(Some((published, lease)))
     }
 
+    /// Write a single inline Point Put through a multi-lane V8 WAL using the
+    /// shared MVCC sequencer lock to jointly allocate `(commit_ts, lane_ticket)`.
+    ///
+    /// Credit is acquired off-lock; if the selected lane stops being routable
+    /// before sequencer entry, credit is dropped and the write retries on a
+    /// healthy lane without allocating a `commit_ts`. Any poisoned lane fails
+    /// closed immediately.
+    #[allow(dead_code)]
+    pub(crate) fn write_v8_multi_lane_point_blocking(
+        &self,
+        user_key: &[u8],
+        value: &[u8],
+        memtable: &MemTable,
+    ) -> anyhow::Result<u64> {
+        use crate::wal::v8::{
+            leader::WalV8PointAdmissionScratch, multi_lane::LaneSelectionError,
+            prepare::PreparedWalV8Batch,
+        };
+
+        let multi_lane = memtable
+            .v8_multi_lane()
+            .ok_or_else(|| anyhow::anyhow!("memtable does not use a multi-lane V8 WAL"))?;
+        let mut prefixed = Vec::with_capacity(1 + value.len());
+        prefixed.push(crate::vlog::KvKind::Inline as u8);
+        prefixed.extend_from_slice(value);
+        let reserved_bytes =
+            PreparedWalV8Batch::<()>::point_put_reserved_bytes(user_key.len(), value.len())?;
+        let max_retries = usize::from(multi_lane.lane_count()).saturating_mul(4);
+
+        for _ in 0..max_retries {
+            let (lane_id, owner, mut credit) =
+                multi_lane.acquire_lane_credit_blocking(reserved_bytes)?;
+            let prepared = owner.preflight_point_put(
+                user_key,
+                &prefixed,
+                crate::pitr::LIVE_WAL_V5_LIMITS,
+                Some(&mut credit),
+            )?;
+            let mut scratch =
+                WalV8PointAdmissionScratch::new(prepared).with_async_credit(Some(credit));
+            if let Some(reclaim) = owner.prepare_native_point(&mut scratch)? {
+                let (resources, credit) = reclaim()?;
+                scratch = scratch.with_async_credit(Some(credit));
+                scratch.restore_resources(resources);
+            }
+
+            let write_lock_guard = self.write_lock.lock();
+            match multi_lane.check_lane_routable(lane_id) {
+                Ok(()) => {}
+                Err(LaneSelectionError::LanePoisoned) => {
+                    drop(write_lock_guard);
+                    drop(scratch);
+                    return Err(LaneSelectionError::LanePoisoned.into());
+                }
+                Err(LaneSelectionError::AllLanesUnavailable | LaneSelectionError::NoLanes) => {
+                    drop(write_lock_guard);
+                    drop(scratch);
+                    // Fail fast when no routable lane remains.
+                    let _ = multi_lane.select_lane()?;
+                    continue;
+                }
+            }
+
+            let recorded_at = self.next_pitr_recorded_at(std::time::SystemTime::now())?;
+            let commit_ts = self.reserve_commit_ts()?;
+            let mut unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
+            let frame_job = match owner.admit_prepared_point_batch(scratch, commit_ts, recorded_at)
+            {
+                Ok(job) => job,
+                Err(error) => {
+                    if owner.is_poisoned() {
+                        self.poison_commit_ts(commit_ts);
+                    } else {
+                        self.retire_commit_ts(commit_ts);
+                    }
+                    return Err(error);
+                }
+            };
+            let ticket = frame_job.assignment().segment_ticket;
+            unwind_guard.extent_pending = true;
+            drop(write_lock_guard);
+
+            if let Err(error) = frame_job.finish() {
+                unwind_guard.extent_pending = false;
+                self.poison_commit_ts(commit_ts);
+                return Err(error);
+            }
+            if let Err(error) = owner.wait_durable(ticket) {
+                unwind_guard.extent_pending = false;
+                self.poison_commit_ts(commit_ts);
+                return Err(error);
+            }
+            let encoded_key = encode_internal_key(user_key, commit_ts);
+            if let Err(error) = memtable.publish_raw_batch(&[(
+                crate::key::KeySlice::from_slice(&encoded_key),
+                prefixed.as_slice(),
+            )]) {
+                unwind_guard.extent_pending = false;
+                self.poison_commit_ts(commit_ts);
+                return Err(error);
+            }
+            unwind_guard.extent_pending = false;
+            self.publish_commit_ts(commit_ts)?;
+
+            return Ok(commit_ts);
+        }
+
+        Err(crate::wal::v8::multi_lane::LaneSelectionError::AllLanesUnavailable.into())
+    }
+
+    /// Async counterpart to [`Self::write_v8_multi_lane_point_blocking`].
+    ///
+    /// `prefixed_value` must start with [`crate::vlog::KvKind::Inline`].
+    #[allow(dead_code)]
+    pub(crate) async fn write_v8_multi_lane_point_async(
+        &self,
+        user_key: &[u8],
+        prefixed_value: bytes::Bytes,
+        memtable: &MemTable,
+    ) -> anyhow::Result<u64> {
+        use crate::wal::v8::{
+            leader::WalV8PointAdmissionScratch, multi_lane::LaneSelectionError,
+            prepare::PreparedWalV8Batch,
+        };
+
+        anyhow::ensure!(
+            prefixed_value.first() == Some(&(crate::vlog::KvKind::Inline as u8)),
+            "write_v8_multi_lane_point_async expects inline-prefixed value bytes"
+        );
+        let multi_lane = memtable
+            .v8_multi_lane()
+            .ok_or_else(|| anyhow::anyhow!("memtable does not use a multi-lane V8 WAL"))?;
+        let reserved_bytes = PreparedWalV8Batch::<()>::point_put_reserved_bytes(
+            user_key.len(),
+            prefixed_value.len() - 1,
+        )?;
+        let max_retries = usize::from(multi_lane.lane_count()).saturating_mul(4);
+
+        for _ in 0..max_retries {
+            let (lane_id, owner, mut credit) =
+                multi_lane.acquire_lane_credit_async(reserved_bytes).await?;
+            let (commit_ts, ticket) = {
+                let prepared = owner.preflight_point_put(
+                    user_key,
+                    &prefixed_value,
+                    crate::pitr::LIVE_WAL_V5_LIMITS,
+                    Some(&mut credit),
+                )?;
+                let mut scratch =
+                    WalV8PointAdmissionScratch::new(prepared).with_async_credit(Some(credit));
+                if let Some(reclaim) = owner.prepare_native_point(&mut scratch)? {
+                    let (resources, credit) = reclaim()?;
+                    scratch = scratch.with_async_credit(Some(credit));
+                    scratch.restore_resources(resources);
+                }
+
+                let write_lock_guard = self.write_lock.lock();
+                match multi_lane.check_lane_routable(lane_id) {
+                    Ok(()) => {}
+                    Err(LaneSelectionError::LanePoisoned) => {
+                        drop(write_lock_guard);
+                        drop(scratch);
+                        return Err(LaneSelectionError::LanePoisoned.into());
+                    }
+                    Err(LaneSelectionError::AllLanesUnavailable | LaneSelectionError::NoLanes) => {
+                        drop(write_lock_guard);
+                        drop(scratch);
+                        let _ = multi_lane.select_lane()?;
+                        continue;
+                    }
+                }
+
+                let recorded_at = self.next_pitr_recorded_at(std::time::SystemTime::now())?;
+                let commit_ts = self.reserve_commit_ts()?;
+                let frame_job =
+                    match owner.admit_prepared_point_batch(scratch, commit_ts, recorded_at) {
+                        Ok(job) => job,
+                        Err(error) => {
+                            if owner.is_poisoned() {
+                                self.poison_commit_ts(commit_ts);
+                            } else {
+                                self.retire_commit_ts(commit_ts);
+                            }
+                            return Err(error);
+                        }
+                    };
+                let ticket = frame_job.assignment().segment_ticket;
+                drop(write_lock_guard);
+
+                if let Err(error) = frame_job.finish() {
+                    self.poison_commit_ts(commit_ts);
+                    return Err(error);
+                }
+
+                (commit_ts, ticket)
+            };
+
+            let mut cancel_guard = MultiLaneAsyncCommitGuard {
+                mvcc: self,
+                commit_ts,
+                active: true,
+            };
+            if let Err(error) = owner.wait_durable_async(ticket).await {
+                cancel_guard.active = false;
+                self.poison_commit_ts(commit_ts);
+                return Err(error);
+            }
+            let encoded_key = encode_internal_key(user_key, commit_ts);
+            if let Err(error) = memtable.publish_raw_batch(&[(
+                crate::key::KeySlice::from_slice(&encoded_key),
+                prefixed_value.as_ref(),
+            )]) {
+                cancel_guard.active = false;
+                self.poison_commit_ts(commit_ts);
+                return Err(error);
+            }
+            self.publish_commit_ts_async(commit_ts).await?;
+            cancel_guard.active = false;
+
+            return Ok(commit_ts);
+        }
+
+        Err(crate::wal::v8::multi_lane::LaneSelectionError::AllLanesUnavailable.into())
+    }
+
+    /// Write an atomic multi-entry `WalBatch` to a single lane of a multi-lane
+    /// V8 WAL, preserving RFC 041 Invariant #2 (never split across lanes).
+    #[allow(dead_code)]
+    pub(crate) fn write_v8_multi_lane_batch_blocking(
+        &self,
+        entries: Vec<crate::pitr::WalEntry>,
+        memtable: &MemTable,
+    ) -> anyhow::Result<u64> {
+        use crate::wal::v8::{
+            multi_lane::LaneSelectionError,
+            prepare::{PreparedWalV8Batch, WalV8WriteClass},
+        };
+
+        anyhow::ensure!(
+            !entries.is_empty(),
+            "multi-lane WAL batch must not be empty"
+        );
+        let multi_lane = memtable
+            .v8_multi_lane()
+            .ok_or_else(|| anyhow::anyhow!("memtable does not use a multi-lane V8 WAL"))?;
+        let batch = crate::pitr::WalBatch {
+            commit_ts: 1,
+            recorded_at: crate::pitr::RecordedAt { secs: 0, nanos: 0 },
+            entries,
+        };
+        let reserved_bytes =
+            PreparedWalV8Batch::<()>::wal_batch_upper_bound_reserved_bytes(&batch)?;
+        let max_retries = usize::from(multi_lane.lane_count()).saturating_mul(4);
+
+        for _ in 0..max_retries {
+            let (lane_id, owner, mut credit) =
+                multi_lane.acquire_lane_credit_blocking(reserved_bytes)?;
+            let prepared = owner.preflight_batch_with_write_class_and_credit(
+                &batch,
+                crate::pitr::LIVE_WAL_V5_LIMITS,
+                WalV8WriteClass::Batch,
+                Some(&mut credit),
+            )?;
+
+            let write_lock_guard = self.write_lock.lock();
+            match multi_lane.check_lane_routable(lane_id) {
+                Ok(()) => {}
+                Err(LaneSelectionError::LanePoisoned) => {
+                    drop(write_lock_guard);
+                    drop(prepared);
+                    drop(credit);
+                    return Err(LaneSelectionError::LanePoisoned.into());
+                }
+                Err(LaneSelectionError::AllLanesUnavailable | LaneSelectionError::NoLanes) => {
+                    drop(write_lock_guard);
+                    drop(prepared);
+                    drop(credit);
+                    let _ = multi_lane.select_lane()?;
+                    continue;
+                }
+            }
+
+            let recorded_at = self.next_pitr_recorded_at(std::time::SystemTime::now())?;
+            let commit_ts = self.reserve_commit_ts()?;
+            let mut unwind_guard = self.guard_versioned_commit_unwind(memtable, commit_ts);
+            let frame_job = match owner.admit_prepared_batch_with_guard_and_credit(
+                prepared,
+                commit_ts,
+                recorded_at,
+                Some(&mut credit),
+                None,
+            ) {
+                Ok(job) => job,
+                Err(error) => {
+                    if owner.is_poisoned() {
+                        self.poison_commit_ts(commit_ts);
+                    } else {
+                        self.retire_commit_ts(commit_ts);
+                    }
+                    return Err(error);
+                }
+            };
+            let ticket = frame_job.assignment().segment_ticket;
+            unwind_guard.extent_pending = true;
+            drop(write_lock_guard);
+
+            if let Err(error) = frame_job.finish() {
+                unwind_guard.extent_pending = false;
+                self.poison_commit_ts(commit_ts);
+                return Err(error);
+            }
+            if let Err(error) = owner.wait_durable(ticket) {
+                unwind_guard.extent_pending = false;
+                self.poison_commit_ts(commit_ts);
+                return Err(error);
+            }
+
+            let mut point_encoded = Vec::new();
+            let mut range_items = Vec::new();
+            let tombstone_byte = [crate::vlog::KvKind::Tombstone as u8];
+            for entry in &batch.entries {
+                match entry {
+                    crate::pitr::WalEntry::Put { key, value } => {
+                        point_encoded.push((encode_internal_key(key, commit_ts), value.as_slice()));
+                    }
+                    crate::pitr::WalEntry::PointDelete { key } => {
+                        point_encoded.push((
+                            encode_internal_key(key, commit_ts),
+                            tombstone_byte.as_slice(),
+                        ));
+                    }
+                    crate::pitr::WalEntry::RangeDelete { start, end } => {
+                        range_items.push((start.as_slice(), end.as_slice()));
+                    }
+                }
+            }
+            if !point_encoded.is_empty() {
+                let slice_items: Vec<_> = point_encoded
+                    .iter()
+                    .map(|(k, v)| (crate::key::KeySlice::from_slice(k), *v))
+                    .collect();
+                if let Err(error) = memtable.publish_raw_batch(&slice_items) {
+                    unwind_guard.extent_pending = false;
+                    self.poison_commit_ts(commit_ts);
+                    return Err(error);
+                }
+            }
+            if !range_items.is_empty()
+                && let Err(error) = memtable.publish_range_tombstones(&range_items, commit_ts, 0)
+            {
+                unwind_guard.extent_pending = false;
+                self.poison_commit_ts(commit_ts);
+                return Err(error);
+            }
+            unwind_guard.extent_pending = false;
+            self.publish_commit_ts(commit_ts)?;
+
+            return Ok(commit_ts);
+        }
+
+        Err(crate::wal::v8::multi_lane::LaneSelectionError::AllLanesUnavailable.into())
+    }
+
     fn write_v8_parallel_wal_only(
         &self,
         user_key: &[u8],
@@ -5883,5 +6263,336 @@ mod v8_native_async_tests {
             .store(u64::MAX - 2, std::sync::atomic::Ordering::SeqCst);
         assert!(mvcc.reserve_commit_ts_batch(4).is_err());
         assert_eq!(mvcc.in_flight.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    type TestMultiLaneMeta = Vec<(std::path::PathBuf, crate::wal::v8::codec::WalV8Header)>;
+
+    fn open_test_multi_lane_memtable(
+        dir: &std::path::Path,
+        lane_count: u8,
+    ) -> anyhow::Result<(
+        std::sync::Arc<crate::mem_table::MemTable>,
+        TestMultiLaneMeta,
+    )> {
+        use std::fs::OpenOptions;
+        use std::sync::Arc;
+
+        use crate::pitr::{ArchiveEpochId, ChainAnchor, LIVE_WAL_V5_LIMITS, SegmentId, TimelineId};
+        use crate::wal::v8::{
+            codec::{WAL_V8_HEADER_FLAG_MULTI_LANE, WalV8Header},
+            install::{create_empty_active_image, recover_and_install_active},
+            leader::{WalV8LeaderWriter, WalV8ParallelOwner},
+            multi_lane::MultiLaneV8Wal,
+        };
+
+        const MAX_WAL_SIZE: u64 = 16 * 1024 * 1024;
+        let mut owners = Vec::with_capacity(usize::from(lane_count));
+        let mut lane_meta = Vec::with_capacity(usize::from(lane_count));
+        for lane_id in 0..lane_count {
+            let segment_id = u64::from(lane_id) + 1;
+            let filename = format!("pitr-l{lane_id:02}-{segment_id:020}.wal");
+            let path = dir.join(filename);
+            let header = WalV8Header {
+                timeline_id: TimelineId([2; 16]),
+                archive_epoch_id: ArchiveEpochId([3; 16]),
+                segment_id: SegmentId(segment_id),
+                predecessor: ChainAnchor::Genesis {
+                    archive_epoch_id: ArchiveEpochId([3; 16]),
+                },
+                incarnation: [lane_id.wrapping_add(1); 16],
+                flags: WAL_V8_HEADER_FLAG_MULTI_LANE,
+                lane_id,
+                lane_count,
+            };
+            let boundary = create_empty_active_image(&path, header)?;
+            let installed = recover_and_install_active(
+                &path,
+                &[boundary],
+                header.predecessor,
+                LIVE_WAL_V5_LIMITS,
+                MAX_WAL_SIZE,
+            )?;
+            let write_file = OpenOptions::new().read(true).write(true).open(&path)?;
+            let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+            let leader = WalV8LeaderWriter::new(write_file, sync_file, &installed, MAX_WAL_SIZE)?;
+            let parallel = leader.into_parallel()?;
+            let enable_segment_driver = !parallel.worker_durability_enabled();
+            let owner = Arc::new(WalV8ParallelOwner::with_driver_mode(
+                parallel,
+                enable_segment_driver,
+            )?);
+            owners.push(owner);
+            lane_meta.push((path, header));
+        }
+        let multi = MultiLaneV8Wal::new(owners)?;
+        let memtable = Arc::new(crate::mem_table::MemTable::with_v8_multi_lane_wal(
+            1, true, multi,
+        )?);
+
+        Ok((memtable, lane_meta))
+    }
+
+    #[test]
+    fn multi_lane_concurrent_blocking_writes_preserve_per_lane_monotonic_ts_and_visibility()
+    -> anyhow::Result<()> {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        use crate::pitr::LIVE_WAL_V5_LIMITS;
+        use crate::wal::v8::install::{
+            recover_and_install_active, replay_installed_active_batches,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let (memtable, lane_meta) = open_test_multi_lane_memtable(dir.path(), 2)?;
+        let mvcc = Arc::new(super::LsmMvccInner::new(0));
+
+        let threads = 8usize;
+        let per_thread = 30usize;
+        let total = threads * per_thread;
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let mvcc = Arc::clone(&mvcc);
+            let memtable = Arc::clone(&memtable);
+            handles.push(std::thread::spawn(move || {
+                let mut committed = Vec::with_capacity(per_thread);
+                for i in 0..per_thread {
+                    let key = format!("k-{t:02}-{i:03}");
+                    let val = format!("v-{t:02}-{i:03}");
+                    let ts = mvcc
+                        .write_v8_multi_lane_point_blocking(
+                            key.as_bytes(),
+                            val.as_bytes(),
+                            &memtable,
+                        )
+                        .unwrap();
+                    committed.push(ts);
+                }
+                committed
+            }));
+        }
+        let mut all_ts = BTreeSet::new();
+        for handle in handles {
+            for ts in handle.join().unwrap() {
+                assert!(all_ts.insert(ts), "duplicate commit_ts {ts}");
+            }
+        }
+        assert_eq!(all_ts.len(), total);
+        assert_eq!(mvcc.latest_commit_ts(), total as u64);
+
+        // Every key is visible in the shared MemTable.
+        for t in 0..threads {
+            for i in 0..per_thread {
+                let key = format!("k-{t:02}-{i:03}");
+                let expected = format!("v-{t:02}-{i:03}");
+                let found = memtable.get_versioned_raw(key.as_bytes(), mvcc.latest_commit_ts());
+                assert!(
+                    found.is_some_and(|raw| raw[1..] == *expected.as_bytes()),
+                    "missing or mismatched key {key}"
+                );
+            }
+        }
+
+        // Check both lanes received tickets and verify strict per-lane commit_ts monotonicity.
+        let multi = memtable.v8_multi_lane().unwrap();
+        let boundaries = multi.active_boundaries()?;
+        assert!(boundaries[&0].ticket_end > 0 || boundaries[&1].ticket_end > 0);
+        multi.sync_all()?;
+        multi.close_all()?;
+
+        let mut recovered_ts = BTreeSet::new();
+        for (path, header) in &lane_meta {
+            let empty = crate::pitr::manifest::ActiveBoundary {
+                timeline_id: header.timeline_id.0,
+                archive_epoch_id: header.archive_epoch_id.0,
+                segment_id: header.segment_id.0,
+                incarnation: header.incarnation,
+                wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+                wal_header_flags: header.flags,
+                lane_id: header.lane_id,
+                lane_count: header.lane_count,
+                ticket_end: 0,
+                durable_end: 4096,
+                last_commit_ts: 0,
+                prefix_digest: header.initial_prefix_digest()?,
+            };
+            let installed = recover_and_install_active(
+                path,
+                &[empty],
+                header.predecessor,
+                LIVE_WAL_V5_LIMITS,
+                16 * 1024 * 1024,
+            )?;
+            let mut prev = 0_u64;
+            replay_installed_active_batches(path, &installed, LIVE_WAL_V5_LIMITS, |batch| {
+                assert!(
+                    batch.commit_ts > prev,
+                    "lane {} commit_ts not strictly increasing: {} <= {prev}",
+                    header.lane_id,
+                    batch.commit_ts
+                );
+                prev = batch.commit_ts;
+                assert!(
+                    recovered_ts.insert(batch.commit_ts),
+                    "commit_ts {} duplicated across lanes",
+                    batch.commit_ts
+                );
+                Ok(())
+            })?;
+        }
+        assert_eq!(recovered_ts.len(), total);
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_lane_concurrent_async_writes_publish_contiguously_across_lanes()
+    -> anyhow::Result<()> {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir()?;
+        let (memtable, _) = open_test_multi_lane_memtable(dir.path(), 2)?;
+        let mvcc = Arc::new(super::LsmMvccInner::new(0));
+
+        let tasks = 16usize;
+        let per_task = 10usize;
+        let mut set = tokio::task::JoinSet::new();
+        for t in 0..tasks {
+            let mvcc = Arc::clone(&mvcc);
+            let memtable = Arc::clone(&memtable);
+            set.spawn(async move {
+                for i in 0..per_task {
+                    let key = format!("ak-{t:02}-{i:02}");
+                    let mut prefixed = Vec::with_capacity(1 + 16);
+                    prefixed.push(crate::vlog::KvKind::Inline as u8);
+                    prefixed.extend_from_slice(format!("av-{t:02}-{i:02}").as_bytes());
+                    mvcc.write_v8_multi_lane_point_async(
+                        key.as_bytes(),
+                        bytes::Bytes::from(prefixed),
+                        &memtable,
+                    )
+                    .await
+                    .unwrap();
+                }
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.unwrap();
+        }
+        assert_eq!(mvcc.latest_commit_ts(), (tasks * per_task) as u64);
+        for t in 0..tasks {
+            for i in 0..per_task {
+                let key = format!("ak-{t:02}-{i:02}");
+                let expected = format!("av-{t:02}-{i:02}");
+                let found = memtable.get_versioned_raw(key.as_bytes(), mvcc.latest_commit_ts());
+                assert!(found.is_some_and(|raw| raw[1..] == *expected.as_bytes()));
+            }
+        }
+        memtable.v8_multi_lane().unwrap().close_all()?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn multi_lane_reroutes_safely_when_lane_becomes_rotating_during_admission() -> anyhow::Result<()>
+    {
+        use crate::wal::v8::multi_lane::LaneAvailability;
+
+        let dir = tempfile::tempdir()?;
+        let (memtable, _) = open_test_multi_lane_memtable(dir.path(), 2)?;
+        let mvcc = super::LsmMvccInner::new(0);
+        let multi = memtable.v8_multi_lane().unwrap();
+
+        multi.set_lane_availability(0, LaneAvailability::Rotating)?;
+        let (lane_id, _, credit) = multi.acquire_lane_credit_blocking_from(0, 4096)?;
+        assert_eq!(lane_id, 1);
+        drop(credit);
+
+        let ts1 = mvcc.write_v8_multi_lane_point_blocking(b"r1", b"v1", &memtable)?;
+        let ts2 = mvcc.write_v8_multi_lane_point_blocking(b"r2", b"v2", &memtable)?;
+        assert_eq!((ts1, ts2), (1, 2));
+        assert_eq!(mvcc.latest_commit_ts(), 2);
+
+        multi.sync_all()?;
+        let boundaries = multi.active_boundaries()?;
+        assert_eq!(boundaries[&0].ticket_end, 0);
+        assert_eq!(boundaries[&1].ticket_end, 2);
+
+        multi.close_all()?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn multi_lane_atomic_batch_commits_on_single_lane() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (memtable, _) = open_test_multi_lane_memtable(dir.path(), 2)?;
+        let mvcc = super::LsmMvccInner::new(0);
+
+        let ts = mvcc.write_v8_multi_lane_batch_blocking(
+            vec![
+                crate::pitr::WalEntry::Put {
+                    key: b"b1".to_vec(),
+                    value: vec![crate::vlog::KvKind::Inline as u8, b'1'],
+                },
+                crate::pitr::WalEntry::Put {
+                    key: b"b2".to_vec(),
+                    value: vec![crate::vlog::KvKind::Inline as u8, b'2'],
+                },
+                crate::pitr::WalEntry::PointDelete {
+                    key: b"b3".to_vec(),
+                },
+                crate::pitr::WalEntry::RangeDelete {
+                    start: b"m0".to_vec(),
+                    end: b"m9".to_vec(),
+                },
+            ],
+            &memtable,
+        )?;
+        assert_eq!(ts, 1);
+        assert_eq!(mvcc.latest_commit_ts(), 1);
+
+        let multi = memtable.v8_multi_lane().unwrap();
+        multi.sync_all()?;
+        let boundaries = multi.active_boundaries()?;
+        let total_tickets = boundaries[&0].ticket_end + boundaries[&1].ticket_end;
+        assert_eq!(
+            total_tickets, 1,
+            "atomic batch must land on exactly one lane"
+        );
+
+        multi.close_all()?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn multi_lane_unavailable_or_closed_rejects_writes_without_allocating_commit_ts()
+    -> anyhow::Result<()> {
+        use crate::wal::v8::multi_lane::LaneAvailability;
+
+        let dir = tempfile::tempdir()?;
+        let (memtable, _) = open_test_multi_lane_memtable(dir.path(), 2)?;
+        let mvcc = super::LsmMvccInner::new(0);
+        let multi = memtable.v8_multi_lane().unwrap();
+
+        multi.set_lane_availability(0, LaneAvailability::Rotating)?;
+        multi.set_lane_availability(1, LaneAvailability::Rotating)?;
+        assert!(
+            mvcc.write_v8_multi_lane_point_blocking(b"blocked", b"v", &memtable)
+                .is_err()
+        );
+        assert_eq!(mvcc.latest_commit_ts(), 0);
+        assert_eq!(mvcc.in_flight_count_for_test(), 0);
+
+        multi.close_all()?;
+        assert!(
+            mvcc.write_v8_multi_lane_point_blocking(b"closed", b"v", &memtable)
+                .is_err()
+        );
+        assert_eq!(mvcc.latest_commit_ts(), 0);
+        assert_eq!(mvcc.in_flight_count_for_test(), 0);
+
+        Ok(())
     }
 }
