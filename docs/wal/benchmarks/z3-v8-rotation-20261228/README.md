@@ -70,8 +70,21 @@ Local raw archive rot.tgz SHA-256
 `c161085665bd5f76db763c38b64751dbeb60dccc3991a65b1c84656f709109a2`.
 Verified checksum twice, successful remote exit, 15/15 planned IDs, matching
 results and metadata, sample totals, slow counts and recomputed CSV fields.
-Raw logs remain outside git. A separate local 256 MiB smoke attempt ended
-with a poisoned coordinator of unknown cause. The local 512 MiB smoke passed.
+Raw logs remain outside git. The local 512 MiB smoke passed. A separate local
+256 MiB smoke attempt on `/tmp` (`tmpfs` mounted with `usrquota`) ended with a
+poisoned coordinator; a follow-up check on 2026-12-28 traced this to `/tmp`'s
+per-user quota (`622.094 MiB` / `652,312,576 B` writable headroom remaining
+despite `df` reporting `~6.86 GiB` global free), where both `posix_fallocate`
+and 4 KiB `write` fail with `EDQUOT` (`errno 122`). The same 256 MiB rotation
+workload failed `0/3` on `/tmp` (`min_free` dropped by exactly `652 MB`,
+surfacing `v8 Parallel coordinator/WAL is poisoned` without printing the inner
+worker message in that build) and passed `3/3` on `/dev/shm` (`~31.2 GiB` free,
+consuming `5.28–8.99 GB` peak, `rc=0`, `flags=1`). Under Linux
+`shmem_file_write_iter -> generic_perform_write`, hitting `-EDQUOT` mid-write
+returns the already-copied prefix as a short write instead of the error code
+(consistent with the earlier `20480` of `24576` B `IORING_OP_WRITEV` report),
+confirming no engine or `io_uring` defect. The worker's fail-closed short-write
+check is kept unchanged.
 
 Preflight passed under the 45 minute / USD 2 estimate guard. From apply
 start at 00:51:44 UTC to cleanup verification at 00:59:04 UTC on 2026-12-28,
