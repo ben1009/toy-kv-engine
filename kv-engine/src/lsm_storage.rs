@@ -1110,8 +1110,11 @@ impl ManifestRecoveryState<'_> {
             ManifestRecord::FormatVersion(_) => {
                 // Already validated above; nothing to replay.
             }
-            ManifestRecord::V8CompatibilityGuard { .. } | ManifestRecord::V8Snapshot { .. } => {
-                anyhow::bail!("v8 compatibility markers must be handled during manifest recovery");
+            ManifestRecord::V8CompatibilityGuard { .. }
+            | ManifestRecord::V8Snapshot { .. }
+            | ManifestRecord::MultiLaneCompatibilityGuard { .. }
+            | ManifestRecord::MultiLaneSnapshot { .. } => {
+                anyhow::bail!("compatibility markers must be handled during manifest recovery");
             }
             ManifestRecord::Pitr(mut record) => {
                 let is_snapshot = matches!(
@@ -1130,6 +1133,7 @@ impl ManifestRecoveryState<'_> {
                     crate::pitr::manifest::migrate_legacy_snapshot_obligations(state)?;
                 }
                 if let crate::pitr::manifest::PitrManifestRecord::Snapshot(state) = &mut record {
+                    state.normalize_legacy_lane_boundaries();
                     if self.manifest_format_version >= 9 {
                         state.validate_for_status()?;
                     } else {
@@ -1471,6 +1475,7 @@ impl ManifestRecoveryState<'_> {
             if snapshot.format_version < 8 {
                 crate::pitr::manifest::migrate_legacy_snapshot_obligations(&mut pitr_state)?;
             }
+            pitr_state.normalize_legacy_lane_boundaries();
             if snapshot.format_version >= 9 {
                 pitr_state.validate_for_status()?;
             } else {
@@ -14677,7 +14682,7 @@ impl LsmStorageInner {
             "PITR state is not awaiting legacy v7 boundary recovery"
         );
         let header = Self::decode_v7_active_header_for_state(state, bytes)?;
-        state.active_boundary = Some(crate::pitr::manifest::ActiveBoundary {
+        state.set_single_lane_active_boundary(Some(crate::pitr::manifest::ActiveBoundary {
             timeline_id: header.timeline_id.0,
             archive_epoch_id: header.archive_epoch_id.0,
             segment_id: header.segment_id.0,
@@ -14690,7 +14695,7 @@ impl LsmStorageInner {
             wal_header_flags: 0,
             lane_id: 0,
             lane_count: 0,
-        });
+        }));
         state.legacy_v7_boundary_recovery = false;
         state.validate_for_status()?;
 
@@ -26547,6 +26552,7 @@ mod tests {
                             lane_id: 0,
                             lane_count: 0,
                         }),
+                    lane_id: 0,
                 },
             );
 
@@ -27675,6 +27681,7 @@ mod tests {
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
                 migration_successor_boundary: None,
+                lane_id: 0,
             },
         );
         *engine.pitr_manifest_state.lock() = state.clone();
@@ -28978,7 +28985,7 @@ mod tests {
         );
 
         let mut missing_boundary = engine.pitr_manifest_state.lock().clone();
-        missing_boundary.active_boundary = None;
+        missing_boundary.set_single_lane_active_boundary(None);
         assert!(
             engine
                 .pitr_v8_migration_capacity_status(&missing_boundary, &migrated_active)?
@@ -29926,6 +29933,7 @@ mod tests {
                 wal_format: PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
                 migration_successor_boundary: None,
+                lane_id: 0,
             },
         );
         inner.try_queue_pitr_maintenance_after_write()?;
@@ -33248,7 +33256,7 @@ mod tests {
                 .chain(std::iter::once(state.memtable.as_ref())),
         );
         let mut legacy_pitr_state = current_pitr;
-        legacy_pitr_state.active_boundary = None;
+        legacy_pitr_state.set_single_lane_active_boundary(None);
         let snapshot = ManifestRecord::Snapshot {
             l0_sstables: state.l0_sstables.clone(),
             levels: state.levels.clone(),
@@ -35111,6 +35119,7 @@ mod tests {
                 wal_format: PitrWalFormat::V8,
                 immutable_boundary: Some(boundary),
                 migration_successor_boundary: None,
+                lane_id: 0,
             },
         );
 
@@ -35156,7 +35165,7 @@ mod tests {
         let successor_path = database.join(format!("pitr-{successor_id:020}.wal"));
         let mut successor_state = state.clone();
         successor_state.active_segment_id = Some(successor_id);
-        successor_state.active_boundary = Some(successor_boundary);
+        successor_state.set_single_lane_active_boundary(Some(successor_boundary));
         successor_state.next_segment_id = successor_id + 1;
         successor_state.predecessor_anchor = Some(PersistedChainAnchor::Segment {
             segment_id,
@@ -35231,7 +35240,7 @@ mod tests {
             lane_count: 0,
         };
         let mut v8_successor_state = successor_state.clone();
-        v8_successor_state.active_boundary = Some(v8_successor_boundary);
+        v8_successor_state.set_single_lane_active_boundary(Some(v8_successor_boundary));
         assert!(LsmStorageInner::ensure_sealed_versioned_successor_image(
             &database,
             &v8_successor_state,
@@ -35825,6 +35834,7 @@ mod tests {
                 wal_format: PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
                 migration_successor_boundary: None,
+                lane_id: 0,
             },
         );
 
