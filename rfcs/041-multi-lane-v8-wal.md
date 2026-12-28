@@ -119,8 +119,9 @@ Keeping a single `MemTable` holding `L` active lane slots avoids:
 Each lane `l ∈ 0..L` independently executes existing V8 Active recovery:
 
 1. Validate `WalV8Header` (including `MULTI_LANE` flag, `lane_id`, and `lane_count`).
-2. Validate the prefix above lane `l`'s manifest hard `ActiveBoundary` anchor, verify `FRONTIER` links and BLAKE3 `prefix_digest`, and normalize the active inode.
-3. Replay all durable batches from all `L` lanes into the `MemTable`, keyed by `(user_key, commit_ts)`.
+2. For every active or immutable `MemTable` carrying a persisted multi-segment `(lane_id, segment_id)` set (after M3 independent rotation), validate and replay every sealed segment pinned by that `MemTable` **before** replaying the active segments.
+3. Validate the prefix above lane `l`'s manifest hard `ActiveBoundary` anchor, verify `FRONTIER` links and BLAKE3 `prefix_digest`, and normalize the active inode.
+4. Replay all durable batches from all `L` lanes' active segments into the `MemTable`, keyed by `(user_key, commit_ts)`.
 
 Because `LsmMvccInner` already tolerates sparse `commit_ts` holes (from retired/aborted commits), the union of durable batches across all `L` lanes forms a valid, linearizable MVCC prefix provided four invariants hold:
 
@@ -164,7 +165,10 @@ next_to_publish = current_ts + 1
     collisions.
 - **Consistent recovery point (`create_recovery_point`)**: drains commit
   admission (`stop_commit_admission`), seals all `L` lanes at one consistent
-  barrier, and persists the multi-lane manifest snapshot.
+  barrier, and persists the multi-lane manifest snapshot along with a **per-lane
+  base boundary** keyed by `lane_id` in `PitrBaseMetadata` (replacing the
+  single `boundary_segment_id` / `boundary_anchor` at
+  `kv-engine/src/pitr/base.rs:67-68`).
 - **Archive safe-restore watermark (`restore_to_ts(T)`)**: track two distinct
   timestamps per lane to prevent an idle lane from stalling PITR recoverability:
   - `archived_max_commit_ts`: highest actual write timestamp archived on lane `l`.
@@ -177,9 +181,12 @@ next_to_publish = current_ts + 1
   `create_recovery_point` barrier) — never `max`. If lane 0 is archived through
   `T = 1000` while lane 1's `archived_resolved_ts` is `999`, restoring to
   `1000` would risk silently dropping committed writes on lane 1. Restore
-  replays sealed segments from all `L` lanes with records `<= target_commit_ts`
-  in ascending `commit_ts` order (k-way merge across lanes, or direct MVCC
-  insertion keyed by `(user_key, commit_ts)`).
+  filters segments **per lane** against that lane's own base boundary and
+  validates each lane's predecessor chain independently before merging
+  batches (`kv-engine/src/pitr/restore.rs:1096-1107`), preventing a higher
+  global `segment_id` on one lane from dropping a lower-ID segment on another.
+  Entries are then replayed in ascending `commit_ts` order (k-way merge across
+  lanes, or direct MVCC insertion keyed by `(user_key, commit_ts)`).
 
 ## 4. Wire Format, Header Flags, Manifest & Rotation
 
@@ -236,7 +243,11 @@ Bump `PITR_MANIFEST_FORMAT_VERSION` in `kv-engine/src/pitr/manifest.rs:18` from 
   - Keep `obligations: BTreeMap<u64, PitrObligation>` (leveraging globally unique `segment_id`) and add `#[serde(default)] lane_id: u8` on `PitrObligation`
   - `wal_lane_count: u8` (default `1` for legacy v10 snapshots)
 - Extend `SegmentKey` / `SegmentMetadata` with `lane_id: u8` (default `0`).
-- Legacy v10 snapshots decode cleanly as single-lane (`lane_count = 1`, `lane_id = 0`).
+- **v10 envelope & boundary migration**: both the snapshot and record decoders
+  (`kv-engine/src/pitr/manifest.rs:1520-1528`, `1589-1597`) keep version `10`
+  in their accepted-version sets alongside `11`. When decoding a v10 snapshot,
+  its single `active_boundary` is migrated into `lane_boundaries[0]` with
+  `wal_lane_count = 1`.
 - Existing v10-only binaries reject v11 snapshots fail-closed.
 
 ### Rotation Strategy (Two Phases)
@@ -250,7 +261,7 @@ Bump `PITR_MANIFEST_FORMAT_VERSION` in `kv-engine/src/pitr/manifest.rs:18` from 
 
 Because current V8 rotation binds one `MemTable` 1:1 to one WAL segment via `force_freeze_with_sealed_v8_successor_locked`, M3 requires three decoupling invariants:
 
-1. **Multi-segment pinning**: a single active `MemTable` spans sealed old segments plus new active segments across lanes. `Reclaimable` checks and `MaintenanceCache` (PR #910) must track the full `(lane_id, segment_id)` set pinned by each `MemTable` and retain all associated old segments until flush completes.
+1. **Multi-segment pinning & recovery**: a single active `MemTable` spans sealed old segments plus new active segments across lanes. The engine manifest replaces the single-segment `pitr_memtable_segments: Vec<(usize, u64)>` mapping (`kv-engine/src/manifest.rs:1040`) with a per-`MemTable` `(lane_id, segment_id)` set. `Reclaimable` checks and `MaintenanceCache` (PR #910) track that full set and retain all associated old segments until flush completes; crash recovery validates and replays every sealed segment in an active (or immutable) `MemTable`'s set before replaying each lane's active segment above its `ActiveBoundary` (extending `kv-engine/src/lsm_storage.rs:16799-16818`, which currently covers immutable `MemTable`s only).
 2. **Freeze-free per-lane slot swap**: `MemTable`'s `L` lane slots support independent atomic replacement (e.g., per-slot `ArcSwap`), allowing the `L - 1` non-rotating lanes to continue writing without freezing the `MemTable`.
 3. **`CreditSync` / `Rotating` deadlock-free handshake**: if a writer acquires a `CreditSync` token on lane `l` just before lane `l` transitions to `Rotating` (before sequencer admission), lane `l`'s `admit` returns a retryable error. The writer drops lane `l`'s credit and re-enters the lane selector to reroute to a healthy lane, preventing circular wait between `CreditSync` holders and the `Rotating` drain.
 
@@ -281,9 +292,9 @@ Because `next_to_publish` waits on all in-flight timestamps across lanes, draini
 | Milestone | Scope | Verification / Exit Criteria |
 | --- | --- | --- |
 | **M0** | This RFC (`rfcs/041-multi-lane-v8-wal.md`) | Design review sign-off |
-| **M1** | `WalV8Header` `MULTI_LANE` flag + `lane_id`/`lane_count`, `MultiLaneV8Wal` wrapper on `MemTable`, lane routing, `L` independent `WalV8ParallelWriter` workers, coordinated rotation/flush, multi-lane recovery | Unit tests, crash-recovery tests (partial writes & missing lanes, preserving SST/manifest TS floor), `loom`, ASan/LSan; `L = 1` byte-for-byte identical |
+| **M1** | `WalV8Header` `MULTI_LANE` flag + `lane_id`/`lane_count`, minimal durable per-lane `ActiveBoundary` persistence (manifest v11 `lane_boundaries` + v10 accepted-version & `active_boundary -> lane_boundaries[0]` migration), `MultiLaneV8Wal` wrapper on `MemTable`, lane routing, `L` independent `WalV8ParallelWriter` workers, coordinated rotation/flush, multi-lane recovery | Unit tests, crash-recovery tests (partial writes & missing lanes with durable per-lane anchors, preserving SST/manifest TS floor), v10 → v11 boundary migration tests, `loom`, ASan/LSan; `L = 1` byte-for-byte identical |
 | **M1.5** | Early single-SSD Z3 `L = 1` vs `L = 2` steady-state scaling check | Measure TPS, `write_lock` contention, `MemTable` / `WalV7ResourceLedger` contention, `Frames/SQE`, and per-worker CPU% before investing in M2/M3 |
-| **M2** | PITR Manifest v11 (`obligations` with `lane_id`), per-lane `ActiveBoundary`, idle-lane `archived_resolved_ts` watermark, catalog/archive naming, `restore_to_ts` multi-lane merge replay | v10 → v11 upgrade tests, fail-closed v10 reader tests, idle-lane watermark progression tests, PITR backup/restore equivalence across `L = 1, 2, 4` |
+| **M2** | Full PITR Manifest v11 (`obligations` with `lane_id`), per-lane `PitrBaseMetadata` base boundaries, idle-lane `archived_resolved_ts` watermark, catalog/archive naming, `restore_to_ts` per-lane base-boundary filtering + chain validation + merge replay | Fail-closed v10 reader tests, idle-lane watermark progression tests, multi-lane base-boundary restore tests (including lower global `segment_id` on a sibling lane), PITR backup/restore equivalence across `L = 1, 2, 4` |
 | **M3** | `wal_v8_lane_dirs` multi-NVMe placement + independent per-lane rotation (route-around `Rotating` lane) | Rotation under load keeps `L - 1` lanes serving with zero global 25 ms stall; fault-injection tests during per-lane seal |
 | **M4** | Z3 Release scaling benchmark (`z3-highmem-16-highlssd`): `L = 1` vs `L = 2` vs `L = 4` on **1 NVMe** and **2 NVMe** (`C512/C1024`, `1 KiB` & `256 B`, plus `seg1g` PITR rotation, plus `C1/C16` latency check) | Record TPS, P99/P99.9/Max, `Frames/SQE`, `Tickets/fsync`, per-worker CPU%, `write_lock` contention, `WalV7ResourceLedger` contention, Peak RSS |
 | **M5** | Production default decision | Keep `L = 1` default or promote `L = 2/4` opt-in for multi-core/multi-NVMe hosts based strictly on M4 evidence |
