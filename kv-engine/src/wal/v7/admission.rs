@@ -1300,7 +1300,11 @@ impl WalV7OwnedPreparationReservation {
             return Ok(None);
         };
 
-        self.owner.ledger.split_buffer_memory(reservation)
+        let split = self.owner.ledger.split_buffer_memory(reservation)?;
+        if !reservation.active {
+            self.reservation = None;
+        }
+        Ok(split)
     }
 
     /// Atomically shrink the temporary-memory charge on this reservation down
@@ -2208,26 +2212,26 @@ impl WalV7RetainedResources {
         if !Arc::ptr_eq(&reservation.owner.ledger.inner, &self.ledger.inner) {
             return Err(WalV7ReservationError::ForeignReservation);
         }
-        let token = reservation
-            .reservation
-            .as_ref()
-            .ok_or(WalV7ReservationError::UnknownReservation)?;
-        if !Arc::ptr_eq(&token.ledger, &self.ledger.inner) {
-            return Err(WalV7ReservationError::ForeignReservation);
-        }
-        reservation.release_buffer_memory()?;
-        let token = reservation
-            .reservation
-            .take()
-            .ok_or(WalV7ReservationError::UnknownReservation)?;
-        let mut state = self.state.lock();
-        state.seal_sidecars_charged.insert(segment_id);
-        if token.charge.is_empty() {
-            drop(token);
+        if let Some(token) = reservation.reservation.as_ref() {
+            if !Arc::ptr_eq(&token.ledger, &self.ledger.inner) {
+                return Err(WalV7ReservationError::ForeignReservation);
+            }
+            reservation.release_buffer_memory()?;
+            let token = reservation
+                .reservation
+                .take()
+                .ok_or(WalV7ReservationError::UnknownReservation)?;
+            let mut state = self.state.lock();
+            state.seal_sidecars_charged.insert(segment_id);
+            if token.charge.is_empty() {
+                drop(token);
+            } else {
+                state.by_segment.entry(segment_id).or_default().push(token);
+            }
+            drop(state);
         } else {
-            state.by_segment.entry(segment_id).or_default().push(token);
+            self.state.lock().seal_sidecars_charged.insert(segment_id);
         }
-        drop(state);
         // The preparation operation is complete, while its ledger token now
         // remains owned by the source segment through durable reclamation.
         drop(reservation);
@@ -3005,6 +3009,44 @@ mod tests {
 
         drop(reservation);
         assert_eq!(ledger.snapshot(), charge(0, 0, 0, 16, 0));
+        drop(split);
+        assert_eq!(ledger.snapshot(), WalV7ResourceCharge::default());
+    }
+
+    #[test]
+    fn split_buffer_memory_zero_spool_then_retain_preparation_reservation_succeeds() {
+        let ledger = WalV7ResourceLedger::new(limits()).unwrap();
+        let retained = WalV7RetainedResources::new(ledger.clone());
+        let owner = Arc::new(WalV7ReservationOwner {
+            ledger: ledger.clone(),
+            retained_resources: Some(Arc::clone(&retained)),
+            installed_dev: 0,
+            installed_ino: 0,
+            state: Mutex::new(WalV7ReservationOwnerState {
+                retired: false,
+                active_batch_operations: 0,
+                active_source_spool_preparations: 0,
+                durable_retained_id: None,
+                reservations: AHashMap::default(),
+            }),
+        });
+        let mut prep = owner
+            .reserve_maintenance_preparation_resources(charge(0, 0, 0, 16, 0))
+            .unwrap()
+            .expect("non-zero buffer_memory_bytes must reserve");
+        assert_eq!(ledger.snapshot(), charge(0, 0, 0, 16, 0));
+
+        let split = prep
+            .split_buffer_memory()
+            .unwrap()
+            .expect("non-zero buffer_memory_bytes must split");
+        assert_eq!(ledger.snapshot(), charge(0, 0, 0, 16, 0));
+        assert!(prep.reservation.is_none());
+
+        retained.retain_preparation_reservation(1, prep).unwrap();
+        assert_eq!(ledger.snapshot(), charge(0, 0, 0, 16, 0));
+        assert!(retained.state.lock().seal_sidecars_charged.contains(&1));
+
         drop(split);
         assert_eq!(ledger.snapshot(), WalV7ResourceCharge::default());
     }

@@ -1006,21 +1006,19 @@ impl StagedPitrFile {
             SUCCESSOR_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         );
         let temp_path = parent.join(&temp_name);
-        let mut staged = Self {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        let staged = Self {
             target_path: path.to_path_buf(),
             temp_name,
             temp_path,
             published: false,
         };
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged.temp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        // Keep `published = false` so dropping an unpublished staging handle unlinks it.
-        staged.published = false;
         Ok(Some(staged))
     }
 
@@ -1064,7 +1062,7 @@ impl StagedPitrFile {
         crate::chaos::failpoint::fail_point!("pitr.install_before_directory_sync", |_| Err(
             anyhow::anyhow!("injected PITR install directory sync failure")
         ));
-        std::fs::File::open(parent)?.sync_all()?;
+        parent_file.sync_all()?;
         Ok(())
     }
 }
