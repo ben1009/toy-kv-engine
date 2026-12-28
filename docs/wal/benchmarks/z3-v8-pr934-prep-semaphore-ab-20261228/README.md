@@ -1,7 +1,7 @@
 # PR #934 Multi-Lane Global Preparation Semaphore Z3 A/B
 
-**Verdict: Restoring the global preparation semaphore (`C/B`, `P=4` vs bypassed/unbounded) won 12/12 TPS pairs (`+6.51%` to `+9.07%`) and eliminated the tail-latency regression at `C512` (`P99 −38.03%`, 4/4) and `C1024` (`P99 −31.52%`, 4/4).**
-The `P` sweep (`P=4 / 6 / 8`) exhibits a clear inverted-U curve (`P=4` and `P=6` optimal; `P=8` collapses back below unbounded `B` at `C512` and `C1024`). `C/A` and `D/A` reach **`1.2278×–1.2686×`**, entering RFC 041's `1.2–1.5×` zone ("optimize shared locks").
+**Verdict: Restoring the global preparation semaphore (`C/B`, `P=4` vs bypassed/unbounded) won 12/12 TPS pairs (`+6.51%` to `+9.07%`) and substantially mitigated the tail-latency regression vs unbounded `B` at `C512` (`P99 −38.03%`, 4/4; still `+2.66%` vs single-lane `A`) and `C1024` (`P99 −31.52%`, 4/4; `−9.20%` below `A`), while `C2048` P99 rose `+4.05%` vs `B` (`+19.86%` vs `A`).**
+The `P` sweep (`P=4 / 6 / 8`) exhibits a clear inverted-U curve (`P=4` and `P=6` optimal; `P=8` collapses back below unbounded `B` at `C512` and `C1024`). `C/A` (`1.2278×–1.2520×`) and `D/A` (`1.2036×–1.2686×`) span **`1.2036×–1.2686×`**, entering RFC 041's `1.2–1.5×` zone ("optimize shared locks").
 
 > **Confound disclosure (`.seal`):** Arm A (`L=1`) runs background incremental `.seal` threads, whereas M1 multi-lane Arms B/C/D/E (`L=2`) do not yet enable incremental `.seal`. Treat `C/B`, `D/B`, and `E/B` as clean single-variable `P`-enforcement comparisons; `C/A`, `D/A`, and `E/A` remain `.seal`-unmatched references.
 
