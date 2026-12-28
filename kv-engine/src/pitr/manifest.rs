@@ -88,6 +88,10 @@ fn is_zero_u16(value: &u16) -> bool {
     *value == 0
 }
 
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
+}
+
 /// Logical recovery boundary for an Active WAL.
 ///
 /// This deliberately excludes the physical FRONTIER offset, generation, and
@@ -106,6 +110,14 @@ pub(crate) struct ActiveBoundary {
     /// without this field default to `0`.
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub(crate) wal_header_flags: u16,
+    /// Multi-lane V8 lane index (`byte 10` in WAL header, `byte 57` in seal header).
+    /// Must be `0` unless `WAL_V8_HEADER_FLAG_MULTI_LANE` is set.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub(crate) lane_id: u8,
+    /// Multi-lane V8 total lane count (`byte 11` in WAL header, `byte 58` in seal header).
+    /// Must be `0` unless `WAL_V8_HEADER_FLAG_MULTI_LANE` is set.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub(crate) lane_count: u8,
     pub(crate) ticket_end: u64,
     pub(crate) durable_end: u64,
     pub(crate) last_commit_ts: u64,
@@ -113,20 +125,58 @@ pub(crate) struct ActiveBoundary {
 }
 
 impl ActiveBoundary {
+    pub(crate) fn same_segment_identity(&self, other: &Self) -> bool {
+        self.timeline_id == other.timeline_id
+            && self.archive_epoch_id == other.archive_epoch_id
+            && self.segment_id == other.segment_id
+            && self.incarnation == other.incarnation
+            && self.wal_format == other.wal_format
+            && self.wal_header_flags == other.wal_header_flags
+            && self.lane_id == other.lane_id
+            && self.lane_count == other.lane_count
+    }
+
+    pub(crate) fn matches_v8_header_identity(
+        &self,
+        header: &crate::wal::v8::codec::WalV8Header,
+    ) -> bool {
+        self.wal_format == PitrWalFormat::V8
+            && self.timeline_id == header.timeline_id.0
+            && self.archive_epoch_id == header.archive_epoch_id.0
+            && self.segment_id == header.segment_id.0
+            && self.incarnation == header.incarnation
+            && self.wal_header_flags == header.flags
+            && self.lane_id == header.lane_id
+            && self.lane_count == header.lane_count
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             matches!(self.wal_format, PitrWalFormat::V7 | PitrWalFormat::V8),
             "Active WAL boundary has no supported digest format"
         );
         match self.wal_format {
-            PitrWalFormat::V8 => ensure!(
-                self.wal_header_flags & !crate::wal::v8::codec::WAL_V8_HEADER_KNOWN_FLAGS == 0,
-                "Active WAL boundary carries unknown V8 header flags"
-            ),
-            _ => ensure!(
-                self.wal_header_flags == 0,
-                "non-V8 Active WAL boundary cannot carry V8 header flags"
-            ),
+            PitrWalFormat::V8 => {
+                ensure!(
+                    self.wal_header_flags & !crate::wal::v8::codec::WAL_V8_HEADER_KNOWN_FLAGS == 0,
+                    "Active WAL boundary carries unknown V8 header flags"
+                );
+                crate::wal::v8::codec::validate_wal_v8_lane_identity(
+                    self.wal_header_flags,
+                    self.lane_id,
+                    self.lane_count,
+                )?;
+            }
+            _ => {
+                ensure!(
+                    self.wal_header_flags == 0,
+                    "non-V8 Active WAL boundary cannot carry V8 header flags"
+                );
+                ensure!(
+                    self.lane_id == 0 && self.lane_count == 0,
+                    "non-V8 Active WAL boundary cannot carry V8 lane identity"
+                );
+            }
         }
         ensure!(
             self.timeline_id != [0; 16],
@@ -1304,6 +1354,8 @@ fn replay_pitr_records_inner(
                         ),
                         incarnation: boundary.incarnation,
                         flags: boundary.wal_header_flags,
+                        lane_id: boundary.lane_id,
+                        lane_count: boundary.lane_count,
                     };
                     ensure!(
                         header.initial_prefix_digest()? == boundary.prefix_digest,
@@ -1828,12 +1880,7 @@ fn disabled_lifecycle_state(state: &PitrState) -> PitrState {
 
 fn validate_active_boundary_advance(previous: ActiveBoundary, next: ActiveBoundary) -> Result<()> {
     ensure!(
-        previous.timeline_id == next.timeline_id
-            && previous.archive_epoch_id == next.archive_epoch_id
-            && previous.segment_id == next.segment_id
-            && previous.incarnation == next.incarnation
-            && previous.wal_format == next.wal_format
-            && previous.wal_header_flags == next.wal_header_flags,
+        previous.same_segment_identity(&next),
         "Active WAL boundary changes segment identity"
     );
     ensure!(
@@ -1986,6 +2033,8 @@ mod tests {
             last_commit_ts: 5,
             prefix_digest: [6; 32],
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         }
     }
 
@@ -2001,6 +2050,8 @@ mod tests {
             last_commit_ts: 0,
             prefix_digest: [6; 32],
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         }
     }
 
@@ -2134,6 +2185,8 @@ mod tests {
             predecessor: ChainAnchor::Segment(predecessor),
             incarnation: v8_successor.incarnation,
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         v8_successor.prefix_digest = successor_header.initial_prefix_digest().unwrap();
         let mut records = enable();
@@ -2192,6 +2245,8 @@ mod tests {
             predecessor: ChainAnchor::Segment(predecessor),
             incarnation: v8_successor.incarnation,
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         v8_successor.prefix_digest = successor_header.initial_prefix_digest().unwrap();
 
@@ -2926,6 +2981,8 @@ mod tests {
             predecessor: ChainAnchor::Segment(predecessor),
             incarnation: successor_boundary.incarnation,
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         successor_boundary.prefix_digest = successor_header.initial_prefix_digest().unwrap();
 
@@ -4240,6 +4297,8 @@ mod tests {
             durable_end: 4096,
             last_commit_ts: 0,
             prefix_digest: [4; 32],
+            lane_id: 0,
+            lane_count: 0,
         };
         v8_zero.validate().unwrap();
         let json_zero = serde_json::to_string(&v8_zero).unwrap();
@@ -4258,7 +4317,7 @@ mod tests {
         assert_eq!(decoded_packed, v8_packed);
 
         let v8_unknown = ActiveBoundary {
-            wal_header_flags: 0x0002,
+            wal_header_flags: 0x0004,
             ..v8_zero
         };
         assert!(v8_unknown.validate().is_err());
@@ -4278,5 +4337,96 @@ mod tests {
             ..v8_zero
         };
         assert!(validate_active_boundary_advance(v8_zero, v8_advanced_packed).is_err());
+
+        // Single-lane boundaries omit lane_id and lane_count in JSON.
+        let json_zero = serde_json::to_string(&v8_zero).unwrap();
+        assert!(!json_zero.contains("lane_id"));
+        assert!(!json_zero.contains("lane_count"));
+        let decoded_zero: ActiveBoundary = serde_json::from_str(&json_zero).unwrap();
+        assert_eq!(decoded_zero, v8_zero);
+
+        // Multi-lane boundary serializes and validates lane_id/lane_count.
+        let v8_multi = ActiveBoundary {
+            wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+            lane_id: 1,
+            lane_count: 2,
+            ..v8_zero
+        };
+        v8_multi.validate().unwrap();
+        let json_multi = serde_json::to_string(&v8_multi).unwrap();
+        assert!(json_multi.contains("lane_id"));
+        assert!(json_multi.contains("lane_count"));
+        let decoded_multi: ActiveBoundary = serde_json::from_str(&json_multi).unwrap();
+        assert_eq!(decoded_multi, v8_multi);
+
+        // Nonzero lane identity without MULTI_LANE flag or on V7 must fail closed.
+        assert!(
+            ActiveBoundary {
+                lane_count: 2,
+                ..v8_zero
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ActiveBoundary {
+                wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+                lane_id: 2,
+                lane_count: 2,
+                ..v8_zero
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ActiveBoundary {
+                wal_format: PitrWalFormat::V7,
+                lane_count: 2,
+                ..v8_zero
+            }
+            .validate()
+            .is_err()
+        );
+
+        // Advancing ticket_end must never change lane_id or lane_count.
+        let prev_multi = ActiveBoundary {
+            wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+            lane_id: 0,
+            lane_count: 2,
+            ticket_end: 100,
+            durable_end: 3 * 4096,
+            last_commit_ts: 100,
+            ..v8_zero
+        };
+        let next_same_lane = ActiveBoundary {
+            ticket_end: 200,
+            durable_end: 4 * 4096,
+            last_commit_ts: 200,
+            prefix_digest: [7; 32],
+            ..prev_multi
+        };
+        validate_active_boundary_advance(prev_multi, next_same_lane).unwrap();
+
+        let next_lane_id = ActiveBoundary {
+            lane_id: 1,
+            ..next_same_lane
+        };
+        assert!(
+            validate_active_boundary_advance(prev_multi, next_lane_id)
+                .unwrap_err()
+                .to_string()
+                .contains("changes segment identity")
+        );
+
+        let next_lane_count = ActiveBoundary {
+            lane_count: 4,
+            ..next_same_lane
+        };
+        assert!(
+            validate_active_boundary_advance(prev_multi, next_lane_count)
+                .unwrap_err()
+                .to_string()
+                .contains("changes segment identity")
+        );
     }
 }

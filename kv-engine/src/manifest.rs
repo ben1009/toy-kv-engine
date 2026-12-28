@@ -304,6 +304,8 @@ mod manifest_revalidation_tests {
                         last_commit_ts: 0,
                         prefix_digest: [4; 32],
                         wal_header_flags: 0,
+                        lane_id: 0,
+                        lane_count: 0,
                     },
                 })],
             )

@@ -474,11 +474,7 @@ fn select_active_candidate_inner<R: Read + Seek>(
     for anchor in anchors {
         anchor.validate()?;
         ensure!(
-            anchor.timeline_id == header.timeline_id.0
-                && anchor.archive_epoch_id == header.archive_epoch_id.0
-                && anchor.segment_id == header.segment_id.0
-                && anchor.incarnation == header.incarnation
-                && anchor.wal_header_flags == header.flags,
+            anchor.matches_v8_header_identity(&header),
             "v8 Active durable anchor identifies a different segment"
         );
         ensure!(
@@ -1106,6 +1102,8 @@ fn select_active_candidate_inner<R: Read + Seek>(
         incarnation: header.incarnation,
         wal_format: crate::pitr::manifest::PitrWalFormat::V8,
         wal_header_flags: header.flags,
+        lane_id: header.lane_id,
+        lane_count: header.lane_count,
         ticket_end: candidate.frontier.ticket_end,
         durable_end: candidate.frontier.durable_end,
         last_commit_ts: candidate.frontier.last_commit_ts,
@@ -1675,6 +1673,8 @@ mod tests {
             predecessor: crate::pitr::ChainAnchor::Genesis { archive_epoch_id },
             incarnation: [0x44; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         }
     }
 
@@ -1869,6 +1869,8 @@ mod tests {
             last_commit_ts: frontier.last_commit_ts,
             prefix_digest: frontier.prefix_digest,
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         }
     }
 
@@ -3607,6 +3609,8 @@ mod tests {
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
             prefix_digest: header.initial_prefix_digest()?,
+            lane_id: 0,
+            lane_count: 0,
         };
         assert!(
             crate::wal::v8::install::recover_and_install_active(
@@ -3665,6 +3669,8 @@ mod tests {
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
             prefix_digest: p0,
+            lane_id: 0,
+            lane_count: 0,
         };
         // Format contract violation: must fail closed without rewriting the WAL.
         assert!(
@@ -3755,6 +3761,8 @@ mod tests {
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
             prefix_digest: p0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let rec = crate::wal::v8::install::recover_and_install_active(
             &path,
@@ -3850,6 +3858,8 @@ mod tests {
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
             prefix_digest: p0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let rec = crate::wal::v8::install::recover_and_install_active(
             &corrupt_path,
@@ -4001,6 +4011,8 @@ mod tests {
             durable_end: HEADER_LEN_U64,
             last_commit_ts: 0,
             prefix_digest: p0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (selection, tickets) = select_active_candidate_for_replay(
             &mut std::io::Cursor::new(&img),
@@ -4030,6 +4042,90 @@ mod tests {
         )?;
         assert_eq!(replayed, vec![b0, b1, b2]);
         assert_eq!(reader.bytes_read, FRAME_LEN);
+        Ok(())
+    }
+
+    #[test]
+    fn active_recovery_rejects_anchor_with_mismatched_lane_identity() -> Result<()> {
+        let header = WalV8Header {
+            flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+            lane_id: 0,
+            lane_count: 2,
+            ..test_header()
+        };
+        let phys = header.physical_digest()?;
+        let p0 = header.initial_prefix_digest()?;
+        let f0 = encode_generation_zero_frontier(phys, p0)?;
+        let mut img = Vec::new();
+        img.extend_from_slice(&header.encode()?);
+        img.extend_from_slice(&f0);
+        let file_len = img.len() as u64;
+        let discovery =
+            discover_frontier_candidates(&mut std::io::Cursor::new(&img), file_len, &phys, &p0)?;
+        let valid_anchor = ActiveBoundary {
+            timeline_id: header.timeline_id.0,
+            archive_epoch_id: header.archive_epoch_id.0,
+            segment_id: header.segment_id.0,
+            incarnation: header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            wal_header_flags: header.flags,
+            lane_id: 0,
+            lane_count: 2,
+            ticket_end: 0,
+            durable_end: HEADER_LEN_U64,
+            last_commit_ts: 0,
+            prefix_digest: p0,
+        };
+        // Sanity check: matching anchor succeeds.
+        select_active_candidate_for_replay(
+            &mut std::io::Cursor::new(&img),
+            file_len,
+            &discovery,
+            &[valid_anchor],
+            header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+        )?;
+
+        // Same flags (MULTI_LANE) but wrong lane_id must fail closed.
+        let wrong_lane_id = ActiveBoundary {
+            lane_id: 1,
+            ..valid_anchor
+        };
+        assert!(
+            select_active_candidate_for_replay(
+                &mut std::io::Cursor::new(&img),
+                file_len,
+                &discovery,
+                &[wrong_lane_id],
+                header.predecessor,
+                LIVE_WAL_V5_LIMITS,
+            )
+            .err()
+            .expect("wrong lane_id must fail closed")
+            .to_string()
+            .contains("different segment")
+        );
+
+        // Same flags (MULTI_LANE) but wrong lane_count must fail closed.
+        let wrong_lane_count = ActiveBoundary {
+            lane_count: 4,
+            ..valid_anchor
+        };
+        assert!(
+            select_active_candidate_for_replay(
+                &mut std::io::Cursor::new(&img),
+                file_len,
+                &discovery,
+                &[wrong_lane_count],
+                header.predecessor,
+                LIVE_WAL_V5_LIMITS,
+            )
+            .err()
+            .expect("wrong lane_count must fail closed")
+            .to_string()
+            .contains("different segment")
+        );
+
         Ok(())
     }
 }

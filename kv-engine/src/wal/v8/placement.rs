@@ -936,6 +936,8 @@ mod tests {
             },
             incarnation: [9; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let initial_prefix_digest = header.initial_prefix_digest()?;
         let coord = WalV8ParallelCoordinator::new(
@@ -1397,6 +1399,8 @@ mod tests {
             },
             incarnation: [7; 16],
             flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id: 0,
+            lane_count: 0,
         };
         let p0 = header.initial_prefix_digest()?;
         let phys = header.physical_digest()?;
@@ -1656,6 +1660,8 @@ mod tests {
             },
             incarnation: [5; 16],
             flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id: 0,
+            lane_count: 0,
         };
         let p0 = header.initial_prefix_digest()?;
         let phys = header.physical_digest()?;
@@ -1826,6 +1832,8 @@ mod tests {
             },
             incarnation: [8; 16],
             flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id: 0,
+            lane_count: 0,
         };
         let p0 = header.initial_prefix_digest()?;
         let phys = header.physical_digest()?;
@@ -2097,6 +2105,8 @@ mod tests {
             },
             incarnation: [9; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let phys = header.physical_digest()?;
         let p0 = header.initial_prefix_digest()?;

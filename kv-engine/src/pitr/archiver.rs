@@ -1568,6 +1568,8 @@ mod tests {
             predecessor,
             incarnation: [0x43; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let header_bytes = header.encode().unwrap();
         let physical_header_digest = header.physical_digest().unwrap();
@@ -1591,6 +1593,8 @@ mod tests {
                     last_commit_ts: 0,
                     prefix_digest,
                     wal_header_flags: 0,
+                    lane_id: 0,
+                    lane_count: 0,
                 },
                 sealed_end: wal.len() as u64,
                 terminal_frontier_digest: frame_record_digest(&generation_zero).unwrap(),

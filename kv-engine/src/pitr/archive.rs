@@ -1731,6 +1731,8 @@ mod tests {
             predecessor,
             incarnation: [5; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let header_bytes = header.encode().unwrap();
         let physical_header_digest = header.physical_digest().unwrap();
@@ -1754,6 +1756,8 @@ mod tests {
                     last_commit_ts: 0,
                     prefix_digest,
                     wal_header_flags: 0,
+                    lane_id: 0,
+                    lane_count: 0,
                 },
                 sealed_end: wal.len() as u64,
                 terminal_frontier_digest: frame_record_digest(&generation_zero).unwrap(),
@@ -1823,6 +1827,8 @@ mod tests {
             predecessor,
             incarnation: [6; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let header_bytes = header.encode().unwrap();
         let physical_header_digest = header.physical_digest().unwrap();
@@ -1938,6 +1944,8 @@ mod tests {
                 last_commit_ts: batch.commit_ts,
                 prefix_digest,
                 wal_header_flags: 0,
+                lane_id: 0,
+                lane_count: 0,
             },
             sealed_end: u64::try_from(wal.len()).unwrap(),
             terminal_frontier_digest,
@@ -2094,6 +2102,8 @@ mod tests {
             last_commit_ts: batches.last().map_or(0, |batch| batch.commit_ts),
             prefix_digest: prefix.finalize().into(),
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (seal, seal_bytes) =
             crate::pitr::seal::build_v7_seal(&wal, active, predecessor).unwrap();
@@ -3473,6 +3483,8 @@ mod tests {
             predecessor,
             incarnation: [0x24; 16],
             flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id: 0,
+            lane_count: 0,
         };
         let header_len = WAL_V8_HEADER_LEN as u64;
         let frame_len = WAL_V8_FRAME_LEN as u64;
@@ -3526,6 +3538,8 @@ mod tests {
             durable_end: f1_off,
             last_commit_ts: 20,
             prefix_digest: p2,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (seal, seal_bytes) = crate::pitr::seal::build_v8_seal_from_reader(
             &mut std::io::Cursor::new(&wal),
@@ -3648,6 +3662,8 @@ mod tests {
             predecessor,
             incarnation: [0x34; 16],
             flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id: 0,
+            lane_count: 0,
         };
         let header_len = WAL_V8_HEADER_LEN as u64;
         let frame_len = WAL_V8_FRAME_LEN as u64;
@@ -3719,6 +3735,8 @@ mod tests {
             durable_end: f1_off,
             last_commit_ts: 102,
             prefix_digest: p3,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (seal, seal_bytes) = crate::pitr::seal::build_v8_seal_from_reader(
             &mut std::io::Cursor::new(&wal),
@@ -3811,6 +3829,8 @@ mod tests {
             predecessor,
             incarnation: [0x44; 16],
             flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id: 0,
+            lane_count: 0,
         };
         let header_len = WAL_V8_HEADER_LEN as u64;
         let frame_len = WAL_V8_FRAME_LEN as u64;
@@ -3864,6 +3884,8 @@ mod tests {
             durable_end: f1_off,
             last_commit_ts: 20,
             prefix_digest: p2,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (seal, seal_bytes) = crate::pitr::seal::build_v8_seal_from_reader(
             &mut std::io::Cursor::new(&wal),

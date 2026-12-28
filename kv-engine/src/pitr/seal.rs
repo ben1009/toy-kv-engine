@@ -885,6 +885,8 @@ impl V7Seal {
             last_commit_ts: u64::from_be_bytes(bytes[168..176].try_into()?),
             prefix_digest: bytes[176..208].try_into()?,
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let boundary = ImmutableBoundary {
             active,
@@ -1417,6 +1419,11 @@ impl V8Seal {
             header.flags & !crate::wal::v8::codec::WAL_V8_HEADER_KNOWN_FLAGS == 0,
             "unknown v8 PITR seal WAL header flags"
         );
+        crate::wal::v8::codec::validate_wal_v8_lane_identity(
+            header.flags,
+            header.lane_id,
+            header.lane_count,
+        )?;
         dst[12..14].copy_from_slice(&crate::wal::format::WAL_FORMAT_VERSION_V8.to_be_bytes());
         dst[14..16].copy_from_slice(&header.flags.to_be_bytes());
         dst[16..32].copy_from_slice(&header.timeline_id.0);
@@ -1434,6 +1441,8 @@ impl V8Seal {
                 dst[104..136].copy_from_slice(&anchor.seal_digest);
             }
         }
+        dst[57] = header.lane_id;
+        dst[58] = header.lane_count;
         dst[136..152].copy_from_slice(&header.incarnation);
         dst[152..160].copy_from_slice(&boundary.active.ticket_end.to_be_bytes());
         dst[160..168].copy_from_slice(&boundary.active.durable_end.to_be_bytes());
@@ -1528,9 +1537,23 @@ impl V8Seal {
             "v8 PITR seal exceeds the persisted segment sidecar limit"
         );
         ensure!(
-            bytes[57..64].iter().all(|byte| *byte == 0),
+            bytes[59..64].iter().all(|byte| *byte == 0),
             "nonzero v8 PITR seal reserved field"
         );
+        let lane_id = bytes[57];
+        let lane_count = bytes[58];
+        if header_flags & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE == 0 {
+            ensure!(
+                lane_id == 0 && lane_count == 0,
+                "nonzero v8 PITR seal reserved field"
+            );
+        } else {
+            crate::wal::v8::codec::validate_wal_v8_lane_identity(
+                header_flags,
+                lane_id,
+                lane_count,
+            )?;
+        }
         ensure!(
             crc32fast::hash(&bytes[8..316]) == u32::from_be_bytes(bytes[316..320].try_into()?),
             "v8 PITR seal header checksum mismatch"
@@ -1584,6 +1607,8 @@ impl V8Seal {
             predecessor,
             incarnation: bytes[136..152].try_into()?,
             flags: header_flags,
+            lane_id,
+            lane_count,
         };
         let active = ActiveBoundary {
             timeline_id: timeline_id.0,
@@ -1592,6 +1617,8 @@ impl V8Seal {
             incarnation: header.incarnation,
             wal_format: crate::pitr::manifest::PitrWalFormat::V8,
             wal_header_flags: header_flags,
+            lane_id,
+            lane_count,
             ticket_end: u64::from_be_bytes(bytes[152..160].try_into()?),
             durable_end: u64::from_be_bytes(bytes[160..168].try_into()?),
             last_commit_ts: u64::from_be_bytes(bytes[168..176].try_into()?),
@@ -1676,13 +1703,14 @@ impl V8Seal {
         use crate::wal::v8::codec::WAL_V8_FRAME_LEN;
 
         self.boundary.validate()?;
+        crate::wal::v8::codec::validate_wal_v8_lane_identity(
+            self.header.flags,
+            self.header.lane_id,
+            self.header.lane_count,
+        )?;
         let active = self.boundary.active;
         ensure!(
-            active.timeline_id == self.header.timeline_id.0
-                && active.archive_epoch_id == self.header.archive_epoch_id.0
-                && active.segment_id == self.header.segment_id.0
-                && active.incarnation == self.header.incarnation
-                && active.wal_header_flags == self.header.flags,
+            active.matches_v8_header_identity(&self.header),
             "v8 PITR seal identity differs from its immutable boundary"
         );
         ensure!(
@@ -2947,11 +2975,7 @@ impl V8IncrementalSealState {
         );
         ensure!(
             self.header.predecessor == predecessor
-                && active.timeline_id == self.header.timeline_id.0
-                && active.archive_epoch_id == self.header.archive_epoch_id.0
-                && active.segment_id == self.header.segment_id.0
-                && active.incarnation == self.header.incarnation
-                && active.wal_header_flags == self.header.flags,
+                && active.matches_v8_header_identity(&self.header),
             "v8 incremental seal active boundary differs from its header"
         );
 
@@ -5258,6 +5282,8 @@ mod tests {
             last_commit_ts: batches.last().map_or(0, |(commit_ts, _)| *commit_ts),
             prefix_digest: logical_hasher.finalize().into(),
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
 
         Ok((image, header, active))
@@ -5272,6 +5298,8 @@ mod tests {
             predecessor: ChainAnchor::Genesis { archive_epoch_id },
             incarnation: [4; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let boundary = ImmutableBoundary {
             active: ActiveBoundary {
@@ -5285,6 +5313,8 @@ mod tests {
                 last_commit_ts: 0,
                 prefix_digest: header.initial_prefix_digest()?,
                 wal_header_flags: 0,
+                lane_id: 0,
+                lane_count: 0,
             },
             sealed_end: (crate::wal::v8::WAL_V8_HEADER_LEN
                 + crate::wal::v8::codec::WAL_V8_FRAME_LEN) as u64,
@@ -5317,6 +5347,8 @@ mod tests {
             predecessor: ChainAnchor::Genesis { archive_epoch_id },
             incarnation: [4; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let header_bytes = header.encode()?;
         let physical_header_digest = header.physical_digest()?;
@@ -5428,6 +5460,8 @@ mod tests {
                     last_commit_ts: batch.commit_ts,
                     prefix_digest,
                     wal_header_flags: 0,
+                    lane_id: 0,
+                    lane_count: 0,
                 },
                 sealed_end,
                 terminal_frontier_digest: frame_record_digest(&terminal_frame)?,
@@ -6548,6 +6582,8 @@ mod tests {
             },
             incarnation: [0x43; 16],
             flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id: 0,
+            lane_count: 0,
         };
         let phys = header.physical_digest()?;
         let p0 = header.initial_prefix_digest()?;
@@ -6609,6 +6645,8 @@ mod tests {
             durable_end: f1_off,
             last_commit_ts: 20,
             prefix_digest: p2,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (seal, encoded) = build_v8_seal_from_reader(
             &mut std::io::Cursor::new(&wal),
@@ -6656,6 +6694,8 @@ mod tests {
             },
             incarnation: [0x53; 16],
             flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id: 0,
+            lane_count: 0,
         };
         let phys = header.physical_digest()?;
         let p0 = header.initial_prefix_digest()?;
@@ -6719,6 +6759,8 @@ mod tests {
             durable_end: f1_off,
             last_commit_ts: 4,
             prefix_digest: p,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (seal, encoded) = build_v8_seal_from_reader(
             &mut std::io::Cursor::new(&wal),
@@ -6833,6 +6875,8 @@ mod tests {
             },
             incarnation: [0x53; 16],
             flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id: 0,
+            lane_count: 0,
         };
         let phys = packed_header.physical_digest()?;
         let p0 = packed_header.initial_prefix_digest()?;
@@ -6893,6 +6937,8 @@ mod tests {
             durable_end: f1_off,
             last_commit_ts: 80,
             prefix_digest: prev_p,
+            lane_id: 0,
+            lane_count: 0,
         };
         let packed_err = build_v8_seal_from_reader(
             &mut std::io::Cursor::new(&packed_wal),
@@ -7009,6 +7055,8 @@ mod tests {
             durable_end: df1_off,
             last_commit_ts: 20,
             prefix_digest: dp2,
+            lane_id: 0,
+            lane_count: 0,
         };
         let data_err = build_v8_seal_from_reader(
             &mut std::io::Cursor::new(&data_wal),
@@ -7038,6 +7086,8 @@ mod tests {
             },
             incarnation: [0x33; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let phys = header.physical_digest()?;
         let p0 = header.initial_prefix_digest()?;
@@ -7057,6 +7107,8 @@ mod tests {
             durable_end: crate::wal::v8::WAL_V8_HEADER_LEN as u64,
             last_commit_ts: 0,
             prefix_digest: p0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
             &mut std::io::Cursor::new(&wal),
@@ -7138,6 +7190,8 @@ mod tests {
             },
             incarnation: [0x43; 16],
             flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id: 0,
+            lane_count: 0,
         };
         let phys = header.physical_digest()?;
         let p0 = header.initial_prefix_digest()?;
@@ -7282,6 +7336,8 @@ mod tests {
             durable_end: f2_off,
             last_commit_ts: 40,
             prefix_digest: p4,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
             &mut std::io::Cursor::new(&wal),
@@ -7383,6 +7439,8 @@ mod tests {
             },
             incarnation: [0x63; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let phys = header.physical_digest()?;
         let p0 = header.initial_prefix_digest()?;
@@ -7473,6 +7531,8 @@ mod tests {
             durable_end: f2_off,
             last_commit_ts: 20,
             prefix_digest: p2,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
             &mut std::io::Cursor::new(&wal),
@@ -7575,6 +7635,8 @@ mod tests {
             },
             incarnation: [0x73; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let phys = header.physical_digest()?;
         let p0 = header.initial_prefix_digest()?;
@@ -7693,6 +7755,8 @@ mod tests {
             ticket_end: 2,
             last_commit_ts: 20,
             prefix_digest: p2,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
             &mut std::io::Cursor::new(&wal),
@@ -7762,6 +7826,8 @@ mod tests {
             },
             incarnation: [0x83; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let phys = header.physical_digest()?;
         let p0 = header.initial_prefix_digest()?;
@@ -7817,6 +7883,8 @@ mod tests {
             ticket_end: 1,
             last_commit_ts: 10,
             prefix_digest: p1,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
             &mut std::io::Cursor::new(&wal),
@@ -7939,6 +8007,8 @@ mod tests {
             },
             incarnation: [0x93; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let phys = header.physical_digest()?;
         let p0 = header.initial_prefix_digest()?;
@@ -8089,6 +8159,8 @@ mod tests {
             },
             incarnation: [0xa3; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let phys = header.physical_digest()?;
         let p0 = header.initial_prefix_digest()?;
@@ -8196,6 +8268,8 @@ mod tests {
             last_commit_ts: 20,
             prefix_digest: p2,
             wal_header_flags: header.flags,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
             &mut std::io::Cursor::new(&full_wal),
@@ -8342,6 +8416,8 @@ mod tests {
                 },
                 incarnation: [0x43; 16],
                 flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+                lane_id: 0,
+                lane_count: 0,
             };
             let phys = header.physical_digest()?;
             let p0 = header.initial_prefix_digest()?;
@@ -8486,6 +8562,8 @@ mod tests {
                 last_commit_ts,
                 prefix_digest,
                 wal_header_flags: header.flags,
+                lane_id: 0,
+                lane_count: 0,
             };
             Ok((dir, wal_path, sealed_end, active, header.predecessor))
         }
@@ -8728,6 +8806,8 @@ mod tests {
             },
             incarnation: [0xc3; 16],
             flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id: 0,
+            lane_count: 0,
         };
         let phys = header.physical_digest()?;
         let p0 = header.initial_prefix_digest()?;
@@ -8832,6 +8912,8 @@ mod tests {
             last_commit_ts: commit_ts - 1,
             prefix_digest,
             wal_header_flags: header.flags,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
             &mut std::io::Cursor::new(&wal_bytes),
@@ -8957,6 +9039,8 @@ mod tests {
             },
             incarnation: [0xd3; 16],
             flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id: 0,
+            lane_count: 0,
         };
         let phys = header.physical_digest()?;
         let p0 = header.initial_prefix_digest()?;
@@ -9098,6 +9182,8 @@ mod tests {
             last_commit_ts: commit_ts - 1,
             prefix_digest,
             wal_header_flags: header.flags,
+            lane_id: 0,
+            lane_count: 0,
         };
         let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
             &mut std::io::Cursor::new(&wal_bytes),
@@ -9192,6 +9278,8 @@ mod tests {
             },
             incarnation: [3; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let e_phys = empty_header.physical_digest()?;
         let e_p0 = empty_header.initial_prefix_digest()?;
@@ -9211,6 +9299,8 @@ mod tests {
             last_commit_ts: 0,
             prefix_digest: e_p0,
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let mut empty_reader = Cursor::new(&empty_wal);
         let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
@@ -9308,6 +9398,8 @@ mod tests {
             last_commit_ts: 20,
             prefix_digest: dp2,
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let mut data_reader = Cursor::new(&data_wal);
         let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
@@ -9385,6 +9477,8 @@ mod tests {
             last_commit_ts: 200,
             prefix_digest: pp2,
             wal_header_flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id: 0,
+            lane_count: 0,
         };
         let mut packed_reader = Cursor::new(&packed_wal);
         let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
@@ -9405,6 +9499,123 @@ mod tests {
         assert_eq!(inc_seal, expected_seal);
         assert_eq!(inc_bytes, expected_bytes);
         assert_eq!(inc_bytes, expected_seal.encode()?);
+        Ok(())
+    }
+
+    #[test]
+    fn v8_seal_binds_multi_lane_identity_and_rejects_mismatches() -> Result<()> {
+        use crate::wal::v8::codec::{
+            WAL_V8_HEADER_FLAG_MULTI_LANE, WAL_V8_HEADER_FLAG_PACKED_DATA, WalV8Header,
+            encode_generation_zero_frontier, frame_record_digest,
+        };
+
+        let archive_epoch_id = crate::pitr::ArchiveEpochId([0x22; 16]);
+        let header_len = crate::wal::v8::WAL_V8_HEADER_LEN as u64;
+        let frame_len = crate::wal::v8::codec::WAL_V8_FRAME_LEN as u64;
+        let make_empty_seal = |flags: u16, lane_id: u8, lane_count: u8| -> Result<V8Seal> {
+            let header = WalV8Header {
+                timeline_id: crate::pitr::TimelineId([0x11; 16]),
+                archive_epoch_id,
+                segment_id: crate::pitr::SegmentId(7),
+                predecessor: ChainAnchor::Genesis { archive_epoch_id },
+                incarnation: [0x33; 16],
+                flags,
+                lane_id,
+                lane_count,
+            };
+            let phys = header.physical_digest()?;
+            let p0 = header.initial_prefix_digest()?;
+            let f0 = encode_generation_zero_frontier(phys, p0)?;
+            let f0_digest = frame_record_digest(&f0)?;
+            let mut wal = Vec::new();
+            wal.extend_from_slice(&header.encode()?);
+            wal.extend_from_slice(&f0);
+            let sealed_end = header_len + frame_len;
+            let active = ActiveBoundary {
+                timeline_id: header.timeline_id.0,
+                archive_epoch_id: header.archive_epoch_id.0,
+                segment_id: header.segment_id.0,
+                incarnation: header.incarnation,
+                wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+                wal_header_flags: flags,
+                lane_id,
+                lane_count,
+                ticket_end: 0,
+                durable_end: header_len,
+                last_commit_ts: 0,
+                prefix_digest: p0,
+            };
+            let boundary = ImmutableBoundary {
+                active,
+                sealed_end,
+                terminal_frontier_digest: f0_digest,
+                wal_digest: sha2::Sha256::digest(&wal).into(),
+            };
+            Ok(V8Seal {
+                header,
+                boundary,
+                entries: Vec::new(),
+            })
+        };
+
+        // Single-lane keeps bytes[57..64] zero.
+        let single_seal = make_empty_seal(0, 0, 0)?;
+        let single_bytes = single_seal.encode()?;
+        assert!(single_bytes[57..64].iter().all(|&b| b == 0));
+        assert_eq!(V8Seal::decode(&single_bytes, 1024 * 1024)?, single_seal);
+
+        // Multi-lane binds lane_id at byte 57 and lane_count at byte 58, keeping 59..64 zero.
+        let multi_seal = make_empty_seal(
+            WAL_V8_HEADER_FLAG_MULTI_LANE | WAL_V8_HEADER_FLAG_PACKED_DATA,
+            2,
+            4,
+        )?;
+        let multi_bytes = multi_seal.encode()?;
+        assert_eq!(multi_bytes[57], 2);
+        assert_eq!(multi_bytes[58], 4);
+        assert!(multi_bytes[59..64].iter().all(|&b| b == 0));
+        let decoded = V8Seal::decode(&multi_bytes, 1024 * 1024)?;
+        assert_eq!(decoded, multi_seal);
+        assert_eq!(decoded.header, multi_seal.header);
+
+        // Nonzero lane bytes without MULTI_LANE must fail closed.
+        let mut bad_single = single_bytes;
+        bad_single[57] = 0;
+        bad_single[58] = 2;
+        let crc = crc32fast::hash(&bad_single[8..316]);
+        bad_single[316..320].copy_from_slice(&crc.to_be_bytes());
+        assert!(
+            V8Seal::decode(&bad_single, 1024 * 1024)
+                .unwrap_err()
+                .to_string()
+                .contains("nonzero v8 PITR seal reserved field")
+        );
+
+        // Nonzero bytes[59..64] with MULTI_LANE must fail closed.
+        let mut bad_reserved = multi_bytes.clone();
+        bad_reserved[59] = 1;
+        let crc = crc32fast::hash(&bad_reserved[8..316]);
+        bad_reserved[316..320].copy_from_slice(&crc.to_be_bytes());
+        assert!(
+            V8Seal::decode(&bad_reserved, 1024 * 1024)
+                .unwrap_err()
+                .to_string()
+                .contains("nonzero v8 PITR seal reserved field")
+        );
+
+        // Out-of-bounds lane_id with MULTI_LANE must fail closed.
+        let mut bad_bounds = multi_bytes;
+        bad_bounds[57] = 4;
+        bad_bounds[58] = 4;
+        let crc = crc32fast::hash(&bad_bounds[8..316]);
+        bad_bounds[316..320].copy_from_slice(&crc.to_be_bytes());
+        assert!(V8Seal::decode(&bad_bounds, 1024 * 1024).is_err());
+
+        // Header/boundary lane mismatch must fail validation.
+        let mut mismatched = multi_seal;
+        mismatched.boundary.active.lane_id = 1;
+        assert!(mismatched.validate().is_err());
+
         Ok(())
     }
 }

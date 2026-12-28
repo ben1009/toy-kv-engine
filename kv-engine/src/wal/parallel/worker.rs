@@ -7013,6 +7013,8 @@ mod tests {
             predecessor: ChainAnchor::Genesis { archive_epoch_id },
             incarnation: [0x44; 16],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let coordinator = WalV8ParallelCoordinator::new(
             header,

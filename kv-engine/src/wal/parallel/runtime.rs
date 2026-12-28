@@ -4142,6 +4142,8 @@ mod tests {
             last_commit_ts: 0,
             prefix_digest: header_digest,
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         std::fs::write(path, empty_image)?;
         let recovered = recover_and_install_active(

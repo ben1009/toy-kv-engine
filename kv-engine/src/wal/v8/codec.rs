@@ -29,7 +29,31 @@ pub(crate) const WAL_V8_DATA_FRAGMENT_PAYLOAD_CAPACITY: usize =
 /// Required V8 segment header feature flags (bytes `6..8`, big-endian).
 /// Older readers reject any nonzero flag before recovery or file mutation.
 pub(crate) const WAL_V8_HEADER_FLAG_PACKED_DATA: u16 = 0x0001;
-pub(crate) const WAL_V8_HEADER_KNOWN_FLAGS: u16 = WAL_V8_HEADER_FLAG_PACKED_DATA;
+pub(crate) const WAL_V8_HEADER_FLAG_MULTI_LANE: u16 = 0x0002;
+pub(crate) const WAL_V8_HEADER_KNOWN_FLAGS: u16 =
+    WAL_V8_HEADER_FLAG_PACKED_DATA | WAL_V8_HEADER_FLAG_MULTI_LANE;
+
+/// Validate consistency between `WAL_V8_HEADER_FLAG_MULTI_LANE` and the lane
+/// identity bytes (`lane_id`, `lane_count`).
+///
+/// Single-lane segments (`MULTI_LANE` unset) must keep both bytes zero so they
+/// remain byte-for-byte identical to pre-RFC-041 headers. Multi-lane segments
+/// require `lane_count >= 2` and `lane_id < lane_count`.
+pub(crate) fn validate_wal_v8_lane_identity(flags: u16, lane_id: u8, lane_count: u8) -> Result<()> {
+    if flags & WAL_V8_HEADER_FLAG_MULTI_LANE == 0 {
+        ensure!(
+            lane_id == 0 && lane_count == 0,
+            "nonzero v8 WAL reserved field"
+        );
+    } else {
+        ensure!(
+            lane_count >= 2,
+            "multi-lane v8 WAL requires lane_count >= 2"
+        );
+        ensure!(lane_id < lane_count, "v8 WAL lane_id out of bounds");
+    }
+    Ok(())
+}
 
 pub(crate) const WAL_V8_PACKED_HEADER_LEN: usize = 16;
 pub(crate) const WAL_V8_PACKED_MIN_RECORDS_PER_FRAME: usize = 2;
@@ -76,11 +100,36 @@ pub(crate) struct WalV8Header {
     pub(crate) predecessor: ChainAnchor,
     pub(crate) incarnation: [u8; 16],
     pub(crate) flags: u16,
+    pub(crate) lane_id: u8,
+    pub(crate) lane_count: u8,
 }
 
 impl WalV8Header {
     pub(crate) const fn supports_packed_data(self) -> bool {
         self.flags & WAL_V8_HEADER_FLAG_PACKED_DATA != 0
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn is_multi_lane(self) -> bool {
+        self.flags & WAL_V8_HEADER_FLAG_MULTI_LANE != 0
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn effective_lane_id(self) -> u8 {
+        if self.is_multi_lane() {
+            self.lane_id
+        } else {
+            0
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn effective_lane_count(self) -> u8 {
+        if self.is_multi_lane() {
+            self.lane_count
+        } else {
+            1
+        }
     }
 
     /// Encode the complete fixed-size v8 WAL header.
@@ -90,6 +139,7 @@ impl WalV8Header {
             self.flags & !WAL_V8_HEADER_KNOWN_FLAGS == 0,
             "unknown v8 WAL flags"
         );
+        validate_wal_v8_lane_identity(self.flags, self.lane_id, self.lane_count)?;
 
         let mut output = encode_v5_file_header(WalV5Header {
             wal_format_version: WAL_V5_VERSION,
@@ -100,6 +150,8 @@ impl WalV8Header {
         })?;
         output[4..6].copy_from_slice(&WAL_FORMAT_VERSION_V8.to_be_bytes());
         output[6..8].copy_from_slice(&self.flags.to_be_bytes());
+        output[10] = self.lane_id;
+        output[11] = self.lane_count;
         output[128..144].copy_from_slice(&self.incarnation);
         let header_crc = crc32fast::hash(&output[..144]);
         output[144..148].copy_from_slice(&header_crc.to_be_bytes());
@@ -128,10 +180,9 @@ impl WalV8Header {
             usize::from(u16::from_be_bytes(input[8..10].try_into()?)) == WAL_V8_HEADER_LEN,
             "invalid v8 WAL header length"
         );
-        ensure!(
-            u16::from_be_bytes(input[10..12].try_into()?) == 0,
-            "nonzero v8 WAL reserved field"
-        );
+        let lane_id = input[10];
+        let lane_count = input[11];
+        validate_wal_v8_lane_identity(flags, lane_id, lane_count)?;
         ensure!(
             crc32fast::hash(&input[..144]) == u32::from_be_bytes(input[144..148].try_into()?),
             "v8 WAL header CRC mismatch"
@@ -144,11 +195,13 @@ impl WalV8Header {
         ensure!(incarnation != [0; 16], "v8 WAL incarnation is empty");
 
         // Validate shared PITR segment identity fields without allowing the v5
-        // decoder to interpret the v8 version, feature flags, or incarnation layout.
+        // decoder to interpret the v8 version, feature flags, lane identity, or
+        // incarnation layout.
         let mut v5_projection = [0_u8; WAL_V5_HEADER_LEN];
         v5_projection[..128].copy_from_slice(&input[..128]);
         v5_projection[4..6].copy_from_slice(&WAL_V5_VERSION.to_be_bytes());
         v5_projection[6..8].copy_from_slice(&[0, 0]);
+        v5_projection[10..12].copy_from_slice(&[0, 0]);
         let projected_header_crc = crc32fast::hash(&v5_projection[..128]);
         v5_projection[128..132].copy_from_slice(&projected_header_crc.to_be_bytes());
         let identity = decode_v5_file_header(&v5_projection)?;
@@ -160,6 +213,8 @@ impl WalV8Header {
             predecessor: identity.predecessor,
             incarnation,
             flags,
+            lane_id,
+            lane_count,
         })
     }
 
@@ -1528,6 +1583,8 @@ mod tests {
                 0x3e, 0x3f,
             ],
             flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         }
     }
 
@@ -1880,15 +1937,26 @@ mod tests {
         );
 
         let unknown = WalV8Header {
-            flags: 0x0002,
+            flags: 0x0004,
             ..base
         };
-        assert!(unknown.encode().is_err());
+        assert!(
+            unknown
+                .encode()
+                .unwrap_err()
+                .to_string()
+                .contains("unknown v8 WAL flags")
+        );
         let mut unknown_bytes = base_bytes;
-        unknown_bytes[6..8].copy_from_slice(&0x0002_u16.to_be_bytes());
+        unknown_bytes[6..8].copy_from_slice(&0x0004_u16.to_be_bytes());
         let crc = crc32fast::hash(&unknown_bytes[..144]);
         unknown_bytes[144..148].copy_from_slice(&crc.to_be_bytes());
-        assert!(WalV8Header::decode(&unknown_bytes).is_err());
+        assert!(
+            WalV8Header::decode(&unknown_bytes)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown v8 WAL flags")
+        );
 
         Ok(())
     }
@@ -2233,6 +2301,8 @@ mod tests {
             },
             incarnation: [0x33; 16],
             flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            lane_id: 0,
+            lane_count: 0,
         };
         let physical_digest = header.physical_digest()?;
         let p0 = header.initial_prefix_digest()?;
@@ -2363,6 +2433,111 @@ mod tests {
         assert_eq!(dirty_deferred, clean_deferred);
         assert_eq!(&dirty_deferred[14..16], &[0, 0]);
         assert!(dirty_deferred[data_body_end..].iter().all(|&b| b == 0));
+
+        Ok(())
+    }
+
+    #[test]
+    fn wal_v8_header_multi_lane_round_trip_and_fail_closed_validation() -> Result<()> {
+        let single = golden_header();
+        let single_bytes = single.encode()?;
+        assert_eq!(&single_bytes[10..12], &[0, 0]);
+        assert!(!single.is_multi_lane());
+        assert_eq!(single.effective_lane_id(), 0);
+        assert_eq!(single.effective_lane_count(), 1);
+        assert_eq!(WalV8Header::decode(&single_bytes)?, single);
+
+        // Nonzero lane bytes without MULTI_LANE flag must fail closed.
+        let bad_no_flag = WalV8Header {
+            lane_id: 0,
+            lane_count: 2,
+            ..single
+        };
+        assert!(bad_no_flag.encode().is_err());
+
+        let mut tampered_no_flag = single_bytes;
+        tampered_no_flag[10] = 0;
+        tampered_no_flag[11] = 2;
+        let crc = crc32fast::hash(&tampered_no_flag[..144]);
+        tampered_no_flag[144..148].copy_from_slice(&crc.to_be_bytes());
+        assert!(
+            WalV8Header::decode(&tampered_no_flag)
+                .unwrap_err()
+                .to_string()
+                .contains("nonzero v8 WAL reserved field")
+        );
+
+        // Valid multi-lane headers (both MULTI_LANE alone and combined with PACKED_DATA).
+        let lane0 = WalV8Header {
+            flags: WAL_V8_HEADER_FLAG_MULTI_LANE,
+            lane_id: 0,
+            lane_count: 2,
+            ..single
+        };
+        let lane1 = WalV8Header {
+            flags: WAL_V8_HEADER_FLAG_MULTI_LANE,
+            lane_id: 1,
+            lane_count: 2,
+            ..single
+        };
+        let packed_lane = WalV8Header {
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA | WAL_V8_HEADER_FLAG_MULTI_LANE,
+            lane_id: 3,
+            lane_count: 4,
+            ..single
+        };
+
+        for hdr in [lane0, lane1, packed_lane] {
+            let encoded = hdr.encode()?;
+            assert_eq!(encoded[10], hdr.lane_id);
+            assert_eq!(encoded[11], hdr.lane_count);
+            let decoded = WalV8Header::decode(&encoded)?;
+            assert_eq!(decoded, hdr);
+            assert!(decoded.is_multi_lane());
+            assert_eq!(decoded.effective_lane_id(), hdr.lane_id);
+            assert_eq!(decoded.effective_lane_count(), hdr.lane_count);
+        }
+
+        // Digests must bind lane identity.
+        assert_ne!(lane0.physical_digest()?, lane1.physical_digest()?);
+        assert_ne!(
+            lane0.initial_prefix_digest()?,
+            lane1.initial_prefix_digest()?
+        );
+        assert_ne!(single.physical_digest()?, lane0.physical_digest()?);
+
+        // Invalid lane bounds must fail closed on encode and decode.
+        for (lid, lcnt) in [(0, 0), (0, 1), (2, 2), (3, 2)] {
+            let invalid = WalV8Header {
+                flags: WAL_V8_HEADER_FLAG_MULTI_LANE,
+                lane_id: lid,
+                lane_count: lcnt,
+                ..single
+            };
+            assert!(
+                invalid.encode().is_err(),
+                "expected encode err for ({lid}, {lcnt})"
+            );
+            let mut raw = lane0.encode()?;
+            raw[10] = lid;
+            raw[11] = lcnt;
+            let raw_crc = crc32fast::hash(&raw[..144]);
+            raw[144..148].copy_from_slice(&raw_crc.to_be_bytes());
+            assert!(
+                WalV8Header::decode(&raw).is_err(),
+                "expected decode err for ({lid}, {lcnt})"
+            );
+        }
+
+        // Tampering lane byte without updating CRC must fail CRC check.
+        let mut bad_crc = lane0.encode()?;
+        bad_crc[10] = 1;
+        assert!(
+            WalV8Header::decode(&bad_crc)
+                .unwrap_err()
+                .to_string()
+                .contains("CRC mismatch")
+        );
 
         Ok(())
     }

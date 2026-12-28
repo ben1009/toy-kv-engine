@@ -18,6 +18,88 @@ use std::{
 #[cfg(target_os = "linux")]
 static SUCCESSOR_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+/// Format a PITR WAL filename.
+///
+/// Single-lane segments (`lane_id == None`) keep the legacy
+/// `pitr-{segment_id:020}.wal` layout; multi-lane segments use
+/// `pitr-l{lane_id:02}-{segment_id:020}.wal`.
+pub(crate) fn pitr_wal_filename(segment_id: u64, lane_id: Option<u8>) -> String {
+    match lane_id {
+        None => format!("pitr-{segment_id:020}.wal"),
+        Some(lane) => format!("pitr-l{lane:02}-{segment_id:020}.wal"),
+    }
+}
+
+/// Format a PITR `.seal` sidecar filename.
+///
+/// Single-lane sidecars (`lane_id == None`) keep the legacy
+/// `pitr-{segment_id:020}.seal` layout; multi-lane sidecars use
+/// `pitr-l{lane_id:02}-{segment_id:020}.seal`.
+pub(crate) fn pitr_seal_filename(segment_id: u64, lane_id: Option<u8>) -> String {
+    match lane_id {
+        None => format!("pitr-{segment_id:020}.seal"),
+        Some(lane) => format!("pitr-l{lane:02}-{segment_id:020}.seal"),
+    }
+}
+
+fn parse_pitr_filename_with_ext(name: &str, ext: &str) -> Option<(Option<u8>, u64)> {
+    let body = name.strip_prefix("pitr-")?.strip_suffix(ext)?;
+    if let Some(rest) = body.strip_prefix('l') {
+        let (lane_str, seg_str) = rest.split_once('-')?;
+        let canonical_lane =
+            lane_str.len() == 2 || (lane_str.len() == 3 && !lane_str.starts_with('0'));
+        if !canonical_lane || !lane_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if seg_str.len() != 20 || !seg_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let lane = lane_str.parse::<u8>().ok()?;
+        let seg = seg_str.parse::<u64>().ok()?;
+        Some((Some(lane), seg))
+    } else {
+        if body.len() != 20 || !body.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((None, body.parse::<u64>().ok()?))
+    }
+}
+
+/// Parse a single-lane or multi-lane PITR WAL filename into `(lane_id, segment_id)`.
+pub(crate) fn parse_pitr_wal_filename(name: &str) -> Option<(Option<u8>, u64)> {
+    parse_pitr_filename_with_ext(name, ".wal")
+}
+
+/// Parse a single-lane or multi-lane PITR `.seal` filename into `(lane_id, segment_id)`.
+pub(crate) fn parse_pitr_seal_filename(name: &str) -> Option<(Option<u8>, u64)> {
+    parse_pitr_filename_with_ext(name, ".seal")
+}
+
+/// Return `true` when `name` matches a hidden `StagedPitrFile` temp file for
+/// either a single-lane or multi-lane `.wal` / `.seal` segment.
+pub(crate) fn is_pitr_temp_filename(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let Some((base, suffix)) = rest.rsplit_once(".tmp-") else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return false;
+    }
+    let Some((pid_str, seq_str)) = suffix.split_once('-') else {
+        return false;
+    };
+    if pid_str.is_empty()
+        || seq_str.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+        || !seq_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    parse_pitr_wal_filename(base).is_some() || parse_pitr_seal_filename(base).is_some()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SegmentState {
     Active,
@@ -1388,6 +1470,8 @@ mod tests {
             last_commit_ts: 0,
             prefix_digest: header.digest().unwrap(),
             wal_header_flags: 0,
+            lane_id: 0,
+            lane_count: 0,
         };
         let installed = recover_and_install_active(
             &wal_path,
@@ -1888,5 +1972,64 @@ mod tests {
         std::fs::write(&bad_target, b"corrupt!").unwrap();
         assert!(staged_bad.publish_no_replace(b"expected").is_err());
         assert!(!bad_temp.exists());
+    }
+
+    #[test]
+    fn pitr_filenames_support_single_and_multi_lane_and_temp_matching() {
+        let single_wal = pitr_wal_filename(42, None);
+        let single_seal = pitr_seal_filename(42, None);
+        assert_eq!(single_wal, "pitr-00000000000000000042.wal");
+        assert_eq!(single_seal, "pitr-00000000000000000042.seal");
+        assert_eq!(parse_pitr_wal_filename(&single_wal), Some((None, 42)));
+        assert_eq!(parse_pitr_seal_filename(&single_seal), Some((None, 42)));
+
+        let multi_wal = pitr_wal_filename(42, Some(3));
+        let multi_seal = pitr_seal_filename(42, Some(3));
+        assert_eq!(multi_wal, "pitr-l03-00000000000000000042.wal");
+        assert_eq!(multi_seal, "pitr-l03-00000000000000000042.seal");
+        assert_eq!(parse_pitr_wal_filename(&multi_wal), Some((Some(3), 42)));
+        assert_eq!(parse_pitr_seal_filename(&multi_seal), Some((Some(3), 42)));
+
+        assert_eq!(
+            parse_pitr_wal_filename("pitr-l3-00000000000000000042.wal"),
+            None
+        );
+        assert_eq!(
+            parse_pitr_wal_filename("pitr-l003-00000000000000000042.wal"),
+            None
+        );
+        assert_eq!(
+            parse_pitr_wal_filename("pitr-l256-00000000000000000042.wal"),
+            None
+        );
+        assert_eq!(parse_pitr_wal_filename("pitr-l03-42.wal"), None);
+        assert_eq!(parse_pitr_seal_filename(&multi_wal), None);
+
+        // Full u8 lane range (0..=255) round-trips cleanly for .wal, .seal, and temp names.
+        for lane in 0..=u8::MAX {
+            let wal = pitr_wal_filename(99, Some(lane));
+            let seal = pitr_seal_filename(99, Some(lane));
+            assert_eq!(parse_pitr_wal_filename(&wal), Some((Some(lane), 99)));
+            assert_eq!(parse_pitr_seal_filename(&seal), Some((Some(lane), 99)));
+            assert!(is_pitr_temp_filename(&format!(".{wal}.tmp-12-3")));
+            assert!(is_pitr_temp_filename(&format!(".{seal}.tmp-12-3")));
+        }
+
+        assert!(is_pitr_temp_filename(
+            ".pitr-00000000000000000042.seal.tmp-1234-5"
+        ));
+        assert!(is_pitr_temp_filename(
+            ".pitr-l03-00000000000000000042.wal.tmp-1234-5"
+        ));
+        assert!(is_pitr_temp_filename(
+            ".pitr-l00-00000000000000000001.seal.tmp-9-1"
+        ));
+        assert!(!is_pitr_temp_filename("pitr-l03-00000000000000000042.wal"));
+        assert!(!is_pitr_temp_filename(
+            ".pitr-l03-00000000000000000042.wal.tmp-abc-1"
+        ));
+        assert!(!is_pitr_temp_filename(
+            ".pitr-l03-00000000000000000042.wal.tmp-"
+        ));
     }
 }
