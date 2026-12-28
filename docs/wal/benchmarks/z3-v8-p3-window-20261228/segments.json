@@ -1,0 +1,422 @@
+{
+  "rel_c256_w512_1k_t12_a_r1": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073192960,
+      "wal_async_point/pitr-00000000000000000004.wal": 281026560
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1572766
+  },
+  "rel_c256_w512_1k_t12_b_r1": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073143808,
+      "wal_async_point/pitr-00000000000000000004.wal": 300949504
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1586870
+  },
+  "rel_c512_w512_1k_t12_a_r1": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073131520,
+      "wal_async_point/pitr-00000000000000000004.wal": 467673088
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1750356
+  },
+  "rel_c512_w512_1k_t12_b_r1": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073254400,
+      "wal_async_point/pitr-00000000000000000004.wal": 440410112
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1713151
+  },
+  "rel_c768_w512_1k_t12_a_r1": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 727719936
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1036263
+  },
+  "rel_c768_w512_1k_t12_b_r1": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073364992,
+      "wal_async_point/pitr-00000000000000000004.wal": 358621184
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1690056
+  },
+  "rel_c1024_w512_1k_t12_a_r1": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 723525632
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1034048
+  },
+  "rel_c1024_w512_1k_t12_b_r1": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073090560,
+      "wal_async_point/pitr-00000000000000000004.wal": 325066752
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1667308
+  },
+  "rel_c256_w512_1k_t12_b_r2": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073270784,
+      "wal_async_point/pitr-00000000000000000004.wal": 308289536
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1594559
+  },
+  "rel_c256_w512_1k_t12_a_r2": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073491968,
+      "wal_async_point/pitr-00000000000000000004.wal": 297803776
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1585788
+  },
+  "rel_c512_w512_1k_t12_b_r2": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073205248,
+      "wal_async_point/pitr-00000000000000000004.wal": 458235904
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1737617
+  },
+  "rel_c512_w512_1k_t12_a_r2": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1072844800,
+      "wal_async_point/pitr-00000000000000000004.wal": 455090176
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1737631
+  },
+  "rel_c768_w512_1k_t12_b_r2": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073143808,
+      "wal_async_point/pitr-00000000000000000004.wal": 357572608
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1690130
+  },
+  "rel_c768_w512_1k_t12_a_r2": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 799023104
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1104532
+  },
+  "rel_c1024_w512_1k_t12_b_r2": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1072734208,
+      "wal_async_point/pitr-00000000000000000004.wal": 369106944
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1707386
+  },
+  "rel_c1024_w512_1k_t12_a_r2": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 771760128
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1075864
+  },
+  "rel_c256_w512_1k_t12_a_r3": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073385472,
+      "wal_async_point/pitr-00000000000000000004.wal": 296755200
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1583282
+  },
+  "rel_c256_w512_1k_t12_b_r3": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073225728,
+      "wal_async_point/pitr-00000000000000000004.wal": 290463744
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1577108
+  },
+  "rel_c512_w512_1k_t12_a_r3": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073164288,
+      "wal_async_point/pitr-00000000000000000004.wal": 466624512
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1743232
+  },
+  "rel_c512_w512_1k_t12_b_r3": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073328128,
+      "wal_async_point/pitr-00000000000000000004.wal": 465575936
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1741527
+  },
+  "rel_c768_w512_1k_t12_a_r3": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 807411712
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1108103
+  },
+  "rel_c768_w512_1k_t12_b_r3": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1072922624,
+      "wal_async_point/pitr-00000000000000000004.wal": 364912640
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1697311
+  },
+  "rel_c1024_w512_1k_t12_a_r3": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 700456960
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1017975
+  },
+  "rel_c1024_w512_1k_t12_b_r3": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073135616,
+      "wal_async_point/pitr-00000000000000000004.wal": 357572608
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1694563
+  },
+  "rel_c256_w512_1k_t12_b_r4": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073254400,
+      "wal_async_point/pitr-00000000000000000004.wal": 305143808
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1591991
+  },
+  "rel_c256_w512_1k_t12_a_r4": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1072742400,
+      "wal_async_point/pitr-00000000000000000004.wal": 321921024
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1613961
+  },
+  "rel_c512_w512_1k_t12_b_r4": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073262592,
+      "wal_async_point/pitr-00000000000000000004.wal": 477110272
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1753628
+  },
+  "rel_c512_w512_1k_t12_a_r4": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073045504,
+      "wal_async_point/pitr-00000000000000000004.wal": 432021504
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1715802
+  },
+  "rel_c768_w512_1k_t12_b_r4": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073164288,
+      "wal_async_point/pitr-00000000000000000004.wal": 352329728
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1682078
+  },
+  "rel_c768_w512_1k_t12_a_r4": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 803217408
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1105827
+  },
+  "rel_c1024_w512_1k_t12_b_r4": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073172480,
+      "wal_async_point/pitr-00000000000000000004.wal": 335552512
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1674073
+  },
+  "rel_c1024_w512_1k_t12_a_r4": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 683679744
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1004327
+  },
+  "rel_c256_w512_1k_t12_a_r5": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073287168,
+      "wal_async_point/pitr-00000000000000000004.wal": 270540800
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1567260
+  },
+  "rel_c256_w512_1k_t12_b_r5": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073246208,
+      "wal_async_point/pitr-00000000000000000004.wal": 289415168
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1576787
+  },
+  "rel_c512_w512_1k_t12_a_r5": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073336320,
+      "wal_async_point/pitr-00000000000000000004.wal": 445652992
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1731577
+  },
+  "rel_c512_w512_1k_t12_b_r5": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073311744,
+      "wal_async_point/pitr-00000000000000000004.wal": 446701568
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1726500
+  },
+  "rel_c768_w512_1k_t12_a_r5": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 728768512
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1036528
+  },
+  "rel_c768_w512_1k_t12_b_r5": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073262592,
+      "wal_async_point/pitr-00000000000000000004.wal": 332406784
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1669292
+  },
+  "rel_c1024_w512_1k_t12_a_r5": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 796925952
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1098492
+  },
+  "rel_c1024_w512_1k_t12_b_r5": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073205248,
+      "wal_async_point/pitr-00000000000000000004.wal": 338698240
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1674570
+  },
+  "rel_c256_w512_1k_t12_b_r6": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073405952,
+      "wal_async_point/pitr-00000000000000000004.wal": 329261056
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1612892
+  },
+  "rel_c256_w512_1k_t12_a_r6": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073131520,
+      "wal_async_point/pitr-00000000000000000004.wal": 278929408
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1571079
+  },
+  "rel_c512_w512_1k_t12_b_r6": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073201152,
+      "wal_async_point/pitr-00000000000000000004.wal": 455090176
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1733827
+  },
+  "rel_c512_w512_1k_t12_a_r6": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073192960,
+      "wal_async_point/pitr-00000000000000000004.wal": 428875776
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1710834
+  },
+  "rel_c768_w512_1k_t12_b_r6": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1072832512,
+      "wal_async_point/pitr-00000000000000000004.wal": 360718336
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1693950
+  },
+  "rel_c768_w512_1k_t12_a_r6": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 746594304
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1058083
+  },
+  "rel_c1024_w512_1k_t12_b_r6": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1072877568,
+      "wal_async_point/pitr-00000000000000000004.wal": 347086848
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1685941
+  },
+  "rel_c1024_w512_1k_t12_a_r6": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 774905856
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1081719
+  }
+}
