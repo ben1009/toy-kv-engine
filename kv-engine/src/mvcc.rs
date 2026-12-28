@@ -3316,21 +3316,26 @@ impl LsmMvccInner {
         for _ in 0..max_retries {
             let (lane_id, owner, mut credit) =
                 multi_lane.acquire_lane_credit_async(reserved_bytes).await?;
-            let (commit_ts, ticket, mut cancel_guard) = {
-                let prepared = owner.preflight_point_put(
-                    user_key,
-                    &prefixed_value,
-                    crate::pitr::LIVE_WAL_V5_LIMITS,
-                    Some(&mut credit),
-                )?;
-                let mut scratch =
-                    WalV8PointAdmissionScratch::new(prepared).with_async_credit(Some(credit));
-                if let Some(reclaim) = owner.prepare_native_point(&mut scratch)? {
-                    let (resources, credit) = reclaim()?;
-                    scratch = scratch.with_async_credit(Some(credit));
-                    scratch.restore_resources(resources);
-                }
+            let prepared = owner.preflight_point_put(
+                user_key,
+                &prefixed_value,
+                crate::pitr::LIVE_WAL_V5_LIMITS,
+                Some(&mut credit),
+            )?;
+            let mut scratch =
+                WalV8PointAdmissionScratch::new(prepared).with_async_credit(Some(credit));
+            if let Some(reclaim) = owner.prepare_native_point(&mut scratch)? {
+                let (resources, credit) =
+                    tokio::task::spawn_blocking(reclaim)
+                        .await
+                        .map_err(|error| {
+                            anyhow::anyhow!("multi-lane WAL tail reclamation task failed: {error}")
+                        })??;
+                scratch = scratch.with_async_credit(Some(credit));
+                scratch.restore_resources(resources);
+            }
 
+            let (commit_ts, ticket, mut cancel_guard) = {
                 let write_lock_guard = self.write_lock.lock();
                 match multi_lane.check_lane_routable(lane_id) {
                     Ok(()) => {}
@@ -6499,27 +6504,69 @@ mod v8_native_async_tests {
     #[test]
     fn multi_lane_reroutes_safely_when_lane_becomes_rotating_during_admission() -> anyhow::Result<()>
     {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
         use crate::wal::v8::multi_lane::LaneAvailability;
 
         let dir = tempfile::tempdir()?;
         let (memtable, _) = open_test_multi_lane_memtable(dir.path(), 2)?;
-        let mvcc = super::LsmMvccInner::new(0);
+        let mvcc = Arc::new(super::LsmMvccInner::new(0));
         let multi = memtable.v8_multi_lane().unwrap();
+        let initial_credits = [
+            multi.lane(0)?.available_credit_tickets(),
+            multi.lane(1)?.available_credit_tickets(),
+        ];
 
-        multi.set_lane_availability(0, LaneAvailability::Rotating)?;
-        let (lane_id, _, credit) = multi.acquire_lane_credit_blocking_from(0, 4096)?;
-        assert_eq!(lane_id, 1);
-        drop(credit);
+        // Hold write_lock while a writer acquires credit on its chosen lane,
+        // then flip that lane to Rotating before the writer enters the
+        // sequencer lock so the re-check under write_lock must reroute it.
+        let write_lock_guard = mvcc.write_lock.lock();
+        let writer = {
+            let mvcc = Arc::clone(&mvcc);
+            let memtable = Arc::clone(&memtable);
+            std::thread::spawn(move || {
+                mvcc.write_v8_multi_lane_point_blocking(b"r1", b"v1", &memtable)
+            })
+        };
 
-        let ts1 = mvcc.write_v8_multi_lane_point_blocking(b"r1", b"v1", &memtable)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let chosen = loop {
+            if multi.lane(0)?.available_credit_tickets() < initial_credits[0] {
+                break 0_u8;
+            }
+            if multi.lane(1)?.available_credit_tickets() < initial_credits[1] {
+                break 1_u8;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for writer to acquire lane credit"
+            );
+            std::thread::yield_now();
+        };
+
+        multi.set_lane_availability(chosen, LaneAvailability::Rotating)?;
+        assert_eq!(mvcc.next_commit_ts.load(Ordering::SeqCst), 1);
+        drop(write_lock_guard);
+
+        let ts1 = writer.join().expect("writer thread panicked")?;
+        assert_eq!(ts1, 1);
+        assert_eq!(mvcc.next_commit_ts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            multi.lane(chosen)?.available_credit_tickets(),
+            initial_credits[usize::from(chosen)],
+            "credit on rotated lane must be released on retry"
+        );
+
         let ts2 = mvcc.write_v8_multi_lane_point_blocking(b"r2", b"v2", &memtable)?;
         assert_eq!((ts1, ts2), (1, 2));
         assert_eq!(mvcc.latest_commit_ts(), 2);
 
         multi.sync_all()?;
         let boundaries = multi.active_boundaries()?;
-        assert_eq!(boundaries[&0].ticket_end, 0);
-        assert_eq!(boundaries[&1].ticket_end, 2);
+        assert_eq!(boundaries[&chosen].ticket_end, 0);
+        assert_eq!(boundaries[&(1 - chosen)].ticket_end, 2);
 
         multi.close_all()?;
 
@@ -6618,6 +6665,11 @@ mod v8_native_async_tests {
         );
         assert_eq!(mvcc.latest_commit_ts(), 0);
         assert_eq!(mvcc.in_flight_count_for_test(), 0);
+        assert_eq!(
+            mvcc.next_commit_ts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
 
         multi.close_all()?;
         assert!(
@@ -6626,6 +6678,11 @@ mod v8_native_async_tests {
         );
         assert_eq!(mvcc.latest_commit_ts(), 0);
         assert_eq!(mvcc.in_flight_count_for_test(), 0);
+        assert_eq!(
+            mvcc.next_commit_ts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
 
         Ok(())
     }
