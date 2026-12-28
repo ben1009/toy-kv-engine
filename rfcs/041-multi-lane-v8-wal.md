@@ -1,0 +1,231 @@
+# RFC 041 — Multi-Lane V8 WAL
+
+Status: Proposed (M0 Design)
+
+Baseline: `main` (`e0a5df14`) after [RFC 039](039-mvcc-sequencer-and-admission-splitting.md), [RFC 040](040-v8-wal-page-packing.md), P2 (`#910–#913`), P3 (`#914–#916`), and V8 Rotation S1–S3 (`#917–#922`)
+
+Related RFCs: [RFC 026 — Composable WAL Prefix Digest](026-composable-wal-prefix-digest.md), [RFC 035 — Native Async Durability Pipeline & Default](035-native-async-durability-pipeline-and-default.md), [RFC 039 — MVCC Sequencer & Admission Splitting](039-mvcc-sequencer-and-admission-splitting.md), [RFC 040 — V8 4 KiB WAL Page Packing](040-v8-wal-page-packing.md)
+
+## 1. Motivation & Empirical Single-Lane Ceiling
+
+Single-lane V8 Parallel WAL (`NativeAsync`, `W=512`, `P=4`, `PointOnlyLookahead`, `writev=16`, `drain_cap=Some(0)`, Deferred Placement, and 4 KiB Page Packing) has reached diminishing returns from further single-worker micro-optimizations:
+
+| Metric (Z3 `z3-highmem-16-highlssd`, Single NVMe `ext4 rw,noatime`) | Verified Result | Source |
+| --- | --- | --- |
+| Pure WAL steady-state (`C512`, `1 KiB`, `T12`, Release) | **~309k TPS** (313.1k peak), **2,978 ns/op** worker CPU (~95–98% of 1 core) | PR #913 |
+| 10 s PITR rotation (`C512`, `1 KiB`, `T12`, Release) | **~269.7k TPS** | PR #913 |
+| `1 GiB` PITR rotation gate pause (`C1024`, `1 KiB`, diagnostic) | **25.078 ms** mean (**24.098 ms** min floor), **0** ops `>50 ms` | PR #920 / #921 |
+| Remaining SHA-NI `SHA-256` inside `1 GiB` rotation gate | **20.315 ms** (**~81%** of gate pause; 28.81 MB `.seal` file) | PR #920 / #921 |
+| Single-NVMe utilization during rotation workloads | **~780–880 MiB/s** at average **QD ~2.8–3.8** | PR #921 |
+| Available hardware on `z3-highmem-16-highlssd` | **16 vCPUs**, **2× 3 TiB NVMe Local SSDs** (`/dev/nvme1n1`, `/dev/nvme2n1`) | PR #921 |
+
+### Why Multi-Lane Beats Multi-Worker on One WAL File
+
+Adding multiple `io_uring` workers against a **single** V8 WAL file hits four irreducible serial choke points:
+
+1. **Single prefix-digest chain**: RFC 026 defines `P_{t+1} = advance_prefix(P_t, ticket, logical_batch_len, batch_digest)`. Every ticket depends sequentially on the preceding ticket's digest.
+2. **Single `FRONTIER` & inode serialization**: durability advances write a chained `kind = 2` `FRONTIER` frame and call `fdatasync` on one inode.
+3. **Single worker loop & placement cursor**: offset assignment, `PackedData` page packing, and completion retirement share one linear sequence of frame offsets.
+4. **Single rotation gate**: sealing one `1 GiB` segment stops global commit admission for **~25 ms** (dominated by single-core `SHA-256` over the `.seal` file).
+
+**Multi-Lane V8 WAL** removes all four bottlenecks by running `L` independent V8 WAL files (lanes) in parallel under one shared `MemTable` and one shared `LsmMvccInner` commit sequencer.
+
+### Batching-Efficiency Constraint
+
+Earlier single-lane experiments (`#889`, `#893`, `#900`) demonstrated that faster local draining or smaller in-flight groups reduce `Frames/SQE` and `Tickets/fsync`, eating into CPU savings via extra `io_uring` submissions and `fdatasync` calls. Splitting `C` concurrent writers across `L` lanes lowers per-lane concurrency to `C / L`. Therefore:
+
+- `L` must be small and bounded (target `L = 2` or `L = 4`, not `L = num_cpus`).
+- Multi-lane scaling must be validated with explicit `Frames/SQE`, `Tickets/fsync`, and per-worker CPU% accounting alongside TPS and tail latency.
+- Low-concurrency workloads (`C1`, `C16`) should not regress due to unnecessary fanout across idle lanes.
+
+## 2. Core Architecture
+
+Keep **one shared lock-free `MemTable`** and **one shared `LsmMvccInner` commit sequencer**, and fan out WAL durability across **`L` independent V8 lanes**:
+
+```text
+                       C async/sync writers
+                                │
+                                ▼
+                  ┌───────────────────────────┐
+                  │  Lane Selector            │
+                  │  (affinity/RR + bypass    │
+                  │   rotating/stalled lane)  │
+                  └─────────────┬─────────────┘
+                                │ chosen lane l ∈ 0..L
+                                ▼
+                  ┌───────────────────────────┐
+                  │ Per-Lane CreditSync       │  (bounded W_lane, bytes)
+                  └─────────────┬─────────────┘
+                                ▼
+                  ┌───────────────────────────┐
+                  │ Shared LsmMvccInner       │  allocates strictly increasing
+                  │ Sequencer (write_lock /   │  commit_ts + lane l's next
+                  │ batched sequencer)        │  segment_ticket together
+                  └─────┬───────┬───────┬─────┘
+                        │       │       │
+          ┌─────────────┘       │       └─────────────┐
+          ▼                     ▼                     ▼
+  ┌───────────────┐     ┌───────────────┐     ┌───────────────┐
+  │ Lane 0        │     │ Lane 1        │ ... │ Lane L-1      │
+  │ WalV8Parallel │     │ WalV8Parallel │     │ WalV8Parallel │
+  │ wal-io-w0     │     │ wal-io-w1     │     │ wal-io-w(L-1) │
+  │ own io_uring  │     │ own io_uring  │     │ own io_uring  │
+  │ own ring/pack │     │ own ring/pack │     │ own ring/pack │
+  │ own .wal/.seal│     │ own .wal/.seal│     │ own .wal/.seal│
+  └───────┬───────┘     └───────┬───────┘     └───────┬───────┘
+          │                     │                     │
+          └─────────────┬───────┴───────┬─────────────┘
+                        ▼               ▼
+          ┌──────────────────────────────────────────┐
+          │ Shared MemTable (crossbeam-skiplist)     │
+          │ Shared LsmMvccInner next_to_publish      │
+          │ (contiguous ACK & snapshot visibility)   │
+          └──────────────────────────────────────────┘
+```
+
+### Key Invariant: Per-Lane Monotonic `commit_ts`
+
+Because `commit_ts` and lane `l`'s `segment_ticket` are allocated together inside the sequencer critical section (or ordered per-lane handoff from the batched sequencer), **within every lane `l`, `commit_ts` is strictly increasing with `segment_ticket`**.
+
+This preserves **100% of existing single-file V8 invariants** inside each lane without modification:
+
+- `PackedData` (`kind = 3`) placement and 4 KiB page packing
+- `FRONTIER` (`kind = 2`) chained durability advances
+- RFC 026 composable BLAKE3 `prefix_digest`
+- `V8IncrementalSealState` incremental `.seal` encoding and `index_crc`
+- `StagedPitrFile` parallel `SHA-256 || stage_if_missing` staging (PR #920)
+- Single-file Active recovery and fresh-inode normalization
+
+### Why Shared `MemTable` (Not Per-Lane `MemTable`)
+
+Keeping a single `MemTable` holding `L` active lane slots avoids:
+
+- `L×` L0 SST file amplification on flush (which would multiply read fanout and compaction pressure)
+- Cross-memtable point-get / range-scan / tombstone resolution changes
+- Duplicating the `active_memtable_lock` freeze protocol across `L` independent memtables
+
+## 3. Ordering, MVCC Visibility & Crash-Recovery Semantics
+
+### Live Visibility & Client ACK
+
+`LsmMvccInner` (`kv-engine/src/mvcc.rs:1316`) already enforces contiguous ordered publication via `while publication.next_to_publish <= commit_ts`. Under Multi-Lane V8 WAL:
+
+- A write assigned `commit_ts = T` on lane `l` becomes durable when lane `l`'s `FRONTIER` covers its `segment_ticket`.
+- It is **neither visible to readers nor ACKed to the caller** until all `ts <= T` across **all `L` lanes** are durable or retired.
+- Cross-lane **head-of-line (HoL) blocking** is therefore bounded by the slowest lane carrying a timestamp `< T`. Keeping `L` modest (`2` or `4`), balancing admissions, and routing new writes away from a rotating lane keep this window tight.
+
+### Crash Recovery
+
+Each lane `l ∈ 0..L` independently executes existing V8 Active recovery:
+
+1. Validate `WalV8Header` (including `MULTI_LANE` flag, `lane_id`, and `lane_count`).
+2. Validate the prefix above lane `l`'s manifest hard `ActiveBoundary` anchor, verify `FRONTIER` links and BLAKE3 `prefix_digest`, and normalize the active inode.
+3. Replay all durable batches from all `L` lanes into the `MemTable`, keyed by `(user_key, commit_ts)`.
+
+Because `LsmMvccInner` already tolerates sparse `commit_ts` holes (from retired/aborted commits) and no un-published/un-ACKed write can have causal dependents, the union of durable batches across all `L` lanes forms a valid, linearizable MVCC prefix. Recovery resumes with:
+
+```text
+current_ts      = max(recovered_commit_ts across all lanes)
+next_to_publish = current_ts + 1
+```
+
+### PITR Recovery Points & Restore
+
+- **Consistent recovery point (`create_recovery_point`)**: drains commit admission (`stop_commit_admission`), seals all `L` lanes at one consistent barrier, and persists the multi-lane manifest snapshot.
+- **PITR restore (`restore_to_ts`)**: replays sealed segments from all `L` lanes with records `<= target_commit_ts`, applying entries in ascending `commit_ts` order (k-way merge across lanes, or direct MVCC insertion keyed by `(user_key, commit_ts)`).
+
+## 4. Wire Format, Header Flags, Manifest & Rotation
+
+### Fail-Closed V8 Segment Header
+
+Add one feature flag in `kv-engine/src/wal/v8/codec.rs` (`bytes 6..8`, big-endian):
+
+```rust
+pub(crate) const WAL_V8_HEADER_FLAG_PACKED_DATA: u16 = 0x0001;
+pub(crate) const WAL_V8_HEADER_FLAG_MULTI_LANE: u16 = 0x0002;
+pub(crate) const WAL_V8_HEADER_KNOWN_FLAGS: u16 =
+    WAL_V8_HEADER_FLAG_PACKED_DATA | WAL_V8_HEADER_FLAG_MULTI_LANE;
+```
+
+Encode lane identity in `bytes 10..12` (currently reserved and asserted `== 0` in `codec.rs:130`):
+
+- `byte 10`: `lane_id: u8`
+- `byte 11`: `lane_count: u8`
+
+Validation invariants:
+
+- When `WAL_V8_HEADER_FLAG_MULTI_LANE` is **unset** (`L = 1`), `bytes 10..12` **must** be `[0, 0]`, keeping single-lane headers **100% byte-for-byte identical** to pre-RFC-041 segments.
+- When `WAL_V8_HEADER_FLAG_MULTI_LANE` is **set**, `lane_count >= 2` and `lane_id < lane_count` must hold; `header_crc` (bytes `144..148`) and `physical_header_digest` commit to both fields.
+- Older binaries fail closed immediately on **both** `flags` and `bytes 10..12` before any recovery scan or file mutation.
+- `WalV8Header::decode` must clear V8-specific fields (`flags` and `bytes 10..12`) in its temporary V5 projection buffer before calling `decode_v5_file_header(&v5_projection)`.
+
+### File Naming & Multi-NVMe Placement
+
+- Single-lane (`L = 1`): unchanged `pitr-{segment_id:020}.wal` / `.seal` under `self.path`.
+- Multi-lane (`L >= 2`): lane `l` stores its files under `lane_dir[l % lane_dirs.len()]` (defaulting to `self.path` when `wal_v8_lane_dirs` is empty) using:
+  - `pitr-l{lane_id:02}-{segment_id:020}.wal` (and `.wal.tmp`)
+  - `pitr-l{lane_id:02}-{segment_id:020}.seal` (and `.seal.tmp`)
+- This enables direct multi-NVMe striping (e.g., lane 0 → `/mnt/nvme1`, lane 1 → `/mnt/nvme2` on Z3) without `mdadm` RAID0 overhead.
+
+### PITR Manifest (`PITR_MANIFEST_FORMAT_VERSION = 11`)
+
+Bump `PITR_MANIFEST_FORMAT_VERSION` in `kv-engine/src/pitr/manifest.rs:18` from `10` to `11`:
+
+- Extend `PitrState` with per-lane state:
+  - `lane_boundaries: BTreeMap<u8, ActiveBoundary>`
+  - `lane_obligations: BTreeMap<(u8, u64), PitrObligation>`
+  - `wal_lane_count: u8` (default `1` for legacy v10 snapshots)
+- Extend `SegmentKey` / `SegmentMetadata` with `lane_id: u8` (default `0`).
+- Legacy v10 snapshots decode cleanly as single-lane (`lane_count = 1`, `lane_id = 0`).
+- Existing v10-only binaries reject v11 snapshots fail-closed.
+
+### Rotation Strategy (Two Phases)
+
+- **Phase 1 (M1/M2 — Coordinated Rotation)**: reuse the existing `stop_commit_admission` gate to drain and rotate lanes together. Minimizes protocol surface so steady-state multi-lane scaling can be validated first.
+- **Phase 2 (M3 — Independent Per-Lane Rotation)**: when lane `l` nears `max_segment_bytes`:
+  1. Mark lane `l` as `Rotating` so the lane selector routes all new admissions to the remaining `L - 1` healthy lanes.
+  2. Drain only lane `l`'s in-flight tickets (other lanes continue committing and publishing).
+  3. Seal lane `l` (using S1+S2+S3 incremental + parallel staging), install its successor segment, and clear `Rotating`.
+  4. Global `stop_commit_admission` is reserved strictly for `create_recovery_point`, `MemTable` flush, and `close`.
+
+Because `next_to_publish` waits on all in-flight timestamps across lanes, draining only lane `l`'s already-admitted tickets (which finish within milliseconds) removes the global 25 ms `.seal` SHA-256 stall from active client traffic.
+
+## 5. Lane Routing, Credit Admission & Backpressure
+
+### Routing Policy
+
+1. Start from a thread-local or atomic round-robin preferred lane `l_pref = tid % L`.
+2. Skip any lane marked `Rotating` or unhealthy.
+3. Optional credit-aware probe: if `l_pref` has zero available `CreditSync` tokens, check `(l_pref + 1) % L` (bounded scan over `L` lanes) before awaiting credit on `l_pref`.
+
+### Credit & Resource Budgeting
+
+- Each lane owns an independent `WalV8AsyncResourceCredit` / `CreditSync` queue with `W_lane` tickets (e.g., `W_lane = W_total / L` or explicit `256`–`512`) and `P_lane = 4` preparation permits.
+- All `L` lanes share the global `WalV7ResourceLedger` (via per-lane `WalV7ReservationOwner` instances) so aggregate spool, segment, and memory quotas remain strictly enforced across the entire engine.
+
+### Configuration & Rollback
+
+- `LsmStorageOptions::wal_v8_lane_count: usize` (default `1`).
+- `LsmStorageOptions::wal_v8_lane_dirs: Vec<PathBuf>` (default empty → `self.path`).
+- Env override for rollout/benchmarks: `TOYKV_WAL_V8_LANES=1|2|4`.
+- **Downgrade rule**: creating any `WAL_V8_HEADER_FLAG_MULTI_LANE` segment or v11 manifest prevents pre-RFC-041 binaries from reopening the database (fail-closed by design).
+
+## 6. Phased Implementation Plan & Acceptance Criteria
+
+| Milestone | Scope | Verification / Exit Criteria |
+| --- | --- | --- |
+| **M0** | This RFC (`rfcs/041-multi-lane-v8-wal.md`) | Design review sign-off |
+| **M1** | `WalV8Header` `MULTI_LANE` flag + `lane_id`/`lane_count`, `MultiLaneV8Wal` wrapper on `MemTable`, lane routing, `L` independent `WalV8ParallelWriter` workers, coordinated rotation/flush, multi-lane recovery | Unit tests, crash-recovery tests (partial writes & missing lanes), `loom`, ASan/LSan; `L = 1` byte-for-byte identical |
+| **M2** | PITR Manifest v11, per-lane `ActiveBoundary` & `PitrObligation`, catalog/archive naming, `restore_to_ts` multi-lane merge replay | v10 → v11 upgrade tests, fail-closed v10 reader tests, PITR backup/restore equivalence across `L = 1, 2, 4` |
+| **M3** | `wal_v8_lane_dirs` multi-NVMe placement + independent per-lane rotation (route-around `Rotating` lane) | Rotation under load keeps `L - 1` lanes serving with zero global 25 ms stall; fault-injection tests during per-lane seal |
+| **M4** | Z3 Release scaling benchmark (`z3-highmem-16-highlssd`): `L = 1` vs `L = 2` vs `L = 4` on **1 NVMe** and **2 NVMe** (`C512/C1024`, `1 KiB` & `256 B`, plus `seg1g` PITR rotation, plus `C1/C16` latency check) | Record TPS, P99/P99.9/Max, `Frames/SQE`, `Tickets/fsync`, per-worker CPU%, `write_lock` contention, `WalV7ResourceLedger` contention, Peak RSS |
+| **M5** | Production default decision | Keep `L = 1` default or promote `L = 2/4` opt-in for multi-core/multi-NVMe hosts based strictly on M4 evidence |
+
+## 7. Risks, Mitigations & Open Questions
+
+1. **Shared `LsmMvccInner::write_lock` contention**: At `L = 2` or `L = 4`, aggregate throughput may push past ~600k–1M TPS where the single sequencer mutex becomes hot. *Mitigation*: evaluate the existing `admit_v8_point_put_batched` path during M4; consider sequencer sharding only if profiling confirms it is the bottleneck.
+2. **Cross-lane `next_to_publish` HoL blocking**: One stalled lane (GC, firmware flush, or slow fsync) delays publication/ACK for newer timestamps on sibling lanes. *Mitigation*: M3 routes around rotating lanes; expose per-lane durability lag and HoL wait diagnostics in `WriteProfile`.
+3. **Group-commit dilution at low concurrency (`C1`/`C16`)**: Splitting small active writer sets across `L` lanes hurts batching and adds extra `fdatasync` calls. *Mitigation*: keep `L = 1` as default until measured; optionally gate fanout on active in-flight demand (e.g., use only lane 0 below a concurrency threshold) if `L > 1` is enabled broadly.
+4. **`WalV7ResourceLedger` lock contention**: `L` workers retiring batches concurrently hit the shared resource ledger mutex. *Mitigation*: measure ledger lock hold/wait time in M4; shard reservation accounting per lane if contention becomes material.
+5. **Cross-directory failure handling (`wal_v8_lane_dirs`)**: If one NVMe mount fails or fills independently, the engine must fail closed (poison) rather than silently dropping a lane and violating linearizability.
+6. **Open question — adaptive vs static lane count**: Should M1–M4 keep `L` static for simplicity and predictable recovery layout, deferring dynamic lane activation to a follow-up? *Default proposal*: **yes** — fixed `lane_count` per database/segment header makes recovery and PITR verification unambiguous; dynamic fanout can still route idle traffic onto lane 0 without changing `lane_count` on disk.
