@@ -1096,6 +1096,170 @@ mod v8_compatibility_guard_tests {
                 .contains("requires a MultiLaneCompatibilityGuard")
         );
     }
+
+    #[test]
+    fn add_records_rejects_unguarded_multi_lane_pitr_records_and_recover_rejects_embedded_snapshot()
+    {
+        use crate::pitr::manifest::PitrManifestRecord;
+
+        let ManifestRecord::Snapshot {
+            pitr_state: Some(multi_state),
+            ..
+        } = multi_lane_snapshot(1)
+        else {
+            panic!("expected multi-lane snapshot");
+        };
+        let embedded_snapshot =
+            ManifestRecord::Pitr(PitrManifestRecord::Snapshot(Box::new(multi_state.clone())));
+        let enable_multi = ManifestRecord::Pitr(PitrManifestRecord::EnableCompleteMultiLane {
+            lane_boundaries: multi_state.lane_boundaries.clone(),
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("MANIFEST");
+        let manifest = Manifest::create(&path).unwrap();
+        for record in [embedded_snapshot, enable_multi] {
+            let err = manifest
+                .add_record_when_init(record)
+                .expect_err("unguarded multi-lane PITR record must be rejected");
+            assert!(
+                err.to_string()
+                    .contains("require a durable MultiLaneCompatibilityGuard")
+            );
+        }
+
+        // After publishing the multi-lane guard, appending multi-lane PITR records is allowed.
+        manifest
+            .publish_multi_lane_compatibility_guard(multi_lane_snapshot(1))
+            .unwrap();
+        let enable_multi = ManifestRecord::Pitr(PitrManifestRecord::EnableCompleteMultiLane {
+            lane_boundaries: multi_state.lane_boundaries.clone(),
+        });
+        manifest.add_record_when_init(enable_multi).unwrap();
+
+        // Recovery must reject an unguarded embedded PITR multi-lane Snapshot in MANIFEST.
+        let raw_dir = tempfile::tempdir().unwrap();
+        let raw_path = raw_dir.path().join("MANIFEST");
+        let raw_bytes = serde_json::to_vec(&ManifestRecord::Pitr(PitrManifestRecord::Snapshot(
+            Box::new(multi_state),
+        )))
+        .unwrap();
+        std::fs::write(&raw_path, raw_bytes).unwrap();
+        let err = Manifest::recover(&raw_path)
+            .err()
+            .expect("unguarded embedded multi-lane snapshot must fail recovery");
+        assert!(
+            err.to_string()
+                .contains("requires a MultiLaneCompatibilityGuard")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_guard_upgrade_from_v8_guard_crashes_recover_at_each_boundary() {
+        if let Some(path) = std::env::var_os("PITR_MULTI_LANE_GUARD_CHILD_PATH") {
+            let path = std::path::PathBuf::from(path);
+            let (manifest, _) = Manifest::recover(&path).unwrap();
+            manifest
+                .publish_multi_lane_compatibility_guard(multi_lane_snapshot(2))
+                .unwrap();
+            unreachable!("child must exit at the injected guard crash boundary");
+        }
+
+        for boundary in [
+            "PITR_PROCESS_KILL_AFTER_V8_GUARD_APPEND",
+            "PITR_PROCESS_KILL_AFTER_V8_GUARD_TMP_SYNC",
+            "PITR_PROCESS_KILL_AFTER_V8_GUARD_SNAPSHOT_RENAME",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("MANIFEST");
+            let manifest = Manifest::create(&path).unwrap();
+            manifest
+                .publish_v8_compatibility_guard(snapshot(1))
+                .unwrap();
+            manifest
+                .add_record_when_init(ManifestRecord::Flush(7))
+                .unwrap();
+            drop(manifest);
+
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(
+                    "manifest::v8_compatibility_guard_tests::multi_lane_guard_upgrade_from_v8_guard_crashes_recover_at_each_boundary",
+                )
+                .arg("--nocapture")
+                .env("PITR_MULTI_LANE_GUARD_CHILD_PATH", &path)
+                .env(boundary, "1")
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(137), "boundary {boundary}");
+
+            let (recovered, records) = Manifest::recover(&path).unwrap();
+            if boundary == "PITR_PROCESS_KILL_AFTER_V8_GUARD_SNAPSHOT_RENAME" {
+                assert!(recovered.multi_lane_compatibility_guard_ready());
+                assert!(matches!(
+                    records.as_slice(),
+                    [ManifestRecord::Snapshot { next_sst_id: 2, .. }]
+                ));
+                assert!(matches!(
+                    read_records(&path).as_slice(),
+                    [ManifestRecord::MultiLaneCompatibilityGuard { snapshot_id: 2 }]
+                ));
+            } else {
+                assert!(!recovered.multi_lane_compatibility_guard_ready());
+                assert!(matches!(
+                    records.as_slice(),
+                    [
+                        ManifestRecord::Snapshot { next_sst_id: 1, .. },
+                        ManifestRecord::Flush(7),
+                    ]
+                ));
+                assert!(matches!(
+                    read_records(&path).as_slice(),
+                    [
+                        ManifestRecord::MultiLaneCompatibilityGuard { snapshot_id: 1 },
+                        ManifestRecord::Flush(7),
+                        ManifestRecord::MultiLaneCompatibilityGuard { snapshot_id: 2 },
+                    ]
+                ));
+                drop(recovered);
+                let (recovered, records) = Manifest::recover(&path).unwrap();
+                assert!(!recovered.multi_lane_compatibility_guard_ready());
+                assert!(matches!(
+                    records.as_slice(),
+                    [
+                        ManifestRecord::Snapshot { next_sst_id: 1, .. },
+                        ManifestRecord::Flush(7),
+                    ]
+                ));
+                recovered
+                    .publish_multi_lane_compatibility_guard(multi_lane_snapshot(2))
+                    .unwrap();
+                assert!(recovered.multi_lane_compatibility_guard_ready());
+            }
+        }
+
+        // Missing MANIFEST with only MultiLaneSnapshot in ENGINE_MANIFEST.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("MANIFEST");
+        let manifest = Manifest::create(&path).unwrap();
+        manifest
+            .publish_multi_lane_compatibility_guard(multi_lane_snapshot(2))
+            .unwrap();
+        drop(manifest);
+        std::fs::remove_file(&path).unwrap();
+
+        let (recovered, records) = Manifest::recover(&path).unwrap();
+        assert!(recovered.multi_lane_compatibility_guard_ready());
+        assert!(matches!(
+            records.as_slice(),
+            [ManifestRecord::Snapshot { next_sst_id: 2, .. }]
+        ));
+        assert!(matches!(
+            read_records(&path).as_slice(),
+            [ManifestRecord::MultiLaneCompatibilityGuard { snapshot_id: 1 }]
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -1236,6 +1400,23 @@ pub(crate) enum ManifestRecord {
         #[serde(default)]
         pitr_state: Option<crate::pitr::manifest::PitrState>,
     },
+}
+
+impl ManifestRecord {
+    pub(crate) fn requires_multi_lane_guard(&self) -> bool {
+        match self {
+            Self::Snapshot {
+                pitr_state: Some(state),
+                ..
+            } => state.wal_lane_count > 1,
+            Self::Pitr(PitrManifestRecord::Snapshot(state)) => state.wal_lane_count > 1,
+            Self::Pitr(
+                PitrManifestRecord::EnableCompleteMultiLane { .. }
+                | PitrManifestRecord::LaneActiveBoundaryAdvanced { .. },
+            ) => true,
+            _ => false,
+        }
+    }
 }
 
 impl Manifest {
@@ -1441,14 +1622,10 @@ impl Manifest {
         }
         ensure!(
             multi_lane_compatibility_guarded
-                || !records.iter().any(|record| matches!(
-                    record,
-                    ManifestRecord::Snapshot {
-                        pitr_state: Some(state),
-                        ..
-                    } if state.wal_lane_count > 1
-                )),
-            "multi-lane PITR snapshot requires a MultiLaneCompatibilityGuard"
+                || !records
+                    .iter()
+                    .any(ManifestRecord::requires_multi_lane_guard),
+            "multi-lane PITR state requires a MultiLaneCompatibilityGuard"
         );
         if let Some((source_path, snapshot_bytes)) = &snapshot {
             // Stabilize a pending snapshot under its pending name before making
@@ -1508,13 +1685,7 @@ impl Manifest {
     /// - After step 3 durable: snapshot + empty manifest → clean recovery
     pub fn snapshot(&self, record: ManifestRecord) -> Result<()> {
         self.ensure_durability_certain()?;
-        let snapshot_is_multi_lane = matches!(
-            &record,
-            ManifestRecord::Snapshot {
-                pitr_state: Some(state),
-                ..
-            } if state.wal_lane_count > 1
-        );
+        let snapshot_is_multi_lane = record.requires_multi_lane_guard();
         if self
             .multi_lane_compatibility_guarded
             .load(Ordering::Acquire)
@@ -2148,6 +2319,15 @@ impl Manifest {
     pub fn add_records_when_init(&self, records: &[ManifestRecord]) -> Result<()> {
         if records.is_empty() {
             return Ok(());
+        }
+        if records
+            .iter()
+            .any(ManifestRecord::requires_multi_lane_guard)
+        {
+            ensure!(
+                self.multi_lane_compatibility_guard_ready(),
+                "multi-lane PITR manifest records require a durable MultiLaneCompatibilityGuard"
+            );
         }
         let mut buf = Vec::new();
         for record in records {
