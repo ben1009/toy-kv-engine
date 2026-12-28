@@ -198,6 +198,7 @@ pub(crate) struct PreparedV8PitrSeal<'guard> {
     wal_path: PathBuf,
     seal_path: PathBuf,
     bytes: Vec<u8>,
+    seal_digest: [u8; 32],
     reservation: Option<crate::wal::v7::admission::WalV7OwnedPreparationReservation>,
     successor_segment_id: u64,
     retained_resources: Arc<crate::wal::v7::admission::WalV7RetainedResources>,
@@ -220,13 +221,17 @@ impl PreparedV8PitrSeal<'_> {
         &self.bytes
     }
 
+    pub(crate) fn seal_digest(&self) -> [u8; 32] {
+        self.seal_digest
+    }
+
     pub(crate) fn take_verified_live_seal(&mut self) -> Result<VerifiedLiveV8InstalledSeal> {
         ensure!(self.installed, "v8 PITR seal sidecar was not installed");
         let identity = self
             .installed_identity
             .take()
             .ok_or_else(|| anyhow!("v8 PITR seal installed file identity is missing"))?;
-        let seal_digest: [u8; 32] = sha2::Sha256::digest(&self.bytes).into();
+        let seal_digest = self.seal_digest;
         Ok(VerifiedLiveV8InstalledSeal {
             segment_id: self.seal.header.segment_id.0,
             timeline_id: self.seal.header.timeline_id.0,
@@ -8803,7 +8808,7 @@ impl KvEngine {
             "prepared v8 seal differs from its recovery-point boundary"
         );
 
-        let seal_digest: [u8; 32] = sha2::Sha256::digest(prepared.encoded_bytes()).into();
+        let seal_digest = prepared.seal_digest();
         #[cfg(feature = "bench")]
         let _incremental_seal_metrics = prepared.incremental_seal_metrics;
         let seal_anchor = SegmentAnchor {
@@ -25184,11 +25189,13 @@ impl LsmStorageInner {
             "v8 PITR seal sidecar exceeds the persisted segment limit"
         );
 
+        let seal_digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
         Ok(PreparedV8PitrSeal {
             seal,
             wal_path,
             seal_path,
             bytes,
+            seal_digest,
             reservation: Some(reservation),
             successor_segment_id,
             retained_resources,
@@ -31782,7 +31789,6 @@ mod tests {
         use crate::pitr::manifest::{PersistedChainAnchor, PitrManifestRecord};
         use crate::pitr::{ArchiveEpochId, ChainAnchor, SegmentAnchor, SegmentId, TimelineId};
         use crate::wal::v8::codec::WalV8Header;
-        use sha2::Digest;
 
         let directory = tempdir()?;
         let (options, segment_id) = active_v8_recovery_test_database(directory.path(), true)?;
@@ -31808,7 +31814,7 @@ mod tests {
             .prepare_v8_pitr_seal_for_active_wal(&state_lock, &active_memtable_guard)?;
         let boundary = prepared.boundary();
         let successor_segment_id = prepared.successor_segment_id;
-        let seal_digest: [u8; 32] = sha2::Sha256::digest(prepared.encoded_bytes()).into();
+        let seal_digest = prepared.seal_digest();
         let seal_anchor = SegmentAnchor {
             segment_id: SegmentId(segment_id),
             wal_digest: boundary.wal_digest,

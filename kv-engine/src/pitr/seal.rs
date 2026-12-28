@@ -1382,6 +1382,87 @@ impl V8Seal {
         Self::validation_memory_bytes_for_flags(max_sealable_end, maximum_ticket_end, flags)
     }
 
+    fn encode_v8_seal_entry(entry: &V8SealEntry) -> [u8; V8_ENTRY_BYTES] {
+        let mut out = [0_u8; V8_ENTRY_BYTES];
+        out[..8].copy_from_slice(&entry.ticket.to_be_bytes());
+        out[8..16].copy_from_slice(&entry.first_data_offset.to_be_bytes());
+        out[16..24].copy_from_slice(&entry.commit_ts.to_be_bytes());
+        out[24..32].copy_from_slice(&entry.recorded_at.secs.to_be_bytes());
+        out[32..36].copy_from_slice(&entry.recorded_at.nanos.to_be_bytes());
+        if let Some(packed_index) = entry.packed_record_index {
+            out[36] = 1;
+            out[37] = 0;
+            out[38..40].copy_from_slice(&packed_index.to_be_bytes());
+        }
+        out
+    }
+
+    fn write_v8_seal_header(
+        header: &WalV8Header,
+        boundary: &ImmutableBoundary,
+        entries: &[V8SealEntry],
+        body_len: usize,
+        index_crc: u32,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        ensure!(
+            dst.len() == V8_HEADER_BYTES,
+            "invalid v8 PITR seal header buffer length"
+        );
+        dst.fill(0);
+        dst[..8].copy_from_slice(V8_MAGIC);
+        dst[8..10].copy_from_slice(&V8_VERSION.to_be_bytes());
+        dst[10..12].copy_from_slice(&(V8_HEADER_BYTES as u16).to_be_bytes());
+        ensure!(
+            header.flags & !crate::wal::v8::codec::WAL_V8_HEADER_KNOWN_FLAGS == 0,
+            "unknown v8 PITR seal WAL header flags"
+        );
+        dst[12..14].copy_from_slice(&crate::wal::format::WAL_FORMAT_VERSION_V8.to_be_bytes());
+        dst[14..16].copy_from_slice(&header.flags.to_be_bytes());
+        dst[16..32].copy_from_slice(&header.timeline_id.0);
+        dst[32..48].copy_from_slice(&header.archive_epoch_id.0);
+        dst[48..56].copy_from_slice(&header.segment_id.0.to_be_bytes());
+        match header.predecessor {
+            ChainAnchor::Genesis { archive_epoch_id } => ensure!(
+                archive_epoch_id == header.archive_epoch_id,
+                "v8 seal genesis predecessor epoch mismatch"
+            ),
+            ChainAnchor::Segment(anchor) => {
+                dst[56] = 1;
+                dst[64..72].copy_from_slice(&anchor.segment_id.0.to_be_bytes());
+                dst[72..104].copy_from_slice(&anchor.wal_digest);
+                dst[104..136].copy_from_slice(&anchor.seal_digest);
+            }
+        }
+        dst[136..152].copy_from_slice(&header.incarnation);
+        dst[152..160].copy_from_slice(&boundary.active.ticket_end.to_be_bytes());
+        dst[160..168].copy_from_slice(&boundary.active.durable_end.to_be_bytes());
+        dst[168..176].copy_from_slice(&boundary.active.last_commit_ts.to_be_bytes());
+        dst[176..208].copy_from_slice(&boundary.active.prefix_digest);
+        dst[208..216].copy_from_slice(&boundary.sealed_end.to_be_bytes());
+        dst[216..248].copy_from_slice(&boundary.terminal_frontier_digest);
+        dst[248..280].copy_from_slice(&boundary.wal_digest);
+        let count = u64::try_from(entries.len())?;
+        dst[280..288].copy_from_slice(&count.to_be_bytes());
+        dst[288..296].copy_from_slice(
+            &entries
+                .first()
+                .map_or(0, |entry| entry.commit_ts)
+                .to_be_bytes(),
+        );
+        dst[296..304].copy_from_slice(
+            &entries
+                .last()
+                .map_or(0, |entry| entry.commit_ts)
+                .to_be_bytes(),
+        );
+        dst[304..312].copy_from_slice(&u64::try_from(body_len)?.to_be_bytes());
+        dst[312..316].copy_from_slice(&index_crc.to_be_bytes());
+        let header_crc = crc32fast::hash(&dst[8..316]);
+        dst[316..320].copy_from_slice(&header_crc.to_be_bytes());
+        Ok(())
+    }
+
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let body_len = self
@@ -1393,75 +1474,21 @@ impl V8Seal {
             .checked_add(body_len)
             .ok_or_else(|| anyhow::anyhow!("v8 PITR seal length overflows"))?;
         let mut output = vec![0_u8; total_len];
-        output[..8].copy_from_slice(V8_MAGIC);
-        output[8..10].copy_from_slice(&V8_VERSION.to_be_bytes());
-        output[10..12].copy_from_slice(&(V8_HEADER_BYTES as u16).to_be_bytes());
-        ensure!(
-            self.header.flags & !crate::wal::v8::codec::WAL_V8_HEADER_KNOWN_FLAGS == 0,
-            "unknown v8 PITR seal WAL header flags"
-        );
-        output[12..14].copy_from_slice(&crate::wal::format::WAL_FORMAT_VERSION_V8.to_be_bytes());
-        output[14..16].copy_from_slice(&self.header.flags.to_be_bytes());
-        output[16..32].copy_from_slice(&self.header.timeline_id.0);
-        output[32..48].copy_from_slice(&self.header.archive_epoch_id.0);
-        output[48..56].copy_from_slice(&self.header.segment_id.0.to_be_bytes());
-        match self.header.predecessor {
-            ChainAnchor::Genesis { archive_epoch_id } => ensure!(
-                archive_epoch_id == self.header.archive_epoch_id,
-                "v8 seal genesis predecessor epoch mismatch"
-            ),
-            ChainAnchor::Segment(anchor) => {
-                output[56] = 1;
-                output[64..72].copy_from_slice(&anchor.segment_id.0.to_be_bytes());
-                output[72..104].copy_from_slice(&anchor.wal_digest);
-                output[104..136].copy_from_slice(&anchor.seal_digest);
-            }
-        }
-        output[136..152].copy_from_slice(&self.header.incarnation);
-        output[152..160].copy_from_slice(&self.boundary.active.ticket_end.to_be_bytes());
-        output[160..168].copy_from_slice(&self.boundary.active.durable_end.to_be_bytes());
-        output[168..176].copy_from_slice(&self.boundary.active.last_commit_ts.to_be_bytes());
-        output[176..208].copy_from_slice(&self.boundary.active.prefix_digest);
-        output[208..216].copy_from_slice(&self.boundary.sealed_end.to_be_bytes());
-        output[216..248].copy_from_slice(&self.boundary.terminal_frontier_digest);
-        output[248..280].copy_from_slice(&self.boundary.wal_digest);
-        let count = u64::try_from(self.entries.len())?;
-        output[280..288].copy_from_slice(&count.to_be_bytes());
-        output[288..296].copy_from_slice(
-            &self
-                .entries
-                .first()
-                .map_or(0, |entry| entry.commit_ts)
-                .to_be_bytes(),
-        );
-        output[296..304].copy_from_slice(
-            &self
-                .entries
-                .last()
-                .map_or(0, |entry| entry.commit_ts)
-                .to_be_bytes(),
-        );
-        output[304..312].copy_from_slice(&u64::try_from(body_len)?.to_be_bytes());
-
         let mut offset = V8_HEADER_BYTES;
         for entry in &self.entries {
-            output[offset..offset + 8].copy_from_slice(&entry.ticket.to_be_bytes());
-            output[offset + 8..offset + 16].copy_from_slice(&entry.first_data_offset.to_be_bytes());
-            output[offset + 16..offset + 24].copy_from_slice(&entry.commit_ts.to_be_bytes());
-            output[offset + 24..offset + 32].copy_from_slice(&entry.recorded_at.secs.to_be_bytes());
-            output[offset + 32..offset + 36]
-                .copy_from_slice(&entry.recorded_at.nanos.to_be_bytes());
-            if let Some(packed_index) = entry.packed_record_index {
-                output[offset + 36] = 1;
-                output[offset + 37] = 0;
-                output[offset + 38..offset + 40].copy_from_slice(&packed_index.to_be_bytes());
-            }
+            let encoded = Self::encode_v8_seal_entry(entry);
+            output[offset..offset + V8_ENTRY_BYTES].copy_from_slice(&encoded);
             offset += V8_ENTRY_BYTES;
         }
         let index_crc = crc32fast::hash(&output[V8_HEADER_BYTES..]);
-        output[312..316].copy_from_slice(&index_crc.to_be_bytes());
-        let header_crc = crc32fast::hash(&output[8..316]);
-        output[316..320].copy_from_slice(&header_crc.to_be_bytes());
+        Self::write_v8_seal_header(
+            &self.header,
+            &self.boundary,
+            &self.entries,
+            body_len,
+            index_crc,
+            &mut output[..V8_HEADER_BYTES],
+        )?;
 
         Ok(output)
     }
@@ -1645,7 +1672,7 @@ impl V8Seal {
         Ok(seal)
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate_header_and_boundary(&self) -> Result<()> {
         use crate::wal::v8::codec::WAL_V8_FRAME_LEN;
 
         self.boundary.validate()?;
@@ -1704,6 +1731,13 @@ impl V8Seal {
                 "empty v8 PITR seal prefix digest differs from its header"
             );
         }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        use crate::wal::v8::codec::WAL_V8_FRAME_LEN;
+
+        self.validate_header_and_boundary()?;
 
         let terminal_offset = self
             .boundary
@@ -2011,6 +2045,8 @@ pub(crate) struct V8IncrementalSealState {
     checkpoints: VecDeque<IncrementalV8Checkpoint>,
     last_recorded_at: Option<RecordedAt>,
     entries: Vec<V8SealEntry>,
+    encoded_bytes: Vec<u8>,
+    index_crc: crc32fast::Hasher,
     limits: crate::pitr::WalV5Limits,
     failed: bool,
     #[cfg(all(test, feature = "bench"))]
@@ -2102,6 +2138,8 @@ impl V8IncrementalSealState {
             checkpoints,
             last_recorded_at: None,
             entries: Vec::new(),
+            encoded_bytes: vec![0_u8; V8_HEADER_BYTES],
+            index_crc: crc32fast::Hasher::new(),
             limits,
             failed: false,
             #[cfg(all(test, feature = "bench"))]
@@ -2144,16 +2182,30 @@ impl V8IncrementalSealState {
         u64::try_from(self.entries.len()).unwrap_or(u64::MAX)
     }
 
+    #[inline]
+    fn push_entry(&mut self, entry: V8SealEntry) {
+        let encoded = V8Seal::encode_v8_seal_entry(&entry);
+        self.encoded_bytes.extend_from_slice(&encoded);
+        self.index_crc.update(&encoded);
+        self.entries.push(entry);
+    }
+
     pub(crate) fn estimated_memory_bytes(&self) -> u64 {
         let entries_bytes = self
             .entries
             .capacity()
             .saturating_mul(std::mem::size_of::<V8SealEntry>());
+        let encoded_bytes = self.encoded_bytes.capacity();
         let checkpoints_bytes = self
             .checkpoints
             .capacity()
             .saturating_mul(std::mem::size_of::<IncrementalV8Checkpoint>());
-        u64::try_from(entries_bytes.saturating_add(checkpoints_bytes)).unwrap_or(u64::MAX)
+        u64::try_from(
+            entries_bytes
+                .saturating_add(encoded_bytes)
+                .saturating_add(checkpoints_bytes),
+        )
+        .unwrap_or(u64::MAX)
     }
 
     /// Compute a conservative upper bound on the peak heap memory required to
@@ -2200,6 +2252,19 @@ impl V8IncrementalSealState {
                 .checked_mul(2)
                 .and_then(|count| count.checked_mul(entry_size))
                 .ok_or_else(|| anyhow::anyhow!("v8 incremental seal entries bound overflows"))?
+        } else {
+            0
+        };
+        let encoded_len = u64::try_from(self.encoded_bytes.len())?;
+        let encoded_cap = u64::try_from(self.encoded_bytes.capacity())?;
+        let encoded_needed = max_new_tickets
+            .checked_mul(u64::try_from(V8_ENTRY_BYTES)?)
+            .and_then(|bytes| encoded_len.checked_add(bytes))
+            .ok_or_else(|| anyhow::anyhow!("v8 incremental seal encoded bound overflows"))?;
+        let encoded_realloc_peak = if encoded_needed > encoded_cap {
+            encoded_needed
+                .checked_mul(2)
+                .ok_or_else(|| anyhow::anyhow!("v8 incremental seal encoded bound overflows"))?
         } else {
             0
         };
@@ -2257,6 +2322,7 @@ impl V8IncrementalSealState {
 
         old_resident
             .checked_add(entries_realloc_peak)
+            .and_then(|bytes| bytes.checked_add(encoded_realloc_peak))
             .and_then(|bytes| bytes.checked_add(checkpoints_realloc_peak))
             .and_then(|bytes| bytes.checked_add(packed_page_temp))
             .and_then(|bytes| bytes.checked_add(batch_decode_scratch))
@@ -2573,13 +2639,16 @@ impl V8IncrementalSealState {
                     self.entries
                         .try_reserve(1)
                         .context("reserve v8 incremental seal entry")?;
+                    self.encoded_bytes
+                        .try_reserve(V8_ENTRY_BYTES)
+                        .context("reserve v8 incremental seal encoded entry")?;
                     self.checkpoints.push_back(IncrementalV8Checkpoint {
                         data_start: frame_offset,
                         data_end: batch_end,
                         last_commit_ts: logical_header.commit_ts,
                         prefix_digest,
                     });
-                    self.entries.push(V8SealEntry {
+                    self.push_entry(V8SealEntry {
                         ticket: expected_ticket,
                         first_data_offset: frame_offset,
                         packed_record_index: None,
@@ -2736,6 +2805,13 @@ impl V8IncrementalSealState {
                     self.entries
                         .try_reserve(page_entries.len())
                         .context("reserve v8 incremental seal entries for packed page")?;
+                    let encoded_add = page_entries
+                        .len()
+                        .checked_mul(V8_ENTRY_BYTES)
+                        .context("v8 incremental seal packed page encoded length overflows")?;
+                    self.encoded_bytes
+                        .try_reserve(encoded_add)
+                        .context("reserve v8 incremental seal encoded entries for packed page")?;
                     #[cfg(all(test, feature = "bench"))]
                     let t_sha = self.measure_phases.then(std::time::Instant::now);
                     self.wal_hasher.update(frame_bytes);
@@ -2747,7 +2823,9 @@ impl V8IncrementalSealState {
                             .saturating_add(elapsed_ns_since(t_sha));
                     }
                     self.checkpoints.extend(page_checkpoints.drain(..));
-                    self.entries.append(&mut page_entries);
+                    for entry in page_entries.drain(..) {
+                        self.push_entry(entry);
+                    }
                     self.last_recorded_at = prev_recorded_at;
                     self.cursor = page_end;
                 }
@@ -2898,10 +2976,31 @@ impl V8IncrementalSealState {
             },
             entries: self.entries,
         };
-        // `V8Seal::encode` validates the seal as its first step.
         #[cfg(all(test, feature = "bench"))]
         let t_encode = self.measure_phases.then(std::time::Instant::now);
-        let bytes = seal.encode()?;
+        seal.validate_header_and_boundary()?;
+        let body_len = seal
+            .entries
+            .len()
+            .checked_mul(V8_ENTRY_BYTES)
+            .ok_or_else(|| anyhow::anyhow!("v8 PITR seal index length overflows"))?;
+        let total_len = V8_HEADER_BYTES
+            .checked_add(body_len)
+            .ok_or_else(|| anyhow::anyhow!("v8 PITR seal length overflows"))?;
+        let mut bytes = self.encoded_bytes;
+        ensure!(
+            bytes.len() == total_len,
+            "v8 PITR incremental seal buffer length differs from entry count"
+        );
+        let index_crc = self.index_crc.finalize();
+        V8Seal::write_v8_seal_header(
+            &seal.header,
+            &seal.boundary,
+            &seal.entries,
+            body_len,
+            index_crc,
+            &mut bytes[..V8_HEADER_BYTES],
+        )?;
         #[cfg(all(test, feature = "bench"))]
         if self.measure_phases {
             self.phase_timings.finish_encode_ns = self
@@ -2913,6 +3012,10 @@ impl V8IncrementalSealState {
         {
             #[cfg(all(test, feature = "bench"))]
             let t_rt = self.measure_phases.then(std::time::Instant::now);
+            ensure!(
+                bytes == seal.encode()?,
+                "v8 PITR incremental seal bytes differ from V8Seal::encode"
+            );
             ensure!(
                 V8Seal::decode(&bytes, sealed_end)? == seal,
                 "v8 PITR seal codec round-trip mismatch"
@@ -3604,6 +3707,30 @@ impl V8IncrementalSealState {
             self.failed = true;
             return Err(err);
         }
+        let encoded_add = match total_records
+            .checked_mul(V8_ENTRY_BYTES)
+            .context("v8 incremental seal packed run encoded length overflows")
+        {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                main_batch.clear();
+                aux_batch_done.clear();
+                aux.spare_batch = aux_batch_done;
+                self.failed = true;
+                return Err(err);
+            }
+        };
+        if let Err(err) = self
+            .encoded_bytes
+            .try_reserve(encoded_add)
+            .context("reserve v8 incremental seal encoded entries for packed run")
+        {
+            main_batch.clear();
+            aux_batch_done.clear();
+            aux.spare_batch = aux_batch_done;
+            self.failed = true;
+            return Err(err);
+        }
 
         let merge_result: Result<()> = (|| {
             let mut prev_checkpoint = *self
@@ -3664,7 +3791,7 @@ impl V8IncrementalSealState {
                     prev_checkpoint = checkpoint;
                     prev_recorded_at = Some(rec.recorded_at);
                     self.checkpoints.push_back(checkpoint);
-                    self.entries.push(V8SealEntry {
+                    self.push_entry(V8SealEntry {
                         ticket,
                         first_data_offset: frame.frame_offset,
                         packed_record_index: Some(u16::try_from(idx)?),
@@ -9033,6 +9160,251 @@ mod tests {
                 .finish(&mut f, sealed_end, active, header.predecessor)?;
         assert_eq!(seal, expected_seal);
         assert_eq!(bytes, expected_bytes);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v8_incremental_seal_matches_encode_byte_for_byte_empty_data_and_packed() -> Result<()> {
+        use std::io::Cursor;
+
+        use crate::wal::v8::{
+            codec::{
+                WAL_V8_HEADER_FLAG_PACKED_DATA, WalV8DataFragmentHeader, WalV8Frontier,
+                WalV8Header, decode_frame_structural, encode_data_fragment_frame_into,
+                encode_frontier_successor, encode_generation_zero_frontier,
+                encode_packed_data_frame_into, frame_record_digest,
+            },
+            digest,
+        };
+
+        let header_len = crate::wal::v8::WAL_V8_HEADER_LEN as u64;
+        let frame_len = WAL_V8_FRAME_LEN as u64;
+        let limits = crate::pitr::LIVE_WAL_V5_LIMITS;
+
+        // 1) Empty segment (generation-zero frontier only).
+        let empty_header = WalV8Header {
+            timeline_id: crate::pitr::TimelineId([1; 16]),
+            archive_epoch_id: crate::pitr::ArchiveEpochId([2; 16]),
+            segment_id: crate::pitr::SegmentId(30),
+            predecessor: ChainAnchor::Genesis {
+                archive_epoch_id: crate::pitr::ArchiveEpochId([2; 16]),
+            },
+            incarnation: [3; 16],
+            flags: 0,
+        };
+        let e_phys = empty_header.physical_digest()?;
+        let e_p0 = empty_header.initial_prefix_digest()?;
+        let e_f0 = encode_generation_zero_frontier(e_phys, e_p0)?;
+        let mut empty_wal = Vec::new();
+        empty_wal.extend_from_slice(&empty_header.encode()?);
+        empty_wal.extend_from_slice(&e_f0);
+        let empty_end = u64::try_from(empty_wal.len())?;
+        let empty_active = ActiveBoundary {
+            timeline_id: empty_header.timeline_id.0,
+            archive_epoch_id: empty_header.archive_epoch_id.0,
+            segment_id: empty_header.segment_id.0,
+            incarnation: empty_header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            ticket_end: 0,
+            durable_end: header_len,
+            last_commit_ts: 0,
+            prefix_digest: e_p0,
+            wal_header_flags: 0,
+        };
+        let mut empty_reader = Cursor::new(&empty_wal);
+        let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
+            &mut empty_reader,
+            empty_end,
+            empty_active,
+            empty_header.predecessor,
+        )?;
+        let mut empty_inc_reader = Cursor::new(&empty_wal);
+        let empty_inc =
+            V8IncrementalSealState::new(&mut empty_inc_reader, empty_header.predecessor, limits)?;
+        let (inc_seal, inc_bytes) = empty_inc.finish(
+            &mut empty_inc_reader,
+            empty_end,
+            empty_active,
+            empty_header.predecessor,
+        )?;
+        assert_eq!(inc_seal, expected_seal);
+        assert_eq!(inc_bytes, expected_bytes);
+        assert_eq!(inc_bytes, expected_seal.encode()?);
+
+        // 2) Ordinary DATA segment.
+        let data_header = WalV8Header {
+            segment_id: crate::pitr::SegmentId(31),
+            ..empty_header
+        };
+        let d_phys = data_header.physical_digest()?;
+        let d_p0 = data_header.initial_prefix_digest()?;
+        let d_f0_bytes = encode_generation_zero_frontier(d_phys, d_p0)?;
+        let d_f0 = WalV8Frontier::decode_body(
+            &decode_frame_structural(&d_f0_bytes, header_len, &d_phys, &d_p0)?.body,
+        )?;
+        let d_f0_digest = frame_record_digest(&d_f0_bytes)?;
+        let (dr0, _, dd0) = encode_v8_test_record(0, 10)?;
+        let (dr1, _, dd1) = encode_v8_test_record(1, 20)?;
+        let dp1 = digest::advance_prefix(&d_p0, 0, u64::try_from(dr0.len())?, &dd0);
+        let dp2 = digest::advance_prefix(&dp1, 1, u64::try_from(dr1.len())?, &dd1);
+        let d0_off = header_len + frame_len;
+        let d1_off = d0_off + frame_len;
+        let df1_off = d1_off + frame_len;
+        let mut df0_frame = vec![0_u8; WAL_V8_FRAME_LEN];
+        encode_data_fragment_frame_into::<true>(
+            d_phys,
+            d_p0,
+            d0_off,
+            WalV8DataFragmentHeader {
+                segment_ticket: 0,
+                fragment_index: 0,
+                fragment_count: 1,
+                batch_bytes: u64::try_from(dr0.len())?,
+            },
+            &dr0,
+            &mut df0_frame,
+        )?;
+        let mut df1_frame = vec![0_u8; WAL_V8_FRAME_LEN];
+        encode_data_fragment_frame_into::<true>(
+            d_phys,
+            d_p0,
+            d1_off,
+            WalV8DataFragmentHeader {
+                segment_ticket: 1,
+                fragment_index: 0,
+                fragment_count: 1,
+                batch_bytes: u64::try_from(dr1.len())?,
+            },
+            &dr1,
+            &mut df1_frame,
+        )?;
+        let d_f1 = WalV8Frontier {
+            generation: 1,
+            ticket_end: 2,
+            durable_end: df1_off,
+            last_commit_ts: 20,
+            prefix_digest: dp2,
+            previous_frontier_offset: header_len,
+            previous_frontier_digest: d_f0_digest,
+        };
+        let d_f1_bytes =
+            encode_frontier_successor(d_f1, d_f0, header_len, &d_f0_digest, df1_off, d_phys, d_p0)?;
+        let mut data_wal = Vec::new();
+        data_wal.extend_from_slice(&data_header.encode()?);
+        data_wal.extend_from_slice(&d_f0_bytes);
+        data_wal.extend_from_slice(&df0_frame);
+        data_wal.extend_from_slice(&df1_frame);
+        data_wal.extend_from_slice(&d_f1_bytes);
+        let data_end = u64::try_from(data_wal.len())?;
+        let data_active = ActiveBoundary {
+            timeline_id: data_header.timeline_id.0,
+            archive_epoch_id: data_header.archive_epoch_id.0,
+            segment_id: data_header.segment_id.0,
+            incarnation: data_header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            ticket_end: 2,
+            durable_end: df1_off,
+            last_commit_ts: 20,
+            prefix_digest: dp2,
+            wal_header_flags: 0,
+        };
+        let mut data_reader = Cursor::new(&data_wal);
+        let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
+            &mut data_reader,
+            data_end,
+            data_active,
+            data_header.predecessor,
+        )?;
+        let mut data_inc_reader = Cursor::new(&data_wal);
+        let data_inc =
+            V8IncrementalSealState::new(&mut data_inc_reader, data_header.predecessor, limits)?;
+        let (inc_seal, inc_bytes) = data_inc.finish(
+            &mut data_inc_reader,
+            data_end,
+            data_active,
+            data_header.predecessor,
+        )?;
+        assert_eq!(inc_seal, expected_seal);
+        assert_eq!(inc_bytes, expected_bytes);
+        assert_eq!(inc_bytes, expected_seal.encode()?);
+
+        // 3) PACKED_DATA segment.
+        let packed_header = WalV8Header {
+            segment_id: crate::pitr::SegmentId(32),
+            flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+            ..empty_header
+        };
+        let p_phys = packed_header.physical_digest()?;
+        let p_p0 = packed_header.initial_prefix_digest()?;
+        let p_f0_bytes = encode_generation_zero_frontier(p_phys, p_p0)?;
+        let p_f0 = WalV8Frontier::decode_body(
+            &decode_frame_structural(&p_f0_bytes, header_len, &p_phys, &p_p0)?.body,
+        )?;
+        let p_f0_digest = frame_record_digest(&p_f0_bytes)?;
+        let (pr0, _, pd0) = encode_v8_test_record(0, 100)?;
+        let (pr1, _, pd1) = encode_v8_test_record(1, 200)?;
+        let pp1 = digest::advance_prefix(&p_p0, 0, u64::try_from(pr0.len())?, &pd0);
+        let pp2 = digest::advance_prefix(&pp1, 1, u64::try_from(pr1.len())?, &pd1);
+        let p0_off = header_len + frame_len;
+        let pf1_off = p0_off + frame_len;
+        let mut p_frame = vec![0_u8; WAL_V8_FRAME_LEN];
+        encode_packed_data_frame_into::<true>(
+            p_phys,
+            p_p0,
+            p0_off,
+            0,
+            &[pr0.as_slice(), pr1.as_slice()],
+            &mut p_frame,
+        )?;
+        let p_f1 = WalV8Frontier {
+            generation: 1,
+            ticket_end: 2,
+            durable_end: pf1_off,
+            last_commit_ts: 200,
+            prefix_digest: pp2,
+            previous_frontier_offset: header_len,
+            previous_frontier_digest: p_f0_digest,
+        };
+        let p_f1_bytes =
+            encode_frontier_successor(p_f1, p_f0, header_len, &p_f0_digest, pf1_off, p_phys, p_p0)?;
+        let mut packed_wal = Vec::new();
+        packed_wal.extend_from_slice(&packed_header.encode()?);
+        packed_wal.extend_from_slice(&p_f0_bytes);
+        packed_wal.extend_from_slice(&p_frame);
+        packed_wal.extend_from_slice(&p_f1_bytes);
+        let packed_end = u64::try_from(packed_wal.len())?;
+        let packed_active = ActiveBoundary {
+            timeline_id: packed_header.timeline_id.0,
+            archive_epoch_id: packed_header.archive_epoch_id.0,
+            segment_id: packed_header.segment_id.0,
+            incarnation: packed_header.incarnation,
+            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+            ticket_end: 2,
+            durable_end: pf1_off,
+            last_commit_ts: 200,
+            prefix_digest: pp2,
+            wal_header_flags: WAL_V8_HEADER_FLAG_PACKED_DATA,
+        };
+        let mut packed_reader = Cursor::new(&packed_wal);
+        let (expected_seal, expected_bytes) = build_v8_seal_from_reader(
+            &mut packed_reader,
+            packed_end,
+            packed_active,
+            packed_header.predecessor,
+        )?;
+        let mut packed_inc_reader = Cursor::new(&packed_wal);
+        let packed_inc =
+            V8IncrementalSealState::new(&mut packed_inc_reader, packed_header.predecessor, limits)?;
+        let (inc_seal, inc_bytes) = packed_inc.finish(
+            &mut packed_inc_reader,
+            packed_end,
+            packed_active,
+            packed_header.predecessor,
+        )?;
+        assert_eq!(inc_seal, expected_seal);
+        assert_eq!(inc_bytes, expected_bytes);
+        assert_eq!(inc_bytes, expected_seal.encode()?);
         Ok(())
     }
 }
