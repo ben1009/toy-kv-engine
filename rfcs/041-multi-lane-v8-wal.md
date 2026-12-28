@@ -12,8 +12,8 @@ Single-lane V8 Parallel WAL (`NativeAsync`, `W=512`, `P=4`, `PointOnlyLookahead`
 
 | Metric (Z3 `z3-highmem-16-highlssd`, Single NVMe `ext4 rw,noatime`) | Verified Result | Source |
 | --- | --- | --- |
-| Pure WAL steady-state (`C512`, `1 KiB`, `T12`, Release) | **~309k TPS** (313.1k peak), **2,978 ns/op** worker CPU (~95–98% of 1 core) | PR #913 |
-| 10 s PITR rotation (`C512`, `1 KiB`, `T12`, Release) | **~269.7k TPS** | PR #913 |
+| Pure WAL steady-state (`C512`, `1 KiB`, `T12`, Release) | **~309k TPS** (313.1k peak), **2,978 ns/op** worker CPU (~92–94% of 1 core: 91.58%–92.82% Release, 94.05% bench diag) | PR #913 |
+| 10 s PITR rotation (`C512`, `1 KiB`, `T8`, Release) | **~269.7k TPS** | PR #913 |
 | `1 GiB` PITR rotation gate pause (`C1024`, `1 KiB`, diagnostic) | **25.078 ms** mean (**24.098 ms** min floor), **0** ops `>50 ms` | PR #920 / #921 |
 | Remaining SHA-NI `SHA-256` inside `1 GiB` rotation gate | **20.315 ms** (**~81%** of gate pause; 28.81 MB `.seal` file) | PR #920 / #921 |
 | Single-NVMe utilization during rotation workloads | **~780–880 MiB/s** at average **QD ~2.8–3.8** | PR #921 |
@@ -129,10 +129,27 @@ current_ts      = max(recovered_commit_ts across all lanes)
 next_to_publish = current_ts + 1
 ```
 
-### PITR Recovery Points & Restore
+### PITR Recovery Points, Per-Lane Chaining & Restore Watermark
 
-- **Consistent recovery point (`create_recovery_point`)**: drains commit admission (`stop_commit_admission`), seals all `L` lanes at one consistent barrier, and persists the multi-lane manifest snapshot.
-- **PITR restore (`restore_to_ts`)**: replays sealed segments from all `L` lanes with records `<= target_commit_ts`, applying entries in ascending `commit_ts` order (k-way merge across lanes, or direct MVCC insertion keyed by `(user_key, commit_ts)`).
+- **Per-lane chain & global segment IDs**:
+  - `ChainAnchor::Segment` is **per-lane chained**: segment `k` on lane `l`
+    anchors only to lane `l`'s preceding segment (`seal_digest`), keeping M3
+    independent per-lane rotation completely decoupled.
+  - `segment_id` remains **globally monotonically allocated** from
+    `pitr_next_segment_id` to prevent cross-lane catalog or directory
+    collisions.
+- **Consistent recovery point (`create_recovery_point`)**: drains commit
+  admission (`stop_commit_admission`), seals all `L` lanes at one consistent
+  barrier, and persists the multi-lane manifest snapshot.
+- **Archive safe-restore watermark (`restore_to_ts(T)`)**: for non-barrier
+  archive restore, the maximum safely recoverable timestamp is
+  **`min_{l in 0..L}(archived_max_ts_l)`** (the minimum archived high-water
+  mark across all `L` lanes) — or an explicit `create_recovery_point` barrier
+  — never `max`. If lane 0 is archived through `T = 1000` while lane 1 is only
+  archived through `T = 999`, restoring to `1000` would silently drop committed
+  writes on lane 1. Restore replays sealed segments from all `L` lanes with
+  records `<= target_commit_ts` in ascending `commit_ts` order (k-way merge
+  across lanes, or direct MVCC insertion keyed by `(user_key, commit_ts)`).
 
 ## 4. Wire Format, Header Flags, Manifest & Rotation
 
@@ -159,12 +176,25 @@ Validation invariants:
 - Older binaries fail closed immediately on **both** `flags` and `bytes 10..12` before any recovery scan or file mutation.
 - `WalV8Header::decode` must clear V8-specific fields (`flags` and `bytes 10..12`) in its temporary V5 projection buffer before calling `decode_v5_file_header(&v5_projection)`.
 
-### File Naming & Multi-NVMe Placement
+### `.seal` Sidecar Header Binding (`V8Seal`)
+
+`V8Seal::decode` (`kv-engine/src/pitr/seal.rs`) reconstructs `WalV8Header` from the 320 B `.seal` header, and both `V8IncrementalSealState` and recovery verify `seal.header == wal_header`. Therefore the `.seal` header must bind lane identity alongside `flags` (currently at `14..16`):
+
+- Reuse two of the 7 reserved zero bytes at `bytes[57..64]` (`seal.rs:1531`):
+  - `byte 57`: `lane_id: u8`
+  - `byte 58`: `lane_count: u8`
+  - `bytes 59..64`: remain `0`
+- When `WAL_V8_HEADER_FLAG_MULTI_LANE` is **unset** (`L = 1`), `bytes[57..59]` **must** be `[0, 0]`, keeping single-lane `.seal` files **100% byte-for-byte identical**.
+- `V8Seal::decode` / `validate` enforces consistency between `WAL_V8_HEADER_FLAG_MULTI_LANE` and `bytes[57..59]` (`lane_count >= 2 && lane_id < lane_count` when set).
+- Pre-RFC-041 readers fail closed on `"nonzero v8 PITR seal reserved field"`.
+
+### File Naming, Temp Files & Multi-NVMe Placement
 
 - Single-lane (`L = 1`): unchanged `pitr-{segment_id:020}.wal` / `.seal` under `self.path`.
 - Multi-lane (`L >= 2`): lane `l` stores its files under `lane_dir[l % lane_dirs.len()]` (defaulting to `self.path` when `wal_v8_lane_dirs` is empty) using:
-  - `pitr-l{lane_id:02}-{segment_id:020}.wal` (and `.wal.tmp`)
-  - `pitr-l{lane_id:02}-{segment_id:020}.seal` (and `.seal.tmp`)
+  - `pitr-l{lane_id:02}-{segment_id:020}.wal` and `pitr-l{lane_id:02}-{segment_id:020}.seal`
+  - Hidden staged temp files matching `StagedPitrFile` (`pitr/segment.rs`): `.pitr-l{lane_id:02}-{segment_id:020}.{wal|seal}.tmp-{pid}-{seq}`
+- On startup recovery, `cleanup_pitr_temp_files` must recognize the `pitr-l{lane_id:02}-` prefix and scan **every** directory listed in `wal_v8_lane_dirs`.
 - This enables direct multi-NVMe striping (e.g., lane 0 → `/mnt/nvme1`, lane 1 → `/mnt/nvme2` on Z3) without `mdadm` RAID0 overhead.
 
 ### PITR Manifest (`PITR_MANIFEST_FORMAT_VERSION = 11`)
@@ -187,6 +217,12 @@ Bump `PITR_MANIFEST_FORMAT_VERSION` in `kv-engine/src/pitr/manifest.rs:18` from 
   2. Drain only lane `l`'s in-flight tickets (other lanes continue committing and publishing).
   3. Seal lane `l` (using S1+S2+S3 incremental + parallel staging), install its successor segment, and clear `Rotating`.
   4. Global `stop_commit_admission` is reserved strictly for `create_recovery_point`, `MemTable` flush, and `close`.
+
+Because current V8 rotation binds one `MemTable` 1:1 to one WAL segment via `force_freeze_with_sealed_v8_successor_locked`, M3 requires three decoupling invariants:
+
+1. **Multi-segment pinning**: a single active `MemTable` spans sealed old segments plus new active segments across lanes. `Reclaimable` checks and `MaintenanceCache` (PR #910) must track the full `(lane_id, segment_id)` set pinned by each `MemTable` and retain all associated old segments until flush completes.
+2. **Freeze-free per-lane slot swap**: `MemTable`'s `L` lane slots support independent atomic replacement (e.g., per-slot `ArcSwap`), allowing the `L - 1` non-rotating lanes to continue writing without freezing the `MemTable`.
+3. **`CreditSync` / `Rotating` deadlock-free handshake**: if a writer acquires a `CreditSync` token on lane `l` just before lane `l` transitions to `Rotating` (before sequencer admission), lane `l`'s `admit` returns a retryable error. The writer drops lane `l`'s credit and re-enters the lane selector to reroute to a healthy lane, preventing circular wait between `CreditSync` holders and the `Rotating` drain.
 
 Because `next_to_publish` waits on all in-flight timestamps across lanes, draining only lane `l`'s already-admitted tickets (which finish within milliseconds) removes the global 25 ms `.seal` SHA-256 stall from active client traffic.
 
