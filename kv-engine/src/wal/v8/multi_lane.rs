@@ -36,7 +36,13 @@ thread_local! {
 
 /// Resolve the effective V8 WAL lane count from options and `TOYKV_WAL_V8_LANES`.
 pub(crate) fn resolve_wal_v8_lane_count(configured: usize) -> Result<u8> {
-    let env_override = std::env::var(TOYKV_WAL_V8_LANES_ENV).ok();
+    let env_override = match std::env::var(TOYKV_WAL_V8_LANES_ENV) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{TOYKV_WAL_V8_LANES_ENV} must be valid UTF-8");
+        }
+    };
     resolve_wal_v8_lane_count_with_env(configured, env_override.as_deref())
 }
 
@@ -109,7 +115,7 @@ impl LaneAvailability {
 pub(crate) enum LaneSelectionError {
     NoLanes,
     AllLanesUnavailable,
-    AllLanesPoisoned,
+    LanePoisoned,
 }
 
 impl fmt::Display for LaneSelectionError {
@@ -119,7 +125,7 @@ impl fmt::Display for LaneSelectionError {
             Self::AllLanesUnavailable => {
                 write!(f, "all multi-lane V8 WAL lanes are unavailable for routing")
             }
-            Self::AllLanesPoisoned => write!(f, "all multi-lane V8 WAL lanes are poisoned"),
+            Self::LanePoisoned => write!(f, "a multi-lane V8 WAL lane is poisoned"),
         }
     }
 }
@@ -159,34 +165,28 @@ impl LaneSelector {
         }
 
         let start = preferred % lane_count;
+        let mut first_with_credit = None;
         let mut first_routable = None;
-        let mut any_poisoned = false;
         for offset in 0..lane_count {
             let idx = (start + offset) % lane_count;
             let state = probe(idx);
             if state.poisoned {
-                any_poisoned = true;
-                continue;
+                return Err(LaneSelectionError::LanePoisoned);
             }
             if !state.routable {
                 continue;
             }
-            if state.available_credit_tickets > 0 {
-                return Ok(idx);
+            if state.available_credit_tickets > 0 && first_with_credit.is_none() {
+                first_with_credit = Some(idx);
             }
             if first_routable.is_none() {
                 first_routable = Some(idx);
             }
         }
 
-        if let Some(idx) = first_routable {
-            return Ok(idx);
-        }
-        if any_poisoned {
-            return Err(LaneSelectionError::AllLanesPoisoned);
-        }
-
-        Err(LaneSelectionError::AllLanesUnavailable)
+        first_with_credit
+            .or(first_routable)
+            .ok_or(LaneSelectionError::AllLanesUnavailable)
     }
 }
 
@@ -297,6 +297,9 @@ impl MultiLaneV8Wal {
         &self,
         preferred: usize,
     ) -> std::result::Result<(u8, &Arc<WalV8ParallelOwner>), LaneSelectionError> {
+        if self.any_poisoned() {
+            return Err(LaneSelectionError::LanePoisoned);
+        }
         let idx = self
             .selector
             .select_from(self.lanes.len(), preferred, |i| {
@@ -365,10 +368,12 @@ impl MultiLaneV8Wal {
     /// Mark every lane closed and stop all lane durability drivers without
     /// skipping remaining lanes when an earlier lane returns an error.
     pub(crate) fn close_all(&self) -> Result<()> {
-        let mut first_error = None;
         for slot in &self.lanes {
             slot.availability
                 .store(LaneAvailability::Closed as u8, Ordering::Release);
+        }
+        let mut first_error = None;
+        for slot in &self.lanes {
             if let Err(error) = slot.owner.close_segment_driver()
                 && first_error.is_none()
             {
@@ -522,17 +527,12 @@ mod tests {
             .unwrap();
         assert_eq!(fallback, 2);
 
-        // Skip rotating/draining/closed/poisoned lanes.
+        // Skip rotating/draining/closed lanes.
         let failover = selector
             .select_from(4, 0, |i| match i {
-                0 => LaneProbe {
+                0 | 1 => LaneProbe {
                     routable: false,
                     poisoned: false,
-                    available_credit_tickets: 100,
-                },
-                1 => LaneProbe {
-                    routable: true,
-                    poisoned: true,
                     available_credit_tickets: 100,
                 },
                 _ => LaneProbe {
@@ -554,14 +554,22 @@ mod tests {
             Err(LaneSelectionError::AllLanesUnavailable)
         );
 
-        // At least one poisoned and no routable healthy lane.
+        // Fail closed if any lane is poisoned, whether preferred or non-preferred.
         assert_eq!(
             selector.select_from(2, 0, |i| LaneProbe {
-                routable: i == 1,
+                routable: true,
+                poisoned: i == 0,
+                available_credit_tickets: 10,
+            }),
+            Err(LaneSelectionError::LanePoisoned)
+        );
+        assert_eq!(
+            selector.select_from(2, 0, |i| LaneProbe {
+                routable: true,
                 poisoned: i == 1,
                 available_credit_tickets: 10,
             }),
-            Err(LaneSelectionError::AllLanesPoisoned)
+            Err(LaneSelectionError::LanePoisoned)
         );
     }
 
