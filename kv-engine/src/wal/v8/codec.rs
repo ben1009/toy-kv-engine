@@ -1937,15 +1937,26 @@ mod tests {
         );
 
         let unknown = WalV8Header {
-            flags: 0x0002,
+            flags: 0x0004,
             ..base
         };
-        assert!(unknown.encode().is_err());
+        assert!(
+            unknown
+                .encode()
+                .unwrap_err()
+                .to_string()
+                .contains("unknown v8 WAL flags")
+        );
         let mut unknown_bytes = base_bytes;
-        unknown_bytes[6..8].copy_from_slice(&0x0002_u16.to_be_bytes());
+        unknown_bytes[6..8].copy_from_slice(&0x0004_u16.to_be_bytes());
         let crc = crc32fast::hash(&unknown_bytes[..144]);
         unknown_bytes[144..148].copy_from_slice(&crc.to_be_bytes());
-        assert!(WalV8Header::decode(&unknown_bytes).is_err());
+        assert!(
+            WalV8Header::decode(&unknown_bytes)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown v8 WAL flags")
+        );
 
         Ok(())
     }

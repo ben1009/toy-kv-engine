@@ -1377,10 +1377,18 @@ fn encode_immutable_boundary(
     put_bytes(out, &boundary.wal_digest);
     if include_v8_header_flags {
         put_u16(out, active.wal_header_flags);
+        if active.wal_header_flags & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE != 0 {
+            out.push(active.lane_id);
+            out.push(active.lane_count);
+        }
     } else {
         ensure!(
             active.wal_header_flags == 0,
             "v8 header flags require catalog v2 frame"
+        );
+        ensure!(
+            active.lane_id == 0 && active.lane_count == 0,
+            "v8 lane identity requires catalog v2 frame"
         );
     }
 
@@ -1403,10 +1411,16 @@ fn decode_immutable_boundary(
     let sealed_end = cursor.u64()?;
     let terminal_frontier_digest = cursor.fixed()?;
     let wal_digest = cursor.fixed()?;
-    let wal_header_flags = if include_v8_header_flags {
-        cursor.u16()?
+    let (wal_header_flags, lane_id, lane_count) = if include_v8_header_flags {
+        let flags = cursor.u16()?;
+        if flags & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE != 0 {
+            let [lid, lcnt] = cursor.fixed::<2>()?;
+            (flags, lid, lcnt)
+        } else {
+            (flags, 0, 0)
+        }
     } else {
-        0
+        (0, 0, 0)
     };
     let active = crate::pitr::manifest::ActiveBoundary {
         timeline_id,
@@ -1419,8 +1433,8 @@ fn decode_immutable_boundary(
         last_commit_ts,
         prefix_digest,
         wal_header_flags,
-        lane_id: 0,
-        lane_count: 0,
+        lane_id,
+        lane_count,
     };
     let boundary = ImmutableBoundary {
         active,
@@ -2693,5 +2707,59 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn catalog_v2_round_trips_multi_lane_immutable_boundary() {
+        use crate::wal::v8::codec::{
+            WAL_V8_HEADER_FLAG_MULTI_LANE, WAL_V8_HEADER_FLAG_PACKED_DATA,
+        };
+
+        for (flags, lane_id, lane_count) in [
+            (WAL_V8_HEADER_FLAG_MULTI_LANE, 1_u8, 2_u8),
+            (
+                WAL_V8_HEADER_FLAG_MULTI_LANE | WAL_V8_HEADER_FLAG_PACKED_DATA,
+                3_u8,
+                4_u8,
+            ),
+        ] {
+            let mut active = crate::pitr::manifest::ActiveBoundary {
+                timeline_id: [1; 16],
+                archive_epoch_id: [2; 16],
+                segment_id: 9,
+                incarnation: [3; 16],
+                wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+                wal_header_flags: flags,
+                lane_id,
+                lane_count,
+                ticket_end: 2,
+                durable_end: 3 * 4096,
+                last_commit_ts: 42,
+                prefix_digest: [5; 32],
+            };
+            let boundary = ImmutableBoundary {
+                active,
+                sealed_end: 4 * 4096,
+                terminal_frontier_digest: [6; 32],
+                wal_digest: [7; 32],
+            };
+            let mut encoded = Vec::new();
+            encode_immutable_boundary(&mut encoded, boundary, true).unwrap();
+            let mut cursor = Cursor::new(&encoded);
+            let decoded = decode_immutable_boundary(
+                &mut cursor,
+                crate::pitr::manifest::PitrWalFormat::V8,
+                true,
+            )
+            .unwrap();
+            assert_eq!(cursor.position(), encoded.len());
+            assert_eq!(decoded, boundary);
+
+            // Encoding multi-lane identity in a V1 frame (no flags field) must fail closed.
+            assert!(encode_immutable_boundary(&mut Vec::new(), boundary, false).is_err());
+            active.wal_header_flags = 0;
+            let bad_boundary = ImmutableBoundary { active, ..boundary };
+            assert!(encode_immutable_boundary(&mut Vec::new(), bad_boundary, false).is_err());
+        }
     }
 }
