@@ -957,6 +957,117 @@ pub(crate) struct PitrFileInstallFaults {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) struct StagedPitrFile {
+    target_path: std::path::PathBuf,
+    temp_name: String,
+    temp_path: std::path::PathBuf,
+    published: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StagedPitrFile {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl StagedPitrFile {
+    /// Write and sync `bytes` into an invisible `.<name>.tmp-<pid>-<seq>`
+    /// staging file if `path` does not yet exist. Returns `Ok(None)` when
+    /// `path` already exists so callers can fall back to the verified no-replace
+    /// install path.
+    pub(crate) fn stage_if_missing(
+        path: impl AsRef<std::path::Path>,
+        bytes: &[u8],
+    ) -> Result<Option<Self>> {
+        let path = path.as_ref();
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("PITR WAL has no file name"))?;
+        ensure!(
+            file_name.to_str().is_some_and(|name| !name.is_empty()),
+            "PITR WAL file name is not valid UTF-8"
+        );
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("PITR successor WAL has no parent directory"))?;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let temp_name = format!(
+            ".{}.tmp-{}-{}",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            SUCCESSOR_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        );
+        let temp_path = parent.join(&temp_name);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        let staged = Self {
+            target_path: path.to_path_buf(),
+            temp_name,
+            temp_path,
+            published: false,
+        };
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        Ok(Some(staged))
+    }
+
+    /// Atomically publish the previously synced staging file to `target_path`
+    /// with `RENAME_NOREPLACE`, verifying any pre-existing target file.
+    pub(crate) fn publish_no_replace(mut self, bytes: &[u8]) -> Result<()> {
+        let file_name = self
+            .target_path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("PITR WAL has no file name"))?;
+        let parent = self
+            .target_path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("PITR successor WAL has no parent directory"))?;
+        let parent_file = std::fs::File::open(parent)?;
+        let from = CString::new(self.temp_name.as_bytes())?;
+        let to = CString::new(file_name.as_bytes())?;
+        // SAFETY: parent_file is open and both NUL-terminated names remain valid for the syscall.
+        let rename = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                parent_file.as_raw_fd(),
+                from.as_ptr(),
+                parent_file.as_raw_fd(),
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rename != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                let _ = std::fs::remove_file(&self.temp_path);
+                self.published = true;
+                let existing_file = std::fs::File::open(&self.target_path)?;
+                return verify_existing_pitr_file(existing_file, &parent_file, bytes);
+            }
+            return Err(error.into());
+        }
+        self.published = true;
+        #[cfg(feature = "chaos-testing")]
+        crate::chaos::failpoint::fail_point!("pitr.install_before_directory_sync", |_| Err(
+            anyhow::anyhow!("injected PITR install directory sync failure")
+        ));
+        parent_file.sync_all()?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn install_pitr_file_no_replace(
     path: impl AsRef<std::path::Path>,
     bytes: &[u8],
@@ -1714,5 +1825,68 @@ mod tests {
         let partial_path = dir.path().join("partial.wal");
         std::fs::write(&partial_path, b"WAL2").unwrap();
         assert!(install_v5_wal_header(&partial_path, header).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staged_pitr_file_publishes_and_cleans_up_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("pitr-00000000000000000001.seal");
+        let payload = b"v8-staged-seal-bytes";
+        let staged = StagedPitrFile::stage_if_missing(&target, payload)
+            .unwrap()
+            .expect("missing target should stage");
+        let temp_path = staged.temp_path.clone();
+        assert!(temp_path.exists());
+        assert!(!target.exists());
+
+        staged.publish_no_replace(payload).unwrap();
+        assert!(!temp_path.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staged_pitr_file_drop_unlinks_unpublished_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("pitr-00000000000000000002.seal");
+        let staged = StagedPitrFile::stage_if_missing(&target, b"temp-payload")
+            .unwrap()
+            .expect("missing target should stage");
+        let temp_path = staged.temp_path.clone();
+        assert!(temp_path.exists());
+        drop(staged);
+        assert!(!temp_path.exists());
+        assert!(!target.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staged_pitr_file_already_exists_verifies_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("pitr-00000000000000000003.seal");
+        let payload = b"identical-seal-bytes";
+        let staged = StagedPitrFile::stage_if_missing(&target, payload)
+            .unwrap()
+            .expect("missing target should stage");
+        let temp_path = staged.temp_path.clone();
+        std::fs::write(&target, payload).unwrap();
+        staged.publish_no_replace(payload).unwrap();
+        assert!(!temp_path.exists());
+
+        let mismatch = StagedPitrFile::stage_if_missing(&target, b"other");
+        assert!(matches!(mismatch, Ok(None)));
+
+        let staged_bad = StagedPitrFile::stage_if_missing(
+            dir.path().join("pitr-00000000000000000004.seal"),
+            b"expected",
+        )
+        .unwrap()
+        .expect("missing target should stage");
+        let bad_target = staged_bad.target_path.clone();
+        let bad_temp = staged_bad.temp_path.clone();
+        std::fs::write(&bad_target, b"corrupt!").unwrap();
+        assert!(staged_bad.publish_no_replace(b"expected").is_err());
+        assert!(!bad_temp.exists());
     }
 }

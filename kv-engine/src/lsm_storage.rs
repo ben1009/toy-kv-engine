@@ -204,6 +204,7 @@ pub(crate) struct PreparedV8PitrSeal<'guard> {
     retained_resources: Arc<crate::wal::v7::admission::WalV7RetainedResources>,
     successor_reservation: Option<crate::wal::v7::admission::WalV7SuccessorReservation>,
     existing_sidecar_file: Option<File>,
+    staged_sidecar: Option<crate::pitr::segment::StagedPitrFile>,
     installed_identity: Option<InstalledV8FileIdentity>,
     installed: bool,
     incremental_seal_metrics: crate::pitr::seal::V8IncrementalSealRotationMetrics,
@@ -268,6 +269,30 @@ impl PreparedV8PitrSeal<'_> {
         Ok((self.seal, self.wal_path, self.seal_path, reservation))
     }
 
+    pub(crate) fn into_installed_with_bytes(
+        mut self,
+    ) -> Result<(
+        crate::pitr::seal::V8Seal,
+        Vec<u8>,
+        PathBuf,
+        PathBuf,
+        crate::wal::v7::admission::WalV7OwnedPreparationReservation,
+    )> {
+        ensure!(self.installed, "v8 PITR seal sidecar was not installed");
+        let reservation = self
+            .reservation
+            .take()
+            .ok_or_else(|| anyhow!("v8 PITR seal reservation is missing"))?;
+
+        Ok((
+            self.seal,
+            self.bytes,
+            self.wal_path,
+            self.seal_path,
+            reservation,
+        ))
+    }
+
     fn retain_reservation_for_possible_sidecar(&mut self) -> Result<()> {
         if let Some(reservation) = self.reservation.take() {
             self.retained_resources
@@ -276,6 +301,13 @@ impl PreparedV8PitrSeal<'_> {
 
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+struct DeferredV8SealDrop {
+    _seal: crate::pitr::seal::V8Seal,
+    _bytes: Vec<u8>,
+    _buffer_reservation: Option<crate::wal::v7::admission::WalV7Reservation>,
 }
 
 #[cfg(target_os = "linux")]
@@ -288,6 +320,7 @@ struct PreparedPitrRecoveryPoint {
     wal_path: PathBuf,
     seal_path: PathBuf,
     point: crate::pitr::api::RecoveryPoint,
+    deferred_seal_drop: Option<DeferredV8SealDrop>,
 }
 
 #[cfg(target_os = "linux")]
@@ -8670,6 +8703,7 @@ impl KvEngine {
             wal_path,
             seal_path,
             point,
+            deferred_seal_drop: None,
         })
     }
 
@@ -9002,13 +9036,19 @@ impl KvEngine {
             verified_live_seal.seal_digest == seal_digest,
             "verified live v8 seal digest differs from the prepared seal"
         );
-        let (installed_seal, wal_path, seal_path, seal_reservation) = prepared.into_installed()?;
+        let (installed_seal, installed_bytes, wal_path, seal_path, mut seal_reservation) =
+            prepared.into_installed_with_bytes()?;
         ensure!(
             installed_seal.boundary == immutable_boundary,
             "installed v8 seal differs from its immutable boundary"
         );
-        drop(installed_seal);
+        let deferred_buffer_guard = seal_reservation.split_buffer_memory()?;
         retained_resources.retain_preparation_reservation(active_segment_id, seal_reservation)?;
+        let deferred_seal_drop = Some(DeferredV8SealDrop {
+            _seal: installed_seal,
+            _bytes: installed_bytes,
+            _buffer_reservation: deferred_buffer_guard,
+        });
 
         let sealed_record = PitrManifestRecord::SegmentSealed {
             segment_id: active_segment_id,
@@ -9130,6 +9170,7 @@ impl KvEngine {
             wal_path,
             seal_path,
             point,
+            deferred_seal_drop,
         })
     }
 
@@ -9146,6 +9187,7 @@ impl KvEngine {
         wal_path: &Path,
         seal_path: &Path,
         point: crate::pitr::api::RecoveryPoint,
+        deferred_seal_drop: Option<DeferredV8SealDrop>,
         resume_admission_on_success: bool,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
         sequencer: &crate::mvcc::LsmMvccInner,
@@ -9169,7 +9211,10 @@ impl KvEngine {
             sequencer.resume_commit_admission();
             #[cfg(feature = "bench")]
             self.inner.rotation_flush_stall.end_admission_stopped();
+            drop(deferred_seal_drop);
             *admission_released_for_archive = true;
+        } else {
+            drop(deferred_seal_drop);
         }
 
         #[cfg(feature = "chaos-testing")]
@@ -9394,6 +9439,7 @@ impl KvEngine {
                     &prepared.wal_path,
                     &prepared.seal_path,
                     prepared.point,
+                    prepared.deferred_seal_drop,
                     resume_admission_on_success,
                     cancellation,
                     sequencer,
@@ -9414,6 +9460,7 @@ impl KvEngine {
                     &prepared.wal_path,
                     &prepared.seal_path,
                     prepared.point,
+                    prepared.deferred_seal_drop,
                     resume_admission_on_success,
                     cancellation,
                     sequencer,
@@ -10161,6 +10208,7 @@ impl KvEngine {
         sequencer.resume_commit_admission();
         #[cfg(feature = "bench")]
         self.inner.rotation_flush_stall.end_admission_stopped();
+        drop(prepared.deferred_seal_drop);
 
         let weak_engine = self
             .inner
@@ -25189,7 +25237,23 @@ impl LsmStorageInner {
             "v8 PITR seal sidecar exceeds the persisted segment limit"
         );
 
-        let seal_digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+        let (seal_digest, staged_sidecar): (
+            [u8; 32],
+            Option<crate::pitr::segment::StagedPitrFile>,
+        ) = if sidecar_exists {
+            (sha2::Sha256::digest(&bytes).into(), None)
+        } else {
+            std::thread::scope(|scope| -> Result<_> {
+                let stage_handle = scope.spawn(|| {
+                    crate::pitr::segment::StagedPitrFile::stage_if_missing(&seal_path, &bytes)
+                });
+                let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+                let staged = stage_handle
+                    .join()
+                    .map_err(|_| anyhow!("v8 PITR seal staging thread panicked"))??;
+                Ok((digest, staged))
+            })?
+        };
         Ok(PreparedV8PitrSeal {
             seal,
             wal_path,
@@ -25201,6 +25265,7 @@ impl LsmStorageInner {
             retained_resources,
             successor_reservation,
             existing_sidecar_file,
+            staged_sidecar,
             installed_identity: None,
             installed: false,
             incremental_seal_metrics,
@@ -25294,7 +25359,14 @@ impl LsmStorageInner {
         }
         wal.sync_all()
             .context("sync exact frozen v8 WAL image after durable SealStarted")?;
-        crate::pitr::segment::install_pitr_file_no_replace(&prepared.seal_path, &prepared.bytes)?;
+        if let Some(staged) = prepared.staged_sidecar.take() {
+            staged.publish_no_replace(&prepared.bytes)?;
+        } else {
+            crate::pitr::segment::install_pitr_file_no_replace(
+                &prepared.seal_path,
+                &prepared.bytes,
+            )?;
+        }
         {
             use std::os::unix::fs::MetadataExt;
 
