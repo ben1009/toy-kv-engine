@@ -601,18 +601,7 @@ impl LsmStorageInner {
                         .write_v8_multi_lane_point_async(&key, prefixed, &memtable)
                         .await
                         .map(|_| ())
-                        .map_err(|error| {
-                            if crate::wal::Wal::v7_capacity_failure(&error)
-                                == Some(crate::wal::WalV7CapacityFailure::SegmentRotation)
-                                || crate::wal::Wal::is_retryable_full_error(&error)
-                            {
-                                error.context(
-                                    "multi-lane V8 WAL segment is full; multi-lane rotation requires M2",
-                                )
-                            } else {
-                                error
-                            }
-                        });
+                        .map_err(Self::map_multi_lane_capacity_error);
                 }
             }
             if snapshot_memtable.uses_v8_wal()
