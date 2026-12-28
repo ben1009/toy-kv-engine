@@ -1843,6 +1843,7 @@ impl Manifest {
         let _snapshot_guard = self.v8_compatibility_snapshot_lock.lock();
         self.ensure_durability_certain()?;
         let effective_multi_lane = multi_lane
+            || record.requires_multi_lane_guard()
             || self
                 .multi_lane_compatibility_guarded
                 .load(Ordering::Acquire);
