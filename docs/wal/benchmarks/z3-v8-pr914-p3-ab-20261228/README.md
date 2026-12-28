@@ -98,3 +98,12 @@ VM apply started at 2026-12-27T23:32:13Z. By 2026-12-27T23:43:02Z
 Terraform state was empty and inventories confirmed removal of the instance,
 disk, SSH firewall, VPC, subnet and routes. The VM deadline was 45 minutes
 with a USD 2 estimated spend guard. Actual billing was not measured.
+
+### Replay isolation
+
+Use a fresh disposable host or a clean, isolated work and results tree for
+each invocation. The archived runner leaves the diagnostic patches applied
+in both checkouts, including on build failure. Reusing those directories
+will trip its dirty-checkout check. Preserve the original patches for hash
+verification. A future measurement of credit hold time would require both
+timers to outlive the guarded work and a new diagnostic baseline.
