@@ -1,0 +1,16 @@
+run_id,n,over50,overlap,p9999_ms,closures,rotations
+rel_rotation_a_r1,1657585,2048,2048,88.611165,2,2
+rel_rotation_b_r1,299018,0,0,6.932964,0,0
+rel_rotation_c_r1,1607570,447,447,51.458652,4,4
+rel_rotation_b_r2,295075,0,0,6.810489,0,0
+rel_rotation_c_r2,1614145,445,445,51.148061,4,4
+rel_rotation_a_r2,1673035,2048,2048,89.276982,2,2
+rel_rotation_c_r3,1584593,1863,1863,55.318717,4,4
+rel_rotation_a_r3,1673652,2048,2048,89.141281,2,2
+rel_rotation_b_r3,304466,0,0,6.389946,0,0
+rel_rotation_c_r4,1600218,358,358,50.934874,4,4
+rel_rotation_b_r4,302586,0,0,8.02653,0,0
+rel_rotation_a_r4,1652276,2048,2048,88.940542,2,2
+rel_rotation_a_r5,1670623,2048,2048,95.523752,2,2
+rel_rotation_c_r5,1626341,517,517,52.094376,4,4
+rel_rotation_b_r5,294552,0,0,7.049725,0,0
