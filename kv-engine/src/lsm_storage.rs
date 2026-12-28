@@ -14618,8 +14618,6 @@ impl LsmStorageInner {
         state: &crate::pitr::manifest::PitrState,
         bytes: &[u8],
     ) -> Result<crate::wal::v8::codec::WalV8Header> {
-        use crate::pitr::manifest::PitrWalFormat;
-
         let header = crate::wal::v8::codec::WalV8Header::decode(bytes)
             .context("persisted Active v8 boundary requires a canonical v8 WAL header")?;
         ensure!(
@@ -14650,11 +14648,7 @@ impl LsmStorageInner {
             .active_boundary
             .ok_or_else(|| anyhow!("PITR manifest is missing the Active v8 boundary"))?;
         ensure!(
-            boundary.wal_format == PitrWalFormat::V8
-                && boundary.timeline_id == timeline_id
-                && boundary.archive_epoch_id == archive_epoch_id
-                && boundary.segment_id == active_segment_id
-                && boundary.incarnation == header.incarnation,
+            boundary.matches_v8_header_identity(&header),
             "Active v8 WAL header differs from its manifest boundary"
         );
 
@@ -15286,8 +15280,8 @@ impl LsmStorageInner {
                     predecessor,
                     incarnation: boundary.incarnation,
                     flags: boundary.wal_header_flags,
-                    lane_id: 0,
-                    lane_count: 0,
+                    lane_id: boundary.lane_id,
+                    lane_count: boundary.lane_count,
                 };
                 ensure!(
                     header.initial_prefix_digest()? == boundary.prefix_digest,
@@ -24936,12 +24930,9 @@ impl LsmStorageInner {
         let header = crate::wal::v8::codec::WalV8Header::decode(&header_bytes)?;
         ensure!(
             header.encode()?.as_slice() == header_bytes
-                && header.timeline_id.0 == active_boundary.timeline_id
-                && header.archive_epoch_id.0 == active_boundary.archive_epoch_id
                 && header.segment_id.0 == segment_id
-                && header.incarnation == active_boundary.incarnation
                 && header.predecessor == predecessor
-                && header.flags == active_boundary.wal_header_flags,
+                && active_boundary.matches_v8_header_identity(&header),
             "Active v8 WAL header differs from its persisted identity"
         );
         let expected_empty_boundary = crate::pitr::manifest::ActiveBoundary {

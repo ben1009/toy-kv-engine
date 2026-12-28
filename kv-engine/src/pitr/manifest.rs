@@ -125,6 +125,31 @@ pub(crate) struct ActiveBoundary {
 }
 
 impl ActiveBoundary {
+    pub(crate) fn same_segment_identity(&self, other: &Self) -> bool {
+        self.timeline_id == other.timeline_id
+            && self.archive_epoch_id == other.archive_epoch_id
+            && self.segment_id == other.segment_id
+            && self.incarnation == other.incarnation
+            && self.wal_format == other.wal_format
+            && self.wal_header_flags == other.wal_header_flags
+            && self.lane_id == other.lane_id
+            && self.lane_count == other.lane_count
+    }
+
+    pub(crate) fn matches_v8_header_identity(
+        &self,
+        header: &crate::wal::v8::codec::WalV8Header,
+    ) -> bool {
+        self.wal_format == PitrWalFormat::V8
+            && self.timeline_id == header.timeline_id.0
+            && self.archive_epoch_id == header.archive_epoch_id.0
+            && self.segment_id == header.segment_id.0
+            && self.incarnation == header.incarnation
+            && self.wal_header_flags == header.flags
+            && self.lane_id == header.lane_id
+            && self.lane_count == header.lane_count
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             matches!(self.wal_format, PitrWalFormat::V7 | PitrWalFormat::V8),
@@ -1855,12 +1880,7 @@ fn disabled_lifecycle_state(state: &PitrState) -> PitrState {
 
 fn validate_active_boundary_advance(previous: ActiveBoundary, next: ActiveBoundary) -> Result<()> {
     ensure!(
-        previous.timeline_id == next.timeline_id
-            && previous.archive_epoch_id == next.archive_epoch_id
-            && previous.segment_id == next.segment_id
-            && previous.incarnation == next.incarnation
-            && previous.wal_format == next.wal_format
-            && previous.wal_header_flags == next.wal_header_flags,
+        previous.same_segment_identity(&next),
         "Active WAL boundary changes segment identity"
     );
     ensure!(
@@ -4367,5 +4387,40 @@ mod tests {
             .validate()
             .is_err()
         );
+
+        // Advancing ticket_end must never change lane_id or lane_count.
+        let prev_multi = ActiveBoundary {
+            wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+            lane_id: 0,
+            lane_count: 2,
+            ticket_end: 100,
+            durable_end: 3 * 4096,
+            last_commit_ts: 100,
+            ..v8_zero
+        };
+        let next_lane_id = ActiveBoundary {
+            lane_id: 1,
+            ticket_end: 200,
+            last_commit_ts: 200,
+            ..prev_multi
+        };
+        assert!(validate_active_boundary_advance(prev_multi, next_lane_id).is_err());
+
+        let next_lane_count = ActiveBoundary {
+            lane_count: 4,
+            ticket_end: 200,
+            last_commit_ts: 200,
+            ..prev_multi
+        };
+        assert!(validate_active_boundary_advance(prev_multi, next_lane_count).is_err());
+
+        let next_same_lane = ActiveBoundary {
+            ticket_end: 200,
+            durable_end: 4 * 4096,
+            last_commit_ts: 200,
+            prefix_digest: [7; 32],
+            ..prev_multi
+        };
+        validate_active_boundary_advance(prev_multi, next_same_lane).unwrap();
     }
 }

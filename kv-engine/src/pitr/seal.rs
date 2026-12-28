@@ -1710,13 +1710,7 @@ impl V8Seal {
         )?;
         let active = self.boundary.active;
         ensure!(
-            active.timeline_id == self.header.timeline_id.0
-                && active.archive_epoch_id == self.header.archive_epoch_id.0
-                && active.segment_id == self.header.segment_id.0
-                && active.incarnation == self.header.incarnation
-                && active.wal_header_flags == self.header.flags
-                && active.lane_id == self.header.lane_id
-                && active.lane_count == self.header.lane_count,
+            active.matches_v8_header_identity(&self.header),
             "v8 PITR seal identity differs from its immutable boundary"
         );
         ensure!(
@@ -2981,11 +2975,7 @@ impl V8IncrementalSealState {
         );
         ensure!(
             self.header.predecessor == predecessor
-                && active.timeline_id == self.header.timeline_id.0
-                && active.archive_epoch_id == self.header.archive_epoch_id.0
-                && active.segment_id == self.header.segment_id.0
-                && active.incarnation == self.header.incarnation
-                && active.wal_header_flags == self.header.flags,
+                && active.matches_v8_header_identity(&self.header),
             "v8 incremental seal active boundary differs from its header"
         );
 

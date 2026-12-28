@@ -46,7 +46,9 @@ fn parse_pitr_filename_with_ext(name: &str, ext: &str) -> Option<(Option<u8>, u6
     let body = name.strip_prefix("pitr-")?.strip_suffix(ext)?;
     if let Some(rest) = body.strip_prefix('l') {
         let (lane_str, seg_str) = rest.split_once('-')?;
-        if lane_str.len() != 2 || !lane_str.bytes().all(|b| b.is_ascii_digit()) {
+        let canonical_lane =
+            lane_str.len() == 2 || (lane_str.len() == 3 && !lane_str.starts_with('0'));
+        if !canonical_lane || !lane_str.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         if seg_str.len() != 20 || !seg_str.bytes().all(|b| b.is_ascii_digit()) {
@@ -1992,8 +1994,26 @@ mod tests {
             parse_pitr_wal_filename("pitr-l3-00000000000000000042.wal"),
             None
         );
+        assert_eq!(
+            parse_pitr_wal_filename("pitr-l003-00000000000000000042.wal"),
+            None
+        );
+        assert_eq!(
+            parse_pitr_wal_filename("pitr-l256-00000000000000000042.wal"),
+            None
+        );
         assert_eq!(parse_pitr_wal_filename("pitr-l03-42.wal"), None);
         assert_eq!(parse_pitr_seal_filename(&multi_wal), None);
+
+        // Full u8 lane range (0..=255) round-trips cleanly for .wal, .seal, and temp names.
+        for lane in 0..=u8::MAX {
+            let wal = pitr_wal_filename(99, Some(lane));
+            let seal = pitr_seal_filename(99, Some(lane));
+            assert_eq!(parse_pitr_wal_filename(&wal), Some((Some(lane), 99)));
+            assert_eq!(parse_pitr_seal_filename(&seal), Some((Some(lane), 99)));
+            assert!(is_pitr_temp_filename(&format!(".{wal}.tmp-12-3")));
+            assert!(is_pitr_temp_filename(&format!(".{seal}.tmp-12-3")));
+        }
 
         assert!(is_pitr_temp_filename(
             ".pitr-00000000000000000042.seal.tmp-1234-5"
