@@ -7265,18 +7265,22 @@ fn pitr_workload_limits_for_lanes(
         );
         segment
     };
-    let min_budget = segment
+    let per_lane_total = segment
         .checked_mul(u64::from(lane_count))
+        .context("PITR workload segment total overflow")?;
+    // Two segments per lane leave room for the recovery workspace plus planned writes.
+    let min_budget = per_lane_total
+        .checked_mul(2)
         .context("PITR workload minimum unarchived budget overflow")?;
     // Five segments per lane cover retained legacy allocation, v7 source growth,
     // the v8 image and recovery workspace, plus seals and transition headroom.
-    let default_budget = min_budget
+    let default_budget = per_lane_total
         .checked_mul(5)
         .context("PITR workload unarchived budget overflow")?;
     let budget = if let Some(explicit) = cfg.pitr_max_unarchived_bytes {
         ensure!(
             explicit >= min_budget,
-            "--pitr-max-unarchived-bytes ({explicit}) must be at least segment * lanes ({min_budget})"
+            "--pitr-max-unarchived-bytes ({explicit}) must be at least 2 * segment * lanes ({min_budget})"
         );
         explicit
     } else {
@@ -14164,12 +14168,14 @@ mod tests {
         let mut cfg = legacy_cfg();
         cfg.num = 20_000;
         cfg.value_size = 1024;
-        let (segment, budget) = pitr_workload_limits(&cfg, 1).expect("size small-value workload");
+        let (segment, budget) =
+            pitr_workload_limits_for_lanes(&cfg, 1, 1).expect("size small-value workload");
         assert!(segment > 8192 + 20_000 * 8192);
         assert_eq!(budget, segment * 5);
 
         cfg.value_size = 16 * 1024;
-        let (segment, budget) = pitr_workload_limits(&cfg, 1).expect("size large-value workload");
+        let (segment, budget) =
+            pitr_workload_limits_for_lanes(&cfg, 1, 1).expect("size large-value workload");
         // Each logical batch spans five DATA frames and needs its own FRONTIER.
         assert!(segment > 8192 + 20_000 * 24 * 1024);
         assert!(budget >= segment);
@@ -14177,7 +14183,7 @@ mod tests {
         cfg.num = 1;
         cfg.value_size = 1024;
         assert_eq!(
-            pitr_workload_limits(&cfg, 1).expect("keep minimum budget"),
+            pitr_workload_limits_for_lanes(&cfg, 1, 1).expect("keep minimum budget"),
             (256 * 1024 * 1024, 5 * 256 * 1024 * 1024)
         );
     }
@@ -14188,12 +14194,14 @@ mod tests {
         cfg.num = 32_768;
         cfg.threads = 1;
         cfg.value_size = 1024;
-        let (segment, _) = pitr_workload_limits(&cfg, 1).expect("cover single-writer frame pairs");
+        let (segment, _) =
+            pitr_workload_limits_for_lanes(&cfg, 1, 1).expect("cover single-writer frame pairs");
         // The old 256 MiB bound omitted the file header and generation-zero marker.
         assert!(segment > 8192 + 32_768 * 8192);
 
         cfg.value_size = 3950;
-        let (segment, _) = pitr_workload_limits(&cfg, 1).expect("cover DATA payload boundary");
+        let (segment, _) =
+            pitr_workload_limits_for_lanes(&cfg, 1, 1).expect("cover DATA payload boundary");
         // Logical framing pushes this value past the 4008-byte fragment capacity.
         assert!(segment > 8192 + 32_768 * 12_288);
     }
@@ -14212,7 +14220,7 @@ mod tests {
             select_workloads(Some("wal_batch_concurrent"), &cfg).expect("select batch comparison");
         validate_selected_workloads(&cfg, &workloads).expect("batching fits the same entry count");
         let (segment, _) =
-            pitr_workload_limits(&cfg, cfg.wal_batch_size).expect("size batched run");
+            pitr_workload_limits_for_lanes(&cfg, cfg.wal_batch_size, 1).expect("size batched run");
         assert!(segment <= 1 << 30);
     }
 
@@ -14221,7 +14229,7 @@ mod tests {
         let mut cfg = legacy_cfg();
         cfg.value_size = usize::MAX;
         cfg.num = usize::MAX;
-        assert!(pitr_workload_limits(&cfg, 1).is_err());
+        assert!(pitr_workload_limits_for_lanes(&cfg, 1, 1).is_err());
     }
 
     #[test]
@@ -14238,16 +14246,16 @@ mod tests {
             pitr_workload_limits_for_lanes(&cfg, 1, 4).expect("four lane scaled budget");
         assert_eq!((seg4, bud4), (256 * 1024 * 1024, 20 * 256 * 1024 * 1024));
 
-        cfg.pitr_max_unarchived_bytes = Some(4 * 256 * 1024 * 1024);
+        cfg.pitr_max_unarchived_bytes = Some(8 * 256 * 1024 * 1024);
         assert_eq!(
             pitr_workload_limits_for_lanes(&cfg, 1, 4).expect("exact min override"),
-            (256 * 1024 * 1024, 4 * 256 * 1024 * 1024)
+            (256 * 1024 * 1024, 8 * 256 * 1024 * 1024)
         );
 
         cfg.pitr_max_unarchived_bytes = Some(0);
         assert!(pitr_workload_limits_for_lanes(&cfg, 1, 4).is_err());
 
-        cfg.pitr_max_unarchived_bytes = Some(4 * 256 * 1024 * 1024 - 1);
+        cfg.pitr_max_unarchived_bytes = Some(8 * 256 * 1024 * 1024 - 1);
         assert!(pitr_workload_limits_for_lanes(&cfg, 1, 4).is_err());
 
         assert_eq!(resolve_pitr_wal_lane_count(None).unwrap(), 1);
