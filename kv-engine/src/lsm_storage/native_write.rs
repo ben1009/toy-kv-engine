@@ -593,6 +593,28 @@ impl LsmStorageInner {
         let mvcc = self.mvcc.as_ref().context("native writes require MVCC")?;
         if !v8_async_point_blocking_mode_enabled() {
             let snapshot_memtable = self.state.load().memtable.clone();
+            if snapshot_memtable.is_v8_multi_lane() {
+                let _lease = self.active_memtable_lock.read_async().await;
+                let memtable = self.state.load().memtable.clone();
+                if memtable.is_v8_multi_lane() {
+                    return mvcc
+                        .write_v8_multi_lane_point_async(&key, prefixed, &memtable)
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| {
+                            if crate::wal::Wal::v7_capacity_failure(&error)
+                                == Some(crate::wal::WalV7CapacityFailure::SegmentRotation)
+                                || crate::wal::Wal::is_retryable_full_error(&error)
+                            {
+                                error.context(
+                                    "multi-lane V8 WAL segment is full; multi-lane rotation requires M2",
+                                )
+                            } else {
+                                error
+                            }
+                        });
+                }
+            }
             if snapshot_memtable.uses_v8_wal()
                 && snapshot_memtable.uses_parallel_wal()
                 && snapshot_memtable.supports_v8_native_async_point_put()

@@ -37,6 +37,7 @@ fn options_with_vlog_enabled(block_size: usize, target_sst_size: usize) -> LsmSt
         block_cache_capacity: 1024,
         enable_cache_backfill: true,
         prefix_bloom: PrefixBloomOptions::default(),
+        ..Default::default()
     }
 }
 
@@ -71,6 +72,7 @@ fn options_with_vlog_and_compaction(
         block_cache_capacity: 1024,
         enable_cache_backfill: true,
         prefix_bloom: PrefixBloomOptions::default(),
+        ..Default::default()
     }
 }
 
