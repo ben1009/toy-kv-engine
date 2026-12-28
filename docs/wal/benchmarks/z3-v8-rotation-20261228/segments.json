@@ -1,0 +1,142 @@
+{
+  "rel_rotation_a_r1": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073364992,
+      "wal_async_point/pitr-00000000000000000004.wal": 313532416
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1657585
+  },
+  "rel_rotation_b_r1": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000002.wal": 447750144,
+      "wal_async_point/pitr-00000000000000000000.wal": 4096,
+      "wal_async_point/pitr-00000000000000000001.wal": 8192
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 299018
+  },
+  "rel_rotation_c_r1": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000005.wal": 536358912,
+      "wal_async_point/pitr-00000000000000000006.wal": 229646336
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1607570
+  },
+  "rel_rotation_b_r2": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000002.wal": 442507264,
+      "wal_async_point/pitr-00000000000000000000.wal": 4096,
+      "wal_async_point/pitr-00000000000000000001.wal": 8192
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 295075
+  },
+  "rel_rotation_c_r2": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000005.wal": 536113152,
+      "wal_async_point/pitr-00000000000000000006.wal": 234889216
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1614145
+  },
+  "rel_rotation_a_r2": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073319936,
+      "wal_async_point/pitr-00000000000000000004.wal": 335552512
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1673035
+  },
+  "rel_rotation_c_r3": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000005.wal": 536281088,
+      "wal_async_point/pitr-00000000000000000006.wal": 203431936
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1584593
+  },
+  "rel_rotation_a_r3": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073082368,
+      "wal_async_point/pitr-00000000000000000004.wal": 329261056
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1673652
+  },
+  "rel_rotation_b_r3": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000002.wal": 452993024,
+      "wal_async_point/pitr-00000000000000000000.wal": 4096,
+      "wal_async_point/pitr-00000000000000000001.wal": 8192
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 304466
+  },
+  "rel_rotation_c_r4": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000005.wal": 534970368,
+      "wal_async_point/pitr-00000000000000000006.wal": 218112000
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1600218
+  },
+  "rel_rotation_b_r4": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000002.wal": 450895872,
+      "wal_async_point/pitr-00000000000000000000.wal": 4096,
+      "wal_async_point/pitr-00000000000000000001.wal": 8192
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 302586
+  },
+  "rel_rotation_a_r4": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1073299456,
+      "wal_async_point/pitr-00000000000000000004.wal": 307240960
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1652276
+  },
+  "rel_rotation_a_r5": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000003.wal": 1072799744,
+      "wal_async_point/pitr-00000000000000000004.wal": 331358208
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1670623
+  },
+  "rel_rotation_c_r5": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000005.wal": 536395776,
+      "wal_async_point/pitr-00000000000000000006.wal": 247472128
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 1626341
+  },
+  "rel_rotation_b_r5": {
+    "wal_files": {
+      "wal_async_point/pitr-00000000000000000002.wal": 442507264,
+      "wal_async_point/pitr-00000000000000000000.wal": 4096,
+      "wal_async_point/pitr-00000000000000000001.wal": 8192
+    },
+    "rotation_retries": 0,
+    "rotation_retry_ms": 0.0,
+    "ops_with_drain": 294552
+  }
+}

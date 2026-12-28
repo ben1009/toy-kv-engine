@@ -1,0 +1,317 @@
+[
+  {
+    "index": 1,
+    "run_id": "rel_rotation_a_r1",
+    "suite": "rel",
+    "cell": "rotation",
+    "arm": "a",
+    "rep": 1,
+    "writers": 1024,
+    "tokio_threads": 12,
+    "inflight_window": 512,
+    "value_size": 1024,
+    "warmup_secs": 0,
+    "measurement_secs": 6,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "build": "a_release",
+    "source_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+    "toykv_env": {
+      "TOYKV_PITR_ARCHIVE_TRANSFER_MODE": "hard_link"
+    }
+  },
+  {
+    "index": 2,
+    "run_id": "rel_rotation_b_r1",
+    "suite": "rel",
+    "cell": "rotation",
+    "arm": "b",
+    "rep": 1,
+    "writers": 1024,
+    "tokio_threads": 12,
+    "inflight_window": 512,
+    "value_size": 1024,
+    "warmup_secs": 0,
+    "measurement_secs": 1,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "build": "a_release",
+    "source_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+    "toykv_env": {
+      "TOYKV_PITR_ARCHIVE_TRANSFER_MODE": "hard_link"
+    }
+  },
+  {
+    "index": 3,
+    "run_id": "rel_rotation_c_r1",
+    "suite": "rel",
+    "cell": "rotation",
+    "arm": "c",
+    "rep": 1,
+    "writers": 1024,
+    "tokio_threads": 12,
+    "inflight_window": 512,
+    "value_size": 1024,
+    "warmup_secs": 0,
+    "measurement_secs": 6,
+    "segment_bytes": 536870912,
+    "target_sst_size": 2147483648,
+    "build": "a_release",
+    "source_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+    "toykv_env": {
+      "TOYKV_PITR_ARCHIVE_TRANSFER_MODE": "hard_link"
+    }
+  },
+  {
+    "index": 4,
+    "run_id": "rel_rotation_b_r2",
+    "suite": "rel",
+    "cell": "rotation",
+    "arm": "b",
+    "rep": 2,
+    "writers": 1024,
+    "tokio_threads": 12,
+    "inflight_window": 512,
+    "value_size": 1024,
+    "warmup_secs": 0,
+    "measurement_secs": 1,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "build": "a_release",
+    "source_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+    "toykv_env": {
+      "TOYKV_PITR_ARCHIVE_TRANSFER_MODE": "hard_link"
+    }
+  },
+  {
+    "index": 5,
+    "run_id": "rel_rotation_c_r2",
+    "suite": "rel",
+    "cell": "rotation",
+    "arm": "c",
+    "rep": 2,
+    "writers": 1024,
+    "tokio_threads": 12,
+    "inflight_window": 512,
+    "value_size": 1024,
+    "warmup_secs": 0,
+    "measurement_secs": 6,
+    "segment_bytes": 536870912,
+    "target_sst_size": 2147483648,
+    "build": "a_release",
+    "source_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+    "toykv_env": {
+      "TOYKV_PITR_ARCHIVE_TRANSFER_MODE": "hard_link"
+    }
+  },
+  {
+    "index": 6,
+    "run_id": "rel_rotation_a_r2",
+    "suite": "rel",
+    "cell": "rotation",
+    "arm": "a",
+    "rep": 2,
+    "writers": 1024,
+    "tokio_threads": 12,
+    "inflight_window": 512,
+    "value_size": 1024,
+    "warmup_secs": 0,
+    "measurement_secs": 6,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "build": "a_release",
+    "source_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+    "toykv_env": {
+      "TOYKV_PITR_ARCHIVE_TRANSFER_MODE": "hard_link"
+    }
+  },
+  {
+    "index": 7,
+    "run_id": "rel_rotation_c_r3",
+    "suite": "rel",
+    "cell": "rotation",
+    "arm": "c",
+    "rep": 3,
+    "writers": 1024,
+    "tokio_threads": 12,
+    "inflight_window": 512,
+    "value_size": 1024,
+    "warmup_secs": 0,
+    "measurement_secs": 6,
+    "segment_bytes": 536870912,
+    "target_sst_size": 2147483648,
+    "build": "a_release",
+    "source_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+    "toykv_env": {
+      "TOYKV_PITR_ARCHIVE_TRANSFER_MODE": "hard_link"
+    }
+  },
+  {
+    "index": 8,
+    "run_id": "rel_rotation_a_r3",
+    "suite": "rel",
+    "cell": "rotation",
+    "arm": "a",
+    "rep": 3,
+    "writers": 1024,
+    "tokio_threads": 12,
+    "inflight_window": 512,
+    "value_size": 1024,
+    "warmup_secs": 0,
+    "measurement_secs": 6,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "build": "a_release",
+    "source_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+    "toykv_env": {
+      "TOYKV_PITR_ARCHIVE_TRANSFER_MODE": "hard_link"
+    }
+  },
+  {
+    "index": 9,
+    "run_id": "rel_rotation_b_r3",
+    "suite": "rel",
+    "cell": "rotation",
+    "arm": "b",
+    "rep": 3,
+    "writers": 1024,
+    "tokio_threads": 12,
+    "inflight_window": 512,
+    "value_size": 1024,
+    "warmup_secs": 0,
+    "measurement_secs": 1,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "build": "a_release",
+    "source_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+    "toykv_env": {
+      "TOYKV_PITR_ARCHIVE_TRANSFER_MODE": "hard_link"
+    }
+  },
+  {
+    "index": 10,
+    "run_id": "rel_rotation_c_r4",
+    "suite": "rel",
+    "cell": "rotation",
+    "arm": "c",
+    "rep": 4,
+    "writers": 1024,
+    "tokio_threads": 12,
+    "inflight_window": 512,
+    "value_size": 1024,
+    "warmup_secs": 0,
+    "measurement_secs": 6,
+    "segment_bytes": 536870912,
+    "target_sst_size": 2147483648,
+    "build": "a_release",
+    "source_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+    "toykv_env": {
+      "TOYKV_PITR_ARCHIVE_TRANSFER_MODE": "hard_link"
+    }
+  },
+  {
+    "index": 11,
+    "run_id": "rel_rotation_b_r4",
+    "suite": "rel",
+    "cell": "rotation",
+    "arm": "b",
+    "rep": 4,
+    "writers": 1024,
+    "tokio_threads": 12,
+    "inflight_window": 512,
+    "value_size": 1024,
+    "warmup_secs": 0,
+    "measurement_secs": 1,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "build": "a_release",
+    "source_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+    "toykv_env": {
+      "TOYKV_PITR_ARCHIVE_TRANSFER_MODE": "hard_link"
+    }
+  },
+  {
+    "index": 12,
+    "run_id": "rel_rotation_a_r4",
+    "suite": "rel",
+    "cell": "rotation",
+    "arm": "a",
+    "rep": 4,
+    "writers": 1024,
+    "tokio_threads": 12,
+    "inflight_window": 512,
+    "value_size": 1024,
+    "warmup_secs": 0,
+    "measurement_secs": 6,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "build": "a_release",
+    "source_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+    "toykv_env": {
+      "TOYKV_PITR_ARCHIVE_TRANSFER_MODE": "hard_link"
+    }
+  },
+  {
+    "index": 13,
+    "run_id": "rel_rotation_a_r5",
+    "suite": "rel",
+    "cell": "rotation",
+    "arm": "a",
+    "rep": 5,
+    "writers": 1024,
+    "tokio_threads": 12,
+    "inflight_window": 512,
+    "value_size": 1024,
+    "warmup_secs": 0,
+    "measurement_secs": 6,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "build": "a_release",
+    "source_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+    "toykv_env": {
+      "TOYKV_PITR_ARCHIVE_TRANSFER_MODE": "hard_link"
+    }
+  },
+  {
+    "index": 14,
+    "run_id": "rel_rotation_c_r5",
+    "suite": "rel",
+    "cell": "rotation",
+    "arm": "c",
+    "rep": 5,
+    "writers": 1024,
+    "tokio_threads": 12,
+    "inflight_window": 512,
+    "value_size": 1024,
+    "warmup_secs": 0,
+    "measurement_secs": 6,
+    "segment_bytes": 536870912,
+    "target_sst_size": 2147483648,
+    "build": "a_release",
+    "source_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+    "toykv_env": {
+      "TOYKV_PITR_ARCHIVE_TRANSFER_MODE": "hard_link"
+    }
+  },
+  {
+    "index": 15,
+    "run_id": "rel_rotation_b_r5",
+    "suite": "rel",
+    "cell": "rotation",
+    "arm": "b",
+    "rep": 5,
+    "writers": 1024,
+    "tokio_threads": 12,
+    "inflight_window": 512,
+    "value_size": 1024,
+    "warmup_secs": 0,
+    "measurement_secs": 1,
+    "segment_bytes": 1073741824,
+    "target_sst_size": 2147483648,
+    "build": "a_release",
+    "source_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+    "toykv_env": {
+      "TOYKV_PITR_ARCHIVE_TRANSFER_MODE": "hard_link"
+    }
+  }
+]

@@ -1,0 +1,16 @@
+{
+  "timestamp_utc": "2026-12-28T00:53:57.835595+00:00",
+  "kernel": "7.0.0-1022-gcp",
+  "arch": "x86_64",
+  "cpu_count": 16,
+  "cpu_model": "Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz",
+  "mem_total_kib": "131895680",
+  "mount_point": "/mnt/test-ssd",
+  "mount_source": "/dev/nvme1n1",
+  "block_device": "nvme1n1",
+  "mount_opts": "/dev/nvme1n1 ext4   rw,noatime",
+  "arm_a_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+  "arm_b_sha": "46773341b77cb54fc9b7d75e220e4ea3f15ec255",
+  "source_patch_sha256": "92d8d300c774ef018ba82a02a845004189819aca37631ec645752f4dcca4be9a",
+  "perf_prefix": []
+}
