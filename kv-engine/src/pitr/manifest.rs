@@ -784,6 +784,12 @@ impl PitrState {
                 "reconciliation state retains an unclassified archive obligation"
             );
         }
+        if self.wal_lane_count > 1 {
+            ensure!(
+                self.obligations.is_empty(),
+                "multi-lane PITR obligations are unsupported until M2"
+            );
+        }
         let mut successors = HashSet::new();
         let mut previous_immutable_commit_ts = None;
 
@@ -1135,7 +1141,8 @@ fn replay_pitr_records_inner(
             PitrManifestRecord::EnableComplete { active_segment_id } => {
                 if state.mode == PitrMode::Enabled {
                     ensure!(
-                        state.active_segment_id == Some(active_segment_id),
+                        state.wal_lane_count == 1
+                            && state.active_segment_id == Some(active_segment_id),
                         "enable completion conflicts with enabled PITR state"
                     );
                     // A persistence callback may have committed the completion
@@ -4363,6 +4370,48 @@ mod tests {
             assert!(PitrManifestLog::recover(&encoded).is_err());
         }
 
+        // Multi-lane snapshots must also reject obligations on non-zero lanes until M2.
+        let lanes = multi_lane_empty_boundaries(2);
+        let multi_active = replay_pitr_records([
+            enable()[0].clone(),
+            PitrManifestRecord::EnableCompleteMultiLane {
+                lane_boundaries: lanes.clone(),
+            },
+        ])
+        .unwrap();
+        for state in [
+            ObligationState::Sealed,
+            ObligationState::Archived,
+            ObligationState::Reclaimable,
+        ] {
+            let mut invalid_multi = multi_active.clone();
+            invalid_multi.next_segment_id = 10;
+            invalid_multi.obligations.insert(
+                lanes[&1].segment_id,
+                PitrObligation {
+                    state,
+                    successor_segment_id: 9,
+                    logical_length: 8192,
+                    wal_format: PitrWalFormat::V8,
+                    immutable_boundary: None,
+                    migration_successor_boundary: None,
+                    lane_id: 1,
+                },
+            );
+            assert!(
+                encode_pitr_snapshot(&invalid_multi)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("multi-lane PITR obligations are unsupported until M2")
+            );
+            assert!(
+                replay_pitr_records([PitrManifestRecord::Snapshot(Box::new(invalid_multi))])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("multi-lane PITR obligations are unsupported until M2")
+            );
+        }
+
         records.extend([
             PitrManifestRecord::SealStarted {
                 segment_id: 1,
@@ -5298,6 +5347,19 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("unsealed Active WAL commit boundary")
+        );
+
+        // Reject single-lane EnableComplete replayed onto an enabled multi-lane state.
+        assert!(
+            replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(enabled.clone())),
+                PitrManifestRecord::EnableComplete {
+                    active_segment_id: lanes[&0].segment_id,
+                },
+            ])
+            .unwrap_err()
+            .to_string()
+            .contains("enable completion conflicts with enabled PITR state")
         );
 
         // Reject single-lane sealing record on multi-lane state.

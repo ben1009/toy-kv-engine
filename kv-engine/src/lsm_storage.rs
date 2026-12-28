@@ -1110,8 +1110,11 @@ impl ManifestRecoveryState<'_> {
             ManifestRecord::FormatVersion(_) => {
                 // Already validated above; nothing to replay.
             }
-            ManifestRecord::V8CompatibilityGuard { .. } | ManifestRecord::V8Snapshot { .. } => {
-                anyhow::bail!("v8 compatibility markers must be handled during manifest recovery");
+            ManifestRecord::V8CompatibilityGuard { .. }
+            | ManifestRecord::V8Snapshot { .. }
+            | ManifestRecord::MultiLaneCompatibilityGuard { .. }
+            | ManifestRecord::MultiLaneSnapshot { .. } => {
+                anyhow::bail!("compatibility markers must be handled during manifest recovery");
             }
             ManifestRecord::Pitr(mut record) => {
                 let is_snapshot = matches!(

@@ -23,6 +23,8 @@ pub(crate) struct Manifest {
     durability_uncertain: AtomicBool,
     v8_compatibility_guarded: AtomicBool,
     v8_compatibility_snapshot: AtomicBool,
+    multi_lane_compatibility_guarded: AtomicBool,
+    multi_lane_compatibility_snapshot: AtomicBool,
     v8_compatibility_generation: AtomicU64,
     v8_compatibility_snapshot_lock: Mutex<()>,
 }
@@ -935,6 +937,165 @@ mod v8_compatibility_guard_tests {
         assert!(serde_json::from_slice::<PreV8Record>(&guard).is_err());
         assert!(serde_json::from_slice::<PreV8Record>(&snapshot).is_err());
     }
+
+    fn multi_lane_snapshot(next_sst_id: usize) -> ManifestRecord {
+        use crate::pitr::manifest::{
+            ActiveBoundary, PersistedPitrConfig, PitrManifestRecord, PitrWalFormat,
+            replay_pitr_records,
+        };
+        let lanes = (0_u8..2_u8)
+            .map(|lane_id| {
+                (
+                    lane_id,
+                    ActiveBoundary {
+                        timeline_id: [2; 16],
+                        archive_epoch_id: [3; 16],
+                        segment_id: 1 + u64::from(lane_id),
+                        incarnation: [10 + lane_id; 16],
+                        wal_format: PitrWalFormat::V8,
+                        wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+                        lane_id,
+                        lane_count: 2,
+                        ticket_end: 0,
+                        durable_end: 4096,
+                        last_commit_ts: 0,
+                        prefix_digest: [20 + lane_id; 32],
+                    },
+                )
+            })
+            .collect();
+        let pitr_state = replay_pitr_records([
+            PitrManifestRecord::EnableIntent {
+                repository_id: [1; 16],
+                timeline_id: [2; 16],
+                archive_epoch_id: [3; 16],
+                config: PersistedPitrConfig {
+                    archive_interval_ms: 1000,
+                    max_segment_bytes: 4096,
+                    max_unarchived_bytes: 8192,
+                    max_source_spool_bytes: 16384,
+                },
+            },
+            PitrManifestRecord::EnableCompleteMultiLane {
+                lane_boundaries: lanes,
+            },
+        ])
+        .unwrap();
+        ManifestRecord::Snapshot {
+            l0_sstables: Vec::new(),
+            levels: Vec::new(),
+            range_only_ssts: Vec::new(),
+            next_sst_id,
+            vlog_references: Vec::new(),
+            imm_memtable_ids: Vec::new(),
+            pitr_memtable_segments: Vec::new(),
+            active_compaction_filters: Vec::new(),
+            next_compaction_filter_id: 0,
+            format_version: MANIFEST_FORMAT_VERSION,
+            immutable_file_metadata: Vec::new(),
+            pitr_state: Some(pitr_state),
+        }
+    }
+
+    #[test]
+    fn multi_lane_compatibility_guard_persists_across_recover_and_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("MANIFEST");
+        let manifest = Manifest::create(&path).unwrap();
+        assert!(!manifest.multi_lane_compatibility_guard_ready());
+
+        manifest
+            .publish_multi_lane_compatibility_guard(multi_lane_snapshot(1))
+            .unwrap();
+        assert!(manifest.multi_lane_compatibility_guard_ready());
+
+        let snapshot_bytes = std::fs::read(Manifest::snapshot_path(&path)).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<ManifestRecord>(&snapshot_bytes).unwrap(),
+            ManifestRecord::MultiLaneSnapshot { snapshot_id: 1, .. }
+        ));
+        let log_bytes = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<ManifestRecord>(&log_bytes).unwrap(),
+            ManifestRecord::MultiLaneCompatibilityGuard { snapshot_id: 1 }
+        ));
+
+        // Recover and ensure subsequent compaction retains multi-lane guard wrapping.
+        let (recovered, records) = Manifest::recover(&path).unwrap();
+        assert!(recovered.multi_lane_compatibility_guard_ready());
+        assert_eq!(records.len(), 1);
+        assert!(matches!(records[0], ManifestRecord::Snapshot { .. }));
+
+        recovered.snapshot(snapshot(2)).unwrap();
+        let compacted_snapshot_bytes = std::fs::read(Manifest::snapshot_path(&path)).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<ManifestRecord>(&compacted_snapshot_bytes).unwrap(),
+            ManifestRecord::MultiLaneSnapshot { snapshot_id: 2, .. }
+        ));
+        let compacted_log_bytes = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<ManifestRecord>(&compacted_log_bytes).unwrap(),
+            ManifestRecord::MultiLaneCompatibilityGuard { snapshot_id: 2 }
+        ));
+    }
+
+    #[test]
+    fn pre_rfc041_reader_rejects_multi_lane_guard_but_accepts_single_lane() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        enum PreRfc041Record {
+            V8CompatibilityGuard {
+                format_version: u16,
+                snapshot_id: u64,
+            },
+            V8Snapshot {
+                snapshot_id: u64,
+                snapshot: Box<PreRfc041Record>,
+            },
+            Snapshot {
+                next_sst_id: usize,
+            },
+            Flush(usize),
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let multi_path = dir.path().join("multi").join("MANIFEST");
+        std::fs::create_dir_all(multi_path.parent().unwrap()).unwrap();
+        let multi_manifest = Manifest::create(&multi_path).unwrap();
+        multi_manifest.snapshot(multi_lane_snapshot(1)).unwrap();
+        assert!(multi_manifest.multi_lane_compatibility_guard_ready());
+
+        let multi_snapshot_bytes = std::fs::read(Manifest::snapshot_path(&multi_path)).unwrap();
+        let multi_log_bytes = std::fs::read(&multi_path).unwrap();
+        assert!(serde_json::from_slice::<PreRfc041Record>(&multi_snapshot_bytes).is_err());
+        assert!(serde_json::from_slice::<PreRfc041Record>(&multi_log_bytes).is_err());
+
+        // Single-lane snapshot stays compatible with pre-RFC-041 readers.
+        let single_path = dir.path().join("single").join("MANIFEST");
+        std::fs::create_dir_all(single_path.parent().unwrap()).unwrap();
+        let single_manifest = Manifest::create(&single_path).unwrap();
+        single_manifest.snapshot(snapshot(1)).unwrap();
+        assert!(!single_manifest.multi_lane_compatibility_guard_ready());
+        let single_snapshot_bytes = std::fs::read(Manifest::snapshot_path(&single_path)).unwrap();
+        assert!(serde_json::from_slice::<PreRfc041Record>(&single_snapshot_bytes).is_ok());
+    }
+
+    #[test]
+    fn recover_rejects_unguarded_multi_lane_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("MANIFEST");
+        let _manifest = Manifest::create(&path).unwrap();
+        let raw_snapshot = serde_json::to_vec(&multi_lane_snapshot(1)).unwrap();
+        std::fs::write(Manifest::snapshot_path(&path), raw_snapshot).unwrap();
+
+        let err = Manifest::recover(&path)
+            .err()
+            .expect("unguarded multi-lane snapshot must fail recovery");
+        assert!(
+            err.to_string()
+                .contains("requires a MultiLaneCompatibilityGuard")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -976,6 +1137,19 @@ pub(crate) enum ManifestRecord {
     /// Unknown to v2-v7 readers. This wrapper makes a v8 guard visible before
     /// recovery opens or creates MANIFEST, including when MANIFEST is missing.
     V8Snapshot {
+        snapshot_id: u64,
+        snapshot: Box<ManifestRecord>,
+    },
+    /// Unknown to pre-RFC-041 readers (including single-lane v8 readers).
+    /// Persisted in `MANIFEST` so older binaries fail closed instead of
+    /// silently recovering only lane 0.
+    MultiLaneCompatibilityGuard {
+        snapshot_id: u64,
+    },
+    /// Unknown to pre-RFC-041 readers. Wraps the canonical `Snapshot` in
+    /// `ENGINE_MANIFEST` so downgrade protection survives snapshot compaction
+    /// and missing-`MANIFEST` recovery.
+    MultiLaneSnapshot {
         snapshot_id: u64,
         snapshot: Box<ManifestRecord>,
     },
@@ -1075,6 +1249,8 @@ impl Manifest {
             durability_uncertain: AtomicBool::new(false),
             v8_compatibility_guarded: AtomicBool::new(false),
             v8_compatibility_snapshot: AtomicBool::new(false),
+            multi_lane_compatibility_guarded: AtomicBool::new(false),
+            multi_lane_compatibility_snapshot: AtomicBool::new(false),
             v8_compatibility_generation: AtomicU64::new(0),
             v8_compatibility_snapshot_lock: Mutex::new(()),
         })
@@ -1096,6 +1272,7 @@ impl Manifest {
         let path = path.as_ref();
         let snapshot = Self::read_recovery_snapshot(path)?;
         let mut v8_compatibility_snapshot_generation = None;
+        let mut multi_lane_compatibility_snapshot = false;
         let mut v8_compatibility_generation = 0;
         let mut records = if let Some((_, bytes)) = &snapshot {
             let record: ManifestRecord =
@@ -1117,6 +1294,23 @@ impl Manifest {
                     v8_compatibility_generation = snapshot_id;
                     vec![*snapshot]
                 }
+                ManifestRecord::MultiLaneSnapshot {
+                    snapshot_id,
+                    snapshot,
+                } => {
+                    ensure!(
+                        matches!(*snapshot, ManifestRecord::Snapshot { .. }),
+                        "multi-lane manifest guard must wrap a Snapshot record"
+                    );
+                    ensure!(
+                        snapshot_id > 0,
+                        "multi-lane compatibility snapshot generation must be nonzero"
+                    );
+                    v8_compatibility_snapshot_generation = Some(snapshot_id);
+                    multi_lane_compatibility_snapshot = true;
+                    v8_compatibility_generation = snapshot_id;
+                    vec![*snapshot]
+                }
                 record => vec![record],
             }
         } else {
@@ -1127,6 +1321,7 @@ impl Manifest {
         drop(f);
         let v8_compatibility_snapshot = v8_compatibility_snapshot_generation.is_some();
         let mut v8_compatibility_guarded = v8_compatibility_snapshot;
+        let mut multi_lane_compatibility_guarded = multi_lane_compatibility_snapshot;
         let mut guard_indices = Vec::new();
         let mut previous_guard_generation = 0;
         for (index, record) in records.iter().enumerate() {
@@ -1152,8 +1347,28 @@ impl Manifest {
                     guard_indices.push((index, *snapshot_id));
                     v8_compatibility_guarded = true;
                 }
+                ManifestRecord::MultiLaneCompatibilityGuard { snapshot_id } => {
+                    ensure!(
+                        *snapshot_id > 0,
+                        "manifest multi-lane guard generation must be nonzero"
+                    );
+                    ensure!(
+                        *snapshot_id > previous_guard_generation,
+                        "manifest compatibility guard generations must increase"
+                    );
+                    previous_guard_generation = *snapshot_id;
+                    v8_compatibility_generation = v8_compatibility_generation.max(*snapshot_id);
+                    guard_indices.push((index, *snapshot_id));
+                    multi_lane_compatibility_guarded = true;
+                    v8_compatibility_guarded = true;
+                }
                 ManifestRecord::V8Snapshot { .. } => {
                     anyhow::bail!("v8 compatibility snapshots are only valid in ENGINE_MANIFEST");
+                }
+                ManifestRecord::MultiLaneSnapshot { .. } => {
+                    anyhow::bail!(
+                        "multi-lane compatibility snapshots are only valid in ENGINE_MANIFEST"
+                    );
                 }
                 _ => {}
             }
@@ -1194,26 +1409,47 @@ impl Manifest {
             records.push(snapshot_record);
 
             let mut normalized = Vec::new();
-            serde_json::to_writer(
-                &mut normalized,
-                &ManifestRecord::V8CompatibilityGuard {
+            let head_guard = if multi_lane_compatibility_guarded {
+                ManifestRecord::MultiLaneCompatibilityGuard { snapshot_id }
+            } else {
+                ManifestRecord::V8CompatibilityGuard {
                     format_version: crate::wal::format::WAL_FORMAT_VERSION_V8,
                     snapshot_id,
-                },
-            )?;
+                }
+            };
+            serde_json::to_writer(&mut normalized, &head_guard)?;
             for record in &suffix {
                 serde_json::to_writer(&mut normalized, record)?;
             }
             bytes = normalized;
-            records.extend(
-                suffix.into_iter().filter(|record| {
-                    !matches!(record, ManifestRecord::V8CompatibilityGuard { .. })
-                }),
-            );
+            records.extend(suffix.into_iter().filter(|record| {
+                !matches!(
+                    record,
+                    ManifestRecord::V8CompatibilityGuard { .. }
+                        | ManifestRecord::MultiLaneCompatibilityGuard { .. }
+                )
+            }));
             v8_compatibility_guarded = true;
         } else {
-            records.retain(|record| !matches!(record, ManifestRecord::V8CompatibilityGuard { .. }));
+            records.retain(|record| {
+                !matches!(
+                    record,
+                    ManifestRecord::V8CompatibilityGuard { .. }
+                        | ManifestRecord::MultiLaneCompatibilityGuard { .. }
+                )
+            });
         }
+        ensure!(
+            multi_lane_compatibility_guarded
+                || !records.iter().any(|record| matches!(
+                    record,
+                    ManifestRecord::Snapshot {
+                        pitr_state: Some(state),
+                        ..
+                    } if state.wal_lane_count > 1
+                )),
+            "multi-lane PITR snapshot requires a MultiLaneCompatibilityGuard"
+        );
         if let Some((source_path, snapshot_bytes)) = &snapshot {
             // Stabilize a pending snapshot under its pending name before making
             // MANIFEST's empty state durable. Its final rename must wait until
@@ -1241,6 +1477,8 @@ impl Manifest {
             durability_uncertain: AtomicBool::new(false),
             v8_compatibility_guarded: AtomicBool::new(v8_compatibility_guarded),
             v8_compatibility_snapshot: AtomicBool::new(v8_compatibility_snapshot),
+            multi_lane_compatibility_guarded: AtomicBool::new(multi_lane_compatibility_guarded),
+            multi_lane_compatibility_snapshot: AtomicBool::new(multi_lane_compatibility_snapshot),
             v8_compatibility_generation: AtomicU64::new(v8_compatibility_generation),
             v8_compatibility_snapshot_lock: Mutex::new(()),
         };
@@ -1270,8 +1508,22 @@ impl Manifest {
     /// - After step 3 durable: snapshot + empty manifest → clean recovery
     pub fn snapshot(&self, record: ManifestRecord) -> Result<()> {
         self.ensure_durability_certain()?;
+        let snapshot_is_multi_lane = matches!(
+            &record,
+            ManifestRecord::Snapshot {
+                pitr_state: Some(state),
+                ..
+            } if state.wal_lane_count > 1
+        );
+        if self
+            .multi_lane_compatibility_guarded
+            .load(Ordering::Acquire)
+            || snapshot_is_multi_lane
+        {
+            return self.snapshot_with_compatibility_guard(record, true);
+        }
         if self.v8_compatibility_guarded.load(Ordering::Acquire) {
-            return self.snapshot_with_v8_compatibility_guard(record);
+            return self.snapshot_with_compatibility_guard(record, false);
         }
         let snapshot_path = Self::snapshot_path(&self.path);
         let tmp_path = snapshot_path.with_extension("tmp");
@@ -1361,10 +1613,32 @@ impl Manifest {
         );
         self.ensure_durability_certain()?;
 
-        self.snapshot_with_v8_compatibility_guard(snapshot)?;
+        self.snapshot_with_compatibility_guard(snapshot, false)?;
         ensure!(
             self.v8_compatibility_guard_ready(),
             "v8 compatibility guard publication did not reach a durable state"
+        );
+
+        Ok(())
+    }
+
+    /// Durably reject pre-RFC-041 readers (including single-lane v8 readers)
+    /// before multi-lane WAL state can be written.
+    #[allow(dead_code)]
+    pub(crate) fn publish_multi_lane_compatibility_guard(
+        &self,
+        snapshot: ManifestRecord,
+    ) -> Result<()> {
+        ensure!(
+            matches!(snapshot, ManifestRecord::Snapshot { .. }),
+            "multi-lane compatibility guard requires a complete Snapshot record"
+        );
+        self.ensure_durability_certain()?;
+
+        self.snapshot_with_compatibility_guard(snapshot, true)?;
+        ensure!(
+            self.multi_lane_compatibility_guard_ready(),
+            "multi-lane compatibility guard publication did not reach a durable state"
         );
 
         Ok(())
@@ -1376,25 +1650,56 @@ impl Manifest {
             && !self.durability_uncertain.load(Ordering::Acquire)
     }
 
-    fn snapshot_with_v8_compatibility_guard(&self, record: ManifestRecord) -> Result<()> {
+    #[allow(dead_code)]
+    pub(crate) fn multi_lane_compatibility_guard_ready(&self) -> bool {
+        self.multi_lane_compatibility_guarded
+            .load(Ordering::Acquire)
+            && self
+                .multi_lane_compatibility_snapshot
+                .load(Ordering::Acquire)
+            && !self.durability_uncertain.load(Ordering::Acquire)
+    }
+
+    fn snapshot_with_compatibility_guard(
+        &self,
+        record: ManifestRecord,
+        multi_lane: bool,
+    ) -> Result<()> {
         ensure!(
             matches!(record, ManifestRecord::Snapshot { .. }),
-            "v8 compatibility snapshot requires a complete Snapshot record"
+            "compatibility snapshot requires a complete Snapshot record"
         );
         let _snapshot_guard = self.v8_compatibility_snapshot_lock.lock();
         self.ensure_durability_certain()?;
+        let effective_multi_lane = multi_lane
+            || self
+                .multi_lane_compatibility_guarded
+                .load(Ordering::Acquire);
         let generation = self
             .v8_compatibility_generation
             .load(Ordering::Acquire)
             .checked_add(1)
             .context("v8 compatibility snapshot generation overflow")?;
-        let guard_record = ManifestRecord::V8CompatibilityGuard {
-            format_version: crate::wal::format::WAL_FORMAT_VERSION_V8,
-            snapshot_id: generation,
+        let guard_record = if effective_multi_lane {
+            ManifestRecord::MultiLaneCompatibilityGuard {
+                snapshot_id: generation,
+            }
+        } else {
+            ManifestRecord::V8CompatibilityGuard {
+                format_version: crate::wal::format::WAL_FORMAT_VERSION_V8,
+                snapshot_id: generation,
+            }
         };
-        let wrapped_record = ManifestRecord::V8Snapshot {
-            snapshot_id: generation,
-            snapshot: Box::new(record),
+        let wrapped_record = if effective_multi_lane {
+            ManifestRecord::MultiLaneSnapshot {
+                snapshot_id: generation,
+                snapshot: Box::new(record),
+            }
+        } else {
+            ManifestRecord::V8Snapshot {
+                snapshot_id: generation,
+                snapshot: Box::new(record),
+            }
         };
         let snapshot_path = Self::snapshot_path(&self.path);
         let snapshot_tmp_path = Self::snapshot_tmp_path(&self.path);
@@ -1417,6 +1722,10 @@ impl Manifest {
         self.sync_locked_file(&manifest_file)
             .context("failed to sync v8 compatibility guard")?;
         self.v8_compatibility_guarded.store(true, Ordering::Release);
+        if effective_multi_lane {
+            self.multi_lane_compatibility_guarded
+                .store(true, Ordering::Release);
+        }
         self.v8_compatibility_generation
             .store(generation, Ordering::Release);
 
@@ -1458,6 +1767,10 @@ impl Manifest {
         }
         self.v8_compatibility_snapshot
             .store(true, Ordering::Release);
+        if effective_multi_lane {
+            self.multi_lane_compatibility_snapshot
+                .store(true, Ordering::Release);
+        }
 
         #[cfg(test)]
         if std::env::var_os("PITR_PROCESS_KILL_AFTER_V8_GUARD_SNAPSHOT_RENAME").is_some() {
