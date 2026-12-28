@@ -1260,6 +1260,165 @@ mod v8_compatibility_guard_tests {
             [ManifestRecord::MultiLaneCompatibilityGuard { snapshot_id: 1 }]
         ));
     }
+
+    #[test]
+    fn multi_lane_enable_torn_tail_recovery_truncates_authorized_and_rejects_unauthorized() {
+        use std::io::Write as _;
+
+        use crate::pitr::manifest::{
+            ActiveBoundary, PersistedPitrConfig, PitrManifestRecord, PitrWalFormat,
+        };
+
+        let make_intent = || {
+            ManifestRecord::Pitr(PitrManifestRecord::EnableIntentMultiLane {
+                repository_id: [1; 16],
+                timeline_id: [2; 16],
+                archive_epoch_id: [3; 16],
+                config: PersistedPitrConfig {
+                    archive_interval_ms: 1000,
+                    max_segment_bytes: 4096,
+                    max_unarchived_bytes: 8192,
+                    max_source_spool_bytes: 16384,
+                },
+                wal_lane_count: 2,
+            })
+        };
+        let make_completion = || {
+            let lane_boundaries = (0_u8..2_u8)
+                .map(|lane_id| {
+                    (
+                        lane_id,
+                        ActiveBoundary {
+                            timeline_id: [2; 16],
+                            archive_epoch_id: [3; 16],
+                            segment_id: u64::from(lane_id),
+                            incarnation: [10 + lane_id; 16],
+                            wal_format: PitrWalFormat::V8,
+                            wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+                            lane_id,
+                            lane_count: 2,
+                            ticket_end: 0,
+                            durable_end: 4096,
+                            last_commit_ts: 0,
+                            prefix_digest: [20 + lane_id; 32],
+                        },
+                    )
+                })
+                .collect();
+            ManifestRecord::Pitr(PitrManifestRecord::EnableCompleteMultiLane { lane_boundaries })
+        };
+        let make_new_memtable = || ManifestRecord::NewPitrMemtable {
+            id: 1,
+            segment_id: 0,
+        };
+
+        let append_half = |manifest: &Manifest, record: &ManifestRecord| {
+            let mut encoded = Vec::new();
+            serde_json::to_writer(&mut encoded, record).unwrap();
+            let mut file = manifest.file.lock();
+            file.write_all(&encoded[..encoded.len() / 2]).unwrap();
+            file.sync_all().unwrap();
+        };
+
+        let state_lock = parking_lot::Mutex::new(());
+
+        // Case 1: Authorized torn EnableCompleteMultiLane after complete NewPitrMemtable.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("MANIFEST");
+        let manifest = Manifest::create(&path).unwrap();
+        manifest
+            .publish_multi_lane_compatibility_guard(multi_lane_snapshot(1))
+            .unwrap();
+        {
+            let guard = state_lock.lock();
+            manifest
+                .add_records(&guard, &[make_intent(), make_new_memtable()])
+                .unwrap();
+        }
+        append_half(&manifest, &make_completion());
+        drop(manifest);
+
+        let (recovered, records) = Manifest::recover(&path).unwrap();
+        assert!(matches!(
+            records.last(),
+            Some(ManifestRecord::NewPitrMemtable {
+                id: 1,
+                segment_id: 0,
+            })
+        ));
+        drop(recovered);
+        let (_, records_again) = Manifest::recover(&path).unwrap();
+        assert!(matches!(
+            records_again.last(),
+            Some(ManifestRecord::NewPitrMemtable {
+                id: 1,
+                segment_id: 0,
+            })
+        ));
+
+        // Case 2: Authorized torn NewPitrMemtable after EnableIntentMultiLane.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("MANIFEST");
+        let manifest = Manifest::create(&path).unwrap();
+        manifest
+            .publish_multi_lane_compatibility_guard(multi_lane_snapshot(1))
+            .unwrap();
+        {
+            let guard = state_lock.lock();
+            manifest.add_records(&guard, &[make_intent()]).unwrap();
+        }
+        append_half(&manifest, &make_new_memtable());
+        drop(manifest);
+
+        let (_, records) = Manifest::recover(&path).unwrap();
+        assert!(matches!(
+            records.last(),
+            Some(ManifestRecord::Pitr(
+                PitrManifestRecord::EnableIntentMultiLane {
+                    wal_lane_count: 2,
+                    ..
+                }
+            ))
+        ));
+
+        // Case 3: Unauthorized torn FlushV3 during EnableIntentMultiLane.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("MANIFEST");
+        let manifest = Manifest::create(&path).unwrap();
+        manifest
+            .publish_multi_lane_compatibility_guard(multi_lane_snapshot(1))
+            .unwrap();
+        {
+            let guard = state_lock.lock();
+            manifest.add_records(&guard, &[make_intent()]).unwrap();
+        }
+        append_half(
+            &manifest,
+            &ManifestRecord::FlushV3(2, Vec::new(), Vec::new()),
+        );
+        drop(manifest);
+        assert!(Manifest::recover(&path).is_err());
+
+        // Case 4: Unauthorized torn EnableCompleteMultiLane after already Enabled.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("MANIFEST");
+        let manifest = Manifest::create(&path).unwrap();
+        manifest
+            .publish_multi_lane_compatibility_guard(multi_lane_snapshot(1))
+            .unwrap();
+        {
+            let guard = state_lock.lock();
+            manifest
+                .add_records(
+                    &guard,
+                    &[make_intent(), make_new_memtable(), make_completion()],
+                )
+                .unwrap();
+        }
+        append_half(&manifest, &make_completion());
+        drop(manifest);
+        assert!(Manifest::recover(&path).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -2164,8 +2323,12 @@ impl Manifest {
                         "manifest ends in an incomplete record without a complete recovery prefix"
                     );
                     ensure!(
-                        Self::is_recoverable_segment_sealed_tail(records, &buf[valid_len..]),
-                        "manifest ends in an incomplete record outside an authorized SegmentSealed transition"
+                        Self::is_recoverable_segment_sealed_tail(records, &buf[valid_len..])
+                            || Self::is_recoverable_multi_lane_enable_tail(
+                                records,
+                                &buf[valid_len..],
+                            ),
+                        "manifest ends in an incomplete record outside an authorized SegmentSealed or multi-lane enable transition"
                     );
                     // SegmentSealed is reconstructible from its preceding
                     // durable sealing intent and the frozen source/seal files.
@@ -2280,6 +2443,49 @@ impl Manifest {
                     pitr_state: None, ..
                 } => return false,
                 _ => {}
+            }
+        }
+
+        false
+    }
+
+    fn is_recoverable_multi_lane_enable_tail(records: &[ManifestRecord], tail: &[u8]) -> bool {
+        const NEW_PITR_MEMTABLE_PREFIX: &[u8] = b"{\"NewPitrMemtable\":{\"id\":";
+        const ENABLE_COMPLETE_MULTI_LANE_PREFIX: &[u8] =
+            b"{\"Pitr\":{\"EnableCompleteMultiLane\":{\"lane_boundaries\":{";
+
+        fn is_prefix_compatible(tail: &[u8], expected: &[u8]) -> bool {
+            !tail.is_empty() && (tail.starts_with(expected) || expected.starts_with(tail))
+        }
+
+        let tail = tail.trim_ascii_start();
+        if !is_prefix_compatible(tail, NEW_PITR_MEMTABLE_PREFIX)
+            && !is_prefix_compatible(tail, ENABLE_COMPLETE_MULTI_LANE_PREFIX)
+        {
+            return false;
+        }
+
+        for record in records.iter().rev() {
+            match record {
+                ManifestRecord::NewPitrMemtable { .. }
+                | ManifestRecord::MultiLaneCompatibilityGuard { .. }
+                | ManifestRecord::V8CompatibilityGuard { .. } => {}
+                ManifestRecord::Pitr(PitrManifestRecord::EnableIntentMultiLane {
+                    wal_lane_count,
+                    ..
+                }) => return *wal_lane_count > 1,
+                ManifestRecord::Pitr(PitrManifestRecord::Snapshot(state)) => {
+                    return state.mode == crate::pitr::manifest::PitrMode::Enabling
+                        && state.wal_lane_count > 1;
+                }
+                ManifestRecord::Snapshot {
+                    pitr_state: Some(state),
+                    ..
+                } => {
+                    return state.mode == crate::pitr::manifest::PitrMode::Enabling
+                        && state.wal_lane_count > 1;
+                }
+                _ => return false,
             }
         }
 
