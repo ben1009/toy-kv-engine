@@ -1130,6 +1130,7 @@ impl ManifestRecoveryState<'_> {
                     crate::pitr::manifest::migrate_legacy_snapshot_obligations(state)?;
                 }
                 if let crate::pitr::manifest::PitrManifestRecord::Snapshot(state) = &mut record {
+                    state.normalize_legacy_lane_boundaries();
                     if self.manifest_format_version >= 9 {
                         state.validate_for_status()?;
                     } else {
@@ -1471,6 +1472,7 @@ impl ManifestRecoveryState<'_> {
             if snapshot.format_version < 8 {
                 crate::pitr::manifest::migrate_legacy_snapshot_obligations(&mut pitr_state)?;
             }
+            pitr_state.normalize_legacy_lane_boundaries();
             if snapshot.format_version >= 9 {
                 pitr_state.validate_for_status()?;
             } else {
@@ -26547,6 +26549,7 @@ mod tests {
                             lane_id: 0,
                             lane_count: 0,
                         }),
+                    lane_id: 0,
                 },
             );
 
@@ -27675,6 +27678,7 @@ mod tests {
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
                 migration_successor_boundary: None,
+                lane_id: 0,
             },
         );
         *engine.pitr_manifest_state.lock() = state.clone();
@@ -29926,6 +29930,7 @@ mod tests {
                 wal_format: PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
                 migration_successor_boundary: None,
+                lane_id: 0,
             },
         );
         inner.try_queue_pitr_maintenance_after_write()?;
@@ -35111,6 +35116,7 @@ mod tests {
                 wal_format: PitrWalFormat::V8,
                 immutable_boundary: Some(boundary),
                 migration_successor_boundary: None,
+                lane_id: 0,
             },
         );
 
@@ -35825,6 +35831,7 @@ mod tests {
                 wal_format: PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
                 migration_successor_boundary: None,
+                lane_id: 0,
             },
         );
 

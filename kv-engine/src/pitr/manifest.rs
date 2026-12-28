@@ -15,7 +15,9 @@ const LEGACY_PITR_MANIFEST_FORMAT_VERSION: u32 = 7;
 const PREVIOUS_PITR_MANIFEST_FORMAT_VERSION: u32 = 8;
 const PRE_V10_PITR_MANIFEST_FORMAT_VERSION: u32 = 9;
 // Version 10 persists the WAL format that gives an Active prefix digest meaning.
-pub(crate) const PITR_MANIFEST_FORMAT_VERSION: u32 = 10;
+const PRE_V11_PITR_MANIFEST_FORMAT_VERSION: u32 = 10;
+// Version 11 persists per-lane Active boundaries and lane identity for multi-lane V8 WALs.
+pub(crate) const PITR_MANIFEST_FORMAT_VERSION: u32 = 11;
 pub(crate) const MAX_PITR_SNAPSHOT_BYTES: usize = 1 << 20;
 pub(crate) const MAX_PITR_RECORD_STREAM_BYTES: usize = 4 << 20;
 const PITR_SNAPSHOT_MAGIC: &[u8; 5] = b"PITR7";
@@ -90,6 +92,14 @@ fn is_zero_u16(value: &u16) -> bool {
 
 fn is_zero_u8(value: &u8) -> bool {
     *value == 0
+}
+
+fn default_wal_lane_count() -> u8 {
+    1
+}
+
+fn is_single_lane(value: &u8) -> bool {
+    *value <= 1
 }
 
 /// Logical recovery boundary for an Active WAL.
@@ -310,6 +320,9 @@ pub(crate) struct PitrObligation {
     /// Retained for cleanup if a coverage gap abandons the pending migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) migration_successor_boundary: Option<ActiveBoundary>,
+    /// Multi-lane V8 lane index that owns this segment obligation.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub(crate) lane_id: u8,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -325,6 +338,16 @@ pub(crate) struct PitrState {
     /// FRONTIER identity so recovery may relocate and rechain the marker.
     #[serde(default)]
     pub(crate) active_boundary: Option<ActiveBoundary>,
+    /// Configured WAL lane count for the active epoch (`1` for legacy single-lane).
+    #[serde(
+        default = "default_wal_lane_count",
+        skip_serializing_if = "is_single_lane"
+    )]
+    pub(crate) wal_lane_count: u8,
+    /// Per-lane Active WAL boundaries keyed by `lane_id` (`0..wal_lane_count`).
+    /// For single-lane epochs, lane `0` mirrors `active_boundary`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) lane_boundaries: BTreeMap<u8, ActiveBoundary>,
     pub(crate) next_segment_id: u64,
     pub(crate) epoch_genesis_anchor: Option<PersistedChainAnchor>,
     pub(crate) predecessor_anchor: Option<PersistedChainAnchor>,
@@ -350,6 +373,8 @@ impl Default for PitrState {
             config: None,
             active_segment_id: None,
             active_boundary: None,
+            wal_lane_count: 1,
+            lane_boundaries: BTreeMap::new(),
             next_segment_id: 0,
             epoch_genesis_anchor: None,
             predecessor_anchor: None,
@@ -364,6 +389,24 @@ impl Default for PitrState {
 }
 
 impl PitrState {
+    /// Populate `lane_boundaries[0]` from a legacy single-lane `active_boundary`
+    /// when upgrading from a pre-v11 snapshot that omitted `lane_boundaries`.
+    pub(crate) fn normalize_legacy_lane_boundaries(&mut self) {
+        if self.wal_lane_count == 1
+            && self.lane_boundaries.is_empty()
+            && let Some(boundary) = self.active_boundary
+        {
+            self.lane_boundaries.insert(0, boundary);
+        }
+    }
+
+    fn sync_single_lane_boundary(&mut self) {
+        self.lane_boundaries.clear();
+        if let Some(boundary) = self.active_boundary {
+            self.lane_boundaries.insert(0, boundary);
+        }
+    }
+
     pub(crate) fn validate_for_status(&self) -> Result<()> {
         self.validate()
     }
@@ -415,6 +458,10 @@ impl PitrState {
             "legacy v7 Active boundary has not been verified against its WAL header"
         );
         ensure!(
+            self.wal_lane_count >= 1,
+            "PITR wal_lane_count must be at least 1"
+        );
+        ensure!(
             self.database_timeline_id.is_none_or(|id| id != [0; 16]),
             "database timeline identity is empty"
         );
@@ -423,6 +470,8 @@ impl PitrState {
             ensure!(
                 self.active_segment_id.is_none()
                     && self.active_boundary.is_none()
+                    && self.lane_boundaries.is_empty()
+                    && self.wal_lane_count == 1
                     && self.obligations.is_empty()
                     && self.uncertain_segment_id.is_none(),
                 "disabled PITR state is not canonical"
@@ -480,6 +529,8 @@ impl PitrState {
             ensure!(
                 self.active_segment_id.is_none()
                     && self.active_boundary.is_none()
+                    && self.lane_boundaries.is_empty()
+                    && self.wal_lane_count == 1
                     && self.obligations.is_empty(),
                 "enabling PITR state has live segments"
             );
@@ -521,6 +572,81 @@ impl PitrState {
                 ensure!(
                     segment_id < active,
                     "active PITR predecessor is not before the active segment"
+                );
+            }
+            if self.wal_lane_count == 1 {
+                if let Some(boundary) = self.active_boundary {
+                    ensure!(
+                        boundary.wal_header_flags
+                            & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
+                            == 0,
+                        "single-lane PITR state cannot carry MULTI_LANE flag"
+                    );
+                    if !self.lane_boundaries.is_empty() {
+                        ensure!(
+                            self.lane_boundaries.len() == 1
+                                && self.lane_boundaries.get(&0) == Some(&boundary),
+                            "single-lane PITR lane_boundaries does not match active_boundary"
+                        );
+                    }
+                } else {
+                    ensure!(
+                        self.lane_boundaries.is_empty(),
+                        "single-lane PITR state retains lane_boundaries without active_boundary"
+                    );
+                }
+            } else {
+                ensure!(
+                    self.lane_boundaries.len() == usize::from(self.wal_lane_count),
+                    "multi-lane PITR lane_boundaries count does not match wal_lane_count"
+                );
+                let mut seen_segment_ids = HashSet::new();
+                for lane_id in 0..self.wal_lane_count {
+                    let boundary = *self.lane_boundaries.get(&lane_id).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "multi-lane PITR state is missing lane {lane_id} Active boundary"
+                        )
+                    })?;
+                    boundary.validate()?;
+                    ensure!(
+                        boundary.wal_format == PitrWalFormat::V8
+                            && boundary.wal_header_flags
+                                & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
+                                != 0,
+                        "multi-lane PITR Active boundary must use multi-lane V8 format"
+                    );
+                    ensure!(
+                        boundary.lane_id == lane_id && boundary.lane_count == self.wal_lane_count,
+                        "multi-lane PITR Active boundary lane identity mismatch"
+                    );
+                    ensure!(
+                        Some(boundary.timeline_id) == self.timeline_id
+                            && Some(boundary.archive_epoch_id) == self.archive_epoch_id,
+                        "multi-lane PITR Active boundary does not match epoch identity"
+                    );
+                    ensure!(
+                        boundary.segment_id < self.next_segment_id,
+                        "multi-lane PITR Active boundary segment exceeds segment high-water"
+                    );
+                    ensure!(
+                        seen_segment_ids.insert(boundary.segment_id),
+                        "multi-lane PITR Active boundaries reuse segment ID"
+                    );
+                    ensure!(
+                        boundary.ticket_end == 0
+                            || self
+                                .last_commit_anchor
+                                .is_none_or(|anchor| boundary.last_commit_ts > anchor.commit_ts),
+                        "multi-lane Active WAL commit boundary does not advance the sealed high-water"
+                    );
+                }
+                ensure!(
+                    self.active_boundary == self.lane_boundaries.get(&0).copied(),
+                    "multi-lane PITR active_boundary does not mirror lane 0"
+                );
+                ensure!(
+                    self.active_segment_id == self.lane_boundaries.get(&0).map(|b| b.segment_id),
+                    "multi-lane PITR active_segment_id does not mirror lane 0"
                 );
             }
         }
@@ -637,6 +763,15 @@ impl PitrState {
                     "recovery gap omits known uncovered Active WAL commits"
                 );
             }
+            for boundary in self.lane_boundaries.values() {
+                if boundary.ticket_end != 0 {
+                    ensure!(
+                        gap.first_uncovered_commit_ts
+                            .is_some_and(|first| first != 0 && first <= boundary.last_commit_ts),
+                        "recovery gap omits known uncovered Active WAL commits"
+                    );
+                }
+            }
             ensure!(
                 self.obligations.values().all(|obligation| matches!(
                     obligation.state,
@@ -676,6 +811,10 @@ impl PitrState {
                 "PITR obligation is missing its WAL format marker"
             );
             ensure!(
+                obligation.lane_id < self.wal_lane_count,
+                "PITR obligation lane_id exceeds wal_lane_count"
+            );
+            ensure!(
                 matches!(obligation.wal_format, PitrWalFormat::V7 | PitrWalFormat::V8)
                     == obligation.immutable_boundary.is_some(),
                 "PITR obligation format and immutable boundary disagree"
@@ -684,6 +823,10 @@ impl PitrState {
                 ensure!(
                     immutable.active.wal_format == obligation.wal_format,
                     "PITR obligation format differs from its immutable boundary"
+                );
+                ensure!(
+                    immutable.active.lane_id == obligation.lane_id,
+                    "PITR obligation lane_id differs from its immutable boundary"
                 );
             }
             if let Some(successor_boundary) = obligation.migration_successor_boundary {
@@ -817,9 +960,19 @@ pub(crate) enum PitrManifestRecord {
     EnableComplete {
         active_segment_id: u64,
     },
+    /// Complete PITR enable for a multi-lane V8 epoch by installing the
+    /// initial empty Active boundaries for every lane `0..L` (`L >= 2`).
+    EnableCompleteMultiLane {
+        lane_boundaries: BTreeMap<u8, ActiveBoundary>,
+    },
     /// Durably advance the logical recovery floor for the current Active v7/v8
     /// WAL. The first boundary for a segment must be its empty header prefix.
     ActiveBoundaryAdvanced {
+        boundary: ActiveBoundary,
+    },
+    /// Durably advance the logical recovery floor for one lane of an active
+    /// multi-lane V8 WAL.
+    LaneActiveBoundaryAdvanced {
         boundary: ActiveBoundary,
     },
     SealStarted {
@@ -998,10 +1151,78 @@ fn replay_pitr_records_inner(
                 state.active_segment_id = Some(active_segment_id);
                 state.mode = PitrMode::Enabled;
             }
+            PitrManifestRecord::EnableCompleteMultiLane { lane_boundaries } => {
+                ensure!(
+                    lane_boundaries.len() >= 2 && lane_boundaries.len() <= usize::from(u8::MAX),
+                    "multi-lane enable requires between 2 and 255 lanes"
+                );
+                let lane_count = u8::try_from(lane_boundaries.len())
+                    .map_err(|_| anyhow::anyhow!("multi-lane count exceeds u8"))?;
+                if state.mode == PitrMode::Enabled {
+                    ensure!(
+                        state.wal_lane_count == lane_count
+                            && state.lane_boundaries == lane_boundaries,
+                        "multi-lane enable completion conflicts with enabled PITR state"
+                    );
+                    continue;
+                }
+                ensure!(
+                    state.mode == PitrMode::Enabling,
+                    "multi-lane enable completion has no intent"
+                );
+                let mut seen_segment_ids = HashSet::new();
+                let mut max_segment_id = 0_u64;
+                for lane_id in 0..lane_count {
+                    let boundary = *lane_boundaries.get(&lane_id).ok_or_else(|| {
+                        anyhow::anyhow!("multi-lane enable is missing lane {lane_id}")
+                    })?;
+                    boundary.validate()?;
+                    ensure!(
+                        boundary.wal_format == PitrWalFormat::V8
+                            && boundary.wal_header_flags
+                                & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
+                                != 0,
+                        "multi-lane enable boundary must use multi-lane V8 format"
+                    );
+                    ensure!(
+                        boundary.lane_id == lane_id && boundary.lane_count == lane_count,
+                        "multi-lane enable boundary lane identity mismatch"
+                    );
+                    ensure!(
+                        Some(boundary.timeline_id) == state.timeline_id
+                            && Some(boundary.archive_epoch_id) == state.archive_epoch_id,
+                        "multi-lane enable boundary does not match epoch identity"
+                    );
+                    ensure!(
+                        boundary.ticket_end == 0
+                            && boundary.durable_end == 4096
+                            && boundary.last_commit_ts == 0,
+                        "multi-lane enable boundary is not the empty prefix"
+                    );
+                    ensure!(
+                        seen_segment_ids.insert(boundary.segment_id),
+                        "multi-lane enable reuses segment ID"
+                    );
+                    max_segment_id = max_segment_id.max(boundary.segment_id);
+                }
+                state.wal_lane_count = lane_count;
+                state.next_segment_id = max_segment_id
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("active segment ID exhausted"))?;
+                let lane0 = lane_boundaries[&0];
+                state.active_segment_id = Some(lane0.segment_id);
+                state.active_boundary = Some(lane0);
+                state.lane_boundaries = lane_boundaries;
+                state.mode = PitrMode::Enabled;
+            }
             PitrManifestRecord::ActiveBoundaryAdvanced { boundary } => {
                 ensure!(
                     state.mode == PitrMode::Enabled,
                     "Active WAL boundary advanced while PITR is not enabled"
+                );
+                ensure!(
+                    state.wal_lane_count == 1,
+                    "single-lane ActiveBoundaryAdvanced cannot update a multi-lane PITR state"
                 );
                 boundary.validate()?;
                 ensure!(
@@ -1028,8 +1249,58 @@ fn replay_pitr_records_inner(
                     );
                 }
                 state.active_boundary = Some(boundary);
+                state.sync_single_lane_boundary();
                 state.legacy_v7_boundary_recovery = false;
                 pending_legacy_v7_boundary = None;
+            }
+            PitrManifestRecord::LaneActiveBoundaryAdvanced { boundary } => {
+                ensure!(
+                    state.mode == PitrMode::Enabled,
+                    "lane Active WAL boundary advanced while PITR is not enabled"
+                );
+                ensure!(
+                    state.wal_lane_count >= 2,
+                    "LaneActiveBoundaryAdvanced requires a multi-lane PITR state"
+                );
+                boundary.validate()?;
+                ensure!(
+                    boundary.wal_format == PitrWalFormat::V8
+                        && boundary.wal_header_flags
+                            & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
+                            != 0,
+                    "lane Active WAL boundary must use multi-lane V8 format"
+                );
+                ensure!(
+                    boundary.lane_count == state.wal_lane_count
+                        && boundary.lane_id < state.wal_lane_count,
+                    "lane Active WAL boundary lane identity mismatch"
+                );
+                ensure!(
+                    Some(boundary.timeline_id) == state.timeline_id
+                        && Some(boundary.archive_epoch_id) == state.archive_epoch_id,
+                    "lane Active WAL boundary does not match epoch identity"
+                );
+                let previous = *state
+                    .lane_boundaries
+                    .get(&boundary.lane_id)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "multi-lane PITR state is missing lane {} Active boundary",
+                            boundary.lane_id
+                        )
+                    })?;
+                ensure!(
+                    state
+                        .obligations
+                        .get(&boundary.segment_id)
+                        .is_none_or(|obligation| obligation.state != ObligationState::Sealing),
+                    "Active WAL boundary advanced after sealing started"
+                );
+                validate_active_boundary_advance(previous, boundary)?;
+                state.lane_boundaries.insert(boundary.lane_id, boundary);
+                if boundary.lane_id == 0 {
+                    state.active_boundary = Some(boundary);
+                }
             }
             PitrManifestRecord::SealStarted {
                 segment_id,
@@ -1093,6 +1364,7 @@ fn replay_pitr_records_inner(
                             }),
                         immutable_boundary,
                         migration_successor_boundary: None,
+                        lane_id: immutable_boundary.map_or(0, |boundary| boundary.active.lane_id),
                     },
                 );
             }
@@ -1150,6 +1422,7 @@ fn replay_pitr_records_inner(
                         wal_format: PitrWalFormat::LegacyV5V6,
                         immutable_boundary: None,
                         migration_successor_boundary: Some(successor_active_boundary),
+                        lane_id: 0,
                     },
                 );
             }
@@ -1205,6 +1478,7 @@ fn replay_pitr_records_inner(
                         wal_format: PitrWalFormat::V7,
                         immutable_boundary: Some(immutable_boundary),
                         migration_successor_boundary: Some(successor_active_boundary),
+                        lane_id: 0,
                     },
                 );
             }
@@ -1364,6 +1638,9 @@ fn replay_pitr_records_inner(
                 }
                 state.active_segment_id = Some(successor);
                 state.active_boundary = successor_active_boundary;
+                if state.wal_lane_count == 1 {
+                    state.sync_single_lane_boundary();
+                }
                 state.predecessor_anchor = Some(segment_anchor);
                 apply_high_water(&mut state, segment_id, last_recorded_at, last_commit_anchor)?;
                 let obligation = state.obligations.get_mut(&segment_id).unwrap();
@@ -1466,7 +1743,11 @@ fn replay_pitr_records_inner(
                 ensure!(
                     state
                         .active_boundary
-                        .is_none_or(|boundary| boundary.ticket_end == 0),
+                        .is_none_or(|boundary| boundary.ticket_end == 0)
+                        && state
+                            .lane_boundaries
+                            .values()
+                            .all(|boundary| boundary.ticket_end == 0),
                     "clean disable has an unsealed Active WAL commit boundary"
                 );
                 state = disabled_lifecycle_state(&state);
@@ -1507,6 +1788,7 @@ fn replay_pitr_records_inner(
             }
             PitrManifestRecord::Snapshot(mut snapshot) => {
                 ensure!(!saw_record, "PITR snapshot is not the first record");
+                snapshot.normalize_legacy_lane_boundaries();
                 if snapshot.validate_for_snapshot_recovery()? {
                     pending_legacy_v7_boundary = Some(PendingLegacyV7Boundary::SnapshotRecovery);
                 }
@@ -1576,6 +1858,7 @@ pub(crate) fn decode_pitr_snapshot(bytes: &[u8]) -> Result<PitrState> {
             LEGACY_PITR_MANIFEST_FORMAT_VERSION
                 | PREVIOUS_PITR_MANIFEST_FORMAT_VERSION
                 | PRE_V10_PITR_MANIFEST_FORMAT_VERSION
+                | PRE_V11_PITR_MANIFEST_FORMAT_VERSION
                 | PITR_MANIFEST_FORMAT_VERSION
         ),
         "unsupported PITR snapshot version"
@@ -1594,13 +1877,20 @@ pub(crate) fn decode_pitr_snapshot(bytes: &[u8]) -> Result<PitrState> {
         "PITR snapshot digest mismatch"
     );
     let payload_value: serde_json::Value = serde_json::from_slice(payload)?;
-    if format_version == PITR_MANIFEST_FORMAT_VERSION {
+    if format_version >= PRE_V11_PITR_MANIFEST_FORMAT_VERSION {
         require_active_boundary_formats(&payload_value)?;
     }
     let mut state: PitrState = serde_json::from_value(payload_value)?;
+    if format_version < PITR_MANIFEST_FORMAT_VERSION {
+        ensure!(
+            state.wal_lane_count == 1 && state.lane_boundaries.is_empty(),
+            "pre-v11 PITR snapshot cannot carry multi-lane state"
+        );
+    }
     if format_version == LEGACY_PITR_MANIFEST_FORMAT_VERSION {
         migrate_legacy_snapshot_obligations(&mut state)?;
     }
+    state.normalize_legacy_lane_boundaries();
     state.validate()?;
 
     Ok(state)
@@ -1645,6 +1935,7 @@ pub(crate) fn decode_pitr_record(bytes: &[u8]) -> Result<PitrManifestRecord> {
             LEGACY_PITR_MANIFEST_FORMAT_VERSION
                 | PREVIOUS_PITR_MANIFEST_FORMAT_VERSION
                 | PRE_V10_PITR_MANIFEST_FORMAT_VERSION
+                | PRE_V11_PITR_MANIFEST_FORMAT_VERSION
                 | PITR_MANIFEST_FORMAT_VERSION
         ),
         "unsupported PITR manifest record version"
@@ -1664,14 +1955,31 @@ pub(crate) fn decode_pitr_record(bytes: &[u8]) -> Result<PitrManifestRecord> {
     );
 
     let payload_value: serde_json::Value = serde_json::from_slice(payload)?;
-    if format_version == PITR_MANIFEST_FORMAT_VERSION {
+    if format_version >= PRE_V11_PITR_MANIFEST_FORMAT_VERSION {
         require_active_boundary_formats(&payload_value)?;
     }
     let mut record: PitrManifestRecord = serde_json::from_value(payload_value)?;
+    if format_version < PITR_MANIFEST_FORMAT_VERSION {
+        ensure!(
+            !matches!(
+                record,
+                PitrManifestRecord::EnableCompleteMultiLane { .. }
+                    | PitrManifestRecord::LaneActiveBoundaryAdvanced { .. }
+            ),
+            "pre-v11 PITR manifest record cannot carry multi-lane variants"
+        );
+    }
     if let PitrManifestRecord::Snapshot(state) = &mut record {
+        if format_version < PITR_MANIFEST_FORMAT_VERSION {
+            ensure!(
+                state.wal_lane_count == 1 && state.lane_boundaries.is_empty(),
+                "pre-v11 PITR snapshot cannot carry multi-lane state"
+            );
+        }
         if format_version == LEGACY_PITR_MANIFEST_FORMAT_VERSION {
             migrate_legacy_snapshot_obligations(state)?;
         }
+        state.normalize_legacy_lane_boundaries();
         state.validate()?;
     }
 
@@ -1872,6 +2180,8 @@ fn disabled_lifecycle_state(state: &PitrState) -> PitrState {
     disabled.mode = PitrMode::Disabled;
     disabled.active_segment_id = None;
     disabled.active_boundary = None;
+    disabled.wal_lane_count = 1;
+    disabled.lane_boundaries.clear();
     disabled.obligations.clear();
     disabled.uncertain_segment_id = None;
 
@@ -2327,6 +2637,10 @@ mod tests {
         let state = replay_pitr_records(records).unwrap();
 
         let mut old_snapshot: serde_json::Value = serde_json::to_value(&state).unwrap();
+        old_snapshot
+            .as_object_mut()
+            .unwrap()
+            .remove("lane_boundaries");
         old_snapshot["active_boundary"]
             .as_object_mut()
             .unwrap()
@@ -2342,14 +2656,18 @@ mod tests {
                 decoded.active_boundary.unwrap().wal_format,
                 PitrWalFormat::V7
             );
+            assert_eq!(decoded.wal_lane_count, 1);
+            assert_eq!(
+                decoded.lane_boundaries.get(&0),
+                decoded.active_boundary.as_ref()
+            );
         }
-        assert!(
-            decode_pitr_snapshot(&snapshot_fixture(
-                PITR_MANIFEST_FORMAT_VERSION,
-                &old_payload,
-            ))
-            .is_err()
-        );
+        for format_version in [
+            PRE_V11_PITR_MANIFEST_FORMAT_VERSION,
+            PITR_MANIFEST_FORMAT_VERSION,
+        ] {
+            assert!(decode_pitr_snapshot(&snapshot_fixture(format_version, &old_payload)).is_err());
+        }
 
         let record = PitrManifestRecord::ActiveBoundaryAdvanced { boundary };
         let mut old_record: serde_json::Value = serde_json::to_value(&record).unwrap();
@@ -2364,10 +2682,12 @@ mod tests {
         ] {
             assert!(decode_pitr_record(&record_fixture(format_version, &old_payload)).is_ok());
         }
-        assert!(
-            decode_pitr_record(&record_fixture(PITR_MANIFEST_FORMAT_VERSION, &old_payload,))
-                .is_err()
-        );
+        for format_version in [
+            PRE_V11_PITR_MANIFEST_FORMAT_VERSION,
+            PITR_MANIFEST_FORMAT_VERSION,
+        ] {
+            assert!(decode_pitr_record(&record_fixture(format_version, &old_payload)).is_err());
+        }
     }
 
     #[test]
@@ -2724,6 +3044,7 @@ mod tests {
         );
         let mut missing_active_boundary = sealed.clone();
         missing_active_boundary.active_boundary = None;
+        missing_active_boundary.lane_boundaries.clear();
         assert!(encode_pitr_snapshot(&missing_active_boundary).is_err());
         assert!(missing_active_boundary.validate_for_status().is_err());
         let legacy_snapshot =
@@ -3795,6 +4116,7 @@ mod tests {
             candidate_records.push(PitrManifestRecord::ActiveBoundaryAdvanced { boundary });
             let mut candidate_snapshot = empty_state.clone();
             candidate_snapshot.active_boundary = Some(boundary);
+            candidate_snapshot.sync_single_lane_boundary();
             if last_commit_ts <= sealed_commit.commit_ts {
                 assert!(replay_pitr_records(candidate_records).is_err());
                 assert!(encode_pitr_snapshot(&candidate_snapshot).is_err());
@@ -3990,6 +4312,7 @@ mod tests {
                     wal_format: PitrWalFormat::LegacyV5V6,
                     immutable_boundary: None,
                     migration_successor_boundary: None,
+                    lane_id: 0,
                 },
             );
             assert!(encode_pitr_snapshot(&invalid).is_err());
@@ -4427,6 +4750,488 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("changes segment identity")
+        );
+    }
+
+    fn multi_lane_empty_boundaries(lane_count: u8) -> BTreeMap<u8, ActiveBoundary> {
+        (0..lane_count)
+            .map(|lane_id| {
+                let boundary = ActiveBoundary {
+                    timeline_id: [2; 16],
+                    archive_epoch_id: [3; 16],
+                    segment_id: 1 + u64::from(lane_id),
+                    incarnation: [10 + lane_id; 16],
+                    wal_format: PitrWalFormat::V8,
+                    wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+                    lane_id,
+                    lane_count,
+                    ticket_end: 0,
+                    durable_end: 4096,
+                    last_commit_ts: 0,
+                    prefix_digest: [20 + lane_id; 32],
+                };
+                (lane_id, boundary)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn v11_single_and_multi_lane_round_trip() {
+        // Single-lane V8 round-trip.
+        let single_boundary = ActiveBoundary {
+            wal_format: PitrWalFormat::V8,
+            ..empty_active_boundary_for_enabled_segment()
+        };
+        let mut single_records = enable();
+        let single_advance = PitrManifestRecord::ActiveBoundaryAdvanced {
+            boundary: single_boundary,
+        };
+        single_records.push(single_advance.clone());
+        let single_state = replay_pitr_records(single_records).unwrap();
+        assert_eq!(single_state.wal_lane_count, 1);
+        assert_eq!(single_state.lane_boundaries.get(&0), Some(&single_boundary));
+        assert_eq!(
+            decode_pitr_snapshot(&encode_pitr_snapshot(&single_state).unwrap()).unwrap(),
+            single_state
+        );
+        assert_eq!(
+            decode_pitr_record(&encode_pitr_record(&single_advance).unwrap()).unwrap(),
+            single_advance
+        );
+
+        // Multi-lane round-trip for L = 2 and L = 4.
+        for lane_count in [2_u8, 4_u8] {
+            let lanes = multi_lane_empty_boundaries(lane_count);
+            let enable_multi = PitrManifestRecord::EnableCompleteMultiLane {
+                lane_boundaries: lanes.clone(),
+            };
+            let advanced_lane1 = ActiveBoundary {
+                ticket_end: 10,
+                durable_end: 4 * 4096,
+                last_commit_ts: 42,
+                prefix_digest: [99; 32],
+                ..lanes[&1]
+            };
+            let lane_advance = PitrManifestRecord::LaneActiveBoundaryAdvanced {
+                boundary: advanced_lane1,
+            };
+            let state = replay_pitr_records([
+                enable()[0].clone(),
+                enable_multi.clone(),
+                lane_advance.clone(),
+            ])
+            .unwrap();
+            assert_eq!(state.wal_lane_count, lane_count);
+            assert_eq!(state.lane_boundaries.len(), usize::from(lane_count));
+            assert_eq!(state.active_boundary, Some(lanes[&0]));
+            assert_eq!(state.active_segment_id, Some(lanes[&0].segment_id));
+            assert_eq!(state.lane_boundaries.get(&1), Some(&advanced_lane1));
+            assert_eq!(
+                decode_pitr_snapshot(&encode_pitr_snapshot(&state).unwrap()).unwrap(),
+                state
+            );
+            assert_eq!(
+                decode_pitr_record(&encode_pitr_record(&enable_multi).unwrap()).unwrap(),
+                enable_multi
+            );
+            assert_eq!(
+                decode_pitr_record(&encode_pitr_record(&lane_advance).unwrap()).unwrap(),
+                lane_advance
+            );
+            let snap_record = PitrManifestRecord::Snapshot(Box::new(state.clone()));
+            assert_eq!(
+                decode_pitr_record(&encode_pitr_record(&snap_record).unwrap()).unwrap(),
+                snap_record
+            );
+        }
+    }
+
+    #[test]
+    fn v10_envelope_migrates_active_boundary_to_lane_zero_and_rejects_multi_lane() {
+        let boundary = ActiveBoundary {
+            wal_format: PitrWalFormat::V8,
+            ..empty_active_boundary_for_enabled_segment()
+        };
+        let mut records = enable();
+        records.push(PitrManifestRecord::ActiveBoundaryAdvanced { boundary });
+        let expected_state = replay_pitr_records(records).unwrap();
+
+        // Simulate a v10 snapshot JSON without wal_lane_count / lane_boundaries.
+        let mut v10_snapshot_json = serde_json::to_value(&expected_state).unwrap();
+        let obj = v10_snapshot_json.as_object_mut().unwrap();
+        obj.remove("wal_lane_count");
+        obj.remove("lane_boundaries");
+        let v10_payload = serde_json::to_vec(&v10_snapshot_json).unwrap();
+
+        let decoded_snapshot = decode_pitr_snapshot(&snapshot_fixture(
+            PRE_V11_PITR_MANIFEST_FORMAT_VERSION,
+            &v10_payload,
+        ))
+        .unwrap();
+        assert_eq!(decoded_snapshot, expected_state);
+        assert_eq!(decoded_snapshot.wal_lane_count, 1);
+        assert_eq!(decoded_snapshot.lane_boundaries.get(&0), Some(&boundary));
+
+        let v10_record_payload =
+            serde_json::to_vec(&serde_json::json!({ "Snapshot": v10_snapshot_json })).unwrap();
+        let decoded_record = decode_pitr_record(&record_fixture(
+            PRE_V11_PITR_MANIFEST_FORMAT_VERSION,
+            &v10_record_payload,
+        ))
+        .unwrap();
+        assert_eq!(
+            decoded_record,
+            PitrManifestRecord::Snapshot(Box::new(expected_state))
+        );
+
+        // v10 still enforces wal_format presence.
+        let mut missing_format = v10_snapshot_json.clone();
+        missing_format["active_boundary"]
+            .as_object_mut()
+            .unwrap()
+            .remove("wal_format");
+        let missing_format_payload = serde_json::to_vec(&missing_format).unwrap();
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(
+                PRE_V11_PITR_MANIFEST_FORMAT_VERSION,
+                &missing_format_payload,
+            ))
+            .is_err()
+        );
+
+        // v10 rejects multi-lane state fields and multi-lane record variants.
+        let lanes = multi_lane_empty_boundaries(2);
+        let multi_state = replay_pitr_records([
+            enable()[0].clone(),
+            PitrManifestRecord::EnableCompleteMultiLane {
+                lane_boundaries: lanes.clone(),
+            },
+        ])
+        .unwrap();
+        let multi_state_payload = serde_json::to_vec(&multi_state).unwrap();
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(
+                PRE_V11_PITR_MANIFEST_FORMAT_VERSION,
+                &multi_state_payload,
+            ))
+            .unwrap_err()
+            .to_string()
+            .contains("cannot carry multi-lane state")
+        );
+        let multi_snap_record =
+            serde_json::to_vec(&PitrManifestRecord::Snapshot(Box::new(multi_state))).unwrap();
+        assert!(
+            decode_pitr_record(&record_fixture(
+                PRE_V11_PITR_MANIFEST_FORMAT_VERSION,
+                &multi_snap_record,
+            ))
+            .unwrap_err()
+            .to_string()
+            .contains("cannot carry multi-lane state")
+        );
+
+        let mut zero_lane_snapshot = v10_snapshot_json;
+        zero_lane_snapshot["wal_lane_count"] = serde_json::json!(0);
+        let zero_lane_payload = serde_json::to_vec(&zero_lane_snapshot).unwrap();
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(
+                PRE_V11_PITR_MANIFEST_FORMAT_VERSION,
+                &zero_lane_payload,
+            ))
+            .unwrap_err()
+            .to_string()
+            .contains("cannot carry multi-lane state")
+        );
+
+        for multi_record in [
+            PitrManifestRecord::EnableCompleteMultiLane {
+                lane_boundaries: lanes.clone(),
+            },
+            PitrManifestRecord::LaneActiveBoundaryAdvanced {
+                boundary: lanes[&0],
+            },
+        ] {
+            let payload = serde_json::to_vec(&multi_record).unwrap();
+            assert!(
+                decode_pitr_record(&record_fixture(
+                    PRE_V11_PITR_MANIFEST_FORMAT_VERSION,
+                    &payload,
+                ))
+                .unwrap_err()
+                .to_string()
+                .contains("cannot carry multi-lane variants")
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_future_pitr_manifest_version_fails_closed() {
+        let future_version = PITR_MANIFEST_FORMAT_VERSION + 1;
+        let state = replay_pitr_records(enable()).unwrap();
+        let snapshot_payload = serde_json::to_vec(&state).unwrap();
+        assert!(
+            decode_pitr_snapshot(&snapshot_fixture(future_version, &snapshot_payload))
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported PITR snapshot version")
+        );
+
+        let record = PitrManifestRecord::EnableComplete {
+            active_segment_id: 1,
+        };
+        let record_payload = serde_json::to_vec(&record).unwrap();
+        assert!(
+            decode_pitr_record(&record_fixture(future_version, &record_payload))
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported PITR manifest record version")
+        );
+    }
+
+    #[test]
+    fn engine_manifest_upgrade_syncs_lane_zero_across_legacy_records() {
+        let initial = empty_active_boundary_for_enabled_segment();
+        let mut records = enable();
+        records.push(PitrManifestRecord::ActiveBoundaryAdvanced { boundary: initial });
+        let current = replay_pitr_records(records).unwrap();
+
+        let mut legacy_json = serde_json::to_value(&current).unwrap();
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("wal_lane_count");
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("lane_boundaries");
+        let mut legacy_state: PitrState = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy_state.lane_boundaries.is_empty());
+        legacy_state.normalize_legacy_lane_boundaries();
+        assert_eq!(legacy_state.wal_lane_count, 1);
+        assert_eq!(legacy_state.lane_boundaries.get(&0), Some(&initial));
+
+        let durable = ActiveBoundary {
+            ticket_end: 1,
+            durable_end: 3 * 4096,
+            last_commit_ts: 7,
+            prefix_digest: [9; 32],
+            ..initial
+        };
+        let advanced = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(legacy_state)),
+            PitrManifestRecord::ActiveBoundaryAdvanced { boundary: durable },
+        ])
+        .unwrap();
+        assert_eq!(advanced.active_boundary, Some(durable));
+        assert_eq!(advanced.lane_boundaries.get(&0), Some(&durable));
+
+        let immutable = ImmutableBoundary {
+            active: durable,
+            sealed_end: durable.durable_end + 4096,
+            terminal_frontier_digest: [11; 32],
+            wal_digest: [12; 32],
+        };
+        let successor = empty_successor_active_boundary(2);
+        let commit = PersistedCommitAnchor {
+            segment_id: 1,
+            commit_ts: 7,
+            recorded_at: PersistedRecordedAt { secs: 1, nanos: 0 },
+            entry_digest: [13; 32],
+        };
+        let sealed = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(advanced)),
+            PitrManifestRecord::SealStarted {
+                segment_id: 1,
+                successor_segment_id: 2,
+                logical_length: immutable.sealed_end,
+                immutable_boundary: Some(immutable),
+            },
+            PitrManifestRecord::SegmentSealed {
+                segment_id: 1,
+                segment_anchor: PersistedChainAnchor::Segment {
+                    segment_id: 1,
+                    wal_digest: immutable.wal_digest,
+                    seal_digest: [14; 32],
+                },
+                last_recorded_at: Some(commit.recorded_at),
+                last_commit_anchor: Some(commit),
+                successor_active_boundary: Some(successor),
+            },
+        ])
+        .unwrap();
+        assert_eq!(sealed.active_boundary, Some(successor));
+        assert_eq!(sealed.lane_boundaries.get(&0), Some(&successor));
+    }
+
+    #[test]
+    fn multi_lane_enable_advance_and_negative_validation() {
+        let lanes = multi_lane_empty_boundaries(2);
+        let enable_multi = PitrManifestRecord::EnableCompleteMultiLane {
+            lane_boundaries: lanes.clone(),
+        };
+
+        // Idempotent retry on EnableCompleteMultiLane succeeds; conflicting retry fails.
+        let enabled = replay_pitr_records([
+            enable()[0].clone(),
+            enable_multi.clone(),
+            enable_multi.clone(),
+        ])
+        .unwrap();
+        assert_eq!(enabled.wal_lane_count, 2);
+        assert_eq!(enabled.lane_boundaries, lanes);
+
+        let mut conflicting_lanes = lanes.clone();
+        conflicting_lanes.get_mut(&1).unwrap().segment_id = 99;
+        assert!(
+            replay_pitr_records([
+                enable()[0].clone(),
+                enable_multi.clone(),
+                PitrManifestRecord::EnableCompleteMultiLane {
+                    lane_boundaries: conflicting_lanes,
+                },
+            ])
+            .is_err()
+        );
+
+        // Advance lane 0 and lane 1 independently.
+        let lane0_next = ActiveBoundary {
+            ticket_end: 5,
+            durable_end: 3 * 4096,
+            last_commit_ts: 11,
+            prefix_digest: [30; 32],
+            ..lanes[&0]
+        };
+        let lane1_next = ActiveBoundary {
+            ticket_end: 8,
+            durable_end: 4 * 4096,
+            last_commit_ts: 15,
+            prefix_digest: [31; 32],
+            ..lanes[&1]
+        };
+        let advanced = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(enabled.clone())),
+            PitrManifestRecord::LaneActiveBoundaryAdvanced {
+                boundary: lane0_next,
+            },
+            PitrManifestRecord::LaneActiveBoundaryAdvanced {
+                boundary: lane1_next,
+            },
+        ])
+        .unwrap();
+        assert_eq!(advanced.active_boundary, Some(lane0_next));
+        assert_eq!(advanced.lane_boundaries.get(&0), Some(&lane0_next));
+        assert_eq!(advanced.lane_boundaries.get(&1), Some(&lane1_next));
+
+        // Reject single-lane ActiveBoundaryAdvanced on multi-lane state.
+        assert!(
+            replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(enabled.clone())),
+                PitrManifestRecord::ActiveBoundaryAdvanced {
+                    boundary: lane0_next,
+                },
+            ])
+            .unwrap_err()
+            .to_string()
+            .contains("cannot update a multi-lane PITR state")
+        );
+
+        // Reject LaneActiveBoundaryAdvanced on single-lane state.
+        assert!(
+            replay_pitr_records([
+                enable()[0].clone(),
+                enable()[1].clone(),
+                PitrManifestRecord::LaneActiveBoundaryAdvanced {
+                    boundary: lane0_next,
+                },
+            ])
+            .unwrap_err()
+            .to_string()
+            .contains("requires a multi-lane PITR state")
+        );
+
+        // Reject cross-lane identity change on advance.
+        let wrong_lane_identity = ActiveBoundary {
+            segment_id: lanes[&1].segment_id,
+            ..lane0_next
+        };
+        assert!(
+            replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(enabled.clone())),
+                PitrManifestRecord::LaneActiveBoundaryAdvanced {
+                    boundary: wrong_lane_identity,
+                },
+            ])
+            .unwrap_err()
+            .to_string()
+            .contains("changes segment identity")
+        );
+
+        // Reject missing lane in lane_boundaries.
+        let mut missing_lane = enabled.clone();
+        missing_lane.lane_boundaries.remove(&1);
+        assert!(missing_lane.validate().is_err());
+
+        // Reject duplicate segment_id across lanes.
+        let mut duplicate_segment = enabled.clone();
+        duplicate_segment
+            .lane_boundaries
+            .get_mut(&1)
+            .unwrap()
+            .segment_id = duplicate_segment.lane_boundaries[&0].segment_id;
+        assert!(
+            duplicate_segment
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("reuse segment ID")
+        );
+
+        // Reject mismatched lane_count.
+        let mut mismatched_count = enabled.clone();
+        mismatched_count
+            .lane_boundaries
+            .get_mut(&1)
+            .unwrap()
+            .lane_count = 3;
+        assert!(mismatched_count.validate().is_err());
+
+        // Reject single-lane state carrying MULTI_LANE flag.
+        let single_multi_flag = ActiveBoundary {
+            wal_format: PitrWalFormat::V8,
+            wal_header_flags: crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE,
+            lane_id: 0,
+            lane_count: 2,
+            ..empty_active_boundary_for_enabled_segment()
+        };
+        assert!(
+            replay_pitr_records([
+                enable()[0].clone(),
+                enable()[1].clone(),
+                PitrManifestRecord::ActiveBoundaryAdvanced {
+                    boundary: single_multi_flag,
+                },
+            ])
+            .unwrap_err()
+            .to_string()
+            .contains("cannot carry MULTI_LANE flag")
+        );
+
+        // Reject DisableClean when a non-zero lane has unsealed commits.
+        let lane1_only_dirty = replay_pitr_records([
+            PitrManifestRecord::Snapshot(Box::new(enabled)),
+            PitrManifestRecord::LaneActiveBoundaryAdvanced {
+                boundary: lane1_next,
+            },
+        ])
+        .unwrap();
+        assert!(
+            replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(lane1_only_dirty)),
+                PitrManifestRecord::DisableClean,
+            ])
+            .unwrap_err()
+            .to_string()
+            .contains("unsealed Active WAL commit boundary")
         );
     }
 }

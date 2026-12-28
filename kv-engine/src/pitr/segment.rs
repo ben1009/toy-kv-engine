@@ -1516,6 +1516,7 @@ mod tests {
             wal_format: PitrWalFormat::V7,
             immutable_boundary: None,
             migration_successor_boundary: None,
+            lane_id: 0,
         };
         let reclaimable = PitrObligation {
             state: ObligationState::Reclaimable,
@@ -1524,6 +1525,7 @@ mod tests {
             wal_format: PitrWalFormat::V7,
             immutable_boundary: None,
             migration_successor_boundary: None,
+            lane_id: 0,
         };
         let previous = BTreeMap::from([(1, archived), (2, reclaimable)]);
         let current = BTreeMap::from([(1, archived)]);
@@ -1669,6 +1671,7 @@ mod tests {
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
                 migration_successor_boundary: None,
+                lane_id: 0,
             },
         )]);
         let mut manager =
@@ -1702,6 +1705,7 @@ mod tests {
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
                 migration_successor_boundary: None,
+                lane_id: 0,
             },
         )]);
         let mut manager =
@@ -1727,6 +1731,7 @@ mod tests {
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
                 migration_successor_boundary: None,
+                lane_id: 0,
             },
         )]);
         let mut manager =
@@ -1753,6 +1758,7 @@ mod tests {
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
                 migration_successor_boundary: None,
+                lane_id: 0,
             },
         )]);
         let mut manager =
@@ -1791,6 +1797,7 @@ mod tests {
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
                 migration_successor_boundary: None,
+                lane_id: 0,
             },
         )]);
         let mut reconciled = obligations.clone();
@@ -1816,6 +1823,7 @@ mod tests {
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
                 migration_successor_boundary: None,
+                lane_id: 0,
             },
         )]);
         let mut manager =
@@ -1847,6 +1855,7 @@ mod tests {
                 wal_format: crate::pitr::manifest::PitrWalFormat::LegacyV5V6,
                 immutable_boundary: None,
                 migration_successor_boundary: None,
+                lane_id: 0,
             },
         )]);
         let mut manager =
