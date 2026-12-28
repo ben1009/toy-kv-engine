@@ -1595,6 +1595,13 @@ pub struct LsmStorageOptions {
     /// can skip SSTs that provably cannot contain matching prefixes.
     /// Defaults to disabled.
     pub prefix_bloom: PrefixBloomOptions,
+    /// Number of independent V8 WAL lanes (RFC 041). Defaults to `1`.
+    /// Values >= 2 require V8 Parallel WAL on Linux and enable multi-lane
+    /// admission with `TOYKV_WAL_V8_LANES` env override.
+    pub wal_v8_lane_count: usize,
+    /// Optional per-lane directories for multi-lane V8 WAL placement.
+    /// Defaults to empty (all lanes stored in the database directory).
+    pub wal_v8_lane_dirs: Vec<PathBuf>,
 }
 
 impl Default for LsmStorageOptions {
@@ -1613,6 +1620,8 @@ impl Default for LsmStorageOptions {
             block_cache_capacity: 8192,
             enable_cache_backfill: true,
             prefix_bloom: PrefixBloomOptions::default(),
+            wal_v8_lane_count: 1,
+            wal_v8_lane_dirs: Vec::new(),
         }
     }
 }
@@ -4017,24 +4026,40 @@ impl KvEngine {
                     } else {
                         let sync_result = active_memtable.sync_wal();
                         let active_wal_synced = sync_result.is_ok();
-                        let boundary_result = sync_result
-                            .and_then(|()| {
-                                if active_memtable.uses_v8_wal() {
-                                    active_memtable.v8_active_boundaries()
-                                } else {
-                                    active_memtable.v7_active_boundaries()
-                                }
-                            })
-                            .and_then(|boundaries| {
-                                drop(active_memtable_guard);
+                        let boundary_result =
+                            if let Some(multi_lane) = active_memtable.v8_multi_lane().cloned() {
+                                sync_result
+                                    .and_then(|()| multi_lane.active_boundaries())
+                                    .and_then(|boundaries| {
+                                        drop(active_memtable_guard);
 
-                                Self::persist_active_boundary(
-                                    &self.inner,
-                                    &self.pitr_manifest_state,
-                                    &self.pitr_publication_unknown,
-                                    boundaries,
-                                )
-                            });
+                                        Self::persist_multi_lane_active_boundaries(
+                                            &self.inner,
+                                            &self.pitr_manifest_state,
+                                            &self.pitr_publication_unknown,
+                                            &boundaries,
+                                        )
+                                    })
+                            } else {
+                                sync_result
+                                    .and_then(|()| {
+                                        if active_memtable.uses_v8_wal() {
+                                            active_memtable.v8_active_boundaries()
+                                        } else {
+                                            active_memtable.v7_active_boundaries()
+                                        }
+                                    })
+                                    .and_then(|boundaries| {
+                                        drop(active_memtable_guard);
+
+                                        Self::persist_active_boundary(
+                                            &self.inner,
+                                            &self.pitr_manifest_state,
+                                            &self.pitr_publication_unknown,
+                                            boundaries,
+                                        )
+                                    })
+                            };
                         (boundary_result.err(), active_wal_synced)
                     }
                 } else {
@@ -4241,7 +4266,7 @@ impl KvEngine {
         // Staging files from an interrupted PITR install are never referenced
         // again, so collect them before the engine starts writing new segments.
         #[cfg(target_os = "linux")]
-        if crate::pitr::segment::cleanup_pitr_temp_files(&inner.path)? > 0 {
+        if inner.cleanup_all_pitr_temp_files()? > 0 {
             inner.release_recovered_v7_startup_staging();
         }
         Self::stop_commits_for_pitr_recovery(&inner, &pitr_state)?;
@@ -4341,6 +4366,31 @@ impl KvEngine {
             "v8 admission boundary differs from the PITR manifest identity"
         );
         let active = self.inner.state.load().memtable.clone();
+        if state.wal_lane_count > 1 {
+            ensure!(
+                state.lane_boundaries.len() == usize::from(state.wal_lane_count),
+                "multi-lane v8 manifest lane count mismatch"
+            );
+            let multi_lane = active
+                .v8_multi_lane()
+                .ok_or_else(|| anyhow!("multi-lane v8 WAL is not installed"))?;
+            let actual = multi_lane.active_boundaries()?;
+            ensure!(
+                actual.len() == state.lane_boundaries.len(),
+                "multi-lane v8 installed lane count mismatch"
+            );
+            for (&lane_id, expected) in &state.lane_boundaries {
+                let installed = actual.get(&lane_id).ok_or_else(|| {
+                    anyhow!("installed multi-lane v8 WAL is missing lane {lane_id}")
+                })?;
+                ensure!(
+                    installed.same_segment_identity(expected),
+                    "installed multi-lane v8 WAL lane {lane_id} differs from manifest boundary"
+                );
+            }
+
+            return Ok(());
+        }
         ensure!(
             active.uses_v8_wal()
                 && active.wal_io_mode().is_some()
@@ -4603,6 +4653,18 @@ impl KvEngine {
             options,
             std::time::Instant::now(),
         )?);
+        if state.wal_lane_count > 1 {
+            self.inner
+                .pitr_next_segment_id
+                .store(state.next_segment_id, Ordering::Release);
+            let mut runtime = self.pitr_runtime.lock();
+            ensure!(runtime.is_none(), "PITR runtime is already attached");
+            *self.inner.pitr_state.lock() = state.clone();
+            *self.pitr_manifest_state.lock() = state;
+            *runtime = Some(controller);
+
+            return Ok(());
+        }
         let active_segment_id = state
             .active_segment_id
             .unwrap_or_else(|| state.next_segment_id.saturating_sub(1));
@@ -6075,6 +6137,44 @@ impl KvEngine {
         drop(repository);
         *self.pitr_repository_path.lock() = Some(repository_path.clone());
         if state.mode == crate::pitr::manifest::PitrMode::Enabling {
+            if state.wal_lane_count > 1 {
+                ensure!(
+                    self.inner.options.pitr_writer_format == crate::pitr::api::PitrWriterFormat::V8,
+                    "multi-lane WAL requires PitrWriterFormat::V8"
+                );
+                ensure!(
+                    self.inner.selects_parallel_wal_io(),
+                    "multi-lane V8 WAL requires Parallel WAL I/O mode"
+                );
+                ensure!(
+                    self.inner.vlog.is_none(),
+                    "multi-lane V8 WAL with value separation requires M2"
+                );
+                ensure!(
+                    self.inner.state.load().memtable.is_empty()
+                        && self.inner.state.load().imm_memtables.is_empty(),
+                    "resuming interrupted multi-lane enable requires empty active and immutable memtables"
+                );
+                {
+                    let mut open_lock = self.inner.wal_v7_open_lock.lock();
+                    if open_lock.is_none() {
+                        *open_lock = Some(WalV7OpenLock::acquire(&self.inner.path)?);
+                    }
+                }
+                let guards = V8CompatibilityPublicationGuards {
+                    inner: self.inner.as_ref(),
+                    _operation_guard,
+                    _barrier_guard: self.pitr_barrier_lock.lock(),
+                };
+                self.complete_multi_lane_v8_enable(
+                    state,
+                    &repository_path,
+                    &crate::pitr::api::PitrRuntimeOptions::default(),
+                    guards,
+                )?;
+
+                return Ok(crate::pitr::api::PitrResumeOutcome::Resumed);
+            }
             if !self.inner.state.load().memtable.uses_wal_v5() {
                 let timeline_id = crate::pitr::TimelineId(
                     state
@@ -6293,7 +6393,10 @@ impl KvEngine {
                 },
             ));
         }
-        if state.mode == crate::pitr::manifest::PitrMode::Enabled && !has_base {
+        if state.mode == crate::pitr::manifest::PitrMode::Enabled
+            && state.wal_lane_count == 1
+            && !has_base
+        {
             self.publish_pitr_base(&repository_path, false)
                 .context("publish PITR base during resume")?;
         }
@@ -11119,6 +11222,10 @@ impl KvEngine {
         // because the disabled engine is already allowed to accept writes.
         let state = self.pitr_manifest_state.lock().clone();
         ensure!(
+            state.wal_lane_count == 1,
+            "multi-lane PITR recovery points require M2"
+        );
+        ensure!(
             state.mode == crate::pitr::manifest::PitrMode::Enabled
                 && state.repository_id.is_some()
                 && state.timeline_id.is_some()
@@ -11284,6 +11391,10 @@ impl KvEngine {
             "PITR requires WAL to be enabled"
         );
         options.validate()?;
+        let lane_count = self.inner.resolved_wal_v8_lane_count()?;
+        if lane_count > 1 {
+            return self.enable_pitr_multi_lane_v8(options, lane_count, _operation_guard);
+        }
         #[cfg(feature = "bench")]
         if self.inner.options.pitr_writer_format == crate::pitr::api::PitrWriterFormat::V8 {
             self.inner
@@ -11386,6 +11497,359 @@ impl KvEngine {
             repository_id,
             archive_epoch_id,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn enable_pitr_multi_lane_v8(
+        &self,
+        options: crate::pitr::api::PitrOptions,
+        lane_count: u8,
+        operation_guard: MutexGuard<'_, ()>,
+    ) -> Result<crate::pitr::api::EnablePitrOutcome> {
+        use rand::RngCore;
+
+        struct ResumeAdmissionGuard<'a> {
+            mvcc: &'a crate::mvcc::LsmMvccInner,
+            active: bool,
+        }
+        impl Drop for ResumeAdmissionGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.mvcc.resume_commit_admission();
+                }
+            }
+        }
+
+        ensure!(
+            self.inner.options.pitr_writer_format == crate::pitr::api::PitrWriterFormat::V8,
+            "multi-lane WAL requires PitrWriterFormat::V8"
+        );
+        ensure!(
+            self.inner.selects_parallel_wal_io(),
+            "multi-lane V8 WAL requires Parallel WAL I/O mode"
+        );
+        ensure!(
+            self.inner.vlog.is_none(),
+            "multi-lane V8 WAL with value separation requires M2"
+        );
+        #[cfg(feature = "bench")]
+        self.inner
+            .validate_v8_progress_ring_profile_compatibility()?;
+        let current_state = self.pitr_manifest_state.lock().clone();
+        ensure!(
+            current_state.mode == crate::pitr::manifest::PitrMode::Disabled,
+            "PITR is already enabled or requires reconciliation"
+        );
+        let _ = options.persisted_config()?;
+
+        // Stop commit admission BEFORE checking emptiness and BEFORE persisting
+        // EnableIntent, eliminating both the TOCTOU window and Enabling pollution.
+        let mvcc = self
+            .inner
+            .mvcc
+            .as_ref()
+            .ok_or_else(|| anyhow!("multi-lane PITR enable requires MVCC"))?;
+        mvcc.stop_commit_admission_and_capture()?;
+        let mut resume_guard = ResumeAdmissionGuard { mvcc, active: true };
+        ensure!(
+            self.inner.state.load().memtable.is_empty()
+                && self.inner.state.load().imm_memtables.is_empty(),
+            "enabling multi-lane V8 WAL requires draining existing memtables to SSTs first"
+        );
+
+        let request = match self.prepare_pitr_enable_request(&options) {
+            Ok(request) => request,
+            Err(error) => {
+                let error =
+                    error.downcast::<crate::backup::RepositoryBootstrapPublicationError>()?;
+                return Ok(
+                    crate::pitr::api::EnablePitrOutcome::RepositoryPublishedButNotDurable {
+                        repository: options.repository.clone(),
+                        error: pitr_io_error(error.source),
+                    },
+                );
+            }
+        };
+        let repository_id = request.repository_id;
+        let timeline_id = match current_state.database_timeline_id {
+            Some(id) => id,
+            None => loop {
+                let mut id = [0_u8; 16];
+                rand::thread_rng().fill_bytes(&mut id);
+                if id != [0_u8; 16] {
+                    break id;
+                }
+            },
+        };
+        let archive_epoch_id = loop {
+            let mut id = [0_u8; 16];
+            rand::thread_rng().fill_bytes(&mut id);
+            if id != [0_u8; 16] {
+                break id;
+            }
+        };
+        let intent = crate::pitr::manifest::PitrManifestRecord::EnableIntentMultiLane {
+            repository_id,
+            timeline_id,
+            archive_epoch_id,
+            config: request.config,
+            wal_lane_count: lane_count,
+        };
+        let enabling_state = crate::pitr::manifest::replay_pitr_records([
+            crate::pitr::manifest::PitrManifestRecord::Snapshot(Box::new(current_state)),
+            intent.clone(),
+        ])?;
+        let guards = V8CompatibilityPublicationGuards {
+            inner: self.inner.as_ref(),
+            _operation_guard: operation_guard,
+            _barrier_guard: self.pitr_barrier_lock.lock(),
+        };
+        {
+            let mut open_lock = self.inner.wal_v7_open_lock.lock();
+            if open_lock.is_none() {
+                *open_lock = Some(WalV7OpenLock::acquire(&self.inner.path)?);
+            }
+        }
+        // Publish the multi-lane compatibility guard BEFORE persisting
+        // EnableIntentMultiLane so older readers fail closed on every
+        // multi-lane manifest record from the very start.
+        self.inner.publish_multi_lane_compatibility_guard(&guards)?;
+        resume_guard.active = false;
+        if let Err(error) = self.persist_pitr_lifecycle(&[intent], enabling_state.clone()) {
+            return pitr_enable_manifest_outcome(error, &options.repository, &enabling_state);
+        }
+
+        if let Err(error) = self.complete_multi_lane_v8_enable(
+            enabling_state.clone(),
+            &options.repository,
+            &options.runtime,
+            guards,
+        ) {
+            if error
+                .downcast_ref::<PitrManifestPublicationError>()
+                .is_some()
+            {
+                return pitr_enable_manifest_outcome(error, &options.repository, &enabling_state);
+            }
+            return Err(error);
+        }
+
+        Ok(crate::pitr::api::EnablePitrOutcome::Enabled {
+            repository_id,
+            archive_epoch_id,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn complete_multi_lane_v8_enable(
+        &self,
+        enabling_state: crate::pitr::manifest::PitrState,
+        repository: &Path,
+        runtime_options: &crate::pitr::api::PitrRuntimeOptions,
+        guards: V8CompatibilityPublicationGuards<'_>,
+    ) -> Result<()> {
+        use rand::RngCore;
+
+        use crate::wal::v8::{
+            codec::{WAL_V8_HEADER_FLAG_MULTI_LANE, WalV8Header},
+            install::{create_empty_active_image, recover_and_install_active},
+            leader::{WalV8RequestedConfig, v8_new_segment_header_flags_for_requested},
+            multi_lane::lane_dir_for_lane,
+        };
+
+        let lane_count = enabling_state.wal_lane_count;
+        ensure!(
+            lane_count >= 2,
+            "multi-lane enable completion requires wal_lane_count >= 2"
+        );
+        let timeline_id = enabling_state
+            .timeline_id
+            .ok_or_else(|| anyhow!("multi-lane enabling state is missing timeline_id"))?;
+        let archive_epoch_id = enabling_state
+            .archive_epoch_id
+            .ok_or_else(|| anyhow!("multi-lane enabling state is missing archive_epoch_id"))?;
+        let requested_config = enabling_state
+            .config
+            .clone()
+            .ok_or_else(|| anyhow!("multi-lane enabling state is missing config"))?;
+        let mvcc = self
+            .inner
+            .mvcc
+            .as_ref()
+            .ok_or_else(|| anyhow!("multi-lane PITR enable requires MVCC"))?;
+
+        for lane_id in 0..lane_count {
+            let lane_dir = lane_dir_for_lane(
+                &self.inner.path,
+                &self.inner.options.wal_v8_lane_dirs,
+                lane_id,
+            );
+            fs::create_dir_all(lane_dir).with_context(|| {
+                format!(
+                    "failed to create multi-lane V8 WAL directory {}",
+                    lane_dir.display()
+                )
+            })?;
+        }
+
+        let base_seg = enabling_state
+            .next_segment_id
+            .max(self.inner.pitr_next_segment_id.load(Ordering::Acquire));
+        let v8_config = WalV8RequestedConfig::from_environment()?;
+        let mut max_header_flags = WAL_V8_HEADER_FLAG_MULTI_LANE;
+        let mut lanes = Vec::with_capacity(usize::from(lane_count));
+        let mut lane_boundaries = BTreeMap::new();
+        for lane_id in 0..lane_count {
+            let segment_id = base_seg
+                .checked_add(u64::from(lane_id))
+                .ok_or_else(|| anyhow!("multi-lane segment ID overflow"))?;
+            let lane_dir = lane_dir_for_lane(
+                &self.inner.path,
+                &self.inner.options.wal_v8_lane_dirs,
+                lane_id,
+            );
+            let wal_path = lane_dir.join(format!("pitr-l{lane_id:02}-{segment_id:020}.wal"));
+            let flags = v8_new_segment_header_flags_for_requested(
+                crate::wal::WalIoMode::Parallel,
+                &v8_config,
+                lane_dir,
+            ) | WAL_V8_HEADER_FLAG_MULTI_LANE;
+            max_header_flags |= flags;
+            let mut incarnation = [0_u8; 16];
+            rand::thread_rng().fill_bytes(&mut incarnation);
+            let header = WalV8Header {
+                timeline_id: crate::pitr::TimelineId(timeline_id),
+                archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                segment_id: crate::pitr::SegmentId(segment_id),
+                predecessor: crate::pitr::ChainAnchor::Genesis {
+                    archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                },
+                incarnation,
+                flags,
+                lane_id,
+                lane_count,
+            };
+            let boundary = create_empty_active_image(&wal_path, header)?;
+            let installed = recover_and_install_active(
+                &wal_path,
+                &[boundary],
+                header.predecessor,
+                crate::pitr::LIVE_WAL_V5_LIMITS,
+                requested_config.max_segment_bytes,
+            )?;
+            lane_boundaries.insert(lane_id, boundary);
+            lanes.push((wal_path, installed));
+        }
+
+        let (retained_resources, workspace_bytes, allocation_unit) =
+            LsmStorageInner::build_v8_multi_lane_retained_resources(
+                &requested_config,
+                lane_count,
+                &self.inner.path,
+                max_header_flags,
+            )?;
+        let sst_id = self.inner.next_sst_id();
+        let (memtable, _) = mem_table::MemTable::recover_from_v8_multi_lane_active(
+            sst_id,
+            self.inner.vlog.is_some(),
+            lanes,
+            requested_config.max_segment_bytes,
+            v8_config,
+            |wal_path, installed| {
+                let metadata = std::fs::metadata(wal_path)?;
+                let allocated = LsmStorageInner::filesystem_allocated_bytes(&metadata)?;
+                Ok(Arc::new(
+                    crate::wal::v8::resource::WalV8ReservationOwner::new_with_retained_resources(
+                        Arc::clone(&retained_resources),
+                        installed,
+                        allocated,
+                        workspace_bytes,
+                        allocation_unit,
+                    )?,
+                ))
+            },
+        )?;
+        memtable.set_write_profile(self.inner.write_profile.clone())?;
+
+        let completion =
+            crate::pitr::manifest::PitrManifestRecord::EnableCompleteMultiLane { lane_boundaries };
+        let next_state = crate::pitr::manifest::replay_pitr_records([
+            crate::pitr::manifest::PitrManifestRecord::Snapshot(Box::new(enabling_state)),
+            completion.clone(),
+        ])?;
+        next_state.validate_for_status()?;
+        let records = [
+            ManifestRecord::NewPitrMemtable {
+                id: sst_id,
+                segment_id: base_seg,
+            },
+            ManifestRecord::Pitr(completion),
+        ];
+
+        let state_lock = self.inner.state_lock.lock();
+        let active_guard = self.inner.active_memtable_lock.write();
+        self.inner.sync_dir()?;
+        let manifest = self
+            .inner
+            .manifest
+            .as_ref()
+            .ok_or_else(|| anyhow!("manifest is not initialized"))?;
+        let length_before = manifest.current_length()?;
+        if let Err(error) = manifest.add_records(&state_lock, &records) {
+            drop(active_guard);
+            match manifest.revalidate_appended_records(&records, length_before) {
+                Ok(true) => {
+                    *self.inner.pitr_state.lock() = next_state.clone();
+                    *self.pitr_manifest_state.lock() = next_state;
+                    return Err(anyhow::Error::new(
+                        PitrManifestPublicationError::PublishedButNotDurable(error),
+                    ));
+                }
+                Ok(false) => {
+                    return Err(error);
+                }
+                Err(revalidation_error) => {
+                    self.pitr_publication_unknown.store(true, Ordering::Release);
+                    return Err(anyhow::Error::new(PitrManifestPublicationError::Unknown {
+                        source: error,
+                        revalidation_error,
+                    }));
+                }
+            }
+        }
+        self.inner
+            .force_freeze_with_new_memtable_locked(memtable, &active_guard)?;
+        self.inner.pitr_next_segment_id.fetch_max(
+            base_seg.saturating_add(u64::from(lane_count)),
+            Ordering::AcqRel,
+        );
+        drop(active_guard);
+        *self.inner.pitr_state.lock() = next_state.clone();
+        *self.pitr_manifest_state.lock() = next_state;
+        drop(state_lock);
+        let mut runtime = self.pitr_runtime.lock();
+        if runtime.is_none() {
+            *runtime = Some(Arc::new(crate::pitr::api::PitrRuntimeController::new(
+                runtime_options,
+                std::time::Instant::now(),
+            )?));
+        }
+        drop(runtime);
+        *self.pitr_repository_path.lock() = Some(repository.to_path_buf());
+        mvcc.resume_commit_admission();
+        drop(guards);
+
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn enable_pitr_multi_lane_v8(
+        &self,
+        _options: crate::pitr::api::PitrOptions,
+        _lane_count: u8,
+        _operation_guard: MutexGuard<'_, ()>,
+    ) -> Result<crate::pitr::api::EnablePitrOutcome> {
+        anyhow::bail!("multi-lane V8 WAL requires Linux")
     }
 
     #[cfg(target_os = "linux")]
@@ -11682,18 +12146,30 @@ impl KvEngine {
                     .ok_or_else(|| anyhow!("Active PITR sync requires MVCC"))?;
                 let admission_was_open = sequencer.stop_commit_admission_for_sync()?;
                 active_memtable.sync_wal()?;
-                let boundaries = if active_memtable.uses_v8_wal() {
-                    active_memtable.v8_active_boundaries()?
+                let publication = if let Some(multi_lane) = active_memtable.v8_multi_lane().cloned()
+                {
+                    let boundaries = multi_lane.active_boundaries()?;
+                    drop(_active_memtable_guard);
+                    Self::persist_multi_lane_active_boundaries(
+                        inner,
+                        &pitr_manifest_state,
+                        &pitr_publication_unknown,
+                        &boundaries,
+                    )
                 } else {
-                    active_memtable.v7_active_boundaries()?
+                    let boundaries = if active_memtable.uses_v8_wal() {
+                        active_memtable.v8_active_boundaries()?
+                    } else {
+                        active_memtable.v7_active_boundaries()?
+                    };
+                    drop(_active_memtable_guard);
+                    Self::persist_active_boundary(
+                        inner,
+                        &pitr_manifest_state,
+                        &pitr_publication_unknown,
+                        boundaries,
+                    )
                 };
-                drop(_active_memtable_guard);
-                let publication = Self::persist_active_boundary(
-                    inner,
-                    &pitr_manifest_state,
-                    &pitr_publication_unknown,
-                    boundaries,
-                );
                 if let Err(error) = publication {
                     if admission_was_open
                         && error.downcast_ref::<ActiveBoundaryNotPublished>().is_some()
@@ -11716,6 +12192,96 @@ impl KvEngine {
     }
 
     #[cfg(target_os = "linux")]
+    fn persist_multi_lane_active_boundaries(
+        inner: &LsmStorageInner,
+        pitr_manifest_state: &Mutex<crate::pitr::manifest::PitrState>,
+        pitr_publication_unknown: &AtomicBool,
+        boundaries: &BTreeMap<u8, crate::pitr::manifest::ActiveBoundary>,
+    ) -> Result<()> {
+        let state_lock = inner.state_lock.lock();
+        let current_state = pitr_manifest_state.lock().clone();
+        ensure!(
+            current_state == *inner.pitr_state.lock(),
+            "PITR manifest state projections diverged before multi-lane boundary publication"
+        );
+        ensure!(
+            current_state.mode == crate::pitr::manifest::PitrMode::Enabled,
+            "multi-lane Active WAL boundary publication requires enabled PITR"
+        );
+        ensure!(
+            current_state.wal_lane_count > 1
+                && boundaries.len() == usize::from(current_state.wal_lane_count),
+            "multi-lane Active WAL boundary count mismatch"
+        );
+        let manifest = inner
+            .manifest
+            .as_ref()
+            .ok_or_else(|| anyhow!("manifest is not initialized"))?;
+
+        let mut boundary_records = Vec::new();
+        for (&lane_id, &boundary) in boundaries {
+            let previous = current_state
+                .lane_boundaries
+                .get(&lane_id)
+                .ok_or_else(|| anyhow!("missing persisted Active boundary for lane {lane_id}"))?;
+            ensure!(
+                previous.same_segment_identity(&boundary),
+                "multi-lane Active WAL lane {lane_id} identity changed during sync"
+            );
+            if boundary != *previous {
+                boundary_records.push(
+                    crate::pitr::manifest::PitrManifestRecord::LaneActiveBoundaryAdvanced {
+                        boundary,
+                    },
+                );
+            }
+        }
+        if boundary_records.is_empty() {
+            manifest.ensure_durability_certain()?;
+            return Ok(());
+        }
+
+        let next_state = crate::pitr::manifest::replay_pitr_records(
+            std::iter::once(crate::pitr::manifest::PitrManifestRecord::Snapshot(
+                Box::new(current_state),
+            ))
+            .chain(boundary_records.iter().cloned()),
+        )?;
+        next_state.validate_for_status()?;
+        let records = boundary_records
+            .into_iter()
+            .map(ManifestRecord::Pitr)
+            .collect::<Vec<_>>();
+        let length_before = manifest.current_length()?;
+        if let Err(error) = manifest.add_records(&state_lock, &records) {
+            match manifest.revalidate_appended_records(&records, length_before) {
+                Ok(true) => {
+                    pitr_publication_unknown.store(true, Ordering::Release);
+                    *inner.pitr_state.lock() = next_state.clone();
+                    *pitr_manifest_state.lock() = next_state;
+                    return Err(anyhow::Error::new(
+                        PitrManifestPublicationError::PublishedButNotDurable(error),
+                    ));
+                }
+                Ok(false) => {
+                    manifest.ensure_durability_certain()?;
+                    return Err(anyhow::Error::new(ActiveBoundaryNotPublished(error)));
+                }
+                Err(revalidation_error) => {
+                    pitr_publication_unknown.store(true, Ordering::Release);
+                    return Err(anyhow::Error::new(PitrManifestPublicationError::Unknown {
+                        source: error,
+                        revalidation_error,
+                    }));
+                }
+            }
+        }
+        *inner.pitr_state.lock() = next_state.clone();
+        *pitr_manifest_state.lock() = next_state;
+
+        Ok(())
+    }
+
     fn persist_active_boundary(
         inner: &LsmStorageInner,
         pitr_manifest_state: &Mutex<crate::pitr::manifest::PitrState>,
@@ -12941,7 +13507,7 @@ impl KvEngine {
         // Staging files from an interrupted PITR install are never referenced
         // again, so collect them before the engine starts writing new segments.
         #[cfg(target_os = "linux")]
-        if crate::pitr::segment::cleanup_pitr_temp_files(&inner.path)? > 0 {
+        if inner.cleanup_all_pitr_temp_files()? > 0 {
             inner.release_recovered_v7_startup_staging();
         }
         Self::stop_commits_for_pitr_recovery(&inner, &pitr_state)?;
@@ -13225,6 +13791,33 @@ impl KvEngine {
         let guard = self.inner.lifecycle.admit_write()?;
         let inner = self.inner.clone();
         let (has_range, _) = LsmStorageInner::validate_and_classify_write_batch(batch)?;
+        if inner.state.load().memtable.is_v8_multi_lane() {
+            let (entries, write_set) = if has_range {
+                let range_entries = LsmStorageInner::collect_range_batch_entries(batch);
+                inner.validate_range_batch_entries(&range_entries)?;
+                (
+                    LsmStorageInner::collect_multi_lane_wal_entries(batch, None)?,
+                    None,
+                )
+            } else {
+                let dedup_indices = LsmStorageInner::dedup_write_batch_indices(batch);
+                let entries = LsmStorageInner::collect_multi_lane_wal_entries(
+                    batch,
+                    dedup_indices.as_deref(),
+                )?;
+                let write_set = inner.options.serializable.then(|| {
+                    LsmStorageInner::build_serializable_write_set(batch, dedup_indices.as_deref())
+                });
+                (entries, write_set)
+            };
+            let blocking = inner.blocking.clone();
+            return blocking
+                .run_result(move || {
+                    let _guard = guard;
+                    inner.write_multi_lane_wal_entries(entries, write_set)
+                })
+                .await;
+        }
         let native_v7_range = has_range && inner.uses_native_async_writes() && {
             let state = inner.state.load();
             state.memtable.uses_v7_wal() && state.memtable.uses_parallel_wal()
@@ -15974,7 +16567,7 @@ impl LsmStorageInner {
             }
             // Propagate recovery state back to local variables.
             max_id = recovery.max_id;
-            let im_memtables = recovery.im_memtables;
+            let mut im_memtables = recovery.im_memtables;
             let reclaimed_pitr_segments = recovery.reclaimed_pitr_segments;
             let pitr_memtable_segments = recovery.pitr_memtable_segments;
             recovered_vlog_refs = recovery.recovered_vlog_refs;
@@ -16032,205 +16625,293 @@ impl LsmStorageInner {
             let mut recovered_v7_active_memtable_id = None;
             let mut recovered_v8_active_segment_id = None;
             let mut recovered_v8_active_memtable_id = None;
-            if let Some(boundary) = pitr_state.active_boundary {
-                let wal_path = path.join(format!("pitr-{:020}.wal", boundary.segment_id));
-                match boundary.wal_format {
-                    crate::pitr::manifest::PitrWalFormat::V7 => {
-                        ensure!(
-                            options.enable_wal,
-                            "opening a v7 Active PITR WAL requires enable_wal"
-                        );
-                        let successor_is_registered = pitr_memtable_segments
-                            .values()
-                            .any(|segment_id| *segment_id == boundary.segment_id);
-                        // Persisted authority decides the required format before a
-                        // legacy recovery path can adopt or truncate a replacement WAL.
-                        if !wal_path.try_exists()? {
-                            ensure!(
-                                !successor_is_registered,
-                                "manifest-registered Active v7 WAL {} is missing",
-                                boundary.segment_id
-                            );
-                            Self::ensure_sealed_versioned_successor_image(
-                                path,
-                                &pitr_state,
-                                boundary,
-                            )?;
-                        } else if !successor_is_registered
-                            && pitr_state.obligations.values().any(|obligation| {
-                                obligation.state == crate::pitr::manifest::ObligationState::Sealed
-                                    && obligation.successor_segment_id == boundary.segment_id
-                            })
-                        {
-                            // An unregistered sealed successor has not admitted
-                            // writes. Require the exact empty image before Active
-                            // recovery can interpret its physical tail.
-                            Self::ensure_sealed_versioned_successor_image(
-                                path,
-                                &pitr_state,
-                                boundary,
-                            )?;
-                        }
-                        let mut file = File::open(&wal_path).with_context(|| {
-                            format!(
-                                "failed to open manifest-bound Active v7 WAL {}",
-                                wal_path.display()
-                            )
-                        })?;
-                        let mut bytes = vec![0; crate::wal::v7::codec::WAL_V7_HEADER_LEN];
-                        std::io::Read::read_exact(&mut file, &mut bytes).with_context(|| {
-                            format!(
-                                "failed to read manifest-bound Active v7 header {}",
-                                wal_path.display()
-                            )
-                        })?;
-                        Self::validate_v7_active_recovery_header(&pitr_state, &bytes)?;
+            if pitr_state.wal_lane_count > 1 {
+                if pitr_state.mode == crate::pitr::manifest::PitrMode::Enabling {
+                    Self::recover_interrupted_multi_lane_enable(
+                        path,
+                        &options,
+                        wal_io_mode,
+                        &pitr_state,
+                        &pitr_memtable_segments,
+                        &mut im_memtables,
+                        vlog_enabled,
+                    )?;
+                } else {
+                    let (memtable, wal_max_ts, v8_config, recovered_seg) =
+                        Self::recover_v8_multi_lane_active_memtable(
+                            path,
+                            &options,
+                            wal_io_mode,
+                            &pitr_state,
+                            &pitr_memtable_segments,
+                            &im_memtables,
+                            max_id,
+                            vlog_enabled,
+                        )?;
+                    wal_v8_requested_config = Some(v8_config);
+                    max_commit_ts = max_commit_ts.max(wal_max_ts);
+                    if let Some(current) = memtable.recovered_recorded_at() {
+                        max_recorded_at =
+                            Some(max_recorded_at.map_or(current, |previous| previous.max(current)));
                     }
-                    crate::pitr::manifest::PitrWalFormat::V8 => {
-                        ensure!(
-                            options.enable_wal,
-                            "opening a v8 Active PITR WAL requires enable_wal"
-                        );
-                        if let Some(source_segment_id) =
-                            unsupported_v7_to_v8_migration_source(&pitr_state)
-                        {
-                            anyhow::bail!(
-                                "inconsistent v8 Active boundary: v7 migration source {source_segment_id} is still installed"
-                            );
-                        }
-                        let successor_is_registered = pitr_memtable_segments
-                            .values()
-                            .any(|segment_id| *segment_id == boundary.segment_id);
-                        if successor_is_registered {
+                    state.memtable = memtable;
+                    recovered_pitr_segment_id = Some(recovered_seg);
+                    recovered_unbound_pitr_active = true;
+                }
+            } else {
+                if let Some(boundary) = pitr_state.active_boundary {
+                    let wal_path = path.join(format!("pitr-{:020}.wal", boundary.segment_id));
+                    match boundary.wal_format {
+                        crate::pitr::manifest::PitrWalFormat::V7 => {
                             ensure!(
-                                wal_path.try_exists()?,
-                                "manifest-registered Active v8 WAL {} is missing",
-                                boundary.segment_id
+                                options.enable_wal,
+                                "opening a v7 Active PITR WAL requires enable_wal"
                             );
-                        } else {
-                            // Before NewPitrMemtable is durable, no batch can
-                            // have been admitted to this successor. Recover an
-                            // absent image or require an existing image to be
-                            // the exact empty image authorized by SegmentSealed.
-                            Self::ensure_sealed_versioned_successor_image(
-                                path,
-                                &pitr_state,
-                                boundary,
+                            let successor_is_registered = pitr_memtable_segments
+                                .values()
+                                .any(|segment_id| *segment_id == boundary.segment_id);
+                            // Persisted authority decides the required format before a
+                            // legacy recovery path can adopt or truncate a replacement WAL.
+                            if !wal_path.try_exists()? {
+                                ensure!(
+                                    !successor_is_registered,
+                                    "manifest-registered Active v7 WAL {} is missing",
+                                    boundary.segment_id
+                                );
+                                Self::ensure_sealed_versioned_successor_image(
+                                    path,
+                                    &pitr_state,
+                                    boundary,
+                                )?;
+                            } else if !successor_is_registered
+                                && pitr_state.obligations.values().any(|obligation| {
+                                    obligation.state
+                                        == crate::pitr::manifest::ObligationState::Sealed
+                                        && obligation.successor_segment_id == boundary.segment_id
+                                })
+                            {
+                                // An unregistered sealed successor has not admitted
+                                // writes. Require the exact empty image before Active
+                                // recovery can interpret its physical tail.
+                                Self::ensure_sealed_versioned_successor_image(
+                                    path,
+                                    &pitr_state,
+                                    boundary,
+                                )?;
+                            }
+                            let mut file = File::open(&wal_path).with_context(|| {
+                                format!(
+                                    "failed to open manifest-bound Active v7 WAL {}",
+                                    wal_path.display()
+                                )
+                            })?;
+                            let mut bytes = vec![0; crate::wal::v7::codec::WAL_V7_HEADER_LEN];
+                            std::io::Read::read_exact(&mut file, &mut bytes).with_context(
+                                || {
+                                    format!(
+                                        "failed to read manifest-bound Active v7 header {}",
+                                        wal_path.display()
+                                    )
+                                },
                             )?;
+                            Self::validate_v7_active_recovery_header(&pitr_state, &bytes)?;
                         }
-                        let mut file = File::open(&wal_path).with_context(|| {
-                            format!(
-                                "failed to open manifest-bound Active v8 WAL {}",
-                                wal_path.display()
-                            )
-                        })?;
-                        let mut bytes = vec![0; crate::wal::v8::WAL_V8_HEADER_LEN];
-                        std::io::Read::read_exact(&mut file, &mut bytes).with_context(|| {
-                            format!(
-                                "failed to read manifest-bound Active v8 header {}",
-                                wal_path.display()
-                            )
-                        })?;
-                        Self::validate_v8_active_recovery_header(&pitr_state, &bytes)?;
-                        recovered_v8_active_segment_id = Some(boundary.segment_id);
-                    }
-                    crate::pitr::manifest::PitrWalFormat::Unspecified
-                    | crate::pitr::manifest::PitrWalFormat::LegacyV5V6 => {
-                        anyhow::bail!("manifest Active boundary has an unsupported WAL format");
+                        crate::pitr::manifest::PitrWalFormat::V8 => {
+                            ensure!(
+                                options.enable_wal,
+                                "opening a v8 Active PITR WAL requires enable_wal"
+                            );
+                            if let Some(source_segment_id) =
+                                unsupported_v7_to_v8_migration_source(&pitr_state)
+                            {
+                                anyhow::bail!(
+                                    "inconsistent v8 Active boundary: v7 migration source {source_segment_id} is still installed"
+                                );
+                            }
+                            let successor_is_registered = pitr_memtable_segments
+                                .values()
+                                .any(|segment_id| *segment_id == boundary.segment_id);
+                            if successor_is_registered {
+                                ensure!(
+                                    wal_path.try_exists()?,
+                                    "manifest-registered Active v8 WAL {} is missing",
+                                    boundary.segment_id
+                                );
+                            } else {
+                                // Before NewPitrMemtable is durable, no batch can
+                                // have been admitted to this successor. Recover an
+                                // absent image or require an existing image to be
+                                // the exact empty image authorized by SegmentSealed.
+                                Self::ensure_sealed_versioned_successor_image(
+                                    path,
+                                    &pitr_state,
+                                    boundary,
+                                )?;
+                            }
+                            let mut file = File::open(&wal_path).with_context(|| {
+                                format!(
+                                    "failed to open manifest-bound Active v8 WAL {}",
+                                    wal_path.display()
+                                )
+                            })?;
+                            let mut bytes = vec![0; crate::wal::v8::WAL_V8_HEADER_LEN];
+                            std::io::Read::read_exact(&mut file, &mut bytes).with_context(
+                                || {
+                                    format!(
+                                        "failed to read manifest-bound Active v8 header {}",
+                                        wal_path.display()
+                                    )
+                                },
+                            )?;
+                            Self::validate_v8_active_recovery_header(&pitr_state, &bytes)?;
+                            recovered_v8_active_segment_id = Some(boundary.segment_id);
+                        }
+                        crate::pitr::manifest::PitrWalFormat::Unspecified
+                        | crate::pitr::manifest::PitrWalFormat::LegacyV5V6 => {
+                            anyhow::bail!("manifest Active boundary has an unsupported WAL format");
+                        }
                     }
                 }
-            }
-            let mut v7_pitr_sealed_sources: BTreeMap<u64, (PathBuf, crate::pitr::seal::V7Seal)> =
-                BTreeMap::new();
-            let mut v8_pitr_sealed_sources: BTreeMap<u64, (PathBuf, crate::pitr::seal::V8Seal)> =
-                BTreeMap::new();
-            // Manifest authority decides the required format before dispatching
-            // on untrusted file bytes. Sealed/Archived sources remain required
-            // after their memtables flush. A Reclaimable source is still needed
-            // while a nonempty memtable awaits its durable Flush record.
-            for (&segment_id, obligation) in &pitr_state.obligations {
-                use crate::pitr::manifest::{ObligationState, PitrWalFormat};
+                let mut v7_pitr_sealed_sources: BTreeMap<
+                    u64,
+                    (PathBuf, crate::pitr::seal::V7Seal),
+                > = BTreeMap::new();
+                let mut v8_pitr_sealed_sources: BTreeMap<
+                    u64,
+                    (PathBuf, crate::pitr::seal::V8Seal),
+                > = BTreeMap::new();
+                // Manifest authority decides the required format before dispatching
+                // on untrusted file bytes. Sealed/Archived sources remain required
+                // after their memtables flush. A Reclaimable source is still needed
+                // while a nonempty memtable awaits its durable Flush record.
+                for (&segment_id, obligation) in &pitr_state.obligations {
+                    use crate::pitr::manifest::{ObligationState, PitrWalFormat};
 
-                let needs_reclaimable_replay = obligation.state == ObligationState::Reclaimable
-                    && obligation.logical_length
-                        != (crate::wal::v7::codec::WAL_V7_HEADER_LEN
-                            + crate::wal::v7::codec::WAL_V7_FRAME_LEN)
-                            as u64
-                    && pitr_memtable_segments.iter().any(|(id, mapped_segment)| {
-                        *mapped_segment == segment_id && im_memtables.contains(id)
-                    });
-                let needs_v8_reclaimable_replay = obligation.state == ObligationState::Reclaimable
-                    && obligation.logical_length
-                        != (crate::wal::v8::WAL_V8_HEADER_LEN
-                            + crate::wal::v8::codec::WAL_V8_FRAME_LEN)
-                            as u64
-                    && pitr_memtable_segments.iter().any(|(id, mapped_segment)| {
-                        *mapped_segment == segment_id && im_memtables.contains(id)
-                    });
-                if obligation.wal_format == PitrWalFormat::V8
-                    && (matches!(
-                        obligation.state,
-                        ObligationState::Sealed | ObligationState::Archived
-                    ) || needs_v8_reclaimable_replay)
-                {
+                    let needs_reclaimable_replay = obligation.state == ObligationState::Reclaimable
+                        && obligation.logical_length
+                            != (crate::wal::v7::codec::WAL_V7_HEADER_LEN
+                                + crate::wal::v7::codec::WAL_V7_FRAME_LEN)
+                                as u64
+                        && pitr_memtable_segments.iter().any(|(id, mapped_segment)| {
+                            *mapped_segment == segment_id && im_memtables.contains(id)
+                        });
+                    let needs_v8_reclaimable_replay = obligation.state
+                        == ObligationState::Reclaimable
+                        && obligation.logical_length
+                            != (crate::wal::v8::WAL_V8_HEADER_LEN
+                                + crate::wal::v8::codec::WAL_V8_FRAME_LEN)
+                                as u64
+                        && pitr_memtable_segments.iter().any(|(id, mapped_segment)| {
+                            *mapped_segment == segment_id && im_memtables.contains(id)
+                        });
+                    if obligation.wal_format == PitrWalFormat::V8
+                        && (matches!(
+                            obligation.state,
+                            ObligationState::Sealed | ObligationState::Archived
+                        ) || needs_v8_reclaimable_replay)
+                    {
+                        let candidate = path.join(format!("pitr-{segment_id:020}.wal"));
+                        let seal = Self::load_v8_sealed_recovery_source(
+                            path,
+                            &pitr_state,
+                            segment_id,
+                            &candidate,
+                        )?;
+                        v8_pitr_sealed_sources.insert(segment_id, (candidate, seal));
+                        continue;
+                    }
+                    if obligation.wal_format != PitrWalFormat::V7
+                        || !(matches!(
+                            obligation.state,
+                            ObligationState::Sealed | ObligationState::Archived
+                        ) || needs_reclaimable_replay)
+                    {
+                        continue;
+                    }
+
                     let candidate = path.join(format!("pitr-{segment_id:020}.wal"));
-                    let seal = Self::load_v8_sealed_recovery_source(
+                    let mut file = File::open(&candidate).with_context(|| {
+                        format!(
+                            "open manifest-bound sealed v7 PITR WAL {}",
+                            candidate.display()
+                        )
+                    })?;
+                    let mut bytes = [0; crate::wal::v7::codec::WAL_V7_HEADER_LEN];
+                    std::io::Read::read_exact(&mut file, &mut bytes)?;
+                    let header = crate::wal::v7::codec::WalV7Header::decode(&bytes).context(
+                        "persisted sealed v7 obligation requires a canonical v7 WAL header",
+                    )?;
+                    let seal = Self::load_v7_sealed_recovery_source(
                         path,
                         &pitr_state,
                         segment_id,
                         &candidate,
+                        header,
                     )?;
-                    v8_pitr_sealed_sources.insert(segment_id, (candidate, seal));
-                    continue;
+                    v7_pitr_sealed_sources.insert(segment_id, (candidate, seal));
                 }
-                if obligation.wal_format != PitrWalFormat::V7
-                    || !(matches!(
-                        obligation.state,
-                        ObligationState::Sealed | ObligationState::Archived
-                    ) || needs_reclaimable_replay)
-                {
-                    continue;
-                }
+                for entry in std::fs::read_dir(path)? {
+                    let candidate = entry?.path();
+                    let is_pitr_wal = candidate
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("pitr-") && name.ends_with(".wal"));
+                    if !is_pitr_wal {
+                        continue;
+                    }
 
-                let candidate = path.join(format!("pitr-{segment_id:020}.wal"));
-                let mut file = File::open(&candidate).with_context(|| {
-                    format!(
-                        "open manifest-bound sealed v7 PITR WAL {}",
-                        candidate.display()
-                    )
-                })?;
-                let mut bytes = [0; crate::wal::v7::codec::WAL_V7_HEADER_LEN];
-                std::io::Read::read_exact(&mut file, &mut bytes)?;
-                let header = crate::wal::v7::codec::WalV7Header::decode(&bytes)
-                    .context("persisted sealed v7 obligation requires a canonical v7 WAL header")?;
-                let seal = Self::load_v7_sealed_recovery_source(
-                    path,
-                    &pitr_state,
-                    segment_id,
-                    &candidate,
-                    header,
-                )?;
-                v7_pitr_sealed_sources.insert(segment_id, (candidate, seal));
-            }
-            for entry in std::fs::read_dir(path)? {
-                let candidate = entry?.path();
-                let is_pitr_wal = candidate
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("pitr-") && name.ends_with(".wal"));
-                if !is_pitr_wal {
-                    continue;
-                }
+                    let mut file = std::fs::File::open(&candidate)?;
+                    let mut version_bytes = [0; 6];
+                    std::io::Read::read_exact(&mut file, &mut version_bytes)?;
+                    let format_version = u16::from_be_bytes(version_bytes[4..6].try_into()?);
+                    if format_version == crate::wal::format::WAL_FORMAT_VERSION_V8 {
+                        let mut bytes = [0; crate::wal::v8::WAL_V8_HEADER_LEN];
+                        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
+                        std::io::Read::read_exact(&mut file, &mut bytes)?;
+                        let header = crate::wal::v8::codec::WalV8Header::decode(&bytes)?;
+                        let segment_id = header.segment_id.0;
+                        let expected_name = format!("pitr-{segment_id:020}.wal");
+                        ensure!(
+                            candidate.file_name().and_then(|name| name.to_str())
+                                == Some(expected_name.as_str()),
+                            "PITR WAL filename does not match its segment identity"
+                        );
+                        if pitr_state.active_segment_id == Some(segment_id) {
+                            Self::validate_v8_active_recovery_header(&pitr_state, &bytes)?;
+                            ensure!(
+                                recovered_v8_active_segment_id
+                                    .is_none_or(|active_id| active_id == segment_id),
+                                "v8 Active PITR WAL identity changed during recovery"
+                            );
+                            recovered_v8_active_segment_id = Some(segment_id);
+                            continue;
+                        }
+                        let obligation = pitr_state.obligations.get(&segment_id);
+                        ensure!(
+                            obligation.is_some_and(|obligation| {
+                                obligation.wal_format == crate::pitr::manifest::PitrWalFormat::V8
+                            }),
+                            "v8 PITR WAL format differs from its manifest obligation"
+                        );
+                        if obligation.is_some_and(|obligation| {
+                            obligation.state == crate::pitr::manifest::ObligationState::Reclaimable
+                        }) {
+                            continue;
+                        }
+                        ensure!(
+                            v8_pitr_sealed_sources.contains_key(&segment_id),
+                            "v8 PITR source is not covered by a durable Sealed obligation"
+                        );
+                        continue;
+                    }
+                    if format_version != crate::wal::format::WAL_FORMAT_VERSION_V7 {
+                        continue;
+                    }
 
-                let mut file = std::fs::File::open(&candidate)?;
-                let mut version_bytes = [0; 6];
-                std::io::Read::read_exact(&mut file, &mut version_bytes)?;
-                let format_version = u16::from_be_bytes(version_bytes[4..6].try_into()?);
-                if format_version == crate::wal::format::WAL_FORMAT_VERSION_V8 {
-                    let mut bytes = [0; crate::wal::v8::WAL_V8_HEADER_LEN];
+                    let mut bytes = vec![0; crate::wal::v7::codec::WAL_V7_HEADER_LEN];
                     std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
                     std::io::Read::read_exact(&mut file, &mut bytes)?;
-                    let header = crate::wal::v8::codec::WalV8Header::decode(&bytes)?;
+                    let header = crate::wal::v7::codec::WalV7Header::decode(&bytes)?;
                     let segment_id = header.segment_id.0;
                     let expected_name = format!("pitr-{segment_id:020}.wal");
                     ensure!(
@@ -16239,72 +16920,29 @@ impl LsmStorageInner {
                         "PITR WAL filename does not match its segment identity"
                     );
                     if pitr_state.active_segment_id == Some(segment_id) {
-                        Self::validate_v8_active_recovery_header(&pitr_state, &bytes)?;
-                        ensure!(
-                            recovered_v8_active_segment_id
-                                .is_none_or(|active_id| active_id == segment_id),
-                            "v8 Active PITR WAL identity changed during recovery"
-                        );
-                        recovered_v8_active_segment_id = Some(segment_id);
                         continue;
                     }
+
                     let obligation = pitr_state.obligations.get(&segment_id);
-                    ensure!(
-                        obligation.is_some_and(|obligation| {
-                            obligation.wal_format == crate::pitr::manifest::PitrWalFormat::V8
-                        }),
-                        "v8 PITR WAL format differs from its manifest obligation"
-                    );
                     if obligation.is_some_and(|obligation| {
                         obligation.state == crate::pitr::manifest::ObligationState::Reclaimable
                     }) {
+                        // Reclamation may have crashed after unlinking either half
+                        // of a flushed source's pair. Sources still needed for
+                        // replay were strictly validated above.
                         continue;
                     }
                     ensure!(
-                        v8_pitr_sealed_sources.contains_key(&segment_id),
-                        "v8 PITR source is not covered by a durable Sealed obligation"
+                        v7_pitr_sealed_sources.contains_key(&segment_id),
+                        "v7 PITR source is not covered by a durable Sealed obligation"
                     );
-                    continue;
                 }
-                if format_version != crate::wal::format::WAL_FORMAT_VERSION_V7 {
-                    continue;
-                }
-
-                let mut bytes = vec![0; crate::wal::v7::codec::WAL_V7_HEADER_LEN];
-                std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
-                std::io::Read::read_exact(&mut file, &mut bytes)?;
-                let header = crate::wal::v7::codec::WalV7Header::decode(&bytes)?;
-                let segment_id = header.segment_id.0;
-                let expected_name = format!("pitr-{segment_id:020}.wal");
-                ensure!(
-                    candidate.file_name().and_then(|name| name.to_str())
-                        == Some(expected_name.as_str()),
-                    "PITR WAL filename does not match its segment identity"
-                );
-                if pitr_state.active_segment_id == Some(segment_id) {
-                    continue;
-                }
-
-                let obligation = pitr_state.obligations.get(&segment_id);
-                if obligation.is_some_and(|obligation| {
-                    obligation.state == crate::pitr::manifest::ObligationState::Reclaimable
-                }) {
-                    // Reclamation may have crashed after unlinking either half
-                    // of a flushed source's pair. Sources still needed for
-                    // replay were strictly validated above.
-                    continue;
-                }
-                ensure!(
-                    v7_pitr_sealed_sources.contains_key(&segment_id),
-                    "v7 PITR source is not covered by a durable Sealed obligation"
-                );
-            }
-            // build imm_memtables and memtable
-            if !im_memtables.is_empty() {
-                // Recover immutable memtables regardless of whether the new
-                // session will write a WAL. The recovered memtables remain
-                // named by snapshots, so switching WAL off cannot orphan them.
-                let mut pitr_wal_fallbacks = std::fs::read_dir(path)
+                // build imm_memtables and memtable
+                if !im_memtables.is_empty() {
+                    // Recover immutable memtables regardless of whether the new
+                    // session will write a WAL. The recovered memtables remain
+                    // named by snapshots, so switching WAL off cannot orphan them.
+                    let mut pitr_wal_fallbacks = std::fs::read_dir(path)
                     .ok()
                     .into_iter()
                     .flatten()
@@ -16421,172 +17059,173 @@ impl LsmStorageInner {
                     .into_iter()
                     .flatten()
                     .collect::<Vec<_>>();
-                pitr_wal_fallbacks.sort_by_key(|(segment_id, _, _)| *segment_id);
-                ensure!(
-                    pitr_wal_fallbacks
-                        .windows(2)
-                        .all(|pair| pair[0].0 != pair[1].0),
-                    "duplicate PITR WAL segment identity"
-                );
-                let expected_active_segment_id = pitr_state.active_segment_id.or_else(|| {
-                    (pitr_state.mode == crate::pitr::manifest::PitrMode::Enabling)
-                        .then_some(pitr_state.next_segment_id.saturating_sub(1))
-                });
-                if let Some(active_segment_id) = expected_active_segment_id
-                    && let Some((_, _, header)) = pitr_wal_fallbacks
-                        .iter()
-                        .find(|(segment_id, _, _)| *segment_id == active_segment_id)
-                {
-                    // The active WAL may be recovered through an immutable
-                    // memtable record and promoted below, bypassing the direct
-                    // active-WAL open path. Validate its manifest identity here
-                    // before either recovery path can accept it.
-                    let expected_timeline_id = pitr_state
-                        .timeline_id
-                        .ok_or_else(|| anyhow!("PITR state is missing its timeline identity"))?;
-                    let expected_archive_epoch_id = pitr_state
-                        .archive_epoch_id
-                        .ok_or_else(|| anyhow!("PITR state is missing its archive epoch"))?;
-                    let expected_predecessor = pitr_state
-                        .predecessor_anchor
-                        .map(pitr_chain_anchor_from_persisted)
-                        .ok_or_else(|| anyhow!("PITR state is missing its predecessor anchor"))?;
-                    crate::wal::Wal::validate_v5_active_header(
-                        header,
-                        crate::pitr::SegmentId(active_segment_id),
-                        crate::pitr::TimelineId(expected_timeline_id),
-                        crate::pitr::ArchiveEpochId(expected_archive_epoch_id),
-                        expected_predecessor,
-                    )?;
-                }
-                if let Some(timeline_id) = pitr_state.timeline_id {
-                    pitr_wal_fallbacks.retain(|(_, _, header)| {
-                        header.timeline_id.0 == timeline_id
-                            && pitr_state
-                                .archive_epoch_id
-                                .is_some_and(|epoch| header.archive_epoch_id.0 == epoch)
+                    pitr_wal_fallbacks.sort_by_key(|(segment_id, _, _)| *segment_id);
+                    ensure!(
+                        pitr_wal_fallbacks
+                            .windows(2)
+                            .all(|pair| pair[0].0 != pair[1].0),
+                        "duplicate PITR WAL segment identity"
+                    );
+                    let expected_active_segment_id = pitr_state.active_segment_id.or_else(|| {
+                        (pitr_state.mode == crate::pitr::manifest::PitrMode::Enabling)
+                            .then_some(pitr_state.next_segment_id.saturating_sub(1))
                     });
-                } else {
-                    pitr_wal_fallbacks.clear();
-                }
-                // The segment WALs a memtable may need are chosen from the tail
-                // below, so they do not need the durable frontier to bound them:
-                // it records the segments that have been sealed, not the ones a
-                // freeze has started since, and filtering by it drops exactly the
-                // WALs the newest memtables were written to.
-                let mut im_memtables = im_memtables;
-                for (&id, &segment_id) in &pitr_memtable_segments {
-                    if !im_memtables.contains(&id) {
-                        continue;
-                    }
-                    let legacy_path = Self::path_of_wal_static(path, id);
-                    ensure!(
-                        !legacy_path.try_exists()?,
-                        "memtable {id} is mapped to PITR segment {segment_id}, but its ordinary WAL also exists"
-                    );
-                }
-                if let Some(active_segment_id) = recovered_v7_active_segment_id {
-                    let active_ids = pitr_memtable_segments
-                        .iter()
-                        .filter_map(|(id, segment_id)| {
-                            (*segment_id == active_segment_id && im_memtables.contains(id))
-                                .then_some(*id)
-                        })
-                        .collect::<Vec<_>>();
-                    ensure!(
-                        active_ids.len() <= 1,
-                        "multiple immutable memtables claim the v7 Active segment"
-                    );
-                    if let Some(id) = active_ids.first().copied() {
-                        im_memtables.remove(&id);
-                        recovered_v7_active_memtable_id = Some(id);
-                    }
-                }
-                if let Some(active_segment_id) = recovered_v8_active_segment_id {
-                    let active_ids = pitr_memtable_segments
-                        .iter()
-                        .filter_map(|(id, segment_id)| {
-                            (*segment_id == active_segment_id && im_memtables.contains(id))
-                                .then_some(*id)
-                        })
-                        .collect::<Vec<_>>();
-                    ensure!(
-                        active_ids.len() <= 1,
-                        "multiple immutable memtables claim the v8 Active segment"
-                    );
-                    if let Some(id) = active_ids.first().copied() {
-                        im_memtables.remove(&id);
-                        recovered_v8_active_memtable_id = Some(id);
-                    }
-                }
-                let mut missing_ids = im_memtables
-                    .iter()
-                    .copied()
-                    .filter(|id| !Self::path_of_wal_static(path, *id).exists())
-                    .collect::<Vec<_>>();
-                let mut selected_v7 = BTreeMap::new();
-                let mut selected_v8 = BTreeMap::new();
-                for id in &missing_ids {
-                    if let Some(segment_id) = pitr_memtable_segments.get(id)
-                        && let Some((wal_path, seal)) = v7_pitr_sealed_sources.get(segment_id)
+                    if let Some(active_segment_id) = expected_active_segment_id
+                        && let Some((_, _, header)) = pitr_wal_fallbacks
+                            .iter()
+                            .find(|(segment_id, _, _)| *segment_id == active_segment_id)
                     {
-                        selected_v7.insert(*id, (*segment_id, wal_path.clone(), seal.clone()));
-                    } else if let Some(segment_id) = pitr_memtable_segments.get(id)
-                        && let Some((wal_path, seal)) = v8_pitr_sealed_sources.get(segment_id)
-                    {
-                        selected_v8.insert(*id, (*segment_id, wal_path.clone(), seal.clone()));
+                        // The active WAL may be recovered through an immutable
+                        // memtable record and promoted below, bypassing the direct
+                        // active-WAL open path. Validate its manifest identity here
+                        // before either recovery path can accept it.
+                        let expected_timeline_id = pitr_state.timeline_id.ok_or_else(|| {
+                            anyhow!("PITR state is missing its timeline identity")
+                        })?;
+                        let expected_archive_epoch_id = pitr_state
+                            .archive_epoch_id
+                            .ok_or_else(|| anyhow!("PITR state is missing its archive epoch"))?;
+                        let expected_predecessor = pitr_state
+                            .predecessor_anchor
+                            .map(pitr_chain_anchor_from_persisted)
+                            .ok_or_else(|| {
+                                anyhow!("PITR state is missing its predecessor anchor")
+                            })?;
+                        crate::wal::Wal::validate_v5_active_header(
+                            header,
+                            crate::pitr::SegmentId(active_segment_id),
+                            crate::pitr::TimelineId(expected_timeline_id),
+                            crate::pitr::ArchiveEpochId(expected_archive_epoch_id),
+                            expected_predecessor,
+                        )?;
                     }
-                }
-                // A memtable whose WAL is gone cannot be recovered from anything
-                // else, so refusing to open preserves nothing. When the caller
-                // has explicitly asked for repair, drop the entries that have no
-                // identity-matched PITR WAL to fall back on. `selected` below is
-                // built from the tail of `missing_ids`, so the front of the list
-                // is exactly the part with no fallback. Never repair under PITR:
-                // a missing segment WAL there means lost archive coverage, which
-                // stays fail-closed.
-                if repair_unrecoverable
-                    && pitr_state.timeline_id.is_none()
-                    && missing_ids.len()
-                        > pitr_wal_fallbacks.len() + selected_v7.len() + selected_v8.len()
-                {
-                    let dropped_ids: Vec<_> = missing_ids
-                        .drain(..missing_ids.len() - pitr_wal_fallbacks.len())
-                        .collect();
-                    for id in &dropped_ids {
-                        log::warn!(
-                            "dropping immutable memtable {id}: its WAL is missing and its data is unrecoverable"
+                    if let Some(timeline_id) = pitr_state.timeline_id {
+                        pitr_wal_fallbacks.retain(|(_, _, header)| {
+                            header.timeline_id.0 == timeline_id
+                                && pitr_state
+                                    .archive_epoch_id
+                                    .is_some_and(|epoch| header.archive_epoch_id.0 == epoch)
+                        });
+                    } else {
+                        pitr_wal_fallbacks.clear();
+                    }
+                    // The segment WALs a memtable may need are chosen from the tail
+                    // below, so they do not need the durable frontier to bound them:
+                    // it records the segments that have been sealed, not the ones a
+                    // freeze has started since, and filtering by it drops exactly the
+                    // WALs the newest memtables were written to.
+                    for (&id, &segment_id) in &pitr_memtable_segments {
+                        if !im_memtables.contains(&id) {
+                            continue;
+                        }
+                        let legacy_path = Self::path_of_wal_static(path, id);
+                        ensure!(
+                            !legacy_path.try_exists()?,
+                            "memtable {id} is mapped to PITR segment {segment_id}, but its ordinary WAL also exists"
                         );
-                        im_memtables.remove(id);
                     }
-                    repaired_memtable_ids.extend_from_slice(&dropped_ids);
-                    // Force the canonical snapshot below so the repair is
-                    // persisted; otherwise the records we just ignored would
-                    // make the next open fail in the same way.
-                    needs_manifest_upgrade = true;
-                }
-                selected_v7.retain(|id, _| missing_ids.contains(id));
-                selected_v8.retain(|id, _| missing_ids.contains(id));
-                // A memtable the barrier froze into a segment that has since been
-                // reclaimed outlives its own WAL, and the record of it outlives
-                // the memtable. An *empty* memtable is dropped from the
-                // in-memory list without a `Flush` record - there is no SST to
-                // name - so its `NewPitrMemtable` stays in the manifest, while
-                // the reclaim unlinks the segment WAL it was written to.
-                // Refusing the open there is permanent: repair is disabled under
-                // PITR, and `resume_pitr` needs an engine that opened.
-                //
-                // The reclamation record is what makes retiring it safe rather
-                // than merely convenient. The reclaim drains every memtable with
-                // records before it unlinks, so a memtable it left behind held
-                // none, and `SegmentReclaimed` proves the segment was archived -
-                // unlike a heuristic from the frontier, it cannot be produced by
-                // a file deleted from under a live segment.
-                // If cleanup completed before that record could be appended,
-                // a durable Reclaimable obligation with a header-only logical
-                // length also proves the registered memtable was empty. Archive
-                // durability alone cannot retire a nonempty, unflushed source.
-                let retired: Vec<usize> = missing_ids
+                    if let Some(active_segment_id) = recovered_v7_active_segment_id {
+                        let active_ids = pitr_memtable_segments
+                            .iter()
+                            .filter_map(|(id, segment_id)| {
+                                (*segment_id == active_segment_id && im_memtables.contains(id))
+                                    .then_some(*id)
+                            })
+                            .collect::<Vec<_>>();
+                        ensure!(
+                            active_ids.len() <= 1,
+                            "multiple immutable memtables claim the v7 Active segment"
+                        );
+                        if let Some(id) = active_ids.first().copied() {
+                            im_memtables.remove(&id);
+                            recovered_v7_active_memtable_id = Some(id);
+                        }
+                    }
+                    if let Some(active_segment_id) = recovered_v8_active_segment_id {
+                        let active_ids = pitr_memtable_segments
+                            .iter()
+                            .filter_map(|(id, segment_id)| {
+                                (*segment_id == active_segment_id && im_memtables.contains(id))
+                                    .then_some(*id)
+                            })
+                            .collect::<Vec<_>>();
+                        ensure!(
+                            active_ids.len() <= 1,
+                            "multiple immutable memtables claim the v8 Active segment"
+                        );
+                        if let Some(id) = active_ids.first().copied() {
+                            im_memtables.remove(&id);
+                            recovered_v8_active_memtable_id = Some(id);
+                        }
+                    }
+                    let mut missing_ids = im_memtables
+                        .iter()
+                        .copied()
+                        .filter(|id| !Self::path_of_wal_static(path, *id).exists())
+                        .collect::<Vec<_>>();
+                    let mut selected_v7 = BTreeMap::new();
+                    let mut selected_v8 = BTreeMap::new();
+                    for id in &missing_ids {
+                        if let Some(segment_id) = pitr_memtable_segments.get(id)
+                            && let Some((wal_path, seal)) = v7_pitr_sealed_sources.get(segment_id)
+                        {
+                            selected_v7.insert(*id, (*segment_id, wal_path.clone(), seal.clone()));
+                        } else if let Some(segment_id) = pitr_memtable_segments.get(id)
+                            && let Some((wal_path, seal)) = v8_pitr_sealed_sources.get(segment_id)
+                        {
+                            selected_v8.insert(*id, (*segment_id, wal_path.clone(), seal.clone()));
+                        }
+                    }
+                    // A memtable whose WAL is gone cannot be recovered from anything
+                    // else, so refusing to open preserves nothing. When the caller
+                    // has explicitly asked for repair, drop the entries that have no
+                    // identity-matched PITR WAL to fall back on. `selected` below is
+                    // built from the tail of `missing_ids`, so the front of the list
+                    // is exactly the part with no fallback. Never repair under PITR:
+                    // a missing segment WAL there means lost archive coverage, which
+                    // stays fail-closed.
+                    if repair_unrecoverable
+                        && pitr_state.timeline_id.is_none()
+                        && missing_ids.len()
+                            > pitr_wal_fallbacks.len() + selected_v7.len() + selected_v8.len()
+                    {
+                        let dropped_ids: Vec<_> = missing_ids
+                            .drain(..missing_ids.len() - pitr_wal_fallbacks.len())
+                            .collect();
+                        for id in &dropped_ids {
+                            log::warn!(
+                                "dropping immutable memtable {id}: its WAL is missing and its data is unrecoverable"
+                            );
+                            im_memtables.remove(id);
+                        }
+                        repaired_memtable_ids.extend_from_slice(&dropped_ids);
+                        // Force the canonical snapshot below so the repair is
+                        // persisted; otherwise the records we just ignored would
+                        // make the next open fail in the same way.
+                        needs_manifest_upgrade = true;
+                    }
+                    selected_v7.retain(|id, _| missing_ids.contains(id));
+                    selected_v8.retain(|id, _| missing_ids.contains(id));
+                    // A memtable the barrier froze into a segment that has since been
+                    // reclaimed outlives its own WAL, and the record of it outlives
+                    // the memtable. An *empty* memtable is dropped from the
+                    // in-memory list without a `Flush` record - there is no SST to
+                    // name - so its `NewPitrMemtable` stays in the manifest, while
+                    // the reclaim unlinks the segment WAL it was written to.
+                    // Refusing the open there is permanent: repair is disabled under
+                    // PITR, and `resume_pitr` needs an engine that opened.
+                    //
+                    // The reclamation record is what makes retiring it safe rather
+                    // than merely convenient. The reclaim drains every memtable with
+                    // records before it unlinks, so a memtable it left behind held
+                    // none, and `SegmentReclaimed` proves the segment was archived -
+                    // unlike a heuristic from the frontier, it cannot be produced by
+                    // a file deleted from under a live segment.
+                    // If cleanup completed before that record could be appended,
+                    // a durable Reclaimable obligation with a header-only logical
+                    // length also proves the registered memtable was empty. Archive
+                    // durability alone cannot retire a nonempty, unflushed source.
+                    let retired: Vec<usize> = missing_ids
                     .iter()
                     .copied()
                     .filter(|id| {
@@ -16615,188 +17254,192 @@ impl LsmStorageInner {
                         })
                     })
                     .collect();
-                if !retired.is_empty() {
-                    for id in &retired {
-                        log::warn!(
-                            "retiring empty immutable memtable {id}: the PITR segment it was \
+                    if !retired.is_empty() {
+                        for id in &retired {
+                            log::warn!(
+                                "retiring empty immutable memtable {id}: the PITR segment it was \
                              written to has been archived and its WAL reclaimed"
-                        );
-                        im_memtables.remove(id);
-                    }
-                    missing_ids.retain(|id| !retired.contains(id));
-                    repaired_memtable_ids.extend_from_slice(&retired);
-                    // Force the canonical snapshot below so the retirement is
-                    // durable. Without it the next open would simply retire the
-                    // same record again - the proof it is keyed on survives
-                    // until a snapshot destroys it - but the manifest would go
-                    // on naming a memtable whose WAL is gone, and every open
-                    // would warn about it.
-                    needs_manifest_upgrade = true;
-                }
-                selected_v7.retain(|id, _| missing_ids.contains(id));
-                selected_v8.retain(|id, _| missing_ids.contains(id));
-                let legacy_missing_ids = missing_ids
-                    .iter()
-                    .copied()
-                    .filter(|id| !selected_v7.contains_key(id) && !selected_v8.contains_key(id))
-                    .collect::<Vec<_>>();
-                ensure!(
-                    legacy_missing_ids.len() <= pitr_wal_fallbacks.len(),
-                    "not enough identity-matched PITR WALs for immutable memtables"
-                );
-                let mut by_segment = pitr_wal_fallbacks
-                    .into_iter()
-                    .map(|(segment_id, path, header)| (segment_id, (path, header)))
-                    .collect::<BTreeMap<_, _>>();
-                // Pair each memtable with the segment the manifest recorded for
-                // it. The mapping is what makes the pairing exact: by order
-                // alone, a log whose records and segment files have drifted
-                // apart recovers silently, either with one memtable holding
-                // another's writes or with a segment nobody claims.
-                let mut selected: BTreeMap<usize, (u64, PathBuf, _)> = BTreeMap::new();
-                let mut unrecorded_ids = Vec::new();
-                let mut recorded_segments: BTreeMap<u64, usize> = BTreeMap::new();
-                for (&id, (segment_id, _, _)) in &selected_v7 {
-                    ensure!(
-                        recorded_segments.insert(*segment_id, id).is_none(),
-                        "two memtables record the same PITR segment {segment_id}"
-                    );
-                }
-                for (&id, (segment_id, _, _)) in &selected_v8 {
-                    ensure!(
-                        recorded_segments.insert(*segment_id, id).is_none(),
-                        "two memtables record the same PITR segment {segment_id}"
-                    );
-                }
-                for id in &legacy_missing_ids {
-                    match pitr_memtable_segments.get(id) {
-                        Some(segment_id) => {
-                            ensure!(
-                                recorded_segments.insert(*segment_id, *id).is_none(),
-                                "two memtables record the same PITR segment {segment_id}"
                             );
-                            let (wal_path, header) =
+                            im_memtables.remove(id);
+                        }
+                        missing_ids.retain(|id| !retired.contains(id));
+                        repaired_memtable_ids.extend_from_slice(&retired);
+                        // Force the canonical snapshot below so the retirement is
+                        // durable. Without it the next open would simply retire the
+                        // same record again - the proof it is keyed on survives
+                        // until a snapshot destroys it - but the manifest would go
+                        // on naming a memtable whose WAL is gone, and every open
+                        // would warn about it.
+                        needs_manifest_upgrade = true;
+                    }
+                    selected_v7.retain(|id, _| missing_ids.contains(id));
+                    selected_v8.retain(|id, _| missing_ids.contains(id));
+                    let legacy_missing_ids = missing_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| !selected_v7.contains_key(id) && !selected_v8.contains_key(id))
+                        .collect::<Vec<_>>();
+                    ensure!(
+                        legacy_missing_ids.len() <= pitr_wal_fallbacks.len(),
+                        "not enough identity-matched PITR WALs for immutable memtables"
+                    );
+                    let mut by_segment = pitr_wal_fallbacks
+                        .into_iter()
+                        .map(|(segment_id, path, header)| (segment_id, (path, header)))
+                        .collect::<BTreeMap<_, _>>();
+                    // Pair each memtable with the segment the manifest recorded for
+                    // it. The mapping is what makes the pairing exact: by order
+                    // alone, a log whose records and segment files have drifted
+                    // apart recovers silently, either with one memtable holding
+                    // another's writes or with a segment nobody claims.
+                    let mut selected: BTreeMap<usize, (u64, PathBuf, _)> = BTreeMap::new();
+                    let mut unrecorded_ids = Vec::new();
+                    let mut recorded_segments: BTreeMap<u64, usize> = BTreeMap::new();
+                    for (&id, (segment_id, _, _)) in &selected_v7 {
+                        ensure!(
+                            recorded_segments.insert(*segment_id, id).is_none(),
+                            "two memtables record the same PITR segment {segment_id}"
+                        );
+                    }
+                    for (&id, (segment_id, _, _)) in &selected_v8 {
+                        ensure!(
+                            recorded_segments.insert(*segment_id, id).is_none(),
+                            "two memtables record the same PITR segment {segment_id}"
+                        );
+                    }
+                    for id in &legacy_missing_ids {
+                        match pitr_memtable_segments.get(id) {
+                            Some(segment_id) => {
+                                ensure!(
+                                    recorded_segments.insert(*segment_id, *id).is_none(),
+                                    "two memtables record the same PITR segment {segment_id}"
+                                );
+                                let (wal_path, header) =
                                 by_segment.remove(segment_id).ok_or_else(|| {
                                     anyhow!(
                                         "the PITR segment WAL {segment_id} recorded for memtable \
                                          {id} is missing"
                                     )
                                 })?;
-                            selected.insert(*id, (*segment_id, wal_path, header));
+                                selected.insert(*id, (*segment_id, wal_path, header));
+                            }
+                            // A log written before segments were recorded carries
+                            // none, so those memtables keep pairing by mint order.
+                            None => unrecorded_ids.push(*id),
                         }
-                        // A log written before segments were recorded carries
-                        // none, so those memtables keep pairing by mint order.
-                        None => unrecorded_ids.push(*id),
                     }
-                }
-                // The unrecorded memtables take the *highest* segments nobody
-                // claimed, paired in ascending order. That direction is the one the
-                // minting order implies: segments rise as memtables are created and
-                // a flush takes the earliest memtable, so the segments a flushed
-                // memtable leaves behind sit below the live ones. They have to be
-                // contiguous: a gap means one memtable's WAL is gone and its
-                // neighbour's writes would be handed to the wrong memtable.
-                let mut remaining = by_segment.keys().copied().collect::<Vec<_>>();
-                ensure!(
-                    unrecorded_ids.len() <= remaining.len(),
-                    "not enough identity-matched PITR WALs for immutable memtables"
-                );
-                let ordered = remaining.split_off(remaining.len() - unrecorded_ids.len());
-                ensure!(
-                    ordered.windows(2).all(|pair| pair[1] == pair[0] + 1),
-                    "PITR segment WALs are not contiguous for the memtables that need them"
-                );
-                for (id, segment_id) in unrecorded_ids.into_iter().zip(ordered) {
-                    let (wal_path, header) = by_segment
-                        .remove(&segment_id)
-                        .expect("segment listed as remaining");
-                    selected.insert(id, (segment_id, wal_path, header));
-                }
-                // Segments are minted as memtables are created, so the segments
-                // have to rise with the ids. Anything else means the records and
-                // the segment files no longer line up, and recovering would hand
-                // a memtable writes that are not its own.
-                ensure!(
-                    missing_ids
-                        .iter()
-                        .filter_map(|id| {
-                            selected_v7
-                                .get(id)
-                                .map(|(segment_id, ..)| *segment_id)
-                                .or_else(|| selected_v8.get(id).map(|(segment_id, ..)| *segment_id))
-                                .or_else(|| selected.get(id).map(|(segment_id, ..)| *segment_id))
-                        })
-                        .is_sorted(),
-                    "recorded PITR segments do not follow the memtables' order"
-                );
-                // A segment above every claim has no owner. Nothing below the
-                // newest claim can be one: segments are minted in order, and a
-                // memtable only stops being recovered by being flushed, which
-                // requires a successor that mints a newer segment. So an
-                // ownerless segment above the newest claim is the window
-                // between creating a successor and recording it. Discard such a
-                // file when it holds no records — its id has to be mintable
-                // again — and refuse when it holds records, because those
-                // commits are recovered by nothing else: the old pairing handed
-                // them to whichever memtable sat at that offset, and the ones
-                // they belong to would open without them.
-                // Active v7 is recovered separately, but its manifest claim
-                // still protects retained predecessors from orphan detection.
-                let newest_claimed = selected
-                    .values()
-                    .map(|(segment_id, ..)| *segment_id)
-                    .chain(selected_v7.values().map(|(segment_id, ..)| *segment_id))
-                    .chain(selected_v8.values().map(|(segment_id, ..)| *segment_id))
-                    .chain(recovered_v7_active_segment_id)
-                    .chain(recovered_v8_active_segment_id)
-                    .max();
-                let unowned = newest_claimed.map_or(0, |newest| newest + 1);
-                for (segment_id, (wal_path, _)) in by_segment.range(unowned..) {
-                    let bytes = std::fs::metadata(wal_path)?.len();
+                    // The unrecorded memtables take the *highest* segments nobody
+                    // claimed, paired in ascending order. That direction is the one the
+                    // minting order implies: segments rise as memtables are created and
+                    // a flush takes the earliest memtable, so the segments a flushed
+                    // memtable leaves behind sit below the live ones. They have to be
+                    // contiguous: a gap means one memtable's WAL is gone and its
+                    // neighbour's writes would be handed to the wrong memtable.
+                    let mut remaining = by_segment.keys().copied().collect::<Vec<_>>();
                     ensure!(
-                        bytes <= crate::pitr::WAL_V5_HEADER_LEN as u64,
-                        "the PITR segment WAL {segment_id} is recorded for no memtable and \
+                        unrecorded_ids.len() <= remaining.len(),
+                        "not enough identity-matched PITR WALs for immutable memtables"
+                    );
+                    let ordered = remaining.split_off(remaining.len() - unrecorded_ids.len());
+                    ensure!(
+                        ordered.windows(2).all(|pair| pair[1] == pair[0] + 1),
+                        "PITR segment WALs are not contiguous for the memtables that need them"
+                    );
+                    for (id, segment_id) in unrecorded_ids.into_iter().zip(ordered) {
+                        let (wal_path, header) = by_segment
+                            .remove(&segment_id)
+                            .expect("segment listed as remaining");
+                        selected.insert(id, (segment_id, wal_path, header));
+                    }
+                    // Segments are minted as memtables are created, so the segments
+                    // have to rise with the ids. Anything else means the records and
+                    // the segment files no longer line up, and recovering would hand
+                    // a memtable writes that are not its own.
+                    ensure!(
+                        missing_ids
+                            .iter()
+                            .filter_map(|id| {
+                                selected_v7
+                                    .get(id)
+                                    .map(|(segment_id, ..)| *segment_id)
+                                    .or_else(|| {
+                                        selected_v8.get(id).map(|(segment_id, ..)| *segment_id)
+                                    })
+                                    .or_else(|| {
+                                        selected.get(id).map(|(segment_id, ..)| *segment_id)
+                                    })
+                            })
+                            .is_sorted(),
+                        "recorded PITR segments do not follow the memtables' order"
+                    );
+                    // A segment above every claim has no owner. Nothing below the
+                    // newest claim can be one: segments are minted in order, and a
+                    // memtable only stops being recovered by being flushed, which
+                    // requires a successor that mints a newer segment. So an
+                    // ownerless segment above the newest claim is the window
+                    // between creating a successor and recording it. Discard such a
+                    // file when it holds no records — its id has to be mintable
+                    // again — and refuse when it holds records, because those
+                    // commits are recovered by nothing else: the old pairing handed
+                    // them to whichever memtable sat at that offset, and the ones
+                    // they belong to would open without them.
+                    // Active v7 is recovered separately, but its manifest claim
+                    // still protects retained predecessors from orphan detection.
+                    let newest_claimed = selected
+                        .values()
+                        .map(|(segment_id, ..)| *segment_id)
+                        .chain(selected_v7.values().map(|(segment_id, ..)| *segment_id))
+                        .chain(selected_v8.values().map(|(segment_id, ..)| *segment_id))
+                        .chain(recovered_v7_active_segment_id)
+                        .chain(recovered_v8_active_segment_id)
+                        .max();
+                    let unowned = newest_claimed.map_or(0, |newest| newest + 1);
+                    for (segment_id, (wal_path, _)) in by_segment.range(unowned..) {
+                        let bytes = std::fs::metadata(wal_path)?.len();
+                        ensure!(
+                            bytes <= crate::pitr::WAL_V5_HEADER_LEN as u64,
+                            "the PITR segment WAL {segment_id} is recorded for no memtable and \
                          holds records; refusing to open without them"
-                    );
-                    log::warn!(
-                        "discarding the recordless PITR segment WAL {segment_id} left by an \
+                        );
+                        log::warn!(
+                            "discarding the recordless PITR segment WAL {segment_id} left by an \
                          interrupted freeze"
-                    );
-                    std::fs::remove_file(wal_path).with_context(|| {
-                        format!(
-                            "failed to remove orphaned PITR segment WAL {}",
-                            wal_path.display()
-                        )
-                    })?;
-                }
-                recovered_pitr_segment_id = selected
-                    .values()
-                    .map(|(segment_id, ..)| *segment_id)
-                    .chain(selected_v7.values().map(|(segment_id, ..)| *segment_id))
-                    .chain(selected_v8.values().map(|(segment_id, ..)| *segment_id))
-                    .max();
-                if recovered_v7_active_segment_id.is_some() {
-                    recovered_pitr_segment_id = recovered_v7_active_segment_id;
-                } else if recovered_v8_active_segment_id.is_some() {
-                    recovered_pitr_segment_id = recovered_v8_active_segment_id;
-                }
-                // The frontier may lag the segments on disk, but it must never run
-                // ahead of them: that would mean newer segments were lost. The one
-                // exception is the crash window between the durable `SealStarted`
-                // record and the freeze that installs its successor - there the
-                // frontier leads by exactly one segment, and only the obligation
-                // that seal left behind can explain it. Accepting that state is
-                // safe because the sealed segment's WAL is still on disk and
-                // admission stays closed until `resume_pitr` publishes it, and the
-                // successor is recreated below so reconciliation never unlinks the
-                // file the engine is still writing into.
-                deferred_successor =
-                    match (recovered_pitr_segment_id, pitr_state.active_segment_id) {
-                        (Some(newest), Some(frontier))
-                            if frontier == newest.saturating_add(1)
-                                && pitr_state.obligations.get(&newest).is_some_and(
-                                    |obligation| {
-                                        obligation.successor_segment_id == frontier
+                        );
+                        std::fs::remove_file(wal_path).with_context(|| {
+                            format!(
+                                "failed to remove orphaned PITR segment WAL {}",
+                                wal_path.display()
+                            )
+                        })?;
+                    }
+                    recovered_pitr_segment_id = selected
+                        .values()
+                        .map(|(segment_id, ..)| *segment_id)
+                        .chain(selected_v7.values().map(|(segment_id, ..)| *segment_id))
+                        .chain(selected_v8.values().map(|(segment_id, ..)| *segment_id))
+                        .max();
+                    if recovered_v7_active_segment_id.is_some() {
+                        recovered_pitr_segment_id = recovered_v7_active_segment_id;
+                    } else if recovered_v8_active_segment_id.is_some() {
+                        recovered_pitr_segment_id = recovered_v8_active_segment_id;
+                    }
+                    // The frontier may lag the segments on disk, but it must never run
+                    // ahead of them: that would mean newer segments were lost. The one
+                    // exception is the crash window between the durable `SealStarted`
+                    // record and the freeze that installs its successor - there the
+                    // frontier leads by exactly one segment, and only the obligation
+                    // that seal left behind can explain it. Accepting that state is
+                    // safe because the sealed segment's WAL is still on disk and
+                    // admission stays closed until `resume_pitr` publishes it, and the
+                    // successor is recreated below so reconciliation never unlinks the
+                    // file the engine is still writing into.
+                    deferred_successor =
+                        match (recovered_pitr_segment_id, pitr_state.active_segment_id) {
+                            (Some(newest), Some(frontier))
+                                if frontier == newest.saturating_add(1)
+                                    && pitr_state.obligations.get(&newest).is_some_and(
+                                        |obligation| {
+                                            obligation.successor_segment_id == frontier
                                             && obligation.wal_format
                                                 == crate::pitr::manifest::PitrWalFormat::LegacyV5V6
                                             && matches!(
@@ -16804,296 +17447,304 @@ impl LsmStorageInner {
                                                 crate::pitr::manifest::ObligationState::Sealing
                                                     | crate::pitr::manifest::ObligationState::Sealed
                                             )
-                                    },
-                                ) =>
-                        {
-                            Some(frontier)
-                        }
-                        _ => None,
-                    };
-                if let Some(active_segment_id) = pitr_state.active_segment_id {
-                    ensure!(
-                        deferred_successor.is_some()
-                            || recovered_pitr_segment_id
-                                .is_none_or(|newest| newest >= active_segment_id),
-                        "the durable PITR frontier is ahead of every recoverable segment WAL"
-                    );
-                }
-                for id in im_memtables {
-                    let (m, wal_max_ts, pitr_segment_id) =
-                        if let Some((segment_id, wal_path, seal)) = selected_v7.remove(&id) {
-                            let (memtable, max_ts) = MemTable::recover_from_v7_sealed(
-                                id,
-                                vlog_enabled,
-                                wal_path,
-                                &seal,
-                                crate::pitr::LIVE_WAL_V5_LIMITS,
-                            )?;
-                            (memtable, max_ts, Some(segment_id))
-                        } else if let Some((segment_id, wal_path, seal)) = selected_v8.remove(&id) {
-                            let (memtable, max_ts) = MemTable::recover_from_v8_sealed(
-                                id,
-                                vlog_enabled,
-                                wal_path,
-                                &seal,
-                                crate::pitr::LIVE_WAL_V5_LIMITS,
-                            )?;
-                            (memtable, max_ts, Some(segment_id))
-                        } else {
-                            let legacy_path = Self::path_of_wal_static(path, id);
-                            let (wal_path, segment_id) = if legacy_path.exists() {
-                                (legacy_path, None)
-                            } else {
-                                let (segment_id, wal_path, _) =
-                                    selected.remove(&id).ok_or_else(|| {
-                                        anyhow!("missing WAL for immutable memtable {id}")
-                                    })?;
-                                (wal_path, Some(segment_id))
-                            };
-                            let (memtable, max_ts) =
-                                MemTable::recover_from_wal_with_range_tombstones_and_mode(
+                                        },
+                                    ) =>
+                            {
+                                Some(frontier)
+                            }
+                            _ => None,
+                        };
+                    if let Some(active_segment_id) = pitr_state.active_segment_id {
+                        ensure!(
+                            deferred_successor.is_some()
+                                || recovered_pitr_segment_id
+                                    .is_none_or(|newest| newest >= active_segment_id),
+                            "the durable PITR frontier is ahead of every recoverable segment WAL"
+                        );
+                    }
+                    for id in im_memtables {
+                        let (m, wal_max_ts, pitr_segment_id) =
+                            if let Some((segment_id, wal_path, seal)) = selected_v7.remove(&id) {
+                                let (memtable, max_ts) = MemTable::recover_from_v7_sealed(
                                     id,
                                     vlog_enabled,
                                     wal_path,
-                                    wal_io_mode,
+                                    &seal,
+                                    crate::pitr::LIVE_WAL_V5_LIMITS,
                                 )?;
-                            (memtable, max_ts, segment_id)
-                        };
-                    if wal_max_ts > max_commit_ts {
-                        max_commit_ts = wal_max_ts;
-                    }
-                    if let Some(current) = m.recovered_recorded_at() {
-                        max_recorded_at =
-                            Some(max_recorded_at.map_or(current, |previous| previous.max(current)));
-                    }
-                    // The active memtable is the one holding the newest segment.
-                    // That covers an interrupted enable as well: its successor is
-                    // the only segment on disk. Matching the durable frontier
-                    // instead picks an older memtable whenever a freeze has moved
-                    // past it, and the engine then keeps appending to a segment
-                    // that is already complete.
-                    // A sealed segment whose successor was never installed has to
-                    // stay immutable: reconciliation flushes it and then unlinks
-                    // its WAL, which is only safe once the engine has stopped
-                    // appending to it.
-                    let owns_newest_segment = deferred_successor.is_none()
-                        && matches!(
-                            (pitr_segment_id, recovered_pitr_segment_id),
-                            (Some(segment_id), Some(newest)) if segment_id == newest
-                        );
-                    if options.enable_wal && owns_newest_segment {
-                        state.memtable = Arc::new(m);
-                    } else if !m.is_empty() {
-                        m.close_parallel_wal().with_context(|| {
-                            format!("failed to close recovered immutable WAL for memtable {id}")
-                        })?;
-                        m.retire_wal_ring();
-                        m.freeze_range_tombstones();
-                        state.imm_memtables.insert(0, Arc::new(m));
-                    }
-                }
-                ensure!(selected.is_empty(), "unused PITR WAL recovery mapping");
-                ensure!(
-                    selected_v7.is_empty(),
-                    "unused v7 PITR WAL recovery mapping"
-                );
-                ensure!(
-                    selected_v8.is_empty(),
-                    "unused v8 PITR WAL recovery mapping"
-                );
-            }
-
-            if options.enable_wal
-                && !state.memtable.uses_pitr_batch_wal()
-                && let Some(active_segment_id) = pitr_state.active_segment_id
-            {
-                let wal_path = path.join(format!("pitr-{active_segment_id:020}.wal"));
-                if deferred_successor == Some(active_segment_id) && !wal_path.exists() {
-                    // The seal durably named this successor, but the process died
-                    // before the freeze created it. Recreate it here, so the
-                    // obligation the seal left behind can be published and its
-                    // source reclaimed without the engine ever appending to the
-                    // segment the archive chain still owns. Its header has to carry
-                    // the anchor the seal recorded as this successor's predecessor.
-                    let timeline_id = pitr_state
-                        .timeline_id
-                        .ok_or_else(|| anyhow!("PITR state is missing its timeline identity"))?;
-                    let archive_epoch_id = pitr_state
-                        .archive_epoch_id
-                        .ok_or_else(|| anyhow!("PITR state is missing its archive epoch"))?;
-                    let predecessor = match pitr_state.predecessor_anchor {
-                        Some(crate::pitr::manifest::PersistedChainAnchor::Segment {
-                            segment_id,
-                            wal_digest,
-                            seal_digest,
-                        }) => crate::pitr::ChainAnchor::Segment(crate::pitr::SegmentAnchor {
-                            segment_id: crate::pitr::SegmentId(segment_id),
-                            wal_digest,
-                            seal_digest,
-                        }),
-                        Some(crate::pitr::manifest::PersistedChainAnchor::Genesis {
-                            archive_epoch_id,
-                        }) => crate::pitr::ChainAnchor::Genesis {
-                            archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
-                        },
-                        None => anyhow::bail!(
-                            "the durable PITR frontier has no anchor to build its successor from"
-                        ),
-                    };
-                    let header = crate::pitr::WalV5Header {
-                        wal_format_version: crate::pitr::WAL_V5_VERSION,
-                        timeline_id: crate::pitr::TimelineId(timeline_id),
-                        archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
-                        segment_id: crate::pitr::SegmentId(active_segment_id),
-                        predecessor,
-                    };
-                    let memtable = mem_table::MemTable::create_with_wal_v5(
-                        max_id,
-                        vlog_enabled,
-                        &wal_path,
-                        header,
-                    )?;
-                    state.memtable = Arc::new(memtable);
-                    recovered_unbound_pitr_active = true;
-                } else {
-                    ensure!(wal_path.exists(), "active PITR WAL is missing");
-                    let mut file = std::fs::File::open(&wal_path)?;
-                    let mut bytes = vec![0; crate::pitr::WAL_V5_HEADER_LEN];
-                    std::io::Read::read_exact(&mut file, &mut bytes)?;
-                    let format_version = u16::from_be_bytes(bytes[4..6].try_into()?);
-                    if format_version == crate::wal::format::WAL_FORMAT_VERSION_V7 {
-                        ensure!(
-                            recovered_v7_active_segment_id
-                                .is_none_or(|segment_id| segment_id == active_segment_id),
-                            "v7 Active PITR WAL identity changed during recovery"
-                        );
-                        let header = Self::validate_v7_active_recovery_header(&pitr_state, &bytes)?;
-                        let boundary = pitr_state.active_boundary.ok_or_else(|| {
-                            anyhow!("PITR manifest is missing the Active v7 boundary")
-                        })?;
-                        let predecessor = header.predecessor;
-
-                        let source_metadata = file.metadata()?;
-                        let source_file_len = source_metadata.len();
-                        let source_file_allocated_bytes =
-                            Self::filesystem_allocated_bytes(&source_metadata)?;
-                        drop(file);
-                        let (ledger, recovery_workspace, max_seal_index_bytes) =
-                            Self::reserve_v7_active_recovery_workspace(
-                                &pitr_state,
-                                path,
-                                active_segment_id,
-                                source_file_len,
-                                source_file_allocated_bytes,
-                            )?;
-                        let max_segment_bytes = pitr_state
-                            .config
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("PITR state is missing configuration"))?
-                            .max_segment_bytes;
-                        let sealing_boundary = pitr_state
-                            .obligations
-                            .get(&active_segment_id)
-                            .filter(|obligation| {
-                                obligation.state == crate::pitr::manifest::ObligationState::Sealing
-                                    && obligation.wal_format
-                                        == crate::pitr::manifest::PitrWalFormat::V7
-                            })
-                            .map(|obligation| {
-                                obligation.immutable_boundary.ok_or_else(|| {
-                                    anyhow!("v7 Sealing obligation has no immutable boundary")
-                                })
-                            })
-                            .transpose()?;
-                        let recovery = if let Some(immutable_boundary) = sealing_boundary {
-                            ensure!(
-                                immutable_boundary.active == boundary,
-                                "v7 Sealing boundary differs from its Active manifest authority"
-                            );
-                            crate::wal::v7::install::recover_sealing_active_with_limits(
-                                &wal_path,
-                                predecessor,
-                                immutable_boundary,
-                                max_segment_bytes,
-                                max_seal_index_bytes,
-                            )?
-                        } else {
-                            crate::wal::v7::install::recover_and_install_active_with_limits(
-                                &wal_path,
-                                crate::wal::v7::recovery::WalV7RecoveryAuthority::Active {
-                                    predecessor,
-                                    durable_anchors: vec![boundary],
-                                },
-                                max_segment_bytes,
-                                max_seal_index_bytes,
-                            )?
-                        };
-                        drop(recovery_workspace);
-                        ensure!(
-                            recovery.installed.image_len <= max_segment_bytes,
-                            "recovered Active v7 WAL exceeds the configured segment limit"
-                        );
-                        if let Some(reason) = &recovery.selection.diagnostics.fallback_reason {
-                            log::warn!(
-                                "Active v7 WAL recovery selected ticket {} and discarded an invalid suffix: {reason}",
-                                recovery.selection.active_boundary.ticket_end
-                            );
+                                (memtable, max_ts, Some(segment_id))
+                            } else if let Some((segment_id, wal_path, seal)) =
+                                selected_v8.remove(&id)
+                            {
+                                let (memtable, max_ts) = MemTable::recover_from_v8_sealed(
+                                    id,
+                                    vlog_enabled,
+                                    wal_path,
+                                    &seal,
+                                    crate::pitr::LIVE_WAL_V5_LIMITS,
+                                )?;
+                                (memtable, max_ts, Some(segment_id))
+                            } else {
+                                let legacy_path = Self::path_of_wal_static(path, id);
+                                let (wal_path, segment_id) = if legacy_path.exists() {
+                                    (legacy_path, None)
+                                } else {
+                                    let (segment_id, wal_path, _) =
+                                        selected.remove(&id).ok_or_else(|| {
+                                            anyhow!("missing WAL for immutable memtable {id}")
+                                        })?;
+                                    (wal_path, Some(segment_id))
+                                };
+                                let (memtable, max_ts) =
+                                    MemTable::recover_from_wal_with_range_tombstones_and_mode(
+                                        id,
+                                        vlog_enabled,
+                                        wal_path,
+                                        wal_io_mode,
+                                    )?;
+                                (memtable, max_ts, segment_id)
+                            };
+                        if wal_max_ts > max_commit_ts {
+                            max_commit_ts = wal_max_ts;
                         }
-                        let owner = Arc::new(if sealing_boundary.is_some() {
-                            crate::wal::v7::admission::WalV7ReservationOwner::new_sealing_with_retained_resources(
-                                ledger,
-                                &recovery.installed,
-                            )?
-                        } else {
-                            crate::wal::v7::admission::WalV7ReservationOwner::new_with_retained_resources(
-                                ledger,
-                                &recovery.installed,
-                            )?
-                        });
-                        let memtable_id = recovered_v7_active_memtable_id.unwrap_or(max_id);
-                        let (memtable, wal_max_ts) = if sealing_boundary.is_some() {
-                            MemTable::recover_from_v7_sealing_source(
-                                memtable_id,
-                                vlog_enabled,
-                                &wal_path,
-                                recovery.installed,
-                                owner,
-                            )?
-                        } else {
-                            MemTable::recover_from_v7_active(
-                                memtable_id,
-                                vlog_enabled,
-                                &wal_path,
-                                recovery.installed,
-                                max_segment_bytes,
-                                owner,
-                                wal_io_mode,
-                            )?
-                        };
-                        max_commit_ts = max_commit_ts.max(wal_max_ts);
-                        if let Some(current) = memtable.recovered_recorded_at() {
+                        if let Some(current) = m.recovered_recorded_at() {
                             max_recorded_at = Some(
                                 max_recorded_at.map_or(current, |previous| previous.max(current)),
                             );
                         }
-                        state.memtable = Arc::new(memtable);
-                        recovered_pitr_segment_id = Some(active_segment_id);
-                        recovered_unbound_pitr_active = true;
-                    } else if format_version == crate::wal::format::WAL_FORMAT_VERSION_V8 {
-                        ensure!(
-                            recovered_v8_active_segment_id
-                                .is_none_or(|segment_id| segment_id == active_segment_id),
-                            "v8 Active PITR WAL identity changed during recovery"
-                        );
-                        let mut header_bytes = [0; crate::wal::v8::WAL_V8_HEADER_LEN];
-                        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
-                        std::io::Read::read_exact(&mut file, &mut header_bytes)?;
-                        let header =
-                            Self::validate_v8_active_recovery_header(&pitr_state, &header_bytes)?;
-                        let boundary = pitr_state.active_boundary.ok_or_else(|| {
-                            anyhow!("PITR manifest is missing the Active v8 boundary")
+                        // The active memtable is the one holding the newest segment.
+                        // That covers an interrupted enable as well: its successor is
+                        // the only segment on disk. Matching the durable frontier
+                        // instead picks an older memtable whenever a freeze has moved
+                        // past it, and the engine then keeps appending to a segment
+                        // that is already complete.
+                        // A sealed segment whose successor was never installed has to
+                        // stay immutable: reconciliation flushes it and then unlinks
+                        // its WAL, which is only safe once the engine has stopped
+                        // appending to it.
+                        let owns_newest_segment = deferred_successor.is_none()
+                            && matches!(
+                                (pitr_segment_id, recovered_pitr_segment_id),
+                                (Some(segment_id), Some(newest)) if segment_id == newest
+                            );
+                        if options.enable_wal && owns_newest_segment {
+                            state.memtable = Arc::new(m);
+                        } else if !m.is_empty() {
+                            m.close_parallel_wal().with_context(|| {
+                                format!("failed to close recovered immutable WAL for memtable {id}")
+                            })?;
+                            m.retire_wal_ring();
+                            m.freeze_range_tombstones();
+                            state.imm_memtables.insert(0, Arc::new(m));
+                        }
+                    }
+                    ensure!(selected.is_empty(), "unused PITR WAL recovery mapping");
+                    ensure!(
+                        selected_v7.is_empty(),
+                        "unused v7 PITR WAL recovery mapping"
+                    );
+                    ensure!(
+                        selected_v8.is_empty(),
+                        "unused v8 PITR WAL recovery mapping"
+                    );
+                }
+
+                if options.enable_wal
+                    && !state.memtable.uses_pitr_batch_wal()
+                    && let Some(active_segment_id) = pitr_state.active_segment_id
+                {
+                    let wal_path = path.join(format!("pitr-{active_segment_id:020}.wal"));
+                    if deferred_successor == Some(active_segment_id) && !wal_path.exists() {
+                        // The seal durably named this successor, but the process died
+                        // before the freeze created it. Recreate it here, so the
+                        // obligation the seal left behind can be published and its
+                        // source reclaimed without the engine ever appending to the
+                        // segment the archive chain still owns. Its header has to carry
+                        // the anchor the seal recorded as this successor's predecessor.
+                        let timeline_id = pitr_state.timeline_id.ok_or_else(|| {
+                            anyhow!("PITR state is missing its timeline identity")
                         })?;
-                        let immutable_boundary = pitr_state
+                        let archive_epoch_id = pitr_state
+                            .archive_epoch_id
+                            .ok_or_else(|| anyhow!("PITR state is missing its archive epoch"))?;
+                        let predecessor = match pitr_state.predecessor_anchor {
+                            Some(crate::pitr::manifest::PersistedChainAnchor::Segment {
+                                segment_id,
+                                wal_digest,
+                                seal_digest,
+                            }) => crate::pitr::ChainAnchor::Segment(crate::pitr::SegmentAnchor {
+                                segment_id: crate::pitr::SegmentId(segment_id),
+                                wal_digest,
+                                seal_digest,
+                            }),
+                            Some(crate::pitr::manifest::PersistedChainAnchor::Genesis {
+                                archive_epoch_id,
+                            }) => crate::pitr::ChainAnchor::Genesis {
+                                archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                            },
+                            None => anyhow::bail!(
+                                "the durable PITR frontier has no anchor to build its successor from"
+                            ),
+                        };
+                        let header = crate::pitr::WalV5Header {
+                            wal_format_version: crate::pitr::WAL_V5_VERSION,
+                            timeline_id: crate::pitr::TimelineId(timeline_id),
+                            archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                            segment_id: crate::pitr::SegmentId(active_segment_id),
+                            predecessor,
+                        };
+                        let memtable = mem_table::MemTable::create_with_wal_v5(
+                            max_id,
+                            vlog_enabled,
+                            &wal_path,
+                            header,
+                        )?;
+                        state.memtable = Arc::new(memtable);
+                        recovered_unbound_pitr_active = true;
+                    } else {
+                        ensure!(wal_path.exists(), "active PITR WAL is missing");
+                        let mut file = std::fs::File::open(&wal_path)?;
+                        let mut bytes = vec![0; crate::pitr::WAL_V5_HEADER_LEN];
+                        std::io::Read::read_exact(&mut file, &mut bytes)?;
+                        let format_version = u16::from_be_bytes(bytes[4..6].try_into()?);
+                        if format_version == crate::wal::format::WAL_FORMAT_VERSION_V7 {
+                            ensure!(
+                                recovered_v7_active_segment_id
+                                    .is_none_or(|segment_id| segment_id == active_segment_id),
+                                "v7 Active PITR WAL identity changed during recovery"
+                            );
+                            let header =
+                                Self::validate_v7_active_recovery_header(&pitr_state, &bytes)?;
+                            let boundary = pitr_state.active_boundary.ok_or_else(|| {
+                                anyhow!("PITR manifest is missing the Active v7 boundary")
+                            })?;
+                            let predecessor = header.predecessor;
+
+                            let source_metadata = file.metadata()?;
+                            let source_file_len = source_metadata.len();
+                            let source_file_allocated_bytes =
+                                Self::filesystem_allocated_bytes(&source_metadata)?;
+                            drop(file);
+                            let (ledger, recovery_workspace, max_seal_index_bytes) =
+                                Self::reserve_v7_active_recovery_workspace(
+                                    &pitr_state,
+                                    path,
+                                    active_segment_id,
+                                    source_file_len,
+                                    source_file_allocated_bytes,
+                                )?;
+                            let max_segment_bytes = pitr_state
+                                .config
+                                .as_ref()
+                                .ok_or_else(|| anyhow!("PITR state is missing configuration"))?
+                                .max_segment_bytes;
+                            let sealing_boundary = pitr_state
+                                .obligations
+                                .get(&active_segment_id)
+                                .filter(|obligation| {
+                                    obligation.state
+                                        == crate::pitr::manifest::ObligationState::Sealing
+                                        && obligation.wal_format
+                                            == crate::pitr::manifest::PitrWalFormat::V7
+                                })
+                                .map(|obligation| {
+                                    obligation.immutable_boundary.ok_or_else(|| {
+                                        anyhow!("v7 Sealing obligation has no immutable boundary")
+                                    })
+                                })
+                                .transpose()?;
+                            let recovery = if let Some(immutable_boundary) = sealing_boundary {
+                                ensure!(
+                                    immutable_boundary.active == boundary,
+                                    "v7 Sealing boundary differs from its Active manifest authority"
+                                );
+                                crate::wal::v7::install::recover_sealing_active_with_limits(
+                                    &wal_path,
+                                    predecessor,
+                                    immutable_boundary,
+                                    max_segment_bytes,
+                                    max_seal_index_bytes,
+                                )?
+                            } else {
+                                crate::wal::v7::install::recover_and_install_active_with_limits(
+                                    &wal_path,
+                                    crate::wal::v7::recovery::WalV7RecoveryAuthority::Active {
+                                        predecessor,
+                                        durable_anchors: vec![boundary],
+                                    },
+                                    max_segment_bytes,
+                                    max_seal_index_bytes,
+                                )?
+                            };
+                            drop(recovery_workspace);
+                            ensure!(
+                                recovery.installed.image_len <= max_segment_bytes,
+                                "recovered Active v7 WAL exceeds the configured segment limit"
+                            );
+                            if let Some(reason) = &recovery.selection.diagnostics.fallback_reason {
+                                log::warn!(
+                                    "Active v7 WAL recovery selected ticket {} and discarded an invalid suffix: {reason}",
+                                    recovery.selection.active_boundary.ticket_end
+                                );
+                            }
+                            let owner = Arc::new(if sealing_boundary.is_some() {
+                                crate::wal::v7::admission::WalV7ReservationOwner::new_sealing_with_retained_resources(
+                                ledger,
+                                &recovery.installed,
+                            )?
+                            } else {
+                                crate::wal::v7::admission::WalV7ReservationOwner::new_with_retained_resources(
+                                ledger,
+                                &recovery.installed,
+                            )?
+                            });
+                            let memtable_id = recovered_v7_active_memtable_id.unwrap_or(max_id);
+                            let (memtable, wal_max_ts) = if sealing_boundary.is_some() {
+                                MemTable::recover_from_v7_sealing_source(
+                                    memtable_id,
+                                    vlog_enabled,
+                                    &wal_path,
+                                    recovery.installed,
+                                    owner,
+                                )?
+                            } else {
+                                MemTable::recover_from_v7_active(
+                                    memtable_id,
+                                    vlog_enabled,
+                                    &wal_path,
+                                    recovery.installed,
+                                    max_segment_bytes,
+                                    owner,
+                                    wal_io_mode,
+                                )?
+                            };
+                            max_commit_ts = max_commit_ts.max(wal_max_ts);
+                            if let Some(current) = memtable.recovered_recorded_at() {
+                                max_recorded_at = Some(
+                                    max_recorded_at
+                                        .map_or(current, |previous| previous.max(current)),
+                                );
+                            }
+                            state.memtable = Arc::new(memtable);
+                            recovered_pitr_segment_id = Some(active_segment_id);
+                            recovered_unbound_pitr_active = true;
+                        } else if format_version == crate::wal::format::WAL_FORMAT_VERSION_V8 {
+                            ensure!(
+                                recovered_v8_active_segment_id
+                                    .is_none_or(|segment_id| segment_id == active_segment_id),
+                                "v8 Active PITR WAL identity changed during recovery"
+                            );
+                            let mut header_bytes = [0; crate::wal::v8::WAL_V8_HEADER_LEN];
+                            std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
+                            std::io::Read::read_exact(&mut file, &mut header_bytes)?;
+                            let header = Self::validate_v8_active_recovery_header(
+                                &pitr_state,
+                                &header_bytes,
+                            )?;
+                            let boundary = pitr_state.active_boundary.ok_or_else(|| {
+                                anyhow!("PITR manifest is missing the Active v8 boundary")
+                            })?;
+                            let immutable_boundary = pitr_state
                             .obligations
                             .get(&active_segment_id)
                             .filter(|obligation| {
@@ -17118,81 +17769,83 @@ impl LsmStorageInner {
                                 Ok(immutable_boundary)
                             })
                             .transpose()?;
-                        let source_metadata = file.metadata()?;
-                        let source_file_len = source_metadata.len();
-                        let source_file_allocated_bytes =
-                            Self::filesystem_allocated_bytes(&source_metadata)?;
-                        drop(file);
-                        let max_segment_bytes = pitr_state
-                            .config
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("PITR state is missing configuration"))?
-                            .max_segment_bytes;
-                        let temporary_buffer_memory_bytes =
-                            Self::v8_recovery_validation_memory_bytes(
-                                max_segment_bytes,
-                                source_file_len,
-                                header.flags,
-                            )?;
-                        let (retained_resources, recovery_workspace, _) =
-                            Self::reserve_v7_active_recovery_workspace_with_buffer_memory(
-                                &pitr_state,
-                                path,
-                                active_segment_id,
-                                source_file_len,
-                                source_file_allocated_bytes,
-                                temporary_buffer_memory_bytes,
-                            )?;
-                        let memtable_id = recovered_v8_active_memtable_id.unwrap_or(max_id);
-                        let (memtable, wal_max_ts) = if let Some(immutable_boundary) =
-                            immutable_boundary
-                        {
-                            let recovered = crate::wal::v8::install::recover_sealing_active(
-                                &wal_path,
-                                immutable_boundary,
-                                header.predecessor,
-                                max_segment_bytes,
-                            )?;
-                            let installed_metadata = std::fs::metadata(&wal_path)?;
-                            ensure!(
-                                recovered.image_len == immutable_boundary.sealed_end
-                                    && recovered.installed_dev == installed_metadata.dev()
-                                    && recovered.installed_ino == installed_metadata.ino(),
-                                "installed Sealing v8 WAL differs from its immutable manifest boundary"
-                            );
-                            let image_len = recovered.image_len;
-                            let installed_dev = recovered.installed_dev;
-                            let installed_ino = recovered.installed_ino;
-                            let (mut memtable, wal_max_ts) = MemTable::recover_from_v8_sealed(
-                                memtable_id,
-                                vlog_enabled,
-                                &wal_path,
-                                &recovered.seal,
-                                crate::pitr::LIVE_WAL_V5_LIMITS,
-                            )?;
-                            drop(recovered);
-                            // Strict recovery and replay are complete. Transfer
-                            // the temporary source/workspace charge to a
-                            // persistent read-only owner before publishing the
-                            // memtable or releasing the startup fence.
-                            drop(recovery_workspace);
-                            let installed_metadata = std::fs::metadata(&wal_path)?;
-                            ensure!(
-                                installed_metadata.len() == image_len
-                                    && installed_metadata.dev() == installed_dev
-                                    && installed_metadata.ino() == installed_ino,
-                                "installed Sealing v8 WAL changed before resource ownership transfer"
-                            );
-                            let installed_allocated_bytes =
-                                Self::filesystem_allocated_bytes(&installed_metadata)?;
-                            let workspace_bytes =
-                                crate::pitr::segment::filesystem_allocation_reservation(
+                            let source_metadata = file.metadata()?;
+                            let source_file_len = source_metadata.len();
+                            let source_file_allocated_bytes =
+                                Self::filesystem_allocated_bytes(&source_metadata)?;
+                            drop(file);
+                            let max_segment_bytes = pitr_state
+                                .config
+                                .as_ref()
+                                .ok_or_else(|| anyhow!("PITR state is missing configuration"))?
+                                .max_segment_bytes;
+                            let temporary_buffer_memory_bytes =
+                                Self::v8_recovery_validation_memory_bytes(
+                                    max_segment_bytes,
+                                    source_file_len,
+                                    header.flags,
+                                )?;
+                            let (retained_resources, recovery_workspace, _) =
+                                Self::reserve_v7_active_recovery_workspace_with_buffer_memory(
+                                    &pitr_state,
                                     path,
+                                    active_segment_id,
+                                    source_file_len,
+                                    source_file_allocated_bytes,
+                                    temporary_buffer_memory_bytes,
+                                )?;
+                            let memtable_id = recovered_v8_active_memtable_id.unwrap_or(max_id);
+                            let (memtable, wal_max_ts) = if let Some(immutable_boundary) =
+                                immutable_boundary
+                            {
+                                let recovered = crate::wal::v8::install::recover_sealing_active(
+                                    &wal_path,
+                                    immutable_boundary,
+                                    header.predecessor,
                                     max_segment_bytes,
                                 )?;
-                            let allocation_unit =
-                                crate::pitr::segment::filesystem_allocation_reservation(path, 1)?;
-                            let owner = Arc::new(
+                                let installed_metadata = std::fs::metadata(&wal_path)?;
+                                ensure!(
+                                    recovered.image_len == immutable_boundary.sealed_end
+                                        && recovered.installed_dev == installed_metadata.dev()
+                                        && recovered.installed_ino == installed_metadata.ino(),
+                                    "installed Sealing v8 WAL differs from its immutable manifest boundary"
+                                );
+                                let image_len = recovered.image_len;
+                                let installed_dev = recovered.installed_dev;
+                                let installed_ino = recovered.installed_ino;
+                                let (mut memtable, wal_max_ts) = MemTable::recover_from_v8_sealed(
+                                    memtable_id,
+                                    vlog_enabled,
+                                    &wal_path,
+                                    &recovered.seal,
+                                    crate::pitr::LIVE_WAL_V5_LIMITS,
+                                )?;
+                                drop(recovered);
+                                // Strict recovery and replay are complete. Transfer
+                                // the temporary source/workspace charge to a
+                                // persistent read-only owner before publishing the
+                                // memtable or releasing the startup fence.
+                                drop(recovery_workspace);
+                                let installed_metadata = std::fs::metadata(&wal_path)?;
+                                ensure!(
+                                    installed_metadata.len() == image_len
+                                        && installed_metadata.dev() == installed_dev
+                                        && installed_metadata.ino() == installed_ino,
+                                    "installed Sealing v8 WAL changed before resource ownership transfer"
+                                );
+                                let installed_allocated_bytes =
+                                    Self::filesystem_allocated_bytes(&installed_metadata)?;
+                                let workspace_bytes =
+                                    crate::pitr::segment::filesystem_allocation_reservation(
+                                        path,
+                                        max_segment_bytes,
+                                    )?;
+                                let allocation_unit =
+                                    crate::pitr::segment::filesystem_allocation_reservation(
+                                        path, 1,
+                                    )?;
+                                let owner = Arc::new(
                                 crate::wal::v8::resource::WalV8ReservationOwner::new_sealing_with_retained_resources(
                                     retained_resources,
                                     installed_dev,
@@ -17203,91 +17856,94 @@ impl LsmStorageInner {
                                     allocation_unit,
                                 )?,
                             );
-                            memtable.attach_v8_reservation_owner(owner)?;
-                            (memtable, wal_max_ts)
-                        } else {
-                            let recovery = crate::wal::v8::install::recover_and_install_active(
-                                &wal_path,
-                                &[boundary],
-                                header.predecessor,
-                                crate::pitr::LIVE_WAL_V5_LIMITS,
-                                max_segment_bytes,
-                            )?;
-                            ensure!(
-                                recovery.image_len <= max_segment_bytes,
-                                "recovered Active v8 WAL exceeds the configured segment limit"
-                            );
-                            let diagnostics = &recovery.selection.diagnostics;
-                            if diagnostics.rejected_newer_candidate_count > 0 {
-                                log::warn!(
-                                    "Active v8 WAL recovery selected ticket {} after rejecting {} newer FRONTIER candidates; replaced tail {:?}",
-                                    recovery.active_boundary.ticket_end,
-                                    diagnostics.rejected_newer_candidate_count,
-                                    diagnostics.discarded_physical_tail,
+                                memtable.attach_v8_reservation_owner(owner)?;
+                                (memtable, wal_max_ts)
+                            } else {
+                                let recovery = crate::wal::v8::install::recover_and_install_active(
+                                    &wal_path,
+                                    &[boundary],
+                                    header.predecessor,
+                                    crate::pitr::LIVE_WAL_V5_LIMITS,
+                                    max_segment_bytes,
+                                )?;
+                                ensure!(
+                                    recovery.image_len <= max_segment_bytes,
+                                    "recovered Active v8 WAL exceeds the configured segment limit"
                                 );
-                                for rejected in &diagnostics.rejected_newer_candidates {
+                                let diagnostics = &recovery.selection.diagnostics;
+                                if diagnostics.rejected_newer_candidate_count > 0 {
                                     log::warn!(
-                                        "Rejected v8 FRONTIER at {} for ticket {} and durable end {}: {}",
+                                        "Active v8 WAL recovery selected ticket {} after rejecting {} newer FRONTIER candidates; replaced tail {:?}",
+                                        recovery.active_boundary.ticket_end,
+                                        diagnostics.rejected_newer_candidate_count,
+                                        diagnostics.discarded_physical_tail,
+                                    );
+                                    for rejected in &diagnostics.rejected_newer_candidates {
+                                        log::warn!(
+                                            "Rejected v8 FRONTIER at {} for ticket {} and durable end {}: {}",
+                                            rejected.frame_offset,
+                                            rejected.ticket_end,
+                                            rejected.durable_end,
+                                            rejected.reason,
+                                        );
+                                    }
+                                }
+                                for rejected in &diagnostics.rejected_newer_frontiers {
+                                    log::warn!(
+                                        "Rejected v8 FRONTIER-shaped frame at [{}, {}): {}",
                                         rejected.frame_offset,
-                                        rejected.ticket_end,
-                                        rejected.durable_end,
+                                        rejected.frame_end,
                                         rejected.reason,
                                     );
                                 }
-                            }
-                            for rejected in &diagnostics.rejected_newer_frontiers {
-                                log::warn!(
-                                    "Rejected v8 FRONTIER-shaped frame at [{}, {}): {}",
-                                    rejected.frame_offset,
-                                    rejected.frame_end,
-                                    rejected.reason,
-                                );
-                            }
-                            if diagnostics.rejected_newer_frontiers_may_be_truncated {
-                                log::warn!(
-                                    "Additional rejected v8 FRONTIER diagnostics may have been omitted"
-                                );
-                            }
-                            let workspace_bytes =
-                                crate::pitr::segment::filesystem_allocation_reservation(
-                                    path,
-                                    max_segment_bytes,
-                                )?;
-                            let allocation_unit =
-                                crate::pitr::segment::filesystem_allocation_reservation(path, 1)?;
-                            let v8_config = match wal_io_mode {
-                                crate::wal::WalIoMode::Parallel => {
-                                    let config =
-                                        crate::wal::v8::leader::WalV8RequestedConfig::from_environment()?;
-                                    wal_v8_requested_config = Some(config);
-                                    config
-                                }
-                                crate::wal::WalIoMode::Leader => {
-                                    crate::wal::v8::leader::WalV8RequestedConfig::default()
-                                }
-                            };
-                            MemTable::recover_from_v8_active_with_owner(
-                                memtable_id,
-                                vlog_enabled,
-                                &wal_path,
-                                recovery,
-                                max_segment_bytes,
-                                wal_io_mode,
-                                v8_config,
-                                |installed| {
-                                    let metadata = std::fs::metadata(&wal_path)?;
-                                    ensure!(
-                                        metadata.dev() == installed.installed_dev
-                                            && metadata.ino() == installed.installed_ino,
-                                        "installed v8 recovery inode changed before reservation transfer"
+                                if diagnostics.rejected_newer_frontiers_may_be_truncated {
+                                    log::warn!(
+                                        "Additional rejected v8 FRONTIER diagnostics may have been omitted"
                                     );
-                                    let allocated = Self::filesystem_allocated_bytes(&metadata)?;
-                                    // Replay is complete. Replace the temporary recovery
-                                    // charge with persistent image and workspace charges
-                                    // before the writer becomes reachable.
-                                    drop(recovery_workspace);
+                                }
+                                let workspace_bytes =
+                                    crate::pitr::segment::filesystem_allocation_reservation(
+                                        path,
+                                        max_segment_bytes,
+                                    )?;
+                                let allocation_unit =
+                                    crate::pitr::segment::filesystem_allocation_reservation(
+                                        path, 1,
+                                    )?;
+                                let v8_config = match wal_io_mode {
+                                    crate::wal::WalIoMode::Parallel => {
+                                        let config =
+                                        crate::wal::v8::leader::WalV8RequestedConfig::from_environment()?;
+                                        wal_v8_requested_config = Some(config);
+                                        config
+                                    }
+                                    crate::wal::WalIoMode::Leader => {
+                                        crate::wal::v8::leader::WalV8RequestedConfig::default()
+                                    }
+                                };
+                                MemTable::recover_from_v8_active_with_owner(
+                                    memtable_id,
+                                    vlog_enabled,
+                                    &wal_path,
+                                    recovery,
+                                    max_segment_bytes,
+                                    wal_io_mode,
+                                    v8_config,
+                                    |installed| {
+                                        let metadata = std::fs::metadata(&wal_path)?;
+                                        ensure!(
+                                            metadata.dev() == installed.installed_dev
+                                                && metadata.ino() == installed.installed_ino,
+                                            "installed v8 recovery inode changed before reservation transfer"
+                                        );
+                                        let allocated =
+                                            Self::filesystem_allocated_bytes(&metadata)?;
+                                        // Replay is complete. Replace the temporary recovery
+                                        // charge with persistent image and workspace charges
+                                        // before the writer becomes reachable.
+                                        drop(recovery_workspace);
 
-                                    Ok(Arc::new(
+                                        Ok(Arc::new(
                                         crate::wal::v8::resource::WalV8ReservationOwner::new_with_retained_resources(
                                             retained_resources,
                                             installed,
@@ -17296,54 +17952,58 @@ impl LsmStorageInner {
                                             allocation_unit,
                                         )?,
                                     ))
-                                },
-                            )?
-                        };
-                        max_commit_ts = max_commit_ts.max(wal_max_ts);
-                        if let Some(current) = memtable.recovered_recorded_at() {
-                            max_recorded_at = Some(
-                                max_recorded_at.map_or(current, |previous| previous.max(current)),
-                            );
-                        }
-                        state.memtable = Arc::new(memtable);
-                        recovered_pitr_segment_id = Some(active_segment_id);
-                        recovered_unbound_pitr_active = true;
-                    } else {
-                        let header = crate::pitr::decode_v5_file_header(&bytes)?;
-                        let expected_timeline_id = pitr_state.timeline_id.ok_or_else(|| {
-                            anyhow!("PITR state is missing its timeline identity")
-                        })?;
-                        let expected_archive_epoch_id = pitr_state
-                            .archive_epoch_id
-                            .ok_or_else(|| anyhow!("PITR state is missing its archive epoch"))?;
-                        let expected_predecessor = pitr_state
-                            .predecessor_anchor
-                            .map(pitr_chain_anchor_from_persisted)
-                            .ok_or_else(|| {
-                                anyhow!("PITR state is missing its predecessor anchor")
+                                    },
+                                )?
+                            };
+                            max_commit_ts = max_commit_ts.max(wal_max_ts);
+                            if let Some(current) = memtable.recovered_recorded_at() {
+                                max_recorded_at = Some(
+                                    max_recorded_at
+                                        .map_or(current, |previous| previous.max(current)),
+                                );
+                            }
+                            state.memtable = Arc::new(memtable);
+                            recovered_pitr_segment_id = Some(active_segment_id);
+                            recovered_unbound_pitr_active = true;
+                        } else {
+                            let header = crate::pitr::decode_v5_file_header(&bytes)?;
+                            let expected_timeline_id = pitr_state.timeline_id.ok_or_else(|| {
+                                anyhow!("PITR state is missing its timeline identity")
                             })?;
-                        crate::wal::Wal::validate_v5_active_header(
-                            &header,
-                            crate::pitr::SegmentId(active_segment_id),
-                            crate::pitr::TimelineId(expected_timeline_id),
-                            crate::pitr::ArchiveEpochId(expected_archive_epoch_id),
-                            expected_predecessor,
-                        )?;
-                        let (memtable, wal_max_ts) =
-                            MemTable::recover_from_wal_with_range_tombstones_and_mode(
-                                max_id,
-                                vlog_enabled,
-                                wal_path,
-                                wal_io_mode,
+                            let expected_archive_epoch_id =
+                                pitr_state.archive_epoch_id.ok_or_else(|| {
+                                    anyhow!("PITR state is missing its archive epoch")
+                                })?;
+                            let expected_predecessor = pitr_state
+                                .predecessor_anchor
+                                .map(pitr_chain_anchor_from_persisted)
+                                .ok_or_else(|| {
+                                    anyhow!("PITR state is missing its predecessor anchor")
+                                })?;
+                            crate::wal::Wal::validate_v5_active_header(
+                                &header,
+                                crate::pitr::SegmentId(active_segment_id),
+                                crate::pitr::TimelineId(expected_timeline_id),
+                                crate::pitr::ArchiveEpochId(expected_archive_epoch_id),
+                                expected_predecessor,
                             )?;
-                        max_commit_ts = max_commit_ts.max(wal_max_ts);
-                        if let Some(current) = memtable.recovered_recorded_at() {
-                            max_recorded_at = Some(
-                                max_recorded_at.map_or(current, |previous| previous.max(current)),
-                            );
+                            let (memtable, wal_max_ts) =
+                                MemTable::recover_from_wal_with_range_tombstones_and_mode(
+                                    max_id,
+                                    vlog_enabled,
+                                    wal_path,
+                                    wal_io_mode,
+                                )?;
+                            max_commit_ts = max_commit_ts.max(wal_max_ts);
+                            if let Some(current) = memtable.recovered_recorded_at() {
+                                max_recorded_at = Some(
+                                    max_recorded_at
+                                        .map_or(current, |previous| previous.max(current)),
+                                );
+                            }
+                            state.memtable = Arc::new(memtable);
+                            recovered_unbound_pitr_active = true;
                         }
-                        state.memtable = Arc::new(memtable);
-                        recovered_unbound_pitr_active = true;
                     }
                 }
             }
@@ -19927,6 +20587,18 @@ impl LsmStorageInner {
         defer_source_spool_wait: bool,
     ) -> Result<MvccWriteBatchOutcome> {
         let mvcc = self.mvcc.as_ref().expect("mvcc_write_batch requires MVCC");
+        if self.state.load().memtable.is_v8_multi_lane() {
+            let _active_guard = self.active_memtable_lock.read();
+            let memtable = self.state.load().memtable.clone();
+            ensure!(
+                memtable.is_v8_multi_lane(),
+                "active memtable no longer uses a multi-lane V8 WAL"
+            );
+            let wal_entries = Self::wal_entries_from_mvcc_batch(entries);
+            mvcc.write_v8_multi_lane_batch_blocking(wal_entries, &memtable)
+                .map_err(Self::map_multi_lane_capacity_error)?;
+            return Ok(MvccWriteBatchOutcome::Complete);
+        }
         let mut retries = 0;
         loop {
             let expected_memtable = self.state.load().memtable.clone();
@@ -20251,6 +20923,10 @@ impl LsmStorageInner {
     ) -> Result<()> {
         let entries = Self::collect_range_batch_entries(batch);
         self.validate_range_batch_entries(&entries)?;
+        if self.state.load().memtable.is_v8_multi_lane() {
+            let wal_entries = Self::collect_multi_lane_wal_entries(batch, None)?;
+            return self.write_multi_lane_wal_entries(wal_entries, None);
+        }
 
         let mut retries = 0;
 
@@ -20589,6 +21265,18 @@ impl LsmStorageInner {
             .mvcc
             .as_ref()
             .expect("mvcc_write_batch_inner requires MVCC");
+        if self.state.load().memtable.is_v8_multi_lane() {
+            let _active_guard = self.active_memtable_lock.read();
+            let memtable = self.state.load().memtable.clone();
+            ensure!(
+                memtable.is_v8_multi_lane(),
+                "active memtable no longer uses a multi-lane V8 WAL"
+            );
+            let wal_entries = Self::wal_entries_from_mvcc_batch(entries);
+            return mvcc
+                .write_v8_multi_lane_batch_blocking(wal_entries, &memtable)
+                .map_err(Self::map_multi_lane_capacity_error);
+        }
         let commit_ts = self.with_v8_execution_guard(
             crate::wal::v8::prepare::WalV8WriteClass::Batch,
             |guard, mut execution_guard| {
@@ -21525,6 +22213,14 @@ impl LsmStorageInner {
 
         if has_range {
             self.range_batch_write_with_lifecycle_admission(batch, allow_lifecycle_closing)?;
+        } else if self.state.load().memtable.is_v8_multi_lane() {
+            let dedup_indices = Self::dedup_write_batch_indices(batch);
+            let entries = Self::collect_multi_lane_wal_entries(batch, dedup_indices.as_deref())?;
+            let write_set = self
+                .options
+                .serializable
+                .then(|| Self::build_serializable_write_set(batch, dedup_indices.as_deref()));
+            self.write_multi_lane_wal_entries(entries, write_set)?;
         } else {
             let mut retries = 0;
             loop {
@@ -21782,6 +22478,9 @@ impl LsmStorageInner {
         // or v8 commit must not reach ordinary freeze after publishing its data:
         // maintenance and capacity retries establish the immutable segment
         // boundary before installing a successor.
+        if state.memtable.is_v8_multi_lane() {
+            return Ok(());
+        }
         if state.memtable.uses_pitr_batch_wal() {
             if self.pitr_write_can_skip_maintenance(&state) {
                 return Ok(());
@@ -21821,6 +22520,9 @@ impl LsmStorageInner {
 
     pub(super) fn try_queue_pitr_maintenance_after_write(&self) -> Result<()> {
         let state = self.state.load();
+        if state.memtable.is_v8_multi_lane() {
+            return Ok(());
+        }
         if state.memtable.uses_pitr_batch_wal() {
             if self.pitr_write_can_skip_maintenance(&state) {
                 return Ok(());
@@ -22461,6 +23163,11 @@ impl LsmStorageInner {
 
         let active = self.state.load();
         if Arc::ptr_eq(&active.memtable, expected_memtable) {
+            if active.memtable.is_v8_multi_lane() {
+                return Err(error.context(
+                    "multi-lane V8 WAL segment is full; multi-lane rotation requires M2",
+                ));
+            }
             if active.memtable.uses_v8_wal() {
                 drop(active);
                 #[cfg(target_os = "linux")]
@@ -22807,6 +23514,25 @@ impl LsmStorageInner {
             crate::wal::v8::prepare::WalV8WriteClass::Point,
             |state, mut execution_guard| {
                 before_wal_admission();
+                if state.memtable.is_v8_multi_lane() {
+                    let mvcc = self
+                        .mvcc
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("multi-lane V8 WAL requires MVCC"))?;
+                    let commit_ts = mvcc
+                        .write_v8_multi_lane_point_blocking(key, value, &state.memtable)
+                        .map_err(Self::map_multi_lane_capacity_error)?;
+                    #[cfg(feature = "bench")]
+                    {
+                        ack_timing.commit_ts = Some(commit_ts);
+                    }
+                    if self.options.serializable {
+                        let mut write_set = std::collections::HashSet::with_capacity(1);
+                        write_set.insert(Bytes::copy_from_slice(key));
+                        mvcc.record_committed_txn(commit_ts, write_set, 0);
+                    }
+                    return Ok(());
+                }
                 let (memtable, publish_data, ticket) = if let Some(ref mvcc) = self.mvcc {
                     let (commit_ts, encoded_key, prefixed_val, ticket) = mvcc
                         .write_wal_only_with_guard(
@@ -23018,6 +23744,24 @@ impl LsmStorageInner {
             "value must not be the tombstone marker byte (0x02)"
         );
         Self::validate_key_size(key)?;
+        if self.state.load().memtable.is_v8_multi_lane() {
+            let expire_at = crate::vlog::compute_expire_at(ttl);
+            let entries = vec![crate::pitr::WalEntry::Put {
+                key: key.to_vec(),
+                value: Self::encode_ttl_value_for_batch(
+                    crate::vlog::KvKind::TtlInline,
+                    expire_at,
+                    value,
+                    false,
+                ),
+            }];
+            let write_set = self.options.serializable.then(|| {
+                let mut set = std::collections::HashSet::with_capacity(1);
+                set.insert(Bytes::copy_from_slice(key));
+                set
+            });
+            return self.write_multi_lane_wal_entries(entries, write_set);
+        }
         // Hold commit_lock through record_write to prevent concurrent serializable
         // transactions from passing conflict checks before our write set is visible.
         let _commit_guard = self.mvcc.as_ref().and_then(|mvcc| {
@@ -23150,6 +23894,15 @@ impl LsmStorageInner {
 
     fn delete_once(&self, key: &[u8]) -> Result<()> {
         Self::validate_key_size(key)?;
+        if self.state.load().memtable.is_v8_multi_lane() {
+            let entries = vec![crate::pitr::WalEntry::PointDelete { key: key.to_vec() }];
+            let write_set = self.options.serializable.then(|| {
+                let mut set = std::collections::HashSet::with_capacity(1);
+                set.insert(Bytes::copy_from_slice(key));
+                set
+            });
+            return self.write_multi_lane_wal_entries(entries, write_set);
+        }
         // Hold commit_lock through record_write to prevent concurrent serializable
         // transactions from passing conflict checks before our write set is visible.
         let _commit_guard = self.mvcc.as_ref().and_then(|mvcc| {
@@ -23277,6 +24030,15 @@ impl LsmStorageInner {
     }
 
     fn delete_range_once(&self, start: &[u8], end: &[u8]) -> Result<()> {
+        if self.state.load().memtable.is_v8_multi_lane() {
+            return self.write_multi_lane_wal_entries(
+                vec![crate::pitr::WalEntry::RangeDelete {
+                    start: start.to_vec(),
+                    end: end.to_vec(),
+                }],
+                None,
+            );
+        }
         self.range_batch_write_attempt(&[(start, end)])?;
 
         self.try_freeze_memtable()
@@ -23543,6 +24305,584 @@ impl LsmStorageInner {
     /// produced by `KvEngine::lock_v8_compatibility_publication` and retain it
     /// through the migration. No v8 successor may be created before this
     /// compatibility publication is durable.
+    pub(crate) fn resolved_wal_v8_lane_count(&self) -> Result<u8> {
+        crate::wal::v8::multi_lane::resolve_wal_v8_lane_count(self.options.wal_v8_lane_count)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cleanup_all_pitr_temp_files(&self) -> Result<u64> {
+        let mut removed = crate::pitr::segment::cleanup_pitr_temp_files(&self.path)?;
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(self.path.as_path());
+        for dir in &self.options.wal_v8_lane_dirs {
+            if seen.insert(dir.as_path()) && dir.exists() {
+                removed =
+                    removed.saturating_add(crate::pitr::segment::cleanup_pitr_temp_files(dir)?);
+            }
+        }
+
+        Ok(removed)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn recover_interrupted_multi_lane_enable(
+        path: &Path,
+        options: &LsmStorageOptions,
+        wal_io_mode: crate::wal::WalIoMode,
+        pitr_state: &crate::pitr::manifest::PitrState,
+        pitr_memtable_segments: &BTreeMap<usize, u64>,
+        im_memtables: &mut BTreeSet<usize>,
+        vlog_enabled: bool,
+    ) -> Result<()> {
+        ensure!(
+            options.enable_wal,
+            "recovering an interrupted multi-lane V8 enable requires enable_wal"
+        );
+        ensure!(
+            wal_io_mode == crate::wal::WalIoMode::Parallel,
+            "recovering an interrupted multi-lane V8 enable requires Parallel WAL I/O mode"
+        );
+        ensure!(
+            !vlog_enabled,
+            "multi-lane V8 WAL with value separation requires M2"
+        );
+        let timeline_id = pitr_state
+            .timeline_id
+            .ok_or_else(|| anyhow!("interrupted multi-lane enable is missing timeline_id"))?;
+        let archive_epoch_id = pitr_state
+            .archive_epoch_id
+            .ok_or_else(|| anyhow!("interrupted multi-lane enable is missing archive_epoch_id"))?;
+        let max_empty_len =
+            (crate::wal::v8::WAL_V8_HEADER_LEN + crate::wal::v8::codec::WAL_V8_FRAME_LEN) as u64;
+
+        let mut seen = BTreeSet::new();
+        let mut dirs = Vec::new();
+        if seen.insert(path) {
+            dirs.push(path);
+        }
+        for dir in &options.wal_v8_lane_dirs {
+            if seen.insert(dir.as_path()) && dir.exists() {
+                dirs.push(dir.as_path());
+            }
+        }
+        for dir in dirs {
+            for entry in std::fs::read_dir(dir)? {
+                let candidate = entry?.path();
+                let is_multi_lane_wal = candidate
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("pitr-l") && name.ends_with(".wal"));
+                if !is_multi_lane_wal {
+                    continue;
+                }
+                let mut file = File::open(&candidate)?;
+                let len = file.metadata()?.len();
+                ensure!(
+                    len >= crate::wal::v8::WAL_V8_HEADER_LEN as u64,
+                    "partial multi-lane V8 WAL {} is truncated",
+                    candidate.display()
+                );
+                let mut header_bytes = [0; crate::wal::v8::WAL_V8_HEADER_LEN];
+                std::io::Read::read_exact(&mut file, &mut header_bytes)?;
+                drop(file);
+                let header = crate::wal::v8::codec::WalV8Header::decode(&header_bytes)?;
+                ensure!(
+                    header.timeline_id.0 == timeline_id
+                        && header.archive_epoch_id.0 == archive_epoch_id
+                        && header.lane_count == pitr_state.wal_lane_count,
+                    "partial multi-lane V8 WAL {} does not match interrupted enable epoch",
+                    candidate.display()
+                );
+                ensure!(
+                    len <= max_empty_len,
+                    "partial multi-lane V8 WAL {} is non-empty during interrupted enable",
+                    candidate.display()
+                );
+                std::fs::remove_file(&candidate).with_context(|| {
+                    format!(
+                        "failed to remove partial multi-lane V8 WAL {}",
+                        candidate.display()
+                    )
+                })?;
+            }
+        }
+
+        let mut orphaned_pitr_ids = Vec::new();
+        for &other_id in im_memtables.iter() {
+            if let Some(&segment_id) = pitr_memtable_segments.get(&other_id) {
+                ensure!(
+                    segment_id == pitr_state.next_segment_id,
+                    "interrupted multi-lane enable has unexpected PITR memtable {other_id} for segment {segment_id}"
+                );
+                orphaned_pitr_ids.push(other_id);
+                continue;
+            }
+            let legacy_wal = Self::path_of_wal_static(path, other_id);
+            if legacy_wal.try_exists()? {
+                let (recovered, _) =
+                    mem_table::MemTable::recover_from_wal_with_range_tombstones_and_mode(
+                        other_id,
+                        vlog_enabled,
+                        &legacy_wal,
+                        wal_io_mode,
+                    )?;
+                ensure!(
+                    recovered.is_empty(),
+                    "interrupted multi-lane enable has unflushed pre-enable immutable memtable {other_id}"
+                );
+            }
+        }
+        for id in orphaned_pitr_ids {
+            im_memtables.remove(&id);
+        }
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn recover_v8_multi_lane_active_memtable(
+        path: &Path,
+        options: &LsmStorageOptions,
+        wal_io_mode: crate::wal::WalIoMode,
+        pitr_state: &crate::pitr::manifest::PitrState,
+        pitr_memtable_segments: &BTreeMap<usize, u64>,
+        im_memtables: &BTreeSet<usize>,
+        max_id: usize,
+        vlog_enabled: bool,
+    ) -> Result<(
+        Arc<mem_table::MemTable>,
+        u64,
+        crate::wal::v8::leader::WalV8RequestedConfig,
+        u64,
+    )> {
+        ensure!(
+            options.enable_wal,
+            "opening a multi-lane V8 PITR WAL requires enable_wal"
+        );
+        ensure!(
+            !vlog_enabled,
+            "multi-lane V8 WAL with value separation requires M2"
+        );
+        ensure!(
+            wal_io_mode == crate::wal::WalIoMode::Parallel,
+            "opening a multi-lane V8 PITR WAL requires Parallel WAL I/O mode"
+        );
+        ensure!(
+            pitr_state.obligations.is_empty(),
+            "multi-lane PITR obligations require M2"
+        );
+        ensure!(
+            pitr_state.lane_boundaries.len() == usize::from(pitr_state.wal_lane_count),
+            "multi-lane PITR manifest lane_boundaries length mismatch"
+        );
+        let config = pitr_state
+            .config
+            .as_ref()
+            .ok_or_else(|| anyhow!("PITR state is missing configuration"))?;
+        let max_segment_bytes = config.max_segment_bytes;
+        let mut lanes = Vec::with_capacity(usize::from(pitr_state.wal_lane_count));
+        let mut max_header_flags = crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE;
+        let mut max_commit_ts = 0_u64;
+        for (&lane_id, &boundary) in &pitr_state.lane_boundaries {
+            let lane_dir = crate::wal::v8::multi_lane::lane_dir_for_lane(
+                path,
+                &options.wal_v8_lane_dirs,
+                lane_id,
+            );
+            let wal_path = lane_dir.join(format!(
+                "pitr-l{lane_id:02}-{:020}.wal",
+                boundary.segment_id
+            ));
+            ensure!(
+                wal_path.try_exists()?,
+                "multi-lane V8 Active WAL for lane {lane_id} (segment {}) is missing at {}",
+                boundary.segment_id,
+                wal_path.display()
+            );
+            let mut file = File::open(&wal_path).with_context(|| {
+                format!(
+                    "failed to open multi-lane V8 Active WAL {}",
+                    wal_path.display()
+                )
+            })?;
+            let mut header_bytes = [0; crate::wal::v8::WAL_V8_HEADER_LEN];
+            std::io::Read::read_exact(&mut file, &mut header_bytes).with_context(|| {
+                format!(
+                    "failed to read multi-lane V8 Active header {}",
+                    wal_path.display()
+                )
+            })?;
+            drop(file);
+            let header = crate::wal::v8::codec::WalV8Header::decode(&header_bytes)?;
+            ensure!(
+                boundary.matches_v8_header_identity(&header),
+                "multi-lane V8 Active WAL header mismatch on lane {lane_id}"
+            );
+            max_header_flags |= header.flags;
+            let recovery = crate::wal::v8::install::recover_and_install_active(
+                &wal_path,
+                &[boundary],
+                header.predecessor,
+                crate::pitr::LIVE_WAL_V5_LIMITS,
+                max_segment_bytes,
+            )?;
+            ensure!(
+                recovery.image_len <= max_segment_bytes,
+                "recovered multi-lane V8 Active WAL on lane {lane_id} exceeds segment limit"
+            );
+            max_commit_ts = max_commit_ts.max(boundary.last_commit_ts);
+            lanes.push((wal_path, recovery));
+        }
+        let (retained_resources, workspace_bytes, allocation_unit) =
+            Self::build_v8_multi_lane_retained_resources(
+                config,
+                pitr_state.wal_lane_count,
+                path,
+                max_header_flags,
+            )?;
+        let v8_config = crate::wal::v8::leader::WalV8RequestedConfig::from_environment()?;
+        let lane0_segment_id = pitr_state.lane_boundaries[&0].segment_id;
+        let memtable_id = pitr_memtable_segments
+            .iter()
+            .rev()
+            .find_map(|(&id, &seg)| {
+                (seg == lane0_segment_id && im_memtables.contains(&id)).then_some(id)
+            })
+            .unwrap_or(max_id);
+        for &other_id in im_memtables {
+            if other_id == memtable_id {
+                continue;
+            }
+            if pitr_memtable_segments.get(&other_id) == Some(&lane0_segment_id) {
+                continue;
+            }
+            ensure!(
+                !pitr_memtable_segments.contains_key(&other_id),
+                "multi-lane V8 recovery does not support unflushed PITR immutable memtables in M1"
+            );
+            let legacy_wal = Self::path_of_wal_static(path, other_id);
+            if legacy_wal.try_exists()? {
+                let (recovered, _) =
+                    mem_table::MemTable::recover_from_wal_with_range_tombstones_and_mode(
+                        other_id,
+                        vlog_enabled,
+                        &legacy_wal,
+                        wal_io_mode,
+                    )?;
+                ensure!(
+                    recovered.is_empty(),
+                    "multi-lane V8 recovery does not support unflushed pre-enable immutable memtables in M1"
+                );
+            }
+        }
+        let (memtable, wal_max_ts) = mem_table::MemTable::recover_from_v8_multi_lane_active(
+            memtable_id,
+            vlog_enabled,
+            lanes,
+            max_segment_bytes,
+            v8_config,
+            |wal_path, installed| {
+                use std::os::unix::fs::MetadataExt;
+
+                let metadata = std::fs::metadata(wal_path)?;
+                ensure!(
+                    metadata.dev() == installed.installed_dev
+                        && metadata.ino() == installed.installed_ino,
+                    "installed multi-lane v8 recovery inode changed before reservation transfer"
+                );
+                let allocated = Self::filesystem_allocated_bytes(&metadata)?;
+                Ok(Arc::new(
+                    crate::wal::v8::resource::WalV8ReservationOwner::new_with_retained_resources(
+                        Arc::clone(&retained_resources),
+                        installed,
+                        allocated,
+                        workspace_bytes,
+                        allocation_unit,
+                    )?,
+                ))
+            },
+        )?;
+
+        Ok((
+            Arc::new(memtable),
+            max_commit_ts.max(wal_max_ts),
+            v8_config,
+            lane0_segment_id,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_v8_multi_lane_retained_resources(
+        config: &crate::pitr::manifest::PersistedPitrConfig,
+        lane_count: u8,
+        path: &Path,
+        header_flags: u16,
+    ) -> Result<(
+        Arc<crate::wal::v7::admission::WalV7RetainedResources>,
+        u64,
+        u64,
+    )> {
+        let lanes_u64 = u64::from(lane_count);
+        let max_segment_bytes = config.max_segment_bytes;
+        let per_lane_workspace =
+            crate::pitr::segment::filesystem_allocation_reservation(path, max_segment_bytes)?;
+        let allocation_unit = crate::pitr::segment::filesystem_allocation_reservation(path, 1)?;
+        let max_recovery_workspace_bytes = per_lane_workspace
+            .checked_mul(lanes_u64)
+            .ok_or_else(|| anyhow!("multi-lane V8 workspace limit overflows"))?;
+        let per_lane_seal_prep = crate::pitr::seal::V8Seal::max_preparation_memory_bytes_for_flags(
+            max_segment_bytes,
+            header_flags,
+        )?;
+        let per_lane_seal_entries = u64::try_from(
+            crate::pitr::seal::V8Seal::max_entry_count_for_flags(max_segment_bytes, header_flags)?,
+        )?;
+        let max_seal_index_bytes = per_lane_seal_entries
+            .checked_mul(std::mem::size_of::<u64>() as u64)
+            .and_then(|bytes| bytes.checked_mul(lanes_u64))
+            .ok_or_else(|| anyhow!("multi-lane V8 seal-index limit overflows"))?;
+        let ordinary_buffer_memory_bytes = max_segment_bytes
+            .checked_mul(2)
+            .ok_or_else(|| anyhow!("multi-lane V8 buffer limit overflows"))?
+            .max(per_lane_seal_prep)
+            .checked_mul(lanes_u64)
+            .ok_or_else(|| anyhow!("multi-lane V8 buffer limit overflows"))?;
+        let maintenance_buffer_memory_reserve = per_lane_seal_prep
+            .checked_mul(lanes_u64)
+            .ok_or_else(|| anyhow!("multi-lane V8 maintenance reserve overflows"))?;
+        let max_buffer_memory_bytes = ordinary_buffer_memory_bytes
+            .checked_add(maintenance_buffer_memory_reserve)
+            .ok_or_else(|| anyhow!("multi-lane V8 buffer limit overflows"))?;
+        let ledger =
+            crate::wal::v7::admission::WalV7ResourceLedger::new_with_maintenance_buffer_reserve(
+                crate::wal::v7::admission::WalV7ResourceLimits {
+                    max_logical_wal_bytes: config.max_unarchived_bytes,
+                    max_source_spool_bytes: config.max_source_spool_bytes,
+                    max_recovery_workspace_bytes,
+                    max_buffer_memory_bytes,
+                    max_seal_index_bytes,
+                },
+                maintenance_buffer_memory_reserve,
+            )?;
+
+        Ok((
+            crate::wal::v7::admission::WalV7RetainedResources::new(ledger),
+            per_lane_workspace,
+            allocation_unit,
+        ))
+    }
+
+    fn wal_entries_from_mvcc_batch(
+        entries: &[(Bytes, Bytes, crate::mvcc::BatchEntryKind)],
+    ) -> Vec<crate::pitr::WalEntry> {
+        let mut wal_entries = Vec::with_capacity(entries.len());
+        for (key, value, kind) in entries {
+            match kind {
+                crate::mvcc::BatchEntryKind::PutRaw => {
+                    wal_entries.push(crate::pitr::WalEntry::Put {
+                        key: key.to_vec(),
+                        value: Self::encode_kind_value_for_batch(
+                            KvKind::Inline,
+                            value.as_ref(),
+                            false,
+                        ),
+                    });
+                }
+                crate::mvcc::BatchEntryKind::PutPrefixed => {
+                    wal_entries.push(crate::pitr::WalEntry::Put {
+                        key: key.to_vec(),
+                        value: value.to_vec(),
+                    });
+                }
+                crate::mvcc::BatchEntryKind::Delete => {
+                    wal_entries.push(crate::pitr::WalEntry::PointDelete { key: key.to_vec() });
+                }
+            }
+        }
+
+        wal_entries
+    }
+
+    fn collect_multi_lane_wal_entries<T: AsRef<[u8]>>(
+        batch: &[WriteBatchRecord<T>],
+        dedup_indices: Option<&[usize]>,
+    ) -> Result<Vec<crate::pitr::WalEntry>> {
+        let capacity = dedup_indices.map_or(batch.len(), <[usize]>::len);
+        let mut entries = Vec::with_capacity(capacity);
+        let push_record =
+            |record: &WriteBatchRecord<T>, entries: &mut Vec<crate::pitr::WalEntry>| match record {
+                WriteBatchRecord::Put(key, value) => {
+                    entries.push(crate::pitr::WalEntry::Put {
+                        key: key.as_ref().to_vec(),
+                        value: Self::encode_kind_value_for_batch(
+                            KvKind::Inline,
+                            value.as_ref(),
+                            false,
+                        ),
+                    });
+                }
+                WriteBatchRecord::PutWithTtl(key, value, ttl_secs) => {
+                    let expire_at =
+                        crate::vlog::compute_expire_at(std::time::Duration::from_secs(*ttl_secs));
+                    entries.push(crate::pitr::WalEntry::Put {
+                        key: key.as_ref().to_vec(),
+                        value: Self::encode_ttl_value_for_batch(
+                            crate::vlog::KvKind::TtlInline,
+                            expire_at,
+                            value.as_ref(),
+                            false,
+                        ),
+                    });
+                }
+                WriteBatchRecord::Del(key) => {
+                    entries.push(crate::pitr::WalEntry::PointDelete {
+                        key: key.as_ref().to_vec(),
+                    });
+                }
+                WriteBatchRecord::DelRange(start, end) => {
+                    entries.push(crate::pitr::WalEntry::RangeDelete {
+                        start: start.as_ref().to_vec(),
+                        end: end.as_ref().to_vec(),
+                    });
+                }
+            };
+        match dedup_indices {
+            Some(indices) => {
+                for &idx in indices {
+                    push_record(&batch[idx], &mut entries);
+                }
+            }
+            None => {
+                for record in batch {
+                    push_record(record, &mut entries);
+                }
+            }
+        }
+
+        Ok(entries)
+    }
+
+    pub(super) fn map_multi_lane_capacity_error(error: anyhow::Error) -> anyhow::Error {
+        if crate::wal::Wal::v7_capacity_failure(&error)
+            == Some(crate::wal::WalV7CapacityFailure::SegmentRotation)
+            || crate::wal::Wal::is_retryable_full_error(&error)
+        {
+            error.context("multi-lane V8 WAL segment is full; multi-lane rotation requires M2")
+        } else {
+            error
+        }
+    }
+
+    fn write_multi_lane_wal_entries(
+        &self,
+        entries: Vec<crate::pitr::WalEntry>,
+        write_set: Option<std::collections::HashSet<Bytes>>,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mvcc = self
+            .mvcc
+            .as_ref()
+            .ok_or_else(|| anyhow!("multi-lane V8 WAL requires MVCC"))?;
+        let _commit_guard = self.options.serializable.then(|| mvcc.commit_lock.lock());
+        let _active_guard = self.active_memtable_lock.read();
+        let memtable = self.state.load().memtable.clone();
+        ensure!(
+            memtable.is_v8_multi_lane(),
+            "active memtable no longer uses a multi-lane V8 WAL"
+        );
+        let commit_ts = mvcc
+            .write_v8_multi_lane_batch_blocking(entries, &memtable)
+            .map_err(Self::map_multi_lane_capacity_error)?;
+        if let Some(write_set) = write_set {
+            mvcc.record_committed_txn(commit_ts, write_set, 0);
+        }
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn publish_multi_lane_compatibility_guard(
+        &self,
+        publication_guards: &V8CompatibilityPublicationGuards<'_>,
+    ) -> Result<()> {
+        ensure!(
+            std::ptr::eq(publication_guards.inner, self),
+            "multi-lane compatibility guard locks belong to a different engine"
+        );
+        let mvcc = self
+            .mvcc
+            .as_ref()
+            .ok_or_else(|| anyhow!("multi-lane compatibility guard requires MVCC"))?;
+        ensure!(
+            !mvcc.commit_admission_is_open(),
+            "multi-lane compatibility guard requires stopped commit admission"
+        );
+
+        let _state_lock = self.state_lock.lock();
+        ensure!(
+            !mvcc.commit_admission_is_open(),
+            "commit admission resumed before multi-lane compatibility guard publication"
+        );
+        let guard = self.state.load();
+        let state = guard.as_ref();
+
+        let open_lock = self.wal_v7_open_lock.lock();
+        let open_lock = open_lock
+            .as_ref()
+            .ok_or_else(|| anyhow!("multi-lane compatibility guard requires the held WAL lock"))?;
+        let lock_path = self.path.join(".wal-v7-open.lock");
+        let held_metadata = open_lock._file.metadata()?;
+        let path_metadata = fs::symlink_metadata(&lock_path)
+            .context("WAL open-lock path is missing during multi-lane guard publication")?;
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            path_metadata.is_file()
+                && !path_metadata.file_type().is_symlink()
+                && held_metadata.dev() == path_metadata.dev()
+                && held_metadata.ino() == path_metadata.ino(),
+            "WAL open-lock path no longer names the held lock file"
+        );
+        open_lock
+            ._file
+            .sync_all()
+            .context("failed to sync WAL open-lock file")?;
+
+        let vlog_path = self.path.join("vlog");
+        fs::create_dir_all(&vlog_path)
+            .context("failed to prepare vLog directory for multi-lane guard")?;
+        let vlog_metadata = fs::symlink_metadata(&vlog_path)?;
+        ensure!(
+            vlog_metadata.is_dir() && !vlog_metadata.file_type().is_symlink(),
+            "vLog path must be a real directory before multi-lane guard publication"
+        );
+        File::open(&vlog_path)
+            .context("failed to open vLog directory for sync")?
+            .sync_all()
+            .context("failed to sync vLog directory")?;
+        self.sync_dir()?;
+
+        let (record, metadata) = self.build_current_manifest_snapshot(state)?;
+        let manifest = self
+            .manifest
+            .as_ref()
+            .ok_or_else(|| anyhow!("manifest is not initialized"))?;
+        manifest.publish_multi_lane_compatibility_guard(record)?;
+        ensure!(
+            manifest.multi_lane_compatibility_guard_ready(),
+            "multi-lane compatibility guard is not durably ready"
+        );
+        if state.immutable_file_metadata != metadata {
+            let mut updated_state = state.clone();
+            updated_state.set_immutable_file_metadata(metadata)?;
+            self.state.store(Arc::new(updated_state));
+        }
+
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[allow(dead_code)]
     pub(crate) fn publish_v8_compatibility_guard(
@@ -23793,6 +25133,10 @@ impl LsmStorageInner {
         {
             let active = self.state.load();
             let has_data = !active.memtable.is_empty();
+            ensure!(
+                !active.memtable.is_v8_multi_lane(),
+                "multi-lane V8 WAL rotation and flush require M2"
+            );
             ensure!(
                 !active.memtable.uses_v8_wal() || !has_data,
                 "Active v8 PITR rotation is not enabled yet"
@@ -54948,6 +56292,1375 @@ mod tests {
         }
 
         engine.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_lane_v8_engine_enable_write_reopen_and_recover() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let lane0_dir = dir.path().join("lane0");
+        let lane1_dir = dir.path().join("lane1");
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            wal_v8_lane_dirs: vec![lane0_dir.clone(), lane1_dir.clone()],
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping multi-lane E2E test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo.clone(),
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        assert!(lane0_dir.join("pitr-l00-00000000000000000000.wal").exists());
+        assert!(lane1_dir.join("pitr-l01-00000000000000000001.wal").exists());
+
+        engine.put(b"sync-k1", b"sync-v1")?;
+        engine.put_async(b"async-k1", b"async-v1").await?;
+        engine.put(b"del-k", b"old")?;
+        engine.put(b"r-02", b"gone")?;
+        engine.write_batch(&[
+            WriteBatchRecord::Put(b"batch-k1".as_slice(), b"batch-v1".as_slice()),
+            WriteBatchRecord::Del(b"del-k".as_slice()),
+        ])?;
+        engine.write_batch(&[WriteBatchRecord::DelRange(
+            b"r-00".as_slice(),
+            b"r-09".as_slice(),
+        )])?;
+        assert_eq!(
+            engine.get(b"sync-k1")?,
+            Some(Bytes::from_static(b"sync-v1"))
+        );
+        assert_eq!(
+            engine.get(b"async-k1")?,
+            Some(Bytes::from_static(b"async-v1"))
+        );
+        assert_eq!(
+            engine.get(b"batch-k1")?,
+            Some(Bytes::from_static(b"batch-v1"))
+        );
+        assert_eq!(engine.get(b"del-k")?, None);
+        assert_eq!(engine.get(b"r-02")?, None);
+        engine.close()?;
+
+        let reopened = KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        assert_eq!(
+            reopened.get(b"sync-k1")?,
+            Some(Bytes::from_static(b"sync-v1"))
+        );
+        assert_eq!(
+            reopened.get(b"async-k1")?,
+            Some(Bytes::from_static(b"async-v1"))
+        );
+        assert_eq!(
+            reopened.get(b"batch-k1")?,
+            Some(Bytes::from_static(b"batch-v1"))
+        );
+        assert_eq!(reopened.get(b"del-k")?, None);
+        assert_eq!(reopened.get(b"r-02")?, None);
+
+        reopened.put(b"post-reopen", b"ok")?;
+        reopened.put_async(b"post-reopen-async", b"ok2").await?;
+        assert_eq!(
+            reopened.get(b"post-reopen")?,
+            Some(Bytes::from_static(b"ok"))
+        );
+        assert_eq!(
+            reopened.get(b"post-reopen-async")?,
+            Some(Bytes::from_static(b"ok2"))
+        );
+        reopened.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_recovery_preserves_sst_and_persisted_ts_floor() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping multi-lane TS-floor test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        for i in 0..5_u32 {
+            engine.put(format!("sst-{i}").as_bytes(), b"v")?;
+        }
+        engine.force_flush()?;
+        let sst_ts = engine.inner.mvcc.as_ref().unwrap().latest_commit_ts();
+        assert!(sst_ts >= 5);
+
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        engine.put(b"wal-1", b"wv1")?;
+        let pre_close_ts = engine.inner.mvcc.as_ref().unwrap().latest_commit_ts();
+        assert!(pre_close_ts > sst_ts);
+        engine.close()?;
+
+        let reopened = KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        assert!(reopened.inner.mvcc.as_ref().unwrap().latest_commit_ts() >= pre_close_ts);
+        assert!(reopened.inner.mvcc.as_ref().unwrap().latest_commit_ts() >= sst_ts);
+        for i in 0..5_u32 {
+            assert_eq!(
+                reopened.get(format!("sst-{i}").as_bytes())?,
+                Some(Bytes::from_static(b"v"))
+            );
+        }
+        assert_eq!(reopened.get(b"wal-1")?, Some(Bytes::from_static(b"wv1")));
+        reopened.close()?;
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_recovery_fails_closed_when_lane_file_missing() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping multi-lane missing-lane test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        engine.put(b"k1", b"v1")?;
+        engine.close()?;
+
+        std::fs::remove_file(db.join("pitr-l01-00000000000000000001.wal"))?;
+        let err = KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)
+            .err()
+            .expect("missing lane file must fail closed on reopen");
+        assert!(
+            err.to_string().contains("missing"),
+            "unexpected error for missing lane file: {err:#}"
+        );
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_segment_full_returns_explicit_capacity_error_and_gates_flush()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine =
+            match KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel) {
+                Ok(engine) => engine,
+                Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                    eprintln!(
+                        "skipping multi-lane capacity-gate test (io_uring unavailable): {error:#}"
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 256 * 1024,
+                max_unarchived_bytes: 4 * 1024 * 1024,
+                max_source_spool_bytes: 8 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+
+        let flush_err = engine
+            .force_flush()
+            .expect_err("multi-lane force_flush must be gated until M2");
+        assert!(
+            flush_err.to_string().contains("M2"),
+            "unexpected force_flush error: {flush_err:#}"
+        );
+
+        let value = vec![b'x'; 8 * 1024];
+        let mut saw_full = None;
+        for i in 0..128_u32 {
+            if let Err(err) = engine.put(format!("fill-{i:04}").as_bytes(), &value) {
+                saw_full = Some(err);
+                break;
+            }
+        }
+        let full_err = saw_full.expect("filling a 256 KiB lane must return a capacity error");
+        assert!(
+            format!("{full_err:#}").contains("multi-lane V8 WAL segment is full"),
+            "unexpected capacity error: {full_err:#}"
+        );
+
+        let _ = engine.close();
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_lane_v8_unclean_crash_recovers_from_empty_manifest_boundaries()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let crash_db = dir.path().join("crash_db");
+        let repo = dir.path().join("repo");
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping multi-lane unclean-crash test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+
+        engine.put(b"sync-c1", b"sv1")?;
+        engine.put_async(b"async-c1", b"av1").await?;
+        engine.put(b"del-c", b"old")?;
+        engine.put(b"cr-02", b"gone")?;
+        engine.write_batch(&[
+            WriteBatchRecord::Put(b"batch-c1".as_slice(), b"bv1".as_slice()),
+            WriteBatchRecord::Del(b"del-c".as_slice()),
+        ])?;
+        engine.write_batch(&[WriteBatchRecord::DelRange(
+            b"cr-00".as_slice(),
+            b"cr-09".as_slice(),
+        )])?;
+        let pre_crash_ts = engine.inner.mvcc.as_ref().unwrap().latest_commit_ts();
+        {
+            let manifest_state = engine.pitr_manifest_state.lock();
+            assert_eq!(manifest_state.lane_boundaries[&0].ticket_end, 0);
+            assert_eq!(manifest_state.lane_boundaries[&1].ticket_end, 0);
+        }
+
+        // Snapshot DB files WITHOUT calling close() or sync() so the manifest
+        // remains anchored at the empty ticket_end = 0 lane boundaries.
+        std::fs::create_dir_all(&crash_db)?;
+        for entry in std::fs::read_dir(&db)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == ".wal-v7-open.lock" {
+                continue;
+            }
+            let src = entry.path();
+            let dst = crash_db.join(&name);
+            if src.is_file() {
+                std::fs::copy(&src, &dst)?;
+            } else if src.is_dir() {
+                std::fs::create_dir_all(&dst)?;
+            }
+        }
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&crash_db, opts, crate::wal::WalIoMode::Parallel)?;
+        assert_eq!(reopened.get(b"sync-c1")?, Some(Bytes::from_static(b"sv1")));
+        assert_eq!(reopened.get(b"async-c1")?, Some(Bytes::from_static(b"av1")));
+        assert_eq!(reopened.get(b"batch-c1")?, Some(Bytes::from_static(b"bv1")));
+        assert_eq!(reopened.get(b"del-c")?, None);
+        assert_eq!(reopened.get(b"cr-02")?, None);
+        assert!(reopened.inner.mvcc.as_ref().unwrap().latest_commit_ts() >= pre_crash_ts);
+
+        reopened.put(b"post-crash", b"ok")?;
+        reopened.put_async(b"post-crash-async", b"ok2").await?;
+        assert_eq!(
+            reopened.get(b"post-crash")?,
+            Some(Bytes::from_static(b"ok"))
+        );
+        assert_eq!(
+            reopened.get(b"post-crash-async")?,
+            Some(Bytes::from_static(b"ok2"))
+        );
+
+        reopened.close()?;
+        engine.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_enable_rejects_unflushed_memtable_without_polluting_state()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts,
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping multi-lane clean-failure enable test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        engine.put(b"unflushed", b"v")?;
+        let pitr_opts = crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        };
+        let err = engine
+            .enable_pitr(pitr_opts.clone())
+            .expect_err("enable_pitr must reject unflushed pre-enable memtables");
+        assert!(
+            err.to_string().contains("draining existing memtables"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            engine.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Disabled
+        );
+        engine.put(b"still-open", b"ok")?;
+        assert_eq!(engine.get(b"still-open")?, Some(Bytes::from_static(b"ok")));
+
+        engine.force_flush()?;
+        engine.enable_pitr(pitr_opts)?;
+        assert_eq!(
+            engine.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabled
+        );
+        engine.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_lane_v8_all_write_apis_and_batch_dedup_persist_across_reopen()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!("skipping multi-lane all-APIs test (io_uring unavailable): {error:#}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+
+        // Sync APIs: put, delete, put_with_ttl, delete_range.
+        engine.put(b"s-put", b"sv")?;
+        engine.put(b"s-del", b"gone")?;
+        engine.delete(b"s-del")?;
+        engine.put_with_ttl(b"s-ttl", b"tv", std::time::Duration::from_secs(3600))?;
+        engine.put(b"sr-2", b"gone")?;
+        engine.delete_range(b"sr-0", b"sr-9")?;
+
+        // Async APIs: put_async, delete_async, put_with_ttl_async, delete_range_async.
+        engine.put_async(b"a-put", b"av").await?;
+        engine.put_async(b"a-del", b"gone").await?;
+        engine.delete_async(b"a-del").await?;
+        engine
+            .put_with_ttl_async(b"a-ttl", b"atv", std::time::Duration::from_secs(3600))
+            .await?;
+        engine.put_async(b"ar-2", b"gone").await?;
+        engine.delete_range_async(b"ar-0", b"ar-9").await?;
+
+        // Duplicate-key batches (sync + async) must preserve last-op-wins semantics.
+        engine.write_batch(&[
+            WriteBatchRecord::Put(b"dup-sync".as_slice(), b"v1".as_slice()),
+            WriteBatchRecord::Del(b"dup-sync".as_slice()),
+            WriteBatchRecord::Put(b"dup-sync".as_slice(), b"v2".as_slice()),
+            WriteBatchRecord::Put(b"dup-sync-del".as_slice(), b"v1".as_slice()),
+            WriteBatchRecord::Del(b"dup-sync-del".as_slice()),
+        ])?;
+        engine
+            .write_batch_async(&[
+                WriteBatchRecord::Put(b"dup-async".as_slice(), b"v1".as_slice()),
+                WriteBatchRecord::Del(b"dup-async".as_slice()),
+                WriteBatchRecord::Put(b"dup-async".as_slice(), b"v2".as_slice()),
+                WriteBatchRecord::Put(b"dup-async-del".as_slice(), b"v1".as_slice()),
+                WriteBatchRecord::Del(b"dup-async-del".as_slice()),
+            ])
+            .await?;
+
+        // Transaction commit() and commit_async().
+        let txn1 = engine.new_txn()?;
+        txn1.put(b"txn-sync", b"ts1")?;
+        txn1.delete(b"s-put")?;
+        txn1.commit()?;
+
+        let txn2 = engine.new_txn()?;
+        txn2.put(b"txn-async", b"ta1")?;
+        txn2.commit_async().await?;
+
+        let verify = |e: &KvEngine| -> anyhow::Result<()> {
+            assert_eq!(e.get(b"s-put")?, None);
+            assert_eq!(e.get(b"s-del")?, None);
+            assert_eq!(e.get(b"s-ttl")?, Some(Bytes::from_static(b"tv")));
+            assert_eq!(e.get(b"sr-2")?, None);
+            assert_eq!(e.get(b"a-put")?, Some(Bytes::from_static(b"av")));
+            assert_eq!(e.get(b"a-del")?, None);
+            assert_eq!(e.get(b"a-ttl")?, Some(Bytes::from_static(b"atv")));
+            assert_eq!(e.get(b"ar-2")?, None);
+            assert_eq!(e.get(b"dup-sync")?, Some(Bytes::from_static(b"v2")));
+            assert_eq!(e.get(b"dup-sync-del")?, None);
+            assert_eq!(e.get(b"dup-async")?, Some(Bytes::from_static(b"v2")));
+            assert_eq!(e.get(b"dup-async-del")?, None);
+            assert_eq!(e.get(b"txn-sync")?, Some(Bytes::from_static(b"ts1")));
+            assert_eq!(e.get(b"txn-async")?, Some(Bytes::from_static(b"ta1")));
+            Ok(())
+        };
+
+        verify(&engine)?;
+        engine.close()?;
+
+        let reopened = KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        verify(&reopened)?;
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_lane_v8_async_delete_range_rejects_serializable_without_panic()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            serializable: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping multi-lane serializable range-delete test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+
+        let async_err = engine
+            .delete_range_async(b"a", b"z")
+            .await
+            .expect_err("async delete_range must fail cleanly under serializable mode");
+        assert!(
+            async_err.to_string().contains("serializable"),
+            "unexpected async delete_range error: {async_err:#}"
+        );
+        let sync_err = engine
+            .delete_range(b"a", b"z")
+            .expect_err("sync delete_range must fail cleanly under serializable mode");
+        assert!(
+            sync_err.to_string().contains("serializable"),
+            "unexpected sync delete_range error: {sync_err:#}"
+        );
+        assert!(engine.delete_range_async(b"z", b"a").await.is_err());
+
+        let txn1 = engine.new_txn()?;
+        txn1.put(b"st-1", b"sv1")?;
+        txn1.commit()?;
+
+        let txn2 = engine.new_txn()?;
+        txn2.put(b"st-2", b"sv2")?;
+        txn2.commit_async().await?;
+
+        engine.close()?;
+
+        let reopened = KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        assert_eq!(reopened.get(b"st-1")?, Some(Bytes::from_static(b"sv1")));
+        assert_eq!(reopened.get(b"st-2")?, Some(Bytes::from_static(b"sv2")));
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_interrupted_enable_recovers_and_resumes_cleanly() -> anyhow::Result<()> {
+        use super::{V8CompatibilityPublicationGuards, WalV7OpenLock};
+        use crate::wal::v8::{
+            codec::{WAL_V8_HEADER_FLAG_MULTI_LANE, WalV8Header},
+            install::create_empty_active_image,
+        };
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping interrupted multi-lane enable test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let pitr_opts = crate::pitr::api::PitrOptions {
+            repository: repo.clone(),
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        };
+        let request = engine.prepare_pitr_enable_request(&pitr_opts)?;
+        let timeline_id = [11_u8; 16];
+        let archive_epoch_id = [22_u8; 16];
+        let intent = crate::pitr::manifest::PitrManifestRecord::EnableIntentMultiLane {
+            repository_id: request.repository_id,
+            timeline_id,
+            archive_epoch_id,
+            config: request.config,
+            wal_lane_count: 2,
+        };
+        let enabling_state = crate::pitr::manifest::replay_pitr_records([intent.clone()])?;
+        engine
+            .inner
+            .mvcc
+            .as_ref()
+            .unwrap()
+            .stop_commit_admission_and_capture()?;
+        {
+            let mut open_lock = engine.inner.wal_v7_open_lock.lock();
+            if open_lock.is_none() {
+                *open_lock = Some(WalV7OpenLock::acquire(&engine.inner.path)?);
+            }
+        }
+        {
+            let guards = V8CompatibilityPublicationGuards {
+                inner: engine.inner.as_ref(),
+                _operation_guard: engine.pitr_operation_lock.lock(),
+                _barrier_guard: engine.pitr_barrier_lock.lock(),
+            };
+            engine
+                .inner
+                .publish_multi_lane_compatibility_guard(&guards)?;
+        }
+        engine.persist_pitr_lifecycle(&[intent], enabling_state)?;
+        let lane0_path = db.join("pitr-l00-00000000000000000000.wal");
+        create_empty_active_image(
+            &lane0_path,
+            WalV8Header {
+                timeline_id: crate::pitr::TimelineId(timeline_id),
+                archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                segment_id: crate::pitr::SegmentId(0),
+                predecessor: crate::pitr::ChainAnchor::Genesis {
+                    archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                },
+                incarnation: [1_u8; 16],
+                flags: WAL_V8_HEADER_FLAG_MULTI_LANE,
+                lane_id: 0,
+                lane_count: 2,
+            },
+        )?;
+        assert!(lane0_path.exists());
+        engine.background_workers.begin_shutdown(&engine.inner);
+        engine.background_workers.join_blocking()?;
+        engine.inner.wal_v7_open_lock.lock().take();
+        drop(engine);
+
+        // Reopening must succeed, clean up the partial lane 0 file, and keep
+        // admission closed in Enabling state until resume_pitr completes it.
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db, opts.clone(), crate::wal::WalIoMode::Parallel)?;
+        assert!(!lane0_path.exists());
+        assert_eq!(
+            reopened.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabling
+        );
+        assert_eq!(reopened.pitr_manifest_state.lock().wal_lane_count, 2);
+        assert!(reopened.put(b"blocked", b"v").is_err());
+
+        assert!(matches!(
+            reopened.resume_pitr(&repo)?,
+            crate::pitr::api::PitrResumeOutcome::Resumed
+        ));
+        assert_eq!(
+            reopened.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabled
+        );
+        assert!(db.join("pitr-l00-00000000000000000000.wal").exists());
+        assert!(db.join("pitr-l01-00000000000000000001.wal").exists());
+        reopened.put(b"after-resume", b"ok")?;
+        reopened.close()?;
+
+        let final_engine =
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        assert_eq!(
+            final_engine.get(b"after-resume")?,
+            Some(Bytes::from_static(b"ok"))
+        );
+        final_engine.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_interrupted_enable_after_new_pitr_memtable_resumes_and_reopens_cleanly()
+    -> anyhow::Result<()> {
+        use super::{V8CompatibilityPublicationGuards, WalV7OpenLock};
+        use crate::wal::v8::{
+            codec::{WAL_V8_HEADER_FLAG_MULTI_LANE, WalV8Header},
+            install::create_empty_active_image,
+        };
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping interrupted multi-lane enable NewPitrMemtable test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let pitr_opts = crate::pitr::api::PitrOptions {
+            repository: repo.clone(),
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        };
+        let request = engine.prepare_pitr_enable_request(&pitr_opts)?;
+        let timeline_id = [31_u8; 16];
+        let archive_epoch_id = [42_u8; 16];
+        let intent = crate::pitr::manifest::PitrManifestRecord::EnableIntentMultiLane {
+            repository_id: request.repository_id,
+            timeline_id,
+            archive_epoch_id,
+            config: request.config,
+            wal_lane_count: 2,
+        };
+        let enabling_state = crate::pitr::manifest::replay_pitr_records([intent.clone()])?;
+        engine
+            .inner
+            .mvcc
+            .as_ref()
+            .unwrap()
+            .stop_commit_admission_and_capture()?;
+        {
+            let mut open_lock = engine.inner.wal_v7_open_lock.lock();
+            if open_lock.is_none() {
+                *open_lock = Some(WalV7OpenLock::acquire(&engine.inner.path)?);
+            }
+        }
+        {
+            let guards = V8CompatibilityPublicationGuards {
+                inner: engine.inner.as_ref(),
+                _operation_guard: engine.pitr_operation_lock.lock(),
+                _barrier_guard: engine.pitr_barrier_lock.lock(),
+            };
+            engine
+                .inner
+                .publish_multi_lane_compatibility_guard(&guards)?;
+        }
+        engine.persist_pitr_lifecycle(&[intent], enabling_state)?;
+        let lane0_path = db.join("pitr-l00-00000000000000000000.wal");
+        create_empty_active_image(
+            &lane0_path,
+            WalV8Header {
+                timeline_id: crate::pitr::TimelineId(timeline_id),
+                archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                segment_id: crate::pitr::SegmentId(0),
+                predecessor: crate::pitr::ChainAnchor::Genesis {
+                    archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                },
+                incarnation: [2_u8; 16],
+                flags: WAL_V8_HEADER_FLAG_MULTI_LANE,
+                lane_id: 0,
+                lane_count: 2,
+            },
+        )?;
+        // Simulate an interrupted enable that already persisted NewPitrMemtable
+        // without EnableCompleteMultiLane.
+        let orphaned_sst_id = engine.inner.next_sst_id();
+        {
+            let state_lock = engine.inner.state_lock.lock();
+            engine.inner.manifest.as_ref().unwrap().add_record(
+                &state_lock,
+                crate::manifest::ManifestRecord::NewPitrMemtable {
+                    id: orphaned_sst_id,
+                    segment_id: 0,
+                },
+            )?;
+        }
+        assert!(lane0_path.exists());
+        engine.background_workers.begin_shutdown(&engine.inner);
+        engine.background_workers.join_blocking()?;
+        engine.inner.wal_v7_open_lock.lock().take();
+        drop(engine);
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db, opts.clone(), crate::wal::WalIoMode::Parallel)?;
+        assert!(!lane0_path.exists());
+        assert_eq!(
+            reopened.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabling
+        );
+        assert_eq!(reopened.pitr_manifest_state.lock().wal_lane_count, 2);
+        assert!(reopened.put(b"blocked", b"v").is_err());
+
+        assert!(matches!(
+            reopened.resume_pitr(&repo)?,
+            crate::pitr::api::PitrResumeOutcome::Resumed
+        ));
+        assert_eq!(
+            reopened.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabled
+        );
+        assert!(db.join("pitr-l00-00000000000000000000.wal").exists());
+        assert!(db.join("pitr-l01-00000000000000000001.wal").exists());
+        reopened.put(b"after-memtable-crash-resume", b"ok")?;
+        reopened.close()?;
+
+        let final_engine =
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        assert_eq!(
+            final_engine.get(b"after-memtable-crash-resume")?,
+            Some(Bytes::from_static(b"ok"))
+        );
+        final_engine.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_interrupted_enable_with_torn_completion_manifest_recovers_and_resumes_cleanly()
+    -> anyhow::Result<()> {
+        use std::io::Write as _;
+
+        use super::{V8CompatibilityPublicationGuards, WalV7OpenLock};
+        use crate::wal::v8::{
+            codec::{WAL_V8_HEADER_FLAG_MULTI_LANE, WalV8Header},
+            install::create_empty_active_image,
+        };
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping interrupted multi-lane enable torn manifest test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let pitr_opts = crate::pitr::api::PitrOptions {
+            repository: repo.clone(),
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        };
+        let request = engine.prepare_pitr_enable_request(&pitr_opts)?;
+        let timeline_id = [51_u8; 16];
+        let archive_epoch_id = [62_u8; 16];
+        let intent = crate::pitr::manifest::PitrManifestRecord::EnableIntentMultiLane {
+            repository_id: request.repository_id,
+            timeline_id,
+            archive_epoch_id,
+            config: request.config,
+            wal_lane_count: 2,
+        };
+        let enabling_state = crate::pitr::manifest::replay_pitr_records([intent.clone()])?;
+        engine
+            .inner
+            .mvcc
+            .as_ref()
+            .unwrap()
+            .stop_commit_admission_and_capture()?;
+        {
+            let mut open_lock = engine.inner.wal_v7_open_lock.lock();
+            if open_lock.is_none() {
+                *open_lock = Some(WalV7OpenLock::acquire(&engine.inner.path)?);
+            }
+        }
+        {
+            let guards = V8CompatibilityPublicationGuards {
+                inner: engine.inner.as_ref(),
+                _operation_guard: engine.pitr_operation_lock.lock(),
+                _barrier_guard: engine.pitr_barrier_lock.lock(),
+            };
+            engine
+                .inner
+                .publish_multi_lane_compatibility_guard(&guards)?;
+        }
+        engine.persist_pitr_lifecycle(&[intent], enabling_state)?;
+        let lane0_path = db.join("pitr-l00-00000000000000000000.wal");
+        create_empty_active_image(
+            &lane0_path,
+            WalV8Header {
+                timeline_id: crate::pitr::TimelineId(timeline_id),
+                archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                segment_id: crate::pitr::SegmentId(0),
+                predecessor: crate::pitr::ChainAnchor::Genesis {
+                    archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+                },
+                incarnation: [3_u8; 16],
+                flags: WAL_V8_HEADER_FLAG_MULTI_LANE,
+                lane_id: 0,
+                lane_count: 2,
+            },
+        )?;
+        // Simulate a torn batch write where NewPitrMemtable landed completely
+        // and EnableCompleteMultiLane was truncated mid-JSON.
+        let orphaned_sst_id = engine.inner.next_sst_id();
+        {
+            let state_lock = engine.inner.state_lock.lock();
+            engine.inner.manifest.as_ref().unwrap().add_record(
+                &state_lock,
+                crate::manifest::ManifestRecord::NewPitrMemtable {
+                    id: orphaned_sst_id,
+                    segment_id: 0,
+                },
+            )?;
+        }
+        let lane_boundaries = (0_u8..2_u8)
+            .map(|lane_id| {
+                (
+                    lane_id,
+                    crate::pitr::manifest::ActiveBoundary {
+                        timeline_id,
+                        archive_epoch_id,
+                        segment_id: u64::from(lane_id),
+                        incarnation: [3 + lane_id; 16],
+                        wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+                        wal_header_flags: WAL_V8_HEADER_FLAG_MULTI_LANE,
+                        lane_id,
+                        lane_count: 2,
+                        ticket_end: 0,
+                        durable_end: 4096,
+                        last_commit_ts: 0,
+                        prefix_digest: [30 + lane_id; 32],
+                    },
+                )
+            })
+            .collect();
+        let completion = crate::manifest::ManifestRecord::Pitr(
+            crate::pitr::manifest::PitrManifestRecord::EnableCompleteMultiLane { lane_boundaries },
+        );
+        let encoded = serde_json::to_vec(&completion)?;
+        {
+            let mut manifest_file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(db.join("MANIFEST"))?;
+            manifest_file.write_all(&encoded[..encoded.len() / 2])?;
+            manifest_file.sync_all()?;
+        }
+        assert!(lane0_path.exists());
+        engine.background_workers.begin_shutdown(&engine.inner);
+        engine.background_workers.join_blocking()?;
+        engine.inner.wal_v7_open_lock.lock().take();
+        drop(engine);
+
+        let reopened =
+            KvEngine::open_with_wal_io_mode(&db, opts.clone(), crate::wal::WalIoMode::Parallel)?;
+        assert!(!lane0_path.exists());
+        assert_eq!(
+            reopened.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabling
+        );
+        assert_eq!(reopened.pitr_manifest_state.lock().wal_lane_count, 2);
+        assert!(reopened.put(b"blocked", b"v").is_err());
+
+        assert!(matches!(
+            reopened.resume_pitr(&repo)?,
+            crate::pitr::api::PitrResumeOutcome::Resumed
+        ));
+        assert_eq!(
+            reopened.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabled
+        );
+        assert!(db.join("pitr-l00-00000000000000000000.wal").exists());
+        assert!(db.join("pitr-l01-00000000000000000001.wal").exists());
+        reopened.put(b"after-torn-manifest-resume", b"ok")?;
+        reopened.close()?;
+
+        let final_engine =
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        assert_eq!(
+            final_engine.get(b"after-torn-manifest-resume")?,
+            Some(Bytes::from_static(b"ok"))
+        );
+        final_engine.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_repeated_interrupted_enable_crashes_recover_and_resume_cleanly()
+    -> anyhow::Result<()> {
+        use std::io::Write as _;
+
+        use super::{V8CompatibilityPublicationGuards, WalV7OpenLock};
+        use crate::wal::v8::{
+            codec::{WAL_V8_HEADER_FLAG_MULTI_LANE, WalV8Header},
+            install::create_empty_active_image,
+        };
+
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping repeated interrupted multi-lane enable test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+
+        let pitr_opts = crate::pitr::api::PitrOptions {
+            repository: repo.clone(),
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        };
+        let request = engine.prepare_pitr_enable_request(&pitr_opts)?;
+        let timeline_id = [71_u8; 16];
+        let archive_epoch_id = [82_u8; 16];
+        let intent = crate::pitr::manifest::PitrManifestRecord::EnableIntentMultiLane {
+            repository_id: request.repository_id,
+            timeline_id,
+            archive_epoch_id,
+            config: request.config,
+            wal_lane_count: 2,
+        };
+        let enabling_state = crate::pitr::manifest::replay_pitr_records([intent.clone()])?;
+        engine
+            .inner
+            .mvcc
+            .as_ref()
+            .unwrap()
+            .stop_commit_admission_and_capture()?;
+        {
+            let mut open_lock = engine.inner.wal_v7_open_lock.lock();
+            if open_lock.is_none() {
+                *open_lock = Some(WalV7OpenLock::acquire(&engine.inner.path)?);
+            }
+        }
+        {
+            let guards = V8CompatibilityPublicationGuards {
+                inner: engine.inner.as_ref(),
+                _operation_guard: engine.pitr_operation_lock.lock(),
+                _barrier_guard: engine.pitr_barrier_lock.lock(),
+            };
+            engine
+                .inner
+                .publish_multi_lane_compatibility_guard(&guards)?;
+        }
+        engine.persist_pitr_lifecycle(&[intent], enabling_state)?;
+
+        let lane0_path = db.join("pitr-l00-00000000000000000000.wal");
+        let make_lane0_header = |incarnation_byte: u8| WalV8Header {
+            timeline_id: crate::pitr::TimelineId(timeline_id),
+            archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+            segment_id: crate::pitr::SegmentId(0),
+            predecessor: crate::pitr::ChainAnchor::Genesis {
+                archive_epoch_id: crate::pitr::ArchiveEpochId(archive_epoch_id),
+            },
+            incarnation: [incarnation_byte; 16],
+            flags: WAL_V8_HEADER_FLAG_MULTI_LANE,
+            lane_id: 0,
+            lane_count: 2,
+        };
+        let make_completion = || {
+            let lane_boundaries = (0_u8..2_u8)
+                .map(|lane_id| {
+                    (
+                        lane_id,
+                        crate::pitr::manifest::ActiveBoundary {
+                            timeline_id,
+                            archive_epoch_id,
+                            segment_id: u64::from(lane_id),
+                            incarnation: [7 + lane_id; 16],
+                            wal_format: crate::pitr::manifest::PitrWalFormat::V8,
+                            wal_header_flags: WAL_V8_HEADER_FLAG_MULTI_LANE,
+                            lane_id,
+                            lane_count: 2,
+                            ticket_end: 0,
+                            durable_end: 4096,
+                            last_commit_ts: 0,
+                            prefix_digest: [70 + lane_id; 32],
+                        },
+                    )
+                })
+                .collect();
+            crate::manifest::ManifestRecord::Pitr(
+                crate::pitr::manifest::PitrManifestRecord::EnableCompleteMultiLane {
+                    lane_boundaries,
+                },
+            )
+        };
+        let append_torn_completion = || -> anyhow::Result<()> {
+            let encoded = serde_json::to_vec(&make_completion())?;
+            let mut manifest_file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(db.join("MANIFEST"))?;
+            manifest_file.write_all(&encoded[..encoded.len() / 2])?;
+            manifest_file.sync_all()?;
+            Ok(())
+        };
+
+        // Crash 1: NewPitrMemtable landed and EnableCompleteMultiLane was torn.
+        create_empty_active_image(&lane0_path, make_lane0_header(7))?;
+        let sst1 = engine.inner.next_sst_id();
+        {
+            let state_lock = engine.inner.state_lock.lock();
+            engine.inner.manifest.as_ref().unwrap().add_record(
+                &state_lock,
+                crate::manifest::ManifestRecord::NewPitrMemtable {
+                    id: sst1,
+                    segment_id: 0,
+                },
+            )?;
+        }
+        append_torn_completion()?;
+        engine.background_workers.begin_shutdown(&engine.inner);
+        engine.background_workers.join_blocking()?;
+        engine.inner.wal_v7_open_lock.lock().take();
+        drop(engine);
+
+        // First reopen cleans up lane 0 and appends a transitional NewMemtable.
+        let reopened1 =
+            KvEngine::open_with_wal_io_mode(&db, opts.clone(), crate::wal::WalIoMode::Parallel)?;
+        assert!(!lane0_path.exists());
+        assert_eq!(
+            reopened1.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabling
+        );
+        assert_eq!(reopened1.pitr_manifest_state.lock().wal_lane_count, 2);
+
+        // Crash 2: Simulate resume_pitr re-entering enable and tearing completion again
+        // after the transitional NewMemtable appended during reopen 1.
+        create_empty_active_image(&lane0_path, make_lane0_header(8))?;
+        let sst2 = reopened1.inner.next_sst_id();
+        {
+            let state_lock = reopened1.inner.state_lock.lock();
+            reopened1.inner.manifest.as_ref().unwrap().add_record(
+                &state_lock,
+                crate::manifest::ManifestRecord::NewPitrMemtable {
+                    id: sst2,
+                    segment_id: 0,
+                },
+            )?;
+        }
+        append_torn_completion()?;
+        reopened1
+            .background_workers
+            .begin_shutdown(&reopened1.inner);
+        reopened1.background_workers.join_blocking()?;
+        reopened1.inner.wal_v7_open_lock.lock().take();
+        drop(reopened1);
+
+        // Second reopen must still recover across NewMemtable and allow resume_pitr.
+        let reopened2 =
+            KvEngine::open_with_wal_io_mode(&db, opts.clone(), crate::wal::WalIoMode::Parallel)?;
+        assert!(!lane0_path.exists());
+        assert_eq!(
+            reopened2.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabling
+        );
+        assert_eq!(reopened2.pitr_manifest_state.lock().wal_lane_count, 2);
+        assert!(reopened2.put(b"blocked", b"v").is_err());
+
+        assert!(matches!(
+            reopened2.resume_pitr(&repo)?,
+            crate::pitr::api::PitrResumeOutcome::Resumed
+        ));
+        assert_eq!(
+            reopened2.pitr_manifest_state.lock().mode,
+            crate::pitr::manifest::PitrMode::Enabled
+        );
+        assert!(db.join("pitr-l00-00000000000000000000.wal").exists());
+        assert!(db.join("pitr-l01-00000000000000000001.wal").exists());
+        reopened2.put(b"after-double-crash-resume", b"ok")?;
+        reopened2.close()?;
+
+        let final_engine =
+            KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        assert_eq!(
+            final_engine.get(b"after-double-crash-resume")?,
+            Some(Bytes::from_static(b"ok"))
+        );
+        final_engine.close()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_lane_v8_reports_backend_inflight_tickets_and_header_flags() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let db = dir.path().join("db");
+        let repo = dir.path().join("repo");
+        let opts = LsmStorageOptions {
+            enable_wal: true,
+            pitr_repository: Some(repo.clone()),
+            pitr_writer_format: crate::PitrWriterFormat::V8,
+            wal_v8_lane_count: 2,
+            ..LsmStorageOptions::default_for_test()
+        };
+        let engine = match KvEngine::open_with_wal_io_mode(
+            &db,
+            opts.clone(),
+            crate::wal::WalIoMode::Parallel,
+        ) {
+            Ok(engine) => engine,
+            Err(error) if crate::tests::harness::is_io_uring_unavailable_error(&error) => {
+                eprintln!(
+                    "skipping multi-lane observability test (io_uring unavailable): {error:#}"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        engine.enable_pitr(crate::pitr::api::PitrOptions {
+            repository: repo,
+            config: crate::pitr::api::PersistedPitrConfig {
+                archive_interval: std::time::Duration::from_secs(3600),
+                max_segment_bytes: 4 * 1024 * 1024,
+                max_unarchived_bytes: 16 * 1024 * 1024,
+                max_source_spool_bytes: 32 * 1024 * 1024,
+            },
+            runtime: crate::pitr::api::PitrRuntimeOptions::default(),
+        })?;
+        assert!(engine.active_v8_data_backend().is_some());
+        assert!(engine.v8_max_inflight_tickets().is_some());
+        assert!(engine.active_v8_header_flags().is_some_and(|flags| flags
+            & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
+            != 0));
+        engine.close()?;
+
+        let reopened = KvEngine::open_with_wal_io_mode(&db, opts, crate::wal::WalIoMode::Parallel)?;
+        assert!(reopened.active_v8_data_backend().is_some());
+        assert!(reopened.v8_max_inflight_tickets().is_some());
+        assert!(reopened.active_v8_header_flags().is_some_and(|flags| flags
+            & crate::wal::v8::codec::WAL_V8_HEADER_FLAG_MULTI_LANE
+            != 0));
+        reopened.close()?;
         Ok(())
     }
 }

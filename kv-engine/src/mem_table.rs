@@ -5616,6 +5616,109 @@ impl MemTable {
         Ok((ret, max_commit_ts))
     }
 
+    /// Recover and reopen a set of active multi-lane V8 WAL segments into one
+    /// shared `MemTable` backed by [`crate::wal::v8::multi_lane::MultiLaneV8Wal`].
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recover_from_v8_multi_lane_active<F>(
+        id: usize,
+        vlog_enabled: bool,
+        lanes: Vec<(PathBuf, crate::wal::v8::install::WalV8InstalledRecovery)>,
+        max_file_size: u64,
+        wal_v8_config: crate::wal::v8::leader::WalV8RequestedConfig,
+        mut create_owner: F,
+    ) -> Result<(Self, u64)>
+    where
+        F: FnMut(
+            &Path,
+            &crate::wal::v8::install::WalV8InstalledRecovery,
+        ) -> Result<Arc<crate::wal::v8::resource::WalV8ReservationOwner>>,
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut ret = Self::create(id, vlog_enabled);
+        ret.wal_v8_source = true;
+        let mut max_commit_ts = 0_u64;
+        let mut recovered_recorded_at: Option<crate::pitr::RecordedAt> = None;
+        let mut owners = Vec::with_capacity(lanes.len());
+        let mut lane0_owner: Option<Arc<crate::wal::v8::resource::WalV8ReservationOwner>> = None;
+        let mut lane0_path: Option<PathBuf> = None;
+        let resolved_max_inflight = wal_v8_config.resolved_max_inflight_tickets();
+
+        for (path, installed) in lanes {
+            max_commit_ts = max_commit_ts.max(installed.active_boundary.last_commit_ts);
+            if let Some(current) = installed.last_recorded_at {
+                recovered_recorded_at =
+                    Some(recovered_recorded_at.map_or(current, |previous| previous.max(current)));
+            }
+            crate::wal::v8::install::replay_installed_active_batches(
+                &path,
+                &installed,
+                crate::pitr::LIVE_WAL_V5_LIMITS,
+                |batch| {
+                    max_commit_ts = max_commit_ts.max(batch.commit_ts);
+                    ret.apply_recovered_batch(batch)
+                },
+            )?;
+
+            let write_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .with_context(|| {
+                    format!("open installed multi-lane v8 Active WAL {}", path.display())
+                })?;
+            let sync_file = write_file
+                .try_clone()
+                .context("clone installed multi-lane v8 Active WAL sync handle")?;
+            let worker_file = open_v8_worker_file(&path, &write_file, &installed, |path| {
+                #[cfg(test)]
+                if crate::wal::v8::leader::test_o_direct_probe_override_for_path(path)
+                    == Some(false)
+                {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_DIRECT)
+                    .open(path)
+            })?;
+            let reservation_owner = create_owner(&path, &installed)?;
+            let lane_id = installed.selection.header.lane_id;
+            if lane_id == 0 {
+                lane0_owner = Some(Arc::clone(&reservation_owner));
+                lane0_path = Some(path.clone());
+            }
+            let writer = crate::wal::v8::leader::WalV8LeaderWriter::new_with_reservation_owner_and_max_inflight_tickets(
+                write_file,
+                sync_file,
+                &installed,
+                max_file_size,
+                reservation_owner,
+                Some(resolved_max_inflight),
+            )?;
+            let parallel =
+                writer.into_parallel_with_worker_file_and_config(worker_file, wal_v8_config)?;
+            let enable_segment_driver = !parallel.worker_durability_enabled();
+            let parallel_owner = Arc::new(
+                crate::wal::v8::leader::WalV8ParallelOwner::with_driver_mode(
+                    parallel,
+                    enable_segment_driver,
+                )?,
+            );
+            owners.push(parallel_owner);
+        }
+
+        let multi_lane = crate::wal::v8::multi_lane::MultiLaneV8Wal::new(owners)?;
+        ret.wal = Some(Wal::from_v8_multi_lane(multi_lane)?);
+        ret.wal_v8_reservation_owner = lane0_owner;
+        ret.wal_path = lane0_path;
+        ret.recovered_recorded_at = recovered_recorded_at;
+        ret.rebuild_bloom();
+
+        Ok((ret, max_commit_ts))
+    }
+
     /// Recover an Active v7 image covered by a durable Sealing obligation as a
     /// read-only source. The recovered cursor and resource owner are retained
     /// so explicit PITR resume can build and install the seal without starting

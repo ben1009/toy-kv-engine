@@ -668,7 +668,9 @@ impl Transaction {
                 .weak_engine
                 .get()
                 .and_then(std::sync::Weak::upgrade);
-            if !owned.inner.options.serializable && owned.inner.state.load().memtable.uses_v8_wal()
+            if !owned.inner.options.serializable
+                && owned.inner.state.load().memtable.uses_v8_wal()
+                && !owned.inner.state.load().memtable.is_v8_multi_lane()
             {
                 let Some((claim_guard, entries)) = owned.claim_and_collect_entries()? else {
                     return Ok(());

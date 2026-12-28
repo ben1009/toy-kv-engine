@@ -165,6 +165,7 @@ fn test_compaction_backfill_perf_comparison() {
             block_cache_capacity,
             enable_cache_backfill: backfill,
             prefix_bloom: PrefixBloomOptions::default(),
+            ..Default::default()
         }
     };
 
