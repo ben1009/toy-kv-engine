@@ -229,6 +229,10 @@ impl MultiLaneV8Wal {
         for (index, owner) in owners.into_iter().enumerate() {
             let expected_lane_id = u8::try_from(index)
                 .map_err(|_| anyhow::anyhow!("multi-lane V8 WAL lane index exceeds u8"))?;
+            ensure!(
+                owner.worker_durability_enabled() || owner.segment_driver_enabled(),
+                "multi-lane V8 WAL requires driver-backed durability"
+            );
             let header = owner.header();
             ensure!(
                 header.flags & WAL_V8_HEADER_FLAG_MULTI_LANE != 0,
@@ -427,7 +431,7 @@ mod tests {
         wal::v8::{
             codec::WalV8Header,
             install::{create_empty_active_image, recover_and_install_active},
-            leader::WalV8LeaderWriter,
+            leader::{WalV8LeaderWriter, WalV8RequestedConfig},
         },
     };
 
@@ -451,8 +455,40 @@ mod tests {
         let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
         let leader = WalV8LeaderWriter::new(write_file, sync_file, &installed, TEST_MAX_WAL_SIZE)?;
         let parallel = leader.into_parallel()?;
+        let enable_segment_driver = !parallel.worker_durability_enabled();
 
-        Ok(Arc::new(WalV8ParallelOwner::open(parallel)?))
+        Ok(Arc::new(WalV8ParallelOwner::with_driver_mode(
+            parallel,
+            enable_segment_driver,
+        )?))
+    }
+
+    fn open_caller_test_lane(
+        dir: &Path,
+        filename: &str,
+        header: WalV8Header,
+    ) -> Result<Arc<WalV8ParallelOwner>> {
+        let path = dir.join(filename);
+        let boundary = create_empty_active_image(&path, header)?;
+        let installed = recover_and_install_active(
+            &path,
+            &[boundary],
+            header.predecessor,
+            LIVE_WAL_V5_LIMITS,
+            TEST_MAX_WAL_SIZE,
+        )?;
+        let write_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let sync_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let worker_file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let leader = WalV8LeaderWriter::new(write_file, sync_file, &installed, TEST_MAX_WAL_SIZE)?;
+        let parallel = leader.into_parallel_with_worker_file_and_config(
+            worker_file,
+            WalV8RequestedConfig::legacy(),
+        )?;
+
+        Ok(Arc::new(WalV8ParallelOwner::with_driver_mode(
+            parallel, false,
+        )?))
     }
 
     fn make_header(
@@ -723,12 +759,27 @@ mod tests {
             make_header([2; 16], [8; 16], 14, WAL_V8_HEADER_FLAG_MULTI_LANE, 1, 2),
         )?;
 
+        let caller_lane1 = open_caller_test_lane(
+            dir.path(),
+            "l1-caller.wal",
+            make_header([2; 16], [3; 16], 15, WAL_V8_HEADER_FLAG_MULTI_LANE, 1, 2),
+        )?;
+        assert!(!caller_lane1.worker_durability_enabled());
+        assert!(!caller_lane1.segment_driver_enabled());
+
         assert!(MultiLaneV8Wal::new(vec![Arc::clone(&lane0)]).is_err());
         assert!(MultiLaneV8Wal::new(vec![Arc::clone(&single), Arc::clone(&lane1)]).is_err());
         assert!(MultiLaneV8Wal::new(vec![Arc::clone(&lane1), Arc::clone(&lane0)]).is_err());
         assert!(MultiLaneV8Wal::new(vec![Arc::clone(&lane0), lane1_dup_seg]).is_err());
         assert!(MultiLaneV8Wal::new(vec![Arc::clone(&lane0), lane1_wrong_count]).is_err());
         assert!(MultiLaneV8Wal::new(vec![Arc::clone(&lane0), lane1_wrong_tl]).is_err());
+        assert!(
+            MultiLaneV8Wal::new(vec![Arc::clone(&lane0), caller_lane1])
+                .err()
+                .expect("caller durability lane must be rejected")
+                .to_string()
+                .contains("requires driver-backed durability")
+        );
         assert!(MultiLaneV8Wal::new(vec![lane0, lane1_wrong_epoch]).is_err());
 
         Ok(())
