@@ -400,6 +400,11 @@ impl PitrState {
         }
     }
 
+    pub(crate) fn set_single_lane_active_boundary(&mut self, boundary: Option<ActiveBoundary>) {
+        self.active_boundary = boundary;
+        self.sync_single_lane_boundary();
+    }
+
     fn sync_single_lane_boundary(&mut self) {
         self.lane_boundaries.clear();
         if let Some(boundary) = self.active_boundary {
@@ -632,13 +637,9 @@ impl PitrState {
                         seen_segment_ids.insert(boundary.segment_id),
                         "multi-lane PITR Active boundaries reuse segment ID"
                     );
-                    ensure!(
-                        boundary.ticket_end == 0
-                            || self
-                                .last_commit_anchor
-                                .is_none_or(|anchor| boundary.last_commit_ts > anchor.commit_ts),
-                        "multi-lane Active WAL commit boundary does not advance the sealed high-water"
-                    );
+                    // Per-lane sealed commit high-water validation belongs to M2/M3 once
+                    // per-lane sealing records exist; a global anchor from a sibling lane
+                    // can exceed an unsealed lane's last_commit_ts.
                 }
                 ensure!(
                     self.active_boundary == self.lane_boundaries.get(&0).copied(),
@@ -663,7 +664,8 @@ impl PitrState {
                 "Active WAL boundary does not match the PITR frontier"
             );
             ensure!(
-                boundary.ticket_end == 0
+                self.wal_lane_count > 1
+                    || boundary.ticket_end == 0
                     || self
                         .last_commit_anchor
                         .is_none_or(|anchor| boundary.last_commit_ts > anchor.commit_ts),
@@ -1313,6 +1315,10 @@ fn replay_pitr_records_inner(
                     "seal started while PITR is not enabled"
                 );
                 ensure!(
+                    state.wal_lane_count == 1,
+                    "single-lane sealing/migration records are unsupported for multi-lane PITR state"
+                );
+                ensure!(
                     state.active_segment_id == Some(segment_id),
                     "seal does not name active segment"
                 );
@@ -1379,6 +1385,10 @@ fn replay_pitr_records_inner(
                     "v7 migration started while PITR is not enabled"
                 );
                 ensure!(
+                    state.wal_lane_count == 1,
+                    "single-lane sealing/migration records are unsupported for multi-lane PITR state"
+                );
+                ensure!(
                     state.active_segment_id == Some(segment_id),
                     "v7 migration does not name the active legacy segment"
                 );
@@ -1435,6 +1445,10 @@ fn replay_pitr_records_inner(
                 ensure!(
                     state.mode == PitrMode::Enabled,
                     "v8 migration started while PITR is not enabled"
+                );
+                ensure!(
+                    state.wal_lane_count == 1,
+                    "single-lane sealing/migration records are unsupported for multi-lane PITR state"
                 );
                 ensure!(
                     state.active_segment_id == Some(segment_id),
@@ -1495,6 +1509,10 @@ fn replay_pitr_records_inner(
                         PitrMode::Enabled | PitrMode::ReconciliationRequired
                     ),
                     "segment sealed while PITR is inactive"
+                );
+                ensure!(
+                    state.wal_lane_count == 1,
+                    "single-lane sealing/migration records are unsupported for multi-lane PITR state"
                 );
                 let obligation = *state
                     .obligations
@@ -1880,6 +1898,9 @@ pub(crate) fn decode_pitr_snapshot(bytes: &[u8]) -> Result<PitrState> {
     if format_version >= PRE_V11_PITR_MANIFEST_FORMAT_VERSION {
         require_active_boundary_formats(&payload_value)?;
     }
+    if format_version < PITR_MANIFEST_FORMAT_VERSION {
+        reject_pre_v11_multi_lane_keys(&payload_value)?;
+    }
     let mut state: PitrState = serde_json::from_value(payload_value)?;
     if format_version < PITR_MANIFEST_FORMAT_VERSION {
         ensure!(
@@ -1958,6 +1979,11 @@ pub(crate) fn decode_pitr_record(bytes: &[u8]) -> Result<PitrManifestRecord> {
     if format_version >= PRE_V11_PITR_MANIFEST_FORMAT_VERSION {
         require_active_boundary_formats(&payload_value)?;
     }
+    if format_version < PITR_MANIFEST_FORMAT_VERSION
+        && let Some(snapshot_value) = payload_value.get("Snapshot")
+    {
+        reject_pre_v11_multi_lane_keys(snapshot_value)?;
+    }
     let mut record: PitrManifestRecord = serde_json::from_value(payload_value)?;
     if format_version < PITR_MANIFEST_FORMAT_VERSION {
         ensure!(
@@ -1984,6 +2010,17 @@ pub(crate) fn decode_pitr_record(bytes: &[u8]) -> Result<PitrManifestRecord> {
     }
 
     Ok(record)
+}
+
+fn reject_pre_v11_multi_lane_keys(value: &serde_json::Value) -> Result<()> {
+    if let Some(object) = value.as_object() {
+        ensure!(
+            !object.contains_key("wal_lane_count") && !object.contains_key("lane_boundaries"),
+            "pre-v11 PITR snapshot cannot contain multi-lane fields"
+        );
+    }
+
+    Ok(())
 }
 
 /// New manifest envelopes must carry the digest format on every persisted
@@ -2947,7 +2984,7 @@ mod tests {
         );
 
         let mut missing_active_snapshot = sealing.clone();
-        missing_active_snapshot.active_boundary = None;
+        missing_active_snapshot.set_single_lane_active_boundary(None);
         assert!(encode_pitr_snapshot(&missing_active_snapshot).is_err());
         assert!(
             replay_pitr_records([PitrManifestRecord::Snapshot(Box::new(
@@ -3043,8 +3080,7 @@ mod tests {
             sealed
         );
         let mut missing_active_boundary = sealed.clone();
-        missing_active_boundary.active_boundary = None;
-        missing_active_boundary.lane_boundaries.clear();
+        missing_active_boundary.set_single_lane_active_boundary(None);
         assert!(encode_pitr_snapshot(&missing_active_boundary).is_err());
         assert!(missing_active_boundary.validate_for_status().is_err());
         let legacy_snapshot =
@@ -4115,8 +4151,7 @@ mod tests {
             let mut candidate_records = records.clone();
             candidate_records.push(PitrManifestRecord::ActiveBoundaryAdvanced { boundary });
             let mut candidate_snapshot = empty_state.clone();
-            candidate_snapshot.active_boundary = Some(boundary);
-            candidate_snapshot.sync_single_lane_boundary();
+            candidate_snapshot.set_single_lane_active_boundary(Some(boundary));
             if last_commit_ts <= sealed_commit.commit_ts {
                 assert!(replay_pitr_records(candidate_records).is_err());
                 assert!(encode_pitr_snapshot(&candidate_snapshot).is_err());
@@ -4354,7 +4389,7 @@ mod tests {
             abandoned
         );
         let mut missing_abandoned_floor = abandoned.clone();
-        missing_abandoned_floor.active_boundary = None;
+        missing_abandoned_floor.set_single_lane_active_boundary(None);
         assert!(encode_pitr_snapshot(&missing_abandoned_floor).is_err());
         assert!(
             replay_pitr_records([PitrManifestRecord::Snapshot(Box::new(
@@ -4916,7 +4951,7 @@ mod tests {
             ))
             .unwrap_err()
             .to_string()
-            .contains("cannot carry multi-lane state")
+            .contains("cannot contain multi-lane fields")
         );
         let multi_snap_record =
             serde_json::to_vec(&PitrManifestRecord::Snapshot(Box::new(multi_state))).unwrap();
@@ -4927,10 +4962,10 @@ mod tests {
             ))
             .unwrap_err()
             .to_string()
-            .contains("cannot carry multi-lane state")
+            .contains("cannot contain multi-lane fields")
         );
 
-        let mut zero_lane_snapshot = v10_snapshot_json;
+        let mut zero_lane_snapshot = v10_snapshot_json.clone();
         zero_lane_snapshot["wal_lane_count"] = serde_json::json!(0);
         let zero_lane_payload = serde_json::to_vec(&zero_lane_snapshot).unwrap();
         assert!(
@@ -4940,8 +4975,39 @@ mod tests {
             ))
             .unwrap_err()
             .to_string()
-            .contains("cannot carry multi-lane state")
+            .contains("cannot contain multi-lane fields")
         );
+
+        for (key, value) in [
+            ("wal_lane_count", serde_json::json!(1)),
+            ("lane_boundaries", serde_json::json!({})),
+        ] {
+            let mut explicit_key_snapshot = v10_snapshot_json.clone();
+            explicit_key_snapshot[key] = value;
+            let explicit_payload = serde_json::to_vec(&explicit_key_snapshot).unwrap();
+            assert!(
+                decode_pitr_snapshot(&snapshot_fixture(
+                    PRE_V11_PITR_MANIFEST_FORMAT_VERSION,
+                    &explicit_payload,
+                ))
+                .unwrap_err()
+                .to_string()
+                .contains("cannot contain multi-lane fields")
+            );
+            let explicit_record_payload = serde_json::to_vec(&serde_json::json!({
+                "Snapshot": explicit_key_snapshot
+            }))
+            .unwrap();
+            assert!(
+                decode_pitr_record(&record_fixture(
+                    PRE_V11_PITR_MANIFEST_FORMAT_VERSION,
+                    &explicit_record_payload,
+                ))
+                .unwrap_err()
+                .to_string()
+                .contains("cannot contain multi-lane fields")
+            );
+        }
 
         for multi_record in [
             PitrManifestRecord::EnableCompleteMultiLane {
@@ -5218,7 +5284,7 @@ mod tests {
 
         // Reject DisableClean when a non-zero lane has unsealed commits.
         let lane1_only_dirty = replay_pitr_records([
-            PitrManifestRecord::Snapshot(Box::new(enabled)),
+            PitrManifestRecord::Snapshot(Box::new(enabled.clone())),
             PitrManifestRecord::LaneActiveBoundaryAdvanced {
                 boundary: lane1_next,
             },
@@ -5233,5 +5299,45 @@ mod tests {
             .to_string()
             .contains("unsealed Active WAL commit boundary")
         );
+
+        // Reject single-lane sealing record on multi-lane state.
+        assert!(
+            replay_pitr_records([
+                PitrManifestRecord::Snapshot(Box::new(enabled)),
+                PitrManifestRecord::SealStarted {
+                    segment_id: lanes[&0].segment_id,
+                    successor_segment_id: 10,
+                    logical_length: 8192,
+                    immutable_boundary: None,
+                },
+            ])
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported for multi-lane PITR state")
+        );
+
+        // Allow multi-lane active boundaries whose commit_ts lags a global sealed anchor
+        // (e.g., sibling lane sealed commit_ts = 100 while lanes 0/1 sit at 95).
+        let mut lagging_multi = advanced;
+        let lagging_lane0 = ActiveBoundary {
+            last_commit_ts: 95,
+            ..lagging_multi.lane_boundaries[&0]
+        };
+        let lagging_lane1 = ActiveBoundary {
+            last_commit_ts: 95,
+            ..lagging_multi.lane_boundaries[&1]
+        };
+        lagging_multi.active_boundary = Some(lagging_lane0);
+        lagging_multi.lane_boundaries.insert(0, lagging_lane0);
+        lagging_multi.lane_boundaries.insert(1, lagging_lane1);
+        let recorded_at = PersistedRecordedAt { secs: 1, nanos: 0 };
+        lagging_multi.last_recorded_at = Some(recorded_at);
+        lagging_multi.last_commit_anchor = Some(PersistedCommitAnchor {
+            segment_id: 0,
+            commit_ts: 100,
+            recorded_at,
+            entry_digest: [44; 32],
+        });
+        lagging_multi.validate().unwrap();
     }
 }
